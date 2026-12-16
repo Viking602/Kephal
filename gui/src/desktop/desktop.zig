@@ -12,6 +12,7 @@ pub const notifications = @import("notifications.zig");
 pub const wallpapers = @import("wallpapers.zig");
 pub const mermaid_sidecar = @import("mermaid_sidecar.zig");
 pub const bootstrap_cache = @import("bootstrap_cache.zig");
+pub const fs_watch = @import("fs_watch.zig");
 const platform = ui.platform;
 const w = ui.widgets;
 const draw = ui.scene;
@@ -96,6 +97,8 @@ pub const Desktop = struct {
     awakened: bool = false,
     notifications: notifications.Engine,
     mermaid_cache: mermaid_sidecar.Cache,
+    fs_watcher: fs_watch.Watcher,
+    last_watch_changes_at: f64 = -10,
     os_fonts: []const Str = &.{},
     os_fonts_loaded: bool = false,
     os_fonts_thread: ?std.Thread = null,
@@ -108,6 +111,7 @@ pub const Desktop = struct {
     terminal_ensure: bool = false,
     /// A `cli.spawn` has no reply yet. While true, a `cli.status` reply with 0 tabs keeps `work.cli_starting`.
     cli_spawn_in_flight: bool = false,
+    subagent_pane_jobs: []const wb.WorkbenchAction = &.{},
     disconnect_retry_clicked: bool = false,
     toast: [384]u8 = undefined,
     toast_len: usize = 0,
@@ -126,6 +130,10 @@ pub const Desktop = struct {
     terminal_target: Str = "",
     terminal_is_cli: bool = false,
     terminal_attach_ticket: ?u64 = null,
+    /// Ticket of the `*.attach` request that opened the current terminal attachment.
+    /// Kept until `stopTerminal` so stale `NotFound` replies from an earlier attachment
+    /// (even for the same block after reopen) cannot tear down the current session.
+    terminal_session_ticket: u64 = 0,
     terminal_ended: bool = false,
     /// One stream per extra pane of a split terminal (docs/terminal-panes.md).
     /// The root stream (`terminal_worker`) carries the first pane.
@@ -144,6 +152,7 @@ pub const Desktop = struct {
     new_service_tier: Str = "",
     new_orchestrator: ?app.protocol.OrchestratorConfig = null,
     last_app_icon_key: ?u32 = null,
+    last_notify_icon_key: ?u32 = null,
     pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.vk.Renderer) !Desktop {
         var prefs = if (config.persist)
             (app.prefs.load(a, io, config.dir) catch try app.protocol.parse(app.prefs.Prefs, a, "{}"))
@@ -176,7 +185,8 @@ pub const Desktop = struct {
         errdefer pane.deinit();
         pane.files.split = prefs.value.DiffSplit;
         pane.git.layout = prefs.value.GitLog;
-        pane.tab = @fromBackingInt(@intCast(std.math.clamp(prefs.value.WorkspacePage, 0, 5)));
+        const max_ws_tab: i32 = @intCast(std.enums.values(workspace.WorkspaceTab).len - 1);
+        pane.tab = @fromBackingInt(@intCast(std.math.clamp(prefs.value.WorkspacePage, 0, max_ws_tab)));
         if ((work.surface.usesSessions() or work.drawer_open) and pane.tab == .terminal) pane.tab = .files;
         var st = try studio.StudioState.init(a);
         errdefer st.deinit();
@@ -205,6 +215,7 @@ pub const Desktop = struct {
             .terminal_ensure = work.surface == .terminal,
             .notifications = notifications.Engine.init(a),
             .mermaid_cache = mermaid_cache,
+            .fs_watcher = fs_watch.Watcher.init(a, io),
         };
         out.refreshWallpapers();
         if (config.persist and config.dir.len > 0) {
@@ -288,6 +299,7 @@ pub const Desktop = struct {
     }
     pub fn deinit(d: *Desktop) void {
         if (d.window != null) platform.setNotificationHandlers(null, null, null, null);
+        d.fs_watcher.deinit();
         if (d.starter) |t| {
             t.join();
             d.starter = null;
@@ -337,6 +349,7 @@ pub const Desktop = struct {
             d.c.clipboard = .{ .context = wnd, .read = platform.clipboardRead, .write = platform.clipboardWrite };
             platform.setNotificationHandlers(wnd, d, onNotifyOutcome, onNotifyClick);
         }
+        d.fs_watcher.setWake(wake, window);
         d.modal.prefs = d.prefs.value;
         d.store.on_result = data.completion;
         d.store.result_context = d;
@@ -364,7 +377,7 @@ pub const Desktop = struct {
         const d: *Desktop = @ptrCast(@alignCast(ctx orelse return null));
         return d.mermaid_cache.paths.get(hash ^ @as(u64, @intFromBool(dark)));
     }
-    fn activeWorkspaceRoot(d: *const Desktop) Str {
+    pub fn activeWorkspaceRoot(d: *const Desktop) Str {
         const snap = (d.store.snapshot orelse return "").value;
         for (snap.Threads orelse &.{}) |thread| {
             if (wb.same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
@@ -415,13 +428,14 @@ pub const Desktop = struct {
         const d: *Desktop = @ptrCast(@alignCast(ctx orelse return null));
         const cache = if (d.work.images) |*im| im else return null;
         const path = (try d.resolveWorkspaceImagePath(c.temp(), doc_path, raw_url)) orelse return null;
-        const tex = (try cache.get(c, path, .full)) orelse return null;
+        const tex = (try cache.get(c, path, .inline_view)) orelse return null;
         return .{
             .handle = tex.handle,
             .width = tex.width,
             .height = tex.height,
             .original_width = tex.original_width,
             .original_height = tex.original_height,
+            .is_svg = tex.is_svg,
         };
     }
     fn openWorkspaceLightbox(ctx: ?*anyopaque, c: *w.UiContext, doc_path: Str, raw_url: Str, alt: Str, box: w.Rect, key: u64) void {
@@ -671,12 +685,15 @@ pub const Desktop = struct {
             d.recovery_due = false;
             if (before != d.store.dirty_any) d.c.requestFrame();
         }
+        data.syncSubagentTimeline(d) catch |err| d.notice(@errorName(err));
         d.drainNotifications();
         if (d.config.persist and d.bootstrap.dirty and !d.bootstrap.flushed_live and d.store.connected and !d.catalog.first_snapshot and d.store.settings != null and d.catalog.runtimes.len > 0) {
             d.bootstrap.save(d.a, d.io, d.config.dir);
             d.bootstrap.flushed_live = true;
         }
         try data.drainTerminal(d);
+        try data.drainFileWatcher(d);
+        data.syncFileWatcher(d);
     }
     pub fn rpc(d: *Desktop, method: Str, value: anytype) !void {
         const ticket = d.submit(method, value) catch |err| {
@@ -1009,6 +1026,20 @@ pub const Desktop = struct {
             defer d.a.free(rgba);
             if (windows) wnd.setWindowIcon(rgba, icon_size, small) else wnd.setAppIcon(rgba, icon_size, icon_size);
         }
+        if (windows and !wnd.smoke) {
+            const notify_key = (@as(u32, @backingInt(pal.preset)) << 1) | @intFromBool(pal.dark);
+            if (d.last_notify_icon_key != notify_key) {
+                if (rich.kephal_brand.rasterizeNotificationIcon(
+                    d.a,
+                    256,
+                    colorToRgb(brandAccent(pal)),
+                )) |rgba| {
+                    defer d.a.free(rgba);
+                    platform.registerNotificationIcon(rgba, 256, 256);
+                    d.last_notify_icon_key = notify_key;
+                } else |_| {}
+            }
+        }
         d.last_app_icon_key = key;
     }
     pub fn overlay(d: *Desktop) bool {
@@ -1222,6 +1253,13 @@ pub const Desktop = struct {
     pub fn terminalVisible(d: *const Desktop) bool {
         return d.activeCliPtyBlock() != null or (d.work.workspace_open and d.pane.tab == .terminal);
     }
+    pub fn subagentPanelOpen(d: *const Desktop) bool {
+        return d.work.workspace_open and d.pane.tab == .subagents and !d.pane.launcher_open;
+    }
+    fn paintSubagentsInWorkspace(ctx: ?*anyopaque, c: *w.UiContext, bounds: w.Rect) anyerror!void {
+        const d: *Desktop = @ptrCast(@alignCast(ctx orelse return));
+        d.subagent_pane_jobs = try wb.paintSubagentPanel(c, &d.work, &d.store, bounds);
+    }
     // All terminal surfaces share one session, stream and native input region.
     fn releaseWorkspaceTerminal(d: *Desktop) bool {
         if (d.pane.tab == .terminal) {
@@ -1247,7 +1285,10 @@ pub const Desktop = struct {
         }
         d.storeSurface(next);
         d.changed();
-        if (cli) try data.refreshCli(d);
+        if (cli) {
+            data.stopTerminal(d);
+            try data.refreshCliGated(d);
+        }
         try d.switchMode(.chat);
         if (reload_files) try data.loadPane(d);
     }
@@ -1625,6 +1666,7 @@ pub const Desktop = struct {
         try c.beginFrame(width, height, scale, now);
         c.user_data = d;
         data.refreshBranchesIfNeeded(d) catch |err| d.notice(@errorName(err));
+        data.syncFileWatcher(d);
         data.project(d);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {
             d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));
@@ -1643,6 +1685,12 @@ pub const Desktop = struct {
         d.work.wallpaper_visible = d.wallpaper != 0 or std.mem.startsWith(u8, d.prefs.value.Wallpaper, "preset:");
         d.work.settings_open = d.modal.open;
         d.work.palette_open = d.modal.palette.open;
+        d.work.subagent_drawer.open = d.subagentPanelOpen();
+        const sa_stats = wb.subagentStats(&d.store);
+        d.pane.subagent_count = sa_stats.count;
+        d.pane.subagent_running = sa_stats.running;
+        d.pane.paint_subagents = paintSubagentsInWorkspace;
+        d.subagent_pane_jobs = &.{};
         c.wallpaper_visible = d.work.wallpaper_visible;
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
         if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
@@ -1758,6 +1806,10 @@ pub const Desktop = struct {
             }) else wnd.setCursor(.arrow);
         }
         for (work_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);
+        const subagent_jobs = d.subagent_pane_jobs;
+        d.subagent_pane_jobs = &.{};
+        for (subagent_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);
+        data.syncSubagentTimeline(d) catch |err| d.notice(@errorName(err));
         for ([_][]const settings.SettingsAction{ modal_jobs, palette_jobs, picker_jobs }) |jobs| for (jobs) |job| actions.settingsAction(d, job) catch |err| d.noticeError(err);
         if (d.disconnect_retry_clicked) {
             d.store.refresh_info = true;
@@ -1798,4 +1850,9 @@ pub const loadOlderHistory = Desktop.loadOlderHistory;
 pub fn dagProjectId(d: *const Desktop) []const u8 {
     const projects: []const app.protocol.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
     return wb.sidebar.scopedProjectId(&d.work.side, projects, d.store.active_project);
+}
+
+test {
+    _ = data;
+    _ = fs_watch;
 }

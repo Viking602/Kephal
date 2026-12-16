@@ -87,11 +87,11 @@ test "native cache GC evicts the least recently active session; the next turn re
     defer a.free(t3);
     const t4 = try newThread(d, a, proj.value.ID, "Codex", "codex");
     defer a.free(t4);
-    d.updateThreadProviderIdLocked(t0, "sess-0000", "2025-12-01T00:00:00Z");
-    d.updateThreadProviderIdLocked(t1, "sess-aaaa1", "2026-01-01T00:00:00Z");
-    d.updateThreadProviderIdLocked(t2, "sess-bbbb2", "2026-02-01T00:00:00Z");
-    d.updateThreadProviderIdLocked(t3, "sess-cccc3", "2026-03-01T00:00:00Z");
-    d.updateThreadProviderIdLocked(t4, "codex-sess-1", "2025-11-01T00:00:00Z");
+    d.updateThreadProviderIdLocked(t0, "claude", "sess-0000", "2025-12-01T00:00:00Z");
+    d.updateThreadProviderIdLocked(t1, "claude", "sess-aaaa1", "2026-01-01T00:00:00Z");
+    d.updateThreadProviderIdLocked(t2, "claude", "sess-bbbb2", "2026-02-01T00:00:00Z");
+    d.updateThreadProviderIdLocked(t3, "claude", "sess-cccc3", "2026-03-01T00:00:00Z");
+    d.updateThreadProviderIdLocked(t4, "codex", "codex-sess-1", "2025-11-01T00:00:00Z");
     {
         const sql = try std.fmt.allocPrintSentinel(a, "INSERT INTO runs(id,thread_id,state,ordinal,data) VALUES('r-live','{s}','running',1,'{{}}')", .{t0}, 0);
         defer a.free(sql);
@@ -173,7 +173,7 @@ test "native cache GC evicts the least recently active session; the next turn re
     try std.testing.expect((try native_cache.resumePromptAlloc(a, d, &spec)) == null);
 
     // Once the new turn binds a session, the eviction marker and summary go.
-    d.updateThreadProviderIdLocked(t1, "sess-new1", "");
+    d.updateThreadProviderIdLocked(t1, "claude", "sess-new1", "");
     spec.thread_id = @constCast(t1);
     try std.testing.expect((try native_cache.resumePromptAlloc(a, d, &spec)) == null);
     const j1b = try threadJson(d, a, t1);

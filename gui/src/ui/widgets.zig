@@ -400,7 +400,7 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
     const show_sliders = opts.show_config_icon and (opts.config_open or row_hot);
     const has_effort_icon = opts.effort_icon != null or opts.effort_runtime != null;
     const has_effort_badge = opts.effort.len > 0 or has_effort_icon;
-    const effort_interactive = opts.show_config_icon or opts.effort.len > 0;
+    const effort_interactive = opts.show_config_icon;
     if (has_effort_badge and content.w >= 40) {
         const icon_w: f32 = if (has_effort_icon) 12 else 0;
         const text_w: f32 = if (opts.effort.len > 0) try labelWidth(c, opts.effort, 11.5, .medium) else 0;
@@ -482,7 +482,7 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
             if (opts.effort_runtime) |runtime| try c.runtimeBrand(runtime, mark, null) else try c.icons.drawBrand(c.scene, opts.effort_icon.?, mark, null, p, c.scale);
             label = label.inset(.{ .left = side + 4 });
         }
-        if (show_sliders and label.w >= 11) {
+        if (show_sliders and label.w >= 10.4) {
             const s_rect = rect(label.right() - 10.5, label.y + (label.h - 10.5) / 2, 10.5, 10.5);
             try c.icon(.sliders_horizontal, s_rect, if (opts.config_open or effort.hovered) p.accent else p.text_subtle);
             label.w = @max(0, label.w - 14.5);

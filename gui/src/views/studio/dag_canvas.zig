@@ -1217,7 +1217,7 @@ fn nodePicks(a: std.mem.Allocator, d: *const State) !Picks {
         }
     }
     for (d.providers) |prov| {
-        if (!prov.enabled) continue;
+        if (!prov.enabled or std.ascii.eqlIgnoreCase(runner, "agy")) continue;
         for (p.providerAgents(prov)) |agent| {
             if (std.ascii.eqlIgnoreCase(runtimeKey(agent), runner)) break;
         } else continue;

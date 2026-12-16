@@ -1,5 +1,6 @@
 pub const frame = @import("frame.zig");
 pub const json_raw = @import("json_raw.zig");
+pub const model_name = @import("model_name.zig");
 pub const protocol = @import("protocol.zig");
 pub const session_reference = @import("session_reference.zig");
 pub const shell_output = @import("shell_output.zig");
@@ -13,6 +14,7 @@ pub const gui_store_v2 = @import("gui_store_v2.zig");
 test {
     _ = frame;
     _ = json_raw;
+    _ = model_name;
     _ = protocol;
     _ = session_reference;
     _ = shell_output;

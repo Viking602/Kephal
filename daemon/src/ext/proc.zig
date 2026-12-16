@@ -33,9 +33,7 @@ pub const Output = struct {
 };
 
 pub fn run(a: Allocator, opts: Options) !Output {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
 
     var env_map = try workspace.processEnviron().createMap(a);
     defer env_map.deinit();

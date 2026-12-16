@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const assets = @import("assets");
 const shared = @import("shared");
 const http = @import("../net/http.zig");
+const catalog = @import("catalog.zig");
 pub const opencode_route = @import("opencode_route.zig");
 pub const OpenCodeRoute = opencode_route.Route;
 pub const openCodeRouteAlloc = opencode_route.routeAlloc;
@@ -17,6 +18,212 @@ const Allocator = std.mem.Allocator;
 pub const proxy_token_header = "X-Kephal-Proxy-Token";
 pub const default_codex_oauth_upstream = "https://chatgpt.com/backend-api";
 pub const default_codex_api_upstream = "https://api.openai.com/v1";
+
+/// Canonical agents eligible for third-party custom providers: every agent except `agy`.
+pub const custom_provider_agents = [_][]const u8{ "codex", "claude", "dim", "pi", "opencode" };
+
+/// Agents allowed to receive shared Codex OAuth sessions (never `agy`).
+pub const codex_oauth_shared_agents = [_][]const u8{ "pi", "dim", "opencode" };
+
+pub fn canonicalAgentId(raw: []const u8) []const u8 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(s, "codex")) return "codex";
+    if (std.ascii.eqlIgnoreCase(s, "claude") or std.ascii.eqlIgnoreCase(s, "claude-code") or std.ascii.eqlIgnoreCase(s, "claude code")) return "claude";
+    if (std.ascii.eqlIgnoreCase(s, "dim") or std.ascii.eqlIgnoreCase(s, "dimagent")) return "dim";
+    if (std.ascii.eqlIgnoreCase(s, "pi") or std.ascii.eqlIgnoreCase(s, "pi coding agent")) return "pi";
+    if (std.ascii.eqlIgnoreCase(s, "opencode") or std.ascii.eqlIgnoreCase(s, "opencode2") or std.ascii.eqlIgnoreCase(s, "oc")) return "opencode";
+    if (std.ascii.eqlIgnoreCase(s, "agy") or std.ascii.eqlIgnoreCase(s, "antigravity")) return "agy";
+    return s;
+}
+
+/// True iff `obj` (provider or model entry) permits `agent_id`.
+/// Third-party custom providers may serve every agent EXCEPT `agy`.
+pub fn supportsAgent(obj: std.json.ObjectMap, agent_id: []const u8) bool {
+    const target = canonicalAgentId(agent_id);
+    if (target.len == 0 or std.ascii.eqlIgnoreCase(target, "agy")) return false;
+    const av = obj.get("agents") orelse return true;
+    if (av != .array or av.array.items.len == 0) return true;
+    for (av.array.items) |it| {
+        if (it == .string and std.ascii.eqlIgnoreCase(canonicalAgentId(it.string), target)) return true;
+    }
+    return false;
+}
+
+/// Strips `agy` / `antigravity` from any `model_providers[*].agents` and
+/// `model_providers[*].models[*].agents` arrays in a bare settings JSON object.
+/// Returns a newly allocated JSON string when modified, or `null` when unchanged.
+pub fn sanitizeModelProvidersSettingsAlloc(a: Allocator, raw_settings_json: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, raw_settings_json, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{') return null;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, ar, trimmed, .{}) catch return null;
+    if (parsed != .object) return null;
+    const mp_ptr = parsed.object.getPtr("model_providers") orelse return null;
+    if (mp_ptr.* != .array) return null;
+    var changed = false;
+    for (mp_ptr.array.items) |*item| {
+        if (item.* != .object) continue;
+        if (stripAgyFromAgentsArray(ar, &item.object)) changed = true;
+        if (item.object.getPtr("models")) |mv| if (mv.* == .array) {
+            for (mv.array.items) |*m| {
+                if (m.* == .object and stripAgyFromAgentsArray(ar, &m.object)) changed = true;
+            }
+        };
+    }
+    if (!changed) return null;
+    return try std.json.Stringify.valueAlloc(a, parsed, .{});
+}
+
+fn stripAgyFromAgentsArray(ar: Allocator, obj: *std.json.ObjectMap) bool {
+    const av = obj.getPtr("agents") orelse return false;
+    if (av.* != .array) return false;
+    var out = std.json.Array.init(ar);
+    var removed = false;
+    for (av.array.items) |it| {
+        if (it == .string and std.ascii.eqlIgnoreCase(canonicalAgentId(it.string), "agy")) {
+            removed = true;
+            continue;
+        }
+        out.append(it) catch return false;
+    }
+    if (!removed) return false;
+    const empty_after_strip = out.items.len == 0;
+    av.* = .{ .array = out };
+    // Never turn an explicitly AGY-only allowlist into an unrestricted empty list:
+    // disable the entry so no non-AGY agent can inherit it implicitly.
+    if (empty_after_strip) {
+        obj.put(ar, "enabled", .{ .bool = false }) catch return false;
+    }
+    return true;
+}
+
+/// Codex OAuth sharing is enabled by default without requiring a manual toggle
+/// (ONLY Codex OAuth may be shared with other agents; all other OAuth logins stay isolated).
+pub fn isCodexOAuthShareEnabled(_: []const u8) bool {
+    return true;
+}
+
+/// If `raw_model` refers to a Codex OAuth model (`openai-codex/<id>`, `codex/<id>`,
+/// or a bare OpenAI Codex model ID like `gpt-5*`, `codex-*`, `o3*`, `o4*`), returns
+/// the bare upstream Codex model ID; otherwise returns null.
+pub fn codexOAuthModelId(raw_model: []const u8) ?[]const u8 {
+    const s = std.mem.trim(u8, raw_model, " \t\r\n");
+    if (s.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, s, '/')) |slash| {
+        const prefix = s[0..slash];
+        const rest = std.mem.trim(u8, s[slash + 1 ..], " \t\r\n");
+        if (rest.len == 0) return null;
+        if (std.ascii.eqlIgnoreCase(prefix, "openai-codex") or
+            std.ascii.eqlIgnoreCase(prefix, "codex") or
+            std.ascii.eqlIgnoreCase(prefix, "kephal-codex-oauth"))
+        {
+            return rest;
+        }
+        return null;
+    }
+    if (std.ascii.startsWithIgnoreCase(s, "gpt-5") or
+        std.ascii.startsWithIgnoreCase(s, "codex-") or
+        std.ascii.eqlIgnoreCase(s, "o3") or
+        std.ascii.startsWithIgnoreCase(s, "o3-") or
+        std.ascii.startsWithIgnoreCase(s, "o4-"))
+    {
+        return s;
+    }
+    return null;
+}
+
+pub const CodexHostOAuth = struct {
+    access_token: []u8,
+    account_id: []u8,
+
+    pub fn deinit(self: CodexHostOAuth, a: Allocator) void {
+        a.free(self.access_token);
+        a.free(self.account_id);
+    }
+};
+
+/// Read-only inspection of host `$CODEX_HOME/auth.json` or `~/.codex/auth.json`.
+/// Returns OAuth credentials ONLY when ChatGPT OAuth tokens are present (never mutates host files).
+pub fn readCodexHostOAuthAlloc(a: Allocator, child_env: ?*const std.process.Environ.Map) ?CodexHostOAuth {
+    const codex_home: ?[]const u8 = blk: {
+        if (child_env) |ce| {
+            if (ce.get("CODEX_HOME")) |v| if (std.mem.trim(u8, v, " \t\r\n").len > 0) break :blk std.mem.trim(u8, v, " \t\r\n");
+        }
+        if (std.c.getenv("CODEX_HOME")) |v| {
+            const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+            if (s.len > 0) break :blk s;
+        }
+        break :blk null;
+    };
+    const auth_path: []u8 = if (codex_home) |ch|
+        std.fs.path.join(a, &.{ ch, "auth.json" }) catch return null
+    else blk: {
+        const home: []const u8 = if (child_env) |ce|
+            (ce.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse ce.get("HOME") orelse "")
+        else if (std.c.getenv(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME")) |p|
+            std.mem.span(p)
+        else
+            "";
+        if (home.len == 0) return null;
+        break :blk std.fs.path.join(a, &.{ home, ".codex", "auth.json" }) catch return null;
+    };
+    defer a.free(auth_path);
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, auth_path, a, .limited(256 * 1024)) catch return null;
+    defer a.free(raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const tokens = parsed.value.object.get("tokens") orelse return null;
+    if (tokens != .object) return null;
+    const access = qJsonStr(tokens.object, "access_token");
+    if (access.len == 0) return null;
+    const acc_id = qJsonStr(tokens.object, "account_id");
+    return .{
+        .access_token = a.dupe(u8, access) catch return null,
+        .account_id = a.dupe(u8, acc_id) catch {
+            return null;
+        },
+    };
+}
+
+pub const CodexOAuthEndpoint = struct {
+    base_url: []u8,
+    proxy_token: []u8,
+    fingerprint: u64,
+
+    pub fn deinit(self: CodexOAuthEndpoint, a: Allocator) void {
+        a.free(self.base_url);
+        a.free(self.proxy_token);
+    }
+};
+
+/// Returns the authenticated loopback endpoint forwarding Codex OAuth requests
+/// iff `bridge_codex_to_pi` is enabled and host `~/.codex/auth.json` has OAuth tokens.
+pub fn codexOAuthProxyEndpointAlloc(
+    a: Allocator,
+    data_dir: []const u8,
+    settings_json: []const u8,
+    child_env: ?*const std.process.Environ.Map,
+) !?CodexOAuthEndpoint {
+    if (!isCodexOAuthShareEnabled(settings_json)) return null;
+    const oauth = readCodexHostOAuthAlloc(a, child_env) orelse return null;
+    defer oauth.deinit(a);
+    const proxy = try sharedProxy(data_dir);
+    const base = try proxy.baseUrlAlloc(a);
+    defer a.free(base);
+    const url = try std.fmt.allocPrint(a, "{s}/_kephal/codex-oauth", .{base});
+    errdefer a.free(url);
+    const tok = try a.dupe(u8, &proxy.token);
+    var h = std.hash.Wyhash.init(0xc0de0a74);
+    h.update(url);
+    h.update(&.{0});
+    h.update(oauth.account_id);
+    return .{ .base_url = url, .proxy_token = tok, .fingerprint = h.final() };
+}
 
 pub fn builtinPresetsJson() []const u8 {
     return assets.providers_json;
@@ -183,10 +390,20 @@ pub const ProviderProxy = struct {
         try self.providers.put(self.allocator, id_c, .{ .id = id_c, .base_url = url_c, .api_key = key_c });
     }
 
+    fn extractRequestToken(req: http.HttpRequest) []const u8 {
+        if (req.header(proxy_token_header)) |t| if (t.len > 0) return std.mem.trim(u8, t, " \t");
+        if (req.header("x-api-key")) |t| if (t.len > 0) return std.mem.trim(u8, t, " \t");
+        if (req.header("authorization")) |auth| {
+            const t = std.mem.trim(u8, auth, " \t");
+            if (std.ascii.startsWithIgnoreCase(t, "bearer ")) return std.mem.trim(u8, t["bearer ".len..], " \t");
+        }
+        return "";
+    }
+
     fn handleProxyRequest(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
         const self: *ProviderProxy = @ptrCast(@alignCast(ctx));
         const a = self.allocator;
-        const tok = req.header(proxy_token_header) orelse "";
+        const tok = extractRequestToken(req);
         const zero_tok: [32]u8 = @splat(0);
         if (!std.crypto.timing_safe.eql([32]u8, self.token, if (tok.len == 32) tok[0..32].* else zero_tok)) {
             http.LoopbackServer.writeResponse(a, cfd, 401, "application/json", "{\"error\":\"unauthorized\"}");
@@ -194,6 +411,161 @@ pub const ProviderProxy = struct {
         }
         if (std.mem.eql(u8, req.target, "/_kephal/health")) {
             http.LoopbackServer.writeResponse(a, cfd, 200, "application/json", "{\"ok\":true}");
+            return;
+        }
+        // Shared Codex OAuth passthrough (`/_kephal/codex-oauth/...` & `/_kephal/pi-codex/...`).
+        // Reads fresh ~/.codex/auth.json read-only on each request without mutating host files.
+        if (std.mem.startsWith(u8, req.target, "/_kephal/codex-oauth") or std.mem.startsWith(u8, req.target, "/_kephal/pi-codex")) {
+            const prefix_len = if (std.mem.startsWith(u8, req.target, "/_kephal/codex-oauth"))
+                "/_kephal/codex-oauth".len
+            else
+                "/_kephal/pi-codex".len;
+            const sub = req.target[prefix_len..];
+            const oauth = readCodexHostOAuthAlloc(a, null) orelse {
+                http.LoopbackServer.writeResponse(a, cfd, 401, "application/json", "{\"error\":\"Codex OAuth sign-in required\"}");
+                return;
+            };
+            defer oauth.deinit(a);
+            const suffix = if (sub.len == 0) "/responses" else if (std.mem.startsWith(u8, sub, "/codex/")) sub["/codex".len..] else sub;
+            const up_url = std.fmt.allocPrint(a, "{s}/codex{s}", .{ default_codex_oauth_upstream, suffix }) catch return;
+            defer a.free(up_url);
+            const auth_hdr = std.fmt.allocPrint(a, "Bearer {s}", .{oauth.access_token}) catch return;
+            defer a.free(auth_hdr);
+            var req_hdrs: [5]http.HeaderKV = undefined;
+            var hdr_n: usize = 0;
+            req_hdrs[hdr_n] = .{ .name = "Content-Type", .value = "application/json" };
+            hdr_n += 1;
+            req_hdrs[hdr_n] = .{ .name = "Authorization", .value = auth_hdr };
+            hdr_n += 1;
+            req_hdrs[hdr_n] = .{ .name = "originator", .value = "codex_cli_rs" };
+            hdr_n += 1;
+            req_hdrs[hdr_n] = .{ .name = "Accept", .value = "text/event-stream" };
+            hdr_n += 1;
+            if (oauth.account_id.len > 0) {
+                req_hdrs[hdr_n] = .{ .name = "ChatGPT-Account-Id", .value = oauth.account_id };
+                hdr_n += 1;
+            }
+            relayRawPassthroughStream(a, cfd, up_url, req_hdrs[0..hdr_n], req.body, &self.stopping);
+            return;
+        }
+        // Anthropic Messages -> OpenAI Chat Completions bridge (`/_kephal/anthropic-openai/{providerID}/...`)
+        // so Claude Code can execute OpenAI-compatible third-party custom providers seamlessly.
+        if (std.mem.startsWith(u8, req.target, "/_kephal/anthropic-openai/")) {
+            const rest = req.target["/_kephal/anthropic-openai/".len..];
+            const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+            const pid = rest[0..slash];
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            const prov = self.providers.get(pid);
+            const up_url = if (prov) |p| std.fmt.allocPrint(a, "{s}/chat/completions", .{std.mem.trimEnd(u8, p.base_url, "/")}) catch null else null;
+            const up_key = if (prov) |p| a.dupe(u8, p.api_key) catch null else null;
+            self.mu.unlock(io);
+            defer if (up_url) |u| a.free(u);
+            defer if (up_key) |k| a.free(k);
+            if (up_url == null) {
+                http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"unknown provider\"}");
+                return;
+            }
+            const translated = translateAnthropicToChatRequestAlloc(a, req.body) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"invalid anthropic messages payload\"}");
+                return;
+            };
+            defer a.free(translated);
+            var req_hdrs: [2]http.HeaderKV = undefined;
+            var hdr_n: usize = 0;
+            req_hdrs[hdr_n] = .{ .name = "Content-Type", .value = "application/json" };
+            hdr_n += 1;
+            const auth_hdr = if (up_key.?.len > 0) (std.fmt.allocPrint(a, "Bearer {s}", .{up_key.?}) catch return) else null;
+            defer if (auth_hdr) |ah| a.free(ah);
+            if (auth_hdr) |ah| {
+                req_hdrs[hdr_n] = .{ .name = "Authorization", .value = ah };
+                hdr_n += 1;
+            }
+            if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
+                relayChatToAnthropicStream(a, cfd, up_url.?, req_hdrs[0..hdr_n], translated, &self.stopping);
+                return;
+            }
+            const resp = http.fetch(a, .{
+                .method = "POST",
+                .url = up_url.?,
+                .headers = req_hdrs[0..hdr_n],
+                .body = translated,
+                .timeout_ms = 60_000,
+                .cancel = &self.stopping,
+            }) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+                return;
+            };
+            defer resp.deinit(a);
+            const anth_body = if (resp.status >= 200 and resp.status < 300)
+                (translateChatResponseToAnthropicAlloc(a, resp.body) catch resp.body)
+            else
+                resp.body;
+            defer if (anth_body.ptr != resp.body.ptr) a.free(anth_body);
+            http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", anth_body);
+            return;
+        }
+        // Codex Responses -> Anthropic Messages bridge (`/_kephal/codex-anthropic/{providerID}/...`)
+        // so Codex can also execute Anthropic-protocol third-party custom providers.
+        if (std.mem.startsWith(u8, req.target, "/_kephal/codex-anthropic/")) {
+            const rest = req.target["/_kephal/codex-anthropic/".len..];
+            const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+            const pid = rest[0..slash];
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            const prov = self.providers.get(pid);
+            const up_url = if (prov) |p| blk: {
+                const trimmed = std.mem.trimEnd(u8, p.base_url, "/");
+                if (std.ascii.endsWithIgnoreCase(trimmed, "/v1")) {
+                    break :blk std.fmt.allocPrint(a, "{s}/messages", .{trimmed}) catch null;
+                }
+                break :blk std.fmt.allocPrint(a, "{s}/v1/messages", .{trimmed}) catch null;
+            } else null;
+            const up_key = if (prov) |p| a.dupe(u8, p.api_key) catch null else null;
+            self.mu.unlock(io);
+            defer if (up_url) |u| a.free(u);
+            defer if (up_key) |k| a.free(k);
+            if (up_url == null) {
+                http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"unknown provider\"}");
+                return;
+            }
+            const translated = translateResponsesToAnthropicRequestAlloc(a, req.body) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"invalid responses payload\"}");
+                return;
+            };
+            defer a.free(translated);
+            var req_hdrs: [3]http.HeaderKV = undefined;
+            var hdr_n: usize = 0;
+            req_hdrs[hdr_n] = .{ .name = "Content-Type", .value = "application/json" };
+            hdr_n += 1;
+            req_hdrs[hdr_n] = .{ .name = "anthropic-version", .value = "2023-06-01" };
+            hdr_n += 1;
+            if (up_key.?.len > 0) {
+                req_hdrs[hdr_n] = .{ .name = "x-api-key", .value = up_key.? };
+                hdr_n += 1;
+            }
+            if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
+                relayAnthropicToResponsesStream(a, cfd, up_url.?, req_hdrs[0..hdr_n], translated, &self.stopping);
+                return;
+            }
+            const resp = http.fetch(a, .{
+                .method = "POST",
+                .url = up_url.?,
+                .headers = req_hdrs[0..hdr_n],
+                .body = translated,
+                .timeout_ms = 60_000,
+                .cancel = &self.stopping,
+            }) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+                return;
+            };
+            defer resp.deinit(a);
+            const resp_body = if (resp.status >= 200 and resp.status < 300)
+                (translateAnthropicResponseToResponsesAlloc(a, resp.body) catch resp.body)
+            else
+                resp.body;
+            defer if (resp_body.ptr != resp.body.ptr) a.free(resp_body);
+            http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", resp_body);
             return;
         }
         if (std.mem.startsWith(u8, req.target, "/_kephal/codex-chat/")) {
@@ -381,6 +753,1666 @@ const SseRelay = struct {
     }
 };
 
+fn relayRawPassthroughStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+    const Passthrough = struct {
+        a: Allocator,
+        cfd: std.c.fd_t,
+        status: u16 = 0,
+        started: bool = false,
+        failed: bool = false,
+        err_body: std.ArrayList(u8) = .empty,
+
+        fn onStatus(ctx: *anyopaque, status: u16) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.status = status;
+            if (status == 200 and !self.started) {
+                self.started = true;
+                self.writeRaw("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+            }
+        }
+        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.status != 200) {
+                const room = max_error_body -| self.err_body.items.len;
+                self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
+                return true;
+            }
+            self.writeRaw(chunk);
+            return !self.failed;
+        }
+        fn writeRaw(self: *@This(), bytes: []const u8) void {
+            if (self.failed or bytes.len == 0) return;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
+            var wbuf: [2048]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            w.interface.writeAll(bytes) catch {
+                self.failed = true;
+                return;
+            };
+            w.interface.flush() catch {
+                self.failed = true;
+            };
+        }
+    };
+    var pt: Passthrough = .{ .a = a, .cfd = cfd };
+    defer pt.err_body.deinit(a);
+    const status = http.fetchStream(a, .{
+        .method = "POST",
+        .url = url,
+        .headers = headers,
+        .body = body,
+        .timeout_ms = stream_timeout_ms,
+        .idle_timeout_ms = upstream_idle_timeout_ms,
+        .cancel = cancel,
+    }, .{ .ctx = &pt, .on_chunk = Passthrough.onChunk, .on_status = Passthrough.onStatus }) catch {
+        if (!pt.started) http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+        return;
+    };
+    if (status != 200) {
+        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", pt.err_body.items);
+    }
+}
+
+/// Translates an OpenAI Responses request body into an Anthropic `/v1/messages` payload,
+/// preserving system/developer instructions, function `tools`, `tool_choice`, `function_call`
+/// (`tool_use`), `function_call_output` (`tool_result`), text, and input images while
+/// coalescing consecutive same-role turns into single Anthropic messages.
+pub fn translateResponsesToAnthropicRequestAlloc(a: Allocator, responses_body: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, responses_body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidResponsesBody;
+    const obj = parsed.value.object;
+
+    var sys_buf: std.ArrayList(u8) = .empty;
+    defer sys_buf.deinit(a);
+    if (obj.get("instructions")) |ins| if (ins == .string and ins.string.len > 0) {
+        try sys_buf.appendSlice(a, ins.string);
+    };
+    if (obj.get("input")) |inp| if (inp == .array) {
+        for (inp.array.items) |item| {
+            if (item != .object) continue;
+            const role_raw = if (item.object.get("role")) |r| (if (r == .string) r.string else "") else "";
+            if (!std.ascii.eqlIgnoreCase(role_raw, "system") and !std.ascii.eqlIgnoreCase(role_raw, "developer")) continue;
+            if (item.object.get("content")) |cv| switch (cv) {
+                .string => |s| if (s.len > 0) {
+                    if (sys_buf.items.len > 0) try sys_buf.appendSlice(a, "\n\n");
+                    try sys_buf.appendSlice(a, s);
+                },
+                .array => |carr| for (carr.items) |part| if (part == .object) {
+                    if (part.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                        if (sys_buf.items.len > 0) try sys_buf.appendSlice(a, "\n\n");
+                        try sys_buf.appendSlice(a, tv.string);
+                    };
+                },
+                else => {},
+            };
+        }
+    };
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var first = true;
+    try rb.beginObject(a);
+    if (obj.get("model")) |m| if (m == .string) try rb.fieldString(a, &first, "model", m.string);
+    const max_out: i64 = if (obj.get("max_output_tokens")) |mt| (if (mt == .integer and mt.integer > 0) mt.integer else 8192) else 8192;
+    try rb.fieldInt(a, &first, "max_tokens", max_out);
+    const stream = if (obj.get("stream")) |s| (s == .bool and s.bool) else false;
+    try rb.fieldBool(a, &first, "stream", stream);
+    if (sys_buf.items.len > 0) {
+        try rb.fieldString(a, &first, "system", sys_buf.items);
+    }
+
+    // Translate OpenAI Responses `tools` (both flat `{type:"function",name,description,parameters}`
+    // and nested `{type:"function",function:{...}}`) to Anthropic `tools`.
+    if (obj.get("tools")) |tv| if (tv == .array and tv.array.items.len > 0) {
+        var tools_rb: shared.json_raw.RawBuilder = .{};
+        defer tools_rb.deinit(a);
+        var tf = true;
+        var tool_count: usize = 0;
+        for (tv.array.items) |t_item| {
+            if (t_item != .object) continue;
+            const fn_obj = if (t_item.object.get("function")) |fv| (if (fv == .object) fv.object else t_item.object) else t_item.object;
+            const tname = if (fn_obj.get("name")) |v| (if (v == .string) v.string else "") else "";
+            if (tname.len == 0) continue;
+            const tdesc = if (fn_obj.get("description")) |v| (if (v == .string) v.string else "") else "";
+            const schema_raw = if (fn_obj.get("parameters")) |pv|
+                (if (pv == .object) try std.json.Stringify.valueAlloc(a, pv, .{}) else try a.dupe(u8, "{\"type\":\"object\",\"properties\":{}}"))
+            else
+                try a.dupe(u8, "{\"type\":\"object\",\"properties\":{}}");
+            defer a.free(schema_raw);
+            if (!tf) try tools_rb.appendByte(a, ',') else tf = false;
+            var bf = true;
+            try tools_rb.beginObject(a);
+            try tools_rb.fieldString(a, &bf, "name", tname);
+            if (tdesc.len > 0) try tools_rb.fieldString(a, &bf, "description", tdesc);
+            try tools_rb.fieldRaw(a, &bf, "input_schema", schema_raw);
+            try tools_rb.endObject(a);
+            tool_count += 1;
+        }
+        if (tool_count > 0) {
+            try rb.fieldKey(a, &first, "tools");
+            try rb.beginArray(a);
+            try rb.appendRaw(a, tools_rb.bytes());
+            try rb.endArray(a);
+        }
+    };
+
+    if (obj.get("tool_choice")) |tcv| switch (tcv) {
+        .string => |s| {
+            if (std.ascii.eqlIgnoreCase(s, "auto")) {
+                try rb.fieldRaw(a, &first, "tool_choice", "{\"type\":\"auto\"}");
+            } else if (std.ascii.eqlIgnoreCase(s, "required")) {
+                try rb.fieldRaw(a, &first, "tool_choice", "{\"type\":\"any\"}");
+            } else if (std.ascii.eqlIgnoreCase(s, "none")) {
+                try rb.fieldRaw(a, &first, "tool_choice", "{\"type\":\"none\"}");
+            }
+        },
+        .object => |tco| {
+            const fn_obj = if (tco.get("function")) |fv| (if (fv == .object) fv.object else tco) else tco;
+            if (fn_obj.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
+                try rb.fieldKey(a, &first, "tool_choice");
+                var cf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &cf, "type", "tool");
+                try rb.fieldString(a, &cf, "name", nv.string);
+                try rb.endObject(a);
+            };
+        },
+        else => {},
+    };
+
+    const MsgWriter = struct {
+        a: Allocator,
+        rb: *shared.json_raw.RawBuilder,
+        cur_role: ?[]const u8 = null,
+        msg_first: bool = true,
+        blk_first: bool = true,
+
+        fn beginBlock(self: *@This(), role: []const u8) !void {
+            if (self.cur_role) |cr| {
+                if (!std.mem.eql(u8, cr, role)) {
+                    try self.rb.endArray(self.a);
+                    try self.rb.endObject(self.a);
+                    self.cur_role = null;
+                }
+            }
+            if (self.cur_role == null) {
+                if (!self.msg_first) try self.rb.appendByte(self.a, ',') else self.msg_first = false;
+                var rf = true;
+                try self.rb.beginObject(self.a);
+                try self.rb.fieldString(self.a, &rf, "role", role);
+                try self.rb.fieldKey(self.a, &rf, "content");
+                try self.rb.beginArray(self.a);
+                self.cur_role = role;
+                self.blk_first = true;
+            }
+            if (!self.blk_first) try self.rb.appendByte(self.a, ',') else self.blk_first = false;
+        }
+
+        fn finish(self: *@This()) !void {
+            if (self.cur_role != null) {
+                try self.rb.endArray(self.a);
+                try self.rb.endObject(self.a);
+                self.cur_role = null;
+            }
+        }
+    };
+
+    try rb.fieldKey(a, &first, "messages");
+    try rb.beginArray(a);
+    var mw: MsgWriter = .{ .a = a, .rb = &rb };
+    if (obj.get("input")) |inp| {
+        switch (inp) {
+            .string => |txt| if (txt.len > 0) {
+                try mw.beginBlock("user");
+                var bf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &bf, "type", "text");
+                try rb.fieldString(a, &bf, "text", txt);
+                try rb.endObject(a);
+            },
+            .array => |arr| for (arr.items) |item| {
+                if (item != .object) continue;
+                const itype = if (item.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                if (std.mem.eql(u8, itype, "function_call")) {
+                    const cname = if (item.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                    if (cname.len == 0) continue;
+                    const cid = if (item.object.get("call_id")) |v|
+                        (if (v == .string and v.string.len > 0) v.string else "toolu_kephal")
+                    else if (item.object.get("id")) |v|
+                        (if (v == .string and v.string.len > 0) v.string else "toolu_kephal")
+                    else
+                        "toolu_kephal";
+                    var input_owned: ?[]u8 = null;
+                    defer if (input_owned) |io_buf| a.free(io_buf);
+                    var input_raw: []const u8 = "{}";
+                    if (item.object.get("arguments")) |av| switch (av) {
+                        .string => |s| {
+                            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+                            if (trimmed.len > 0) {
+                                if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |ap| {
+                                    defer ap.deinit();
+                                    if (ap.value == .object) input_raw = trimmed;
+                                } else |_| {}
+                            }
+                        },
+                        .object => {
+                            input_owned = try std.json.Stringify.valueAlloc(a, av, .{});
+                            input_raw = input_owned.?;
+                        },
+                        else => {},
+                    };
+                    try mw.beginBlock("assistant");
+                    var bf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &bf, "type", "tool_use");
+                    try rb.fieldString(a, &bf, "id", cid);
+                    try rb.fieldString(a, &bf, "name", cname);
+                    try rb.fieldRaw(a, &bf, "input", input_raw);
+                    try rb.endObject(a);
+                    continue;
+                }
+                if (std.mem.eql(u8, itype, "function_call_output")) {
+                    const cid = if (item.object.get("call_id")) |v|
+                        (if (v == .string and v.string.len > 0) v.string else "toolu_kephal")
+                    else if (item.object.get("id")) |v|
+                        (if (v == .string and v.string.len > 0) v.string else "toolu_kephal")
+                    else
+                        "toolu_kephal";
+                    var out_txt: std.ArrayList(u8) = .empty;
+                    defer out_txt.deinit(a);
+                    if (item.object.get("output")) |ov| switch (ov) {
+                        .string => |s| try out_txt.appendSlice(a, s),
+                        .array => |oarr| for (oarr.items) |op| if (op == .object) {
+                            if (op.object.get("text")) |tv| if (tv == .string) {
+                                if (out_txt.items.len > 0) try out_txt.append(a, '\n');
+                                try out_txt.appendSlice(a, tv.string);
+                            };
+                        },
+                        .object => {
+                            const js = try std.json.Stringify.valueAlloc(a, ov, .{});
+                            defer a.free(js);
+                            try out_txt.appendSlice(a, js);
+                        },
+                        else => {},
+                    };
+                    try mw.beginBlock("user");
+                    var bf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &bf, "type", "tool_result");
+                    try rb.fieldString(a, &bf, "tool_use_id", cid);
+                    try rb.fieldString(a, &bf, "content", out_txt.items);
+                    try rb.endObject(a);
+                    continue;
+                }
+
+                const role_raw = if (item.object.get("role")) |r| (if (r == .string) r.string else "user") else "user";
+                if (std.ascii.eqlIgnoreCase(role_raw, "system") or std.ascii.eqlIgnoreCase(role_raw, "developer")) continue;
+                const role = if (std.ascii.eqlIgnoreCase(role_raw, "assistant")) "assistant" else "user";
+                if (item.object.get("content")) |cv| switch (cv) {
+                    .string => |s| if (s.len > 0) {
+                        try mw.beginBlock(role);
+                        var bf = true;
+                        try rb.beginObject(a);
+                        try rb.fieldString(a, &bf, "type", "text");
+                        try rb.fieldString(a, &bf, "text", s);
+                        try rb.endObject(a);
+                    },
+                    .array => |carr| for (carr.items) |part| if (part == .object) {
+                        const ptype = if (part.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+                        if (std.mem.eql(u8, ptype, "input_image")) {
+                            const url_str: []const u8 = if (part.object.get("image_url")) |iv| switch (iv) {
+                                .string => |s| s,
+                                .object => |io_obj| if (io_obj.get("url")) |u| (if (u == .string) u.string else "") else "",
+                                else => "",
+                            } else "";
+                            if (std.mem.startsWith(u8, url_str, "data:")) {
+                                if (std.mem.indexOf(u8, url_str, ";base64,")) |sep| {
+                                    const media_type = if (sep > 5) url_str[5..sep] else "image/png";
+                                    const b64 = url_str[sep + ";base64,".len ..];
+                                    if (b64.len > 0) {
+                                        try mw.beginBlock(role);
+                                        var bf = true;
+                                        try rb.beginObject(a);
+                                        try rb.fieldString(a, &bf, "type", "image");
+                                        try rb.fieldKey(a, &bf, "source");
+                                        var sf = true;
+                                        try rb.beginObject(a);
+                                        try rb.fieldString(a, &sf, "type", "base64");
+                                        try rb.fieldString(a, &sf, "media_type", media_type);
+                                        try rb.fieldString(a, &sf, "data", b64);
+                                        try rb.endObject(a);
+                                        try rb.endObject(a);
+                                    }
+                                }
+                            } else if (url_str.len > 0) {
+                                try mw.beginBlock(role);
+                                var bf = true;
+                                try rb.beginObject(a);
+                                try rb.fieldString(a, &bf, "type", "image");
+                                try rb.fieldKey(a, &bf, "source");
+                                var sf = true;
+                                try rb.beginObject(a);
+                                try rb.fieldString(a, &sf, "type", "url");
+                                try rb.fieldString(a, &sf, "url", url_str);
+                                try rb.endObject(a);
+                                try rb.endObject(a);
+                            }
+                        } else if (part.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                            try mw.beginBlock(role);
+                            var bf = true;
+                            try rb.beginObject(a);
+                            try rb.fieldString(a, &bf, "type", "text");
+                            try rb.fieldString(a, &bf, "text", tv.string);
+                            try rb.endObject(a);
+                        };
+                    },
+                    else => {},
+                };
+            },
+            else => {},
+        }
+    }
+    try mw.finish();
+    try rb.endArray(a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Translates a non-streaming Anthropic `/v1/messages` JSON response into an OpenAI Responses
+/// API JSON payload (preserving assistant text messages, `tool_use` -> `function_call`, and usage).
+pub fn translateAnthropicResponseToResponsesAlloc(a: Allocator, anth_body: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, anth_body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidAnthropicBody;
+    const obj = parsed.value.object;
+
+    const resp_id = if (obj.get("id")) |v| (if (v == .string and v.string.len > 0) v.string else "resp_kephal") else "resp_kephal";
+    const model = if (obj.get("model")) |v| (if (v == .string) v.string else "") else "";
+    const stop_reason = if (obj.get("stop_reason")) |v| (if (v == .string) v.string else "") else "";
+    const incomplete_reason: ?[]const u8 = if (std.mem.eql(u8, stop_reason, "max_tokens"))
+        "max_output_tokens"
+    else if (std.mem.eql(u8, stop_reason, "refusal"))
+        "content_filter"
+    else
+        null;
+    const resp_status: []const u8 = if (incomplete_reason != null) "incomplete" else "completed";
+    var in_tok: i64 = 0;
+    var out_tok: i64 = 0;
+    if (obj.get("usage")) |uv| if (uv == .object) {
+        if (uv.object.get("input_tokens")) |v| if (v == .integer) {
+            in_tok = v.integer;
+        };
+        if (uv.object.get("output_tokens")) |v| if (v == .integer) {
+            out_tok = v.integer;
+        };
+    };
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var first = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &first, "id", resp_id);
+    try rb.fieldString(a, &first, "object", "response");
+    try rb.fieldString(a, &first, "status", resp_status);
+    if (incomplete_reason) |ir| {
+        try rb.fieldKey(a, &first, "incomplete_details");
+        var idf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &idf, "reason", ir);
+        try rb.endObject(a);
+    }
+    if (model.len > 0) try rb.fieldString(a, &first, "model", model);
+
+    var full_text: std.ArrayList(u8) = .empty;
+    defer full_text.deinit(a);
+    try rb.fieldKey(a, &first, "output");
+    try rb.beginArray(a);
+    var of = true;
+    var out_idx: usize = 0;
+    if (obj.get("content")) |cv| if (cv == .array) {
+        for (cv.array.items, 0..) |blk, bi| {
+            if (blk != .object) continue;
+            const is_last_blk = bi + 1 == cv.array.items.len;
+            const item_status: []const u8 = if (incomplete_reason != null and is_last_blk) "incomplete" else "completed";
+            const btype = if (blk.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+            if (std.mem.eql(u8, btype, "text")) {
+                const txt = if (blk.object.get("text")) |v| (if (v == .string) v.string else "") else "";
+                try full_text.appendSlice(a, txt);
+                if (!of) try rb.appendByte(a, ',') else of = false;
+                var id_buf: [32]u8 = undefined;
+                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{out_idx});
+                out_idx += 1;
+                var mf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &mf, "id", item_id);
+                try rb.fieldString(a, &mf, "type", "message");
+                try rb.fieldString(a, &mf, "status", item_status);
+                try rb.fieldString(a, &mf, "role", "assistant");
+                try rb.fieldKey(a, &mf, "content");
+                try rb.beginArray(a);
+                var pf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &pf, "type", "output_text");
+                try rb.fieldString(a, &pf, "text", txt);
+                try rb.fieldRaw(a, &pf, "annotations", "[]");
+                try rb.endObject(a);
+                try rb.endArray(a);
+                try rb.endObject(a);
+            } else if (std.mem.eql(u8, btype, "tool_use")) {
+                const fname = if (blk.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                if (fname.len == 0) continue;
+                var fallback_cid: [48]u8 = undefined;
+                const cid = if (blk.object.get("id")) |v|
+                    (if (v == .string and v.string.len > 0) v.string else try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx}))
+                else
+                    try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx});
+                const args_str = if (blk.object.get("input")) |iv|
+                    try std.json.Stringify.valueAlloc(a, iv, .{})
+                else
+                    try a.dupe(u8, "{}");
+                defer a.free(args_str);
+                if (!of) try rb.appendByte(a, ',') else of = false;
+                var id_buf: [32]u8 = undefined;
+                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{out_idx});
+                out_idx += 1;
+                var ff = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &ff, "id", item_id);
+                try rb.fieldString(a, &ff, "type", "function_call");
+                try rb.fieldString(a, &ff, "status", item_status);
+                try rb.fieldString(a, &ff, "call_id", cid);
+                try rb.fieldString(a, &ff, "name", fname);
+                try rb.fieldString(a, &ff, "arguments", args_str);
+                try rb.endObject(a);
+            }
+        }
+    };
+    try rb.endArray(a);
+    try rb.fieldString(a, &first, "output_text", full_text.items);
+    try rb.fieldKey(a, &first, "usage");
+    var uf = true;
+    try rb.beginObject(a);
+    try rb.fieldInt(a, &uf, "input_tokens", in_tok);
+    try rb.fieldInt(a, &uf, "output_tokens", out_tok);
+    try rb.fieldInt(a, &uf, "total_tokens", in_tok + out_tok);
+    try rb.endObject(a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Stateful translator from Anthropic Messages SSE events into OpenAI Responses SSE events,
+/// forwarding both assistant text deltas and `tool_use` -> `function_call` streams.
+const AnthropicToResponsesSse = struct {
+    const BlockKind = enum { text, tool_use };
+    const Block = struct {
+        anth_index: i64,
+        output_index: usize,
+        kind: BlockKind,
+        closed: bool = false,
+        item_incomplete: bool = false,
+        call_id: std.ArrayList(u8) = .empty,
+        name: std.ArrayList(u8) = .empty,
+        buf: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *Block, a: Allocator) void {
+            self.call_id.deinit(a);
+            self.name.deinit(a);
+            self.buf.deinit(a);
+        }
+    };
+
+    a: Allocator,
+    resp_id: std.ArrayList(u8) = .empty,
+    model: std.ArrayList(u8) = .empty,
+    stop_reason: std.ArrayList(u8) = .empty,
+    input_tokens: i64 = 0,
+    output_tokens: i64 = 0,
+    created_sent: bool = false,
+    done: bool = false,
+    last_started_is_tracked: bool = false,
+    pending_close_index: ?usize = null,
+    blocks: std.ArrayList(Block) = .empty,
+
+    fn deinit(self: *AnthropicToResponsesSse) void {
+        self.resp_id.deinit(self.a);
+        self.model.deinit(self.a);
+        self.stop_reason.deinit(self.a);
+        for (self.blocks.items) |*blk| blk.deinit(self.a);
+        self.blocks.deinit(self.a);
+    }
+
+    fn incompleteReason(self: *const AnthropicToResponsesSse) ?[]const u8 {
+        if (std.mem.eql(u8, self.stop_reason.items, "max_tokens")) return "max_output_tokens";
+        if (std.mem.eql(u8, self.stop_reason.items, "refusal")) return "content_filter";
+        return null;
+    }
+
+    fn isBlockTruncatedTool(self: *const AnthropicToResponsesSse, blk: *const Block) bool {
+        if (blk.kind != .tool_use or blk.buf.items.len == 0) return false;
+        if (std.json.parseFromSlice(std.json.Value, self.a, blk.buf.items, .{})) |p| {
+            p.deinit();
+            return false;
+        } else |_| return true;
+    }
+
+    fn effectiveRespId(self: *const AnthropicToResponsesSse) []const u8 {
+        return if (self.resp_id.items.len > 0) self.resp_id.items else "resp_kephal";
+    }
+
+    fn ensureCreated(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8)) !void {
+        if (self.created_sent) return;
+        self.created_sent = true;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: response.created\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", "response.created");
+        try rb.fieldKey(self.a, &f, "response");
+        var rf = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &rf, "id", self.effectiveRespId());
+        try rb.fieldString(self.a, &rf, "object", "response");
+        try rb.fieldString(self.a, &rf, "status", "in_progress");
+        if (self.model.items.len > 0) try rb.fieldString(self.a, &rf, "model", self.model.items);
+        try rb.fieldRaw(self.a, &rf, "output", "[]");
+        try rb.endObject(self.a);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+
+    fn findBlock(self: *AnthropicToResponsesSse, anth_index: i64) ?*Block {
+        for (self.blocks.items) |*blk| {
+            if (blk.anth_index == anth_index) return blk;
+        }
+        return null;
+    }
+
+    fn appendItemJson(self: *AnthropicToResponsesSse, rb: *shared.json_raw.RawBuilder, blk: *const Block, status_str: []const u8) !void {
+        var id_buf: [32]u8 = undefined;
+        switch (blk.kind) {
+            .text => {
+                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
+                var mf = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &mf, "id", item_id);
+                try rb.fieldString(self.a, &mf, "type", "message");
+                try rb.fieldString(self.a, &mf, "status", status_str);
+                try rb.fieldString(self.a, &mf, "role", "assistant");
+                try rb.fieldKey(self.a, &mf, "content");
+                try rb.beginArray(self.a);
+                var pf = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &pf, "type", "output_text");
+                try rb.fieldString(self.a, &pf, "text", blk.buf.items);
+                try rb.fieldRaw(self.a, &pf, "annotations", "[]");
+                try rb.endObject(self.a);
+                try rb.endArray(self.a);
+                try rb.endObject(self.a);
+            },
+            .tool_use => {
+                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
+                const args = if (blk.buf.items.len > 0) blk.buf.items else "{}";
+                var ff = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &ff, "id", item_id);
+                try rb.fieldString(self.a, &ff, "type", "function_call");
+                try rb.fieldString(self.a, &ff, "status", status_str);
+                try rb.fieldString(self.a, &ff, "call_id", blk.call_id.items);
+                try rb.fieldString(self.a, &ff, "name", blk.name.items);
+                try rb.fieldString(self.a, &ff, "arguments", args);
+                try rb.endObject(self.a);
+            },
+        }
+    }
+
+    fn closeBlock(self: *AnthropicToResponsesSse, blk: *Block, out: *std.ArrayList(u8), force_incomplete: bool) !void {
+        if (blk.closed) return;
+        blk.closed = true;
+        blk.item_incomplete = force_incomplete or self.isBlockTruncatedTool(blk);
+        var id_buf: [32]u8 = undefined;
+        switch (blk.kind) {
+            .text => {
+                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
+                {
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.output_text.done\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.output_text.done");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldString(self.a, &f, "text", blk.buf.items);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                }
+                {
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.content_part.done\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.content_part.done");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldKey(self.a, &f, "part");
+                    var pf = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &pf, "type", "output_text");
+                    try rb.fieldString(self.a, &pf, "text", blk.buf.items);
+                    try rb.fieldRaw(self.a, &pf, "annotations", "[]");
+                    try rb.endObject(self.a);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                }
+            },
+            .tool_use => {
+                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
+                const args = if (blk.buf.items.len > 0) blk.buf.items else "{}";
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.a);
+                try rb.appendRaw(self.a, "event: response.function_call_arguments.done\ndata: ");
+                var f = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &f, "type", "response.function_call_arguments.done");
+                try rb.fieldString(self.a, &f, "item_id", item_id);
+                try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                try rb.fieldString(self.a, &f, "call_id", blk.call_id.items);
+                try rb.fieldString(self.a, &f, "name", blk.name.items);
+                try rb.fieldString(self.a, &f, "arguments", args);
+                try rb.endObject(self.a);
+                try rb.appendRaw(self.a, "\n\n");
+                try out.appendSlice(self.a, rb.bytes());
+            },
+        }
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: response.output_item.done\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", "response.output_item.done");
+        try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+        const close_status: []const u8 = if (blk.item_incomplete) "incomplete" else "completed";
+        try rb.fieldKey(self.a, &f, "item");
+        try self.appendItemJson(&rb, blk, close_status);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+
+    fn flushPendingClose(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8), force_incomplete: bool) !void {
+        if (self.pending_close_index) |pi| {
+            self.pending_close_index = null;
+            if (pi < self.blocks.items.len) {
+                try self.closeBlock(&self.blocks.items[pi], out, force_incomplete);
+            }
+        }
+    }
+
+    fn feedLine(self: *AnthropicToResponsesSse, raw: []const u8, out: *std.ArrayList(u8)) !void {
+        if (self.done) return;
+        const l = std.mem.trim(u8, raw, " \r");
+        if (!std.mem.startsWith(u8, l, "data:")) return;
+        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        const parsed = std.json.parseFromSlice(std.json.Value, self.a, data, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const typ = if (parsed.value.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+
+        if (std.mem.eql(u8, typ, "message_start")) {
+            if (parsed.value.object.get("message")) |mv| if (mv == .object) {
+                if (mv.object.get("id")) |v| if (v == .string and v.string.len > 0) {
+                    self.resp_id.clearRetainingCapacity();
+                    try self.resp_id.appendSlice(self.a, v.string);
+                };
+                if (mv.object.get("model")) |v| if (v == .string and v.string.len > 0) {
+                    self.model.clearRetainingCapacity();
+                    try self.model.appendSlice(self.a, v.string);
+                };
+                if (mv.object.get("usage")) |uv| if (uv == .object) {
+                    if (uv.object.get("input_tokens")) |v| if (v == .integer) {
+                        self.input_tokens = v.integer;
+                    };
+                    if (uv.object.get("output_tokens")) |v| if (v == .integer) {
+                        self.output_tokens = v.integer;
+                    };
+                };
+            };
+            try self.ensureCreated(out);
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "content_block_start")) {
+            try self.ensureCreated(out);
+            // Any earlier stopped block finished cleanly before a subsequent block began.
+            try self.flushPendingClose(out, false);
+            const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else @intCast(self.blocks.items.len)) else @intCast(self.blocks.items.len);
+            const cbv = parsed.value.object.get("content_block") orelse return;
+            if (cbv != .object) return;
+            const ctype = if (cbv.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+            const out_idx = self.blocks.items.len;
+            var id_buf: [32]u8 = undefined;
+            if (std.mem.eql(u8, ctype, "text")) {
+                self.last_started_is_tracked = true;
+                try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .text });
+                const blk = &self.blocks.items[out_idx];
+                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{out_idx});
+                {
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.output_item.added\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.output_item.added");
+                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
+                    try rb.fieldKey(self.a, &f, "item");
+                    var mf = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &mf, "id", item_id);
+                    try rb.fieldString(self.a, &mf, "type", "message");
+                    try rb.fieldString(self.a, &mf, "status", "in_progress");
+                    try rb.fieldString(self.a, &mf, "role", "assistant");
+                    try rb.fieldRaw(self.a, &mf, "content", "[]");
+                    try rb.endObject(self.a);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                }
+                {
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.content_part.added\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.content_part.added");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldRaw(self.a, &f, "part", "{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                }
+                if (cbv.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                    try blk.buf.appendSlice(self.a, tv.string);
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.output_text.delta\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.output_text.delta");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldString(self.a, &f, "delta", tv.string);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                };
+            } else if (std.mem.eql(u8, ctype, "tool_use")) {
+                self.last_started_is_tracked = true;
+                try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .tool_use });
+                const blk = &self.blocks.items[out_idx];
+                var fallback_cid: [48]u8 = undefined;
+                const cid = if (cbv.object.get("id")) |v|
+                    (if (v == .string and v.string.len > 0) v.string else try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx}))
+                else
+                    try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx});
+                const fname = if (cbv.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                try blk.call_id.appendSlice(self.a, cid);
+                try blk.name.appendSlice(self.a, fname);
+                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{out_idx});
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.a);
+                try rb.appendRaw(self.a, "event: response.output_item.added\ndata: ");
+                var f = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &f, "type", "response.output_item.added");
+                try rb.fieldInt(self.a, &f, "output_index", out_idx);
+                try rb.fieldKey(self.a, &f, "item");
+                var ff = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &ff, "id", item_id);
+                try rb.fieldString(self.a, &ff, "type", "function_call");
+                try rb.fieldString(self.a, &ff, "status", "in_progress");
+                try rb.fieldString(self.a, &ff, "call_id", blk.call_id.items);
+                try rb.fieldString(self.a, &ff, "name", blk.name.items);
+                try rb.fieldString(self.a, &ff, "arguments", "");
+                try rb.endObject(self.a);
+                try rb.endObject(self.a);
+                try rb.appendRaw(self.a, "\n\n");
+                try out.appendSlice(self.a, rb.bytes());
+            } else {
+                // Non-translated block (e.g. `thinking`) started after any prior tracked block;
+                // truncation in this block must not retroactively mark an earlier item incomplete.
+                self.last_started_is_tracked = false;
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "content_block_delta")) {
+            try self.ensureCreated(out);
+            const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
+            const dv = parsed.value.object.get("delta") orelse return;
+            if (dv != .object) return;
+            const dtype = if (dv.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+            if (std.mem.eql(u8, dtype, "text_delta") or dv.object.get("text") != null) {
+                if (dv.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                    const blk = self.findBlock(anth_idx) orelse blk_new: {
+                        try self.flushPendingClose(out, false);
+                        self.last_started_is_tracked = true;
+                        const out_idx = self.blocks.items.len;
+                        try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .text });
+                        break :blk_new &self.blocks.items[out_idx];
+                    };
+                    try blk.buf.appendSlice(self.a, tv.string);
+                    var id_buf: [32]u8 = undefined;
+                    const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.output_text.delta\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.output_text.delta");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldString(self.a, &f, "delta", tv.string);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                };
+            } else if (std.mem.eql(u8, dtype, "input_json_delta") or dv.object.get("partial_json") != null) {
+                if (dv.object.get("partial_json")) |pv| if (pv == .string and pv.string.len > 0) {
+                    const blk = self.findBlock(anth_idx) orelse return;
+                    if (blk.kind != .tool_use) return;
+                    try blk.buf.appendSlice(self.a, pv.string);
+                    var id_buf: [32]u8 = undefined;
+                    const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.function_call_arguments.delta\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.function_call_arguments.delta");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                    try rb.fieldString(self.a, &f, "delta", pv.string);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                };
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "content_block_stop")) {
+            const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
+            for (self.blocks.items, 0..) |*blk, idx| {
+                if (blk.anth_index == anth_idx) {
+                    if (self.pending_close_index != null and self.pending_close_index.? != idx) {
+                        try self.flushPendingClose(out, false);
+                    }
+                    // Defer emitting `output_item.done` until either the next block starts
+                    // or `message_delta`/`message_stop` supplies `stop_reason`.
+                    self.pending_close_index = idx;
+                    break;
+                }
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "message_delta")) {
+            var saw_stop_reason = false;
+            if (parsed.value.object.get("delta")) |dv| if (dv == .object) {
+                if (dv.object.get("stop_reason")) |sr| if (sr == .string and sr.string.len > 0) {
+                    self.stop_reason.clearRetainingCapacity();
+                    try self.stop_reason.appendSlice(self.a, sr.string);
+                    saw_stop_reason = true;
+                };
+            };
+            if (parsed.value.object.get("usage")) |uv| if (uv == .object) {
+                if (uv.object.get("output_tokens")) |v| if (v == .integer) {
+                    self.output_tokens = v.integer;
+                };
+            };
+            if (saw_stop_reason) {
+                try self.flushPendingClose(out, self.incompleteReason() != null and self.last_started_is_tracked);
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "message_stop")) {
+            try self.finish(out);
+            return;
+        }
+    }
+
+    fn finish(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8)) !void {
+        if (self.done) return;
+        self.done = true;
+        try self.ensureCreated(out);
+        const inc_reason = self.incompleteReason();
+        try self.flushPendingClose(out, inc_reason != null and self.last_started_is_tracked);
+        for (self.blocks.items, 0..) |*blk, idx| {
+            const is_last_tracked = self.last_started_is_tracked and idx + 1 == self.blocks.items.len;
+            try self.closeBlock(blk, out, inc_reason != null and is_last_tracked);
+        }
+        const event_name: []const u8 = if (inc_reason != null) "response.incomplete" else "response.completed";
+        const resp_status: []const u8 = if (inc_reason != null) "incomplete" else "completed";
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: ");
+        try rb.appendRaw(self.a, event_name);
+        try rb.appendRaw(self.a, "\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", event_name);
+        try rb.fieldKey(self.a, &f, "response");
+        var rf = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &rf, "id", self.effectiveRespId());
+        try rb.fieldString(self.a, &rf, "object", "response");
+        try rb.fieldString(self.a, &rf, "status", resp_status);
+        if (inc_reason) |ir| {
+            try rb.fieldKey(self.a, &rf, "incomplete_details");
+            var idf = true;
+            try rb.beginObject(self.a);
+            try rb.fieldString(self.a, &idf, "reason", ir);
+            try rb.endObject(self.a);
+        }
+        if (self.model.items.len > 0) try rb.fieldString(self.a, &rf, "model", self.model.items);
+        try rb.fieldKey(self.a, &rf, "output");
+        try rb.beginArray(self.a);
+        for (self.blocks.items, 0..) |*blk, idx| {
+            if (idx > 0) try rb.appendByte(self.a, ',');
+            const item_status: []const u8 = if (blk.item_incomplete) "incomplete" else "completed";
+            try self.appendItemJson(&rb, blk, item_status);
+        }
+        try rb.endArray(self.a);
+        try rb.fieldKey(self.a, &rf, "usage");
+        var uf = true;
+        try rb.beginObject(self.a);
+        try rb.fieldInt(self.a, &uf, "input_tokens", self.input_tokens);
+        try rb.fieldInt(self.a, &uf, "output_tokens", self.output_tokens);
+        try rb.fieldInt(self.a, &uf, "total_tokens", self.input_tokens + self.output_tokens);
+        try rb.endObject(self.a);
+        try rb.endObject(self.a);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+};
+
+fn relayAnthropicToResponsesStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+    const Relay = struct {
+        a: Allocator,
+        cfd: std.c.fd_t,
+        status: u16 = 0,
+        started: bool = false,
+        failed: bool = false,
+        sse: AnthropicToResponsesSse,
+        pending: std.ArrayList(u8) = .empty,
+        err_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.sse.deinit();
+            self.pending.deinit(self.a);
+            self.err_body.deinit(self.a);
+        }
+        fn onStatus(ctx: *anyopaque, status: u16) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.status = status;
+            if (status == 200 and !self.started) self.start();
+        }
+        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.status != 200) {
+                const room = max_error_body -| self.err_body.items.len;
+                self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
+                return true;
+            }
+            self.pending.appendSlice(self.a, chunk) catch return false;
+            var used: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, self.pending.items, used, '\n')) |nl| {
+                self.line(self.pending.items[used..nl]);
+                used = nl + 1;
+            }
+            if (used > 0) self.pending.replaceRangeAssumeCapacity(0, used, &.{});
+            return !self.failed;
+        }
+        fn start(self: *@This()) void {
+            self.started = true;
+            self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+        }
+        fn finish(self: *@This()) void {
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.finish(&out) catch {
+                self.failed = true;
+                return;
+            };
+            if (out.items.len > 0) self.write(out.items);
+        }
+        fn line(self: *@This(), raw: []const u8) void {
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.feedLine(raw, &out) catch {
+                self.failed = true;
+                return;
+            };
+            if (out.items.len > 0) self.write(out.items);
+        }
+        fn write(self: *@This(), bytes: []const u8) void {
+            if (self.failed) return;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
+            var wbuf: [1024]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            w.interface.writeAll(bytes) catch {
+                self.failed = true;
+                return;
+            };
+            w.interface.flush() catch {
+                self.failed = true;
+            };
+        }
+    };
+    var r: Relay = .{ .a = a, .cfd = cfd, .sse = .{ .a = a } };
+    defer r.deinit();
+    const status = http.fetchStream(a, .{
+        .method = "POST",
+        .url = url,
+        .headers = headers,
+        .body = body,
+        .timeout_ms = stream_timeout_ms,
+        .idle_timeout_ms = upstream_idle_timeout_ms,
+        .cancel = cancel,
+    }, .{ .ctx = &r, .on_chunk = Relay.onChunk, .on_status = Relay.onStatus }) catch {
+        if (!r.started) {
+            http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+            return;
+        }
+        if (r.status == 200) r.finish();
+        return;
+    };
+    if (status != 200) {
+        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", r.err_body.items);
+        return;
+    }
+    if (!r.started) r.start();
+    if (r.pending.items.len > 0) r.line(r.pending.items);
+    r.finish();
+}
+
+/// Translates an Anthropic `/v1/messages` request body into an OpenAI Chat Completions payload
+/// (preserving system prompts, text, tools, tool_use, tool_result, and base64 images).
+pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, anthropic_body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidAnthropicBody;
+    const obj = parsed.value.object;
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var first = true;
+    try rb.beginObject(a);
+    if (obj.get("model")) |m| if (m == .string) try rb.fieldString(a, &first, "model", m.string);
+    if (obj.get("max_tokens")) |mt| if (mt == .integer and mt.integer > 0) try rb.fieldInt(a, &first, "max_tokens", mt.integer);
+    const stream = if (obj.get("stream")) |s| (s == .bool and s.bool) else false;
+    try rb.fieldBool(a, &first, "stream", stream);
+
+    if (obj.get("tools")) |tools_v| if (tools_v == .array and tools_v.array.items.len > 0) {
+        try rb.fieldKey(a, &first, "tools");
+        try rb.beginArray(a);
+        var tf = true;
+        for (tools_v.array.items) |tv| {
+            if (tv != .object) continue;
+            const tname = if (tv.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+            if (tname.len == 0) continue;
+            if (!tf) try rb.appendByte(a, ',') else tf = false;
+            var of = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &of, "type", "function");
+            try rb.fieldKey(a, &of, "function");
+            var ff = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &ff, "name", tname);
+            if (tv.object.get("description")) |dv| if (dv == .string and dv.string.len > 0) {
+                try rb.fieldString(a, &ff, "description", dv.string);
+            };
+            if (tv.object.get("input_schema")) |sv| {
+                const schema_raw = try std.json.Stringify.valueAlloc(a, sv, .{});
+                defer a.free(schema_raw);
+                try rb.fieldRaw(a, &ff, "parameters", schema_raw);
+            }
+            try rb.endObject(a);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+    };
+
+    try rb.fieldKey(a, &first, "messages");
+    try rb.beginArray(a);
+    var mf = true;
+    if (obj.get("system")) |sys| {
+        var sys_txt: std.ArrayList(u8) = .empty;
+        defer sys_txt.deinit(a);
+        switch (sys) {
+            .string => |s| try sys_txt.appendSlice(a, s),
+            .array => |arr| for (arr.items) |blk| if (blk == .object) {
+                if (blk.object.get("text")) |tv| if (tv == .string) {
+                    if (sys_txt.items.len > 0) try sys_txt.append(a, '\n');
+                    try sys_txt.appendSlice(a, tv.string);
+                };
+            },
+            else => {},
+        }
+        if (sys_txt.items.len > 0) {
+            if (!mf) try rb.appendByte(a, ',') else mf = false;
+            var sf = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &sf, "role", "system");
+            try rb.fieldString(a, &sf, "content", sys_txt.items);
+            try rb.endObject(a);
+        }
+    }
+    if (obj.get("messages")) |msgs| if (msgs == .array) {
+        for (msgs.array.items) |msg| {
+            if (msg != .object) continue;
+            const role = if (msg.object.get("role")) |r| (if (r == .string) r.string else "user") else "user";
+            const cv = msg.object.get("content") orelse continue;
+            if (cv == .string) {
+                if (!mf) try rb.appendByte(a, ',') else mf = false;
+                var sf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &sf, "role", role);
+                try rb.fieldString(a, &sf, "content", cv.string);
+                try rb.endObject(a);
+                continue;
+            }
+            if (cv != .array) continue;
+
+            if (std.ascii.eqlIgnoreCase(role, "assistant")) {
+                var content_txt: std.ArrayList(u8) = .empty;
+                defer content_txt.deinit(a);
+                var tool_calls_rb: shared.json_raw.RawBuilder = .{};
+                defer tool_calls_rb.deinit(a);
+                var tc_count: usize = 0;
+                for (cv.array.items) |blk| {
+                    if (blk != .object) continue;
+                    const btype = if (blk.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                    if (std.mem.eql(u8, btype, "tool_use")) {
+                        const tid = if (blk.object.get("id")) |v| (if (v == .string) v.string else "call_kephal") else "call_kephal";
+                        const tname = if (blk.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                        if (tname.len == 0) continue;
+                        const input_raw = if (blk.object.get("input")) |iv| try std.json.Stringify.valueAlloc(a, iv, .{}) else try a.dupe(u8, "{}");
+                        defer a.free(input_raw);
+                        if (tc_count > 0) try tool_calls_rb.appendByte(a, ',');
+                        var tcf = true;
+                        try tool_calls_rb.beginObject(a);
+                        try tool_calls_rb.fieldString(a, &tcf, "id", tid);
+                        try tool_calls_rb.fieldString(a, &tcf, "type", "function");
+                        try tool_calls_rb.fieldKey(a, &tcf, "function");
+                        var fnf = true;
+                        try tool_calls_rb.beginObject(a);
+                        try tool_calls_rb.fieldString(a, &fnf, "name", tname);
+                        try tool_calls_rb.fieldString(a, &fnf, "arguments", input_raw);
+                        try tool_calls_rb.endObject(a);
+                        try tool_calls_rb.endObject(a);
+                        tc_count += 1;
+                    } else if (blk.object.get("text")) |tv| if (tv == .string) {
+                        if (content_txt.items.len > 0) try content_txt.append(a, '\n');
+                        try content_txt.appendSlice(a, tv.string);
+                    };
+                }
+                if (!mf) try rb.appendByte(a, ',') else mf = false;
+                var sf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &sf, "role", "assistant");
+                if (content_txt.items.len > 0 or tc_count == 0) {
+                    try rb.fieldString(a, &sf, "content", content_txt.items);
+                } else {
+                    try rb.fieldRaw(a, &sf, "content", "null");
+                }
+                if (tc_count > 0) {
+                    try rb.fieldKey(a, &sf, "tool_calls");
+                    try rb.beginArray(a);
+                    try rb.appendRaw(a, tool_calls_rb.bytes());
+                    try rb.endArray(a);
+                }
+                try rb.endObject(a);
+            } else {
+                // User message: emit tool_result blocks as OpenAI `role: "tool"` messages,
+                // and collect any remaining text/image blocks into a user message.
+                var user_txt: std.ArrayList(u8) = .empty;
+                defer user_txt.deinit(a);
+                var parts_rb: shared.json_raw.RawBuilder = .{};
+                defer parts_rb.deinit(a);
+                var has_image = false;
+                var part_first = true;
+                for (cv.array.items) |blk| {
+                    if (blk != .object) continue;
+                    const btype = if (blk.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                    if (std.mem.eql(u8, btype, "tool_result")) {
+                        const tid = if (blk.object.get("tool_use_id")) |v| (if (v == .string) v.string else "") else "";
+                        var res_txt: std.ArrayList(u8) = .empty;
+                        defer res_txt.deinit(a);
+                        if (blk.object.get("content")) |rcv| switch (rcv) {
+                            .string => |s| try res_txt.appendSlice(a, s),
+                            .array => |rarr| for (rarr.items) |rb_item| if (rb_item == .object) {
+                                if (rb_item.object.get("text")) |tv| if (tv == .string) {
+                                    if (res_txt.items.len > 0) try res_txt.append(a, '\n');
+                                    try res_txt.appendSlice(a, tv.string);
+                                };
+                            },
+                            else => {},
+                        };
+                        if (!mf) try rb.appendByte(a, ',') else mf = false;
+                        var tf = true;
+                        try rb.beginObject(a);
+                        try rb.fieldString(a, &tf, "role", "tool");
+                        if (tid.len > 0) try rb.fieldString(a, &tf, "tool_call_id", tid);
+                        try rb.fieldString(a, &tf, "content", res_txt.items);
+                        try rb.endObject(a);
+                    } else if (std.mem.eql(u8, btype, "image")) {
+                        if (blk.object.get("source")) |sv| if (sv == .object) {
+                            const stype = if (sv.object.get("type")) |v| (if (v == .string) v.string else "base64") else "base64";
+                            var img_url_owned: ?[]u8 = null;
+                            defer if (img_url_owned) |u| a.free(u);
+                            var img_url: []const u8 = "";
+                            if (std.mem.eql(u8, stype, "base64")) {
+                                const data_str = if (sv.object.get("data")) |v| (if (v == .string) v.string else "") else "";
+                                const media_raw = if (sv.object.get("media_type")) |v| (if (v == .string and v.string.len > 0) v.string else "image/png") else "image/png";
+                                if (data_str.len > 0) {
+                                    img_url_owned = try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ media_raw, data_str });
+                                    img_url = img_url_owned.?;
+                                }
+                            } else if (std.mem.eql(u8, stype, "url")) {
+                                img_url = if (sv.object.get("url")) |v| (if (v == .string) v.string else "") else "";
+                            }
+                            if (img_url.len > 0) {
+                                if (!part_first) try parts_rb.appendByte(a, ',') else part_first = false;
+                                var pf = true;
+                                try parts_rb.beginObject(a);
+                                try parts_rb.fieldString(a, &pf, "type", "image_url");
+                                try parts_rb.fieldKey(a, &pf, "image_url");
+                                var uf = true;
+                                try parts_rb.beginObject(a);
+                                try parts_rb.fieldString(a, &uf, "url", img_url);
+                                try parts_rb.endObject(a);
+                                try parts_rb.endObject(a);
+                                has_image = true;
+                            }
+                        };
+                    } else if (blk.object.get("text")) |tv| if (tv == .string) {
+                        if (user_txt.items.len > 0) try user_txt.append(a, '\n');
+                        try user_txt.appendSlice(a, tv.string);
+                        if (!part_first) try parts_rb.appendByte(a, ',') else part_first = false;
+                        var pf = true;
+                        try parts_rb.beginObject(a);
+                        try parts_rb.fieldString(a, &pf, "type", "text");
+                        try parts_rb.fieldString(a, &pf, "text", tv.string);
+                        try parts_rb.endObject(a);
+                    };
+                }
+                if (has_image) {
+                    if (!mf) try rb.appendByte(a, ',') else mf = false;
+                    var sf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &sf, "role", role);
+                    try rb.fieldKey(a, &sf, "content");
+                    try rb.beginArray(a);
+                    try rb.appendRaw(a, parts_rb.bytes());
+                    try rb.endArray(a);
+                    try rb.endObject(a);
+                } else if (user_txt.items.len > 0) {
+                    if (!mf) try rb.appendByte(a, ',') else mf = false;
+                    var sf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &sf, "role", role);
+                    try rb.fieldString(a, &sf, "content", user_txt.items);
+                    try rb.endObject(a);
+                }
+            }
+        }
+    };
+    try rb.endArray(a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, chat_body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidChatBody;
+    var text: []const u8 = "";
+    var tool_calls: ?[]const std.json.Value = null;
+    if (parsed.value.object.get("choices")) |ch| if (ch == .array and ch.array.items.len > 0 and ch.array.items[0] == .object) {
+        if (ch.array.items[0].object.get("message")) |m| if (m == .object) {
+            if (m.object.get("content")) |c| if (c == .string) {
+                text = c.string;
+            };
+            if (m.object.get("tool_calls")) |tc| if (tc == .array and tc.array.items.len > 0) {
+                tool_calls = tc.array.items;
+            };
+        };
+    };
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.appendRaw(a, "{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[");
+    var cf = true;
+    if (text.len > 0 or tool_calls == null) {
+        cf = false;
+        try rb.appendRaw(a, "{\"type\":\"text\",\"text\":");
+        try rb.appendQuoted(a, text);
+        try rb.appendByte(a, '}');
+    }
+    var has_tools = false;
+    if (tool_calls) |calls| {
+        for (calls) |tc| {
+            if (tc != .object) continue;
+            const tid = if (tc.object.get("id")) |v| (if (v == .string) v.string else "toolu_kephal") else "toolu_kephal";
+            const fn_v = tc.object.get("function") orelse continue;
+            if (fn_v != .object) continue;
+            const fname = if (fn_v.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+            if (fname.len == 0) continue;
+            const args_raw = if (fn_v.object.get("arguments")) |v| (if (v == .string and v.string.len > 0) v.string else "{}") else "{}";
+            if (!cf) try rb.appendByte(a, ',') else cf = false;
+            var bf = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &bf, "type", "tool_use");
+            try rb.fieldString(a, &bf, "id", tid);
+            try rb.fieldString(a, &bf, "name", fname);
+            if (std.json.parseFromSlice(std.json.Value, a, args_raw, .{})) |ap| {
+                ap.deinit();
+                try rb.fieldRaw(a, &bf, "input", args_raw);
+            } else |_| {
+                try rb.fieldRaw(a, &bf, "input", "{}");
+            }
+            try rb.endObject(a);
+            has_tools = true;
+        }
+    }
+    try rb.appendRaw(a, "],\"stop_reason\":");
+    try rb.appendQuoted(a, if (has_tools) "tool_use" else "end_turn");
+    try rb.appendByte(a, '}');
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Stateful translator from OpenAI Chat Completions SSE lines to Anthropic Messages SSE.
+/// Text deltas stream immediately while parallel tool calls are accumulated by OpenAI `index`
+/// so interleaved tool-call argument chunks stay intact and emit as valid sequential Anthropic
+/// `tool_use` content blocks.
+const ChatToAnthropicSse = struct {
+    const ToolSlot = struct {
+        slot: i64,
+        id: std.ArrayList(u8) = .empty,
+        name: std.ArrayList(u8) = .empty,
+        args: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *ToolSlot, a: Allocator) void {
+            self.id.deinit(a);
+            self.name.deinit(a);
+            self.args.deinit(a);
+        }
+    };
+
+    a: Allocator,
+    text_open: bool = false,
+    text_block_idx: usize = 0,
+    next_block_idx: usize = 0,
+    has_tool_use: bool = false,
+    done: bool = false,
+    tool_slots: std.ArrayList(ToolSlot) = .empty,
+
+    fn deinit(self: *ChatToAnthropicSse) void {
+        for (self.tool_slots.items) |*ts| ts.deinit(self.a);
+        self.tool_slots.deinit(self.a);
+    }
+
+    fn closeTextBlock(self: *ChatToAnthropicSse, out: *std.ArrayList(u8)) !void {
+        if (!self.text_open) return;
+        var buf: [128]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.text_block_idx});
+        try out.appendSlice(self.a, msg);
+        self.text_open = false;
+    }
+
+    fn ensureTextBlock(self: *ChatToAnthropicSse, out: *std.ArrayList(u8)) !void {
+        if (self.text_open) return;
+        self.text_block_idx = self.next_block_idx;
+        self.next_block_idx += 1;
+        self.text_open = true;
+        var buf: [192]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n", .{self.text_block_idx});
+        try out.appendSlice(self.a, msg);
+    }
+
+    fn getOrCreateSlot(self: *ChatToAnthropicSse, slot: i64) !*ToolSlot {
+        for (self.tool_slots.items) |*ts| {
+            if (ts.slot == slot) return ts;
+        }
+        try self.tool_slots.append(self.a, .{ .slot = slot });
+        return &self.tool_slots.items[self.tool_slots.items.len - 1];
+    }
+
+    fn feedLine(self: *ChatToAnthropicSse, raw: []const u8, out: *std.ArrayList(u8)) !void {
+        if (self.done) return;
+        const l = std.mem.trim(u8, raw, " \r");
+        if (!std.mem.startsWith(u8, l, "data:")) return;
+        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        if (std.mem.eql(u8, data, "[DONE]")) {
+            try self.finish(out);
+            return;
+        }
+        const parsed = std.json.parseFromSlice(std.json.Value, self.a, data, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const choices = parsed.value.object.get("choices") orelse return;
+        if (choices != .array or choices.array.items.len == 0 or choices.array.items[0] != .object) return;
+        const delta = choices.array.items[0].object.get("delta") orelse return;
+        if (delta != .object) return;
+
+        if (delta.object.get("content")) |tv| if (tv == .string and tv.string.len > 0) {
+            try self.ensureTextBlock(out);
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(self.a);
+            try rb.appendRaw(self.a, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+            var ibuf: [32]u8 = undefined;
+            const idx_s = try std.fmt.bufPrint(&ibuf, "{d}", .{self.text_block_idx});
+            try rb.appendRaw(self.a, idx_s);
+            try rb.appendRaw(self.a, ",\"delta\":{\"type\":\"text_delta\",\"text\":");
+            try rb.appendQuoted(self.a, tv.string);
+            try rb.appendRaw(self.a, "}}\n\n");
+            try out.appendSlice(self.a, rb.bytes());
+        };
+
+        if (delta.object.get("tool_calls")) |tcs| if (tcs == .array) {
+            for (tcs.array.items) |tc| {
+                if (tc != .object) continue;
+                try self.closeTextBlock(out);
+                const slot: i64 = if (tc.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
+                const ts = try self.getOrCreateSlot(slot);
+                self.has_tool_use = true;
+                if (tc.object.get("id")) |v| if (v == .string and v.string.len > 0 and ts.id.items.len == 0) {
+                    try ts.id.appendSlice(self.a, v.string);
+                };
+                if (tc.object.get("function")) |fv| if (fv == .object) {
+                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0 and ts.name.items.len == 0) {
+                        try ts.name.appendSlice(self.a, nv.string);
+                    };
+                    if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
+                        try ts.args.appendSlice(self.a, av.string);
+                    };
+                };
+            }
+        };
+    }
+
+    fn finish(self: *ChatToAnthropicSse, out: *std.ArrayList(u8)) !void {
+        if (self.done) return;
+        self.done = true;
+        try self.closeTextBlock(out);
+        for (self.tool_slots.items) |ts| {
+            const blk_idx = self.next_block_idx;
+            self.next_block_idx += 1;
+            var fallback_id_buf: [48]u8 = undefined;
+            const tid = if (ts.id.items.len > 0)
+                ts.id.items
+            else
+                try std.fmt.bufPrint(&fallback_id_buf, "toolu_kephal_{d}", .{blk_idx});
+            var ibuf: [32]u8 = undefined;
+            const idx_s = try std.fmt.bufPrint(&ibuf, "{d}", .{blk_idx});
+            {
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.a);
+                try rb.appendRaw(self.a, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+                try rb.appendRaw(self.a, idx_s);
+                try rb.appendRaw(self.a, ",\"content_block\":{\"type\":\"tool_use\",\"id\":");
+                try rb.appendQuoted(self.a, tid);
+                try rb.appendRaw(self.a, ",\"name\":");
+                try rb.appendQuoted(self.a, ts.name.items);
+                try rb.appendRaw(self.a, ",\"input\":{}}}\n\n");
+                try out.appendSlice(self.a, rb.bytes());
+            }
+            if (ts.args.items.len > 0) {
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.a);
+                try rb.appendRaw(self.a, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                try rb.appendRaw(self.a, idx_s);
+                try rb.appendRaw(self.a, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":");
+                try rb.appendQuoted(self.a, ts.args.items);
+                try rb.appendRaw(self.a, "}}\n\n");
+                try out.appendSlice(self.a, rb.bytes());
+            }
+            var sbuf: [128]u8 = undefined;
+            const stop_msg = try std.fmt.bufPrint(&sbuf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{blk_idx});
+            try out.appendSlice(self.a, stop_msg);
+        }
+        const stop_reason = if (self.has_tool_use) "tool_use" else "end_turn";
+        var buf: [256]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":0}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{stop_reason});
+        try out.appendSlice(self.a, msg);
+    }
+};
+
+fn relayChatToAnthropicStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+    const Relay = struct {
+        a: Allocator,
+        cfd: std.c.fd_t,
+        status: u16 = 0,
+        started: bool = false,
+        failed: bool = false,
+        sse: ChatToAnthropicSse,
+        pending: std.ArrayList(u8) = .empty,
+        err_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.sse.deinit();
+            self.pending.deinit(self.a);
+            self.err_body.deinit(self.a);
+        }
+        fn onStatus(ctx: *anyopaque, status: u16) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.status = status;
+            if (status == 200 and !self.started) self.start();
+        }
+        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.status != 200) {
+                const room = max_error_body -| self.err_body.items.len;
+                self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
+                return true;
+            }
+            self.pending.appendSlice(self.a, chunk) catch return false;
+            var used: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, self.pending.items, used, '\n')) |nl| {
+                self.line(self.pending.items[used..nl]);
+                used = nl + 1;
+            }
+            if (used > 0) self.pending.replaceRangeAssumeCapacity(0, used, &.{});
+            return !self.failed;
+        }
+        fn start(self: *@This()) void {
+            self.started = true;
+            self.write(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" ++
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
+            );
+        }
+        fn finish(self: *@This()) void {
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.finish(&out) catch {
+                self.failed = true;
+                return;
+            };
+            if (out.items.len > 0) self.write(out.items);
+        }
+        fn line(self: *@This(), raw: []const u8) void {
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.feedLine(raw, &out) catch {
+                self.failed = true;
+                return;
+            };
+            if (out.items.len > 0) self.write(out.items);
+        }
+        fn write(self: *@This(), bytes: []const u8) void {
+            if (self.failed) return;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
+            var wbuf: [1024]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            w.interface.writeAll(bytes) catch {
+                self.failed = true;
+                return;
+            };
+            w.interface.flush() catch {
+                self.failed = true;
+            };
+        }
+    };
+    var r: Relay = .{ .a = a, .cfd = cfd, .sse = .{ .a = a } };
+    defer r.deinit();
+    const status = http.fetchStream(a, .{
+        .method = "POST",
+        .url = url,
+        .headers = headers,
+        .body = body,
+        .timeout_ms = stream_timeout_ms,
+        .idle_timeout_ms = upstream_idle_timeout_ms,
+        .cancel = cancel,
+    }, .{ .ctx = &r, .on_chunk = Relay.onChunk, .on_status = Relay.onStatus }) catch {
+        if (!r.started) {
+            http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+            return;
+        }
+        if (r.status == 200) r.finish();
+        return;
+    };
+    if (status != 200) {
+        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", r.err_body.items);
+        return;
+    }
+    if (!r.started) r.start();
+    if (r.pending.items.len > 0) r.line(r.pending.items);
+    r.finish();
+}
+
 // -- Shared proxy for custom providers ---------------------------------------
 // One proxy serves the whole daemon. It starts on the first Codex turn that
 // uses a custom Chat Completions provider. `stopSharedProxy` ends it at
@@ -439,12 +2471,7 @@ fn jsonEnabled(obj: std.json.ObjectMap) bool {
 }
 
 fn supportsCodexAgent(obj: std.json.ObjectMap) bool {
-    const av = obj.get("agents") orelse return true;
-    if (av != .array or av.array.items.len == 0) return true;
-    for (av.array.items) |it| {
-        if (it == .string and std.ascii.eqlIgnoreCase(std.mem.trim(u8, it.string, " \t\r\n"), "codex")) return true;
-    }
-    return false;
+    return supportsAgent(obj, "codex");
 }
 
 fn safeProviderKey(id: []const u8) bool {
@@ -558,8 +2585,11 @@ pub fn codexRouteAlloc(
         if (!safeProviderKey(pid)) continue;
         const is_responses = std.mem.eql(u8, api, "openai-responses");
         const is_completions = std.mem.eql(u8, api, "openai-completions");
-        const is_multi = std.mem.eql(u8, api, "multi") or std.mem.eql(u8, api, "magpie");
-        if (!is_responses and !is_completions and !is_multi) continue;
+        const is_magpie = catalog.isMagpieProvider(pid, api);
+        const is_multi = std.mem.eql(u8, api, "multi") or is_magpie;
+        const is_anthropic = std.mem.eql(u8, api, "anthropic-messages") or std.mem.eql(u8, api, "anthropic");
+        const is_google = std.mem.eql(u8, api, "google-generative-ai") or std.mem.eql(u8, api, "google");
+        if (!is_responses and !is_completions and !is_multi and !is_anthropic and !is_google) continue;
 
         const models = item.object.get("models") orelse continue;
         if (models != .array) continue;
@@ -586,7 +2616,7 @@ pub fn codexRouteAlloc(
 
         const resp_proto_url = std.mem.trimEnd(u8, protocolUrl(item.object, "openai-responses"), "/");
         const chat_proto_url = std.mem.trimEnd(u8, protocolUrl(item.object, "openai-completions"), "/");
-        const use_direct_responses = is_responses or (is_multi and (resp_proto_url.len > 0 or modelPrefersResponses(m_obj)));
+        const use_direct_responses = is_responses or (is_multi and (resp_proto_url.len > 0 or is_magpie or modelPrefersResponses(m_obj)));
 
         // Resolve API credential (OAuth for OpenCode Go or API key / $ENV ref).
         const adapter = detectQuotaAdapter(pid, if (base_url.len > 0) base_url else resp_proto_url);
@@ -631,6 +2661,10 @@ pub fn codexRouteAlloc(
             else if (base_url.len > 0) blk: {
                 if (is_multi and std.mem.eql(u8, adapter, "opencode-go") and !std.ascii.endsWithIgnoreCase(base_url, "/v1")) {
                     target_owned = try std.fmt.allocPrint(a, "{s}/openai/v1", .{base_url});
+                    break :blk target_owned.?;
+                }
+                if (is_magpie and !std.ascii.endsWithIgnoreCase(base_url, "/v1")) {
+                    target_owned = try std.fmt.allocPrint(a, "{s}/v1", .{base_url});
                     break :blk target_owned.?;
                 }
                 break :blk base_url;
@@ -702,10 +2736,19 @@ pub fn codexRouteAlloc(
             return .{ .args = args_slice, .env_vars = env_slice, .upstream_model = up_model, .fingerprint = fp };
         }
 
-        // Chat Completions bridge via local loopback proxy.
+        // Bridge non-Responses protocols (Chat Completions, Google OpenAI-compat, or Anthropic Messages)
+        // via local loopback proxy so Codex can serve any third-party custom provider.
         var chat_owned: ?[]u8 = null;
         defer if (chat_owned) |t| a.free(t);
-        const chat_url: []const u8 = if (chat_proto_url.len > 0)
+        const upstream_url: []const u8 = if (is_anthropic) blk: {
+            if (base_url.len == 0) continue;
+            break :blk base_url;
+        } else if (is_google) blk: {
+            if (base_url.len == 0) continue;
+            if (std.ascii.endsWithIgnoreCase(base_url, "/openai")) break :blk base_url;
+            chat_owned = try std.fmt.allocPrint(a, "{s}/openai", .{base_url});
+            break :blk chat_owned.?;
+        } else if (chat_proto_url.len > 0)
             chat_proto_url
         else if (base_url.len > 0) blk: {
             if (is_multi and std.mem.eql(u8, adapter, "opencode-go") and !std.ascii.endsWithIgnoreCase(base_url, "/v1")) {
@@ -716,16 +2759,17 @@ pub fn codexRouteAlloc(
         } else continue;
 
         const proxy = try sharedProxy(data_dir);
-        try proxy.registerProvider(pid, chat_url, resolved_key);
+        try proxy.registerProvider(pid, upstream_url, resolved_key);
         const base = try proxy.baseUrlAlloc(a);
         defer a.free(base);
+        const proxy_route = if (is_anthropic) "codex-anthropic" else "codex-chat";
 
         const q_name = try tomlQuoteAlloc(a, display_name);
         defer a.free(q_name);
         const values = [_][]u8{
             try std.fmt.allocPrint(a, "model_provider=\"kephal-{s}\"", .{pid}),
             try std.fmt.allocPrint(a, "model_providers.kephal-{s}.name={s}", .{ pid, q_name }),
-            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.base_url=\"{s}/_kephal/codex-chat/{s}\"", .{ pid, base, pid }),
+            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.base_url=\"{s}/_kephal/{s}/{s}\"", .{ pid, base, proxy_route, pid }),
             try std.fmt.allocPrint(a, "model_providers.kephal-{s}.wire_api=\"responses\"", .{pid}),
             try std.fmt.allocPrint(a, "model_providers.kephal-{s}.http_headers={{ \"{s}\" = \"{s}\" }}", .{ pid, proxy_token_header, @as([]const u8, &proxy.token) }),
         };
@@ -737,6 +2781,493 @@ pub fn codexRouteAlloc(
         const args_slice = try args.toOwnedSlice(a);
         const fp = computeRouteFingerprint(args_slice, &.{}, up_model);
         return .{ .args = args_slice, .upstream_model = up_model, .fingerprint = fp };
+    }
+    return null;
+}
+
+/// Environment overrides that route one Claude Code turn to a custom model provider
+/// (native Anthropic/Magpie/OpenCode Go `/anthropic` or loopback OpenAI Chat bridge).
+pub const ClaudeRoute = struct {
+    env_vars: []const EnvPair = &.{},
+    strip_env: []const []const u8 = &.{},
+    upstream_model: []const u8,
+    fingerprint: u64 = 0,
+
+    pub fn deinit(self: ClaudeRoute, a: Allocator) void {
+        for (self.env_vars) |ev| {
+            a.free(ev.key);
+            a.free(ev.value);
+        }
+        if (self.env_vars.len > 0) a.free(self.env_vars);
+        a.free(self.upstream_model);
+    }
+};
+
+const claude_cloud_strip_env = [_][]const u8{
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+};
+
+fn isOfficialAnthropicBase(raw: []const u8) bool {
+    const u = std.mem.trimEnd(u8, std.mem.trim(u8, raw, " \t\r\n"), "/");
+    return std.ascii.eqlIgnoreCase(u, "https://api.anthropic.com") or std.ascii.eqlIgnoreCase(u, "https://api.anthropic.com/v1");
+}
+
+pub fn claudeRouteAlloc(
+    a: Allocator,
+    data_dir: []const u8,
+    settings_json: []const u8,
+    model: []const u8,
+    child_env: ?*const std.process.Environ.Map,
+) !?ClaudeRoute {
+    if (model.len == 0) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, std.mem.trim(u8, settings_json, " \t\r\n"), .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const root_obj = if (parsed.value.object.get("settings")) |sv| (if (sv == .object) sv.object else parsed.value.object) else parsed.value.object;
+    const mp_v = root_obj.get("model_providers") orelse return null;
+    if (mp_v != .array) return null;
+
+    var fallback_env: ?std.process.Environ.Map = null;
+    defer if (fallback_env) |*fe| fe.deinit();
+    const env_ptr: *const std.process.Environ.Map = if (child_env) |ce| ce else blk: {
+        fallback_env = (std.process.Environ{
+            .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+        }).createMap(a) catch std.process.Environ.Map.init(a);
+        break :blk &fallback_env.?;
+    };
+
+    for (mp_v.array.items) |item| {
+        if (item != .object or !jsonEnabled(item.object) or !supportsAgent(item.object, "claude")) continue;
+        const pid = qJsonStr(item.object, "id");
+        if (!safeProviderKey(pid)) continue;
+        const api_raw = qJsonStr(item.object, "api");
+        const api = if (api_raw.len == 0) "openai-responses" else api_raw;
+        const base_url = std.mem.trimEnd(u8, qJsonStr(item.object, "base_url"), "/");
+        const models = item.object.get("models") orelse continue;
+        if (models != .array) continue;
+
+        var matched_id: []const u8 = "";
+        for (models.array.items) |m| {
+            if (m != .object or !jsonEnabled(m.object) or !supportsAgent(m.object, "claude")) continue;
+            const mid = qJsonStr(m.object, "id");
+            if (mid.len == 0) continue;
+            if (std.mem.eql(u8, mid, model)) {
+                matched_id = mid;
+                break;
+            }
+            if (model.len > pid.len + 1 and std.mem.startsWith(u8, model, pid) and model[pid.len] == '/' and std.mem.eql(u8, model[pid.len + 1 ..], mid)) {
+                matched_id = mid;
+                break;
+            }
+        }
+        if (matched_id.len == 0) continue;
+
+        const anth_proto_url = std.mem.trimEnd(u8, protocolUrl(item.object, "anthropic-messages"), "/");
+        const adapter = detectQuotaAdapter(pid, if (base_url.len > 0) base_url else anth_proto_url);
+        const is_oauth = std.ascii.eqlIgnoreCase(qJsonStr(item.object, "auth_mode"), "oauth");
+        var resolved_key: []u8 = &.{};
+        defer if (resolved_key.len > 0) a.free(resolved_key);
+        var oauth_org: []u8 = &.{};
+        defer if (oauth_org.len > 0) a.free(oauth_org);
+        if (is_oauth and std.mem.eql(u8, adapter, "opencode-go")) {
+            if (loadOpenCodeOAuthTokenAlloc(a, data_dir, pid)) |tok_val| {
+                var tok = tok_val;
+                defer tok.deinit(a);
+                if (!tok.needs_auth and tok.access.len > 0) resolved_key = try a.dupe(u8, tok.access);
+                if (tok.org_id.len > 0) oauth_org = try a.dupe(u8, tok.org_id);
+            }
+        }
+        if (resolved_key.len == 0) {
+            resolved_key = try resolveApiKeyRefAlloc(a, qJsonStr(item.object, "api_key"), env_ptr);
+        }
+
+        const is_anthropic = std.mem.eql(u8, api, "anthropic-messages") or std.mem.eql(u8, api, "anthropic");
+        const is_magpie = catalog.isMagpieProvider(pid, api);
+        const is_multi = std.mem.eql(u8, api, "multi");
+        const is_google = std.mem.eql(u8, api, "google-generative-ai") or std.mem.eql(u8, api, "google");
+        var derived_anth: ?[]u8 = null;
+        defer if (derived_anth) |d| a.free(d);
+        if (is_multi and anth_proto_url.len == 0 and base_url.len > 0) {
+            if (std.mem.eql(u8, adapter, "opencode-go")) {
+                derived_anth = try std.fmt.allocPrint(a, "{s}/anthropic", .{base_url});
+            } else if (std.ascii.findIgnoreCase(base_url, "api.deepseek.com") != null) {
+                derived_anth = try a.dupe(u8, "https://api.deepseek.com/anthropic");
+            } else if (std.ascii.findIgnoreCase(base_url, "openrouter.ai") != null) {
+                derived_anth = try a.dupe(u8, "https://openrouter.ai/api");
+            } else if (std.ascii.findIgnoreCase(base_url, "open.bigmodel.cn") != null) {
+                derived_anth = try a.dupe(u8, "https://open.bigmodel.cn/api/anthropic");
+            } else if (std.ascii.findIgnoreCase(base_url, "api.z.ai") != null) {
+                derived_anth = try a.dupe(u8, "https://api.z.ai/api/anthropic");
+            } else if (std.ascii.findIgnoreCase(base_url, "api.minimaxi.com") != null) {
+                derived_anth = try a.dupe(u8, "https://api.minimaxi.com/anthropic");
+            } else if (std.ascii.findIgnoreCase(base_url, "api.minimax.io") != null) {
+                derived_anth = try a.dupe(u8, "https://api.minimax.io/anthropic");
+            } else if (std.ascii.findIgnoreCase(base_url, "api.kimi.com/coding") != null) {
+                derived_anth = try a.dupe(u8, "https://api.kimi.com/coding");
+            } else if (std.ascii.findIgnoreCase(base_url, "api.siliconflow.cn") != null) {
+                derived_anth = try a.dupe(u8, "https://api.siliconflow.cn");
+            } else if (std.ascii.findIgnoreCase(base_url, "dashscope.aliyuncs.com") != null) {
+                derived_anth = try a.dupe(u8, "https://dashscope.aliyuncs.com/apps/anthropic");
+            }
+        }
+        const direct_anthropic = is_anthropic or is_magpie or (is_multi and (anth_proto_url.len > 0 or derived_anth != null));
+
+        var env_vars: std.ArrayList(EnvPair) = .empty;
+        errdefer {
+            for (env_vars.items) |ev| {
+                a.free(ev.key);
+                a.free(ev.value);
+            }
+            env_vars.deinit(a);
+        }
+
+        if (direct_anthropic) {
+            const target_url: []const u8 = if (anth_proto_url.len > 0)
+                anth_proto_url
+            else if (derived_anth) |da|
+                da
+            else if (base_url.len > 0)
+                base_url
+            else
+                continue;
+
+            try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_BASE_URL"), .value = try a.dupe(u8, target_url) });
+            const key_val: []const u8 = if (resolved_key.len > 0) resolved_key else if (is_magpie) "magpie-claude" else "";
+            if (key_val.len > 0) {
+                const env_name = if (isOfficialAnthropicBase(target_url)) "ANTHROPIC_API_KEY" else "ANTHROPIC_AUTH_TOKEN";
+                try env_vars.append(a, .{ .key = try a.dupe(u8, env_name), .value = try a.dupe(u8, key_val) });
+            }
+            var hdrs: std.ArrayList(u8) = .empty;
+            defer hdrs.deinit(a);
+            if (item.object.get("headers")) |hv| if (hv == .object) {
+                var hit = hv.object.iterator();
+                while (hit.next()) |kv| {
+                    if (kv.value_ptr.* != .string) continue;
+                    const hk = std.mem.trim(u8, kv.key_ptr.*, " \t\r\n");
+                    const hv_str = std.mem.trim(u8, kv.value_ptr.string, " \t\r\n");
+                    if (hk.len == 0 or hv_str.len == 0) continue;
+                    if (hdrs.items.len > 0) try hdrs.append(a, '\n');
+                    try hdrs.print(a, "{s}: {s}", .{ hk, hv_str });
+                }
+            };
+            if (oauth_org.len > 0) {
+                if (hdrs.items.len > 0) try hdrs.append(a, '\n');
+                try hdrs.print(a, "x-opencode-org-id: {s}", .{oauth_org});
+            }
+            if (hdrs.items.len > 0) {
+                try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_CUSTOM_HEADERS"), .value = try a.dupe(u8, hdrs.items) });
+            }
+        } else {
+            // Bridge OpenAI-compatible or Google OpenAI-compat custom providers to Claude Code via loopback proxy.
+            if (base_url.len == 0) continue;
+            var bridge_owned: ?[]u8 = null;
+            defer if (bridge_owned) |b| a.free(b);
+            const bridge_url: []const u8 = if (is_google and !std.ascii.endsWithIgnoreCase(base_url, "/openai")) blk: {
+                bridge_owned = try std.fmt.allocPrint(a, "{s}/openai", .{base_url});
+                break :blk bridge_owned.?;
+            } else base_url;
+            const proxy = try sharedProxy(data_dir);
+            try proxy.registerProvider(pid, bridge_url, resolved_key);
+            const base = try proxy.baseUrlAlloc(a);
+            defer a.free(base);
+            try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_BASE_URL"), .value = try std.fmt.allocPrint(a, "{s}/_kephal/anthropic-openai/{s}", .{ base, pid }) });
+            try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_AUTH_TOKEN"), .value = try a.dupe(u8, &proxy.token) });
+        }
+
+        const up_model = try a.dupe(u8, matched_id);
+        const env_slice = try env_vars.toOwnedSlice(a);
+        const fp = computeRouteFingerprint(&.{}, env_slice, up_model);
+        return .{
+            .env_vars = env_slice,
+            .strip_env = &claude_cloud_strip_env,
+            .upstream_model = up_model,
+            .fingerprint = fp,
+        };
+    }
+    return null;
+}
+
+/// Isolated ephemeral Pi agent dir + `--provider`/`--model` selection for either
+/// a third-party custom provider or shared Codex OAuth (`bridge_codex_to_pi`).
+pub const PiRoute = struct {
+    agent_dir: []u8,
+    provider_id: []u8,
+    upstream_model: []u8,
+    fingerprint: u64 = 0,
+
+    pub fn deinit(self: PiRoute, a: Allocator) void {
+        a.free(self.agent_dir);
+        a.free(self.provider_id);
+        a.free(self.upstream_model);
+    }
+};
+
+fn stageIsolatedPiDirAlloc(
+    a: Allocator,
+    data_dir: []const u8,
+    child_env: ?*const std.process.Environ.Map,
+    slug: []const u8,
+    models_json: []const u8,
+) ![]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "pi", "routed", slug });
+    errdefer a.free(dir);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    // Copy host ~/.pi/agent/auth.json read-only into isolated dir (0-invasive to host files!).
+    const home: []const u8 = if (child_env) |ce|
+        (ce.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse ce.get("HOME") orelse "")
+    else if (std.c.getenv(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME")) |p|
+        std.mem.span(p)
+    else
+        "";
+    if (home.len > 0) {
+        if (std.fs.path.join(a, &.{ home, ".pi", "agent", "auth.json" })) |src_auth| {
+            defer a.free(src_auth);
+            if (std.Io.Dir.cwd().readFileAlloc(io, src_auth, a, .limited(256 * 1024))) |bytes| {
+                defer a.free(bytes);
+                if (std.fs.path.join(a, &.{ dir, "auth.json" })) |dst_auth| {
+                    defer a.free(dst_auth);
+                    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst_auth, .data = bytes }) catch {};
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+    }
+    const models_path = try std.fs.path.join(a, &.{ dir, "models.json" });
+    defer a.free(models_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = models_path, .data = models_json });
+    return dir;
+}
+
+pub fn piRouteAlloc(
+    a: Allocator,
+    data_dir: []const u8,
+    settings_json: []const u8,
+    model: []const u8,
+    child_env: ?*const std.process.Environ.Map,
+) !?PiRoute {
+    if (model.len == 0 or data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return null;
+
+    var fallback_env: ?std.process.Environ.Map = null;
+    defer if (fallback_env) |*fe| fe.deinit();
+    const env_ptr: *const std.process.Environ.Map = if (child_env) |ce| ce else blk: {
+        fallback_env = (std.process.Environ{
+            .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+        }).createMap(a) catch std.process.Environ.Map.init(a);
+        break :blk &fallback_env.?;
+    };
+
+    // 1. Third-party custom providers supporting `pi`.
+    if (std.json.parseFromSlice(std.json.Value, a, std.mem.trim(u8, settings_json, " \t\r\n"), .{})) |parsed_val| {
+        var parsed = parsed_val;
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            const root_obj = if (parsed.value.object.get("settings")) |sv| (if (sv == .object) sv.object else parsed.value.object) else parsed.value.object;
+            if (root_obj.get("model_providers")) |mp_v| if (mp_v == .array) {
+                for (mp_v.array.items) |item| {
+                    if (item != .object or !jsonEnabled(item.object) or !supportsAgent(item.object, "pi")) continue;
+                    const pid = qJsonStr(item.object, "id");
+                    if (!safeProviderKey(pid)) continue;
+                    const api_raw = qJsonStr(item.object, "api");
+                    const api = if (api_raw.len == 0) "openai-completions" else api_raw;
+                    const base_url = std.mem.trimEnd(u8, qJsonStr(item.object, "base_url"), "/");
+                    const models = item.object.get("models") orelse continue;
+                    if (models != .array) continue;
+
+                    var matched_obj: ?std.json.ObjectMap = null;
+                    var matched_id: []const u8 = "";
+                    for (models.array.items) |m| {
+                        if (m != .object or !jsonEnabled(m.object) or !supportsAgent(m.object, "pi")) continue;
+                        const mid = qJsonStr(m.object, "id");
+                        if (mid.len == 0) continue;
+                        if (std.mem.eql(u8, mid, model)) {
+                            matched_obj = m.object;
+                            matched_id = mid;
+                            break;
+                        }
+                        if (model.len > pid.len + 1 and std.mem.startsWith(u8, model, pid) and model[pid.len] == '/' and std.mem.eql(u8, model[pid.len + 1 ..], mid)) {
+                            matched_obj = m.object;
+                            matched_id = mid;
+                            break;
+                        }
+                    }
+                    const m_obj = matched_obj orelse continue;
+
+                    const adapter = detectQuotaAdapter(pid, base_url);
+                    const is_oauth = std.ascii.eqlIgnoreCase(qJsonStr(item.object, "auth_mode"), "oauth");
+                    var resolved_key: []u8 = &.{};
+                    defer if (resolved_key.len > 0) a.free(resolved_key);
+                    var oauth_org: []u8 = &.{};
+                    defer if (oauth_org.len > 0) a.free(oauth_org);
+                    if (is_oauth and std.mem.eql(u8, adapter, "opencode-go")) {
+                        if (loadOpenCodeOAuthTokenAlloc(a, data_dir, pid)) |tok_val| {
+                            var tok = tok_val;
+                            defer tok.deinit(a);
+                            if (!tok.needs_auth and tok.access.len > 0) resolved_key = try a.dupe(u8, tok.access);
+                            if (tok.org_id.len > 0) oauth_org = try a.dupe(u8, tok.org_id);
+                        }
+                    }
+                    if (resolved_key.len == 0) {
+                        resolved_key = try resolveApiKeyRefAlloc(a, qJsonStr(item.object, "api_key"), env_ptr);
+                    }
+
+                    const is_magpie = catalog.isMagpieProvider(pid, api);
+                    const is_multi = std.mem.eql(u8, api, "multi") or is_magpie;
+                    var url_owned: ?[]u8 = null;
+                    defer if (url_owned) |u| a.free(u);
+                    var pi_api: []const u8 = "openai-completions";
+                    const target_url: []const u8 = if (std.mem.eql(u8, api, "anthropic-messages")) blk: {
+                        pi_api = "anthropic-messages";
+                        break :blk base_url;
+                    } else if (std.mem.eql(u8, api, "google-generative-ai") or std.mem.eql(u8, api, "google")) blk: {
+                        pi_api = "google-generative-ai";
+                        break :blk base_url;
+                    } else if (std.mem.eql(u8, api, "openai-responses")) blk: {
+                        pi_api = "openai-responses";
+                        break :blk base_url;
+                    } else if (is_multi) blk: {
+                        const resp_url = std.mem.trimEnd(u8, protocolUrl(item.object, "openai-responses"), "/");
+                        const chat_url = std.mem.trimEnd(u8, protocolUrl(item.object, "openai-completions"), "/");
+                        const anth_url = std.mem.trimEnd(u8, protocolUrl(item.object, "anthropic-messages"), "/");
+                        if (modelPrefersResponses(m_obj)) {
+                            pi_api = "openai-responses";
+                            if (resp_url.len > 0) break :blk resp_url;
+                            if (std.mem.eql(u8, adapter, "opencode-go") and base_url.len > 0) {
+                                url_owned = try std.fmt.allocPrint(a, "{s}/openai/v1", .{base_url});
+                                break :blk url_owned.?;
+                            }
+                            if (is_magpie and base_url.len > 0 and !std.ascii.endsWithIgnoreCase(base_url, "/v1")) {
+                                url_owned = try std.fmt.allocPrint(a, "{s}/v1", .{base_url});
+                                break :blk url_owned.?;
+                            }
+                            break :blk base_url;
+                        }
+                        if (chat_url.len > 0) {
+                            pi_api = "openai-completions";
+                            break :blk chat_url;
+                        }
+                        if (std.mem.eql(u8, adapter, "opencode-go") and base_url.len > 0) {
+                            pi_api = "openai-completions";
+                            url_owned = try std.fmt.allocPrint(a, "{s}/openai/v1", .{base_url});
+                            break :blk url_owned.?;
+                        }
+                        if (anth_url.len > 0) {
+                            pi_api = "anthropic-messages";
+                            break :blk anth_url;
+                        }
+                        if (is_magpie) {
+                            pi_api = "openai-responses";
+                            if (base_url.len > 0 and !std.ascii.endsWithIgnoreCase(base_url, "/v1")) {
+                                url_owned = try std.fmt.allocPrint(a, "{s}/v1", .{base_url});
+                                break :blk url_owned.?;
+                            }
+                            break :blk base_url;
+                        }
+                        pi_api = "openai-completions";
+                        break :blk base_url;
+                    } else base_url;
+                    if (target_url.len == 0) continue;
+
+                    const pi_prov_id = try std.fmt.allocPrint(a, "kephal-{s}", .{pid});
+                    errdefer a.free(pi_prov_id);
+                    const ctx_win = if (qJsonInt(m_obj.get("context_window") orelse .null)) |v| (if (v > 0) v else @as(i64, 128_000)) else 128_000;
+                    const max_tok = if (qJsonInt(m_obj.get("max_tokens") orelse .null)) |v| (if (v > 0) v else @as(i64, 16_384)) else 16_384;
+                    const reasoning = if (m_obj.get("reasoning")) |rv| (rv == .bool and rv.bool) else false;
+                    const vision = if (m_obj.get("input_images")) |vv| (vv == .bool and vv.bool) else false;
+                    const key_out = if (resolved_key.len > 0) resolved_key else "kephal-local";
+
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(a);
+                    var tf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldKey(a, &tf, "providers");
+                    var pf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldKey(a, &pf, pi_prov_id);
+                    var of = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &of, "baseUrl", target_url);
+                    try rb.fieldString(a, &of, "api", pi_api);
+                    try rb.fieldString(a, &of, "apiKey", key_out);
+                    if (oauth_org.len > 0 or (item.object.get("headers") != null and item.object.get("headers").? == .object)) {
+                        try rb.fieldKey(a, &of, "headers");
+                        var hf = true;
+                        try rb.beginObject(a);
+                        if (item.object.get("headers")) |hv| if (hv == .object) {
+                            var hit = hv.object.iterator();
+                            while (hit.next()) |kv| {
+                                if (kv.value_ptr.* != .string) continue;
+                                const hk = std.mem.trim(u8, kv.key_ptr.*, " \t\r\n");
+                                const hv_s = std.mem.trim(u8, kv.value_ptr.string, " \t\r\n");
+                                if (hk.len > 0 and hv_s.len > 0) try rb.fieldString(a, &hf, hk, hv_s);
+                            }
+                        };
+                        if (oauth_org.len > 0) try rb.fieldString(a, &hf, "x-opencode-org-id", oauth_org);
+                        try rb.endObject(a);
+                    }
+                    try rb.fieldKey(a, &of, "models");
+                    try rb.beginArray(a);
+                    var mf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &mf, "id", matched_id);
+                    try rb.fieldString(a, &mf, "name", if (qJsonStr(m_obj, "name").len > 0) qJsonStr(m_obj, "name") else matched_id);
+                    try rb.fieldBool(a, &mf, "reasoning", reasoning);
+                    try rb.fieldKey(a, &mf, "input");
+                    try rb.appendRaw(a, if (vision) "[\"text\",\"image\"]" else "[\"text\"]");
+                    try rb.fieldInt(a, &mf, "contextWindow", ctx_win);
+                    try rb.fieldInt(a, &mf, "maxTokens", max_tok);
+                    try rb.endObject(a);
+                    try rb.endArray(a);
+                    try rb.endObject(a);
+                    try rb.endObject(a);
+                    try rb.endObject(a);
+
+                    const fp = std.hash.Wyhash.hash(0x9191c0de, rb.bytes());
+                    const slug = try std.fmt.allocPrint(a, "{s}-{x}", .{ pid, fp });
+                    defer a.free(slug);
+                    const agent_dir = try stageIsolatedPiDirAlloc(a, data_dir, env_ptr, slug, rb.bytes());
+                    return .{
+                        .agent_dir = agent_dir,
+                        .provider_id = pi_prov_id,
+                        .upstream_model = try a.dupe(u8, matched_id),
+                        .fingerprint = fp,
+                    };
+                }
+            };
+        }
+    } else |_| {}
+
+    // 2. Shared Codex OAuth bridge (ONLY Codex OAuth is allowed to be shared with other agents).
+    if (codexOAuthModelId(model)) |codex_mid| {
+        if (try codexOAuthProxyEndpointAlloc(a, data_dir, settings_json, env_ptr)) |ep| {
+            defer ep.deinit(a);
+            const pi_prov_id = try a.dupe(u8, "kephal-codex-oauth");
+            errdefer a.free(pi_prov_id);
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(a);
+            try rb.appendRaw(a, "{\"providers\":{\"kephal-codex-oauth\":{\"baseUrl\":");
+            try rb.appendQuoted(a, ep.base_url);
+            try rb.appendRaw(a, ",\"api\":\"openai-responses\",\"apiKey\":");
+            try rb.appendQuoted(a, ep.proxy_token);
+            try rb.appendRaw(a, ",\"models\":[{\"id\":");
+            try rb.appendQuoted(a, codex_mid);
+            try rb.appendRaw(a, ",\"name\":");
+            try rb.appendQuoted(a, codex_mid);
+            try rb.appendRaw(a, ",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"contextWindow\":400000,\"maxTokens\":32768}]}}}");
+            const fp = std.hash.Wyhash.hash(0x91c0de0a, rb.bytes());
+            const slug = try std.fmt.allocPrint(a, "codex-oauth-{x}", .{fp});
+            defer a.free(slug);
+            const agent_dir = try stageIsolatedPiDirAlloc(a, data_dir, env_ptr, slug, rb.bytes());
+            return .{
+                .agent_dir = agent_dir,
+                .provider_id = pi_prov_id,
+                .upstream_model = try a.dupe(u8, codex_mid),
+                .fingerprint = fp,
+            };
+        }
     }
     return null;
 }
@@ -1601,6 +4132,280 @@ test "Issue #23: OpenCode Go quota strips protocol path suffixes and reports dia
     const err_entry = (try fetchProviderQuotaEntryJsonAlloc(a, ":memory:", parsed.value.object, &env, 1700000000)) orelse return error.ExpectedErrorEntry;
     defer a.free(err_entry);
     try std.testing.expect(std.mem.indexOf(u8, err_entry, "HTTP 404") != null);
+}
+
+test "provider policy: custom providers serve all agents except agy and sanitize strips agy" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"model_providers":[
+        \\  {"id":"custom-all","api":"openai-completions","base_url":"https://api.example.com/v1","api_key":"sk-1","enabled":true,"agents":["codex","agy","claude","dim","pi","opencode"],"models":[{"id":"m1","enabled":true,"agents":["agy","claude"]}]}
+        \\]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    const prov = parsed.value.object.get("model_providers").?.array.items[0].object;
+
+    for (custom_provider_agents) |agent_id| {
+        try std.testing.expect(supportsAgent(prov, agent_id));
+    }
+    // AGY is NEVER permitted on third-party custom providers even if listed in agents.
+    try std.testing.expect(!supportsAgent(prov, "agy"));
+    try std.testing.expect(!supportsAgent(prov, "antigravity"));
+
+    const sanitized = (try sanitizeModelProvidersSettingsAlloc(a, raw)) orelse return error.ExpectedSanitized;
+    defer a.free(sanitized);
+    try std.testing.expect(std.mem.indexOf(u8, sanitized, "\"agy\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sanitized, "\"claude\"") != null);
+
+    // Explicitly AGY-only providers or models must be disabled instead of turning into universal empty allowlists.
+    const agy_only_raw =
+        \\{"model_providers":[
+        \\  {"id":"agy-only","api":"openai-responses","base_url":"https://api.example.com/v1","api_key":"sk-1","enabled":true,"agents":["agy"],"models":[{"id":"m-agy","enabled":true}]},
+        \\  {"id":"mixed","api":"openai-responses","base_url":"https://api.example.com/v1","api_key":"sk-2","enabled":true,"agents":["codex","antigravity"],"models":[{"id":"m-agy-only","enabled":true,"agents":["antigravity"]},{"id":"m-ok","enabled":true,"agents":["codex"]}]}
+        \\]}
+    ;
+    const agy_san = (try sanitizeModelProvidersSettingsAlloc(a, agy_only_raw)) orelse return error.ExpectedSanitized;
+    defer a.free(agy_san);
+    const agy_parsed = try std.json.parseFromSlice(std.json.Value, a, agy_san, .{});
+    defer agy_parsed.deinit();
+    const list = agy_parsed.value.object.get("model_providers").?.array.items;
+    try std.testing.expect(!jsonEnabled(list[0].object));
+    try std.testing.expect(jsonEnabled(list[1].object));
+    const mixed_models = list[1].object.get("models").?.array.items;
+    try std.testing.expect(!jsonEnabled(mixed_models[0].object));
+    try std.testing.expect(jsonEnabled(mixed_models[1].object));
+}
+
+test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and Codex<->Anthropic tools" {
+    const a = std.testing.allocator;
+
+    // 1. Anthropic -> OpenAI Chat preserves base64 & URL images (including image-only messages).
+    const img_req =
+        \\{"model":"gpt-5","max_tokens":512,"stream":false,"messages":[
+        \\  {"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},{"type":"text","text":"describe"}]},
+        \\  {"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]}
+        \\]}
+    ;
+    const img_chat = try translateAnthropicToChatRequestAlloc(a, img_req);
+    defer a.free(img_chat);
+    try std.testing.expect(std.mem.indexOf(u8, img_chat, "\"type\":\"image_url\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, img_chat, "data:image/png;base64,iVBORw0KGgo=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, img_chat, "https://example.com/a.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, img_chat, "\"text\":\"describe\"") != null);
+
+    // 2. Interleaved parallel OpenAI tool_calls deltas reassemble cleanly into two intact Anthropic tool_use blocks.
+    var c2a: ChatToAnthropicSse = .{ .a = a };
+    defer c2a.deinit();
+    var c2a_out: std.ArrayList(u8) = .empty;
+    defer c2a_out.deinit(a);
+    const interleaved_lines = [_][]const u8{
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"dir\\\":\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.zig\\\"}\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"src\\\"}\"}}]}}]}",
+        "data: [DONE]",
+    };
+    for (interleaved_lines) |ln| try c2a.feedLine(ln, &c2a_out);
+    try std.testing.expectEqual(@as(usize, 2), c2a.tool_slots.items.len);
+    try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", c2a.tool_slots.items[0].args.items);
+    try std.testing.expectEqualStrings("{\"dir\":\"src\"}", c2a.tool_slots.items[1].args.items);
+    // Exactly two content_block_start events (no split blocks).
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, c2a_out.items, "event: content_block_start"));
+    try std.testing.expect(std.mem.indexOf(u8, c2a_out.items, "\"stop_reason\":\"tool_use\"") != null);
+
+    // 3. OpenAI Responses -> Anthropic request preserves tools, tool_choice, function_call, and function_call_output.
+    const resp_req =
+        \\{"model":"claude-sonnet-4-6","instructions":"be terse","stream":true,"tool_choice":"auto",
+        \\ "tools":[{"type":"function","name":"shell","description":"run cmd","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],
+        \\ "input":[
+        \\   {"role":"user","content":[{"type":"input_text","text":"list files"}]},
+        \\   {"type":"function_call","call_id":"call_42","name":"shell","arguments":"{\"cmd\":\"ls\"}"},
+        \\   {"type":"function_call_output","call_id":"call_42","output":"main.zig"}
+        \\ ]}
+    ;
+    const anth_from_resp = try translateResponsesToAnthropicRequestAlloc(a, resp_req);
+    defer a.free(anth_from_resp);
+    try std.testing.expect(std.mem.indexOf(u8, anth_from_resp, "\"tools\":[{\"name\":\"shell\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, anth_from_resp, "\"tool_choice\":{\"type\":\"auto\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, anth_from_resp, "\"type\":\"tool_use\",\"id\":\"call_42\",\"name\":\"shell\",\"input\":{\"cmd\":\"ls\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, anth_from_resp, "\"type\":\"tool_result\",\"tool_use_id\":\"call_42\",\"content\":\"main.zig\"") != null);
+
+    // 4. Anthropic non-streaming response -> OpenAI Responses JSON translates both text and tool_use.
+    const anth_resp =
+        \\{"id":"msg_123","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[
+        \\  {"type":"text","text":"Running tool."},
+        \\  {"type":"tool_use","id":"toolu_9","name":"shell","input":{"cmd":"pwd"}}
+        \\],"usage":{"input_tokens":12,"output_tokens":8}}
+    ;
+    const resp_out = try translateAnthropicResponseToResponsesAlloc(a, anth_resp);
+    defer a.free(resp_out);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"object\":\"response\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"output_text\":\"Running tool.\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"type\":\"function_call\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"call_id\":\"toolu_9\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"total_tokens\":20") != null);
+
+    // 5. Anthropic SSE -> OpenAI Responses SSE relays text deltas and tool_use function_call streams.
+    var a2r: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r.deinit();
+    var a2r_out: std.ArrayList(u8) = .empty;
+    defer a2r_out.deinit(a);
+    const anth_sse_lines = [_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_7\",\"name\":\"shell\",\"input\":{}}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}",
+        "data: {\"type\":\"message_stop\"}",
+    };
+    for (anth_sse_lines) |ln| try a2r.feedLine(ln, &a2r_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.created") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.output_text.delta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.function_call_arguments.delta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.function_call_arguments.done") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "\"call_id\":\"toolu_7\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.completed") != null);
+
+    // 6. Truncated Anthropic replies (`stop_reason: "max_tokens"`) emit `incomplete` status and `response.incomplete`.
+    const trunc_resp =
+        \\{"id":"msg_trunc","type":"message","role":"assistant","stop_reason":"max_tokens","content":[{"type":"text","text":"cut off"}],"usage":{"input_tokens":5,"output_tokens":50}}
+    ;
+    const trunc_out = try translateAnthropicResponseToResponsesAlloc(a, trunc_resp);
+    defer a.free(trunc_out);
+    try std.testing.expect(std.mem.indexOf(u8, trunc_out, "\"status\":\"incomplete\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trunc_out, "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}") != null);
+
+    var a2r_trunc: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r_trunc.deinit();
+    var a2r_trunc_out: std.ArrayList(u8) = .empty;
+    defer a2r_trunc_out.deinit(a);
+    const trunc_sse = [_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t1\",\"model\":\"claude-sonnet-4-6\"}}",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_t\",\"name\":\"shell\",\"input\":{}}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":20}}",
+        "data: {\"type\":\"message_stop\"}",
+    };
+    for (trunc_sse) |ln| try a2r_trunc.feedLine(ln, &a2r_trunc_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "event: response.incomplete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "\"reason\":\"max_output_tokens\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "event: response.completed") == null);
+
+    // 7. Truncated text block emits `incomplete` on BOTH `output_item.done` and `response.incomplete`,
+    //    whereas truncation in a later skipped `thinking` block keeps an earlier finished text item `completed`.
+    var a2r_txt_trunc: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r_txt_trunc.deinit();
+    var a2r_txt_out: std.ArrayList(u8) = .empty;
+    defer a2r_txt_out.deinit(a);
+    for ([_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t2\"}}",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
+        "data: {\"type\":\"message_stop\"}",
+    }) |ln| try a2r_txt_trunc.feedLine(ln, &a2r_txt_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_txt_out.items, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"incomplete\"") != null);
+
+    var a2r_think_trunc: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r_think_trunc.deinit();
+    var a2r_think_out: std.ArrayList(u8) = .empty;
+    defer a2r_think_out.deinit(a);
+    for ([_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t3\"}}",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done text\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
+        "data: {\"type\":\"message_stop\"}",
+    }) |ln| try a2r_think_trunc.feedLine(ln, &a2r_think_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_think_out.items, "\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"completed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_think_out.items, "event: response.incomplete") != null);
+
+    // 8. Usage-only message_delta must NOT prematurely close a pending block before a later stop_reason=max_tokens.
+    var a2r_usage_first: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r_usage_first.deinit();
+    var a2r_uf_out: std.ArrayList(u8) = .empty;
+    defer a2r_uf_out.deinit(a);
+    for ([_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t4\"}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cut\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
+        "data: {\"type\":\"message_stop\"}",
+    }) |ln| try a2r_usage_first.feedLine(ln, &a2r_uf_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_uf_out.items, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"incomplete\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_uf_out.items, "event: response.incomplete") != null);
+}
+
+test "provider policy: codexRouteAlloc and claudeRouteAlloc support all protocols and translate tools" {
+    const a = std.testing.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    const settings =
+        \\{"settings":{"model_providers":[
+        \\  {"id":"anth","api":"anthropic-messages","base_url":"https://api.anthropic.com","api_key":"sk-a","enabled":true,"models":[{"id":"claude-sonnet-4-6","enabled":true}]},
+        \\  {"id":"gem","api":"google-generative-ai","base_url":"https://generativelanguage.googleapis.com/v1beta","api_key":"sk-g","enabled":true,"models":[{"id":"gemini-2.5-pro","enabled":true}]},
+        \\  {"id":"ds","api":"multi","base_url":"https://api.deepseek.com/v1","api_key":"sk-d","enabled":true,"models":[{"id":"deepseek-chat","enabled":true}]}
+        \\]}}
+    ;
+    defer stopSharedProxy();
+
+    // Codex can route Anthropic & Google custom providers through local bridge.
+    const c_anth = (try codexRouteAlloc(a, ":memory:", settings, "anth/claude-sonnet-4-6", &env)) orelse return error.ExpectedRoute;
+    defer c_anth.deinit(a);
+    const c_anth_joined = try std.mem.join(a, "\n", c_anth.args);
+    defer a.free(c_anth_joined);
+    try std.testing.expect(std.mem.indexOf(u8, c_anth_joined, "/_kephal/codex-anthropic/anth") != null);
+
+    const c_gem = (try codexRouteAlloc(a, ":memory:", settings, "gem/gemini-2.5-pro", &env)) orelse return error.ExpectedRoute;
+    defer c_gem.deinit(a);
+    const c_gem_joined = try std.mem.join(a, "\n", c_gem.args);
+    defer a.free(c_gem_joined);
+    try std.testing.expect(std.mem.indexOf(u8, c_gem_joined, "/_kephal/codex-chat/gem") != null);
+
+    // Claude can route multi-protocol DeepSeek natively via /anthropic and Google via /_kephal/anthropic-openai.
+    const cl_ds = (try claudeRouteAlloc(a, ":memory:", settings, "ds/deepseek-chat", &env)) orelse return error.ExpectedRoute;
+    defer cl_ds.deinit(a);
+    try std.testing.expectEqualStrings("https://api.deepseek.com/anthropic", cl_ds.env_vars[0].value);
+
+    const cl_gem = (try claudeRouteAlloc(a, ":memory:", settings, "gem/gemini-2.5-pro", &env)) orelse return error.ExpectedRoute;
+    defer cl_gem.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, cl_gem.env_vars[0].value, "/_kephal/anthropic-openai/gem") != null);
+
+    // Anthropic -> OpenAI Chat translator preserves tools, tool_use, and tool_result.
+    const anth_req =
+        \\{"model":"gpt-5","max_tokens":1024,"stream":true,"system":"sys","tools":[{"name":"bash","description":"run","input_schema":{"type":"object"}}],"messages":[
+        \\  {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"bash","input":{"cmd":"ls"}}]},
+        \\  {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok.txt"},{"type":"text","text":"next"}]}
+        \\]}
+    ;
+    const chat_req = try translateAnthropicToChatRequestAlloc(a, anth_req);
+    defer a.free(chat_req);
+    try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"tools\":[{\"type\":\"function\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"tool_calls\":[{\"id\":\"call_1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"role\":\"tool\",\"tool_call_id\":\"call_1\"") != null);
+}
+
+test "provider policy: only Codex OAuth can be shared and is enabled by default" {
+    try std.testing.expect(isCodexOAuthShareEnabled("{}"));
+    try std.testing.expect(isCodexOAuthShareEnabled("{\"bridge_codex_to_pi\":false}"));
+    try std.testing.expect(isCodexOAuthShareEnabled("{\"bridge_codex_to_pi\":true}"));
+    try std.testing.expect(isCodexOAuthShareEnabled("{\"settings\":{\"bridge_codex_to_pi\":true}}"));
+
+    try std.testing.expectEqualStrings("gpt-5.4", codexOAuthModelId("openai-codex/gpt-5.4").?);
+    try std.testing.expectEqualStrings("gpt-5.3-codex", codexOAuthModelId("codex/gpt-5.3-codex").?);
+    try std.testing.expectEqualStrings("gpt-5.4", codexOAuthModelId("gpt-5.4").?);
+    try std.testing.expect(codexOAuthModelId("claude-sonnet-4-6") == null);
+    try std.testing.expect(codexOAuthModelId("gemini-4-neon") == null);
 }
 
 test {

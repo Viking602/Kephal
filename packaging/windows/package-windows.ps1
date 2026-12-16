@@ -162,7 +162,11 @@ try {
         [IO.File]::WriteAllText((Join-Path $bundleDir 'engine.json'), $engineMeta, [Text.UTF8Encoding]::new($false))
     }
 
-    # 4. Copy docs & license
+    # 4. Copy docs, license & 256x256 transparent PNG notification mark (non-inverting on Windows 11 Light/Dark)
+    $notifyPng = Join-Path $PSScriptRoot 'kephal-notify.png'
+    if (Test-Path -LiteralPath $notifyPng) {
+        Copy-Item -LiteralPath $notifyPng -Destination (Join-Path $stage 'kephal-notify.png') -Force
+    }
     Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination $stage -Force
     Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination $stage -Force
     $docs = Join-Path $stage 'docs'

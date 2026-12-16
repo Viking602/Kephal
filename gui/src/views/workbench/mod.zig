@@ -41,6 +41,7 @@ pub const CliTab = struct {
     block_id: []const u8 = "",
     title: []const u8 = "",
     agent_kind: []const u8 = "shell",
+    live_agent: []const u8 = "",
     host_kind: []const u8 = "builtin",
     host_label: []const u8 = "",
     shell_label: []const u8 = "",
@@ -113,6 +114,7 @@ pub const WorkbenchAction = union(enum) {
     archive_thread: p.ArchiveThreadParams,
     delete_thread: p.DeleteThreadParams,
     send_message: p.TextParams,
+    send_subagent_followup: struct { thread_id: []const u8, text: []const u8 },
     steer_run: p.TextParams,
     cancel_run: p.RunParams,
     select_model: Model,
@@ -128,6 +130,7 @@ pub const WorkbenchAction = union(enum) {
     toggle_theme_dark: Point,
     switch_theme_preset: ui.theme.Preset,
     toggle_workspace_pane,
+    set_subagents_pane: bool,
     toggle_drawer,
     set_surface: Surface,
     cli_spawn: struct { agent: []const u8, prompt: []const u8, project_id: []const u8 },
@@ -352,11 +355,12 @@ pub const WorkbenchState = struct {
     needs_reconcile: bool = false,
     session_telemetry: SessionTelemetry = .{},
     telemetry_cache: telemetry.Cache = .{},
+    context_fx: telemetry.ContextFx = .{},
     draft_save_debounce_sec: f64 = 0.6,
     mermaid_bitmaps: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     mermaid_bitmap_lookup: ?MermaidBitmapLookup = null,
     mermaid_bitmap_ctx: ?*anyopaque = null,
-    subagent_drawer: subagent_card.DrawerState = .{},
+    subagent_drawer: subagent_card.DrawerState,
     images: ?image_lightbox.ImageCache = null,
     lightbox: image_lightbox.LightboxState = .{},
     mention_files: []const []const u8 = &.{},
@@ -382,6 +386,8 @@ pub const WorkbenchState = struct {
         errdefer chrome.deinit();
         var timeline = try chat.State.init(a);
         errdefer timeline.deinit(a);
+        var subagent_drawer = try subagent_card.DrawerState.init(a);
+        errdefer subagent_drawer.deinit(a);
         var tabs = core.virtual_list.VirtualList.init(a);
         tabs.setEstimatedHeight(46);
         return .{
@@ -389,6 +395,7 @@ pub const WorkbenchState = struct {
             .quota_list = .init(a),
             .side = side,
             .timeline = timeline,
+            .subagent_drawer = subagent_drawer,
             .compose = try composer.State.init(a),
             .chrome = chrome,
             .cli_tab_list = tabs,
@@ -630,6 +637,7 @@ fn header(f: *Frame, r: R) !void {
     try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, 0.18));
     try c.box(dot, 3.5, ink);
     var edge = r.right() - 14;
+    edge = try telemetry.paintSessionPill(f, r, edge);
     if (s.changes.files > 0 and r.w > 230) {
         const labels = [_][]const u8{
             try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
@@ -643,46 +651,31 @@ fn header(f: *Frame, r: R) !void {
             tw.* = try textWidth(c, label, 11, face_weight);
             width += tw.*;
         }
-        const pill = rect(edge - width, r.y + (r.h - 24) / 2, width, 24);
-        const v = try c.control(id("header.changes"), pill, true);
-        const white = ui.theme.hex(0xffffff);
-        const bg = if (p_pal.dark)
-            ui.theme.withAlpha(white, if (v.hovered) 0.12 else 0.07)
-        else
-            ui.theme.withAlpha(white, if (v.hovered) 0.72 else 0.48);
-        const bd = if (c.focus_visible and v.focused)
-            p_pal.focus
-        else if (p_pal.dark)
-            ui.theme.withAlpha(white, if (v.hovered) 0.24 else 0.14)
-        else
-            ui.theme.withAlpha(white, if (v.hovered) 0.92 else 0.78);
-        try c.border(pill, 8, bg, bd, 1);
-        const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
-        var x = pill.x + 9;
-        for (labels, weights, widths, inks) |label, face_weight, tw, text_ink| {
-            try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, face_weight, text_ink, false);
-            x += tw + 6;
+        if (edge - width >= r.x + 80) {
+            const pill = rect(edge - width, r.y + (r.h - 24) / 2, width, 24);
+            const v = try c.control(id("header.changes"), pill, true);
+            const white = ui.theme.hex(0xffffff);
+            const bg = if (p_pal.dark)
+                ui.theme.withAlpha(white, if (v.hovered) 0.12 else 0.07)
+            else
+                ui.theme.withAlpha(white, if (v.hovered) 0.72 else 0.48);
+            const bd = if (c.focus_visible and v.focused)
+                p_pal.focus
+            else if (p_pal.dark)
+                ui.theme.withAlpha(white, if (v.hovered) 0.24 else 0.14)
+            else
+                ui.theme.withAlpha(white, if (v.hovered) 0.92 else 0.78);
+            try c.border(pill, 8, bg, bd, 1);
+            const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
+            var x = pill.x + 9;
+            for (labels, weights, widths, inks) |label, face_weight, tw, text_ink| {
+                try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, face_weight, text_ink, false);
+                x += tw + 6;
+            }
+            if (v.clicked) try f.emit(.{ .open_changes = "" });
+            edge = pill.x - 7;
         }
-        if (v.clicked) try f.emit(.{ .open_changes = "" });
-        edge = pill.x - 7;
     }
-    const subagent_count = subagent_card.countForThread(f);
-    if (subagent_count > 0 and edge - r.x > 260) {
-        const slbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ s.tr("Agents", "子智能体"), subagent_count });
-        const sw = 28 + try textWidth(c, slbl, 11.5, .medium);
-        const sr = rect(edge - sw, r.y + 9, sw, 22);
-        const hit = try c.control(id("header.subagents"), sr, true);
-        const active = s.subagent_drawer.open;
-        try c.border(sr, 11, if (active) c.palette.accent_surface else ui.glass.glassControlBg(c.palette, hit.hovered), if (active) c.palette.accent else if (hit.hovered) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1);
-        try c.icon(.users, rect(sr.x + 7, sr.y + 4.5, 13, 13), if (active) c.palette.accent else c.palette.icon_muted);
-        try c.labelWeight(rect(sr.x + 23, sr.y, sw - 28, sr.h), slbl, 11.5, .medium, if (active) c.palette.accent else c.palette.text_muted, false);
-        if (hit.clicked) {
-            s.subagent_drawer.open = !s.subagent_drawer.open;
-            c.requestFrame();
-        }
-        edge = sr.x - 6;
-    }
-    edge = try telemetry.paintSessionPill(f, r, edge);
     if (needs_reconcile and edge - r.x > 190) {
         const lbl = s.tr("Needs reconcile", "待对账");
         const bw = 18 + try textWidth(c, lbl, 11, .medium);
@@ -734,6 +727,23 @@ pub fn paintChecked(c: *C, s: *WorkbenchState, store: *const Store, viewport: R)
     c.wallpaper_visible = s.wallpaper_visible;
     try ui.glass.paintThemeBackdrop(c, c.viewport, 0);
     return paintOnBackdrop(c, s, store, viewport);
+}
+
+pub fn subagentStats(store: *const Store) subagent_card.Stats {
+    return subagent_card.statsForStore(store);
+}
+
+/// Paints the ChatGPT-style subagent conversation panel inside the Right Workspace Pane.
+pub fn paintSubagentPanel(c: *C, s: *WorkbenchState, store: *const Store, bounds: R) ![]const WorkbenchAction {
+    if (bounds.isEmpty()) return &.{};
+    c.is_zh = s.language != .en;
+    var f = Frame{ .c = c, .s = s, .store = store, .snap = if (store.snapshot) |snap| snap.value else .{} };
+    const caller = c.user_data;
+    c.user_data = &f;
+    defer c.user_data = caller;
+    try sidebar.prepare(&f);
+    try subagent_card.paintPanel(&f, bounds);
+    return f.actions.items;
 }
 
 /// Desktop has already composed the window backdrop and optional wallpaper.
@@ -912,26 +922,20 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             s.compose.resetTransition();
             try chat.paintOpenProject(&f, pane);
         } else if (s.mode == .chat and !pane.isEmpty()) {
-            const island = pane;
-            pane = try subagent_card.conversationRect(&f, island);
-            s.content_rect = pane;
-            if (!pane.isEmpty()) {
-                const rest_dock = composer.restBounds(&f, pane);
-                const dock = composer.animatedBounds(&f, pane, rest_dock);
-                s.compose.dock_rect = dock;
-                const anchor = try chat.prepare(&f);
-                const plan = try chat.activePlan(&f);
-                const top_guard: f32 = if (plan != null) 42 else 14;
-                const avail_ask = @max(@as(f32, 0), (rest_dock.y - 8) - (pane.y + top_guard));
-                const max_ask_h = @min(avail_ask, @max(@as(f32, 220), pane.h * 0.62));
-                const ask_h = try chat.askDockHeight(&f, rest_dock.w, max_ask_h);
-                const bottom_inset = (pane.bottom() - rest_dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
-                try chat.paint(&f, pane, bottom_inset, plan != null, anchor);
-                if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
-                try composer.paint(&f, dock);
-                if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
-            }
-            try subagent_card.paintDrawer(&f, island);
+            const rest_dock = composer.restBounds(&f, pane);
+            const dock = composer.animatedBounds(&f, pane, rest_dock);
+            s.compose.dock_rect = dock;
+            const anchor = try chat.prepare(&f);
+            const plan = try chat.activePlan(&f);
+            const top_guard: f32 = if (plan != null) 42 else 14;
+            const avail_ask = @max(@as(f32, 0), (rest_dock.y - 8) - (pane.y + top_guard));
+            const max_ask_h = @min(avail_ask, @max(@as(f32, 220), pane.h * 0.62));
+            const ask_h = try chat.askDockHeight(&f, rest_dock.w, max_ask_h);
+            const bottom_inset = (pane.bottom() - rest_dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
+            try chat.paint(&f, pane, bottom_inset, plan != null, anchor);
+            if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
+            try composer.paint(&f, dock);
+            if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
             try chat_annotations.paintSelectionPill(&f);
             try chat_annotations.paintContextMenu(&f);
         } else {

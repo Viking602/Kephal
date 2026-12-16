@@ -39,6 +39,7 @@ pub const TurnRunnerHookFn = *const fn (ctx: ?*anyopaque, daemon: *Daemon, spec:
 pub const ThreadLease = struct {
     run_id: []u8,
     writer_id: []u8,
+    runtime: []u8 = &.{},
     epoch: u64,
     has_live_worker: bool = false,
     cancelling: bool = false,
@@ -46,8 +47,10 @@ pub const ThreadLease = struct {
     pub fn deinit(self: *ThreadLease, a: Allocator) void {
         a.free(self.run_id);
         a.free(self.writer_id);
+        if (self.runtime.len > 0) a.free(self.runtime);
         self.run_id = &.{};
         self.writer_id = &.{};
+        self.runtime = &.{};
     }
 };
 
@@ -97,8 +100,8 @@ pub const Subscriber = struct {
 pub const Daemon = struct {
     allocator: Allocator,
     /// Live child processes share one spawn mutex and an allocator for argv, cwd and env.
-    /// The global single-threaded Io uses Allocator.failing and cannot spawn processes.
-    runtime_io: std.Io.Threaded,
+    /// The global single-threaded Io uses Allocator.failing and cannot spawn processes;
+    /// all spawns share `workspace.sharedProcIo()` so Windows `process_spawn_mutex` is unified.
     data_dir: []u8,
     version: []const u8,
     build_id: []u8,
@@ -183,7 +186,6 @@ pub const Daemon = struct {
 
         self.* = .{
             .allocator = a,
-            .runtime_io = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() }),
             .data_dir = dir_copy,
             .version = version,
             .build_id = bid_copy,
@@ -199,8 +201,20 @@ pub const Daemon = struct {
         self.pty.setExitCallback(self, onCliTabExited);
         self.pty.applySettingsJson(a, def_settings) catch {};
         self.auth_mgr.setNotify(self, onRuntimeAuthChanged);
+        cua.setNotify(self, onComputerInstallFinished);
         auth_probe.detachLegacyCodexAuthHardlinks(a, dir_copy);
         return self;
+    }
+
+    fn onComputerInstallFinished(ctx: *anyopaque) void {
+        const self: *Daemon = @ptrCast(@alignCast(ctx));
+        if (self.stopping.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        if (self.stopping.load(.acquire)) return;
+        _ = self.store.emitEvent("ComputerInstallFinished", "cua", "", "", 0, null) catch {};
+        self.event_cv.broadcast(io);
     }
 
     fn onRuntimeAuthChanged(ctx: *anyopaque, runtime_id: []const u8, finished: bool) void {
@@ -449,6 +463,7 @@ pub const Daemon = struct {
 
     pub fn deinit(self: *Daemon) void {
         self.stopping.store(true, .release);
+        cua.clearNotify(self);
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         @import("../runtime/warm_pool.zig").shutdownAll();
         self.install_mgr.deinit();
@@ -502,7 +517,6 @@ pub const Daemon = struct {
         self.relay_mgr.deinit();
         self.auth_mgr.deinit();
         self.pty.deinit();
-        self.runtime_io.deinit();
         self.store.close();
         self.allocator.free(self.probe_json);
         if (self.extensions_settings_json) |ej| self.allocator.free(ej);
@@ -1192,12 +1206,15 @@ pub const Daemon = struct {
 
         const spawn_worker = (!std.mem.eql(u8, self.data_dir, ":memory:")) or (self.turn_runner_hook != null);
 
+        const effective_rt = if (rt.len > 0) rt else "codex";
+
         // Reserve per-thread single-writer lease BEFORE persisting/spawning.
         const lease_key = try a.dupe(u8, thread_id);
         errdefer a.free(lease_key);
         var lease: ThreadLease = .{
             .run_id = try a.dupe(u8, run_id),
             .writer_id = try a.dupe(u8, &writer_hex),
+            .runtime = try a.dupe(u8, effective_rt),
             .epoch = epoch,
             .has_live_worker = spawn_worker,
             .cancelling = false,
@@ -1214,6 +1231,8 @@ pub const Daemon = struct {
         try rrb.fieldString(a, &rf, "ID", run_id);
         try rrb.fieldString(a, &rf, "ThreadID", thread_id);
         try rrb.fieldString(a, &rf, "Kind", "agent");
+        try rrb.fieldString(a, &rf, "Runtime", effective_rt);
+        if (model.len > 0) try rrb.fieldString(a, &rf, "Model", model);
         try rrb.fieldString(a, &rf, "Input", text);
         try appendAttachmentsField(a, &rrb, &rf, attachments);
         try rrb.fieldString(a, &rf, "ProviderID", prov_id);
@@ -1244,6 +1263,7 @@ pub const Daemon = struct {
         try urb.fieldString(a, &uf, "ID", user_eid);
         try urb.fieldString(a, &uf, "ThreadID", thread_id);
         try urb.fieldString(a, &uf, "RunID", run_id);
+        try urb.fieldString(a, &uf, "Runtime", effective_rt);
         try urb.fieldInt(a, &uf, "Seq", user_seq);
         try urb.fieldString(a, &uf, "Kind", "input");
         try urb.fieldString(a, &uf, "Text", text);
@@ -1316,6 +1336,8 @@ pub const Daemon = struct {
                 frb.fieldString(a, &ff, "ID", run_id) catch {};
                 frb.fieldString(a, &ff, "ThreadID", thread_id) catch {};
                 frb.fieldString(a, &ff, "Kind", "agent") catch {};
+                frb.fieldString(a, &ff, "Runtime", effective_rt) catch {};
+                if (model.len > 0) frb.fieldString(a, &ff, "Model", model) catch {};
                 frb.fieldString(a, &ff, "Input", text) catch {};
                 frb.fieldString(a, &ff, "State", "failed") catch {};
                 frb.fieldString(a, &ff, "Detail", "Failed to spawn turn worker thread") catch {};
@@ -1366,7 +1388,9 @@ pub const Daemon = struct {
     }
 
     /// Update a thread's bound `ProviderID` & `LastActiveAt` while `actor_mu` is held.
-    pub fn updateThreadProviderIdLocked(self: *Daemon, thread_id: []const u8, provider_id: []const u8, last_active: []const u8) void {
+    /// Records the session under `RuntimeSessions[run_runtime]` and only updates the
+    /// thread's active `ProviderID` if the user has not switched the thread to another agent.
+    pub fn updateThreadProviderIdLocked(self: *Daemon, thread_id: []const u8, run_runtime: []const u8, provider_id: []const u8, last_active: []const u8) void {
         const a = self.allocator;
         const raw = (self.store.getThreadJsonAlloc(thread_id) catch return) orelse return;
         defer a.free(raw);
@@ -1375,16 +1399,20 @@ pub const Daemon = struct {
         if (parsed.value != .object) return;
         const arena = parsed.arena.allocator();
         const pid_dup = arena.dupe(u8, provider_id) catch return;
-        parsed.value.object.put(arena, "ProviderID", .{ .string = pid_dup }) catch return;
-        // A new native session replaces an evicted one (Go clears these after the run).
-        if (provider_id.len > 0) {
-            _ = parsed.value.object.orderedRemove("NativeEvicted");
-            _ = parsed.value.object.orderedRemove("HandoffSummary");
+        const cur_rt = jsonGetStr(parsed.value.object, "Runtime");
+        const target_rt = if (run_runtime.len > 0) run_runtime else cur_rt;
+        const matches_active = target_rt.len == 0 or cur_rt.len == 0 or std.ascii.eqlIgnoreCase(cur_rt, target_rt);
+        if (matches_active) {
+            parsed.value.object.put(arena, "ProviderID", .{ .string = pid_dup }) catch return;
+            // A new native session replaces an evicted one (Go clears these after the run).
+            if (provider_id.len > 0) {
+                _ = parsed.value.object.orderedRemove("NativeEvicted");
+                _ = parsed.value.object.orderedRemove("HandoffSummary");
+            }
         }
-        const rt = jsonGetStr(parsed.value.object, "Runtime");
-        if (rt.len > 0) {
+        if (target_rt.len > 0) {
             var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
-            const rt_dup = arena.dupe(u8, rt) catch return;
+            const rt_dup = arena.dupe(u8, target_rt) catch return;
             rs.put(arena, rt_dup, .{ .string = pid_dup }) catch {};
             parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs }) catch {};
         }
@@ -1660,7 +1688,8 @@ pub const Daemon = struct {
             };
             defer a.free(prev);
             defer a.free(settings);
-            const result = try discover.probeAllJsonAlloc(a, self.data_dir, prev, settings, if (full) "" else only, 8_000);
+            const probe_timeout_ms: i64 = if (force) 20_000 else 8_000;
+            const result = try discover.probeAllJsonAlloc(a, self.data_dir, prev, settings, if (full) "" else only, probe_timeout_ms);
             errdefer a.free(result);
 
             self.actor_mu.lockUncancelable(io);
@@ -3217,15 +3246,13 @@ pub const Daemon = struct {
                 const prev_rt = jsonGetStr(parsed.value.object, "Runtime");
                 if (next_rt.len > 0 and !std.mem.eql(u8, prev_rt, next_rt)) {
                     const prev_pid = jsonGetStr(parsed.value.object, "ProviderID");
+                    var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
                     if (prev_pid.len > 0 and prev_rt.len > 0) {
-                        var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
                         try rs.put(arena, try arena.dupe(u8, prev_rt), .{ .string = try arena.dupe(u8, prev_pid) });
-                        const restored = jsonGetStr(rs, next_rt);
                         try parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs });
-                        try parsed.value.object.put(arena, "ProviderID", .{ .string = try arena.dupe(u8, restored) });
-                    } else {
-                        try parsed.value.object.put(arena, "ProviderID", .{ .string = "" });
                     }
+                    const restored = jsonGetStr(rs, next_rt);
+                    try parsed.value.object.put(arena, "ProviderID", .{ .string = try arena.dupe(u8, restored) });
                     try parsed.value.object.put(arena, "Runtime", .{ .string = try arena.dupe(u8, next_rt) });
                 }
             }
@@ -3355,6 +3382,7 @@ pub const Daemon = struct {
             try urb.fieldString(a, &uf, "ID", steer_eid);
             try urb.fieldString(a, &uf, "ThreadID", target_thread);
             try urb.fieldString(a, &uf, "RunID", target_run_id);
+            if (lease.runtime.len > 0) try urb.fieldString(a, &uf, "Runtime", lease.runtime);
             try urb.fieldInt(a, &uf, "Seq", user_seq);
             try urb.fieldString(a, &uf, "Kind", "steer");
             try urb.fieldString(a, &uf, "Text", p.value.Text);
@@ -3397,6 +3425,7 @@ pub const Daemon = struct {
             if (t_parsed.value != .object) return error.InvalidState;
             const prov_id = jsonGetStr(t_parsed.value.object, "ProviderID");
             const rt = jsonGetStr(t_parsed.value.object, "Runtime");
+            const model_str = jsonGetStr(t_parsed.value.object, "Model");
 
             const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
             defer a.free(iso_now);
@@ -3428,6 +3457,8 @@ pub const Daemon = struct {
                 try rrb.fieldString(a, &rf, "ID", &run_id);
                 try rrb.fieldString(a, &rf, "ThreadID", p.value.ThreadID);
                 try rrb.fieldString(a, &rf, "Kind", "agent");
+                try rrb.fieldString(a, &rf, "Runtime", if (rt.len > 0) rt else "codex");
+                if (model_str.len > 0) try rrb.fieldString(a, &rf, "Model", model_str);
                 try rrb.fieldString(a, &rf, "Input", p.value.Text);
                 try appendAttachmentsField(a, &rrb, &rf, norm_atts);
                 try rrb.fieldString(a, &rf, "ProviderID", prov_id);
@@ -3620,6 +3651,7 @@ pub const Daemon = struct {
                 try urb.fieldString(a, &uf, "ID", steer_eid);
                 try urb.fieldString(a, &uf, "ThreadID", tid);
                 try urb.fieldString(a, &uf, "RunID", lease.run_id);
+                if (lease.runtime.len > 0) try urb.fieldString(a, &uf, "Runtime", lease.runtime);
                 try urb.fieldInt(a, &uf, "Seq", user_seq);
                 try urb.fieldString(a, &uf, "Kind", "steer");
                 try urb.fieldString(a, &uf, "Text", q_text);
@@ -3739,7 +3771,10 @@ pub const Daemon = struct {
         }
 
         if (std.mem.eql(u8, method, "settings.save")) {
-            const raw_settings = if (params_json.len > 0) params_json else "{}";
+            const raw_in = if (params_json.len > 0) params_json else "{}";
+            const sanitized_opt = providers_mod.sanitizeModelProvidersSettingsAlloc(a, raw_in) catch null;
+            defer if (sanitized_opt) |s| a.free(s);
+            const raw_settings = sanitized_opt orelse raw_in;
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
             var f = true;
@@ -3911,6 +3946,25 @@ pub const Daemon = struct {
             try rb.fieldString(a, &f, "Text", p.value.Text);
             try rb.fieldString(a, &f, "Digest", &new_dig);
             try rb.fieldBool(a, &f, "Binary", false);
+            try rb.endObject(a);
+            return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
+        }
+
+        if (std.mem.eql(u8, method, "file.delete")) {
+            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            const root_dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse return error.WorkspaceNotFound;
+            defer a.free(root_dir);
+            try workspace.deletePathJailed(a, root_dir, p.value.Path);
+            _ = self.store.emitEvent("FileDeleted", "core", p.value.ThreadID, "", 0, null) catch {};
+            task_life.staleForThreadLocked(self, p.value.ThreadID);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            var rb: shared.json_raw.RawBuilder = .{};
+            errdefer rb.deinit(a);
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f, "Path", p.value.Path);
             try rb.endObject(a);
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
         }
@@ -4316,6 +4370,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
                 rb.fieldString(a, &f, "title", meta.title) catch break;
                 rb.fieldString(a, &f, "location", meta.location) catch break;
                 rb.fieldString(a, &f, "remote_target", meta.remote_target) catch break;
+                rb.fieldString(a, &f, "agent", meta.agent) catch break;
                 rb.endObject(a) catch break;
 
                 const reply_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
@@ -5764,4 +5819,69 @@ test "run.reorder atomically updates arbitrary queued priority order and preserv
     try std.testing.expectEqualStrings("r-q1", fifo.items[1]);
     try std.testing.expectEqualStrings("r-q2", fifo.items[2]);
     try std.testing.expectEqualStrings("r-q4", fifo.items[3]);
+}
+
+test "switching session agent only applies to future turns and preserves historical run/entry runtimes" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0", "release:1:1", "/tmp/kephal");
+    defer d.deinit();
+
+    try d.store.upsertProject("p1", "/tmp/agent-switch", "{\"ID\":\"p1\",\"Path\":\"/tmp/agent-switch\",\"Name\":\"P\"}");
+    try d.store.upsertThread("t1", "p1", "/tmp/agent-switch", 1, "hot", "", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"codex\",\"Model\":\"gpt-5.4\"}", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"codex\",\"Model\":\"gpt-5.4\"}");
+
+    // Turn 1 executed with codex.
+    const r1 = try d.dispatchRpc("run.send", "", "{\"ThreadID\":\"t1\",\"Text\":\"turn one\"}", false);
+    defer r1.deinit(a);
+    const pr1 = try shared.protocol.parse(shared.protocol.Run, a, r1.body);
+    defer pr1.deinit();
+    try std.testing.expectEqualStrings("codex", pr1.value.Runtime);
+    try std.testing.expectEqualStrings("gpt-5.4", pr1.value.Model);
+
+    // Switch current session to claude while Turn 1 is still active, then finalize Turn 1's codex session binding.
+    const sw1 = try d.dispatchRpc("thread.config", "", "{\"ThreadID\":\"t1\",\"Runtime\":\"claude\",\"Model\":\"claude-sonnet-4-6\"}", false);
+    defer sw1.deinit(a);
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        d.updateThreadProviderIdLocked("t1", "codex", "codex-sid-1", "2026-12-16T08:00:00Z");
+        _ = d.releaseThreadLeaseLocked("t1", pr1.value.ID, 1);
+        try d.store.updateRunJson(pr1.value.ID, "completed", r1.body);
+    }
+
+    // Active thread must stay on claude with empty claude ProviderID while codex session is stored under RuntimeSessions.codex.
+    const t_after = (try d.store.getThreadJsonAlloc("t1")).?;
+    defer a.free(t_after);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t_after);
+    defer pt.deinit();
+    try std.testing.expectEqualStrings("claude", pt.value.Runtime);
+    try std.testing.expectEqualStrings("", pt.value.ProviderID);
+    try std.testing.expectEqualStrings("codex-sid-1", pt.value.RuntimeSessions.?.map.get("codex").?);
+
+    // Turn 2 executes with claude.
+    const r2 = try d.dispatchRpc("run.send", "", "{\"ThreadID\":\"t1\",\"Text\":\"turn two\"}", false);
+    defer r2.deinit(a);
+    const pr2 = try shared.protocol.parse(shared.protocol.Run, a, r2.body);
+    defer pr2.deinit();
+    try std.testing.expectEqualStrings("claude", pr2.value.Runtime);
+    try std.testing.expectEqualStrings("claude-sonnet-4-6", pr2.value.Model);
+
+    // Switch again to opencode without sending; historical Turn 1 (codex) & Turn 2 (claude) stay intact.
+    const sw2 = try d.dispatchRpc("thread.config", "", "{\"ThreadID\":\"t1\",\"Runtime\":\"opencode\",\"Model\":\"opencode/big-pickle\"}", false);
+    defer sw2.deinit(a);
+
+    const page = try d.store.queryThreadTimelinePageAlloc("t1", 0, 0, 20);
+    defer a.free(page.entries_json);
+    const entries = try shared.protocol.parse([]const shared.protocol.Entry, a, page.entries_json);
+    defer entries.deinit();
+    try std.testing.expectEqual(@as(usize, 2), entries.value.len);
+    try std.testing.expectEqualStrings("codex", entries.value[0].Runtime);
+    try std.testing.expectEqualStrings("claude", entries.value[1].Runtime);
+
+    // Switching back to codex restores codex-sid-1 even after passing through an unsent opencode state.
+    const sw3 = try d.dispatchRpc("thread.config", "", "{\"ThreadID\":\"t1\",\"Runtime\":\"codex\",\"Model\":\"gpt-5.4\"}", false);
+    defer sw3.deinit(a);
+    const pt_back = try shared.protocol.parse(shared.protocol.Thread, a, sw3.body);
+    defer pt_back.deinit();
+    try std.testing.expectEqualStrings("codex-sid-1", pt_back.value.ProviderID);
 }

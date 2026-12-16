@@ -563,7 +563,7 @@ pub const AppStore = struct {
         const settings_changed = same(ev.kind, "SettingsUpdated") or same(ev.kind, "QuotaUpdated");
         const foreground = ev.thread_id.len == 0 or same(ev.thread_id, self.active_thread);
         const ws = same(ev.kind, "browser.updated") or same(ev.kind, "DAGRunUpdated") or
-            (foreground and (same(ev.kind, "RunFinished") or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges")));
+            (foreground and (same(ev.kind, "RunFinished") or same(ev.kind, "FileSaved") or same(ev.kind, "FileDeleted") or same(ev.kind, "TurnChanges")));
         self.refresh_snapshot = true;
         self.refresh_settings = self.refresh_settings or same(ev.kind, "SettingsUpdated");
         self.mark(.{ .sidebar = true, .chat = foreground, .settings = settings_changed, .workspace = ws });

@@ -90,9 +90,7 @@ pub fn run(a: Allocator, bin: []const u8, cwd: []const u8, args: []const []const
     argv[0] = bin;
     @memcpy(argv[1..], args);
 
-    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
     const res = std.process.run(a, io, .{
         .argv = argv,

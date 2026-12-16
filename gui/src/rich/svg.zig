@@ -150,6 +150,7 @@ const Renderer = struct {
     v: P,
     ink: Color,
     pool: *ScratchPool,
+    dark: bool = false,
     fn bounds(r: Renderer, a: Allocator, i: usize, m: Matrix, b: *Bounds, depth: usize) anyerror!void {
         if (depth > 128) return error.SvgNesting;
         const n = r.doc.nodes.items[i];
@@ -157,6 +158,17 @@ const Renderer = struct {
             var j = i + 1;
             while (j < n.end) : (j = r.doc.nodes.items[j].end)
                 try r.bounds(a, j, m.mul(geom.transform(r.doc.nodes.items[j].attr("transform") orelse "")), b, depth + 1);
+        } else if (eq(n.name, "image")) {
+            const x = value(n, "x", r.v[0]);
+            const y = value(n, "y", r.v[1]);
+            const w = value(n, "width", r.v[0]);
+            const h = value(n, "height", r.v[1]);
+            if (w > 0 and h > 0) {
+                b.include(m.apply(.{ x, y }));
+                b.include(m.apply(.{ x + w, y }));
+                b.include(m.apply(.{ x + w, y + h }));
+                b.include(m.apply(.{ x, y + h }));
+            }
         } else {
             const p = try shape(a, n, m, r.v);
             for (p.points.items) |point| b.include(m.apply(point));
@@ -167,6 +179,10 @@ const Renderer = struct {
         if (eq(n.name, "g") or eq(n.name, "svg") or eq(n.name, "clipPath") or eq(n.name, "mask")) {
             var j = i + 1;
             while (j < n.end) : (j = r.doc.nodes.items[j].end) try r.render(j, m, s, dst, clip, false, depth + 1);
+            return;
+        }
+        if (eq(n.name, "image")) {
+            try r.renderEmbeddedImage(n, m, s, dst, clip, depth);
             return;
         }
         var scratch = std.heap.ArenaAllocator.init(r.a);
@@ -187,6 +203,48 @@ const Renderer = struct {
             try edges.stroke(path, s.pen);
             try edges.draw(dst, try paint.resolve(a, r.doc, s.stroke, s.ink, m, b.lo, b.hi, r.v), paint.byte(s.stroke_opacity * 255), false);
         }
+    }
+    fn renderEmbeddedImage(r: Renderer, n: Node, m: Matrix, s: Style, dst: Surface, clip: bool, depth: usize) anyerror!void {
+        if (depth >= 120) return;
+        const href = std.mem.trim(u8, n.attr("href") orelse n.attr("xlink:href") orelse return, " \t\r\n");
+        const ix = value(n, "x", r.v[0]);
+        const iy = value(n, "y", r.v[1]);
+        const iw = value(n, "width", r.v[0]);
+        const ih = value(n, "height", r.v[1]);
+        if (iw <= 0 or ih <= 0) return;
+        var scratch = std.heap.ArenaAllocator.init(r.a);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const sub_svg = decodeEmbeddedSvgDataUri(a, href) orelse return;
+        const sub_doc = xml.Document.parse(a, sub_svg, r.dark) catch return;
+        if (sub_doc.nodes.items.len == 0) return;
+        const sub_root = sub_doc.nodes.items[0];
+        var sub_origin: P = .{ 0, 0 };
+        var sub_size: P = .{ paint.number(sub_root.attr("width") orelse "", iw), paint.number(sub_root.attr("height") orelse "", ih) };
+        if (sub_root.attr("viewBox")) |box| {
+            var nums: geom.Numbers = .{ .s = box };
+            inline for (0..2) |k| sub_origin[k] = nums.next() orelse return;
+            inline for (0..2) |k| sub_size[k] = nums.next() orelse return;
+        }
+        if (sub_size[0] <= 0 or sub_size[1] <= 0) return;
+        const sub_fit = @min(iw / sub_size[0], ih / sub_size[1]);
+        const sub_px = ix + (iw - sub_size[0] * sub_fit) * 0.5;
+        const sub_py = iy + (ih - sub_size[1] * sub_fit) * 0.5;
+        const sub_local: Matrix = .{
+            .a = sub_fit,
+            .d = sub_fit,
+            .e = sub_px - sub_origin[0] * sub_fit,
+            .f = sub_py - sub_origin[1] * sub_fit,
+        };
+        const sub_r: Renderer = .{
+            .a = r.a,
+            .doc = sub_doc,
+            .v = sub_size,
+            .ink = s.ink,
+            .pool = r.pool,
+            .dark = r.dark,
+        };
+        try sub_r.render(0, m.mul(sub_local), .{ .ink = s.ink }, dst, clip, false, depth + 1);
     }
     fn referenceStyle(r: Renderer, i: usize, depth: usize) !Style {
         if (depth > 128) return error.SvgNesting;
@@ -757,7 +815,7 @@ pub fn rasterizeRgba(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba: C
     defer a.free(surface.pixels);
     var pool = ScratchPool{ .a = a };
     defer pool.deinit();
-    const renderer: Renderer = .{ .a = a, .doc = doc, .v = size, .ink = ink_rgba, .pool = &pool };
+    const renderer: Renderer = .{ .a = a, .doc = doc, .v = size, .ink = ink_rgba, .pool = &pool, .dark = dark };
     try renderer.render(0, m, .{ .ink = ink_rgba }, surface, false, false, 0);
     const out = try a.alloc(u8, @as(usize, w) * h * 4);
     const left: usize = @intFromFloat(@max(0, @ceil(pad[0] - 0.5)));
@@ -791,20 +849,126 @@ pub fn rasterizeAlphaMask(a: Allocator, data: []const u8, w: u16, h: u16) ![]u8 
     return alphaFromRgba(a, rgba);
 }
 
+fn decodeEmbeddedSvgDataUri(a: Allocator, href: []const u8) ?[]const u8 {
+    if (!std.ascii.startsWithIgnoreCase(href, "data:image/svg+xml")) return null;
+    const comma = std.mem.indexOfScalar(u8, href, ',') orelse return null;
+    const meta = href[0..comma];
+    const payload = href[comma + 1 ..];
+    if (payload.len == 0 or payload.len > 256 * 1024) return null;
+    if (std.ascii.findIgnoreCase(meta, ";base64") != null) {
+        var clean: std.ArrayList(u8) = .empty;
+        for (payload) |ch| {
+            if (!std.ascii.isWhitespace(ch)) clean.append(a, ch) catch return null;
+        }
+        const dec_len = std.base64.standard.Decoder.calcSizeForSlice(clean.items) catch return null;
+        const out = a.alloc(u8, dec_len) catch return null;
+        std.base64.standard.Decoder.decode(out, clean.items) catch return null;
+        return out;
+    }
+    // Percent-decoded / raw UTF-8 SVG payload.
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < payload.len) {
+        if (payload[i] == '%' and i + 2 < payload.len) {
+            if (std.fmt.parseInt(u8, payload[i + 1 .. i + 3], 16)) |byte| {
+                out.append(a, byte) catch return null;
+                i += 3;
+                continue;
+            } else |_| {}
+        }
+        out.append(a, payload[i]) catch return null;
+        i += 1;
+    }
+    return out.items;
+}
+
 pub const TextAnchor = enum { start, middle, end };
 
 pub const TextRun = struct {
     text: []u8,
+    font_family: []u8 = &.{},
     x: f32,
     y: f32,
     px: f32,
+    text_length: f32 = 0,
+    blur_sigma: f32 = 0,
     bold: bool = false,
     anchor: TextAnchor = .start,
     color: Color = .{ 0, 0, 0, 255 },
 };
 
+/// Apply a separable 1D Gaussian blur in-place to a tightly packed premultiplied RGBA buffer.
+/// Used to composite `<text filter="url(#blur)">` soft shadows (e.g. shields.io badges).
+pub fn blurPremulRgba(a: Allocator, pixels: []u8, w: u32, h: u32, sigma: f32) void {
+    if (w == 0 or h == 0 or !std.math.isFinite(sigma) or sigma <= 0.1) return;
+    const clamped = @min(sigma, 24.0);
+    const radius: usize = @intFromFloat(@max(@as(f32, 1.0), @ceil(clamped * 2.5)));
+    if (radius == 0 or radius > 64) return;
+    var weights: [129]f32 = undefined;
+    const klen = radius * 2 + 1;
+    var wsum: f32 = 0;
+    const inv2s2 = 1.0 / (2.0 * clamped * clamped);
+    for (0..klen) |k| {
+        const d: f32 = @as(f32, @floatFromInt(k)) - @as(f32, @floatFromInt(radius));
+        const wt = @exp(-(d * d) * inv2s2);
+        weights[k] = wt;
+        wsum += wt;
+    }
+    if (wsum <= 0) return;
+    for (0..klen) |k| weights[k] /= wsum;
+
+    const total = @as(usize, w) * h * 4;
+    if (pixels.len < total) return;
+    const tmp = a.alloc(u8, total) catch return;
+    defer a.free(tmp);
+
+    const wu: usize = w;
+    const hu: usize = h;
+    const irad: isize = @intCast(radius);
+    const iw: isize = @intCast(wu);
+    const ih: isize = @intCast(hu);
+
+    // Horizontal pass: pixels -> tmp (zero-padded outside image edges so badge edges never bleed).
+    for (0..hu) |y| {
+        const row = y * wu;
+        for (0..wu) |x| {
+            var acc = [4]f32{ 0, 0, 0, 0 };
+            const ix: isize = @intCast(x);
+            for (0..klen) |k| {
+                const sx = ix + @as(isize, @intCast(k)) - irad;
+                if (sx < 0 or sx >= iw) continue;
+                const off = (row + @as(usize, @intCast(sx))) * 4;
+                const wt = weights[k];
+                inline for (0..4) |c| acc[c] += @as(f32, @floatFromInt(pixels[off + c])) * wt;
+            }
+            const dst_off = (row + x) * 4;
+            inline for (0..4) |c| tmp[dst_off + c] = @intFromFloat(std.math.clamp(@round(acc[c]), 0, 255));
+        }
+    }
+
+    // Vertical pass: tmp -> pixels.
+    for (0..hu) |y| {
+        const iy: isize = @intCast(y);
+        for (0..wu) |x| {
+            var acc = [4]f32{ 0, 0, 0, 0 };
+            for (0..klen) |k| {
+                const sy = iy + @as(isize, @intCast(k)) - irad;
+                if (sy < 0 or sy >= ih) continue;
+                const off = (@as(usize, @intCast(sy)) * wu + x) * 4;
+                const wt = weights[k];
+                inline for (0..4) |c| acc[c] += @as(f32, @floatFromInt(tmp[off + c])) * wt;
+            }
+            const dst_off = (y * wu + x) * 4;
+            inline for (0..4) |c| pixels[dst_off + c] = @intFromFloat(std.math.clamp(@round(acc[c]), 0, 255));
+        }
+    }
+}
+
 pub fn freeTextRuns(a: Allocator, runs: []const TextRun) void {
-    for (runs) |r| a.free(r.text);
+    for (runs) |r| {
+        a.free(r.text);
+        if (r.font_family.len > 0) a.free(r.font_family);
+    }
     if (runs.len > 0) a.free(runs);
 }
 
@@ -897,14 +1061,17 @@ fn parseBoldWeight(raw: []const u8) bool {
     return n >= 600;
 }
 
-/// Extract `<text>` elements from `data` mapped into destination `(w, h)` pixel
-/// coordinates matching `rasterizeRgba`. Enables crisp text rendering in brand
-/// lockups and shields.io SVG badges across all platforms.
+/// Extract `<text>` elements from `data` (including nested `data:image/svg+xml` `<image>`
+/// payloads) mapped into destination `(w, h)` pixel coordinates matching `rasterizeRgba`.
+/// Enables crisp text rendering in brand lockups and shields.io SVG badges across all platforms.
 pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba: Color, dark: bool) ![]TextRun {
-    if (w == 0 or h == 0 or std.ascii.findIgnoreCase(data, "<text") == null) return &.{};
+    if (w == 0 or h == 0) return &.{};
+    if (std.ascii.findIgnoreCase(data, "<text") == null and std.ascii.findIgnoreCase(data, "<image") == null) return &.{};
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const doc = try xml.Document.parse(arena.allocator(), data, dark);
+    const ar = arena.allocator();
+    const doc = try xml.Document.parse(ar, data, dark);
+    if (doc.nodes.items.len == 0) return &.{};
     const root = doc.nodes.items[0];
     var origin: P = .{ 0, 0 };
     var size: P = .{ paint.number(root.attr("width") orelse "", 24), paint.number(root.attr("height") orelse "", 24) };
@@ -919,22 +1086,54 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
     const pad = geom.times(grid - geom.times(size, fit), 0.5);
     const root_m: Matrix = .{ .a = fit, .d = fit, .e = pad[0] - origin[0] * fit, .f = pad[1] - origin[1] * fit };
 
+    var runs: std.ArrayList(TextRun) = .empty;
+    errdefer {
+        for (runs.items) |r| {
+            a.free(r.text);
+            if (r.font_family.len > 0) a.free(r.font_family);
+        }
+        runs.deinit(a);
+    }
+    try extractTextRunsInto(a, ar, data, doc, root_m, size, ink_rgba, dark, &runs, 0);
+    return runs.toOwnedSlice(a);
+}
+
+fn extractTextRunsInto(
+    a: Allocator,
+    ar: Allocator,
+    data: []const u8,
+    doc: xml.Document,
+    root_m: Matrix,
+    view_size: P,
+    ink_rgba: Color,
+    dark: bool,
+    runs: *std.ArrayList(TextRun),
+    embed_depth: usize,
+) anyerror!void {
+    if (embed_depth > 12) return;
     const TextState = struct {
         m: Matrix,
         fill: []const u8 = "black",
+        font_family: []const u8 = "",
         opacity: f64 = 1,
         font_size: f64 = 16,
         bold: bool = false,
         anchor: TextAnchor = .start,
+        filter_id: ?usize = null,
+        unsupported_filter: bool = false,
     };
     var stack: [32]TextState = undefined;
     var depth: usize = 1;
     stack[0] = .{ .m = root_m };
-
-    var runs: std.ArrayList(TextRun) = .empty;
-    errdefer {
-        for (runs.items) |r| a.free(r.text);
-        runs.deinit(a);
+    if (doc.nodes.items.len > 0) {
+        const root = doc.nodes.items[0];
+        if (root.prop("fill")) |f| stack[0].fill = f;
+        if (root.prop("font-family")) |ff| stack[0].font_family = ff;
+        if (root.prop("font-size")) |fs| stack[0].font_size = paint.number(fs, stack[0].font_size);
+        if (root.prop("font-weight")) |fw| stack[0].bold = parseBoldWeight(fw);
+        if (root.prop("text-anchor")) |ta| {
+            if (std.ascii.eqlIgnoreCase(ta, "middle")) stack[0].anchor = .middle else if (std.ascii.eqlIgnoreCase(ta, "end")) stack[0].anchor = .end else stack[0].anchor = .start;
+        }
     }
 
     var i: usize = 0;
@@ -968,7 +1167,8 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
 
         const is_g = std.ascii.eqlIgnoreCase(tag, "g");
         const is_text = std.ascii.eqlIgnoreCase(tag, "text");
-        if (!is_g and !is_text) {
+        const is_image = std.ascii.eqlIgnoreCase(tag, "image");
+        if (!is_g and !is_text and !is_image) {
             i = gt + 1;
             continue;
         }
@@ -976,12 +1176,39 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
         var st = stack[depth - 1];
         if (findXmlAttr(raw_tag, "transform")) |tr| st.m = st.m.mul(geom.transform(tr));
         if (findXmlAttr(raw_tag, "fill")) |f| st.fill = f;
+        if (findXmlAttr(raw_tag, "font-family")) |ff| st.font_family = ff;
         if (findXmlAttr(raw_tag, "opacity")) |op| st.opacity *= std.math.clamp(paint.measure(op, 1, 1), 0, 1);
         if (findXmlAttr(raw_tag, "fill-opacity")) |op| st.opacity *= std.math.clamp(paint.measure(op, 1, 1), 0, 1);
         if (findXmlAttr(raw_tag, "font-size")) |fs| st.font_size = paint.number(fs, st.font_size);
         if (findXmlAttr(raw_tag, "font-weight")) |fw| st.bold = parseBoldWeight(fw);
         if (findXmlAttr(raw_tag, "text-anchor")) |ta| {
             if (std.ascii.eqlIgnoreCase(ta, "middle")) st.anchor = .middle else if (std.ascii.eqlIgnoreCase(ta, "end")) st.anchor = .end else st.anchor = .start;
+        }
+        if (findXmlAttr(raw_tag, "filter")) |flt| {
+            const tf = std.mem.trim(u8, flt, " \t\r\n");
+            if (tf.len == 0 or std.ascii.eqlIgnoreCase(tf, "none")) {
+                st.filter_id = null;
+                st.unsupported_filter = false;
+            } else if (doc.ref(tf)) |fid| {
+                const fnode = doc.nodes.items[fid];
+                var has_blur = false;
+                for (doc.nodes.items[fid + 1 .. fnode.end]) |child| {
+                    if (eq(child.name, "feGaussianBlur")) {
+                        has_blur = true;
+                        break;
+                    }
+                }
+                if (has_blur) {
+                    st.filter_id = fid;
+                    st.unsupported_filter = false;
+                } else {
+                    st.filter_id = null;
+                    st.unsupported_filter = true;
+                }
+            } else {
+                st.filter_id = null;
+                st.unsupported_filter = true;
+            }
         }
 
         if (is_g) {
@@ -990,6 +1217,51 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
                 depth += 1;
             }
             i = gt + 1;
+            continue;
+        }
+
+        if (is_image) {
+            i = gt + 1;
+            if (st.opacity <= 0.01 or st.unsupported_filter or st.filter_id != null) continue;
+            const href = std.mem.trim(u8, findXmlAttr(raw_tag, "href") orelse findXmlAttr(raw_tag, "xlink:href") orelse continue, " \t\r\n");
+            const sub_svg = decodeEmbeddedSvgDataUri(ar, href) orelse continue;
+            if (std.ascii.findIgnoreCase(sub_svg, "<text") == null and std.ascii.findIgnoreCase(sub_svg, "<image") == null) continue;
+            const ix = if (findXmlAttr(raw_tag, "x")) |xv| paint.measure(xv, view_size[0], 0) else 0;
+            const iy = if (findXmlAttr(raw_tag, "y")) |yv| paint.measure(yv, view_size[1], 0) else 0;
+            const iw = if (findXmlAttr(raw_tag, "width")) |wv| paint.measure(wv, view_size[0], 0) else 0;
+            const ih = if (findXmlAttr(raw_tag, "height")) |hv| paint.measure(hv, view_size[1], 0) else 0;
+            if (iw <= 0 or ih <= 0) continue;
+            const sub_doc = xml.Document.parse(ar, sub_svg, dark) catch continue;
+            if (sub_doc.nodes.items.len == 0) continue;
+            const sub_root = sub_doc.nodes.items[0];
+            var sub_origin: P = .{ 0, 0 };
+            var sub_size: P = .{ paint.number(sub_root.attr("width") orelse "", iw), paint.number(sub_root.attr("height") orelse "", ih) };
+            if (sub_root.attr("viewBox")) |box| {
+                var nums: geom.Numbers = .{ .s = box };
+                var parsed_box: [4]f64 = undefined;
+                var ok = true;
+                for (0..4) |k| {
+                    if (nums.next()) |v| parsed_box[k] = v else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    sub_origin = .{ parsed_box[0], parsed_box[1] };
+                    sub_size = .{ parsed_box[2], parsed_box[3] };
+                }
+            }
+            if (sub_size[0] <= 0 or sub_size[1] <= 0) continue;
+            const sub_fit = @min(iw / sub_size[0], ih / sub_size[1]);
+            const sub_px = ix + (iw - sub_size[0] * sub_fit) * 0.5;
+            const sub_py = iy + (ih - sub_size[1] * sub_fit) * 0.5;
+            const sub_local: Matrix = .{
+                .a = sub_fit,
+                .d = sub_fit,
+                .e = sub_px - sub_origin[0] * sub_fit,
+                .f = sub_py - sub_origin[1] * sub_fit,
+            };
+            try extractTextRunsInto(a, ar, sub_svg, sub_doc, st.m.mul(sub_local), sub_size, ink_rgba, dark, runs, embed_depth + 1);
             continue;
         }
 
@@ -1005,14 +1277,32 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
         const inner = data[gt + 1 .. gt + 1 + close_rel];
         i = gt + 1 + close_rel + 7;
 
-        if (st.opacity <= 0.01 or std.ascii.eqlIgnoreCase(st.fill, "none")) continue;
-        // Skip hidden accessibility duplicates (e.g. aria-hidden="true" shadow text is kept, fill="none" skipped).
+        if (st.opacity <= 0.01 or std.ascii.eqlIgnoreCase(st.fill, "none") or st.unsupported_filter) continue;
+        // Resolve Gaussian blur sigma if this run references a `<filter>` with `<feGaussianBlur>`.
+        var blur_sigma: f32 = 0;
+        if (st.filter_id) |fid| {
+            const fnode = doc.nodes.items[fid];
+            for (doc.nodes.items[fid + 1 .. fnode.end]) |child| {
+                if (eq(child.name, "feGaussianBlur")) {
+                    const s = blurSigma(child, st.m);
+                    if (std.math.isFinite(s[0]) and std.math.isFinite(s[1])) {
+                        blur_sigma = @floatCast(@min(@as(f64, 24.0), @max(s[0], s[1])));
+                    }
+                    break;
+                }
+            }
+        }
         const ux = if (findXmlAttr(raw_tag, "x")) |xv| paint.number(xv, 0) else 0;
         const uy = if (findXmlAttr(raw_tag, "y")) |yv| paint.number(yv, 0) else 0;
         const pos = st.m.apply(.{ ux, uy });
+        const scale_x = @sqrt(st.m.a * st.m.a + st.m.b * st.m.b);
         const scale_y = @sqrt(st.m.c * st.m.c + st.m.d * st.m.d);
         const px: f32 = @floatCast(st.font_size * scale_y);
         if (!std.math.isFinite(px) or px < 3.0) continue;
+        const text_length: f32 = if (findXmlAttr(raw_tag, "textLength")) |tlv| blk: {
+            const raw_tl = paint.number(tlv, 0);
+            break :blk if (raw_tl > 0) @floatCast(raw_tl * scale_x) else 0;
+        } else 0;
 
         const decoded = try unescapeXmlText(a, inner);
         if (decoded.len == 0) {
@@ -1027,17 +1317,21 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
             a.free(decoded);
             continue;
         }
+        const fam_copy: []u8 = if (st.font_family.len > 0) try a.dupe(u8, st.font_family) else &.{};
+        errdefer if (fam_copy.len > 0) a.free(fam_copy);
         try runs.append(a, .{
             .text = decoded,
+            .font_family = fam_copy,
             .x = @floatCast(pos[0]),
             .y = @floatCast(pos[1]),
             .px = px,
+            .text_length = text_length,
+            .blur_sigma = blur_sigma,
             .bold = st.bold,
             .anchor = st.anchor,
             .color = col,
         });
     }
-    return runs.toOwnedSlice(a);
 }
 
 test "extractTextRuns parses lockup and shields.io SVG text with transform, anchor and premultiplied opacity" {
@@ -1076,4 +1370,56 @@ test "extractTextRuns parses lockup and shields.io SVG text with transform, anch
     try std.testing.expectApproxEqAbs(@as(f32, 22), runs2[0].px, 0.5);
     try std.testing.expect(runs2[0].color[3] >= 70 and runs2[0].color[3] <= 80);
     try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, runs2[1].color);
+
+    // Real shields.io Zig badge with embedded base64 SVG logo, filtered blur shadow, and textLength.
+    const zig_badge =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="89" height="20">
+        \\  <filter id="blur"><feGaussianBlur stdDeviation="16"/></filter>
+        \\  <g><rect width="44" height="20" fill="#555"/><rect x="44" width="45" height="20" fill="#f7a41d"/></g>
+        \\  <g fill="#fff" text-anchor="middle" font-size="110">
+        \\    <image x="5" y="3" width="14" height="14" href="data:image/svg+xml;base64,PHN2ZyBmaWxsPSJ3aGl0ZSIgdmlld0JveD0iMCAwIDI0IDI0IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxwYXRoIGQ9Im0yMy41MyAxLjAyLTcuNjg2IDMuNDVoLTcuMDZsLTIuOTggMy40NTJoNy4xNzNMLjQ3IDIyLjk4bDcuNjgxLTMuNjA3aDcuMDY1di0uMDAybDIuOTc4LTMuNDUtNy4xNDgtLjAwMSAxMi40ODItMTQuOXpNMCA0LjQ3djE0LjkwMWgxLjg4M2wyLjk4LTMuNDVIMy40NTF2LThoLjk0MmwyLjgyNC0zLjQ1SDB6bTIyLjExNyAwLTIuOTggMy42MDhoMS40MTJ2Ny44NDRoLS45NDJsLTIuOTggMy40NUgyNFY0LjQ3aC0xLjg4M3oiLz48L3N2Zz4="/>
+        \\    <g transform="scale(.1)">
+        \\      <g aria-hidden="true" fill="#010101">
+        \\        <text x="315" y="150" fill-opacity=".8" filter="url(#blur)" textLength="170">Zig</text>
+        \\        <text x="315" y="150" fill-opacity=".3" textLength="170">Zig</text>
+        \\      </g>
+        \\      <text x="315" y="140" textLength="170">Zig</text>
+        \\    </g>
+        \\  </g>
+        \\</svg>
+    ;
+    // Rasterize at 3x (267x60) and confirm bright white Zig logo pixels are rendered inside [x:15..57, y:9..51].
+    const rgba = try rasterizeRgba(a, zig_badge, 267, 60, .{ 255, 255, 255, 255 }, false);
+    defer a.free(rgba);
+    var logo_white_px: usize = 0;
+    for (9..51) |py| {
+        for (15..57) |px| {
+            const off = (py * 267 + px) * 4;
+            if (rgba[off] > 200 and rgba[off + 1] > 200 and rgba[off + 2] > 200) logo_white_px += 1;
+        }
+    }
+    try std.testing.expect(logo_white_px > 200);
+
+    // Blurred halo shadow (sigma = 16 * 0.1 * 3 = 4.8px), crisp 30% drop shadow, and white label.
+    const runs3 = try extractTextRuns(a, zig_badge, 267, 60, .{ 255, 255, 255, 255 }, false);
+    defer freeTextRuns(a, runs3);
+    try std.testing.expectEqual(@as(usize, 3), runs3.len);
+    try std.testing.expectEqualStrings("Zig", runs3[0].text);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.8), runs3[0].blur_sigma, 0.1);
+    try std.testing.expectEqual(@as(f32, 0), runs3[1].blur_sigma);
+    try std.testing.expectApproxEqAbs(@as(f32, 51), runs3[1].text_length, 0.5);
+    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, runs3[2].color);
+
+    // Embedded SVG <image> containing <text> also extracts text runs mapped into the parent canvas.
+    const nested_text_svg =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+        \\  <image x="10" y="0" width="20" height="20" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2020%2020%22%3E%3Ctext%20x%3D%2210%22%20y%3D%2214%22%20font-size%3D%2210%22%20fill%3D%22%23fff%22%3EHi%3C%2Ftext%3E%3C%2Fsvg%3E"/>
+        \\</svg>
+    ;
+    const runs4 = try extractTextRuns(a, nested_text_svg, 80, 40, .{ 255, 255, 255, 255 }, false);
+    defer freeTextRuns(a, runs4);
+    try std.testing.expectEqual(@as(usize, 1), runs4.len);
+    try std.testing.expectEqualStrings("Hi", runs4[0].text);
+    try std.testing.expectApproxEqAbs(@as(f32, 40), runs4[0].x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 28), runs4[0].y, 0.5);
 }

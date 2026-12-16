@@ -762,18 +762,16 @@ fn formatQuotaReset(f: *m.Frame, s: *const m.SettingsState, resets_at: i64) !m.S
     const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
     const diff = stamp - now;
     if (diff <= 60) return s.local("Resets soon", "即将重置");
-    const mins = @divTrunc(diff, 60);
+    const mins: u64 = @intCast(@divTrunc(diff, 60));
     if (mins < 60) return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), mins, s.local("m", " 分钟后重置") });
-    const hours = @divTrunc(mins, 60);
-    const rem_mins = @mod(mins, 60);
+    const hours = mins / 60;
+    const rem_mins = mins % 60;
     if (hours < 24) {
-        if (rem_mins > 0) return f.fmt("{s} {d}{s} {d}{s}", .{ s.local("Resets in", "约"), hours, s.local("h", " 小时"), rem_mins, s.local("m", " 分钟后重置") });
-        return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), hours, s.local("h", " 小时后重置") });
+        return f.fmt("{s} {d}{s} {d:0>2}{s}", .{ s.local("Resets in", "约"), hours, s.local("h", " 小时"), rem_mins, s.local("m", " 分钟后重置") });
     }
-    const days = @divTrunc(hours, 24);
-    const rem_hours = @mod(hours, 24);
-    if (rem_hours > 0) return f.fmt("{s} {d}{s} {d}{s}", .{ s.local("Resets in", "约"), days, s.local("d", " 天"), rem_hours, s.local("h", " 小时后重置") });
-    return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), days, s.local("d", " 天后重置") });
+    const days = hours / 24;
+    const rem_hours = hours % 24;
+    return f.fmt("{s} {d}{s} {d:0>2}{s}", .{ s.local("Resets in", "约"), days, s.local("d", " 天"), rem_hours, s.local("h", " 小时后重置") });
 }
 
 fn localizedSpeedLabel(s: *const m.SettingsState, tier_id: m.Str, raw_name: m.Str) m.Str {
@@ -1215,31 +1213,9 @@ fn agents(p: *Pane) !void {
         try f.emit(.{ .runtime_save_config = .{ .runtime = key, .config = cfg } });
     }
 
-    // Row 2: Default model dropdown
+    // Row 2: Default model (standard Model Picker with search, provider rail, custom & shared providers)
     const models = rt.Models orelse &.{};
-    const ids = try c.temp().alloc(m.Str, models.len + 2);
-    const names = try c.temp().alloc(m.Str, ids.len);
-    var default_model: ?m.protocol.ModelInfo = if (models.len > 0) models[0] else null;
-    var active_model: ?m.protocol.ModelInfo = if (cfg.model.len == 0 and models.len > 0) models[0] else null;
-    for (models, 1..) |model, i| {
-        ids[i] = model.id;
-        names[i] = m.fallback(model.name, model.id);
-        if (model.is_default) default_model = model;
-        if (m.equal(model.id, cfg.model) or (cfg.model.len == 0 and model.is_default)) active_model = model;
-    }
-    ids[0] = "";
-    names[0] = if (default_model) |dm|
-        try f.fmt("{s} ({s})", .{ s.local("CLI default", "CLI 默认模型"), m.fallback(dm.name, dm.id) })
-    else
-        s.local("CLI default", "CLI 默认模型");
-    var model_count = models.len + 1;
-    var model_index = l.selected(ids[0..model_count], cfg.model);
-    if (model_index == 0 and cfg.model.len > 0) {
-        model_index = model_count;
-        ids[model_count] = cfg.model;
-        names[model_count] = cfg.model;
-        model_count += 1;
-    }
+    const active_meta = try m.model_picker.resolveRuntimeModelMeta(s, c.temp(), key, cfg.model);
     const model_field = try p.flatRow(
         s.local("Default model", "默认模型"),
         s.local("Used when a new session leaves the model blank; leave empty to use CLI default.", "新建会话未指定模型时默认使用此值，留空则沿用 CLI 默认配置。"),
@@ -1247,12 +1223,22 @@ fn agents(p: *Pane) !void {
         30,
         true,
     );
-    if (try l.choiceWithIcons(f, m.keyed(id("runtime.model"), key), model_field, names[0..model_count], model_index, .{ .models = .{ .runtime = key, .ids = ids[0..model_count] } })) |i| {
-        try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = ids[i], .effort = "" } });
+    if (try m.model_picker.paint(p, m.keyed(id("runtime.model"), key), model_field, .{
+        .provider = key,
+        .model = cfg.model,
+        .effort = cfg.effort,
+    }, .{
+        .scoped_runtime = key,
+        .allow_cli_default = true,
+        .allow_effort = false,
+        .empty_label = s.local("CLI default", "CLI 默认模型"),
+        .show_add_provider = true,
+    })) |picked| {
+        try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = picked.model, .effort = "" } });
     }
 
     // Row 3: Speed tier (3-segment icon pill for speed-capable runtimes)
-    const advertised_tiers = if (active_model) |model| model.service_tiers orelse &.{} else &.{};
+    const advertised_tiers = active_meta.service_tiers;
     if (advertised_tiers.len > 0 or runtimeSupportsSpeed(key)) {
         var tier_ids: std.ArrayList(m.Str) = .empty;
         var tier_descs: std.ArrayList(m.Str) = .empty;
@@ -1296,16 +1282,16 @@ fn agents(p: *Pane) !void {
     }
 
     // Row 4: Thinking level segmented control (replaced by Orchestrator when model is orchestrator)
-    const orch_opts = if (active_model) |model| model.orchestrator else null;
+    const orch_opts = active_meta.orchestrator;
     const is_orch = m.equal(key, "agy") and orch_opts != null;
     if (!is_orch) {
         const track = m.keyed(id("runtime.effort"), key);
         const draft = try s.editor(m.keyed(track, cfg.model), cfg.effort, false);
-        const advertised = if (active_model) |model| model.efforts orelse &.{} else &.{};
+        const advertised = active_meta.efforts;
         const fallback_levels = [_]m.Str{ "low", "medium", "high", "xhigh", cfg.effort };
         const efforts = if (advertised.len == 0) &fallback_levels else advertised;
         if (advertised.len > 0 or models.len == 0) {
-            if (try @import("thinking_level.zig").controlResolved(p, track, efforts, draft.text(), if (active_model) |am| am.default_effort else "")) |value| {
+            if (try @import("thinking_level.zig").controlResolved(p, track, efforts, draft.text(), active_meta.default_effort)) |value| {
                 try draft.setText(value);
                 try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = cfg.model, .effort = draft.text() } });
             }
@@ -1320,7 +1306,7 @@ fn agents(p: *Pane) !void {
         if (planners.len > 0) {
             const p_opts = try c.temp().alloc(m.Str, planners.len + 1);
             p_opts[0] = s.local("Default", "默认");
-            @memcpy(p_opts[1..], planners);
+            for (planners, 1..) |pid, idx_p| p_opts[idx_p] = try m.model_name.resolveDisplayName(c.temp(), "", pid);
             const cur_p = if (orch.planner_model.len == 0) 0 else l.selected(planners, orch.planner_model) + 1;
             if (try l.choice(f, id("agy.orch.planner"), try p.flatRow(s.local("Orchestrator planner", "编排规划模型"), "", 220, 30, executors.len > 0), p_opts, @min(cur_p, p_opts.len - 1))) |pi| {
                 orch.planner_model = if (pi == 0) "" else planners[pi - 1];
@@ -1331,7 +1317,7 @@ fn agents(p: *Pane) !void {
         if (executors.len > 0) {
             const e_opts = try c.temp().alloc(m.Str, executors.len + 1);
             e_opts[0] = s.local("Default", "默认");
-            @memcpy(e_opts[1..], executors);
+            for (executors, 1..) |eid, idx_e| e_opts[idx_e] = try m.model_name.resolveDisplayName(c.temp(), "", eid);
             const cur_e = if (orch.executor_model.len == 0) 0 else l.selected(executors, orch.executor_model) + 1;
             if (try l.choice(f, id("agy.orch.executor"), try p.flatRow(s.local("Orchestrator executor", "编排执行模型"), "", 220, 30, false), e_opts, @min(cur_e, e_opts.len - 1))) |ei| {
                 orch.executor_model = if (ei == 0) "" else executors[ei - 1];

@@ -39,6 +39,9 @@ pub const ids = struct {
     pub const image_reveal = tree + 16;
     pub const files_back = tree + 17;
     pub const changes_back = tree + 18;
+    pub const tree_ctx_menu = tree + 19;
+    pub const delete_confirm = tree + 20;
+    pub const delete_cancel = tree + 21;
 };
 
 pub fn isMarkdownPath(path: []const u8) bool {
@@ -341,6 +344,13 @@ pub const State = struct {
     md_content_h: f32 = 0,
     md_content_w: f32 = 0,
     pending_open_path: ?[]u8 = null,
+    tree_ctx_open: bool = false,
+    tree_ctx_anchor: Rect = .{},
+    tree_ctx_opened_serial: u64 = 0,
+    tree_ctx_path: ?[]u8 = null,
+    tree_ctx_is_dir: bool = false,
+    pending_delete_path: ?[]u8 = null,
+    pending_delete_is_dir: bool = false,
     /// Optional raw encoded image bytes supplied by host for image preview.
     image_bytes: []const u8 = "",
     image_owned: []u8 = &.{},
@@ -371,6 +381,55 @@ pub const State = struct {
         self.clearPendingOpen();
         self.pending_open_path = copy;
     }
+    pub fn clearTreeCtx(self: *State) void {
+        if (self.tree_ctx_path) |p| self.allocator.free(p);
+        self.tree_ctx_path = null;
+        self.tree_ctx_is_dir = false;
+        self.tree_ctx_open = false;
+    }
+    pub fn setTreeCtxTarget(self: *State, path: ?[]const u8, is_dir: bool) !void {
+        if (path) |raw| {
+            const copy = try self.allocator.dupe(u8, raw);
+            if (self.tree_ctx_path) |old| self.allocator.free(old);
+            self.tree_ctx_path = copy;
+            self.tree_ctx_is_dir = is_dir;
+        } else {
+            if (self.tree_ctx_path) |old| self.allocator.free(old);
+            self.tree_ctx_path = null;
+            self.tree_ctx_is_dir = false;
+        }
+    }
+    pub fn clearPendingDelete(self: *State) void {
+        if (self.pending_delete_path) |p| self.allocator.free(p);
+        self.pending_delete_path = null;
+        self.pending_delete_is_dir = false;
+    }
+    pub fn setPendingDelete(self: *State, path: []const u8, is_dir: bool) !void {
+        const copy = try self.allocator.dupe(u8, path);
+        self.clearPendingDelete();
+        self.pending_delete_path = copy;
+        self.pending_delete_is_dir = is_dir;
+    }
+    pub fn hasAnyExpandedDir(self: *const State) bool {
+        var it = self.loaded_dirs.keyIterator();
+        while (it.next()) |k| {
+            if (!self.collapsed.contains(k.*)) return true;
+        }
+        return false;
+    }
+    pub fn collapseAllDirs(self: *State) !void {
+        var changed = false;
+        for (self.nodes) |node| {
+            if (!node.Directory or node.Path.len == 0) continue;
+            if (!self.collapsed.contains(node.Path) and (self.loaded_dirs.contains(node.Path) or self.hasLoadedChildren(node.Path))) {
+                const dup = try self.allocator.dupe(u8, node.Path);
+                errdefer self.allocator.free(dup);
+                try self.collapsed.put(self.allocator, dup, {});
+                changed = true;
+            }
+        }
+        if (changed) self.collapsed_version +%= 1;
+    }
     fn clearCodeLineCache(self: *State) void {
         var it = self.code_lines.valueIterator();
         while (it.next()) |v| v.line.deinit();
@@ -380,6 +439,8 @@ pub const State = struct {
         const a = self.allocator;
         self.dropImageTexture();
         self.clearPendingOpen();
+        self.clearTreeCtx();
+        self.clearPendingDelete();
         self.clearCodeLineCache();
         self.code_lines.deinit(a);
         self.tree_visible.deinit(a);
@@ -442,6 +503,185 @@ pub const State = struct {
         self.clearCodeLineCache();
         self.editor_version +%= 1;
         self.tree_cache_sig = 0;
+    }
+    /// Reload the currently open document after an external disk change without
+    /// clobbering scroll position or preview mode. Returns false when the file
+    /// on disk has the exact same digest (no-op).
+    pub fn reloadDocumentPreservingScroll(self: *State, file: protocol.File) !bool {
+        if (!std.mem.eql(u8, self.path, file.Path)) {
+            try self.loadDocument(file);
+            return true;
+        }
+        if (self.binary == file.Binary and file.Digest.len > 0 and std.mem.eql(u8, self.digest, file.Digest)) {
+            return false;
+        }
+        const saved_list_vis = self.file_list_visible;
+        const saved_md_preview = self.markdown_preview;
+        const saved_code_scroll = self.editor.scroll_y;
+        const saved_md_scroll = self.md_scroll;
+        try self.loadDocument(file);
+        self.file_list_visible = saved_list_vis;
+        if (!self.binary and isMarkdownPath(self.path)) self.markdown_preview = saved_md_preview;
+        const max_code_scroll = @as(f32, @floatFromInt(self.editor.lineCount())) * row_h;
+        self.editor.scroll_y = std.math.clamp(saved_code_scroll, 0, max_code_scroll);
+        self.code_scroll_anim.reset(self.editor.scroll_y);
+        self.md_scroll = @max(@as(f32, 0), saved_md_scroll);
+        self.md_scroll_anim.reset(self.md_scroll);
+        return true;
+    }
+    /// Reset tree nodes and all folder expand/loaded caches when switching workspace scope.
+    pub fn resetTree(self: *State) void {
+        self.clearTreeCtx();
+        self.clearPendingDelete();
+        self.nodes = &.{};
+        var ckeys = self.collapsed.keyIterator();
+        while (ckeys.next()) |key| self.allocator.free(key.*);
+        self.collapsed.clearRetainingCapacity();
+        var lkeys = self.loaded_dirs.keyIterator();
+        while (lkeys.next()) |key| self.allocator.free(key.*);
+        self.loaded_dirs.clearRetainingCapacity();
+        self.collapsed_version +%= 1;
+        self.loaded_dirs_version +%= 1;
+        self.tree_cache_sig = 0;
+        self.tree_scroll = 0;
+        self.tree_scroll_anim.reset(0);
+        self.painted_tree_scroll = null;
+    }
+    fn hasCollapsedAncestor(self: *const State, path: []const u8) bool {
+        for (path, 0..) |ch, i| {
+            if ((ch == '/' or ch == '\\') and self.collapsed.contains(path[0..i])) return true;
+        }
+        return false;
+    }
+    pub fn isDirExpanded(self: *const State, dir: []const u8) bool {
+        if (dir.len == 0) return true;
+        if (!self.loaded_dirs.contains(dir)) return false;
+        if (self.collapsed.contains(dir)) return false;
+        return !self.hasCollapsedAncestor(dir);
+    }
+    /// Ensure `dir` and all of its ancestor folders are marked expanded/loaded.
+    pub fn markDirBranchExpanded(self: *State, dir: []const u8) !void {
+        var i: usize = 0;
+        while (i <= dir.len) : (i += 1) {
+            const at_sep = i < dir.len and (dir[i] == '/' or dir[i] == '\\');
+            const at_end = i == dir.len;
+            if (!at_sep and !at_end) continue;
+            const prefix = dir[0..i];
+            if (prefix.len == 0) continue;
+            if (self.collapsed.fetchRemove(prefix)) |old| {
+                self.allocator.free(old.key);
+                self.collapsed_version +%= 1;
+            }
+            if (!self.loaded_dirs.contains(prefix)) {
+                const dup = try self.allocator.dupe(u8, prefix);
+                errdefer self.allocator.free(dup);
+                try self.loaded_dirs.put(self.allocator, dup, {});
+                self.loaded_dirs_version +%= 1;
+            }
+        }
+    }
+    /// Collect every currently visible expanded directory that exists in `nodes`,
+    /// ordered shallow-to-deep so parents are refreshed before nested subdirectories.
+    pub fn collectExpandedDirs(self: *const State, a: Allocator) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer out.deinit(a);
+        for (self.nodes) |node| {
+            if (!node.Directory or node.Path.len == 0) continue;
+            if (self.isDirExpanded(node.Path)) {
+                try out.append(a, try a.dupe(u8, node.Path));
+            }
+        }
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                const ld = std.mem.countScalar(u8, lhs, '/') + std.mem.countScalar(u8, lhs, '\\');
+                const rd = std.mem.countScalar(u8, rhs, '/') + std.mem.countScalar(u8, rhs, '\\');
+                if (ld != rd) return ld < rd;
+                return std.ascii.lessThanIgnoreCase(lhs, rhs);
+            }
+        }.lessThan);
+        return out.toOwnedSlice(a);
+    }
+    /// Remove stale paths from `loaded_dirs` and `collapsed` that are no longer
+    /// directories in `live_nodes` (e.g., deleted folders or dir->file renames).
+    pub fn pruneDirStates(self: *State, live_nodes: []const protocol.FileNode) void {
+        if (self.loaded_dirs.count() == 0 and self.collapsed.count() == 0) return;
+        var live_dirs: std.StringHashMapUnmanaged(void) = .empty;
+        defer live_dirs.deinit(self.allocator);
+        for (live_nodes) |node| {
+            if (node.Directory and node.Path.len > 0) {
+                live_dirs.put(self.allocator, node.Path, {}) catch return;
+            }
+        }
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(self.allocator);
+        var lit = self.loaded_dirs.keyIterator();
+        while (lit.next()) |k| {
+            if (!live_dirs.contains(k.*)) stale.append(self.allocator, k.*) catch {};
+        }
+        for (stale.items) |k| {
+            if (self.loaded_dirs.fetchRemove(k)) |old| {
+                self.allocator.free(old.key);
+                self.loaded_dirs_version +%= 1;
+            }
+        }
+        stale.clearRetainingCapacity();
+        var cit = self.collapsed.keyIterator();
+        while (cit.next()) |k| {
+            if (!live_dirs.contains(k.*)) stale.append(self.allocator, k.*) catch {};
+        }
+        for (stale.items) |k| {
+            if (self.collapsed.fetchRemove(k)) |old| {
+                self.allocator.free(old.key);
+                self.collapsed_version +%= 1;
+            }
+        }
+    }
+    fn pathInSubtree(path: []const u8, dir: []const u8) bool {
+        if (std.mem.eql(u8, path, dir)) return true;
+        return path.len > dir.len and std.mem.startsWith(u8, path, dir) and (path[dir.len] == '/' or path[dir.len] == '\\');
+    }
+    /// Mark `dir` (and any cached subdirs inside it) as unloaded so the next
+    /// expand fetches fresh entries from disk.
+    pub fn invalidateDir(self: *State, dir: []const u8) bool {
+        if (dir.len == 0 or self.loaded_dirs.count() == 0) return false;
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(self.allocator);
+        var lit = self.loaded_dirs.keyIterator();
+        while (lit.next()) |k| {
+            if (pathInSubtree(k.*, dir)) stale.append(self.allocator, k.*) catch {};
+        }
+        var removed = false;
+        for (stale.items) |k| {
+            if (self.loaded_dirs.fetchRemove(k)) |old| {
+                self.allocator.free(old.key);
+                self.loaded_dirs_version +%= 1;
+                removed = true;
+            }
+        }
+        return removed;
+    }
+    /// Evict all currently collapsed (or ancestor-collapsed) entries from `loaded_dirs`
+    /// and return their paths so the caller can strip their stale cached descendants.
+    pub fn invalidateCollapsedDirs(self: *State, a: Allocator) ![]const []const u8 {
+        var removed: std.ArrayList([]const u8) = .empty;
+        errdefer removed.deinit(a);
+        if (self.loaded_dirs.count() == 0) return removed.toOwnedSlice(a);
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(self.allocator);
+        var lit = self.loaded_dirs.keyIterator();
+        while (lit.next()) |k| {
+            if (self.collapsed.contains(k.*) or self.hasCollapsedAncestor(k.*)) {
+                try stale.append(self.allocator, k.*);
+            }
+        }
+        for (stale.items) |k| {
+            if (self.loaded_dirs.fetchRemove(k)) |old| {
+                defer self.allocator.free(old.key);
+                try removed.append(a, try a.dupe(u8, old.key));
+                self.loaded_dirs_version +%= 1;
+            }
+        }
+        return removed.toOwnedSlice(a);
     }
     pub fn revealLines(self: *State, first: usize, last: usize) void {
         if (first == 0 or self.binary) return;
@@ -706,6 +946,126 @@ fn getCachedCodeLine(
     return shaped;
 }
 
+fn copyTextToClipboard(c: *C, text: []const u8) void {
+    if (c.clipboard) |cb| cb.write(cb.context, text) catch {} else if (c.window) |win| win.clipboardWrite(text) catch {};
+}
+
+fn paintDeleteConfirmBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
+    const target = s.pending_delete_path orelse return;
+    const p = c.palette;
+    try c.box(bar, 0, p.danger_surface);
+    try c.box(rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(p.danger, 0.35));
+    try c.icon(.trash_2, rect(bar.x + 10, bar.y + 11, 15, 15), p.danger);
+    const msg = try std.fmt.allocPrint(c.temp(), "{s} {s}?", .{
+        if (s.pending_delete_is_dir)
+            tr(s.ui_language, "Delete folder", "确认删除文件夹")
+        else
+            tr(s.ui_language, "Delete", "确认删除"),
+        basename(target),
+    });
+    const cancel_w: f32 = if (s.ui_language == .zh_CN) 52 else 60;
+    const del_w: f32 = if (s.ui_language == .zh_CN) 56 else 64;
+    const cancel_r = rect(bar.right() - cancel_w - 6, bar.y + 5, cancel_w, 28);
+    const del_r = rect(cancel_r.x - del_w - 4, bar.y + 5, del_w, 28);
+    const label_w = @max(0, del_r.x - (bar.x + 32) - 6);
+    try c.labelStyled(rect(bar.x + 32, bar.y, label_w, bar.h), msg, .{ .px = 12, .weight = .medium, .color = p.danger, .ellipsis = true });
+    if ((try w.button(c, ids.delete_confirm, del_r, .{ .variant = .danger, .label = tr(s.ui_language, "Delete", "删除") })).clicked) {
+        const path_copy = try c.temp().dupe(u8, target);
+        s.clearPendingDelete();
+        sink.emit(.{ .delete_file = path_copy });
+        c.requestFrame();
+    } else if ((try w.button(c, ids.delete_cancel, cancel_r, .{ .variant = .ghost, .label = tr(s.ui_language, "Cancel", "取消") })).clicked) {
+        s.clearPendingDelete();
+        c.requestFrame();
+    }
+    for (c.events.items) |ev| {
+        if (ev.input == .key and ev.input.key.code == .escape) {
+            s.clearPendingDelete();
+            c.requestFrame();
+            break;
+        }
+    }
+}
+
+fn paintTreeContextMenu(c: *C, s: *State, sink: Sink) !void {
+    if (!s.tree_ctx_open and !w.popoverMounted(c, ids.tree_ctx_menu)) return;
+    const opened_now = s.tree_ctx_opened_serial == c.serial;
+    const Action = enum { refresh, collapse_all, copy_path, reveal, open_external, delete_item };
+    var items_buf: [6]w.RichMenuItem = undefined;
+    var acts_buf: [6]Action = undefined;
+    var count: usize = 0;
+
+    items_buf[count] = .{ .label = tr(s.ui_language, "Refresh", "刷新"), .icon = .refresh };
+    acts_buf[count] = .refresh;
+    count += 1;
+
+    if (s.tree_ctx_path) |_| {
+        items_buf[count] = .{ .label = tr(s.ui_language, "Copy path", "复制路径"), .icon = .copy, .separator_before = true };
+        acts_buf[count] = .copy_path;
+        count += 1;
+
+        items_buf[count] = .{ .label = tr(s.ui_language, "Reveal in folder", "在文件夹中显示"), .icon = .folder_open };
+        acts_buf[count] = .reveal;
+        count += 1;
+
+        if (!s.tree_ctx_is_dir) {
+            items_buf[count] = .{ .label = tr(s.ui_language, "Open externally", "使用外部应用打开"), .icon = .external_link };
+            acts_buf[count] = .open_external;
+            count += 1;
+        }
+
+        items_buf[count] = .{
+            .label = if (s.tree_ctx_is_dir)
+                tr(s.ui_language, "Delete folder", "删除文件夹")
+            else
+                tr(s.ui_language, "Delete", "删除"),
+            .icon = .trash_2,
+            .danger = true,
+            .separator_before = true,
+        };
+        acts_buf[count] = .delete_item;
+        count += 1;
+    } else {
+        items_buf[count] = .{
+            .label = tr(s.ui_language, "Collapse all", "全部折叠"),
+            .icon = .chevron_right,
+            .enabled = s.hasAnyExpandedDir(),
+            .separator_before = true,
+        };
+        acts_buf[count] = .collapse_all;
+        count += 1;
+    }
+
+    const pick = try w.richContextMenu(c, ids.tree_ctx_menu, s.tree_ctx_anchor, items_buf[0..count], &s.tree_ctx_open, .{
+        .min_width = 176,
+        .opened_this_frame = opened_now,
+    });
+    if (pick.changed and pick.index < count) {
+        switch (acts_buf[pick.index]) {
+            .refresh => {
+                sink.emit(.refresh_files);
+                c.requestFrame();
+            },
+            .collapse_all => {
+                try s.collapseAllDirs();
+                c.requestFrame();
+            },
+            .copy_path => if (s.tree_ctx_path) |path| copyTextToClipboard(c, path),
+            .reveal => if (s.tree_ctx_path) |path| {
+                sink.emit(.{ .reveal_file = try c.temp().dupe(u8, path) });
+            },
+            .open_external => if (s.tree_ctx_path) |path| {
+                sink.emit(.{ .open_external_file = try c.temp().dupe(u8, path) });
+            },
+            .delete_item => if (s.tree_ctx_path) |path| {
+                const copy = try c.temp().dupe(u8, path);
+                try s.setPendingDelete(copy, s.tree_ctx_is_dir);
+                c.requestFrame();
+            },
+        }
+    }
+}
+
 fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     const p = c.palette;
     const inset = r.inset(.all(6));
@@ -734,126 +1094,155 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
         s.tree_scroll = 0;
         s.tree_scroll_anim.reset(0);
     }
-    const list = rect(r.x, filter_rect.bottom() + 5, r.w, r.bottom() - filter_rect.bottom() - 5);
-    if (list.isEmpty()) return;
-    const scope = try Scope.begin(c, list, ids.tree);
-    defer scope.end(c);
-    try c.region(ids.tree, list, false, .default);
-    try s.ensureTreeCache(c.temp());
-    const nodes = s.tree_visible.items;
-    if (nodes.len == 0) {
-        try c.label(list, if (s.filter.text().len == 0) tr(s.ui_language, "No files", "暂无文件") else tr(s.ui_language, "No matching files", "没有匹配的文件"), 12, p.text_subtle, true);
+    var list_top = filter_rect.bottom() + 5;
+    if (s.pending_delete_path != null) {
+        const del_bar = rect(r.x, list_top, r.w, 38);
+        try paintDeleteConfirmBar(c, del_bar, s, sink);
+        list_top = del_bar.bottom();
+    }
+    const list = rect(r.x, list_top, r.w, @max(0, r.bottom() - list_top));
+    if (list.isEmpty()) {
+        try paintTreeContextMenu(c, s, sink);
         return;
     }
-    const row_pitch: f32 = 30;
-    const range = visibleRowsSmooth(c, list, ids.tree, nodes.len, row_pitch, &s.tree_scroll, &s.tree_scroll_anim);
-    const scroll_changed = s.painted_tree_scroll != null and s.painted_tree_scroll.? != range.snapped;
-    s.painted_tree_scroll = range.snapped;
-    const suppress_hover = range.active and c.pressed == null;
-    const tree_first = c.scene.items.items.len;
-    const vis_slice = nodes[range.first..range.last];
-
-    const IconTask = struct {
-        path: []const u8,
-        dir: bool,
-        opened: bool,
-        mark: Rect,
-    };
-    const icon_tasks = try c.temp().alloc(IconTask, vis_slice.len);
-    var icon_count: usize = 0;
-    var row_hovered: u64 = 0;
-    var row_focused: u64 = 0;
-
-    // Pass 1: hit regions, hover fills, folder chevrons, and filename labels (batched in mask atlas).
-    for (vis_slice, 0..) |index, i| {
-        const node = s.nodes[index];
-        const item = rect(list.x + 4, list.y + range.offset + n(i) * row_pitch, list.w - 8, row_pitch - 1);
-        const row_id = std.hash.Wyhash.hash(ids.tree, node.Path);
-        const cp_id = w.childId(row_id, 77);
-        const hit = try c.control(row_id, item, true);
-        const selected = std.mem.eql(u8, node.Path, s.path);
-        const row_hot = !suppress_hover and (hit.hovered or c.hovered == cp_id);
-        if (row_hot) row_hovered = row_id;
-        if (hit.focused) row_focused = row_id;
-        if (!selected and row_hot) try c.box(item, 7, ui.glass.glassHoverBg(p));
-        if (hit.clicked) {
-            if (node.Directory) {
-                if (!s.tree_has_children.items[index] and !s.loaded_dirs.contains(node.Path)) {
-                    if (s.collapsed.fetchRemove(node.Path)) |old| {
-                        s.allocator.free(old.key);
-                        s.collapsed_version +%= 1;
-                    }
-                    const kdup = try s.allocator.dupe(u8, node.Path);
-                    errdefer s.allocator.free(kdup);
-                    try s.loaded_dirs.put(s.allocator, kdup, {});
-                    s.loaded_dirs_version +%= 1;
-                    sink.emit(.{ .open_dir = node.Path });
-                } else {
-                    _ = try s.toggleFolder(node.Path);
-                }
-            } else {
-                if (selected) {
-                    s.file_list_visible = false;
-                } else if (s.dirty() and !selected) {
-                    s.file_list_visible = false;
-                    try s.setPendingOpen(node.Path);
-                } else {
-                    s.clearPendingOpen();
-                    sink.emit(.{ .open_file = node.Path });
-                }
-            }
+    {
+        const scope = try Scope.begin(c, list, ids.tree);
+        defer scope.end(c);
+        try c.region(ids.tree, list, false, .default);
+        if (c.contextClick(ids.tree)) |pt| {
+            try s.setTreeCtxTarget(null, false);
+            s.tree_ctx_anchor = rect(pt.x, pt.y, 1, 1);
+            s.tree_ctx_open = true;
+            s.tree_ctx_opened_serial = c.serial;
             c.requestFrame();
         }
-        const depth = std.mem.countScalar(u8, node.Path, '/') + std.mem.countScalar(u8, node.Path, '\\');
-        const x = item.x + @min(item.w * 0.5, 4 + 12 * n(depth));
-        const opened = node.Directory and !s.collapsed.contains(node.Path) and (s.tree_has_children.items[index] or s.loaded_dirs.contains(node.Path));
-        if (node.Directory) try c.icon(if (opened) .chevron_down else .chevron_right, rect(x, item.y + 8.5, 12, 12), p.icon_muted);
-        icon_tasks[icon_count] = .{ .path = node.Path, .dir = node.Directory, .opened = opened, .mark = rect(x + 14, item.y + 7, 15, 15) };
-        icon_count += 1;
-        const trail_w: f32 = if (row_hot) 26 else 4;
-        try c.labelStyled(rect(x + 34, item.y, @max(0, item.right() - x - 34 - trail_w), item.h), if (node.Name.len > 0) node.Name else basename(node.Path), .{ .px = 12.5, .weight = if (node.Directory) w.numericWeight(520) else w.numericWeight(440), .color = p.text, .ellipsis = true });
-        if (row_hot) {
-            const cpr = rect(item.right() - 24, item.y + 3.5, 22, 22);
-            const cph = try w.iconButton(c, cp_id, cpr, .copy, .{ .tooltip = tr(s.ui_language, "Copy path", "复制路径") });
-            if (cph.clicked) {
-                if (c.clipboard) |cb| cb.write(cb.context, node.Path) catch {} else if (c.window) |win| win.clipboardWrite(node.Path) catch {};
+        try s.ensureTreeCache(c.temp());
+        const nodes = s.tree_visible.items;
+        if (nodes.len == 0) {
+            try c.label(list, if (s.filter.text().len == 0) tr(s.ui_language, "No files", "暂无文件") else tr(s.ui_language, "No matching files", "没有匹配的文件"), 12, p.text_subtle, true);
+        } else {
+            const row_pitch: f32 = 30;
+            const range = visibleRowsSmooth(c, list, ids.tree, nodes.len, row_pitch, &s.tree_scroll, &s.tree_scroll_anim);
+            const scroll_changed = s.painted_tree_scroll != null and s.painted_tree_scroll.? != range.snapped;
+            s.painted_tree_scroll = range.snapped;
+            const suppress_hover = range.active and c.pressed == null;
+            const tree_first = c.scene.items.items.len;
+            const vis_slice = nodes[range.first..range.last];
+
+            const IconTask = struct {
+                path: []const u8,
+                dir: bool,
+                opened: bool,
+                mark: Rect,
+            };
+            const icon_tasks = try c.temp().alloc(IconTask, vis_slice.len);
+            var icon_count: usize = 0;
+            var row_hovered: u64 = 0;
+            var row_focused: u64 = 0;
+
+            // Pass 1: hit regions, hover fills, folder chevrons, and filename labels (batched in mask atlas).
+            for (vis_slice, 0..) |index, i| {
+                const node = s.nodes[index];
+                const item = rect(list.x + 4, list.y + range.offset + n(i) * row_pitch, list.w - 8, row_pitch - 1);
+                const row_id = std.hash.Wyhash.hash(ids.tree, node.Path);
+                const cp_id = w.childId(row_id, 77);
+                const hit = try c.control(row_id, item, true);
+                const selected = std.mem.eql(u8, node.Path, s.path);
+                const ctx_target = s.tree_ctx_open and s.tree_ctx_path != null and std.mem.eql(u8, s.tree_ctx_path.?, node.Path);
+                const row_hot = !suppress_hover and (hit.hovered or c.hovered == cp_id);
+                if (row_hot) row_hovered = row_id;
+                if (hit.focused) row_focused = row_id;
+                if (ctx_target) {
+                    try c.border(item, 7, ui.glass.glassHoverBg(p), ui.theme.withAlpha(p.accent, 0.45), 1);
+                } else if (!selected and row_hot) {
+                    try c.box(item, 7, ui.glass.glassHoverBg(p));
+                }
+                if (c.contextClick(row_id) orelse c.contextClick(cp_id)) |pt| {
+                    try s.setTreeCtxTarget(node.Path, node.Directory);
+                    s.tree_ctx_anchor = rect(pt.x, pt.y, 1, 1);
+                    s.tree_ctx_open = true;
+                    s.tree_ctx_opened_serial = c.serial;
+                    c.requestFrame();
+                }
+                if (hit.clicked) {
+                    if (node.Directory) {
+                        if (!s.tree_has_children.items[index] and !s.loaded_dirs.contains(node.Path)) {
+                            if (s.collapsed.fetchRemove(node.Path)) |old| {
+                                s.allocator.free(old.key);
+                                s.collapsed_version +%= 1;
+                            }
+                            const kdup = try s.allocator.dupe(u8, node.Path);
+                            errdefer s.allocator.free(kdup);
+                            try s.loaded_dirs.put(s.allocator, kdup, {});
+                            s.loaded_dirs_version +%= 1;
+                            sink.emit(.{ .open_dir = node.Path });
+                        } else {
+                            _ = try s.toggleFolder(node.Path);
+                        }
+                    } else {
+                        if (selected) {
+                            s.file_list_visible = false;
+                        } else if (s.dirty() and !selected) {
+                            s.file_list_visible = false;
+                            try s.setPendingOpen(node.Path);
+                        } else {
+                            s.clearPendingOpen();
+                            sink.emit(.{ .open_file = node.Path });
+                        }
+                    }
+                    c.requestFrame();
+                }
+                const depth = std.mem.countScalar(u8, node.Path, '/') + std.mem.countScalar(u8, node.Path, '\\');
+                const x = item.x + @min(item.w * 0.5, 4 + 12 * n(depth));
+                const opened = node.Directory and !s.collapsed.contains(node.Path) and (s.tree_has_children.items[index] or s.loaded_dirs.contains(node.Path));
+                if (node.Directory) try c.icon(if (opened) .chevron_down else .chevron_right, rect(x, item.y + 8.5, 12, 12), p.icon_muted);
+                icon_tasks[icon_count] = .{ .path = node.Path, .dir = node.Directory, .opened = opened, .mark = rect(x + 14, item.y + 7, 15, 15) };
+                icon_count += 1;
+                const trail_w: f32 = if (row_hot) 26 else 4;
+                try c.labelStyled(rect(x + 34, item.y, @max(0, item.right() - x - 34 - trail_w), item.h), if (node.Name.len > 0) node.Name else basename(node.Path), .{ .px = 12.5, .weight = if (node.Directory) w.numericWeight(520) else w.numericWeight(440), .color = p.text, .ellipsis = true });
+                if (row_hot) {
+                    const cpr = rect(item.right() - 24, item.y + 3.5, 22, 22);
+                    const cph = try w.iconButton(c, cp_id, cpr, .copy, .{ .tooltip = tr(s.ui_language, "Copy path", "复制路径") });
+                    if (cph.clicked) copyTextToClipboard(c, node.Path);
+                }
+            }
+            // Pass 2: file & folder color icons batched together (prevents alternating mask/color draw splits).
+            for (icon_tasks[0..icon_count]) |task| {
+                if (task.dir) {
+                    try c.icons.drawFileIcon(c.scene, if (task.opened) .file_folder_open else .file_folder, task.mark, &c.palette, c.scale);
+                } else {
+                    try c.fileIcon(task.path, task.mark);
+                }
+            }
+            var pill_animating = false;
+            if (s.tree_selected_row) |row_i| {
+                const target_pill = rect(4, n(row_i) * row_pitch, list.w - 8, row_pitch - 1);
+                var pill = try c.elasticPillFor(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), target_pill, false, 0.06, c.focus_visible);
+                if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
+                pill.x += list.x;
+                pill.y += list.y - range.snapped;
+                if (!pill.intersect(list).isEmpty()) {
+                    const before_pill = c.scene.items.items.len;
+                    try ui.glass.paintLiquidActivePill(c, pill, 7, 1);
+                    const slice = c.scene.items.items[tree_first..];
+                    std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
+                }
+            }
+            const tree_end = c.scene.items.items.len;
+            if ((range.active or scroll_changed) and nav_settled and !pill_animating) {
+                var kh = std.hash.Wyhash.init(0x7472626c);
+                kh.update(std.mem.asBytes(&s.tree_cache_sig));
+                kh.update(std.mem.asBytes(&c.scale));
+                kh.update(std.mem.asBytes(&p.dark));
+                kh.update(std.mem.asBytes(&p.preset));
+                kh.update(std.mem.asBytes(&p.glass_level));
+                kh.update(std.mem.asBytes(&row_hovered));
+                kh.update(std.mem.asBytes(&row_focused));
+                attachWorkspaceScrollBlit(c, tree_first, tree_end, list, range.scroll_px, kh.final());
             }
         }
     }
-    // Pass 2: file & folder color icons batched together (prevents alternating mask/color draw splits).
-    for (icon_tasks[0..icon_count]) |task| {
-        if (task.dir) {
-            try c.icons.drawFileIcon(c.scene, if (task.opened) .file_folder_open else .file_folder, task.mark, &c.palette, c.scale);
-        } else {
-            try c.fileIcon(task.path, task.mark);
-        }
-    }
-    var pill_animating = false;
-    if (s.tree_selected_row) |row_i| {
-        const target_pill = rect(4, n(row_i) * row_pitch, list.w - 8, row_pitch - 1);
-        var pill = try c.elasticPillFor(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), target_pill, false, 0.06, c.focus_visible);
-        if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
-        pill.x += list.x;
-        pill.y += list.y - range.snapped;
-        if (!pill.intersect(list).isEmpty()) {
-            const before_pill = c.scene.items.items.len;
-            try ui.glass.paintLiquidActivePill(c, pill, 7, 1);
-            const slice = c.scene.items.items[tree_first..];
-            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
-        }
-    }
-    const tree_end = c.scene.items.items.len;
-    if ((range.active or scroll_changed) and nav_settled and !pill_animating) {
-        var kh = std.hash.Wyhash.init(0x7472626c);
-        kh.update(std.mem.asBytes(&s.tree_cache_sig));
-        kh.update(std.mem.asBytes(&c.scale));
-        kh.update(std.mem.asBytes(&p.dark));
-        kh.update(std.mem.asBytes(&p.preset));
-        kh.update(std.mem.asBytes(&p.glass_level));
-        kh.update(std.mem.asBytes(&row_hovered));
-        kh.update(std.mem.asBytes(&row_focused));
-        attachWorkspaceScrollBlit(c, tree_first, tree_end, list, range.scroll_px, kh.final());
-    }
+    try paintTreeContextMenu(c, s, sink);
 }
 
 pub fn syntaxInk(p: ui.theme.Palette, kind: rich.syntax.TokenKind) Color {
@@ -1433,6 +1822,7 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
             try c.label(seg_r.inset(.symmetric(4, 0)), seg, 12, if (hit.hovered) p.text else p.text_muted, true);
             if (hit.clicked) {
                 s.file_list_visible = true;
+                try s.markDirBranchExpanded(prefix);
                 sink.emit(.{ .open_dir = prefix });
                 c.requestFrame();
             }
@@ -2010,4 +2400,154 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
     } else {
         try c.label(body, tr(s.ui_language, "Loading diff…", "正在加载差异…"), 13, c.palette.text_subtle, true);
     }
+}
+
+test "file tree state tracks expanded dirs, prunes deleted folders, invalidates collapsed caches, and preserves scroll on reload" {
+    const t = std.testing;
+    var st = try State.init(t.allocator);
+    defer st.deinit();
+
+    const nodes = [_]protocol.FileNode{
+        .{ .Name = "gui", .Path = "gui", .Directory = true },
+        .{ .Name = "src", .Path = "gui/src", .Directory = true },
+        .{ .Name = "main.zig", .Path = "gui/src/main.zig", .Directory = false },
+        .{ .Name = "docs", .Path = "docs", .Directory = true },
+        .{ .Name = "gone", .Path = "gone", .Directory = true },
+    };
+    st.nodes = &nodes;
+
+    try st.markDirBranchExpanded("gui/src");
+    try st.markDirBranchExpanded("docs");
+    try st.markDirBranchExpanded("gone");
+    try t.expect(st.isDirExpanded("gui"));
+    try t.expect(st.isDirExpanded("gui/src"));
+    try t.expect(st.isDirExpanded("docs"));
+
+    // Shallow-to-deep order guarantees parents refresh before children.
+    const expanded = try st.collectExpandedDirs(t.allocator);
+    defer {
+        for (expanded) |p| t.allocator.free(p);
+        t.allocator.free(expanded);
+    }
+    try t.expectEqual(@as(usize, 4), expanded.len);
+    try t.expectEqualStrings("docs", expanded[0]);
+    try t.expectEqualStrings("gone", expanded[1]);
+    try t.expectEqualStrings("gui", expanded[2]);
+    try t.expectEqualStrings("gui/src", expanded[3]);
+
+    // Collapsing "gui" hides "gui/src" and marks both for eviction on invalidation.
+    _ = try st.toggleFolder("gui");
+    try t.expect(!st.isDirExpanded("gui"));
+    try t.expect(!st.isDirExpanded("gui/src"));
+    const evicted = try st.invalidateCollapsedDirs(t.allocator);
+    defer {
+        for (evicted) |p| t.allocator.free(p);
+        t.allocator.free(evicted);
+    }
+    try t.expectEqual(@as(usize, 2), evicted.len);
+    try t.expect(!st.loaded_dirs.contains("gui"));
+    try t.expect(!st.loaded_dirs.contains("gui/src"));
+    try t.expect(st.loaded_dirs.contains("docs"));
+
+    // Pruning against a tree without "gone" removes stale folder caches.
+    st.pruneDirStates(nodes[0..4]);
+    try t.expect(!st.loaded_dirs.contains("gone"));
+    try t.expect(st.loaded_dirs.contains("docs"));
+
+    // Reset clears both loaded_dirs and collapsed cleanly.
+    st.resetTree();
+    try t.expectEqual(@as(usize, 0), st.nodes.len);
+    try t.expectEqual(@as(usize, 0), st.loaded_dirs.count());
+    try t.expectEqual(@as(usize, 0), st.collapsed.count());
+
+    // Document reload with identical digest is a no-op; changed digest preserves scroll.
+    try st.loadDocument(.{ .Path = "a.zig", .Text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", .Digest = "d1" });
+    st.editor.scroll_y = 84;
+    try t.expect(!(try st.reloadDocumentPreservingScroll(.{ .Path = "a.zig", .Text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", .Digest = "d1" })));
+    try t.expectEqual(@as(f32, 84), st.editor.scroll_y);
+    try t.expect(try st.reloadDocumentPreservingScroll(.{ .Path = "a.zig", .Text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n", .Digest = "d2" }));
+    try t.expectEqual(@as(f32, 84), st.editor.scroll_y);
+    try t.expectEqualStrings("d2", st.digest);
+}
+
+test "file tree right-click menu supports refresh on blank space and red delete confirmation on files" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 420, 560, false);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = true;
+
+    var st = try State.init(t.allocator);
+    defer st.deinit();
+    st.ui_language = .zh_CN;
+    const nodes = [_]protocol.FileNode{
+        .{ .Name = "src", .Path = "src", .Directory = true },
+        .{ .Name = "README.md", .Path = "README.md", .Directory = false },
+    };
+    st.nodes = &nodes;
+
+    const Host = struct {
+        s: *State,
+        refreshes: usize = 0,
+        deleted: ?[]u8 = null,
+        a: Allocator,
+
+        fn dispatch(ctx: ?*anyopaque, act: ws.WorkspaceAction) void {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (act) {
+                .refresh_files => h.refreshes += 1,
+                .delete_file => |p| {
+                    if (h.deleted) |old| h.a.free(old);
+                    h.deleted = h.a.dupe(u8, p) catch null;
+                },
+                else => {},
+            }
+        }
+        fn paint(c: *C, r: Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try paintFiles(c, r, h.s, .{ .context = h, .dispatch = dispatch });
+        }
+        fn region(c: *C, key: u64) ?Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &st, .a = t.allocator };
+    defer if (host.deleted) |d| t.allocator.free(d);
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+
+    // 1. Right-click blank space below file rows -> Refresh item emits `.refresh_files`.
+    try tester.ctx.feed(.{ .context = .{ .x = 180, .y = 320 } });
+    try tester.frame();
+    try t.expect(st.tree_ctx_open);
+    try t.expect(st.tree_ctx_path == null);
+    const refresh_item = Host.region(tester.ctx, w.childId(ids.tree_ctx_menu, 0)) orelse return error.MissingRefreshMenuItem;
+    try tester.click(refresh_item.x + refresh_item.w / 2, refresh_item.y + refresh_item.h / 2);
+    try tester.frame();
+    try t.expectEqual(@as(usize, 1), host.refreshes);
+    try t.expect(!st.tree_ctx_open);
+
+    // 2. Right-click README.md row -> click red Delete item (index 4) -> confirm bar -> emits `.delete_file`.
+    const readme_id = std.hash.Wyhash.hash(ids.tree, "README.md");
+    const readme_r = Host.region(tester.ctx, readme_id) orelse return error.MissingReadmeRow;
+    try tester.ctx.feed(.{ .context = .{ .x = readme_r.x + 40, .y = readme_r.y + readme_r.h / 2 } });
+    try tester.frame();
+    try t.expect(st.tree_ctx_open);
+    try t.expectEqualStrings("README.md", st.tree_ctx_path.?);
+    const del_item = Host.region(tester.ctx, w.childId(ids.tree_ctx_menu, 4)) orelse return error.MissingDeleteMenuItem;
+    try tester.click(del_item.x + del_item.w / 2, del_item.y + del_item.h / 2);
+    try tester.frame();
+    try t.expect(!st.tree_ctx_open);
+    try t.expect(st.pending_delete_path != null);
+    try t.expectEqualStrings("README.md", st.pending_delete_path.?);
+
+    // 3. Next painted frame shows the red confirm bar; clicking Delete emits `.delete_file = "README.md"`.
+    try tester.frame();
+    const confirm_btn = Host.region(tester.ctx, ids.delete_confirm) orelse return error.MissingDeleteConfirmButton;
+    try tester.click(confirm_btn.x + confirm_btn.w / 2, confirm_btn.y + confirm_btn.h / 2);
+    try tester.frame();
+    try t.expect(st.pending_delete_path == null);
+    try t.expect(host.deleted != null);
+    try t.expectEqualStrings("README.md", host.deleted.?);
 }

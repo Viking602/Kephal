@@ -286,9 +286,7 @@ fn isAppServerBinary(path: []const u8) bool {
 fn connect(a: Allocator, opts: Options, detail: *[]u8) !Client {
     if (opts.endpoint_override.len > 0) return dialHello(a, opts.endpoint_override);
 
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const tio = threaded.io();
+    const tio = @import("../workspace/workspace.zig").sharedProcIo();
 
     const base = if (opts.data_dir.len > 0 and !std.mem.eql(u8, opts.data_dir, ":memory:"))
         try std.fs.path.join(a, &.{ opts.data_dir, "runtime-profiles", "dim", "home" })
@@ -834,7 +832,7 @@ const Turn = struct {
         var sel = parseModelSelection(opts.model);
         var startup: ?std.json.Value = null;
         if (opts.settings_json.len > 0) {
-            if (wire.resolveCustomModel(self.ar, opts.settings_json, opts.model, firstNonEmpty(opts.thread_id, opts.run_id))) |b| {
+            if (wire.resolveCustomModelWithDataDir(self.ar, opts.data_dir, opts.settings_json, opts.model, firstNonEmpty(opts.thread_id, opts.run_id))) |b| {
                 sel = .{ .modelId = b.model_id };
                 startup = std.json.parseFromSliceLeaky(std.json.Value, self.ar, b.startup_json, .{}) catch null;
             }

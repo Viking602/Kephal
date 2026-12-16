@@ -819,7 +819,7 @@ fn paintImageRow(
                 const sc = @min(@as(f32, 1), @min(area.w, 320) / ow);
                 w_dip = ow * sc;
                 h_dip = oh * sc;
-                radius = 4;
+                radius = if (t.is_svg) 0 else 4;
             } else if (is_lockup) {
                 const sc = @min(@as(f32, 1), area.w / ow);
                 w_dip = ow * sc;
@@ -852,7 +852,12 @@ fn paintImageRow(
             const hit = try c.control(img.key, box, true);
             if (tex) |t| {
                 if (draw_frame) try c.box(box, radius, c.palette.surface_raised);
-                try c.scene.image(c.pixels(box), radius * c.scale, t.handle, .{ 0, 0, 1, 1 }, t.handle);
+                const raw_q = c.pixels(box);
+                const draw_q = if (!draw_frame)
+                    ui.scene.Rect{ @round(raw_q[0]), @round(raw_q[1]), @round(raw_q[2]), @round(raw_q[3]) }
+                else
+                    raw_q;
+                try c.scene.image(draw_q, radius * c.scale, t.handle, .{ 0, 0, 1, 1 }, t.handle);
                 if (draw_frame) {
                     try c.border(box, radius, @splat(0), if (hit.hovered) c.palette.accent else c.palette.border_subtle, 1);
                     if (img.link.len == 0 and hit.hovered and box.w >= 34 and box.h >= 34) {
@@ -906,6 +911,7 @@ pub const ImageTex = struct {
     height: u32,
     original_width: u32,
     original_height: u32,
+    is_svg: bool = false,
 };
 pub const ImageResolver = struct {
     context: ?*anyopaque = null,

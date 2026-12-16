@@ -392,10 +392,43 @@ pub const Engine = struct {
         baseline_y: f32,
         anchor: CompositeAnchor,
         premul_rgba: [4]u8,
+        font_family: []const u8,
+        target_width: f32,
     ) void {
-        if (bytes.len == 0 or dst_w == 0 or dst_h == 0 or premul_rgba[3] == 0) return;
+        if (bytes.len == 0 or dst_w == 0 or dst_h == 0 or premul_rgba[3] == 0 or dst.len < @as(usize, dst_w) * dst_h * 4) return;
+        const prev_sans = e.preferred_sans;
+        if (font_family.len > 0) {
+            var it = std.mem.splitScalar(u8, font_family, ',');
+            while (it.next()) |raw_name| {
+                const name = std.mem.trim(u8, raw_name, " \t\r\n'\"");
+                if (name.len == 0 or
+                    std.ascii.eqlIgnoreCase(name, "sans-serif") or
+                    std.ascii.eqlIgnoreCase(name, "serif") or
+                    std.ascii.eqlIgnoreCase(name, "monospace")) continue;
+                if (e.familyIndex(name)) |idx| {
+                    e.preferred_sans = idx;
+                    break;
+                }
+            }
+        }
+        defer e.preferred_sans = prev_sans;
         var line = e.shapeSingleLine(bytes, spec) catch return;
         defer line.deinit();
+        // Never stretch glyphs apart (which breaks Verdana badge spacing), but if a
+        // fallback font shapes wider than SVG `textLength`, scale font size down gently
+        // so middle-anchored labels never overflow their badge segment.
+        if (target_width > 0 and line.width > target_width * 1.03) {
+            const min_px = @min(spec.px, @as(f32, 4.0));
+            const scaled_px = @max(min_px, spec.px * (target_width / line.width));
+            if (scaled_px < spec.px) {
+                var fit_spec = spec;
+                fit_spec.px = scaled_px;
+                if (e.shapeSingleLine(bytes, fit_spec)) |shrunk| {
+                    line.deinit();
+                    line = shrunk;
+                } else |_| {}
+            }
+        }
         const origin_x: f32 = switch (anchor) {
             .start => x,
             .middle => x - line.width * 0.5,
@@ -403,6 +436,25 @@ pub const Engine = struct {
         };
         const iw: i32 = @intCast(dst_w);
         const ih: i32 = @intCast(dst_h);
+        // Match the GPU fragment shader's DirectWrite 1.8 gamma + contrast curve
+        // (`scene.zig:328` / `fast_ui.vert:71-76` / `fast_ui.frag:36-38`) so white text on
+        // dark/colored badges and dark text on light lockups preserve full stroke weight.
+        const a_u8: f32 = @floatFromInt(premul_rgba[3]);
+        const r_s = @min(@as(f32, 1.0), @as(f32, @floatFromInt(premul_rgba[0])) / a_u8);
+        const g_s = @min(@as(f32, 1.0), @as(f32, @floatFromInt(premul_rgba[1])) / a_u8);
+        const b_s = @min(@as(f32, 1.0), @as(f32, @floatFromInt(premul_rgba[2])) / a_u8);
+        const k_contrast = std.math.clamp(3.0 - 4.0 * (r_s * 0.3 + g_s * 0.59 + b_s * 0.11), 0.0, 1.0);
+        const f_lum = r_s * 0.25 + g_s * 0.5 + b_s * 0.25;
+        const c1 = 0.148054421 * f_lum - 0.894594550;
+        const c0 = 1.47590804 * f_lum - 0.324668258;
+        var gamma_lut: [256]u16 = undefined;
+        gamma_lut[0] = 0;
+        for (1..256) |idx| {
+            const raw_a = @as(f32, @floatFromInt(idx)) / 255.0;
+            const adj = raw_a * (k_contrast + 1.0) / (k_contrast * raw_a + 1.0);
+            const corr = std.math.clamp(adj + adj * (1.0 - adj) * (c1 * adj + c0), 0.0, 1.0);
+            gamma_lut[idx] = @intFromFloat(@round(corr * 255.0));
+        }
         for (line.data.cells) |cell| {
             const g = cell.g;
             const gw = g.rect[2];
@@ -420,7 +472,9 @@ pub const Engine = struct {
                 for (0..gw) |sx| {
                     const dx = gx0 + @as(i32, @intCast(sx));
                     if (dx < 0 or dx >= iw) continue;
-                    const cov: u16 = e.mask.pixels[mask_row + sx];
+                    const raw_cov = e.mask.pixels[mask_row + sx];
+                    if (raw_cov == 0) continue;
+                    const cov: u16 = gamma_lut[raw_cov];
                     if (cov == 0) continue;
                     const sr: u16 = (@as(u16, premul_rgba[0]) * cov + 127) / 255;
                     const sg: u16 = (@as(u16, premul_rgba[1]) * cov + 127) / 255;

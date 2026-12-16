@@ -138,7 +138,7 @@ fn killWindowsTree(handle: std.process.Child.Id) void {
     if (win_pid == 0) return;
     var buf: [16]u8 = undefined;
     const pid_str = std.fmt.bufPrint(&buf, "{d}", .{win_pid}) catch return;
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
     var child = std.process.spawn(io, .{
         .argv = &.{ "taskkill", "/T", "/F", "/PID", pid_str },
         .stdin = .ignore,
@@ -177,7 +177,7 @@ pub const FileLock = struct {
     path: []u8,
 
     pub fn tryAcquire(a: Allocator, lock_dir: []const u8, file_name: []const u8, meta: OwnerMeta) LockError!FileLock {
-        const io = std.Io.Threaded.global_single_threaded.io();
+        const io = @import("../workspace/workspace.zig").sharedProcIo();
         std.Io.Dir.cwd().createDirPath(io, lock_dir) catch {};
 
         const full_path = try std.fs.path.join(a, &.{ lock_dir, file_name });
@@ -253,7 +253,7 @@ pub fn readLockOwnerAlloc(a: Allocator, lock_dir: []const u8, prefix: []const u8
     const fname = hashKeyHex(prefix, raw_key, &name_buf);
     const full = std.fs.path.join(a, &.{ lock_dir, fname }) catch return null;
     defer a.free(full);
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
     return std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(4096)) catch null;
 }
 

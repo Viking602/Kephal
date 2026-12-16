@@ -189,6 +189,8 @@ pub const Run = struct {
     ID: String = "",
     ThreadID: String = "",
     Kind: String = "",
+    Runtime: String = "",
+    Model: String = "",
     Input: String = "",
     ProviderID: String = "",
     InstanceID: String = "",
@@ -222,6 +224,7 @@ pub const Entry = struct {
     Seq: i64 = 0,
     ID: String = "",
     RunID: String = "",
+    Runtime: String = "",
     Kind: String = "",
     Title: String = "",
     Text: String = "",
@@ -339,19 +342,15 @@ pub fn canonicalRuntimeId(raw: String) String {
     return "";
 }
 
+/// Canonical agents eligible for third-party custom providers: every agent except `agy`.
+pub const custom_provider_agents = [_]String{ "codex", "claude", "dim", "pi", "opencode" };
+
 /// The runtimes that a custom provider serves. Enabled settings can arrive
-/// before runtime discovery, so a legacy provider without an explicit agent
-/// list inherits the daemon's protocol-compatible runtimes.
+/// before runtime discovery; third-party custom providers default to every
+/// built-in agent except `agy`.
 pub fn providerAgents(provider: ProviderConfig) []const String {
     if (provider.agents) |agents| if (agents.len > 0) return agents;
-    const api = std.mem.trim(u8, provider.api, " \r\n\t");
-    inline for (.{ "anthropic", "anthropic-messages", "claude" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "claude", "dim", "pi", "opencode" };
-    inline for (.{ "google", "gemini", "google-generative-ai" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "dim", "pi", "opencode" };
-    inline for (.{ "multi", "multi-protocol", "magpie", "magpie-gateway", "opencode-go", "opencode_go", "opencode" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "codex", "claude", "dim", "pi", "opencode" };
-    return &.{ "codex", "dim", "pi", "opencode" };
+    return &custom_provider_agents;
 }
 
 pub const RuntimeInfo = struct {
@@ -589,6 +588,7 @@ pub const ProviderConfig = struct {
     api: String = "",
     base_url: String = "",
     protocol_urls: ?Map(String) = null,
+    auth_mode: String = "",
     api_key: String = "",
     headers: ?Map(String) = null,
     /// Codex image tool output handling for Responses gateways: "" (auto), "user_message" or "native".
@@ -969,8 +969,10 @@ pub const ProviderQuotaInfo = struct {
 };
 
 pub const FetchProviderModelsParams = struct {
+    provider_id: String = "",
     api: String = "",
     base_url: String = "",
+    auth_mode: String = "",
     api_key: String = "",
     headers: ?Map(String) = null,
 };
@@ -983,8 +985,10 @@ pub const FetchProviderModelsResult = struct {
 };
 
 pub const TestProviderConnectionParams = struct {
+    provider_id: String = "",
     api: String = "",
     base_url: String = "",
+    auth_mode: String = "",
     api_key: String = "",
     headers: ?Map(String) = null,
     test_model: String = "",

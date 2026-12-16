@@ -94,33 +94,71 @@ pub const RawBuilder = struct {
     pub fn appendQuoted(self: *RawBuilder, a: Allocator, s: []const u8) !void {
         try self.buf.append(a, '"');
         var chunk_start: usize = 0;
-        for (s, 0..) |c, i| {
-            const esc: ?[]const u8 = switch (c) {
-                '"' => "\\\"",
-                '\\' => "\\\\",
-                '\n' => "\\n",
-                '\r' => "\\r",
-                '\t' => "\\t",
-                0x08 => "\\b",
-                0x0c => "\\f",
-                else => null,
-            };
-            if (esc) |e| {
-                if (i > chunk_start) try self.buf.appendSlice(a, s[chunk_start..i]);
-                try self.buf.appendSlice(a, e);
-                chunk_start = i + 1;
-            } else if (c < 0x20) {
-                if (i > chunk_start) try self.buf.appendSlice(a, s[chunk_start..i]);
-                var ubuf: [6]u8 = undefined;
-                const u = std.fmt.bufPrint(&ubuf, "\\u{x:0>4}", .{c}) catch unreachable;
-                try self.buf.appendSlice(a, u);
-                chunk_start = i + 1;
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            if (c < 0x80) {
+                const esc: ?[]const u8 = switch (c) {
+                    '"' => "\\\"",
+                    '\\' => "\\\\",
+                    '\n' => "\\n",
+                    '\r' => "\\r",
+                    '\t' => "\\t",
+                    0x08 => "\\b",
+                    0x0c => "\\f",
+                    else => null,
+                };
+                if (esc) |e| {
+                    if (i > chunk_start) try self.buf.appendSlice(a, s[chunk_start..i]);
+                    try self.buf.appendSlice(a, e);
+                    chunk_start = i + 1;
+                } else if (c < 0x20) {
+                    if (i > chunk_start) try self.buf.appendSlice(a, s[chunk_start..i]);
+                    var ubuf: [6]u8 = undefined;
+                    const u = std.fmt.bufPrint(&ubuf, "\\u{x:0>4}", .{c}) catch unreachable;
+                    try self.buf.appendSlice(a, u);
+                    chunk_start = i + 1;
+                }
+                i += 1;
+                continue;
             }
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (seq_len >= 2 and i + seq_len <= s.len) {
+                if (std.unicode.utf8Decode(s[i .. i + seq_len])) |_| {
+                    i += seq_len;
+                    continue;
+                } else |_| {}
+            }
+            // Replace malformed UTF-8 bytes (e.g. Windows OEM/GBK tool output) with U+FFFD
+            // so JSON decoders never fail with `SyntaxError`.
+            if (i > chunk_start) try self.buf.appendSlice(a, s[chunk_start..i]);
+            try self.buf.appendSlice(a, "\xef\xbf\xbd");
+            i += 1;
+            chunk_start = i;
         }
         if (chunk_start < s.len) try self.buf.appendSlice(a, s[chunk_start..]);
         try self.buf.append(a, '"');
     }
 };
+
+test "RawBuilder sanitizes non-UTF-8 bytes into valid parseable JSON" {
+    const a = std.testing.allocator;
+    var rb: RawBuilder = .{};
+    defer rb.deinit(a);
+
+    var first = true;
+    try rb.beginObject(a);
+    // Raw GBK bytes ("处于") mixed with valid UTF-8 ("中文") and truncated multi-byte sequence.
+    try rb.fieldString(a, &first, "log", "Read-Host: \xb4\xa6\xd3\xda 中文 \xe4\xb8");
+    try rb.endObject(a);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, rb.bytes(), .{});
+    defer parsed.deinit();
+    const out = parsed.value.object.get("log").?.string;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    try std.testing.expect(std.mem.indexOf(u8, out, "Read-Host: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "中文") != null);
+}
 
 test "RawBuilder produces valid escaped JSON with raw passthrough" {
     const a = std.testing.allocator;

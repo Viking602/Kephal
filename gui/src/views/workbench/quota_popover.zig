@@ -513,16 +513,16 @@ const LocalTime = extern struct {
 };
 
 fn shortEta(a: std.mem.Allocator, seconds: i64) ![]const u8 {
-    const hours = @divTrunc(seconds, 3600);
-    const minutes = @mod(@divTrunc(seconds, 60), 60);
+    const total: u64 = @intCast(@max(0, seconds));
+    const hours = total / 3600;
+    const minutes = (total / 60) % 60;
     if (hours >= 24) {
-        const days = @divTrunc(hours, 24);
-        if (@mod(hours, 24) == 0) return std.fmt.allocPrint(a, "{d}d", .{days});
-        return std.fmt.allocPrint(a, "{d}d {d}h", .{ days, @mod(hours, 24) });
+        const days = hours / 24;
+        const rem_h = hours % 24;
+        return std.fmt.allocPrint(a, "{d}d {d:0>2}h", .{ days, rem_h });
     }
-    if (hours == 0) return std.fmt.allocPrint(a, "{d}m", .{@max(1, minutes)});
-    if (minutes == 0) return std.fmt.allocPrint(a, "{d}h", .{hours});
-    return std.fmt.allocPrint(a, "{d}h {d}m", .{ hours, minutes });
+    if (hours == 0) return std.fmt.allocPrint(a, "{d}m", .{@max(@as(u64, 1), minutes)});
+    return std.fmt.allocPrint(a, "{d}h {d:0>2}m", .{ hours, minutes });
 }
 
 pub fn countdown(f: *b.Frame, stamp: i64) ![]const u8 {

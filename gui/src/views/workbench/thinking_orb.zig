@@ -213,8 +213,14 @@ fn paintStyledPhase(
 ) !void {
     if (alpha <= 0.01) return;
     const first_item = c.scene.items.items.len;
-    const colors = motion.resolveThemeColors(c.palette, phase.semantic());
-    try b.live_shimmer.paintTimedIcon(c, motion.kindForPhase(phase.semantic()), r, time, colors, alpha, live);
+    const semantic = phase.semantic();
+    const is_thinking = semantic == .thinking;
+    const colors = if (is_thinking)
+        motion.resolveKephalSpinColors(c.palette)
+    else
+        motion.resolveThemeColors(c.palette, semantic);
+    const kind: motion.Kind = if (is_thinking) .kephal_spin else motion.kindForPhase(semantic);
+    try b.live_shimmer.paintTimedIcon(c, kind, r, time, colors, alpha, live);
     if (dy_px != 0 or rot_deg != 0 or scale_mul != 1) {
         const cx_px = (r.x + r.w * 0.5) * c.scale;
         const cy_px = (r.y + r.h * 0.5) * c.scale;

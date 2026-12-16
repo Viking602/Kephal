@@ -37,7 +37,7 @@ const Env = struct {
         defer pt.deinit();
         const thread_id = try a.dupe(u8, pt.value.ID);
         // The parent already talks to a native runtime session.
-        d.updateThreadProviderIdLocked(thread_id, "parent-sid", "");
+        d.updateThreadProviderIdLocked(thread_id, "codex", "parent-sid", "");
         // e1 user, e2 reply, e3 user, e4 reply still running.
         const rows = [_]struct { id: []const u8, run: []const u8, kind: []const u8, text: []const u8, status: []const u8 }{
             .{ .id = "e1", .run = "run-1", .kind = "input", .text = "Explain the OAuth bug", .status = "completed" },

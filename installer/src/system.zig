@@ -8,7 +8,61 @@ pub const toWide = std.unicode.utf8ToUtf16LeAllocZ;
 pub const app = if (options.dev) "Kephal Dev" else "Kephal";
 pub const launcher = if (options.dev) "kephal-dev.exe" else "kephal.exe";
 pub const gui = if (options.dev) "kephal-gui-dev.exe" else "kephal-gui.exe";
+pub const aumid = if (options.dev) "dev.kephal.desktop.dev" else "dev.kephal.desktop";
 const key_path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" ++ if (options.dev) "KephalDev" else "Kephal");
+pub const aumid_key_path = wide("Software\\Classes\\AppUserModelId\\" ++ aumid);
+
+const iid_iproperty_store = w.GUID{
+    .Data1 = 0x886d8eeb,
+    .Data2 = 0x8cf2,
+    .Data3 = 0x4446,
+    .Data4 = .{ 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99 },
+};
+
+const PROPERTYKEY = extern struct {
+    fmtid: w.GUID,
+    pid: u32,
+};
+
+const pkey_app_user_model_id = PROPERTYKEY{
+    .fmtid = .{
+        .Data1 = 0x9F4C2855,
+        .Data2 = 0x9F79,
+        .Data3 = 0x4B39,
+        .Data4 = .{ 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 },
+    },
+    .pid = 5,
+};
+
+const vt_lpwstr: u16 = 31;
+
+const PROPVARIANT = extern struct {
+    vt: u16 = 0,
+    wReserved1: u16 = 0,
+    wReserved2: u16 = 0,
+    wReserved3: u16 = 0,
+    val: extern union {
+        pwszVal: ?[*:0]u16,
+        raw: [16]u8,
+    } = .{ .raw = @splat(0) },
+};
+
+extern "ole32" fn PropVariantClear(pvar: *PROPVARIANT) callconv(.winapi) w.HRESULT;
+
+const IPropertyStore = extern struct {
+    lpVtbl: *const Vtbl,
+
+    const Vtbl = extern struct {
+        QueryInterface: *const fn (*IPropertyStore, *const w.GUID, *?*anyopaque) callconv(.winapi) w.HRESULT,
+        AddRef: *const fn (*IPropertyStore) callconv(.winapi) u32,
+        Release: *const fn (*IPropertyStore) callconv(.winapi) u32,
+        GetCount: *const fn (*IPropertyStore, *u32) callconv(.winapi) w.HRESULT,
+        GetAt: *const fn (*IPropertyStore, u32, *PROPERTYKEY) callconv(.winapi) w.HRESULT,
+        GetValue: *const fn (*IPropertyStore, *const PROPERTYKEY, *PROPVARIANT) callconv(.winapi) w.HRESULT,
+        SetValue: *const fn (*IPropertyStore, *const PROPERTYKEY, *const PROPVARIANT) callconv(.winapi) w.HRESULT,
+        Commit: *const fn (*IPropertyStore) callconv(.winapi) w.HRESULT,
+    };
+};
 
 pub fn fullPath(a: Allocator, path: []const u8) ![]const u8 {
     var buf: [32768]u16 = undefined;
@@ -81,12 +135,29 @@ pub const Shell = struct {
         try setString(a, key, "QuietUninstallString", try std.fmt.allocPrint(a, "\"{s}\" --uninstall --silent", .{uninstaller}));
         try setString(a, key, "DisplayVersion", options.version);
         try setString(a, key, "InstallLocation", dir);
+
+        var aumid_key: w.HKEY = null;
+        if (w.RegCreateKeyExW(s.root, aumid_key_path, 0, null, 0, w.KEY_SET_VALUE, null, &aumid_key, null) != 0) return error.RegistryWriteFailed;
+        defer _ = w.RegCloseKey(aumid_key);
+        try setString(a, aumid_key, "DisplayName", app);
+        _ = w.RegDeleteValueW(aumid_key, wide("IconBackgroundColor"));
+        try setValue(aumid_key, "ShowInSettings", w.REG_DWORD, std.mem.asBytes(&@as(u32, 1)));
+        const notify_png = try std.fs.path.join(a, &.{ dir, "kephal-notify.png" });
+        const icon_uri = if (try attributes(a, notify_png) != null)
+            notify_png
+        else
+            try std.fmt.allocPrint(a, "{s},0", .{exe});
+        try setString(a, aumid_key, "IconUri", icon_uri);
     }
 
     pub fn unregister(s: Shell, a: Allocator, dir: []const u8) !void {
         const current = try s.location(a) orelse return;
         if (!try samePath(a, dir, current)) return;
         try s.shortcuts(a, dir, true);
+        const del_aumid = w.RegDeleteKeyW(s.root, aumid_key_path);
+        if (del_aumid != 0 and del_aumid != w.ERROR_FILE_NOT_FOUND and del_aumid != w.ERROR_PATH_NOT_FOUND) {
+            return error.RegistryWriteFailed;
+        }
         if (w.RegDeleteKeyW(s.root, key_path) != 0) return error.RegistryWriteFailed;
     }
 
@@ -112,11 +183,40 @@ pub const Shell = struct {
             } else {
                 const dest = try toWide(a, target);
                 if (v.SetPath.?(link, dest) < 0 or v.SetWorkingDirectory.?(link, try toWide(a, dir)) < 0 or
-                    v.SetIconLocation.?(link, dest, 0) < 0 or file.lpVtbl.*.Save.?(file, path, 1) < 0) return error.ShortcutFailed;
+                    v.SetIconLocation.?(link, dest, 0) < 0) return error.ShortcutFailed;
+                var store_raw: ?*anyopaque = null;
+                if (v.QueryInterface.?(link, &iid_iproperty_store, &store_raw) < 0 or store_raw == null) return error.ShortcutFailed;
+                const store: *IPropertyStore = @ptrCast(@alignCast(store_raw.?));
+                defer _ = store.lpVtbl.Release(store);
+                const aumid_w = try toWide(a, aumid);
+                var pv = PROPVARIANT{ .vt = vt_lpwstr, .val = .{ .pwszVal = aumid_w.ptr } };
+                if (store.lpVtbl.SetValue(store, &pkey_app_user_model_id, &pv) < 0 or
+                    store.lpVtbl.Commit(store) < 0 or
+                    file.lpVtbl.*.Save.?(file, path, 1) < 0) return error.ShortcutFailed;
             }
         }
     }
 };
+
+pub fn readShortcutAumidAlloc(a: Allocator, lnk_path: []const u8) !?[]u8 {
+    var link: *w.IShellLinkW = undefined;
+    if (w.CoCreateInstance(&w.CLSID_ShellLink, null, w.CLSCTX_INPROC_SERVER, &w.IID_IShellLinkW, @ptrCast(&link)) < 0) return error.ShortcutFailed;
+    const v = link.lpVtbl.*;
+    defer _ = v.Release.?(link);
+    var file: *w.IPersistFile = undefined;
+    if (v.QueryInterface.?(link, &w.IID_IPersistFile, @ptrCast(&file)) < 0) return error.ShortcutFailed;
+    defer _ = file.lpVtbl.*.Release.?(file);
+    if (file.lpVtbl.*.Load.?(file, try toWide(a, lnk_path), w.STGM_READ) < 0) return error.ShortcutFailed;
+    var store_raw: ?*anyopaque = null;
+    if (v.QueryInterface.?(link, &iid_iproperty_store, &store_raw) < 0 or store_raw == null) return error.ShortcutFailed;
+    const store: *IPropertyStore = @ptrCast(@alignCast(store_raw.?));
+    defer _ = store.lpVtbl.Release(store);
+    var pv: PROPVARIANT = .{};
+    defer _ = PropVariantClear(&pv);
+    if (store.lpVtbl.GetValue(store, &pkey_app_user_model_id, &pv) < 0) return null;
+    if (pv.vt != vt_lpwstr or pv.val.pwszVal == null) return null;
+    return try std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(pv.val.pwszVal.?, 0));
+}
 
 fn closeWindow(hwnd: w.HWND, pid: w.LPARAM) callconv(.c) w.WINBOOL {
     var owner: u32 = 0;

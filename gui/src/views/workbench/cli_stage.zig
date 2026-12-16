@@ -24,6 +24,11 @@ fn commandHint(s: *const b.WorkbenchState, kind: []const u8) []const u8 {
     return b.fallback(shell, "nu");
 }
 
+pub fn effectiveAgentKind(tab: b.CliTab) []const u8 {
+    if (tab.live_agent.len > 0) return tab.live_agent;
+    return tab.agent_kind;
+}
+
 pub fn mark(c: *b.C, kind: []const u8, r: b.R, tile: bool) !void {
     if (b.same(kind, "shell") or kind.len == 0) {
         const motion = b.ui.kubai_motion;
@@ -133,13 +138,14 @@ pub fn tabRow(c: *b.C, i: usize, r: b.R) !void {
     } else if (hit.hovered or hit.focused) {
         try c.box(area, 8.5, c.palette.sidebar_row_hover);
     }
-    try mark(c, tab.agent_kind, rect(area.x + 9, area.y + 11, 20, 20), false);
+    const icon_kind = effectiveAgentKind(tab);
+    try mark(c, icon_kind, rect(area.x + 9, area.y + 11, 20, 20), false);
     const dot = if (tab.live and !tab.exited) c.palette.success else c.palette.text_subtle;
     if (r.w < 60) {
         try c.box(rect(area.right() - 10, area.y + 26, 6, 6), 3, dot);
         return;
     }
-    try c.labelWeight(rect(area.x + 38, area.y + 2, area.w - 69, 21), b.fallback(tab.title, displayName(f.s, tab.agent_kind)), 13, .medium, c.palette.text, false);
+    try c.labelWeight(rect(area.x + 38, area.y + 2, area.w - 69, 21), b.fallback(tab.title, displayName(f.s, icon_kind)), 13, .medium, c.palette.text, false);
     try c.label(rect(area.x + 38, area.y + 22, area.w - 69, 17), tab.cwd, 11, c.palette.text_subtle, false);
     const close = rect(area.right() - 26, area.y + 9, 24, 24);
     const close_key = b.keyId(key, "close");
@@ -470,7 +476,8 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
     const cy = head.y + head.h / 2;
     const dot = tab.program_status_color orelse if (tab.live and !tab.exited) c.palette.success else b.ui.theme.withAlpha(c.palette.text_subtle, 0.55);
     try c.box(rect(head.x + 10, cy - 3.25, 6.5, 6.5), 3.25, dot);
-    try mark(c, tab.agent_kind, rect(head.x + 23.5, cy - 6.75, 13.5, 13.5), false);
+    const icon_kind = effectiveAgentKind(tab);
+    try mark(c, icon_kind, rect(head.x + 23.5, cy - 6.75, 13.5, 13.5), false);
     var x = head.x + 44;
     const host = b.fallback(tab.host_label, if (b.same(tab.host_kind, "builtin")) s.tr("Built-in", "内置终端") else tab.host_kind);
     const shell = tab.shell_label;
@@ -483,7 +490,7 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
     const meta_width = hw + sw + (if (middle) dw + 10 else 0);
     const available = @max(0, edge - x - 6);
     const show_meta = meta_width > 0 and available > 60 + meta_width;
-    const title = b.fallback(tab.title, displayName(s, tab.agent_kind));
+    const title = b.fallback(tab.title, displayName(s, icon_kind));
     const tw = @min(@max(0, available - (if (show_meta) 15 + meta_width else 0)), try b.textWidth(c, title, 12.5, .medium));
     try c.labelWeight(rect(x, head.y, tw, head.h), title, 12.5, .medium, c.palette.text, false);
     x += tw + 7;
@@ -547,4 +554,8 @@ test "launchpad column width and quick-launch wrap respect reference breakpoints
     try std.testing.expectEqual(@as(usize, 3), LaunchLayout.init(&state, 716).columns);
     try std.testing.expectEqual(@as(usize, 2), LaunchLayout.init(&state, 715).columns);
     try std.testing.expectEqual(@as(f32, 344), LaunchLayout.init(&state, 400).width);
+    try std.testing.expectEqualStrings("shell", effectiveAgentKind(.{ .agent_kind = "shell", .live_agent = "" }));
+    try std.testing.expectEqualStrings("claude", effectiveAgentKind(.{ .agent_kind = "shell", .live_agent = "claude" }));
+    try std.testing.expectEqualStrings("opencode", effectiveAgentKind(.{ .agent_kind = "shell", .live_agent = "opencode" }));
+    try std.testing.expectEqualStrings("codex", effectiveAgentKind(.{ .agent_kind = "codex", .live_agent = "" }));
 }

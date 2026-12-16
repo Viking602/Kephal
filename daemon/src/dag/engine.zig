@@ -1301,9 +1301,7 @@ fn runShell(j: *Job) Outcome {
             return .{ .failed = std.fmt.allocPrint(a, "{s}: {s}", .{ what, @errorName(e) }) catch what };
         }
     }.f;
-    var threaded = std.Io.Threaded.init(ja, .{ .environ = workspace.processEnviron() });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
     if (std.fs.path.dirname(j.log_path)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch |e| return fail(ja, "create node dir", e);
     if (j.script_path.len > 0) std.Io.Dir.cwd().writeFile(io, .{ .sub_path = j.script_path, .data = j.script_body }) catch |e| return fail(ja, "write script", e);
     var env = workspace.processEnviron().createMap(ja) catch |e| return fail(ja, "environment", e);
@@ -1411,14 +1409,13 @@ fn desktopNotify(eng: *Engine, gate: GateNotice) void {
 fn notifyMain(a: Allocator, title: []u8, body: []u8) void {
     defer a.free(title);
     defer a.free(body);
-    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
-    defer threaded.deinit();
+    const io = workspace.sharedProcIo();
     const argv: []const []const u8 = if (builtin.os.tag == .macos)
         &.{ "osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body }
     else
         &.{ "notify-send", "-a", "Kephal", "-u", "critical", title, body };
-    var child = std.process.spawn(threaded.io(), .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch return;
-    _ = child.wait(threaded.io()) catch {};
+    var child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch return;
+    _ = child.wait(io) catch {};
 }
 
 // ── agent runner over the daemon executor ─────────────────────────────

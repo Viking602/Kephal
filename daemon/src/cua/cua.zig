@@ -78,9 +78,33 @@ const FixedStr = struct {
     }
 
     fn set(self: *FixedStr, s: []const u8) void {
-        const n = @min(s.len, self.buf.len);
-        @memcpy(self.buf[0..n], s[0..n]);
-        self.len = n;
+        var out_len: usize = 0;
+        var i: usize = 0;
+        while (i < s.len and out_len < self.buf.len) {
+            const c = s[i];
+            if (c < 0x80) {
+                self.buf[out_len] = c;
+                out_len += 1;
+                i += 1;
+                continue;
+            }
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (seq_len >= 2 and i + seq_len <= s.len) {
+                if (std.unicode.utf8Decode(s[i .. i + seq_len])) |_| {
+                    if (out_len + seq_len > self.buf.len) break;
+                    @memcpy(self.buf[out_len .. out_len + seq_len], s[i .. i + seq_len]);
+                    out_len += seq_len;
+                    i += seq_len;
+                    continue;
+                } else |_| {}
+            }
+            // Replace invalid UTF-8 bytes (e.g. non-UTF-8 OEM/GBK console output) with U+FFFD.
+            if (out_len + 3 > self.buf.len) break;
+            @memcpy(self.buf[out_len .. out_len + 3], "\xef\xbf\xbd");
+            out_len += 3;
+            i += 1;
+        }
+        self.len = out_len;
     }
 
     fn clear(self: *FixedStr) void {
@@ -133,6 +157,33 @@ var update_cache: UpdateCache = .{};
 
 var install_mu: std.Io.Mutex = .init;
 var install_state: InstallState = .{};
+
+pub const NotifyFn = *const fn (ctx: *anyopaque) void;
+var notify_cv: std.Io.Condition = .init;
+var notify_ctx: ?*anyopaque = null;
+var notify_fn: ?NotifyFn = null;
+var notify_in_flight: usize = 0;
+
+pub fn setNotify(ctx: *anyopaque, cb: NotifyFn) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    install_mu.lockUncancelable(io);
+    defer install_mu.unlock(io);
+    notify_ctx = ctx;
+    notify_fn = cb;
+}
+
+pub fn clearNotify(ctx: *anyopaque) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    install_mu.lockUncancelable(io);
+    defer install_mu.unlock(io);
+    if (notify_ctx == ctx) {
+        notify_ctx = null;
+        notify_fn = null;
+    }
+    while (notify_in_flight > 0) {
+        notify_cv.waitUncancelable(io, &install_mu);
+    }
+}
 
 pub fn invalidateUpdateCache() void {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -377,11 +428,7 @@ pub fn resolveDriverBinaryAlloc(a: Allocator, override: []const u8) !?[]u8 {
 // ── Subprocess Probing (--version, status, macOS permissions) ────────────────
 
 fn runShortCmdAlloc(a: Allocator, env_map: *const std.process.Environ.Map, timeout_ms: i64, argv: []const []const u8) !struct { ok: bool, out: []u8 } {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
     const run = std.process.run(a, io, .{
@@ -681,19 +728,25 @@ fn installWorkerMain(args: WorkerArgs) void {
     defer env.deinit();
     env.map.put("CUA_DRIVER_NO_MODIFY_PATH", "1") catch {};
     env.map.put("CUA_DRIVER_RS_NO_MODIFY_PATH", "1") catch {};
+    env.map.put("CUA_DRIVER_NO_CONNECT", "1") catch {};
+    env.map.put("CUA_DRIVER_NO_TEST", "1") catch {};
     const tv = args.target_version.slice();
     if (tv.len > 0) env.map.put("CUA_DRIVER_RS_VERSION", tv) catch {};
 
+    // On Windows, force UTF-8 console output (avoiding GBK/OEM bytes on localized Windows)
+    // and stub `Read-Host` to return 'n' so upstream `Repair-CuaDriverStaleDaemon` never
+    // crashes with PSInvalidOperationException under `-NonInteractive`.
+    const win_ps_cmd =
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" ++
+        "$OutputEncoding=[System.Text.Encoding]::UTF8;" ++
+        "function global:Read-Host { param([string]$Prompt) if ($Prompt) { Write-Host $Prompt }; return 'n' };" ++
+        "irm " ++ cua_win_install_url ++ " | iex";
     const argv: []const []const u8 = if (is_windows)
-        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", "irm " ++ cua_win_install_url ++ " | iex" }
+        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", win_ps_cmd }
     else
         &.{ "bash", "-c", "curl -fsSL " ++ cua_unix_install_url ++ " | bash" };
 
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const tio = threaded.io();
+    const tio = @import("../workspace/workspace.zig").sharedProcIo();
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5 * 60 * 1000), .clock = .awake } };
 
     const run = std.process.run(a, tio, .{
@@ -735,19 +788,37 @@ fn installWorkerMain(args: WorkerArgs) void {
 
 fn finishInstallJob(seq: u64, status: []const u8, err_msg: []const u8) void {
     const io = std.Io.Threaded.global_single_threaded.io();
-    install_mu.lockUncancelable(io);
-    defer install_mu.unlock(io);
-    if (install_state.seq != seq) return;
-    if (install_state.cancel_requested) {
-        install_state.status.set("cancelled");
-        install_state.err_msg.set("Cancelled by user");
-    } else {
-        install_state.status.set(status);
-        install_state.err_msg.set(err_msg);
-        if (std.mem.eql(u8, status, "succeeded")) {
-            install_state.pushLog("cua-driver installation completed.");
+    var cb_ctx: ?*anyopaque = null;
+    var cb_fn: ?NotifyFn = null;
+    {
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        if (install_state.seq != seq) return;
+        if (install_state.cancel_requested) {
+            install_state.status.set("cancelled");
+            install_state.err_msg.set("Cancelled by user");
+        } else {
+            install_state.status.set(status);
+            install_state.err_msg.set(err_msg);
+            if (std.mem.eql(u8, status, "succeeded")) {
+                install_state.pushLog("cua-driver installation completed.");
+            }
+        }
+        if (notify_fn != null and notify_ctx != null) {
+            cb_ctx = notify_ctx;
+            cb_fn = notify_fn;
+            notify_in_flight += 1;
         }
     }
+    if (cb_fn) |f| if (cb_ctx) |ctx| {
+        defer {
+            install_mu.lockUncancelable(io);
+            notify_in_flight -= 1;
+            if (notify_in_flight == 0) notify_cv.broadcast(io);
+            install_mu.unlock(io);
+        }
+        f(ctx);
+    };
 }
 
 /// True while a cua-driver install or update job runs. A restart must wait for it.
@@ -995,6 +1066,104 @@ test "CUA config extraction from settings wrapper JSON preserves fields" {
     try std.testing.expect(ex.cfg.enabled);
     try std.testing.expectEqualStrings("C:\\bin\\cua.exe", ex.cfg.driver_path);
     try std.testing.expect(ex.cfg.disable_auto_check);
+}
+
+test "CUA install logs sanitize Windows GBK/non-UTF-8 bytes and keep state JSON parseable" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    {
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        install_state = .{};
+        install_state.status.set("failed");
+        install_state.err_msg.set("Installer exited with non-zero status");
+        // Exact GBK error bytes emitted by localized Windows PowerShell 5.1.
+        install_state.pushLog("Read-Host : Windows PowerShell \xb4\xa6\xd3\xda\xb7\xc7\xbd\xbb\xbb\xa5\xc4\xa3\xca\xbd\xa1\xa3");
+        // Long multi-byte UTF-8 line exceeding FixedStr's 512-byte cap must truncate on a valid codepoint boundary.
+        var long_utf8: [600]u8 = undefined;
+        var pos: usize = 0;
+        while (pos + 3 <= long_utf8.len) : (pos += 3) {
+            @memcpy(long_utf8[pos .. pos + 3], "中");
+        }
+        install_state.pushLog(long_utf8[0..pos]);
+    }
+    defer {
+        install_mu.lockUncancelable(io);
+        install_state = .{};
+        install_mu.unlock(io);
+    }
+
+    const json = try serializeStateJsonAlloc(a, .{}, .{}, .{});
+    defer a.free(json);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(json));
+    const val = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer val.deinit();
+    const inst = val.value.object.get("install").?.object;
+    try std.testing.expectEqualStrings("failed", inst.get("status").?.string);
+    const logs = inst.get("logs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), logs.len);
+    for (logs) |item| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(item.string));
+    }
+}
+
+test "clearNotify waits for in-flight finishInstallJob callback before returning" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const State = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        completed: std.atomic.Value(bool) = .init(false),
+        clear_done: std.atomic.Value(bool) = .init(false),
+        fn onNotify(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.store(true, .release);
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            while (!self.release.load(.acquire)) {
+                t_io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+            self.completed.store(true, .release);
+        }
+        fn workerFinish(seq: u64) void {
+            finishInstallJob(seq, "succeeded", "");
+        }
+        fn workerClear(self: *@This()) void {
+            clearNotify(self);
+            self.clear_done.store(true, .release);
+        }
+    };
+
+    var st: State = .{};
+    const seq: u64 = blk: {
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        install_state = .{};
+        install_state.seq = 42;
+        install_state.status.set("running");
+        break :blk install_state.seq;
+    };
+    defer {
+        clearNotify(&st);
+        install_mu.lockUncancelable(io);
+        install_state = .{};
+        install_mu.unlock(io);
+    }
+
+    setNotify(&st, State.onNotify);
+    const t_finish = try std.Thread.spawn(.{}, State.workerFinish, .{seq});
+    while (!st.entered.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch break;
+    }
+
+    const t_clear = try std.Thread.spawn(.{}, State.workerClear, .{&st});
+    io.sleep(.fromMilliseconds(25), .awake) catch {};
+    // clearNotify must remain blocked while onNotify is still executing.
+    try std.testing.expect(!st.clear_done.load(.acquire));
+
+    st.release.store(true, .release);
+    t_finish.join();
+    t_clear.join();
+    try std.testing.expect(st.completed.load(.acquire));
+    try std.testing.expect(st.clear_done.load(.acquire));
 }
 
 test {

@@ -1,0 +1,1497 @@
+//! Standard Model Picker for Settings (Agents default model, Title generator, Project defaults).
+//! Mirrors `workbench/model_picker.zig` + `workbench/model_catalog.zig` 1:1:
+//! - Left provider/runtime icon rail with sliding liquid active pill + quick "Add provider" jump
+//! - Top search bar with instant filtering and custom model ID fallback row
+//! - Virtualized `w.modelRow` list with brand logos, resolved display names, group headers/counts,
+//!   sliding glass hover highlight, favorite stars, and keyboard navigation (Up/Down/Enter/Tab/Esc)
+//! - Full provider sharing policy: Codex OAuth sharing, OpenCode Go merge into OpenCode when
+//!   installed (while keeping OpenCode Go shareable to other non-AGY agents and OpenCode free
+//!   models isolated), enabled third-party custom providers, and strict AGY isolation.
+const std = @import("std");
+const ui = @import("ui");
+const core = @import("core");
+const rich = @import("rich");
+const placement = @import("kit_popover");
+const m = @import("mod.zig");
+const l = @import("controls.zig");
+const thinking = @import("thinking_level.zig");
+const w = ui.widgets;
+const Rect = w.Rect;
+const rect = w.rect;
+const Str = m.Str;
+
+pub const runtime_order = [_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" };
+pub const codex_oauth_shared_agents = [_]Str{ "dim", "pi", "opencode" };
+pub const custom_provider_agents = [_]Str{ "codex", "claude", "dim", "pi", "opencode" };
+
+pub const PickerState = struct {
+    active_key: u64 = 0,
+    filter: u64 = m.id("settings.rail.all"),
+    rail: core.virtual_list.VirtualList,
+    list: core.virtual_list.VirtualList,
+    reveal_selected: bool = false,
+    focused_index: ?usize = null,
+    hovered_row_key: ?u64 = null,
+
+    pub fn init(a: std.mem.Allocator) PickerState {
+        var rail = core.virtual_list.VirtualList.init(a);
+        rail.setEstimatedHeight(36);
+        var list = core.virtual_list.VirtualList.init(a);
+        list.setEstimatedHeight(40);
+        return .{ .rail = rail, .list = list };
+    }
+
+    pub fn deinit(self: *PickerState) void {
+        self.rail.deinit();
+        self.list.deinit();
+    }
+
+    pub fn resetForOpen(self: *PickerState, key: u64) void {
+        self.active_key = key;
+        self.filter = m.id("settings.rail.all");
+        self.rail.scrollTo(0);
+        self.list.scrollTo(0);
+        self.reveal_selected = true;
+        self.focused_index = null;
+        self.hovered_row_key = null;
+    }
+};
+
+pub const Options = struct {
+    /// When set, constrains selectable models to those runnable by this canonical runtime
+    /// (its native models + eligible shared Codex OAuth + eligible custom providers).
+    scoped_runtime: ?Str = null,
+    /// When true (with `scoped_runtime`), prepends a selectable "CLI default" row (`model = ""`).
+    allow_cli_default: bool = false,
+    /// When true, renders the effort capsule slider at the bottom of the popover.
+    allow_effort: bool = false,
+    /// Placeholder / empty display caption when no model is chosen.
+    empty_label: Str = "",
+    /// Show the `+` button in the left rail to jump straight to Model Providers settings.
+    show_add_provider: bool = true,
+};
+
+pub const ResolvedModelMeta = struct {
+    display_name: Str = "",
+    provider_id: Str = "",
+    brand_slug: Str = "",
+    efforts: []const Str = &.{},
+    default_effort: Str = "",
+    service_tiers: []const m.protocol.ServiceTierOption = &.{},
+    orchestrator: ?m.protocol.OrchestratorRoleOptions = null,
+    default_model_name: Str = "",
+};
+
+pub const Row = struct {
+    runtime: Str,
+    provider: Str = "",
+    model: Str,
+    resolved: Str = "",
+    label: Str,
+    subtitle_hint: Str = "",
+    aliases: []const Str = &.{},
+    levels: []const Str = &.{},
+    default_effort: Str = "",
+    service_tiers: []const m.protocol.ServiceTierOption = &.{},
+    orchestrator: ?m.protocol.OrchestratorRoleOptions = null,
+    is_cli_default: bool = false,
+    codex_oauth: bool = false,
+
+    pub fn brandSlug(self: Row) Str {
+        const prov = m.fallback(self.provider, self.runtime);
+        return rich.ai_logo.catalogModelBrandSlug(prov, m.fallback(self.resolved, self.model), self.label);
+    }
+
+    pub fn matches(self: Row, selected: m.ModelChoice, scoped_runtime: ?Str) bool {
+        if (self.is_cli_default) return selected.model.len == 0;
+        if (selected.model.len == 0) return false;
+        if (scoped_runtime == null and selected.provider.len > 0 and !m.equal(self.runtime, selected.provider) and !m.equal(self.provider, selected.provider)) {
+            return false;
+        }
+        if (m.equal(self.model, selected.model)) return true;
+        if (self.resolved.len > 0 and m.equal(self.resolved, selected.model)) {
+            if (self.provider.len == 0) return true;
+            if (m.equal(self.provider, selected.provider)) return true;
+        }
+        for (self.aliases) |alias| {
+            if (alias.len > 0 and m.equal(alias, selected.model)) return true;
+        }
+        return false;
+    }
+
+    pub fn rowKey(self: Row) u64 {
+        var h = std.hash.Wyhash.init(0x5345544d4f44454c);
+        h.update(if (self.is_cli_default) "__cli_default__" else self.runtime);
+        h.update("\x00");
+        h.update(self.provider);
+        h.update("\x00");
+        h.update(self.model);
+        return h.final();
+    }
+};
+
+pub const Group = struct {
+    key: u64,
+    name: Str,
+    provider_id: Str,
+    custom: bool,
+    rows: std.ArrayList(Row) = .empty,
+};
+
+pub const Catalog = struct {
+    groups: std.ArrayList(Group) = .empty,
+    a: std.mem.Allocator,
+
+    pub fn groupKey(id: Str, custom: bool) u64 {
+        return m.keyed(if (custom) m.id("settings.rail.provider") else m.id("settings.rail.runtime"), id);
+    }
+
+    fn ensureGroup(self: *Catalog, id: Str, custom: bool, name: Str) !*Group {
+        const key = groupKey(id, custom);
+        for (self.groups.items) |*g| if (g.key == key) return g;
+        const g = try self.groups.addOne(self.a);
+        g.* = .{ .key = key, .name = name, .provider_id = id, .custom = custom };
+        return g;
+    }
+
+    pub fn find(self: Catalog, selected: m.ModelChoice, scoped_runtime: ?Str) ?Row {
+        for (self.groups.items) |g| for (g.rows.items) |row| {
+            if (row.matches(selected, scoped_runtime)) return row;
+        };
+        return null;
+    }
+};
+
+fn runtimeID(rt: m.protocol.RuntimeInfo) Str {
+    return m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name));
+}
+
+pub fn runtimeName(id: Str) Str {
+    for ([_][2]Str{
+        .{ "codex", "Codex" },
+        .{ "agy", "AGY" },
+        .{ "claude", "Claude Code" },
+        .{ "dim", "DimAgent" },
+        .{ "pi", "Pi" },
+        .{ "opencode", "OpenCode" },
+    }) |pair| {
+        if (m.equal(id, pair[0])) return pair[1];
+    }
+    return id;
+}
+
+fn isOpenCodeGoId(id: Str) bool {
+    return std.ascii.eqlIgnoreCase(id, "opencode-go") or
+        std.ascii.eqlIgnoreCase(id, "opencode_go") or
+        std.ascii.eqlIgnoreCase(id, "opencodego");
+}
+
+fn isOpenCodeGoProvider(p: m.protocol.ProviderConfig) bool {
+    return isOpenCodeGoId(p.id) or
+        std.ascii.eqlIgnoreCase(p.name, "OpenCode Go") or
+        std.ascii.findIgnoreCase(p.base_url, "opencode.ai/zen/go") != null;
+}
+
+fn isOpenCodeGoProviderId(s: *const m.SettingsState, provider_id: Str) bool {
+    if (provider_id.len == 0) return false;
+    if (isOpenCodeGoId(provider_id)) return true;
+    for (s.data.settings.model_providers orelse &.{}) |p| {
+        if (m.equal(p.id, provider_id)) return isOpenCodeGoProvider(p);
+    }
+    return false;
+}
+
+fn opencodeInstalled(runtimes: []const m.protocol.RuntimeInfo) bool {
+    for (runtimes) |rt| {
+        if (m.equal(runtimeID(rt), "opencode") and rt.Available) return true;
+    }
+    return false;
+}
+
+fn providerDisplayName(s: *const m.SettingsState, provider_id: Str) Str {
+    for (s.data.settings.model_providers orelse &.{}) |p| {
+        if (m.equal(p.id, provider_id)) return m.fallback(p.name, p.id);
+    }
+    if (isOpenCodeGoId(provider_id)) return "OpenCode Go";
+    return provider_id;
+}
+
+fn providerAgents(p: m.protocol.ProviderConfig) []const Str {
+    if (p.agents) |agents| if (agents.len > 0) return agents;
+    return &custom_provider_agents;
+}
+
+fn providerAllowsRuntime(p: m.protocol.ProviderConfig, runtime: Str) bool {
+    if (runtime.len == 0 or m.equal(runtime, "agy")) return false;
+    for (providerAgents(p)) |ag| {
+        if (m.equal(m.protocol.canonicalRuntimeId(ag), runtime)) return true;
+    }
+    return false;
+}
+
+fn modelAllowsRuntime(model: m.protocol.CustomModelEntry, runtime: Str) bool {
+    if (model.agents) |agents| if (agents.len > 0) {
+        for (agents) |ag| {
+            if (m.equal(m.protocol.canonicalRuntimeId(ag), runtime)) return true;
+        }
+        return false;
+    };
+    return true;
+}
+
+fn officialAccount(runtime_id: Str, account: m.protocol.AccountInfo) bool {
+    if (!account.logged_in) return false;
+    const method = std.mem.trim(u8, account.auth_method, " \r\n\t");
+    const endpoint = std.mem.trim(u8, account.endpoint, " \r\n\t");
+    if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return false;
+    for ([_]Str{
+        "custom_providers", "custom_provider",   "codex_bridge",
+        "auth_token",       "api_key",           "apikey",
+        "openai_api_key",   "anthropic_api_key", "gemini-api-key",
+        "gemini_api_key",   "bearer",            "token",
+        "none",             "unknown",
+    }) |blocked| {
+        if (std.ascii.eqlIgnoreCase(method, blocked)) return false;
+    }
+    return true;
+}
+
+fn isSharedCodexTarget(runtime: Str) bool {
+    for (codex_oauth_shared_agents) |ag| {
+        if (m.equal(runtime, ag)) return true;
+    }
+    return false;
+}
+
+fn dedupeKey(a: std.mem.Allocator, provider: Str, model_id: Str) !Str {
+    if (provider.len == 0) return model_id;
+    return std.fmt.allocPrint(a, "{s}\x00{s}", .{ provider, model_id });
+}
+
+fn defaultCrossRuntimeForProvider(s: *const m.SettingsState, p: m.protocol.ProviderConfig, model: m.protocol.CustomModelEntry, preferred: Str, oc_installed: bool) Str {
+    const agents = providerAgents(p);
+    if (preferred.len > 0 and !m.equal(preferred, "agy")) {
+        for (agents) |ag| {
+            const rt = m.protocol.canonicalRuntimeId(ag);
+            if (m.equal(rt, preferred) and modelAllowsRuntime(model, rt)) return rt;
+        }
+    }
+    if (oc_installed and isOpenCodeGoProvider(p)) {
+        for (agents) |ag| {
+            const rt = m.protocol.canonicalRuntimeId(ag);
+            if (m.equal(rt, "opencode") and modelAllowsRuntime(model, rt)) return rt;
+        }
+    }
+    for (s.data.runtimes) |rt_info| {
+        if (!rt_info.Available) continue;
+        const rid = runtimeID(rt_info);
+        if (rid.len == 0 or m.equal(rid, "agy")) continue;
+        for (agents) |ag| {
+            if (m.equal(m.protocol.canonicalRuntimeId(ag), rid) and modelAllowsRuntime(model, rid)) return rid;
+        }
+    }
+    for (agents) |ag| {
+        const rt = m.protocol.canonicalRuntimeId(ag);
+        if (rt.len > 0 and !m.equal(rt, "agy") and modelAllowsRuntime(model, rt)) return rt;
+    }
+    return "codex";
+}
+
+fn splitQualified(model_id: Str) struct { prefix: Str, rest: Str } {
+    if (std.mem.indexOfScalar(u8, model_id, '/')) |slash| {
+        if (slash > 0 and slash + 1 < model_id.len) {
+            return .{ .prefix = model_id[0..slash], .rest = model_id[slash + 1 ..] };
+        }
+    }
+    return .{ .prefix = "", .rest = model_id };
+}
+
+fn findRuntime(runtimes: []const m.protocol.RuntimeInfo, id: Str) ?m.protocol.RuntimeInfo {
+    for (runtimes) |rt| {
+        if (m.equal(runtimeID(rt), id)) return rt;
+    }
+    return null;
+}
+
+/// Builds the full standard Model Picker catalog for Settings.
+/// - When `opts.scoped_runtime` is set (Agents -> Default model): shows that agent's native
+///   models (plus CLI default if enabled), eligible Codex OAuth shared models, and eligible
+///   enabled custom providers (including OpenCode Go OAuth).
+/// - When `opts.scoped_runtime` is null (Title generator / Project defaults): shows all connected
+///   runtimes & enabled custom providers following the exact workbench catalog rules.
+pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Options, current: m.ModelChoice) !Catalog {
+    var cat = Catalog{ .a = a };
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    const oc_installed = opencodeInstalled(s.data.runtimes);
+
+    if (opts.scoped_runtime) |raw_rt| {
+        const rt_id = m.protocol.canonicalRuntimeId(raw_rt);
+        const own_group = try cat.ensureGroup(rt_id, false, runtimeName(rt_id));
+        const rt_opt = findRuntime(s.data.runtimes, rt_id);
+
+        // 1. Optional CLI default row at the top of the runtime's own group.
+        if (opts.allow_cli_default) {
+            var default_model_name: Str = "";
+            if (rt_opt) |rt| {
+                const models = rt.Models orelse &.{};
+                var def_m: ?m.protocol.ModelInfo = if (models.len > 0) models[0] else null;
+                for (models) |mi| {
+                    if (mi.is_default and mi.custom_provider_id.len == 0) {
+                        def_m = mi;
+                        break;
+                    }
+                }
+                if (def_m) |dm| {
+                    default_model_name = try m.model_name.resolveDisplayName(a, dm.name, dm.id);
+                }
+            }
+            try own_group.rows.append(a, .{
+                .runtime = rt_id,
+                .model = "",
+                .label = s.local("CLI default", "CLI 默认模型"),
+                .subtitle_hint = default_model_name,
+                .is_cli_default = true,
+            });
+        }
+
+        // 2. Native models (and any daemon-discovered custom models) belonging to this runtime.
+        if (rt_opt) |rt| {
+            for (rt.Models orelse &.{}) |mi| {
+                if (mi.id.len == 0) continue;
+                const custom = mi.custom_provider_id;
+                if (custom.len > 0 and m.equal(rt_id, "agy")) continue;
+                const g = if (custom.len == 0)
+                    own_group
+                else if (oc_installed and m.equal(rt_id, "opencode") and isOpenCodeGoProviderId(s, custom))
+                    own_group
+                else
+                    try cat.ensureGroup(custom, true, providerDisplayName(s, custom));
+                const dkey = try dedupeKey(a, custom, mi.id);
+                if ((try seen.getOrPut(a, dkey)).found_existing) continue;
+                const resolved = if (mi.resolved_id.len > 0) mi.resolved_id else splitQualified(mi.id).rest;
+                const resolved_dkey = try dedupeKey(a, custom, resolved);
+                _ = try seen.getOrPut(a, resolved_dkey);
+                try g.rows.append(a, .{
+                    .runtime = rt_id,
+                    .provider = custom,
+                    .model = mi.id,
+                    .resolved = resolved,
+                    .label = try m.model_name.resolveDisplayName(a, mi.name, mi.id),
+                    .aliases = mi.aliases orelse &.{},
+                    .levels = mi.efforts orelse &.{},
+                    .default_effort = mi.default_effort,
+                    .service_tiers = mi.service_tiers orelse &.{},
+                    .orchestrator = mi.orchestrator,
+                    .codex_oauth = m.equal(rt_id, "codex") and custom.len == 0,
+                });
+            }
+        }
+
+        // 3. Codex OAuth sharing (dim / pi / opencode only).
+        if (isSharedCodexTarget(rt_id)) {
+            if (findRuntime(s.data.runtimes, "codex")) |codex_rt| {
+                const codex_ready = codex_rt.Account == null or codex_rt.Account.?.logged_in;
+                if (codex_ready) {
+                    var codex_group: ?*Group = null;
+                    for (codex_rt.Models orelse &.{}) |mi| {
+                        if (mi.id.len == 0 or mi.custom_provider_id.len > 0) continue;
+                        const qualified = try std.fmt.allocPrint(a, "openai-codex/{s}", .{mi.id});
+                        const dkey = try dedupeKey(a, "", qualified);
+                        if ((try seen.getOrPut(a, dkey)).found_existing) continue;
+                        const g = codex_group orelse blk: {
+                            const grp = try cat.ensureGroup("codex", false, runtimeName("codex"));
+                            codex_group = grp;
+                            break :blk grp;
+                        };
+                        try g.rows.append(a, .{
+                            .runtime = rt_id,
+                            .provider = "",
+                            .model = qualified,
+                            .resolved = mi.id,
+                            .label = try m.model_name.resolveDisplayName(a, mi.name, mi.id),
+                            .aliases = mi.aliases orelse &.{},
+                            .levels = mi.efforts orelse &.{},
+                            .default_effort = mi.default_effort,
+                            .service_tiers = mi.service_tiers orelse &.{},
+                            .codex_oauth = true,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Enabled custom providers (including OpenCode Go OAuth) eligible for this runtime.
+        if (!m.equal(rt_id, "agy")) {
+            for (s.data.settings.model_providers orelse &.{}) |p| {
+                if (!p.enabled or !providerAllowsRuntime(p, rt_id)) continue;
+                const merge_into_opencode = oc_installed and m.equal(rt_id, "opencode") and isOpenCodeGoProvider(p);
+                var grp_opt: ?*Group = null;
+                for (p.models orelse &.{}) |cm| {
+                    if (!cm.enabled or cm.is_group or cm.id.len == 0) continue;
+                    if (!modelAllowsRuntime(cm, rt_id)) continue;
+                    const qualified = try std.fmt.allocPrint(a, "{s}/{s}", .{ p.id, cm.id });
+                    const q_key = try dedupeKey(a, p.id, qualified);
+                    const b_key = try dedupeKey(a, p.id, cm.id);
+                    if (seen.contains(q_key) or seen.contains(b_key)) continue;
+                    try seen.put(a, q_key, {});
+                    try seen.put(a, b_key, {});
+                    const g = grp_opt orelse blk: {
+                        const grp = if (merge_into_opencode)
+                            own_group
+                        else
+                            try cat.ensureGroup(p.id, true, m.fallback(p.name, p.id));
+                        grp_opt = grp;
+                        break :blk grp;
+                    };
+                    try g.rows.append(a, .{
+                        .runtime = rt_id,
+                        .provider = p.id,
+                        .model = qualified,
+                        .resolved = cm.id,
+                        .label = try m.model_name.resolveDisplayName(a, cm.name, cm.id),
+                        .levels = cm.efforts orelse &.{},
+                        .service_tiers = cm.service_tiers orelse &.{},
+                    });
+                }
+            }
+        }
+
+        // 5. Preserve currently configured model if not present in discovered groups, with clean display name.
+        if (current.model.len > 0 and cat.find(current, rt_id) == null) {
+            const parts = splitQualified(current.model);
+            const is_codex_shared = m.equal(parts.prefix, "openai-codex");
+            const is_custom = parts.prefix.len > 0 and !is_codex_shared and !m.equal(parts.prefix, rt_id);
+            const g = if (is_codex_shared)
+                try cat.ensureGroup("codex", false, runtimeName("codex"))
+            else if (is_custom and oc_installed and m.equal(rt_id, "opencode") and isOpenCodeGoProviderId(s, parts.prefix))
+                own_group
+            else if (is_custom)
+                try cat.ensureGroup(parts.prefix, true, providerDisplayName(s, parts.prefix))
+            else
+                own_group;
+            try g.rows.append(a, .{
+                .runtime = rt_id,
+                .provider = if (is_custom) parts.prefix else "",
+                .model = current.model,
+                .resolved = parts.rest,
+                .label = try m.model_name.resolveDisplayName(a, "", current.model),
+                .codex_oauth = is_codex_shared,
+            });
+        }
+        return cat;
+    }
+
+    // ── Cross-runtime mode (Title generator, Project default model) ──────────
+    for (runtime_order) |rt_id| {
+        const rt = findRuntime(s.data.runtimes, rt_id) orelse continue;
+        const is_opencode = m.equal(rt_id, "opencode");
+        const is_codex = m.equal(rt_id, "codex");
+        if (is_opencode and !rt.Available) continue;
+        if (!is_opencode and rt.Account != null and (!rt.Available or !officialAccount(rt_id, rt.Account.?))) continue;
+        for (rt.Models orelse &.{}) |mi| {
+            if (mi.id.len == 0) continue;
+            const custom = mi.custom_provider_id;
+            if (custom.len > 0 and m.equal(rt_id, "agy")) continue;
+            const g = if (custom.len == 0)
+                try cat.ensureGroup(rt_id, false, runtimeName(rt_id))
+            else if (oc_installed and isOpenCodeGoProviderId(s, custom))
+                try cat.ensureGroup("opencode", false, runtimeName("opencode"))
+            else
+                try cat.ensureGroup(custom, true, providerDisplayName(s, custom));
+            const dkey = try dedupeKey(a, if (custom.len > 0) custom else rt_id, mi.id);
+            if ((try seen.getOrPut(a, dkey)).found_existing) continue;
+            const resolved = if (mi.resolved_id.len > 0) mi.resolved_id else splitQualified(mi.id).rest;
+            try g.rows.append(a, .{
+                .runtime = rt_id,
+                .provider = custom,
+                .model = mi.id,
+                .resolved = resolved,
+                .label = try m.model_name.resolveDisplayName(a, mi.name, mi.id),
+                .aliases = mi.aliases orelse &.{},
+                .levels = mi.efforts orelse &.{},
+                .default_effort = mi.default_effort,
+                .service_tiers = mi.service_tiers orelse &.{},
+                .orchestrator = mi.orchestrator,
+                .codex_oauth = is_codex and custom.len == 0,
+            });
+        }
+    }
+
+    for (s.data.settings.model_providers orelse &.{}) |p| {
+        if (!p.enabled) continue;
+        const merge_into_opencode = oc_installed and isOpenCodeGoProvider(p);
+        var grp_opt: ?*Group = null;
+        for (p.models orelse &.{}) |cm| {
+            if (!cm.enabled or cm.is_group or cm.id.len == 0) continue;
+            const qualified = try std.fmt.allocPrint(a, "{s}/{s}", .{ p.id, cm.id });
+            const q_key = try dedupeKey(a, p.id, qualified);
+            const b_key = try dedupeKey(a, p.id, cm.id);
+            if (seen.contains(q_key) or seen.contains(b_key)) continue;
+            try seen.put(a, q_key, {});
+            try seen.put(a, b_key, {});
+            const target_rt = defaultCrossRuntimeForProvider(s, p, cm, current.provider, oc_installed);
+            const g = grp_opt orelse blk: {
+                const grp = if (merge_into_opencode)
+                    try cat.ensureGroup("opencode", false, runtimeName("opencode"))
+                else
+                    try cat.ensureGroup(p.id, true, m.fallback(p.name, p.id));
+                grp_opt = grp;
+                break :blk grp;
+            };
+            try g.rows.append(a, .{
+                .runtime = target_rt,
+                .provider = p.id,
+                .model = qualified,
+                .resolved = cm.id,
+                .label = try m.model_name.resolveDisplayName(a, cm.name, cm.id),
+                .levels = cm.efforts orelse &.{},
+                .service_tiers = cm.service_tiers orelse &.{},
+            });
+        }
+    }
+
+    if (current.model.len > 0 and cat.find(current, null) == null) {
+        const parts = splitQualified(current.model);
+        const rt_id = m.fallback(m.protocol.canonicalRuntimeId(current.provider), "codex");
+        const is_custom = parts.prefix.len > 0 and !m.equal(parts.prefix, rt_id) and !m.equal(parts.prefix, "openai-codex");
+        const g = if (is_custom and oc_installed and isOpenCodeGoProviderId(s, parts.prefix))
+            try cat.ensureGroup("opencode", false, runtimeName("opencode"))
+        else if (is_custom)
+            try cat.ensureGroup(parts.prefix, true, providerDisplayName(s, parts.prefix))
+        else
+            try cat.ensureGroup(rt_id, false, runtimeName(rt_id));
+        try g.rows.append(a, .{
+            .runtime = rt_id,
+            .provider = if (is_custom) parts.prefix else "",
+            .model = current.model,
+            .resolved = parts.rest,
+            .label = try m.model_name.resolveDisplayName(a, "", current.model),
+        });
+    }
+    return cat;
+}
+
+/// Resolves display name, brand slug, efforts, service tiers, and orchestrator metadata for a
+/// runtime's configured model across native models, shared Codex OAuth, and custom providers.
+pub fn resolveRuntimeModelMeta(s: *const m.SettingsState, a: std.mem.Allocator, runtime: Str, model_id: Str) !ResolvedModelMeta {
+    const rt_id = m.protocol.canonicalRuntimeId(runtime);
+    var out = ResolvedModelMeta{};
+    const rt_opt = findRuntime(s.data.runtimes, rt_id);
+    var def_model: ?m.protocol.ModelInfo = null;
+    if (rt_opt) |rt| {
+        const models = rt.Models orelse &.{};
+        if (models.len > 0) def_model = models[0];
+        for (models) |mi| {
+            if (mi.is_default and mi.custom_provider_id.len == 0) {
+                def_model = mi;
+                break;
+            }
+        }
+        if (def_model) |dm| {
+            out.default_model_name = try m.model_name.resolveDisplayName(a, dm.name, dm.id);
+        }
+        if (model_id.len == 0) {
+            if (def_model) |dm| {
+                out.display_name = out.default_model_name;
+                out.efforts = dm.efforts orelse &.{};
+                out.default_effort = dm.default_effort;
+                out.service_tiers = dm.service_tiers orelse &.{};
+                out.orchestrator = dm.orchestrator;
+            }
+            out.brand_slug = rich.ai_logo.aiBrandSlug(rt_id);
+            return out;
+        }
+        for (models) |mi| {
+            if (m.equal(mi.id, model_id) or (mi.resolved_id.len > 0 and m.equal(mi.resolved_id, model_id))) {
+                const disp = try m.model_name.resolveDisplayName(a, mi.name, mi.id);
+                const prov = m.fallback(mi.custom_provider_id, rt_id);
+                return .{
+                    .display_name = disp,
+                    .provider_id = mi.custom_provider_id,
+                    .brand_slug = rich.ai_logo.catalogModelBrandSlug(prov, m.fallback(mi.resolved_id, mi.id), disp),
+                    .efforts = mi.efforts orelse &.{},
+                    .default_effort = mi.default_effort,
+                    .service_tiers = mi.service_tiers orelse &.{},
+                    .orchestrator = mi.orchestrator,
+                    .default_model_name = out.default_model_name,
+                };
+            }
+        }
+    }
+    if (model_id.len == 0) {
+        out.brand_slug = rich.ai_logo.aiBrandSlug(rt_id);
+        return out;
+    }
+
+    // Check shared Codex OAuth models (`openai-codex/<id>`).
+    const parts = splitQualified(model_id);
+    if (m.equal(parts.prefix, "openai-codex")) {
+        if (findRuntime(s.data.runtimes, "codex")) |codex_rt| {
+            for (codex_rt.Models orelse &.{}) |mi| {
+                if (mi.custom_provider_id.len == 0 and m.equal(mi.id, parts.rest)) {
+                    const disp = try m.model_name.resolveDisplayName(a, mi.name, mi.id);
+                    return .{
+                        .display_name = disp,
+                        .provider_id = "codex",
+                        .brand_slug = rich.ai_logo.catalogModelBrandSlug("codex", mi.id, disp),
+                        .efforts = mi.efforts orelse &.{},
+                        .default_effort = mi.default_effort,
+                        .service_tiers = mi.service_tiers orelse &.{},
+                        .default_model_name = out.default_model_name,
+                    };
+                }
+            }
+        }
+    }
+
+    // Check enabled custom providers (including OpenCode Go).
+    if (!m.equal(rt_id, "agy")) {
+        for (s.data.settings.model_providers orelse &.{}) |p| {
+            if (!p.enabled) continue;
+            for (p.models orelse &.{}) |cm| {
+                if (!cm.enabled or cm.is_group or cm.id.len == 0) continue;
+                const match_q = parts.prefix.len > 0 and m.equal(p.id, parts.prefix) and m.equal(cm.id, parts.rest);
+                const match_bare = parts.prefix.len == 0 and m.equal(cm.id, model_id);
+                if (match_q or match_bare) {
+                    const disp = try m.model_name.resolveDisplayName(a, cm.name, cm.id);
+                    return .{
+                        .display_name = disp,
+                        .provider_id = p.id,
+                        .brand_slug = rich.ai_logo.catalogModelBrandSlug(p.id, cm.id, disp),
+                        .efforts = cm.efforts orelse &.{},
+                        .service_tiers = cm.service_tiers orelse &.{},
+                        .default_model_name = out.default_model_name,
+                    };
+                }
+            }
+        }
+    }
+
+    // Fallback: parse raw model ID into human-readable name & brand slug.
+    const disp = try m.model_name.resolveDisplayName(a, "", model_id);
+    const prov = if (parts.prefix.len > 0) parts.prefix else rt_id;
+    out.display_name = disp;
+    out.provider_id = if (parts.prefix.len > 0 and !m.equal(parts.prefix, rt_id)) parts.prefix else "";
+    out.brand_slug = rich.ai_logo.catalogModelBrandSlug(prov, parts.rest, disp);
+    return out;
+}
+
+// ── Popover rendering (exact standard Model Picker chrome) ───────────────────
+
+const Item = union(enum) {
+    header: struct { group: *const Group, count: usize },
+    model: struct { row: Row, group_name: Str = "", show_provider: bool = false },
+    custom: struct { runtime: Str, model: Str },
+};
+
+const MenuCtx = struct {
+    frame: *m.Frame,
+    key: u64,
+    opts: Options,
+    selected: m.ModelChoice,
+    catalog: Catalog,
+    items: []const Item = &.{},
+    result: ?m.ModelChoice = null,
+    open: bool = true,
+};
+
+fn groupBadge(c: *w.UiContext, group: *const Group, mark: Rect, selected: bool) !void {
+    if (!group.custom) return c.agentTile(group.provider_id, mark, selected);
+    const pal = &c.palette;
+    try c.border(mark, 7, if (selected) pal.accent_surface else pal.surface, if (selected) ui.theme.withAlpha(pal.accent, 0.30) else pal.border, 1);
+    try c.runtimeBrand(group.provider_id, mark.inset(.all(mark.w * 0.22)), null);
+}
+
+fn textWidth(c: *w.UiContext, text: Str, px: f32, weight: ui.text.FontWeight) !f32 {
+    var line = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight }, 0, .none, true);
+    defer line.deinit();
+    return line.metrics.width / c.scale;
+}
+
+fn containsFold(haystack: Str, needle: Str) bool {
+    if (needle.len == 0) return true;
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
+}
+
+fn isFavorited(s: *const m.SettingsState, row: Row) bool {
+    if (row.is_cli_default) return false;
+    for (s.data.favorites) |fav| {
+        const match_model = m.equal(fav.model, row.model) or (row.resolved.len > 0 and m.equal(fav.model, row.resolved));
+        const match_prov = (row.provider.len > 0 and m.equal(fav.provider, row.provider)) or m.equal(fav.provider, row.runtime) or fav.provider.len == 0;
+        if (match_model and match_prov) return true;
+    }
+    return false;
+}
+
+fn rowSubtitle(f: *m.Frame, row: Row, group_name: Str, show_provider: bool) !Str {
+    if (row.is_cli_default) return row.subtitle_hint;
+    if (row.orchestrator != null) {
+        const tag = f.s.local("Planner · Executor", "规划 · 执行");
+        if (show_provider and group_name.len > 0) return std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ group_name, tag });
+        return tag;
+    }
+    if (show_provider and group_name.len > 0) return group_name;
+    return "";
+}
+
+fn railFilterButton(ctx: *MenuCtx, key: u64, r: Rect, icon: ?w.IconId, label: Str, group: ?*const Group) !void {
+    const c = ctx.frame.c;
+    const ps = &ctx.frame.s.model_picker;
+    const v = try c.control(key, r, true);
+    if (v.clicked) {
+        ps.filter = key;
+        ps.focused_index = null;
+        ps.list.scrollTo(0);
+        c.requestFrame();
+    }
+    const sel = ps.filter == key;
+    const ht = try c.tween(w.childId(key, 777), if (!sel and v.hovered) 1.0 else 0.0, 0.14, .softEase);
+    if (!sel and ht > 0.005) {
+        const pal = c.palette;
+        const hfill = if (pal.dark) ui.theme.rgba(255, 255, 255, 0.07 * ht) else ui.theme.withAlpha(ui.theme.mix(pal.surface_raised, pal.surface_hover, 0.30), 0.85 * ht);
+        try c.border(r, 8, hfill, ui.theme.withAlpha(pal.border_subtle, ht), 1);
+    }
+    if (v.focused and c.focus_visible) try c.border(r, 8, @splat(0), c.palette.focus, 1);
+    const side: f32 = if (group != null) 19 else if (icon == .star_filled) 14 else 11;
+    const mark = rect(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
+    if (group) |g| {
+        try groupBadge(c, g, mark, sel);
+    } else if (icon) |glyph| {
+        const active_ink = if (glyph == .star_filled) c.palette.warning else c.palette.accent;
+        try c.icon(glyph, mark, if (sel) active_ink else c.palette.icon_muted);
+    } else {
+        const ink = if (sel) c.palette.accent else c.palette.icon_muted;
+        for (0..4) |i| try c.box(rect(mark.x + 6.5 * @as(f32, @floatFromInt(i % 2)), mark.y + 6.5 * @as(f32, @floatFromInt(i / 2)), 4.5, 4.5), 1.2, ink);
+    }
+    if (v.hovered) {
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.45) try w.tooltip(c, r, label) else c.scheduleWake(0.45 - elapsed);
+    }
+}
+
+fn paintRailGroup(c: *w.UiContext, index: usize, r: Rect) !void {
+    const ctx: *MenuCtx = @ptrCast(@alignCast(c.user_data.?));
+    const g = &ctx.catalog.groups.items[index];
+    try railFilterButton(ctx, g.key, rect(r.x + 5, r.y + 2, 32, 32), null, g.name, g);
+}
+
+fn paintRail(ctx: *MenuCtx, r: Rect) !void {
+    const c = ctx.frame.c;
+    const s = ctx.frame.s;
+    const ps = &s.model_picker;
+    try c.box(rect(r.x + 1, r.y + 1, @max(0, r.w - 2), @max(0, r.h - 2)), 12, ui.theme.withAlpha(c.palette.surface, if (c.palette.dark) 0.28 else 0.50));
+    try c.box(rect(r.right() - 1, r.y + 1, 1, @max(0, r.h - 2)), 0, c.palette.border_subtle);
+
+    const labels = [_]Str{ s.local("All models", "全部模型"), s.local("Favorites", "收藏") };
+    const keys = [_]u64{ m.id("settings.rail.all"), m.id("settings.rail.favorites") };
+    const icons = [_]?w.IconId{ null, .star_filled };
+    const step: f32 = 36;
+    const btn_h: f32 = 32;
+    const footer_h: f32 = if (ctx.opts.show_add_provider) 38 else 6;
+    const footer_y = r.bottom() - footer_h;
+    const rail_first = c.scene.items.items.len;
+
+    var static_rects: [2]Rect = undefined;
+    for (labels, keys, icons, 0..) |lbl, key, ic, i| {
+        static_rects[i] = rect(r.x + 5, r.y + 6 + step * @as(f32, @floatFromInt(i)), 32, btn_h);
+        try railFilterButton(ctx, key, static_rects[i], ic, lbl, null);
+    }
+    const line = static_rects[1].bottom() + 4;
+    if (ctx.catalog.groups.items.len > 0) {
+        try c.box(rect(r.x + 10, line, 22, 1), 0, c.palette.border_subtle);
+    }
+    const list_r = rect(r.x, line + 4, r.w - 1, @max(0, footer_y - (line + 4)));
+    try w.virtualListView(c, w.childId(ctx.key, m.id("rail.list")), list_r, &ps.rail, ctx.catalog.groups.items.len, paintRailGroup);
+
+    // Sliding liquid active pill behind the active rail tile.
+    var active_rel: ?Rect = null;
+    for (keys, static_rects) |key, sr| {
+        if (ps.filter == key) {
+            active_rel = rect(sr.x - r.x, sr.y - r.y, sr.w, sr.h);
+            break;
+        }
+    }
+    if (active_rel == null) {
+        for (ctx.catalog.groups.items, 0..) |g, idx| {
+            if (g.key == ps.filter) {
+                const row_y: f32 = (list_r.y - r.y) + @as(f32, @floatCast(ps.rail.rowOffset(idx) - ps.rail.scroll_y)) + 2;
+                active_rel = rect(5, row_y, 32, 32);
+                break;
+            }
+        }
+    }
+    if (active_rel) |rel| {
+        var pill = try c.elasticPillFor(w.childId(ctx.key, m.id("rail.pill")), ps.filter, rel, false, 0.08, c.focus_visible);
+        pill.x += r.x;
+        pill.y += r.y;
+        const pill_clip = rect(r.x, r.y + 2, @max(0, r.w - 1), @max(0, footer_y - (r.y + 2)));
+        if (!pill.intersect(pill_clip).isEmpty()) {
+            const before_pill = c.scene.items.items.len;
+            try c.scene.pushClip(c.pixels(pill_clip), 0);
+            defer c.scene.popClip() catch unreachable;
+            try w.paintLiquidActivePill(c, pill, 8, 1);
+            const slice = c.scene.items.items[rail_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first);
+        }
+    }
+
+    if (ctx.opts.show_add_provider) {
+        const add = rect(r.x + 7, footer_y + 5, 28, 28);
+        try c.box(rect(r.x + 1, footer_y, @max(0, r.w - 2), 1), 0, c.palette.border_subtle);
+        const dash_ink = if (c.palette.dark) ui.theme.rgba(255, 255, 255, 0.22) else ui.theme.rgba(34, 26, 82, 0.22);
+        for (0..4) |i| {
+            const offset = 5 + 5 * @as(f32, @floatFromInt(i));
+            for ([_]f32{ add.y, add.bottom() - 1 }) |y| try c.box(rect(add.x + offset, y, 3, 1), 0.5, dash_ink);
+            for ([_]f32{ add.x, add.right() - 1 }) |x| try c.box(rect(x, add.y + offset, 1, 3), 0.5, dash_ink);
+        }
+        if ((try w.iconButton(c, w.childId(ctx.key, m.id("rail.add")), add, .plus, .{
+            .tooltip = s.local("Add provider", "添加供应商"),
+            .icon_size = 13,
+            .icon_color = c.palette.accent,
+        })).clicked) {
+            ctx.open = false;
+            try ctx.frame.emit(.{ .select_tab = .model_providers });
+        }
+    }
+}
+
+fn paintSearchField(c: *w.UiContext, id: u64, r: Rect, ed: *m.Editor, placeholder: Str) !w.EditorResult {
+    const pal = c.palette;
+    const focused = c.layout.focused == id;
+    const bg = if (pal.dark) ui.theme.withAlpha(pal.surface, 0.72) else ui.theme.withAlpha(ui.theme.hex(0xffffff), 0.80);
+    const bd = if (focused) ui.theme.withAlpha(pal.accent, 0.65) else l.rim(pal);
+    try c.border(r, 8, bg, bd, 1);
+    try c.icon(.search, rect(r.x + 9, r.y + (r.h - 13) / 2, 13, 13), if (focused) pal.accent else pal.icon_muted);
+    const has_text = ed.text().len > 0;
+    const clear_w: f32 = if (has_text) 24 else 4;
+    const res = try w.textInput(c, id, rect(r.x + 26, r.y, @max(20, r.w - 26 - clear_w), r.h), ed, .{
+        .borderless = true,
+        .placeholder = placeholder,
+        .font = .{ .px = 12.5 },
+    });
+    if (has_text) {
+        const xr = rect(r.right() - 22, r.y + (r.h - 18) / 2, 18, 18);
+        if ((try w.iconButton(c, w.childId(id, 99), xr, .x, .{ .icon_size = 11 })).clicked) {
+            try ed.setText("");
+            c.requestFrame();
+            var next = res;
+            next.changed = true;
+            return next;
+        }
+    }
+    return res;
+}
+
+fn paintListHoverBg(c: *w.UiContext, area: Rect) !void {
+    const ctx: *MenuCtx = @ptrCast(@alignCast(c.user_data.?));
+    const ps = &ctx.frame.s.model_picker;
+    const items = ctx.items;
+    var hover_target: ?Rect = null;
+    const right_inset: f32 = 8;
+    if (area.h > 0 and items.len > 0) {
+        const win = ps.list.visibleRange(area.h, 0);
+        const scroll_y = ps.list.scroll_y;
+        const body_hit = rect(area.x, area.y, @max(0, area.w - right_inset), area.h);
+        const pointer_in_body = body_hit.contains(c.pointer) and c.pressed == null;
+        var content_y = win.first_y;
+        for (win.first..win.last) |i| {
+            const hh = ps.list.rowHeight(i);
+            if (items[i] == .model) {
+                const row = items[i].model.row;
+                const rk = w.childId(ctx.key, row.rowKey());
+                const row_top: f32 = area.y + @as(f32, @floatCast(content_y - scroll_y));
+                const row_bot: f32 = row_top + @as(f32, @floatCast(hh));
+                const pointer_hit = pointer_in_body and c.pointer.y >= row_top and c.pointer.y < row_bot;
+                const control_hit = c.hovered == rk or c.hovered == w.childId(rk, 0);
+                if (pointer_hit or (!pointer_in_body and control_hit)) {
+                    ps.hovered_row_key = rk;
+                    if (!row.matches(ctx.selected, ctx.opts.scoped_runtime)) {
+                        hover_target = rect(0, @floatCast(content_y), @max(0, area.w - right_inset), @max(0, @as(f32, @floatCast(hh)) - 2));
+                    }
+                    break;
+                }
+            }
+            content_y += hh;
+        }
+        if (hover_target == null) if (ps.focused_index) |fi| if (fi < items.len and items[fi] != .header) {
+            const fy = ps.list.rowOffset(fi);
+            const fh = ps.list.rowHeight(fi);
+            hover_target = rect(0, @floatCast(fy), @max(0, area.w - right_inset), @max(0, @as(f32, @floatCast(fh)) - 2));
+            if (items[fi] == .model) ps.hovered_row_key = w.childId(ctx.key, items[fi].model.row.rowKey());
+        };
+    }
+    const hl = try c.slidingHighlight(w.childId(ctx.key, m.id("list.hl")), hover_target, c.focus_visible);
+    if (hl.alpha > 0.01 and !hl.r.isEmpty() and area.h > 0) {
+        const hl_r = rect(area.x + hl.r.x, area.y + hl.r.y - @as(f32, @floatCast(ps.list.scroll_y)), hl.r.w, hl.r.h);
+        if (!hl_r.intersect(area).isEmpty()) {
+            try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 0, hl.alpha);
+        }
+    }
+}
+
+fn selectRow(ctx: *MenuCtx, row: Row) void {
+    const active = row.matches(ctx.selected, ctx.opts.scoped_runtime);
+    ctx.result = .{
+        .provider = row.runtime,
+        .model = row.model,
+        .effort = if (active) ctx.selected.effort else row.default_effort,
+    };
+    ctx.open = false;
+    ctx.frame.c.requestFrame();
+}
+
+fn paintItem(c: *w.UiContext, index: usize, r: Rect) !void {
+    const ctx: *MenuCtx = @ptrCast(@alignCast(c.user_data.?));
+    const f = ctx.frame;
+    const s = f.s;
+    const ps = &s.model_picker;
+    const row_r = r.inset(.{ .right = 8 });
+    switch (ctx.items[index]) {
+        .header => |hdr| {
+            const top: f32 = if (index == 0) 3 else 8;
+            const mark = rect(row_r.x + 6, row_r.y + top, 15, 15);
+            try groupBadge(c, hdr.group, mark, false);
+            const count = try std.fmt.allocPrint(c.temp(), "· {d}", .{hdr.count});
+            var digits = try c.text.layoutLines(c.temp(), count, .{ .px = 11 * c.scale, .tnum = true }, 0, .none, false);
+            defer digits.deinit();
+            const name_x = mark.right() + 6;
+            const name_w = @min(try textWidth(c, hdr.group.name, 12, .medium), @max(0, row_r.right() - name_x - 12 - digits.metrics.width / c.scale));
+            try c.labelWeight(rect(name_x, mark.y, name_w, 15), hdr.group.name, 12, .medium, c.palette.text_muted, false);
+            try digits.emitGlyphs(c.scene, (name_x + name_w + 6) * c.scale, (mark.y + 7.5) * c.scale - digits.line_height / 2, c.palette.text_subtle);
+        },
+        .custom => |cm| {
+            const row = row_r.inset(.symmetric(2, 4));
+            const hit = try c.control(w.childId(ctx.key, m.id("custom")), row, true);
+            try c.border(row, 8, ui.theme.withAlpha(c.palette.primary_fill, if (hit.hovered) 0.20 else 0.12), ui.theme.withAlpha(c.palette.accent, 0.32), 1);
+            try c.icon(.plus, rect(row.x + 9, row.y + (row.h - 13) / 2, 13, 13), c.palette.accent);
+            const label = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ s.local("Use custom model", "使用自定义模型"), cm.model });
+            try c.labelWeight(rect(row.x + 28, row.y, @max(0, row.w - 37), row.h), label, 12, w.numericWeight(560), c.palette.accent, false);
+            if (hit.clicked) {
+                ctx.result = .{ .provider = cm.runtime, .model = cm.model, .effort = "" };
+                ctx.open = false;
+                c.requestFrame();
+            }
+        },
+        .model => |item| {
+            const row = item.row;
+            const rk = w.childId(ctx.key, row.rowKey());
+            const sel = row.matches(ctx.selected, ctx.opts.scoped_runtime);
+            const subtitle = try rowSubtitle(f, row, item.group_name, item.show_provider);
+            const painted = try w.modelRow(c, rk, row_r.inset(.{ .bottom = 2 }), .{
+                .title = row.label,
+                .subtitle = subtitle,
+                .brand_slug = row.brandSlug(),
+                .effort_runtime = if (ctx.opts.scoped_runtime == null and row.runtime.len > 0) row.runtime else null,
+                .selected = sel,
+                .favorited = isFavorited(s, row),
+                .external_hover_bg = true,
+                .force_hovered = ps.hovered_row_key == rk,
+            });
+            if (painted.clicked) {
+                selectRow(ctx, row);
+            }
+            if (painted.star_clicked and !row.is_cli_default) {
+                try f.emit(.{ .toggle_favorite_model = .{
+                    .provider = m.fallback(row.provider, row.runtime),
+                    .model = row.model,
+                } });
+            }
+        },
+    }
+}
+
+fn paintContent(ctx: *MenuCtx, r: Rect) !void {
+    const f = ctx.frame;
+    const c = f.c;
+    const s = f.s;
+    const ps = &s.model_picker;
+    const old_ud = c.user_data;
+    c.user_data = ctx;
+    defer c.user_data = old_ud;
+    const show_rail = ctx.catalog.groups.items.len >= 2 or ctx.opts.scoped_runtime == null;
+    if (show_rail) try paintRail(ctx, rect(r.x, r.y, 42, r.h));
+
+    const filter = if (show_rail) ps.filter else m.id("settings.rail.all");
+    const right_x = if (show_rail) r.x + 42 else r.x + 1;
+    const right_w = @max(0, r.right() - right_x - 1);
+
+    const search_id = w.childId(ctx.key, m.id("model.search"));
+    const ed = try s.editor(search_id, "", false);
+    const input = try paintSearchField(c, search_id, rect(right_x + 9, r.y + 6, @max(0, right_w - 18), 30), ed, s.local("Search model or provider", "搜索模型或供应商"));
+    if (input.changed) {
+        ps.list.scrollTo(0);
+        ps.focused_index = null;
+    }
+    try c.box(rect(right_x, r.y + 42, right_w, 1), 0, c.palette.border_subtle);
+
+    const query = std.mem.trim(u8, ed.text(), " \t\n\r");
+    var items: std.ArrayList(Item) = .empty;
+    var exact = false;
+    var custom_runtime = m.fallback(ctx.opts.scoped_runtime orelse "", m.fallback(ctx.selected.provider, "codex"));
+    const show_provider = query.len > 0 or filter == m.id("settings.rail.favorites");
+
+    for (ctx.catalog.groups.items) |*g| {
+        const fav_only = query.len == 0 and filter == m.id("settings.rail.favorites");
+        if (query.len == 0 and !fav_only and filter != m.id("settings.rail.all") and filter != g.key) continue;
+        if (filter == g.key and !g.custom and ctx.opts.scoped_runtime == null) custom_runtime = g.provider_id;
+        const header_idx = items.items.len;
+        try items.append(c.temp(), .{ .header = .{ .group = g, .count = 0 } });
+        const by_provider = containsFold(g.name, query);
+        for (g.rows.items) |row| {
+            if (fav_only and !isFavorited(s, row)) continue;
+            const row_prov_name = if (row.provider.len > 0) providerDisplayName(s, row.provider) else g.name;
+            var matches_id = query.len > 0 and (std.ascii.eqlIgnoreCase(row.model, query) or (row.resolved.len > 0 and std.ascii.eqlIgnoreCase(row.resolved, query)));
+            var matches_text = by_provider or containsFold(row.label, query) or containsFold(row.subtitle_hint, query) or containsFold(row.model, query) or containsFold(row.resolved, query) or containsFold(row.runtime, query) or containsFold(row.provider, query) or containsFold(row_prov_name, query);
+            for (row.aliases) |alias| {
+                matches_id = matches_id or (query.len > 0 and std.ascii.eqlIgnoreCase(alias, query));
+                matches_text = matches_text or containsFold(alias, query);
+            }
+            if (!matches_text) continue;
+            exact = exact or matches_id;
+            try items.append(c.temp(), .{ .model = .{
+                .row = row,
+                .group_name = row_prov_name,
+                .show_provider = show_provider or (!g.custom and row.provider.len > 0),
+            } });
+        }
+        const count = items.items.len - header_idx - 1;
+        if (count == 0 and (fav_only or !by_provider)) {
+            _ = items.pop();
+        } else {
+            items.items[header_idx].header.count = count;
+        }
+    }
+
+    if (query.len > 0 and !exact) {
+        try items.append(c.temp(), .{ .custom = .{
+            .runtime = try c.temp().dupe(u8, custom_runtime),
+            .model = try c.temp().dupe(u8, query),
+        } });
+    }
+
+    ctx.items = items.items;
+    defer ctx.items = &.{};
+
+    if (ps.focused_index) |fi| {
+        if (fi >= items.items.len or items.items[fi] == .header) ps.focused_index = null;
+    }
+
+    // Effort capsule slider at the bottom (only when allow_effort == true, e.g. Project Defaults).
+    var levels: []const Str = &.{};
+    if (ctx.opts.allow_effort) {
+        if (ctx.catalog.find(ctx.selected, ctx.opts.scoped_runtime)) |matched| {
+            levels = matched.levels;
+        }
+    }
+    const has_effort = ctx.opts.allow_effort and levels.len > 0;
+    const footer_h: f32 = if (has_effort) 58 else 6;
+    const area = rect(right_x + 6, r.y + 46, @max(0, right_w - 8), @max(0, r.h - 46 - footer_h));
+
+    try ps.list.setItemCount(items.items.len);
+    for (items.items, 0..) |item, i| {
+        const h: f64 = switch (item) {
+            .header => if (i == 0) 21 else 26,
+            .model => |mi| if ((try rowSubtitle(f, mi.row, mi.group_name, mi.show_provider)).len > 0) 48 else 40,
+            .custom => 42,
+        };
+        ps.list.updateItemHeight(i, h);
+    }
+    ps.list.setViewportHeight(area.h);
+
+    // Keyboard navigation: Up/Down across selectable rows, Enter to confirm, Tab across rail filters.
+    for (c.events.items) |ev| {
+        if (ev.input != .key) continue;
+        const k = ev.input.key;
+        if (k.code == .down or k.code == .up) {
+            if (items.items.len > 0) {
+                const step_dir: isize = if (k.code == .down) 1 else -1;
+                var idx: isize = if (ps.focused_index) |fi| @intCast(fi) else if (step_dir > 0) -1 else @intCast(items.items.len);
+                var tries: usize = 0;
+                while (tries < items.items.len) : (tries += 1) {
+                    idx = @mod(idx + step_dir, @as(isize, @intCast(items.items.len)));
+                    const ui_idx: usize = @intCast(idx);
+                    if (items.items[ui_idx] != .header) {
+                        ps.focused_index = ui_idx;
+                        const row_top = ps.list.rowOffset(ui_idx);
+                        const row_bot = ps.list.rowOffset(ui_idx + 1);
+                        if (row_top < ps.list.scroll_y) ps.list.scrollTo(row_top) else if (row_bot > ps.list.scroll_y + area.h) ps.list.scrollTo(row_bot - area.h);
+                        c.requestFrame();
+                        break;
+                    }
+                }
+            }
+        } else if (k.code == .enter) {
+            const target_idx: ?usize = ps.focused_index orelse blk: {
+                for (items.items, 0..) |it, i| if (it != .header) break :blk i;
+                break :blk null;
+            };
+            if (target_idx) |ti| {
+                switch (items.items[ti]) {
+                    .model => |mi| selectRow(ctx, mi.row),
+                    .custom => |cm| {
+                        ctx.result = .{ .provider = cm.runtime, .model = cm.model, .effort = "" };
+                        ctx.open = false;
+                        c.requestFrame();
+                    },
+                    .header => {},
+                }
+            }
+        } else if (k.code == .tab and show_rail) {
+            const groups = ctx.catalog.groups.items;
+            const total_filters = 2 + groups.len;
+            var cur_fi: usize = 0;
+            if (ps.filter == m.id("settings.rail.favorites")) {
+                cur_fi = 1;
+            } else {
+                for (groups, 0..) |g, gi| if (g.key == ps.filter) {
+                    cur_fi = 2 + gi;
+                    break;
+                };
+            }
+            const next_fi = if (k.mods.shift) (cur_fi + total_filters - 1) % total_filters else (cur_fi + 1) % total_filters;
+            ps.filter = if (next_fi == 0) m.id("settings.rail.all") else if (next_fi == 1) m.id("settings.rail.favorites") else groups[next_fi - 2].key;
+            ps.focused_index = null;
+            ps.list.scrollTo(0);
+            c.requestFrame();
+        }
+    }
+
+    if (ps.reveal_selected) {
+        ps.reveal_selected = false;
+        for (items.items, 0..) |item, i| {
+            if (item != .model or !item.model.row.matches(ctx.selected, ctx.opts.scoped_runtime)) continue;
+            const bottom = ps.list.rowOffset(i + 1);
+            if (bottom > area.h) ps.list.scrollTo(ps.list.rowOffset(i -| 1));
+            break;
+        }
+    }
+
+    ps.hovered_row_key = null;
+
+    {
+        try c.scene.pushClip(c.pixels(area), 0);
+        defer c.scene.popClip() catch unreachable;
+        try w.virtualListViewWithBg(c, w.childId(ctx.key, m.id("model.list")), area, &ps.list, items.items.len, paintListHoverBg, paintItem);
+        if (items.items.len == 0) {
+            try c.label(area, s.local("No matching models", "没有匹配的模型"), 13, c.palette.text_muted, true);
+        }
+    }
+
+    if (has_effort) {
+        try c.box(rect(right_x, area.bottom() + 2, right_w, 1), 0, c.palette.border_subtle);
+        const eff_r = rect(right_x + 8, area.bottom() + 6, @max(0, right_w - 16), 48);
+        const eff_res = try ui.effort_slider.flowCapsuleSlider(c, w.childId(ctx.key, m.id("model.effort")), eff_r, .{
+            .levels = levels,
+            .current_index = l.selected(levels, ctx.selected.effort),
+            .runtime = ctx.selected.provider,
+            .compact = true,
+        });
+        if (eff_res.changed) {
+            ctx.result = ctx.selected;
+            ctx.result.?.effort = levels[eff_res.index];
+        }
+    }
+}
+
+fn beginPopup(c: *w.UiContext, id: u64, r: Rect, opener: Rect, focus: u64, anchor_id: u64) !bool {
+    const trap = m.keyed(id, "backdrop");
+    for (c.events.items) |ev| {
+        if ((ev.target == trap and ev.input == .down) or
+            (c.layout.focus_trap == trap and ev.input == .key and ev.input.key.code == .escape))
+        {
+            return false;
+        }
+    }
+    try c.pushOverlay(trap, false);
+    errdefer c.popOverlay();
+    if (c.layout.focus_trap != trap) c.layer.initial_focus = focus;
+
+    const anim = try c.memory(m.keyed(id, "enter"));
+    const snap = c.paused() or c.instant_transition or c.serial <= 1;
+    if (anim.tween == null) {
+        anim.tween = .init(0, 1, 0.20, .softEase);
+    } else _ = anim.tween.?.step(c.dt);
+    if (snap) anim.tween.?.snap();
+    const progress: f32 = @floatCast(anim.tween.?.value);
+    if (anim.tween.?.active) c.animate();
+    c.layer.opacity = progress;
+    if (!c.scheduler.reduce_motion) {
+        const upward = r.y + r.h / 2 < opener.y + opener.h / 2;
+        c.layer.scale_x = 0.95 + 0.05 * progress;
+        c.layer.scale_y = c.layer.scale_x;
+        c.layer.pivot_x = if (opener.x + opener.w / 2 > r.x + r.w / 2) r.right() else r.x;
+        c.layer.pivot_y = if (upward) r.bottom() else r.y;
+        c.layer.offset_y = (1 - progress) * (if (upward) @as(f32, 6) else -6);
+    }
+    try c.region(trap, c.viewport, false, .default);
+    try c.region(anchor_id, opener, false, .pointer);
+    try c.region(id, r, false, .default);
+    try w.paintOverlayGlass(c, r, 14, .popover);
+    return true;
+}
+
+fn popupBounds(view: Rect, anchor: Rect, width: f32, height: f32) Rect {
+    const margin: f32 = @min(8, @min(view.w, view.h) / 2);
+    const size = [2]f32{ @min(width, @max(280, view.w - 2 * margin)), @min(height, @max(240, view.h - 2 * margin)) };
+    const placed = placement.placePopover(
+        .{ .x = anchor.x, .y = anchor.y, .w = anchor.w, .h = anchor.h },
+        size,
+        .{ .x = view.x, .y = view.y, .w = view.w, .h = view.h },
+        .bottom_end,
+        margin,
+    ).rect;
+    return rect(placed.x, placed.y, placed.w, placed.h);
+}
+
+/// Paints the trigger button and (when open) the standard Model Picker popover.
+/// Returns the chosen `ModelChoice` on selection, or `null` when unchanged.
+pub fn paint(p: *l.Pane, key: u64, anchor: Rect, value: m.ModelChoice, opts: Options) !?m.ModelChoice {
+    const c = p.f.c;
+    const s = p.f.s;
+    if (anchor.intersect(p.view).isEmpty()) return null;
+
+    // Resolve clean trigger label & brand icon (never showing raw provider/model IDs).
+    var display: Str = opts.empty_label;
+    var brand_slug: Str = "";
+    if (opts.scoped_runtime) |rt_id| {
+        const meta = try resolveRuntimeModelMeta(s, c.temp(), rt_id, value.model);
+        if (value.model.len == 0) {
+            display = if (meta.default_model_name.len > 0)
+                try p.f.fmt("{s} ({s})", .{ s.local("CLI default", "CLI 默认模型"), meta.default_model_name })
+            else
+                s.local("CLI default", "CLI 默认模型");
+        } else {
+            display = meta.display_name;
+            brand_slug = meta.brand_slug;
+        }
+    } else if (value.model.len > 0) {
+        const rt_id = m.fallback(m.protocol.canonicalRuntimeId(value.provider), "codex");
+        const meta = try resolveRuntimeModelMeta(s, c.temp(), rt_id, value.model);
+        display = meta.display_name;
+        brand_slug = meta.brand_slug;
+    }
+
+    const hit = try c.control(key, anchor, true);
+    const is_open = s.menu == key;
+    const pal = c.palette;
+    const fill = if (is_open) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, hit.hovered);
+    const edge = if (hit.focused and c.focus_visible) pal.focus else if (is_open) ui.theme.withAlpha(pal.accent, 0.55) else if (hit.hovered) pal.border_strong else l.rim(pal);
+    try c.border(anchor, 8, fill, edge, 1);
+
+    const icon_r = rect(anchor.x + 9, anchor.y + (anchor.h - 15) / 2, 15, 15);
+    if (brand_slug.len > 0) {
+        try c.brandSlug(brand_slug, icon_r, null);
+    } else if (opts.scoped_runtime) |rt_id| {
+        try c.runtimeBrand(rt_id, icon_r, null);
+    } else if (value.provider.len > 0) {
+        try c.runtimeBrand(value.provider, icon_r, null);
+    } else {
+        try c.icon(.sparkles, icon_r, pal.icon_muted);
+    }
+
+    const caption = if (opts.allow_effort and value.effort.len > 0)
+        try p.f.fmt("{s} · {s}", .{ display, thinking.label(s, value.effort) })
+    else
+        display;
+    try c.labelStyled(anchor.inset(.{ .left = 30, .right = 24 }), caption, .{
+        .px = 12.5,
+        .weight = w.numericWeight(520),
+        .color = pal.text,
+        .ellipsis = true,
+    });
+    try c.icon(.chevron_down, rect(anchor.right() - 18, anchor.y + (anchor.h - 12) / 2, 12, 12), pal.text_subtle);
+
+    const popup_id = w.childId(key, m.id("model.picker"));
+    const search_id = w.childId(key, m.id("model.search"));
+    if (hit.clicked) {
+        if (s.menu == key) {
+            s.menu = null;
+        } else {
+            s.menu = key;
+            s.model_picker.resetForOpen(key);
+            try (try s.editor(search_id, "", false)).setText("");
+            _ = c.state.remove(m.keyed(popup_id, "enter"));
+        }
+        c.requestFrame();
+    }
+
+    if (s.menu != key) {
+        _ = c.state.remove(m.keyed(popup_id, "enter"));
+        return null;
+    }
+
+    const catalog = try buildCatalog(s, c.temp(), opts, value);
+    const show_rail = catalog.groups.items.len >= 2 or opts.scoped_runtime == null;
+    if (show_rail and s.model_picker.filter != m.id("settings.rail.all") and s.model_picker.filter != m.id("settings.rail.favorites")) {
+        for (catalog.groups.items) |g| {
+            if (g.key == s.model_picker.filter) break;
+        } else s.model_picker.filter = m.id("settings.rail.all");
+    }
+
+    const pop_w: f32 = if (show_rail) 364 else 320;
+    const pop_h: f32 = if (opts.allow_effort) 410 else 360;
+    const pop_r = popupBounds(c.viewport, anchor, pop_w, pop_h);
+
+    if (!try beginPopup(c, popup_id, pop_r, anchor, search_id, key)) {
+        s.menu = null;
+        c.requestFrame();
+        return null;
+    }
+    defer c.popOverlay();
+
+    var ctx = MenuCtx{
+        .frame = p.f,
+        .key = key,
+        .opts = opts,
+        .selected = value,
+        .catalog = catalog,
+        .open = true,
+    };
+    try paintContent(&ctx, pop_r);
+    if (!ctx.open) s.menu = null;
+    return ctx.result;
+}
+
+test "settings standard model picker follows Codex OAuth sharing, OpenCode Go merge, free-model isolation, and AGY isolation" {
+    const t = std.testing;
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+
+    const codex_models = [_]m.protocol.ModelInfo{
+        .{ .id = "gpt-6.3-astra", .name = "GPT-6.3-Astra", .is_default = true, .efforts = &.{ "low", "medium", "high" } },
+    };
+    const oc_free_models = [_]m.protocol.ModelInfo{
+        .{ .id = "opencode/big-pickle", .name = "" },
+    };
+    const agy_models = [_]m.protocol.ModelInfo{
+        .{ .id = "gemini-4-neon", .name = "Gemini 4 Neon", .is_default = true },
+    };
+    const go_models = [_]m.protocol.CustomModelEntry{
+        .{ .id = "deepseek-v4.1-flash", .name = "", .enabled = true, .efforts = &.{ "low", "high" } },
+    };
+    const providers = [_]m.protocol.ProviderConfig{
+        .{ .id = "opencode-go", .name = "OpenCode Go", .base_url = "https://opencode.ai/zen/go/v1", .enabled = true, .models = &go_models },
+    };
+    const runtimes = [_]m.protocol.RuntimeInfo{
+        .{ .ID = "codex", .Name = "Codex", .Available = true, .Account = .{ .logged_in = true, .auth_method = "chatgpt" }, .Models = &codex_models },
+        .{ .ID = "opencode", .Name = "OpenCode", .Available = true, .Models = &oc_free_models },
+        .{ .ID = "agy", .Name = "AGY", .Available = true, .Account = .{ .logged_in = true, .auth_method = "google" }, .Models = &agy_models },
+    };
+    s.data.runtimes = &runtimes;
+    s.data.settings.model_providers = &providers;
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Codex default model picker: includes CLI default + Codex native + OpenCode Go OAuth (resolved display name!), NEVER OpenCode free models.
+    const codex_cat = try buildCatalog(&s, a, .{ .scoped_runtime = "codex", .allow_cli_default = true }, .{
+        .provider = "codex",
+        .model = "opencode-go/deepseek-v4.1-flash",
+    });
+    try t.expectEqual(@as(usize, 2), codex_cat.groups.items.len);
+    try t.expectEqualStrings("codex", codex_cat.groups.items[0].provider_id);
+    try t.expect(codex_cat.groups.items[0].rows.items[0].is_cli_default);
+    try t.expectEqualStrings("GPT-6.3-Astra", codex_cat.groups.items[0].rows.items[0].subtitle_hint);
+    try t.expectEqualStrings("opencode-go", codex_cat.groups.items[1].provider_id);
+    try t.expectEqualStrings("DeepSeek V4.1 Flash", codex_cat.groups.items[1].rows.items[0].label);
+    try t.expectEqualStrings("opencode-go/deepseek-v4.1-flash", codex_cat.groups.items[1].rows.items[0].model);
+    for (codex_cat.groups.items) |g| for (g.rows.items) |row| {
+        try t.expect(!std.mem.eql(u8, row.model, "opencode/big-pickle"));
+    };
+
+    // Active metadata resolution finds OpenCode Go model efforts & clean display name for Codex.
+    const meta = try resolveRuntimeModelMeta(&s, a, "codex", "opencode-go/deepseek-v4.1-flash");
+    try t.expectEqualStrings("DeepSeek V4.1 Flash", meta.display_name);
+    try t.expectEqual(@as(usize, 2), meta.efforts.len);
+
+    // 2. OpenCode default model picker: merges OpenCode Go into OpenCode + includes free models + shared Codex OAuth!
+    const oc_cat = try buildCatalog(&s, a, .{ .scoped_runtime = "opencode", .allow_cli_default = true }, .{ .provider = "opencode", .model = "" });
+    try t.expectEqual(@as(usize, 2), oc_cat.groups.items.len);
+    try t.expectEqualStrings("opencode", oc_cat.groups.items[0].provider_id);
+    // CLI default + Big Pickle (free) + DeepSeek V4.1 Flash (OpenCode Go merged)
+    try t.expectEqual(@as(usize, 3), oc_cat.groups.items[0].rows.items.len);
+    try t.expectEqualStrings("Big Pickle", oc_cat.groups.items[0].rows.items[1].label);
+    try t.expectEqualStrings("DeepSeek V4.1 Flash", oc_cat.groups.items[0].rows.items[2].label);
+    // Shared Codex OAuth group
+    try t.expectEqualStrings("codex", oc_cat.groups.items[1].provider_id);
+    try t.expectEqualStrings("openai-codex/gpt-6.3-astra", oc_cat.groups.items[1].rows.items[0].model);
+
+    // 3. AGY default model picker: strictly isolated (no custom providers, no OpenCode Go, no Codex OAuth).
+    const agy_cat = try buildCatalog(&s, a, .{ .scoped_runtime = "agy", .allow_cli_default = true }, .{ .provider = "agy", .model = "" });
+    try t.expectEqual(@as(usize, 1), agy_cat.groups.items.len);
+    try t.expectEqualStrings("agy", agy_cat.groups.items[0].provider_id);
+}
+
+test "settings standard model picker interactive popover searches, switches provider rail, and selects model" {
+    const t = std.testing;
+    const Harness = struct {
+        s: *m.SettingsState,
+        picked: ?m.ModelChoice = null,
+        selected: m.ModelChoice = .{ .provider = "codex", .model = "opencode-go/deepseek-v4.1-flash" },
+        fn draw(c: *w.UiContext, area: Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var f = m.Frame{ .c = c, .s = self.s };
+            var p = try l.Pane.begin(&f, area, area.w, m.id("test.pane"), &self.s.pages[1]);
+            defer p.restore();
+            const trigger = rect(area.x + 260, area.y + 40, 260, 30);
+            if (try paint(&p, m.id("runtime.model.codex"), trigger, self.selected, .{
+                .scoped_runtime = "codex",
+                .allow_cli_default = true,
+            })) |choice| {
+                self.picked = choice;
+                self.selected = choice;
+            }
+            try p.finish();
+        }
+        fn region(tester: *ui.tester.Tester, id: u64) !Rect {
+            for (tester.ctx.layout.hitRegions()) |hit| {
+                if (hit.id == id) return hit.rect.intersect(hit.clip);
+            }
+            return error.MissingRegion;
+        }
+    };
+
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+    const codex_models = [_]m.protocol.ModelInfo{
+        .{ .id = "gpt-6.3-astra", .name = "GPT-6.3-Astra", .is_default = true },
+    };
+    const go_models = [_]m.protocol.CustomModelEntry{
+        .{ .id = "deepseek-v4.1-flash", .name = "", .enabled = true },
+    };
+    const providers = [_]m.protocol.ProviderConfig{
+        .{ .id = "opencode-go", .name = "OpenCode Go", .base_url = "https://opencode.ai/zen/go/v1", .enabled = true, .models = &go_models },
+    };
+    const runtimes = [_]m.protocol.RuntimeInfo{
+        .{ .ID = "codex", .Name = "Codex", .Available = true, .Account = .{ .logged_in = true, .auth_method = "chatgpt" }, .Models = &codex_models },
+    };
+    s.data.runtimes = &runtimes;
+    s.data.settings.model_providers = &providers;
+
+    const tester = try ui.tester.Tester.init(t.allocator, 900, 620, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+
+    var h = Harness{ .s = &s };
+    tester.setView(Harness.draw, &h);
+    try tester.frame();
+
+    // Click trigger -> opens standard model picker with rail + search bar.
+    const key = m.id("runtime.model.codex");
+    const trig = try Harness.region(tester, key);
+    try tester.click(trig.x + trig.w / 2, trig.y + trig.h / 2);
+    try tester.frame();
+    try t.expectEqual(@as(?u64, key), s.menu);
+    _ = try Harness.region(tester, w.childId(key, m.id("model.search")));
+    _ = try Harness.region(tester, m.id("settings.rail.all"));
+
+    // Click the CLI default row -> selects model = "" and closes popover.
+    const cli_row = Row{ .runtime = "codex", .model = "", .label = "CLI default", .is_cli_default = true };
+    const cli_r = try Harness.region(tester, w.childId(key, cli_row.rowKey()));
+    try tester.click(cli_r.x + cli_r.w / 2, cli_r.y + cli_r.h / 2);
+    try tester.frame();
+    try t.expect(h.picked != null);
+    try t.expectEqualStrings("", h.picked.?.model);
+    try t.expectEqual(@as(?u64, null), s.menu);
+}

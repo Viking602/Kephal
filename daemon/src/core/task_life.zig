@@ -1113,7 +1113,7 @@ fn finishJobLocked(d: *Daemon, ar: Allocator, job: *Job, out_in: Outcome) !void 
     }
     const rid = try std.fmt.allocPrint(ar, "{s}-result", .{run_id});
     try saveEntryLocked(d, ar, .{ .id = rid, .thread_id = thread_id, .run_id = run_id, .kind = "result", .text = out.detail, .status = out.state }, "EntryUpdated", epoch);
-    if (out.session_id.len > 0) d.updateThreadProviderIdLocked(thread_id, out.session_id, now);
+    if (out.session_id.len > 0) d.updateThreadProviderIdLocked(thread_id, if (job.spec.kind == .review) "claude" else "", out.session_id, now);
 
     const ev = try d.store.emitEvent("RunFinished", "host", thread_id, run_id, epoch, null);
     d.event_cv.broadcast(gio());
@@ -1134,9 +1134,7 @@ const ProcResult = struct {
 /// registered pid. Output buffers come from ar.
 fn runProcess(ar: Allocator, d: *Daemon, run_id: []const u8, argv: []const []const u8, cwd: []const u8, stdin: []const u8, env: *const std.process.Environ.Map, timeout_ms: i64) !ProcResult {
     const a = d.allocator;
-    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,

@@ -63,6 +63,7 @@ const Slot = enum {
     codex_reset,
     quota_err,
     storage_maintain,
+    subagent_timeline,
 };
 /// The runtime.commands catalog of the GUI slash menu (Go
 /// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
@@ -135,12 +136,17 @@ pub const Models = struct {
     favorites_dirty: bool = true,
     settings_ticket: u64 = 0,
     cli_save_ticket: ?u64 = null,
+    /// Ticket of the latest gated `cli.status` request. While non-null, `syncTerminal`
+    /// waits for a `cli.status` completion with `ticket >= cli_status_pending_ticket`.
+    cli_status_pending_ticket: ?u64 = null,
     deferred_settings_save: bool = false,
     fetch_ticket: ?u64 = null,
     fetch_id: ?[]u8 = null,
+    fetch_auto_save: bool = false,
     fetched_provider: Str = "",
     fetched_models: []const p.CustomModelEntry = &.{},
     fetched_json: ?std.json.Value = null,
+    model_refresh_ticket: ?u64 = null,
     sandbox_status: Str = "",
     sandbox_test_result: ?p.SandboxTestResult = null,
     updater: ?p.AppUpdateState = null,
@@ -188,6 +194,9 @@ pub const Models = struct {
     diffs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     commit_hash: ?[]u8 = null,
     commit_diffs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    subagent_timeline_thread: []u8 = &.{},
+    subagent_timeline_dirty: bool = false,
+    subagent_timeline_in_flight: bool = false,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         if (m.surface) |s| s.close();
         m.projected_providers.deinit(a);
@@ -200,6 +209,7 @@ pub const Models = struct {
         if (m.settings_projection) |v| v.deinit();
         if (m.fetch_id) |id| a.free(id);
         if (m.commit_hash) |h| a.free(h);
+        if (m.subagent_timeline_thread.len > 0) a.free(m.subagent_timeline_thread);
         for (&m.arenas) |*v| if (v.*) |*arena| arena.deinit();
         m.clearDiffs(a);
         m.clearCommitDiffs(a);
@@ -754,6 +764,8 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
         d.catalog.branches_dirty = true;
     }
     d.work.chrome.branch_open = false;
+    d.work.subagent_drawer.resetForThreadSwitch();
+    clearSubagentTimeline(d);
     d.work.changes = .{};
     d.refresh_change_summary = true;
     d.catalog.clearDiffs(d.a);
@@ -764,7 +776,7 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     }
     d.catalog.pr_detail = null;
     d.catalog.check_logs = &.{};
-    d.pane.files.nodes = &.{};
+    d.pane.files.resetTree();
     d.pane.files.changes = &.{};
     d.work.mention_files = &.{};
     d.citation = null;
@@ -788,7 +800,62 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     d.pane.git.detail_load = .{};
     try d.studio.board.load(d.a, .{});
     try loadPane(d);
+    syncFileWatcher(d);
     try loadStudio(d);
+}
+
+fn clearSubagentTimeline(d: *D) void {
+    const m = &d.catalog;
+    if (m.subagent_timeline_thread.len > 0) {
+        d.a.free(m.subagent_timeline_thread);
+        m.subagent_timeline_thread = &.{};
+    }
+    m.subagent_timeline_dirty = false;
+    m.subagent_timeline_in_flight = false;
+    d.work.subagent_drawer.child_thread_id = "";
+    d.work.subagent_drawer.child_entries = &.{};
+    const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
+    if (dest.*) |*old| {
+        old.deinit();
+        dest.* = null;
+    }
+}
+
+pub fn syncSubagentTimeline(d: *D) !void {
+    const m = &d.catalog;
+    const wanted = d.work.subagent_drawer.wantedChildThread();
+    if (!d.subagentPanelOpen() or wanted.len == 0 or same(wanted, d.store.active_thread)) {
+        if (m.subagent_timeline_thread.len > 0 or d.work.subagent_drawer.child_thread_id.len > 0) {
+            clearSubagentTimeline(d);
+        }
+        return;
+    }
+    if (!same(wanted, m.subagent_timeline_thread)) {
+        const copy = try d.a.dupe(u8, wanted);
+        if (m.subagent_timeline_thread.len > 0) d.a.free(m.subagent_timeline_thread);
+        m.subagent_timeline_thread = copy;
+        d.work.subagent_drawer.child_thread_id = "";
+        d.work.subagent_drawer.child_entries = &.{};
+        const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
+        if (dest.*) |*old| {
+            old.deinit();
+            dest.* = null;
+        }
+        m.subagent_timeline_dirty = true;
+        m.subagent_timeline_in_flight = false;
+    }
+    if (m.subagent_timeline_dirty and !m.subagent_timeline_in_flight and d.worker != null and d.store.connected) {
+        m.subagent_timeline_dirty = false;
+        m.subagent_timeline_in_flight = true;
+        d.rpc("history", p.HistoryParams{
+            .ThreadID = m.subagent_timeline_thread,
+            .Before = 0,
+            .Limit = 240,
+        }) catch |err| {
+            m.subagent_timeline_in_flight = false;
+            return err;
+        };
+    }
 }
 pub fn stopTerminal(d: *D) void {
     d.terminal_ready = false;
@@ -796,6 +863,7 @@ pub fn stopTerminal(d: *D) void {
     d.terminal_seq = 0;
     d.terminal_pane = 0;
     d.terminal_attach_ticket = null;
+    d.terminal_session_ticket = 0;
     d.terminal_ended = false;
     if (d.terminal_worker) |q| {
         q.destroy();
@@ -911,6 +979,7 @@ fn openTerminalAt(d: *D, path: []const u8) !void {
 pub fn syncTerminal(d: *D) !void {
     if (!d.terminalVisible()) return stopTerminal(d);
     const cli = d.activeCliPtyBlock();
+    if (cli != null and d.catalog.cli_status_pending_ticket != null) return;
     const target = cli orelse sessionTerminalTarget(d);
     if (target.len == 0) return stopTerminal(d);
     if (!same(d.terminal_target, target) or d.terminal_is_cli != (cli != null)) {
@@ -926,10 +995,12 @@ pub fn syncTerminal(d: *D) !void {
     }
     if (d.pane.terminal.terminal == null) try openTerminalLibrary(d);
     if (d.worker == null) return;
-    d.terminal_attach_ticket = if (cli != null)
+    const attach_ticket = if (cli != null)
         try d.submit("cli.pty.attach", .{ .block_id = target, .attachment = &d.attachment, .protocol = 1, .size = size })
     else
         try d.submit("terminal.attach", .{ .ThreadID = target, .Attachment = &d.attachment, .protocol = 1, .Reopen = true, .size = size });
+    d.terminal_attach_ticket = attach_ticket;
+    d.terminal_session_ticket = attach_ticket;
     d.catalog.pending_terminal = true;
 }
 
@@ -943,12 +1014,16 @@ pub fn loadPane(d: *D) !void {
             d.catalog.surface = null;
         }
     }
-    if (!pane_shown) return;
+    if (!pane_shown) {
+        syncFileWatcher(d);
+        return;
+    }
+    syncFileWatcher(d);
     if (d.worker == null) return;
     const target = p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread };
     if (target.ProjectID.len == 0 and target.ThreadID.len == 0 and d.pane.tab != .browser and d.pane.tab != .terminal) return;
     switch (d.pane.tab) {
-        .files => try d.rpc("files", target),
+        .files => try refreshFilesTree(d),
         .changes => {
             try d.rpc("changes", target);
             d.refresh_change_summary = false;
@@ -962,7 +1037,7 @@ pub fn loadPane(d: *D) !void {
                 try gitHubList(d, git.hub_tab);
         },
         .terminal => {},
-        .runs, .handoffs => {},
+        .runs, .handoffs, .subagents => {},
         .browser => {
             try d.rpc("browser.ensure", .{});
             try browserStatus(d);
@@ -1041,6 +1116,12 @@ pub fn drainTerminal(d: *D) !void {
             return;
         };
         if (result.response.value.@"error") |err| {
+            // A terminal that exited or closed before the stream subscribed returns NotFound;
+            // transition cleanly via endTerminal instead of flashing a raw error toast.
+            if (isNotFoundRpcError(err)) {
+                endTerminal(d) catch stopTerminal(d);
+                return;
+            }
             var nbuf: [384]u8 = undefined;
             d.notice(err.noticeText(&nbuf));
             stopTerminal(d);
@@ -1200,6 +1281,50 @@ fn isPaneLayoutMethod(method: Str) bool {
     return false;
 }
 
+fn isNotFoundRpcError(err: root.app.ipc_client.framing.RpcError) bool {
+    return same(err.code, "not_found") or same(err.message, "NotFound") or same(err.message, "PaneNotFound");
+}
+
+fn isTerminalSessionRpc(method: Str) bool {
+    return std.mem.startsWith(u8, method, "cli.pty.") or
+        same(method, "cli.send") or
+        same(method, "cli.reopen") or
+        same(method, "cli.relaunch") or
+        same(method, "terminal.attach") or
+        same(method, "terminal.input") or
+        same(method, "terminal.resize") or
+        isPaneLayoutMethod(method);
+}
+
+fn clearCliStatusPending(pending: *?u64, completed_ticket: u64) void {
+    if (pending.*) |gate_ticket| {
+        if (completed_ticket >= gate_ticket) pending.* = null;
+    }
+}
+
+fn matchesCurrentTerminalReply(
+    a: std.mem.Allocator,
+    method: Str,
+    params_json: Str,
+    reply_ticket: u64,
+    active_is_cli: bool,
+    active_target: Str,
+    active_attach_ticket: ?u64,
+    active_session_ticket: u64,
+) bool {
+    if (active_target.len == 0) return false;
+    const is_attach = same(method, "terminal.attach") or same(method, "cli.pty.attach");
+    if (is_attach) {
+        return active_attach_ticket != null and active_attach_ticket.? == reply_ticket;
+    }
+    if (active_session_ticket != 0 and reply_ticket < active_session_ticket) return false;
+    const req_is_cli = std.mem.startsWith(u8, method, "cli.");
+    if (req_is_cli != active_is_cli) return false;
+    const req = parse(struct { ThreadID: Str = "", block_id: Str = "" }, a, params_json) catch return false;
+    const target = if (req_is_cli) req.block_id else req.ThreadID;
+    return target.len != 0 and same(target, active_target);
+}
+
 pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
         const update = try result.decode(struct {
             frame: ?TerminalFrame = null,
@@ -1217,6 +1342,7 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
             title: Str = "",
             location: Str = "",
             remote_target: Str = "",
+            agent: Str = "",
         }, d.a);
         defer update.deinit();
         if (update.value.frame) |f| {
@@ -1313,6 +1439,10 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
                     }
                     if (live_cwd.len > 0 and !same(tab.cwd, live_cwd)) {
                         tab.cwd = try d.own(live_cwd);
+                        meta_changed = true;
+                    }
+                    if (!same(tab.live_agent, update.value.agent)) {
+                        tab.live_agent = try d.own(update.value.agent);
                         meta_changed = true;
                     }
                     break;
@@ -1707,6 +1837,16 @@ pub fn refreshCli(d: *D) !void {
     if (d.work.cli_host_label.len == 0 or d.work.cli_shell_label.len == 0) try loadTab(d, .cli_terminal);
 }
 
+/// Queue a `cli.status` refresh and gate `syncTerminal` until that specific
+/// `cli.status` request (or a newer one) finishes. Only arms the gate after
+/// `d.submit("cli.status", null)` succeeds so a failed enqueue never strands it.
+pub fn refreshCliGated(d: *D) !void {
+    if (d.worker == null) return;
+    const ticket = try d.submit("cli.status", null);
+    d.catalog.cli_status_pending_ticket = ticket;
+    if (d.work.cli_host_label.len == 0 or d.work.cli_shell_label.len == 0) try loadTab(d, .cli_terminal);
+}
+
 const CliCapabilities = struct {
     config: p.CliTerminal = .{},
     hosts: ?[]const p.CliTerminalHostOption = null,
@@ -1755,6 +1895,7 @@ const CliRow = struct {
     live_title: Str = "",
     live_location: Str = "",
     live_remote_target: Str = "",
+    live_agent: Str = "",
     agent_kind: Str = "",
     host_kind: Str = "",
     host_id: Str = "",
@@ -1806,6 +1947,7 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
             .block_id = row.block_id,
             .title = title,
             .agent_kind = row.agent_kind,
+            .live_agent = row.live_agent,
             .host_kind = fallback(row.host_kind, row.host_id),
             .host_label = row.host_label,
             .shell_label = row.shell_label,
@@ -1833,7 +1975,10 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     projectCliLabels(d);
 }
 
-/// A discovery result is a draft. Keep manually configured models, switches and overrides.
+/// Fresh upstream discovery result: upstream metadata is the source of truth so
+/// re-fetching always picks up newly added/updated models and drops removed ones,
+/// while preserving only the user's local `enabled` and `agents` preferences for
+/// models that still exist upstream.
 fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: std.json.Value) !std.json.Value {
     if (response != .object) return error.InvalidModels;
     var models = response.object.get("models") orelse .null;
@@ -1842,19 +1987,36 @@ fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: 
     const saved = try parse(struct { settings: struct { model_providers: ?[]const struct { id: Str, models: ?[]const std.json.Value = null } = null } }, a, json orelse return models);
     for (saved.settings.model_providers orelse &.{}) |provider| {
         if (!same(id, provider.id)) continue;
-        for (provider.models orelse &.{}) |configured| {
-            if (configured != .object) continue;
-            const key = configured.object.get("id") orelse continue;
-            if (key != .string) continue;
-            for (models.array.items) |*row| {
-                if (row.* != .object) continue;
-                const model_id = row.object.get("id") orelse continue;
-                if (model_id != .string) continue;
-                if (!same(model_id.string, key.string)) continue;
-                var fields = configured.object.iterator();
-                while (fields.next()) |field| try row.object.put(a, field.key_ptr.*, field.value_ptr.*);
+        // Build lookup of previously saved model entries so we preserve user toggles without clobbering fresh upstream metadata.
+        for (models.array.items) |*row| {
+            if (row.* != .object) continue;
+            const model_id = row.object.get("id") orelse continue;
+            if (model_id != .string) continue;
+            var matched = false;
+            for (provider.models orelse &.{}) |configured| {
+                if (configured != .object) continue;
+                const key = configured.object.get("id") orelse continue;
+                if (key != .string or !same(model_id.string, key.string)) continue;
+                matched = true;
+                if (configured.object.get("enabled")) |en| if (en == .bool) {
+                    try row.object.put(a, "enabled", en);
+                };
+                if (configured.object.get("agents")) |ag| if (ag == .array and ag.array.items.len > 0) {
+                    var clean = std.json.Array.init(a);
+                    for (ag.array.items) |it| {
+                        if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) continue;
+                        try clean.append(it);
+                    }
+                    if (clean.items.len > 0) {
+                        try row.object.put(a, "agents", .{ .array = clean });
+                    } else {
+                        try row.object.put(a, "enabled", .{ .bool = false });
+                    }
+                };
                 break;
-            } else try models.array.append(configured);
+            }
+            // Newly discovered upstream models default to enabled.
+            if (!matched) try row.object.put(a, "enabled", .{ .bool = true });
         }
         break;
     }
@@ -1921,14 +2083,21 @@ fn consume(d: *D, node: *const Item) !void {
                 cli_dirty = cli_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "cli.");
                 const finished = same(ev.kind, "RunFinished");
                 if (finished) d.catalog.branches_dirty = true;
-                workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges");
+                workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "FileDeleted") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
+                if (d.subagentPanelOpen() and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
+                    d.catalog.subagent_timeline_dirty = true;
+                }
                 if (same(ev.kind, "RuntimeInstallFinished")) {
                     try d.rpc("runtime.install.status", null);
                     if (ev.thread_id.len > 0) {
                         try d.rpc("probe", p.ProbeParams{ .Runtime = ev.thread_id, .CachedOnly = true });
                     }
                     try d.rpc("probe", p.ProbeParams{ .Runtime = ev.thread_id, .Force = true });
+                }
+                if (same(ev.kind, "ComputerInstallFinished")) {
+                    try d.rpc("computer.status", null);
+                    try d.rpc("computer.check_update", .{ .force = false });
                 }
                 if (same(ev.kind, "RuntimeAuthFinished")) {
                     auth_dirty = true;
@@ -2016,13 +2185,21 @@ fn consume(d: *D, node: *const Item) !void {
         d.cli_spawn_in_flight = false;
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
     }
+    if (same(method, "cli.status")) clearCliStatusPending(&m.cli_status_pending_ticket, node.ticket);
     const result = node.outcome.rpc catch |err| {
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
         }
         if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
-        if (same(method, "history")) d.pending_history_target_seq = 0;
+        if (same(method, "history")) {
+            const hp: p.HistoryParams = parse(p.HistoryParams, d.c.temp(), node.params_json) catch .{};
+            if (m.subagent_timeline_thread.len > 0 and same(hp.ThreadID, m.subagent_timeline_thread)) {
+                m.subagent_timeline_in_flight = false;
+                return;
+            }
+            d.pending_history_target_seq = 0;
+        }
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -2071,13 +2248,45 @@ fn consume(d: *D, node: *const Item) !void {
     if (result.response.value.@"error") |err| {
         // An older daemon has no layout or markers method; a gone terminal has no layout.
         if (same(method, "terminal.layout") or same(method, "cli.pty.layout") or same(method, "thread.markers")) return;
-        if (same(method, "history")) d.pending_history_target_seq = 0;
+        // A CLI/session terminal that exited or closed on the daemon while an attach, input,
+        // reopen, or pane command was in flight returns NotFound/PaneNotFound. Only tear down
+        // the active terminal if this reply still targets the currently attached session/block.
+        if (isTerminalSessionRpc(method) and isNotFoundRpcError(err)) {
+            const matches_current = matchesCurrentTerminalReply(
+                d.c.temp(),
+                method,
+                node.params_json,
+                node.ticket,
+                d.terminal_is_cli,
+                d.terminal_target,
+                d.terminal_attach_ticket,
+                d.terminal_session_ticket,
+            );
+            if (matches_current and (attach or !same(err.message, "PaneNotFound"))) {
+                stopTerminal(d);
+            }
+            if (std.mem.startsWith(u8, method, "cli.")) {
+                if (matches_current) {
+                    try refreshCliGated(d);
+                } else {
+                    try refreshCli(d);
+                }
+            }
+            return;
+        }
+        if (same(method, "history")) {
+            const hp: p.HistoryParams = parse(p.HistoryParams, d.c.temp(), node.params_json) catch .{};
+            if (m.subagent_timeline_thread.len > 0 and same(hp.ThreadID, m.subagent_timeline_thread)) {
+                m.subagent_timeline_in_flight = false;
+                return;
+            }
+            d.pending_history_target_seq = 0;
+        }
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
         }
         if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
-        if (same(method, "history")) d.pending_history_target_seq = 0;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -2190,6 +2399,19 @@ fn consume(d: *D, node: *const Item) !void {
         return d.select(t.ProjectID, t.ID);
     }
     if (same(method, "history")) {
+        const params: p.HistoryParams = parse(p.HistoryParams, a, node.params_json) catch .{};
+        if (m.subagent_timeline_thread.len > 0 and same(params.ThreadID, m.subagent_timeline_thread) and !same(params.ThreadID, d.store.active_thread)) {
+            m.subagent_timeline_in_flight = false;
+            const hist = try parse(p.History, a, bytes);
+            d.work.subagent_drawer.child_thread_id = try a.dupe(u8, params.ThreadID);
+            d.work.subagent_drawer.child_entries = hist.Entries orelse &.{};
+            d.c.requestFrame();
+            const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
+            if (dest.*) |*old| old.deinit();
+            dest.* = arena;
+            arena = .init(d.a);
+            return;
+        }
         if (d.pending_history_target_seq > 0) {
             if (d.store.has_older and d.store.oldest_seq > d.pending_history_target_seq) {
                 try d.loadOlderHistoryToSeq(d.pending_history_target_seq);
@@ -2236,6 +2458,7 @@ fn consume(d: *D, node: *const Item) !void {
         dag_run_list,
         settings_get,
         browser_surface_open,
+        save_fetched_provider: Str,
     };
     var post_commit: PostCommit = .none;
     const slot: Slot = out: {
@@ -2387,6 +2610,10 @@ fn consume(d: *D, node: *const Item) !void {
             d.modal.data.runtimes = runtimes;
             d.studio.dag.runtimes = runtimes;
             if (d.config.persist and runtimes.len > 0) d.bootstrap.updateProbe(d.a, bytes);
+            if (m.model_refresh_ticket) |rt| if (node.ticket >= rt) {
+                m.model_refresh_ticket = null;
+                d.noticeKindIcon(.success, d.modal.local("Models refreshed", "模型列表已刷新"), .check_circle);
+            };
             break :out .probe;
         }
         if (same(method, "cli.config.get") or same(method, "cli.config.save")) {
@@ -2484,59 +2711,52 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .quota;
         }
         if (same(method, "files")) {
+            if (node.ticket < d.scope_start) return;
             const FilesReq = struct { Path: Str = "" };
             const req: FilesReq = parse(FilesReq, a, node.params_json) catch .{};
             const incoming = (try parse(?[]const p.FileNode, a, bytes)) orelse &.{};
-            const nodes: []const p.FileNode = if (req.Path.len > 0 and d.pane.files.nodes.len > 0) merge: {
-                var merged: std.ArrayList(p.FileNode) = .empty;
-                var seen = std.StringHashMapUnmanaged(void).empty;
-                defer seen.deinit(a);
-                var inserted = false;
-                for (d.pane.files.nodes) |existing| {
-                    const copy = p.FileNode{
-                        .Name = try a.dupe(u8, existing.Name),
-                        .Path = try a.dupe(u8, existing.Path),
-                        .Directory = existing.Directory,
-                    };
-                    if (!seen.contains(copy.Path)) {
-                        try seen.put(a, copy.Path, {});
-                        try merged.append(a, copy);
-                    }
-                    if (!inserted and same(existing.Path, req.Path)) {
-                        inserted = true;
-                        for (incoming) |child| {
-                            if (seen.contains(child.Path)) continue;
-                            try seen.put(a, child.Path, {});
-                            try merged.append(a, child);
-                        }
-                    }
-                }
-                if (!inserted) {
-                    for (incoming) |child| {
-                        if (seen.contains(child.Path)) continue;
-                        try seen.put(a, child.Path, {});
-                        try merged.append(a, child);
-                    }
-                }
-                break :merge try merged.toOwnedSlice(a);
-            } else incoming;
+            const nodes = try reconcileFileNodes(a, d.pane.files.nodes, req.Path, incoming);
             var paths: std.ArrayList(Str) = .empty;
             for (nodes) |file| if (!file.Directory and file.Path.len > 0) try paths.append(a, file.Path);
             d.pane.files.nodes = nodes;
+            d.pane.files.pruneDirStates(nodes);
             d.work.mention_files = paths.items;
             break :out .files;
         }
         if (same(method, "file")) {
+            if (node.ticket < d.scope_start) return;
             if (d.citation) |citation| if (node.ticket < citation.ticket) return;
-            try d.pane.files.loadDocument(try parse(p.File, a, bytes));
+            const incoming_file = try parse(p.File, a, bytes);
+            const same_doc = same(d.pane.files.path, incoming_file.Path);
+            // Never overwrite unsaved user edits during background live-reload.
+            if (same_doc and d.pane.files.dirty()) return;
+            const changed = if (same_doc)
+                try d.pane.files.reloadDocumentPreservingScroll(incoming_file)
+            else blk: {
+                try d.pane.files.loadDocument(incoming_file);
+                break :blk true;
+            };
             if (d.citation) |citation| if (node.ticket == citation.ticket) d.pane.files.revealLines(citation.first, citation.last);
             d.citation = null;
-            d.c.requestFrame();
+            if (changed) d.c.requestFrame();
             return;
         }
         if (same(method, "file.save")) {
             const request = try parse(struct { Digest: Str = "" }, a, node.params_json);
             if (try d.pane.files.acceptSave(request.Digest, try parse(p.File, a, bytes))) d.c.requestFrame();
+            return;
+        }
+        if (same(method, "file.delete")) {
+            if (node.ticket < d.scope_start) return;
+            const DelRes = struct { Path: Str = "" };
+            const res: DelRes = parse(DelRes, a, bytes) catch .{};
+            if (res.Path.len > 0 and d.pane.files.path.len > 0 and (same(d.pane.files.path, res.Path) or isDescendantPath(d.pane.files.path, res.Path))) {
+                try d.pane.files.loadDocument(.{});
+                d.pane.files.file_list_visible = true;
+            }
+            d.refresh_change_summary = true;
+            try refreshFilesTree(d);
+            d.c.requestFrame();
             return;
         }
         if (same(method, "changes")) {
@@ -2884,6 +3104,11 @@ fn consume(d: *D, node: *const Item) !void {
         if (std.mem.startsWith(u8, method, "runtime.")) return d.rpc("probe", .{ .Force = true });
         if (std.mem.startsWith(u8, method, "extensions.") and !same(method, "extensions.get") and !same(method, "extensions.save")) return d.rpc("extensions.get", extensionsQuery(d));
         if (same(method, "cli.status")) {
+            // An older in-flight `cli.status` must not overwrite tabs or arm terminal
+            // startup while a newer gated `cli.status` is still outstanding.
+            if (m.cli_status_pending_ticket) |pending| {
+                if (node.ticket < pending) return;
+            }
             try projectCliStatus(d, a, bytes);
             try d.ensureTerminalSession();
             break :out .cli_status;
@@ -2967,25 +3192,45 @@ fn consume(d: *D, node: *const Item) !void {
             return syncTerminal(d);
         }
         if (same(method, "providers.test_connection") or same(method, "providers.fetch_models")) {
+            const zh = d.modal.language() != .en;
             if (same(method, "providers.test_connection")) {
                 const v = try parse(p.TestProviderConnectionResult, a, bytes);
-                m.provider_status = if (v.ok) try std.fmt.allocPrint(a, "Connected · {d} ms", .{v.latency_ms}) else v.@"error";
+                if (v.ok) {
+                    const msg = if (zh)
+                        try std.fmt.allocPrint(a, "连接成功 · {d} ms", .{v.latency_ms})
+                    else
+                        try std.fmt.allocPrint(a, "Connected · {d} ms", .{v.latency_ms});
+                    m.provider_status = msg;
+                    d.noticeKindIcon(.success, msg, .check_circle);
+                } else {
+                    const err_msg = if (v.@"error".len > 0) v.@"error" else d.modal.local("Connection test failed", "连接测试失败");
+                    m.provider_status = err_msg;
+                    d.noticeKind(.err, err_msg);
+                }
             } else {
                 if (node.ticket != m.fetch_ticket) return;
+                const auto_save = m.fetch_auto_save;
+                m.fetch_auto_save = false;
                 const v = try parse(p.FetchProviderModelsResult, a, bytes);
                 if (v.@"error".len != 0) {
                     m.provider_status = v.@"error";
+                    d.noticeKind(.err, v.@"error");
                 } else {
                     const fetch_id = m.fetch_id orelse return;
                     const id = try a.dupe(u8, fetch_id);
                     const raw = try discoveredModels(a, m.settings_json, id, try parse(std.json.Value, a, bytes));
                     const models = try std.json.parseFromValueLeaky([]const p.CustomModelEntry, a, raw, p.parse_options);
-                    const status = try std.fmt.allocPrint(a, "{d} models available", .{models.len});
+                    const status = if (zh)
+                        try std.fmt.allocPrint(a, "已刷新 {d} 个模型", .{models.len})
+                    else
+                        try std.fmt.allocPrint(a, "Refreshed {d} models", .{models.len});
                     m.store_projection_revision = null;
                     m.fetched_provider = id;
                     m.fetched_json = raw;
                     m.fetched_models = models;
                     m.provider_status = status;
+                    d.noticeKindIcon(.success, status, .check_circle);
+                    if (auto_save) post_commit = .{ .save_fetched_provider = id };
                     break :out .fetched_models;
                 }
             }
@@ -3053,9 +3298,444 @@ fn consume(d: *D, node: *const Item) !void {
                 d.pane.browser.last_size = null;
             }
         },
+        .save_fetched_provider => |prov_id| {
+            for (d.modal.data.settings.model_providers orelse &.{}) |existing| {
+                if (!same(existing.id, prov_id)) continue;
+                var updated = existing;
+                updated.models = m.fetched_models;
+                @import("actions.zig").saveProvider(d, updated) catch {};
+                break;
+            }
+        },
     }
     if (slot == .cli_status and d.work.surface.usesSessions()) try syncTerminal(d);
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
     return rich.diff.generateUnifiedDiff(a, v.Path, v.Before, v.After);
+}
+
+// ── File explorer incremental reconciliation & live filesystem auto-watch ───
+
+fn isDescendantPath(path: Str, dir: Str) bool {
+    if (dir.len == 0) return path.len > 0;
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and (path[dir.len] == '/' or path[dir.len] == '\\');
+}
+
+fn cloneFileNode(a: std.mem.Allocator, node: p.FileNode) !p.FileNode {
+    return .{
+        .Name = try a.dupe(u8, node.Name),
+        .Path = try a.dupe(u8, node.Path),
+        .Directory = node.Directory,
+    };
+}
+
+/// Reconciles a single-directory `files` RPC result (`dir_path == ""` for workspace root,
+/// or a relative folder path like `"gui/src"`) into the existing preorder file tree:
+/// - Adds newly created entries and removes deleted entries (and deleted folder subtrees)
+/// - Preserves already-loaded deeper descendants under surviving directories
+/// - Ignores stale replies for folders not present in a non-empty tree
+pub fn reconcileFileNodes(
+    a: std.mem.Allocator,
+    existing: []const p.FileNode,
+    dir_path: Str,
+    incoming: []const p.FileNode,
+) ![]const p.FileNode {
+    const Span = struct { start: usize, end: usize };
+    var merged: std.ArrayList(p.FileNode) = .empty;
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(a);
+
+    if (dir_path.len == 0) {
+        var desc_spans = std.StringHashMapUnmanaged(Span).empty;
+        defer desc_spans.deinit(a);
+        var i: usize = 0;
+        while (i < existing.len) {
+            const node = existing[i];
+            if (node.Directory and std.mem.indexOfAny(u8, node.Path, "/\\") == null) {
+                var end = i + 1;
+                while (end < existing.len and isDescendantPath(existing[end].Path, node.Path)) : (end += 1) {}
+                if (end > i + 1) try desc_spans.put(a, node.Path, .{ .start = i + 1, .end = end });
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        for (incoming) |item| {
+            const copy = try cloneFileNode(a, item);
+            if (seen.contains(copy.Path)) continue;
+            try seen.put(a, copy.Path, {});
+            try merged.append(a, copy);
+            if (copy.Directory) {
+                if (desc_spans.get(copy.Path)) |span| {
+                    for (existing[span.start..span.end]) |desc| {
+                        const dcopy = try cloneFileNode(a, desc);
+                        if (seen.contains(dcopy.Path)) continue;
+                        try seen.put(a, dcopy.Path, {});
+                        try merged.append(a, dcopy);
+                    }
+                }
+            }
+        }
+        return try merged.toOwnedSlice(a);
+    }
+
+    const parent_idx_opt: ?usize = for (existing, 0..) |node, idx| {
+        if (same(node.Path, dir_path)) break idx;
+    } else null;
+
+    if (parent_idx_opt == null) {
+        if (existing.len > 0) {
+            for (existing) |node| {
+                const copy = try cloneFileNode(a, node);
+                if (seen.contains(copy.Path)) continue;
+                try seen.put(a, copy.Path, {});
+                try merged.append(a, copy);
+            }
+            return try merged.toOwnedSlice(a);
+        }
+        for (incoming) |item| {
+            const copy = try cloneFileNode(a, item);
+            if (seen.contains(copy.Path)) continue;
+            try seen.put(a, copy.Path, {});
+            try merged.append(a, copy);
+        }
+        return try merged.toOwnedSlice(a);
+    }
+
+    const parent_idx = parent_idx_opt.?;
+    var parent_end = parent_idx + 1;
+    while (parent_end < existing.len and isDescendantPath(existing[parent_end].Path, dir_path)) : (parent_end += 1) {}
+
+    var child_spans = std.StringHashMapUnmanaged(Span).empty;
+    defer child_spans.deinit(a);
+    var k: usize = parent_idx + 1;
+    while (k < parent_end) {
+        const node = existing[k];
+        if (node.Directory) {
+            const tail = node.Path[dir_path.len + 1 ..];
+            if (std.mem.indexOfAny(u8, tail, "/\\") == null) {
+                var end = k + 1;
+                while (end < parent_end and isDescendantPath(existing[end].Path, node.Path)) : (end += 1) {}
+                if (end > k + 1) try child_spans.put(a, node.Path, .{ .start = k + 1, .end = end });
+                k = end;
+                continue;
+            }
+        }
+        k += 1;
+    }
+
+    for (existing[0 .. parent_idx + 1]) |node| {
+        const copy = try cloneFileNode(a, node);
+        if (seen.contains(copy.Path)) continue;
+        try seen.put(a, copy.Path, {});
+        try merged.append(a, copy);
+    }
+    for (incoming) |item| {
+        const copy = try cloneFileNode(a, item);
+        if (seen.contains(copy.Path)) continue;
+        try seen.put(a, copy.Path, {});
+        try merged.append(a, copy);
+        if (copy.Directory) {
+            if (child_spans.get(copy.Path)) |span| {
+                for (existing[span.start..span.end]) |desc| {
+                    const dcopy = try cloneFileNode(a, desc);
+                    if (seen.contains(dcopy.Path)) continue;
+                    try seen.put(a, dcopy.Path, {});
+                    try merged.append(a, dcopy);
+                }
+            }
+        }
+    }
+    for (existing[parent_end..]) |node| {
+        const copy = try cloneFileNode(a, node);
+        if (seen.contains(copy.Path)) continue;
+        try seen.put(a, copy.Path, {});
+        try merged.append(a, copy);
+    }
+    return try merged.toOwnedSlice(a);
+}
+
+fn stripDirsFromTree(d: *D, dirs: []const Str) !void {
+    if (dirs.len == 0 or d.pane.files.nodes.len == 0) return;
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var kept: std.ArrayList(p.FileNode) = .empty;
+    var paths: std.ArrayList(Str) = .empty;
+    for (d.pane.files.nodes) |node| {
+        var drop = false;
+        for (dirs) |dir| {
+            if (isDescendantPath(node.Path, dir)) {
+                drop = true;
+                break;
+            }
+        }
+        if (drop) continue;
+        const copy = try cloneFileNode(a, node);
+        try kept.append(a, copy);
+        if (!copy.Directory and copy.Path.len > 0) try paths.append(a, copy.Path);
+    }
+    const next_nodes = try kept.toOwnedSlice(a);
+    const next_mentions = try paths.toOwnedSlice(a);
+    d.pane.files.nodes = next_nodes;
+    d.work.mention_files = next_mentions;
+    const dest = &d.catalog.arenas[@backingInt(Slot.files)];
+    if (dest.*) |*old| old.deinit();
+    dest.* = arena;
+    d.c.requestFrame();
+}
+
+/// Refreshes the workspace root AND every currently visible expanded folder, while
+/// evicting cached children of collapsed folders so they load fresh on next expand.
+pub fn refreshFilesTree(d: *D) !void {
+    if (d.worker == null) return;
+    const pid = d.store.active_project;
+    const tid = d.store.active_thread;
+    if (pid.len == 0 and tid.len == 0) return;
+
+    const evicted = try d.pane.files.invalidateCollapsedDirs(d.a);
+    defer {
+        for (evicted) |e| d.a.free(e);
+        d.a.free(evicted);
+    }
+    if (evicted.len > 0) try stripDirsFromTree(d, evicted);
+
+    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
+
+    const expanded = try d.pane.files.collectExpandedDirs(d.a);
+    defer {
+        for (expanded) |e| d.a.free(e);
+        d.a.free(expanded);
+    }
+    const max_refresh_dirs: usize = 32;
+    for (expanded[0..@min(expanded.len, max_refresh_dirs)]) |dir| {
+        try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = dir });
+    }
+}
+
+/// Loads `path` and any missing ancestor folders first (for breadcrumb navigation).
+pub fn openDirChain(d: *D, path: Str) !void {
+    if (d.worker == null) return;
+    const pid = d.store.active_project;
+    const tid = d.store.active_thread;
+    if (pid.len == 0 and tid.len == 0) return;
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        if (path[i] != '/' and path[i] != '\\') continue;
+        const anc = path[0..i];
+        if (anc.len == 0) continue;
+        const has_children = for (d.pane.files.nodes) |node| {
+            if (isDescendantPath(node.Path, anc)) break true;
+        } else false;
+        if (!has_children) {
+            try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = anc });
+        }
+    }
+    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = path });
+}
+
+pub fn syncFileWatcher(d: *D) void {
+    const pane_shown = d.work.workspace_open and d.work.surface.chrome().workspace_pane;
+    const want = pane_shown and (d.pane.tab == .files or d.pane.tab == .changes) and d.store.connected;
+    if (!want) {
+        d.fs_watcher.stop();
+        return;
+    }
+    const root_dir = d.activeWorkspaceRoot();
+    if (root_dir.len == 0) {
+        d.fs_watcher.stop();
+        return;
+    }
+    var targets: [root.fs_watch.max_targets]root.fs_watch.WatchTarget = undefined;
+    var count: usize = 0;
+    targets[count] = .{ .prefix = "", .path = root_dir };
+    count += 1;
+    // Multi-folder workspaces link bound folders as junctions/symlinks under `root_dir`,
+    // which OS subtree watchers do not traverse automatically — watch each folder directly too.
+    if (d.store.snapshot) |snap| {
+        for (snap.value.Projects orelse &.{}) |pr| {
+            if (!same(pr.ID, d.store.active_project)) continue;
+            for (pr.Folders orelse &.{}) |folder| {
+                if (count >= targets.len) break;
+                if (folder.Path.len == 0 or same(folder.Path, root_dir)) continue;
+                targets[count] = .{ .prefix = folder.Alias, .path = folder.Path };
+                count += 1;
+            }
+            break;
+        }
+    }
+    d.fs_watcher.sync(targets[0..count]) catch {};
+}
+
+pub fn drainFileWatcher(d: *D) !void {
+    const batch = (try d.fs_watcher.takeBatch(d.a)) orelse return;
+    defer batch.deinit(d.a);
+    if (batch.isEmpty() or d.worker == null) return;
+    const pane_shown = d.work.workspace_open and d.work.surface.chrome().workspace_pane;
+    if (!pane_shown) return;
+    const pid = d.store.active_project;
+    const tid = d.store.active_thread;
+    if (pid.len == 0 and tid.len == 0) return;
+
+    if (d.pane.tab == .files) {
+        if (batch.tree_overflow) {
+            try refreshFilesTree(d);
+        } else {
+            var to_strip: std.ArrayList(Str) = .empty;
+            defer to_strip.deinit(d.a);
+            for (batch.dirty_dirs) |dir| {
+                if (dir.len == 0) {
+                    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
+                } else if (d.pane.files.isDirExpanded(dir)) {
+                    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = dir });
+                } else if (d.pane.files.invalidateDir(dir)) {
+                    try to_strip.append(d.a, dir);
+                }
+            }
+            if (to_strip.items.len > 0) try stripDirsFromTree(d, to_strip.items);
+        }
+        // Live-reload the currently open document when modified on disk and clean in editor.
+        if (d.pane.files.path.len > 0 and !d.pane.files.dirty() and !d.pane.files.file_list_visible) {
+            if (batch.tree_overflow or batch.containsModifiedFile(d.pane.files.path)) {
+                try d.rpc("file", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = d.pane.files.path });
+            }
+        }
+    } else if (d.pane.tab == .changes and (batch.content_changed or batch.tree_overflow)) {
+        if (d.c.now - d.last_watch_changes_at >= 1.0) {
+            d.last_watch_changes_at = d.c.now;
+            try d.rpc("changes", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
+            d.refresh_change_summary = false;
+        }
+    }
+    if (batch.content_changed and d.pane.tab != .changes and d.c.now - d.last_watch_changes_at >= 2.0) {
+        d.last_watch_changes_at = d.c.now;
+        d.refresh_change_summary = true;
+    }
+}
+
+test "reconcileFileNodes preserves expanded subtrees on root refresh and removes deleted items in subdirectories" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Initial root load
+    const root_v1 = [_]p.FileNode{
+        .{ .Name = "a", .Path = "a", .Directory = true },
+        .{ .Name = "b", .Path = "b", .Directory = true },
+        .{ .Name = "README.md", .Path = "README.md", .Directory = false },
+    };
+    const t1 = try reconcileFileNodes(a, &.{}, "", &root_v1);
+    try t.expectEqual(@as(usize, 3), t1.len);
+
+    // 2. Expand "a" and nested "a/sub"
+    const a_v1 = [_]p.FileNode{
+        .{ .Name = "sub", .Path = "a/sub", .Directory = true },
+        .{ .Name = "old.zig", .Path = "a/old.zig", .Directory = false },
+    };
+    const t2 = try reconcileFileNodes(a, t1, "a", &a_v1);
+    const sub_v1 = [_]p.FileNode{
+        .{ .Name = "deep.zig", .Path = "a/sub/deep.zig", .Directory = false },
+    };
+    const t3 = try reconcileFileNodes(a, t2, "a/sub", &sub_v1);
+    try t.expectEqual(@as(usize, 6), t3.len);
+    try t.expectEqualStrings("a/sub/deep.zig", t3[2].Path);
+
+    // 3. Subdirectory refresh on "a": deletes "a/old.zig", adds "a/new.zig", keeps "a/sub/deep.zig"!
+    const a_v2 = [_]p.FileNode{
+        .{ .Name = "sub", .Path = "a/sub", .Directory = true },
+        .{ .Name = "new.zig", .Path = "a/new.zig", .Directory = false },
+    };
+    const t4 = try reconcileFileNodes(a, t3, "a", &a_v2);
+    try t.expectEqual(@as(usize, 6), t4.len);
+    try t.expectEqualStrings("a", t4[0].Path);
+    try t.expectEqualStrings("a/sub", t4[1].Path);
+    try t.expectEqualStrings("a/sub/deep.zig", t4[2].Path);
+    try t.expectEqualStrings("a/new.zig", t4[3].Path);
+    try t.expectEqualStrings("b", t4[4].Path);
+    try t.expectEqualStrings("README.md", t4[5].Path);
+
+    // 4. Root refresh: drops deleted "b", adds "c.txt", preserves expanded "a" subtree!
+    const root_v2 = [_]p.FileNode{
+        .{ .Name = "a", .Path = "a", .Directory = true },
+        .{ .Name = "c.txt", .Path = "c.txt", .Directory = false },
+        .{ .Name = "README.md", .Path = "README.md", .Directory = false },
+    };
+    const t5 = try reconcileFileNodes(a, t4, "", &root_v2);
+    try t.expectEqual(@as(usize, 6), t5.len);
+    try t.expectEqualStrings("a", t5[0].Path);
+    try t.expectEqualStrings("a/sub", t5[1].Path);
+    try t.expectEqualStrings("a/sub/deep.zig", t5[2].Path);
+    try t.expectEqualStrings("a/new.zig", t5[3].Path);
+    try t.expectEqualStrings("c.txt", t5[4].Path);
+    try t.expectEqualStrings("README.md", t5[5].Path);
+
+    // 5. Deleting "a/sub" removes both "a/sub" and its descendant "a/sub/deep.zig".
+    const a_v3 = [_]p.FileNode{
+        .{ .Name = "new.zig", .Path = "a/new.zig", .Directory = false },
+    };
+    const t6 = try reconcileFileNodes(a, t5, "a", &a_v3);
+    try t.expectEqual(@as(usize, 4), t6.len);
+    try t.expectEqualStrings("a", t6[0].Path);
+    try t.expectEqualStrings("a/new.zig", t6[1].Path);
+    try t.expectEqualStrings("c.txt", t6[2].Path);
+    try t.expectEqualStrings("README.md", t6[3].Path);
+
+    // 6. Stale reply for deleted directory "b" does not inject orphan nodes into the tree.
+    const stale_b = [_]p.FileNode{.{ .Name = "ghost.txt", .Path = "b/ghost.txt", .Directory = false }};
+    const t7 = try reconcileFileNodes(a, t6, "b", &stale_b);
+    try t.expectEqual(@as(usize, 4), t7.len);
+}
+
+test "isTerminalSessionRpc and isNotFoundRpcError catch stale terminal NotFound races without hiding non-terminal errors" {
+    const t = std.testing;
+    const nf_code: root.app.ipc_client.framing.RpcError = .{ .code = "not_found", .message = "NotFound" };
+    const pane_nf: root.app.ipc_client.framing.RpcError = .{ .code = "not_found", .message = "PaneNotFound" };
+    const other_err: root.app.ipc_client.framing.RpcError = .{ .code = "internal", .message = "ForkFailed" };
+
+    try t.expect(isNotFoundRpcError(nf_code));
+    try t.expect(isNotFoundRpcError(pane_nf));
+    try t.expect(!isNotFoundRpcError(other_err));
+
+    try t.expect(isTerminalSessionRpc("cli.pty.attach"));
+    try t.expect(isTerminalSessionRpc("cli.pty.input"));
+    try t.expect(isTerminalSessionRpc("cli.pty.split"));
+    try t.expect(isTerminalSessionRpc("cli.reopen"));
+    try t.expect(isTerminalSessionRpc("terminal.attach"));
+    try t.expect(isTerminalSessionRpc("terminal.input"));
+    try t.expect(isTerminalSessionRpc("terminal.focus"));
+    try t.expect(!isTerminalSessionRpc("cli.spawn"));
+    try t.expect(!isTerminalSessionRpc("thread.delete"));
+    try t.expect(!isTerminalSessionRpc("file.delete"));
+}
+
+test "matchesCurrentTerminalReply rejects stale tab/session replies and ticket-gated cli_status_pending ignores older completions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Matching CLI input for the active block & generation
+    try t.expect(matchesCurrentTerminalReply(a, "cli.pty.input", "{\"block_id\":\"blk-2\"}", 22, true, "blk-2", null, 20));
+    // Stale CLI input from a previously closed/switched block must not stop blk-2
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.pty.input", "{\"block_id\":\"blk-1\"}", 22, true, "blk-2", null, 20));
+    // Stale CLI input for the SAME block from an earlier attachment generation (before reopen) must not stop blk-2
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.pty.input", "{\"block_id\":\"blk-2\"}", 19, true, "blk-2", null, 20));
+    // Stale cli.reopen for a background tab must not stop the active block
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.reopen", "{\"block_id\":\"blk-other\"}", 25, true, "blk-2", null, 20));
+    // Session terminal reply must not stop a CLI terminal (even if IDs collided)
+    try t.expect(!matchesCurrentTerminalReply(a, "terminal.input", "{\"ThreadID\":\"blk-2\"}", 25, true, "blk-2", null, 20));
+    // Matching session terminal reply
+    try t.expect(matchesCurrentTerminalReply(a, "terminal.input", "{\"ThreadID\":\"thr-9\"}", 31, false, "thr-9", null, 30));
+    // Attach checks exact attach ticket
+    try t.expect(matchesCurrentTerminalReply(a, "cli.pty.attach", "{\"block_id\":\"blk-2\"}", 20, true, "blk-2", 20, 20));
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.pty.attach", "{\"block_id\":\"blk-2\"}", 15, true, "blk-2", 20, 20));
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.pty.attach", "{\"block_id\":\"blk-2\"}", 20, true, "blk-2", null, 20));
+
+    // Ticket-based cli_status_pending gate ignores older cli.status completions
+    var pending: ?u64 = 42;
+    clearCliStatusPending(&pending, 40);
+    try t.expectEqual(@as(?u64, 42), pending);
+    clearCliStatusPending(&pending, 42);
+    try t.expectEqual(@as(?u64, null), pending);
 }

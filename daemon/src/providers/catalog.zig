@@ -3,6 +3,7 @@
 //! (internal/app/model_providers.go, adcd38f). The functions only read remote
 //! catalogs; they never change settings.
 const std = @import("std");
+const shared = @import("shared");
 const http = @import("../net/http.zig");
 const Allocator = std.mem.Allocator;
 
@@ -29,6 +30,17 @@ pub fn normalizeApi(raw: []const u8) Api {
     if (anyEql(low, &.{ "magpie", "magpie-gateway" })) return .magpie;
     if (anyEql(low, &.{ "multi", "multi-protocol", "opencode-go", "opencode_go", "opencode" })) return .multi;
     return .openai_completions;
+}
+
+/// True when a provider is a Magpie gateway provider: either explicitly configured
+/// as a `magpie` / `magpie-*` provider under the standard `multi` protocol, or a
+/// legacy saved config with `api = "magpie"`.
+pub fn isMagpieProvider(id: []const u8, api_raw: []const u8) bool {
+    const api = normalizeApi(api_raw);
+    if (api == .magpie) return true;
+    if (api != .multi) return false;
+    const t = std.mem.trim(u8, id, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(t, "magpie") or std.ascii.startsWithIgnoreCase(t, "magpie-");
 }
 
 // ── URL helpers ─────────────────────────────────────────────────────────────
@@ -350,9 +362,10 @@ pub const Collector = struct {
         try self.seen.put(self.ar, low, {});
         const efforts = try normalizeEfforts(self.ar, d.efforts);
         const name = std.mem.trim(u8, d.name, " \t\r\n");
+        const display_name = try shared.model_name.resolveDisplayName(self.ar, name, id);
         var e: Entry = .{
             .id = id,
-            .name = if (name.len > 0) name else id,
+            .name = if (display_name.len > 0) display_name else id,
             .context_window = if (d.context_window > 0) d.context_window else inferContextWindow(low),
             .max_tokens = if (d.max_tokens > 0) d.max_tokens else inferMaxOutput(low),
             .efforts = if (efforts.len > 0) efforts else null,
@@ -720,7 +733,7 @@ fn fetchModelsInner(ar: Allocator, p: FetchParams) !FetchResult {
     const base_url = trimSlashes(std.mem.trim(u8, p.base_url, " \t\r\n"));
     if (base_url.len == 0) return .{ .err = "Base URL is required." };
     const u = Url.parse(base_url) orelse return .{ .err = "Base URL must be a valid http:// or https:// URL." };
-    const api = normalizeApi(p.api);
+    const api = if (isMagpieProvider(p.provider_id, p.api)) Api.magpie else normalizeApi(p.api);
     const oauth = isOAuthMode(p.auth_mode);
     var api_key: []const u8 = if (oauth) std.mem.trim(u8, p.api_key, " \t\r\n") else try resolveKeyRefAlloc(ar, p.api_key);
 
@@ -881,6 +894,11 @@ test "provider URL helpers follow the Go rules" {
     try std.testing.expect(normalizeApi(" Claude ") == .anthropic);
     try std.testing.expect(normalizeApi("opencode-go") == .multi);
     try std.testing.expect(normalizeApi("whatever") == .openai_completions);
+    try std.testing.expect(isMagpieProvider("magpie", "multi"));
+    try std.testing.expect(isMagpieProvider("magpie-2", "multi"));
+    try std.testing.expect(isMagpieProvider("my-gw", "magpie"));
+    try std.testing.expect(!isMagpieProvider("magpie", "openai-completions"));
+    try std.testing.expect(!isMagpieProvider("opencode-go", "multi"));
 }
 
 test "model parsing infers capabilities and filters utility models" {
@@ -901,6 +919,7 @@ test "model parsing infers capabilities and filters utility models" {
     try std.testing.expectEqual(@as(usize, 2), c.filtered.items.len);
     const g = c.filtered.items[0];
     try std.testing.expectEqualStrings("gpt-5.4", g.id);
+    try std.testing.expectEqualStrings("GPT-5.4", g.name);
     try std.testing.expect(g.reasoning and g.input_images and g.tool_calling.?);
     try std.testing.expectEqual(@as(usize, 2), g.efforts.?.len);
     try std.testing.expectEqualStrings("low", g.efforts.?[0]);

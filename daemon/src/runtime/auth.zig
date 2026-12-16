@@ -251,11 +251,7 @@ pub fn runCliAlloc(
     environ_map: *const std.process.Environ.Map,
     cwd: ?[]const u8,
 ) !CliRunResult {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var batch_env: ?std.process.Environ.Map = null;
     defer if (batch_env) |*e| e.deinit();
@@ -717,11 +713,7 @@ fn probeCodexRateLimitsAlloc(
     cli_path: []const u8,
     env: *const std.process.Environ.Map,
 ) ?QuotaInfo {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

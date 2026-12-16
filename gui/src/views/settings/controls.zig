@@ -48,7 +48,7 @@ fn glassFill(pal: ui.theme.Palette, light: f32, dark: f32) w.Color {
     const base = if (pal.dark) (if (pal.surface[3] >= 0.78) pal.surface else ui.theme.mix(pal.panel_opaque, white, 0.06)) else if (pal.surface_raised[3] >= 0.78) pal.surface_raised else white;
     return ui.theme.withAlpha(base, ui.theme.glassTint(if (pal.dark) dark else light, pal.glass_level));
 }
-fn rim(pal: ui.theme.Palette) w.Color {
+pub fn rim(pal: ui.theme.Palette) w.Color {
     if (pal.glass_level <= 0.005) return pal.border;
     if (pal.dark) return ui.theme.mix(pal.border, ui.theme.withAlpha(white, 0.24), 0.34);
     return ui.theme.mix(pal.border, ui.theme.withAlpha(white, 0.78), 0.38);
@@ -351,127 +351,14 @@ pub fn choiceSurface(c: *w.UiContext, r: Rect, input: w.Interaction, active: boo
     const edge = if (input.focused and c.focus_visible) pal.focus else if (active) pal.accent else if (input.hovered) ui.glass.glassHoverBorder(pal) else rim(pal);
     try c.border(r, 9, fill, edge, if (active) 1.5 else 1 / c.scale);
 }
-const ModelMenu = struct {
-    frame: *m.Frame,
-    key: u64,
-    selected: m.ModelChoice,
-    allow_effort: bool,
-    open: bool,
-    result: ?m.ModelChoice = null,
-    fn paint(c: *w.UiContext, r: Rect) !void {
-        const menu: *ModelMenu = @ptrCast(@alignCast(c.user_data.?));
-        const f = menu.frame;
-        const s = f.s;
-        const search = w.childId(menu.key, m.id("model.search"));
-        const ed = try s.editor(search, "", false);
-        if (c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = search;
-        const inner = r.inset(.all(10));
-        const input = try w.textInput(c, search, rect(inner.x, inner.y, inner.w, 32), ed, .{ .placeholder = s.local("Search models or agents…", "搜索模型或智能体…"), .font = .{ .px = 13 } });
-        if (input.changed) s.settings_model_scroll.offset = 0;
-        var levels: []const m.Str = &.{};
-        for (s.data.runtimes) |rt| {
-            if (!m.equal(m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name)), menu.selected.provider)) continue;
-            for (rt.Models orelse &.{}) |model| if (m.equal(model.id, menu.selected.model)) {
-                levels = model.efforts orelse &.{};
-                break;
-            };
-        }
-        const has_effort = menu.allow_effort and levels.len > 0;
-        const list_r = inner.inset(.{ .top = 39, .bottom = if (has_effort) 57 else 0 });
-        {
-            var list = try Pane.begin(f, list_r, list_r.w, w.childId(menu.key, m.id("model.results")), &s.settings_model_scroll);
-            defer list.restore();
-            const query = std.mem.trim(u8, ed.text(), " \t");
-            var idx: usize = 0;
-            var shown: usize = 0;
-            for (s.data.runtimes) |rt| {
-                const runtime = m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name));
-                if (runtime.len == 0) continue;
-                var group = false;
-                for (rt.Models orelse &.{}) |model| {
-                    idx += 1;
-                    const name = m.fallback(model.name, model.id);
-                    if (query.len > 0 and std.ascii.findIgnoreCase(name, query) == null and std.ascii.findIgnoreCase(model.id, query) == null and std.ascii.findIgnoreCase(runtime, query) == null and std.ascii.findIgnoreCase(rt.Name, query) == null) continue;
-                    if (!group) {
-                        const head = list.spacedRow(22, 2);
-                        if (!head.intersect(list_r).isEmpty()) {
-                            try c.runtimeBrand(runtime, rect(head.x + 4, head.y + 4, 14, 14), null);
-                            try c.labelWeight(head.inset(.{ .left = 24 }), m.fallback(rt.Name, runtime), 11, .medium, c.palette.text_muted, false);
-                        }
-                        group = true;
-                    }
-                    shown += 1;
-                    const row = list.spacedRow(34, 0);
-                    if (row.intersect(list_r).isEmpty()) continue;
-                    const row_id = w.childId(menu.key, idx);
-                    const hit = try c.control(row_id, row.inset(.{ .right = 27 }), true);
-                    const favorite_r = rect(row.right() - 26, row.y + 5, 24, 24);
-                    const star = try c.control(w.childId(row_id, m.id("favorite")), favorite_r, true);
-                    const favorite = for (s.data.favorites) |item| {
-                        if (m.equal(item.model, model.id) and m.equal(item.provider, runtime)) break true;
-                    } else false;
-                    const active = m.equal(menu.selected.model, model.id) and m.equal(menu.selected.provider, runtime);
-                    if (active or hit.hovered) try ui.glass.paintGlassRowHighlight(c, row, 7, if (active) 1 else 0, 1);
-                    try c.modelBrand(runtime, model.id, rect(row.x + 8, row.y + 9, 16, 16), null);
-                    try c.labelWeight(row.inset(.{ .left = 31, .right = 48 }), name, 13, w.numericWeight(540), c.palette.text, false);
-                    if (active) try c.icon(.check, rect(row.right() - 46, row.y + 10, 14, 14), c.palette.accent);
-                    if (star.hovered) try c.box(favorite_r, 6, ui.glass.glassHoverBg(c.palette));
-                    if (favorite or star.hovered or hit.hovered or star.focused) try c.icon(.star, favorite_r.inset(.all(5)), if (favorite) c.palette.accent else c.palette.icon_muted);
-                    if (star.clicked) try f.emit(.{ .toggle_favorite_model = .{ .provider = runtime, .model = model.id } });
-                    if (hit.clicked or (input.submitted and shown == 1)) {
-                        menu.result = .{ .provider = runtime, .model = model.id, .effort = if (active) menu.selected.effort else model.default_effort };
-                        menu.open = false;
-                    }
-                }
-            }
-            if (shown == 0) try list.note(s.local("No matching models", "没有匹配的模型"));
-            try list.finish();
-        }
-        if (has_effort) {
-            const result = try ui.effort_slider.flowCapsuleSlider(c, w.childId(menu.key, m.id("model.effort")), rect(inner.x, list_r.bottom() + 6, inner.w, 48), .{ .levels = levels, .current_index = selected(levels, menu.selected.effort), .runtime = menu.selected.provider, .compact = true });
-            if (result.changed) {
-                menu.result = menu.selected;
-                menu.result.?.effort = levels[result.index];
-            }
-        }
-    }
-};
 pub fn modelPicker(p: *Pane, key: u64, anchor: Rect, value: m.ModelChoice, empty: m.Str, allow_effort: bool) !?m.ModelChoice {
-    const c = p.f.c;
-    const s = p.f.s;
-    if (anchor.intersect(p.view).isEmpty()) return null;
-    var display = m.fallback(value.model, empty);
-    var count: usize = 0;
-    for (s.data.runtimes) |rt| {
-        const rid = m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name));
-        const models = rt.Models orelse &.{};
-        if (models.len > 0) count += 1 + models.len;
-        if (m.equal(rid, value.provider)) for (models) |model| if (m.equal(model.id, value.model)) {
-            display = m.fallback(model.name, model.id);
-            break;
-        };
-    }
-    const hit = try c.control(key, anchor, true);
-    try c.border(anchor, anchor.h / 2, ui.glass.glassControlBg(c.palette, hit.hovered), if (hit.hovered) c.palette.border_strong else rim(c.palette), 1);
-    if (value.provider.len > 0) try c.runtimeBrand(value.provider, rect(anchor.x + 9, anchor.y + (anchor.h - 14) / 2, 14, 14), null) else try c.icon(.sparkles, rect(anchor.x + 9, anchor.y + (anchor.h - 14) / 2, 14, 14), c.palette.icon_muted);
-    const caption = if (allow_effort and value.effort.len > 0) try p.f.fmt("{s} · {s}", .{ display, @import("thinking_level.zig").label(s, value.effort) }) else display;
-    try c.labelWeight(anchor.inset(.{ .left = 28, .right = 22 }), caption, 12, w.numericWeight(540), c.palette.text, false);
-    try c.icon(.chevron_down, rect(anchor.right() - 18, anchor.y + (anchor.h - 12) / 2, 12, 12), c.palette.text_subtle);
-    if (hit.clicked) {
-        s.menu = if (s.menu == key) null else key;
-        s.settings_model_scroll = .{};
-        try (try s.editor(w.childId(key, m.id("model.search")), "", false)).setText("");
-        c.requestFrame();
-    }
-    const popup = w.childId(key, m.id("model.picker"));
-    if (s.menu != key and !w.popoverMounted(c, popup)) return null;
-    var menu = ModelMenu{ .frame = p.f, .key = key, .selected = value, .allow_effort = allow_effort, .open = s.menu == key };
-    const old = c.user_data;
-    c.user_data = &menu;
-    defer c.user_data = old;
-    _ = try w.popover(c, popup, anchor, .{ .w = 340, .h = @min(420, 86 + num(count) * 32 + @as(f32, if (allow_effort) 57 else 0)), .align_end = true }, &menu.open, ModelMenu.paint);
-    if (!menu.open and s.menu == key) s.menu = null;
-    return menu.result;
+    return m.model_picker.paint(p, key, anchor, value, .{
+        .scoped_runtime = null,
+        .allow_cli_default = false,
+        .allow_effort = allow_effort,
+        .empty_label = empty,
+        .show_add_provider = true,
+    });
 }
 pub fn pickerReset(c: *w.UiContext, key: u64, r: Rect, label: m.Str) !bool {
     const hit = try c.control(key, r, true);

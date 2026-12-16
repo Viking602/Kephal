@@ -297,7 +297,7 @@ fn writePngChunk(writer: *std.Io.Writer, chunk_type: *const [4]u8, payload: []co
     try writer.writeAll(&crc_be);
 }
 
-fn encodeRgbaToPng(alloc: std.mem.Allocator, width: u32, height: u32, rgba: []const u8) ![]u8 {
+pub fn encodeRgbaToPng(alloc: std.mem.Allocator, width: u32, height: u32, rgba: []const u8) ![]u8 {
     const row_bytes: usize = @as(usize, width) * 4;
     if (width == 0 or height == 0 or rgba.len < row_bytes * @as(usize, height)) return error.InvalidImage;
 
@@ -664,142 +664,11 @@ pub fn clipboardReadImagePng(alloc: std.mem.Allocator, window: ?*Window) !?[]u8 
     }
     return null;
 }
-const WinSpinLock = struct {
-    locked: std.atomic.Value(bool) = .init(false),
-    fn lock(self: *WinSpinLock) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
-    }
-    fn unlock(self: *WinSpinLock) void {
-        self.locked.store(false, .release);
-    }
-};
+const win32_notify = @import("win32_notify.zig");
 
-var win_notify_mu: WinSpinLock = .{};
-var win_notify_window: ?*Window = null;
-var win_notify_ctx: ?*anyopaque = null;
-var win_notify_outcome: ?ui.NotifyOutcomeFn = null;
-
-pub fn setNotificationHandlers(window: ?*Window, ctx: ?*anyopaque, on_outcome: ?ui.NotifyOutcomeFn, _: ?ui.NotifyClickFn) void {
-    win_notify_mu.lock();
-    defer win_notify_mu.unlock();
-    win_notify_window = window;
-    win_notify_ctx = ctx;
-    win_notify_outcome = on_outcome;
-}
-
-fn reportWinNotify(tag: u64, outcome: ui.NotifyOutcome) void {
-    win_notify_mu.lock();
-    const cb = win_notify_outcome;
-    const ctx = win_notify_ctx;
-    const wnd = win_notify_window;
-    win_notify_mu.unlock();
-    if (cb) |f| f(ctx, tag, outcome);
-    if (wnd) |win| win.postWake();
-}
-
-const WinNotifyJob = struct {
-    title: []u8,
-    body: []u8,
-    silent: bool,
-    tag: u64,
-};
-
-fn escapePsSingle(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    for (s) |ch| {
-        if (ch == '\'') {
-            try out.appendSlice(alloc, "''");
-        } else if (ch == '\r' or ch == '\n') {
-            try out.append(alloc, ' ');
-        } else {
-            try out.append(alloc, ch);
-        }
-    }
-    return try out.toOwnedSlice(alloc);
-}
-
-fn runWinNotify(job: *WinNotifyJob) void {
-    const alloc = std.heap.c_allocator;
-    defer {
-        alloc.free(job.title);
-        alloc.free(job.body);
-        alloc.destroy(job);
-    }
-    const ok = blk: {
-        const t_esc = escapePsSingle(alloc, job.title) catch break :blk false;
-        defer alloc.free(t_esc);
-        const b_esc = escapePsSingle(alloc, job.body) catch break :blk false;
-        defer alloc.free(b_esc);
-        const audio_xml = if (job.silent) "<audio silent=\"true\"/>" else "";
-        const script = std.fmt.allocPrint(
-            alloc,
-            "$ErrorActionPreference='Stop';" ++
-                "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;" ++
-                "[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime]|Out-Null;" ++
-                "$xml=New-Object Windows.Data.Xml.Dom.XmlDocument;" ++
-                "$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\"></text><text id=\"2\"></text></binding></visual>{s}</toast>');" ++
-                "$nodes=$xml.GetElementsByTagName('text');" ++
-                "$nodes.Item(0).AppendChild($xml.CreateTextNode('{s}'))|Out-Null;" ++
-                "$nodes.Item(1).AppendChild($xml.CreateTextNode('{s}'))|Out-Null;" ++
-                "$toast=[Windows.UI.Notifications.ToastNotification]::new($xml);" ++
-                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Kephal').Show($toast)",
-            .{ audio_xml, t_esc, b_esc },
-        ) catch break :blk false;
-        defer alloc.free(script);
-        const utf16 = std.unicode.utf8ToUtf16LeAlloc(alloc, script) catch break :blk false;
-        defer alloc.free(utf16);
-        const raw_bytes = std.mem.sliceAsBytes(utf16);
-        const enc_len = std.base64.standard.Encoder.calcSize(raw_bytes.len);
-        const encoded = alloc.alloc(u8, enc_len) catch break :blk false;
-        defer alloc.free(encoded);
-        _ = std.base64.standard.Encoder.encode(encoded, raw_bytes);
-        var threaded = std.Io.Threaded.init(alloc, .{});
-        defer threaded.deinit();
-        const res = std.process.run(alloc, threaded.io(), .{
-            .argv = &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded },
-            .create_no_window = true,
-        }) catch break :blk false;
-        defer alloc.free(res.stdout);
-        defer alloc.free(res.stderr);
-        break :blk res.term.success();
-    };
-    reportWinNotify(job.tag, if (ok) .ok else .unavailable);
-}
-
-pub fn notifyAsync(_: std.mem.Allocator, spec: ui.NotifySpec, tag: u64) void {
-    const alloc = std.heap.c_allocator;
-    const job = alloc.create(WinNotifyJob) catch {
-        reportWinNotify(tag, .unavailable);
-        return;
-    };
-    const title_src = if (spec.title.len > 0) spec.title else "Kephal";
-    const body_owned = if (spec.subtitle.len > 0 and spec.body.len > 0)
-        std.fmt.allocPrint(alloc, "{s} — {s}", .{ spec.subtitle, spec.body }) catch null
-    else if (spec.subtitle.len > 0)
-        alloc.dupe(u8, spec.subtitle) catch null
-    else
-        alloc.dupe(u8, spec.body) catch null;
-    const title_owned = alloc.dupe(u8, title_src) catch null;
-    if (title_owned == null or body_owned == null) {
-        if (title_owned) |t| alloc.free(t);
-        if (body_owned) |b| alloc.free(b);
-        alloc.destroy(job);
-        reportWinNotify(tag, .unavailable);
-        return;
-    }
-    job.* = .{ .title = title_owned.?, .body = body_owned.?, .silent = spec.silent, .tag = tag };
-    const thread = std.Thread.spawn(.{}, runWinNotify, .{job}) catch {
-        alloc.free(job.title);
-        alloc.free(job.body);
-        alloc.destroy(job);
-        reportWinNotify(tag, .unavailable);
-        return;
-    };
-    thread.detach();
-}
+pub const setNotificationHandlers = win32_notify.setNotificationHandlers;
+pub const notifyAsync = win32_notify.notifyAsync;
+pub const registerNotificationIcon = win32_notify.registerNotificationIcon;
 pub fn enumerateFontFamilies(alloc: std.mem.Allocator) ![]const []const u8 {
     var system = try ui.directwrite.System.init();
     defer system.deinit();
@@ -870,6 +739,7 @@ pub const Window = struct {
     surface_invalidated: bool = false,
     in_live_resize: bool = false,
     app_icons: [2]w.HICON = .{ null, null },
+    smoke: bool = false,
     pending_show: enum { none, normal, maximized } = .none,
 
     pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
@@ -877,7 +747,8 @@ pub const Window = struct {
     }
 
     pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
-        self.* = .{ .context = ctx, .handler = cb };
+        self.* = .{ .context = ctx, .handler = cb, .smoke = smoke };
+        win32_notify.setProcessAumid();
         _ = w.SetProcessDpiAwarenessContext(w.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         self.module = w.GetModuleHandleW(null);
         const cls = w.WNDCLASSW{ .hInstance = self.module, .lpszClassName = class, .lpfnWndProc = proc, .style = w.CS_DBLCLKS, .hCursor = w.LoadCursorW(null, @ptrFromInt(32512)) };
@@ -1940,4 +1811,8 @@ test "Win32 drawable and client rect stay aligned across minimize to maximize an
     try std.testing.expect(win.isMaximized());
     try std.testing.expect(win.drawable());
     try Probe.expectClientInsideWindow(&win);
+}
+
+test {
+    _ = win32_notify;
 }

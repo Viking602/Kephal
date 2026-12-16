@@ -2429,11 +2429,11 @@ fn projectName(s: *const m.SettingsState, project_id: m.Str) m.Str {
 
 fn totalRuntime(f: *m.Frame, duration_ms: i64) !m.Str {
     if (duration_ms <= 0) return f.s.local("Waiting for timed runs", "等待计时执行");
-    const minutes = @divTrunc(duration_ms, 60_000);
-    const h = @divTrunc(minutes, 60);
-    const min = @mod(minutes, 60);
-    if (f.s.language() == .en) return f.fmt("Total runtime {d}h {d}m", .{ h, min });
-    return f.fmt("累计执行 {d} 小时 {d} 分", .{ h, min });
+    const minutes: u64 = @intCast(@divTrunc(duration_ms, 60_000));
+    const h = minutes / 60;
+    const min = minutes % 60;
+    if (f.s.language() == .en) return f.fmt("Total runtime {d}h {d:0>2}m", .{ h, min });
+    return f.fmt("累计执行 {d} 小时 {d:0>2} 分", .{ h, min });
 }
 
 fn telemetry(p: *Pane) !void {

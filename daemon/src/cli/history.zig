@@ -400,7 +400,7 @@ pub const Viewer = struct {
                 try v.blank();
             } else if (std.mem.eql(u8, kind, "assistant")) {
                 if (text.len == 0) continue;
-                try v.line(try std.fmt.allocPrint(a, "[{s}]", .{firstNonEmpty(&.{ str(e, "Title"), str(v.thread, "Runtime"), "Assistant" })}), "1;32");
+                try v.line(try std.fmt.allocPrint(a, "[{s}]", .{firstNonEmpty(&.{ str(e, "Title"), str(e, "Runtime"), str(v.thread, "Runtime"), "Assistant" })}), "1;32");
                 try v.wrapped(text, "  ", "");
                 try v.blank();
             } else if (std.mem.eql(u8, kind, "reasoning")) {

@@ -9,12 +9,35 @@ const Editor = b.core.editor_core.EditorCore;
 const Q = b.p.AskUserQuestion;
 const rect = b.rect;
 
+fn fadePaused(c: *const b.C) bool {
+    return !c.scheduler.window_visible or (c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench);
+}
+
 const Answer = struct {
     selected: std.AutoHashMapUnmanaged(u64, void) = .empty,
     custom: bool = false,
     editor: ?Editor = null,
+    custom_tween: b.core.motion.Tween = .init(0, 0, 0, .disclosureOpen),
+    custom_serial: u64 = 0,
     fn text(self: *const Answer) []const u8 {
         return if (self.custom and self.editor != null) t.trim(self.editor.?.text()) else "";
+    }
+    fn customOpen(self: *Answer, c: *b.C) f32 {
+        const target: f64 = if (self.custom) 1.0 else 0.0;
+        if (self.custom_serial == c.serial) return @floatCast(self.custom_tween.value);
+        if (self.custom_serial == 0 or c.instant_transition) {
+            self.custom_tween = .init(target, target, 0, .disclosureOpen);
+        } else {
+            if (self.custom_tween.to != target) {
+                const rm = c.scheduler.reduce_motion;
+                self.custom_tween.retargetProportional(target, if (rm) 0.14 else 0.20, 0.05, if (rm) .easeOut else .disclosureOpen);
+            } else if (!fadePaused(c)) {
+                _ = self.custom_tween.step(c.dt);
+            }
+        }
+        self.custom_serial = c.serial;
+        if (self.custom_tween.active) c.animate();
+        return @floatCast(self.custom_tween.value);
     }
     fn deinit(self: *Answer, a: A) void {
         self.selected.deinit(a);
@@ -25,17 +48,185 @@ const Answer = struct {
 const Draft = struct {
     digest: u64,
     active: usize = 0,
+    step_dir: f32 = 1,
+    step_tween: b.core.motion.Tween = .init(1, 1, 0, .disclosureOpen),
+    step_started: bool = false,
+    step_serial: u64 = 0,
+    card_h_tween: b.core.motion.Tween = .init(0, 0, 0, .disclosureOpen),
+    card_h_width: f32 = 0,
+    card_h_serial: u64 = 0,
     answers: std.AutoHashMapUnmanaged(u64, Answer) = .empty,
     fn deinit(self: *Draft, a: A) void {
         var iter = self.answers.valueIterator();
         while (iter.next()) |v| v.deinit(a);
         self.answers.deinit(a);
     }
+    fn setStep(self: *Draft, next: usize, c: *b.C) void {
+        if (next == self.active) return;
+        self.step_dir = if (next > self.active) 1 else -1;
+        self.active = next;
+        if (c.instant_transition or fadePaused(c)) {
+            self.step_tween = .init(1, 1, 0, .disclosureOpen);
+            self.step_started = true;
+            c.requestFrame();
+            return;
+        }
+        const rm = c.scheduler.reduce_motion;
+        self.step_tween = .init(0, 1, if (rm) 0.14 else 0.22, if (rm) .easeOut else .disclosureOpen);
+        self.step_started = false;
+        c.animate();
+    }
+    fn stepProgress(self: *Draft, c: *b.C) f32 {
+        if (!self.step_tween.active) return 1;
+        if (self.step_serial == c.serial) return @floatCast(self.step_tween.value);
+        self.step_serial = c.serial;
+        if (c.instant_transition) {
+            self.step_tween.snap();
+            return 1;
+        }
+        if (!fadePaused(c)) {
+            if (!self.step_started) {
+                self.step_started = true;
+            } else {
+                _ = self.step_tween.step(c.dt);
+            }
+        }
+        if (self.step_tween.active) c.animate();
+        return @floatCast(self.step_tween.value);
+    }
+    fn animatedHeight(self: *Draft, c: *b.C, width: f32, target_h: f32) f32 {
+        if (self.card_h_serial == c.serial) return @floatCast(self.card_h_tween.value);
+        if (self.card_h_serial == 0 or @abs(self.card_h_width - width) > 1.0 or c.instant_transition or c.scheduler.reduce_motion) {
+            self.card_h_tween = .init(target_h, target_h, 0, .disclosureOpen);
+        } else {
+            if (@abs(self.card_h_tween.to - target_h) > 0.5) {
+                self.card_h_tween.retargetProportional(target_h, 0.20, 0.06, .disclosureOpen);
+            } else if (!c.paused()) {
+                _ = self.card_h_tween.step(c.dt);
+            }
+        }
+        self.card_h_width = width;
+        self.card_h_serial = c.serial;
+        if (self.card_h_tween.active) c.animate();
+        return @floatCast(self.card_h_tween.value);
+    }
+    fn isAnimating(self: *const Draft) bool {
+        if (self.step_tween.active or self.card_h_tween.active) return true;
+        var it = self.answers.valueIterator();
+        while (it.next()) |ans| {
+            if (ans.custom_tween.active) return true;
+        }
+        return false;
+    }
 };
+
+pub const Outcome = enum {
+    submitted,
+    approved,
+    session_approved,
+    declined,
+    skipped,
+};
+
+const EnterAnim = struct {
+    tween: b.core.motion.Tween,
+    started: bool = false,
+    seen_serial: u64 = 0,
+};
+
+pub const ExitingCard = struct {
+    id: u64,
+    outcome: Outcome,
+    start_h: f32,
+    elapsed: f64 = 0,
+    started: bool = false,
+    reduce_motion: bool = false,
+    title_buf: [96]u8 = undefined,
+    title_len: usize = 0,
+    detail_buf: [160]u8 = undefined,
+    detail_len: usize = 0,
+
+    pub const confirm_h: f32 = 52;
+    const morph_dur: f64 = 0.17;
+    const hold_dur: f64 = 0.17;
+    const exit_dur: f64 = 0.18;
+    const total_dur: f64 = morph_dur + hold_dur + exit_dur;
+    const rm_dur: f64 = 0.15;
+
+    pub fn title(self: *const ExitingCard) []const u8 {
+        return self.title_buf[0..self.title_len];
+    }
+    pub fn detail(self: *const ExitingCard) []const u8 {
+        return self.detail_buf[0..self.detail_len];
+    }
+    pub fn finished(self: *const ExitingCard) bool {
+        return self.elapsed >= (if (self.reduce_motion) rm_dur else total_dur);
+    }
+    pub fn reservedHeight(self: *const ExitingCard) f32 {
+        const base = @max(self.start_h, confirm_h);
+        if (self.reduce_motion) {
+            return if (self.elapsed >= rm_dur) 0 else confirm_h;
+        }
+        if (self.elapsed < morph_dur) {
+            const mp: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp(self.elapsed / morph_dur, 0, 1)));
+            return std.math.lerp(base, confirm_h, mp);
+        }
+        if (self.elapsed < morph_dur + hold_dur) return confirm_h;
+        const et: f32 = @floatCast(b.core.motion.Easing.sample(.exitEase, std.math.clamp((self.elapsed - morph_dur - hold_dur) / exit_dur, 0, 1)));
+        const rem = 1.0 - et;
+        return if (rem <= 0.002) 0 else @max(1.0, confirm_h * rem);
+    }
+    pub fn paintHeight(self: *const ExitingCard) f32 {
+        const base = @max(self.start_h, confirm_h);
+        if (self.reduce_motion) return confirm_h;
+        if (self.elapsed < morph_dur) {
+            const mp: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp(self.elapsed / morph_dur, 0, 1)));
+            return std.math.lerp(base, confirm_h, mp);
+        }
+        return confirm_h;
+    }
+};
+
+const DecidedMark = struct {
+    digest: u64,
+    at: f64,
+};
+
+fn copyTruncated(buf: []u8, raw: []const u8) usize {
+    const src = t.trim(raw);
+    if (src.len == 0 or buf.len == 0) return 0;
+    if (src.len <= buf.len) {
+        @memcpy(buf[0..src.len], src);
+        return src.len;
+    }
+    const ellipsis = "…";
+    const cap = if (buf.len > ellipsis.len) buf.len - ellipsis.len else buf.len;
+    var end: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) {
+        const step = std.unicode.utf8ByteSequenceLength(src[i]) catch 1;
+        if (i + step > cap or i + step > src.len) break;
+        i += step;
+        end = i;
+    }
+    @memcpy(buf[0..end], src[0..end]);
+    if (buf.len > ellipsis.len) {
+        @memcpy(buf[end .. end + ellipsis.len], ellipsis);
+        return end + ellipsis.len;
+    }
+    return end;
+}
 
 pub const AskState = struct {
     allocator: A,
     drafts: std.AutoHashMapUnmanaged(u64, Draft) = .empty,
+    enters: std.AutoHashMapUnmanaged(u64, EnterAnim) = .empty,
+    known_cards: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    exiting: std.ArrayList(ExitingCard) = .empty,
+    decided: std.AutoHashMapUnmanaged(u64, DecidedMark) = .empty,
+    last_step_serial: u64 = 0,
+    sync_serial: u64 = 0,
+
     pub fn init(a: A) AskState {
         return .{ .allocator = a };
     }
@@ -43,7 +234,154 @@ pub const AskState = struct {
         var it = self.drafts.valueIterator();
         while (it.next()) |draft| draft.deinit(self.allocator);
         self.drafts.deinit(self.allocator);
+        self.enters.deinit(self.allocator);
+        self.known_cards.deinit(self.allocator);
+        self.exiting.deinit(self.allocator);
+        self.decided.deinit(self.allocator);
         self.* = undefined;
+    }
+    /// Clear transient enter/exit/optimistic-decision states when switching threads.
+    pub fn clearTransient(self: *AskState) void {
+        self.enters.clearRetainingCapacity();
+        self.known_cards.clearRetainingCapacity();
+        self.exiting.clearRetainingCapacity();
+        self.decided.clearRetainingCapacity();
+        self.last_step_serial = 0;
+        self.sync_serial = 0;
+    }
+    pub fn hasExiting(self: *const AskState) bool {
+        return self.exiting.items.len > 0;
+    }
+    pub fn isAnimating(self: *const AskState) bool {
+        if (self.enters.count() > 0 or self.exiting.items.len > 0) return true;
+        var it = self.drafts.valueIterator();
+        while (it.next()) |draft| {
+            if (draft.isAnimating()) return true;
+        }
+        return false;
+    }
+    pub fn isOptimisticallyHidden(self: *AskState, id: u64, digest: u64, now: f64) bool {
+        const mark = self.decided.get(id) orelse return false;
+        if (mark.digest != digest) {
+            _ = self.decided.remove(id);
+            return false;
+        }
+        for (self.exiting.items) |*ex| {
+            if (ex.id == id) return true;
+        }
+        if (now - mark.at < 2.5) return true;
+        _ = self.decided.remove(id);
+        return false;
+    }
+    pub fn markDecided(self: *AskState, id: u64, digest: u64, now: f64) !void {
+        try self.decided.put(self.allocator, id, .{ .digest = digest, .at = now });
+    }
+    pub fn beginExit(self: *AskState, c: *b.C, id: u64, outcome: Outcome, start_h: f32, title_text: []const u8, detail_text: []const u8) !void {
+        _ = self.enters.remove(id);
+        _ = self.known_cards.remove(id);
+        if (c.instant_transition or fadePaused(c)) return;
+        for (self.exiting.items) |*existing| {
+            if (existing.id == id) return;
+        }
+        var card = ExitingCard{
+            .id = id,
+            .outcome = outcome,
+            .start_h = @max(start_h, ExitingCard.confirm_h),
+            .elapsed = 0,
+            .started = false,
+            .reduce_motion = c.scheduler.reduce_motion,
+        };
+        card.title_len = copyTruncated(&card.title_buf, title_text);
+        card.detail_len = copyTruncated(&card.detail_buf, detail_text);
+        try self.exiting.append(self.allocator, card);
+        c.animate();
+    }
+    /// Advance all active enter & exit animations at most once per frame.
+    pub fn stepDockMotion(self: *AskState, c: *b.C, live_ids: []const u64) !void {
+        if (self.last_step_serial == c.serial) return;
+        self.last_step_serial = c.serial;
+        self.sync_serial = c.serial;
+
+        // Register newly appearing live cards and start their entrance animation.
+        for (live_ids) |id| {
+            if (!self.known_cards.contains(id)) {
+                try self.known_cards.put(self.allocator, id, {});
+                if (!c.instant_transition and c.serial > 1) {
+                    const rm = c.scheduler.reduce_motion;
+                    try self.enters.put(self.allocator, id, .{
+                        .tween = .init(0, 1, if (rm) 0.15 else 0.28, if (rm) .easeOut else .disclosureOpen),
+                        .started = false,
+                        .seen_serial = c.serial,
+                    });
+                }
+            } else if (self.enters.getPtr(id)) |ent| {
+                ent.seen_serial = c.serial;
+            }
+        }
+
+        // Prune known_cards and enters that are no longer live.
+        var known_it = self.known_cards.iterator();
+        while (known_it.next()) |kv| {
+            var present = false;
+            for (live_ids) |id| {
+                if (id == kv.key_ptr.*) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
+                const dead_id = kv.key_ptr.*;
+                _ = self.known_cards.remove(dead_id);
+                _ = self.enters.remove(dead_id);
+            }
+        }
+
+        // Advance active entrance tweens.
+        var ent_it = self.enters.iterator();
+        while (ent_it.next()) |kv| {
+            const ent = kv.value_ptr;
+            if (c.instant_transition) {
+                ent.tween.snap();
+            } else if (!fadePaused(c)) {
+                if (!ent.started) {
+                    ent.started = true;
+                } else {
+                    _ = ent.tween.step(c.dt);
+                }
+            }
+            if (ent.tween.active) {
+                c.animate();
+            } else {
+                _ = self.enters.remove(kv.key_ptr.*);
+            }
+        }
+
+        // Advance active exiting confirmation cards.
+        var i: usize = 0;
+        while (i < self.exiting.items.len) {
+            var ex = &self.exiting.items[i];
+            if (c.instant_transition) {
+                _ = self.exiting.orderedRemove(i);
+                continue;
+            }
+            if (!fadePaused(c)) {
+                if (!ex.started) {
+                    ex.started = true;
+                } else {
+                    ex.elapsed += @max(0, c.dt);
+                }
+            }
+            if (ex.finished()) {
+                _ = self.exiting.orderedRemove(i);
+                continue;
+            }
+            c.animate();
+            i += 1;
+        }
+    }
+    pub fn enterProgress(self: *const AskState, id: u64) f32 {
+        if (self.enters.get(id)) |ent| return @floatCast(ent.tween.value);
+        return 1.0;
     }
     pub fn forget(self: *AskState, id: []const u8) void {
         self.forgetKey(b.keyId(b.id("ask"), id));
@@ -88,6 +426,18 @@ pub const AskState = struct {
                 entry.value_ptr.deinit(self.allocator);
                 _ = self.drafts.remove(entry.key_ptr.*);
             }
+        }
+        var dec_it = self.decided.iterator();
+        while (dec_it.next()) |entry| {
+            var keep = false;
+            for (pending) |i| {
+                const key = b.keyId(b.id("ask"), approvals[i].ID);
+                if (key == entry.key_ptr.* and entry.value_ptr.digest == b.keyId(key, approvals[i].Digest)) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (!keep) _ = self.decided.remove(entry.key_ptr.*);
         }
     }
     fn get(self: *AskState, id: u64, digest: u64) !*Draft {
@@ -306,9 +656,16 @@ pub fn formatExpiry(a: A, s: *const b.WorkbenchState, expires_at: []const u8, no
             try std.fmt.allocPrint(a, "剩余 {d} 秒", .{remain});
         return .{ .label = lbl, .tone = tone };
     }
-    const mins: u64 = @intCast(@divTrunc(remain, 60));
-    const secs: u64 = @intCast(@mod(remain, 60));
-    const lbl = if (s.language == .en)
+    const total: u64 = @intCast(remain);
+    const hours = total / 3600;
+    const mins = (total / 60) % 60;
+    const secs = total % 60;
+    const lbl = if (hours > 0)
+        (if (s.language == .en)
+            try std.fmt.allocPrint(a, "{d}h {d:0>2}m {d:0>2}s left", .{ hours, mins, secs })
+        else
+            try std.fmt.allocPrint(a, "剩余 {d} 小时 {d:0>2} 分 {d:0>2} 秒", .{ hours, mins, secs }))
+    else if (s.language == .en)
         try std.fmt.allocPrint(a, "{d}m {d:0>2}s left", .{ mins, secs })
     else
         try std.fmt.allocPrint(a, "剩余 {d} 分 {d:0>2} 秒", .{ mins, secs });
@@ -509,7 +866,208 @@ fn extractPermissionScopes(alloc: A, args: std.json.Value) ![]const []const u8 {
     return out.items;
 }
 
-fn toolApproval(f: *b.Frame, r: b.R, a: b.p.Approval, key: u64) !f32 {
+fn firstLineCompact(raw: []const u8) []const u8 {
+    const trimmed = t.trim(raw);
+    if (std.mem.indexOfAny(u8, trimmed, "\r\n")) |nl| return t.trim(trimmed[0..nl]);
+    return trimmed;
+}
+
+fn formatConfirmSummary(a: A, qs: []const Q, key: u64, draft: *const Draft) ![]const u8 {
+    var picks: std.ArrayList([]const u8) = .empty;
+    for (qs, 0..) |q, i| {
+        const qid = try questionId(a, q, i);
+        const qkey = b.keyId(key, qid);
+        const answer = draft.answers.getPtr(qkey) orelse continue;
+        for (q.options orelse &.{}) |opt| {
+            if (!other(opt.label) and answer.selected.contains(b.keyId(qkey, opt.label))) {
+                const clean = optionLabel(opt.label).text;
+                if (clean.len > 0) try picks.append(a, clean);
+            }
+        }
+        if (answer.text().len > 0) try picks.append(a, if (q.secret or q.isSecret) "••••" else answer.text());
+    }
+    if (picks.items.len == 0) return "";
+    return try std.mem.join(a, " · ", picks.items);
+}
+
+fn choicePulse(c: *b.C, key: u64, selected: bool) !f32 {
+    const m = try c.memory(b.keyId(key, "sel.pulse"));
+    if (m.index == 0) {
+        m.index = 1;
+        m.flag = selected;
+        m.tween = .init(0, 0, 0, .easeOut);
+        m.stamp = @floatFromInt(c.serial);
+        return 0;
+    }
+    const became_selected = selected and !m.flag;
+    m.flag = selected;
+    if (became_selected and !c.scheduler.reduce_motion and !c.instant_transition and !c.paused()) {
+        m.tween = .init(1, 0, 0.26, .easeOut);
+        m.stamp = @floatFromInt(c.serial);
+        c.animate();
+        return 1;
+    }
+    if (m.tween) |*tw| {
+        if (c.instant_transition or c.scheduler.reduce_motion) {
+            tw.snap();
+        } else if (!c.paused() and m.stamp != @as(f64, @floatFromInt(c.serial))) {
+            _ = tw.step(c.dt);
+        }
+        m.stamp = @floatFromInt(c.serial);
+        if (tw.active) c.animate();
+        return @floatCast(tw.value);
+    }
+    return 0;
+}
+
+/// Apply the GPU entrance pose + opacity to a freshly painted dock card.
+pub fn applyCardEntrance(c: *b.C, card: b.R, enter_p: f32, first_item: usize, first_clip: usize) void {
+    if (enter_p >= 0.999) return;
+    if (c.scheduler.reduce_motion) {
+        c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, std.math.clamp(enter_p, 0, 1));
+        return;
+    }
+    const ty = (1.0 - enter_p) * 18.0 * c.scale;
+    const sc = 0.96 + 0.04 * enter_p;
+    const op = std.math.clamp(enter_p * 1.28, 0.0, 1.0);
+    c.scene.applyPoseAndOpacity(
+        first_item,
+        first_clip,
+        0,
+        ty,
+        sc,
+        sc,
+        (card.x + card.w * 0.5) * c.scale,
+        card.bottom() * c.scale,
+        op,
+    );
+}
+
+/// Paint a non-interactive Liquid Glass confirmation morph + smooth exit card.
+pub fn paintExitingCard(f: *b.Frame, r: b.R, card: *const ExitingCard) !void {
+    const c = f.c;
+    const p = c.palette;
+    const theme = b.ui.theme;
+    const paint_h = card.paintHeight();
+    const res_h = card.reservedHeight();
+    if (paint_h <= 0.5 or res_h <= 0.5 or r.w <= 1) return;
+
+    const card_y = r.y + res_h - paint_h;
+    const card_r = rect(r.x, card_y, r.w, paint_h);
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+
+    const tone: b.w.Color = switch (card.outcome) {
+        .submitted, .approved, .session_approved => p.success,
+        .declined => p.danger,
+        .skipped => p.text_muted,
+    };
+    const icon_id: b.w.IconId = switch (card.outcome) {
+        .submitted, .approved => .check,
+        .session_approved => .shield_check,
+        .declined => .x,
+        .skipped => .chevron_right,
+    };
+    const border_col: b.w.Color = switch (card.outcome) {
+        .submitted, .approved, .session_approved => theme.withAlpha(p.success, 0.52),
+        .declined => theme.withAlpha(p.danger, 0.48),
+        .skipped => b.ui.glass.floatingDockGlassBorder(p),
+    };
+    const badge_bg: b.w.Color = switch (card.outcome) {
+        .submitted, .approved, .session_approved => theme.withAlpha(p.success, 0.16),
+        .declined => theme.withAlpha(p.danger, 0.15),
+        .skipped => b.ui.glass.glassControlBg(p, false),
+    };
+
+    try approvalGlass(c, card_r, 14, border_col);
+
+    const morph_t: f32 = if (card.reduce_motion)
+        1.0
+    else
+        @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp(card.elapsed / ExitingCard.morph_dur, 0, 1)));
+    const flash = if (card.reduce_motion) @as(f32, 0) else (1.0 - morph_t) * 0.14;
+    if (flash > 0.004) {
+        try c.box(card_r.inset(.all(1)), 13, theme.withAlpha(tone, flash));
+    }
+
+    const row_cy = card_r.y + card_r.h * 0.5;
+    const badge_r = rect(card_r.x + 14, row_cy - 13, 26, 26);
+    const icon_first = c.scene.items.items.len;
+    const icon_clip = c.scene.clips.items.len;
+    try c.box(badge_r, 13, badge_bg);
+    try c.icon(icon_id, badge_r.inset(.all(6)), tone);
+    if (!card.reduce_motion) {
+        const pop: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutBack, std.math.clamp(card.elapsed / 0.22, 0, 1)));
+        const icon_sc = std.math.clamp(0.58 + 0.42 * pop, 0.58, 1.14);
+        const icon_op = std.math.clamp(card.elapsed / 0.10, 0.0, 1.0);
+        c.scene.applyPoseAndOpacity(
+            icon_first,
+            icon_clip,
+            0,
+            0,
+            icon_sc,
+            icon_sc,
+            (badge_r.x + badge_r.w * 0.5) * c.scale,
+            (badge_r.y + badge_r.h * 0.5) * c.scale,
+            @floatCast(icon_op),
+        );
+    }
+
+    const text_x = badge_r.right() + 10;
+    const avail_w = @max(0, card_r.right() - 14 - text_x);
+    if (avail_w > 12) {
+        const heading = if (card.title().len > 0) card.title() else switch (card.outcome) {
+            .submitted => f.s.tr("Answer submitted", "已提交回答"),
+            .approved => f.s.tr("Approved", "已允许执行"),
+            .session_approved => f.s.tr("Allowed for session", "本会话已允许"),
+            .declined => f.s.tr("Declined", "已拒绝"),
+            .skipped => f.s.tr("Skipped", "已跳过"),
+        };
+        const detail_s = card.detail();
+        const text_first = c.scene.items.items.len;
+        const text_clip = c.scene.clips.items.len;
+        if (detail_s.len > 0) {
+            const head_w = @min(avail_w * 0.52, try b.textWidth(c, heading, 13, b.weight(620)) + 2);
+            try c.labelWeight(rect(text_x, row_cy - 10, head_w, 20), heading, 13, b.weight(620), p.text, false);
+            const sep_x = text_x + head_w + 8;
+            if (card_r.right() - 14 - sep_x > 24) {
+                try c.box(rect(sep_x, row_cy - 1.5, 3, 3), 1.5, p.text_subtle);
+                const det_x = sep_x + 11;
+                try c.labelWeight(rect(det_x, row_cy - 10, @max(0, card_r.right() - 14 - det_x), 20), detail_s, 12.5, .regular, p.text_muted, false);
+            }
+        } else {
+            try c.labelWeight(rect(text_x, row_cy - 10, avail_w, 20), heading, 13, b.weight(620), p.text, false);
+        }
+        if (!card.reduce_motion and morph_t < 0.995) {
+            c.scene.applyPoseAndOpacity(text_first, text_clip, (1.0 - morph_t) * 6.0 * c.scale, 0, 1, 1, 0, 0, std.math.clamp(0.25 + 0.75 * morph_t, 0, 1));
+        }
+    }
+
+    if (card.reduce_motion) {
+        const rm_t: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp(card.elapsed / ExitingCard.rm_dur, 0, 1)));
+        c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, 1.0 - rm_t);
+        return;
+    }
+
+    const exit_start = ExitingCard.morph_dur + ExitingCard.hold_dur;
+    if (card.elapsed > exit_start) {
+        const et: f32 = @floatCast(b.core.motion.Easing.sample(.exitEase, std.math.clamp((card.elapsed - exit_start) / ExitingCard.exit_dur, 0, 1)));
+        const rem = 1.0 - et;
+        c.scene.applyPoseAndOpacity(
+            first_item,
+            first_clip,
+            0,
+            et * 14.0 * c.scale,
+            1.0 - 0.035 * et,
+            1.0 - 0.035 * et,
+            (card_r.x + card_r.w * 0.5) * c.scale,
+            card_r.bottom() * c.scale,
+            rem,
+        );
+    }
+}
+
+fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64, key: u64) !f32 {
     const c = f.c;
     const is_perm = isPermissionApproval(a.Method);
     const doc = try t.payload(c.temp(), a.Summary);
@@ -602,10 +1160,16 @@ fn toolApproval(f: *b.Frame, r: b.R, a: b.p.Approval, key: u64) !f32 {
     // Action buttons (Go parity): [Check] Allow once (SendGrad h=30) + [ShieldCheck] Allow for session + right-aligned soft-danger [X] Decline
     const btn_y = body_bottom + 8;
     const btn_h: f32 = if (is_perm) 28 else 30;
+    const total_h = body_bottom - r.y + 49;
+    const summary_detail = firstLineCompact(content);
     var bx = r.x + 12;
     const allow_lbl = if (is_perm) f.s.tr("Allow for turn", "本轮允许") else f.s.tr("Allow once", "允许一次");
     const approve_w = @min(r.w * 0.42, 34 + try b.textWidth(c, allow_lbl, 12, b.weight(600)));
-    if ((try b.w.button(c, b.keyId(key, "submit"), rect(bx, btn_y, approve_w, btn_h), .{ .label = allow_lbl, .leading = .check, .variant = .primary })).clicked) try decision(f, a, "accept");
+    if ((try b.w.button(c, b.keyId(key, "submit"), rect(bx, btn_y, approve_w, btn_h), .{ .label = allow_lbl, .leading = .check, .variant = .primary })).clicked) {
+        try decision(f, a, "accept");
+        try state.markDecided(id, key, c.now);
+        try state.beginExit(c, id, .approved, total_h, if (is_perm) f.s.tr("Allowed for turn", "本轮已允许") else f.s.tr("Approved", "已允许执行"), summary_detail);
+    }
     bx += approve_w + 6;
 
     const decline_lbl = f.s.tr("Decline", "拒绝");
@@ -615,17 +1179,36 @@ fn toolApproval(f: *b.Frame, r: b.R, a: b.p.Approval, key: u64) !f32 {
     const session_lbl = f.s.tr("Allow for session", "本会话允许");
     const session_w = @min(@max(0, decline_r.x - bx - 8), 34 + try b.textWidth(c, session_lbl, 12, b.weight(560)));
     if (session_w >= 80) {
-        if ((try b.w.button(c, b.keyId(key, "session"), rect(bx, btn_y, session_w, btn_h), .{ .label = session_lbl, .leading = .shield_check, .variant = .secondary })).clicked) try decision(f, a, "acceptForSession");
+        if ((try b.w.button(c, b.keyId(key, "session"), rect(bx, btn_y, session_w, btn_h), .{ .label = session_lbl, .leading = .shield_check, .variant = .secondary })).clicked) {
+            try decision(f, a, "acceptForSession");
+            try state.markDecided(id, key, c.now);
+            try state.beginExit(c, id, .session_approved, total_h, f.s.tr("Allowed for session", "本会话已允许"), summary_detail);
+        }
     }
     // Right-aligned soft-danger Decline button matching Go runtime_events.go:1716
-    const dec_hit = try c.control(b.keyId(key, "decline"), decline_r, true);
-    const dec_bg = b.ui.theme.withAlpha(c.palette.danger, if (dec_hit.pressed) 0.24 else if (dec_hit.hovered) 0.18 else 0.12);
-    const dec_rim = if (dec_hit.focused and c.focus_visible) c.palette.focus else b.ui.theme.withAlpha(c.palette.danger, if (dec_hit.hovered) 0.52 else 0.38);
+    const dec_key = b.keyId(key, "decline");
+    const dec_hit = try c.control(dec_key, decline_r, true);
+    const dec_hov = try c.tween(b.keyId(dec_key, "hov"), if (dec_hit.hovered and !dec_hit.pressed) 1.0 else 0.0, 0.11, .easeOut);
+    const dec_prs = try c.tweenInteractive(b.keyId(dec_key, "prs"), if (dec_hit.pressed) 1.0 else 0.0, 0.09, .easeOut);
+    const dec_first = c.scene.items.items.len;
+    const dec_clip = c.scene.clips.items.len;
+    const dec_bg_a = 0.12 + 0.06 * dec_hov + 0.12 * dec_prs;
+    const dec_rim_a = 0.38 + 0.14 * @max(dec_hov, dec_prs);
+    const dec_bg = b.ui.theme.withAlpha(c.palette.danger, dec_bg_a);
+    const dec_rim = if (dec_hit.focused and c.focus_visible) c.palette.focus else b.ui.theme.withAlpha(c.palette.danger, dec_rim_a);
     try c.border(decline_r, 8, dec_bg, dec_rim, 1);
     try c.icon(.x, rect(decline_r.x + 9, decline_r.y + (btn_h - 13) / 2, 13, 13), c.palette.danger);
     try c.labelWeight(rect(decline_r.x + 25, decline_r.y, @max(0, decline_r.w - 32), btn_h), decline_lbl, 12, b.weight(560), c.palette.danger, false);
-    if (dec_hit.clicked) try decision(f, a, "decline");
-    return body_bottom - r.y + 49;
+    if (dec_prs > 0.01 and !c.scheduler.reduce_motion) {
+        const sc = 1.0 - 0.022 * dec_prs;
+        c.scene.applyPoseAndOpacity(dec_first, dec_clip, 0, 0, sc, sc, (decline_r.x + decline_r.w * 0.5) * c.scale, (decline_r.y + decline_r.h * 0.5) * c.scale, 1);
+    }
+    if (dec_hit.clicked) {
+        try decision(f, a, "decline");
+        try state.markDecided(id, key, c.now);
+        try state.beginExit(c, id, .declined, total_h, f.s.tr("Declined", "已拒绝"), summary_detail);
+    }
+    return total_h;
 }
 
 fn choiceHeight(f: *b.Frame, width: f32, label: []const u8, description: []const u8, recommended: bool) !f32 {
@@ -643,6 +1226,7 @@ fn choiceHeight(f: *b.Frame, width: f32, label: []const u8, description: []const
 
 fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const u8, recommended: bool, is_multi: bool, selected: bool) !struct { height: f32, clicked: bool } {
     const c = f.c;
+    const theme = b.ui.theme;
     const badge_label = f.s.tr("Recommended", "推荐");
     const badge_w = if (recommended) 14 + try b.textWidth(c, badge_label, 11, .regular) else 0;
     var title = try wrapped(c, label, r.w - 48 - badge_w, 13, .medium, false);
@@ -655,24 +1239,75 @@ fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const
     const row = rect(r.x, r.y, r.w, h);
     const v = try c.control(key, row, true);
     const p = c.palette;
-    const row_bg = if (v.pressed) p.surface_pressed else if (selected) p.accent_surface else if (v.hovered) b.ui.glass.glassHoverBg(p) else b.ui.glass.glassControlBg(p, false);
-    const row_bd = if (v.focused and c.focus_visible) p.focus else if (selected) b.ui.theme.withAlpha(p.accent, 0.55) else if (v.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
+
+    const sel_p = try c.tweenInteractive(b.keyId(key, "sel"), if (selected) 1.0 else 0.0, 0.17, .disclosureOpen);
+    const hov_p = try c.tween(b.keyId(key, "hov"), if (v.hovered and !v.pressed) 1.0 else 0.0, 0.11, .easeOut);
+    const prs_p = try c.tweenInteractive(b.keyId(key, "prs"), if (v.pressed) 1.0 else 0.0, 0.09, .easeOut);
+    const mark_pop = try c.tweenInteractive(b.keyId(key, "pop"), if (selected) 1.0 else 0.0, 0.22, .easeOutBack);
+    const pulse = try choicePulse(c, key, selected);
+
+    const row_first = c.scene.items.items.len;
+    const row_clip = c.scene.clips.items.len;
+
+    const base_bg = theme.mix(b.ui.glass.glassControlBg(p, false), b.ui.glass.glassHoverBg(p), hov_p);
+    const sel_bg = theme.mix(base_bg, p.accent_surface, sel_p);
+    const row_bg = theme.mix(sel_bg, p.surface_pressed, prs_p * 0.72);
+    const base_bd = theme.mix(b.ui.glass.glassCardBorder(p), b.ui.glass.glassHoverBorder(p), hov_p);
+    const sel_bd = theme.mix(base_bd, theme.withAlpha(p.accent, 0.58), sel_p);
+    const row_bd = if (v.focused and c.focus_visible) p.focus else sel_bd;
     try c.border(row, 8, row_bg, row_bd, 1);
+
+    if (pulse > 0.004) {
+        try c.box(row.inset(.all(1)), 7, theme.withAlpha(p.accent, 0.14 * pulse));
+    }
+
     const mark = rect(r.x + 10, r.y + 7 + (th - 15) / 2, 15, 15);
-    if (selected and is_multi) {
-        const mq = c.pixels(mark);
-        try c.scene.linearOklab(mq, 4 * c.scale, .{ mq[0], mq[1], mq[0] + mq[2], mq[1] + mq[3] }, &.{
-            .{ .at = 0, .color = p.send_grad[0] },
-            .{ .at = 1, .color = p.send_grad[1] },
-        });
-        try c.icon(.check, mark.inset(.all(2.5)), b.ui.theme.hex(0xffffff));
+    const mark_cx = (mark.x + mark.w * 0.5) * c.scale;
+    const mark_cy = (mark.y + mark.h * 0.5) * c.scale;
+    if (is_multi) {
+        if (sel_p < 0.98) {
+            try c.border(mark, 4, @splat(0), theme.mix(p.icon_muted, p.accent_fill, sel_p), 1.4);
+        }
+        if (sel_p > 0.01) {
+            const mk_first = c.scene.items.items.len;
+            const mk_clip = c.scene.clips.items.len;
+            const mq = c.pixels(mark);
+            try c.scene.linearOklab(mq, 4 * c.scale, .{ mq[0], mq[1], mq[0] + mq[2], mq[1] + mq[3] }, &.{
+                .{ .at = 0, .color = p.send_grad[0] },
+                .{ .at = 1, .color = p.send_grad[1] },
+            });
+            try c.icon(.check, mark.inset(.all(2.5)), theme.hex(0xffffff));
+            const sc: f32 = if (c.scheduler.reduce_motion) 1.0 else std.math.clamp(0.55 + 0.45 * mark_pop, 0.55, 1.14);
+            c.scene.applyPoseAndOpacity(mk_first, mk_clip, 0, 0, sc, sc, mark_cx, mark_cy, std.math.clamp(sel_p, 0, 1));
+        }
     } else {
-        try c.border(mark, if (is_multi) 4 else 7.5, @splat(0), if (selected) p.accent_fill else p.icon_muted, 1.4);
-        if (selected) try c.box(mark.inset(.all(3.75)), 4, p.accent_fill);
+        try c.border(mark, 7.5, @splat(0), theme.mix(p.icon_muted, p.accent_fill, sel_p), 1.4);
+        if (sel_p > 0.01) {
+            const dot_first = c.scene.items.items.len;
+            const dot_clip = c.scene.clips.items.len;
+            try c.box(mark.inset(.all(3.75)), 4, p.accent_fill);
+            const sc: f32 = if (c.scheduler.reduce_motion) 1.0 else std.math.clamp(0.25 + 0.75 * mark_pop, 0.25, 1.16);
+            c.scene.applyPoseAndOpacity(dot_first, dot_clip, 0, 0, sc, sc, mark_cx, mark_cy, std.math.clamp(sel_p, 0, 1));
+        }
     }
     try title.emitGlyphs(c.scene, (r.x + 33) * c.scale, (r.y + 7) * c.scale, p.text);
     if (description.len > 0) try desc.emitGlyphs(c.scene, (r.x + 33) * c.scale, (r.y + 10 + th) * c.scale, p.text_muted);
     if (recommended) try b.w.badge(c, rect(r.right() - badge_w - 8, r.y + 6, badge_w, 19), badge_label, .success);
+
+    if (prs_p > 0.01 and !c.scheduler.reduce_motion) {
+        const sc = 1.0 - 0.012 * prs_p;
+        c.scene.applyPoseAndOpacity(
+            row_first,
+            row_clip,
+            0,
+            0,
+            sc,
+            sc,
+            (row.x + row.w * 0.5) * c.scale,
+            (row.y + row.h * 0.5) * c.scale,
+            1,
+        );
+    }
     return .{ .height = h, .clicked = v.clicked };
 }
 
@@ -782,9 +1417,25 @@ fn approvalGlass(c: *b.C, r: b.R, radius: f32, border: b.w.Color) !void {
 fn askAction(c: *b.C, key: u64, r: b.R, label: []const u8, icon: ?b.w.IconId, primary: bool, enabled: bool) !bool {
     const hit = try c.control(key, r, enabled);
     const p = c.palette;
-    const fill = if (primary and enabled) p.primary_fill else b.ui.glass.glassControlBg(p, hit.hovered);
-    const rim = if (hit.focused and c.focus_visible) p.focus else if (primary and enabled) fill else if (hit.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
-    const ink = if (!enabled) p.text_subtle else if (primary) p.primary_fg else p.text;
+    const theme = b.ui.theme;
+    const en_p = try c.tweenInteractive(b.keyId(key, "en"), if (enabled) 1.0 else 0.0, 0.16, .disclosureOpen);
+    const hov_p = try c.tween(b.keyId(key, "hov"), if (enabled and hit.hovered and !hit.pressed) 1.0 else 0.0, 0.11, .easeOut);
+    const prs_p = try c.tweenInteractive(b.keyId(key, "prs"), if (enabled and hit.pressed) 1.0 else 0.0, 0.09, .easeOut);
+
+    const idle_fill = theme.mix(b.ui.glass.glassControlBg(p, false), b.ui.glass.glassControlBg(p, true), hov_p);
+    const prim_fill = theme.mix(p.primary_fill, p.surface_pressed, prs_p * 0.28);
+    const fill = if (primary) theme.mix(idle_fill, prim_fill, en_p) else theme.mix(idle_fill, p.surface_pressed, prs_p * 0.5);
+    const idle_rim = theme.mix(b.ui.glass.glassCardBorder(p), b.ui.glass.glassHoverBorder(p), hov_p);
+    const rim = if (hit.focused and c.focus_visible)
+        p.focus
+    else if (primary)
+        theme.mix(idle_rim, fill, en_p)
+    else
+        idle_rim;
+    const ink = if (primary) theme.mix(p.text_subtle, p.primary_fg, en_p) else theme.mix(p.text_subtle, p.text, en_p);
+
+    const btn_first = c.scene.items.items.len;
+    const btn_clip = c.scene.clips.items.len;
     try c.border(r, 8, fill, rim, 1);
     var text_r = r.inset(.symmetric(11, 0));
     if (icon) |glyph| {
@@ -794,6 +1445,10 @@ fn askAction(c: *b.C, key: u64, r: b.R, label: []const u8, icon: ?b.w.IconId, pr
         text_r.w -= 17;
     }
     try c.labelWeight(text_r, label, 12, b.weight(580), ink, true);
+    if (prs_p > 0.01 and !c.scheduler.reduce_motion) {
+        const sc = 1.0 - 0.022 * prs_p;
+        c.scene.applyPoseAndOpacity(btn_first, btn_clip, 0, 0, sc, sc, (r.x + r.w * 0.5) * c.scale, (r.y + r.h * 0.5) * c.scale, 1);
+    }
     return hit.clicked;
 }
 
@@ -872,11 +1527,11 @@ fn measureQuestionsCard(f: *b.Frame, state: *AskState, card_w: f32, id: u64, key
     }
     if (customAllowed(q)) {
         est_h += try choiceHeight(f, width, f.s.tr("Other / custom answer", "其他 / 自定义回答"), "", false) + 5;
-        if (answer.custom) est_h += 38;
+        est_h += 38.0 * answer.customOpen(c);
     }
     est_h += 4 + 10 + 28 + 12;
     if (wrap_footer) est_h += 34;
-    return est_h;
+    return draft.animatedHeight(c, width, est_h);
 }
 
 pub fn measureApproval(f: *b.Frame, state: *AskState, width: f32, a: b.p.Approval) !f32 {
@@ -900,7 +1555,7 @@ pub fn paintApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval) !f3
     const qs = try questions(c.temp(), a.Summary);
     const id = b.keyId(b.id("ask"), a.ID);
     const key = b.keyId(id, a.Digest);
-    if (qs.len == 0) return toolApproval(f, r, a, key);
+    if (qs.len == 0) return toolApproval(f, state, r, a, id, key);
     const expiry = try formatExpiry(c.temp(), f.s, a.ExpiresAt, f.s.now_unix);
     const res = try paintQuestionsCard(f, state, r, id, key, qs, isNonblockingApproval(a), expiry, .{ .approval = a });
     return res.height;
@@ -970,14 +1625,19 @@ fn paintQuestionsCard(
         const lbl = optionLabel(opt.label);
         est_h += try choiceHeight(f, width, lbl.text, opt.description, lbl.recommended) + 5;
     }
+    const custom_p = if (customAllowed(q)) answer.customOpen(c) else 0;
     if (customAllowed(q)) {
         est_h += try choiceHeight(f, width, f.s.tr("Other / custom answer", "其他 / 自定义回答"), "", false) + 5;
-        if (answer.custom) est_h += 38;
+        est_h += 38.0 * custom_p;
     }
     est_h += 4 + 10 + 28 + 12;
     if (wrap_footer) est_h += 34;
-    const card = rect(r.x, r.y, r.w, est_h);
+    const card_h = draft.animatedHeight(c, width, est_h);
+    const card = rect(r.x, r.y, r.w, card_h);
     try approvalGlass(c, card, 14, b.ui.glass.floatingDockGlassBorder(p));
+    const resizing_card = @abs(card_h - est_h) > 0.5;
+    if (resizing_card) try c.scene.pushClip(c.pixels(card), 14 * c.scale);
+    defer if (resizing_card) c.scene.popClip() catch unreachable;
     try c.box(rect(x, y, 24, 24), 6, p.accent_surface);
     try c.icon(.circle_help, rect(x + 5, y + 5, 14, 14), p.accent);
     var right_edge = x + width;
@@ -1012,27 +1672,45 @@ fn paintQuestionsCard(
         y += async_h;
     }
     if (qs.len > 1) {
+        const theme = b.ui.theme;
         const columns = @min(qs.len, @as(usize, @intFromFloat(@max(1, @floor((width + 5) / 82)))));
         const tw = (width + 5) / b.num(columns) - 5;
         for (qs, 0..) |item, i| {
             const tab = rect(x + b.num(i % columns) * (tw + 5), y + b.num(i / columns) * 27, tw, 23);
-            const v = try c.control(b.w.childId(b.keyId(key, "tab"), i), tab, true);
-            if (v.clicked) {
-                draft.active = i;
-                c.requestFrame();
-            }
-            const is_active = draft.active == i;
-            const tab_bg = if (is_active) p.accent_surface else b.ui.glass.glassControlBg(p, v.hovered);
-            const tab_bd = if (v.focused and c.focus_visible) p.focus else if (is_active) b.ui.theme.withAlpha(p.accent, 0.65) else if (v.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
+            const tab_id = b.w.childId(b.keyId(key, "tab"), i);
+            const v = try c.control(tab_id, tab, true);
+            if (v.clicked) draft.setStep(i, c);
+            const is_active = step == i;
+            const tab_p = try c.tweenInteractive(b.keyId(tab_id, "act"), if (is_active) 1.0 else 0.0, 0.16, .disclosureOpen);
+            const tab_bg = theme.mix(b.ui.glass.glassControlBg(p, v.hovered), p.accent_surface, tab_p);
+            const idle_tab_bd = if (v.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
+            const tab_bd = if (v.focused and c.focus_visible) p.focus else theme.mix(idle_tab_bd, theme.withAlpha(p.accent, 0.65), tab_p);
             try c.border(tab, 11.5, tab_bg, tab_bd, 1);
             const qid = try questionId(c.temp(), item, i);
             const is_ans = answered(draft, b.keyId(key, qid), item);
-            if (is_ans) try c.box(rect(tab.x + 8, tab.y + 9, 5, 5), 2.5, p.success);
+            const ans_p = try c.tweenInteractive(b.keyId(tab_id, "ans"), if (is_ans) 1.0 else 0.0, 0.20, .easeOutBack);
+            if (ans_p > 0.01) {
+                const dot_first = c.scene.items.items.len;
+                const dot_clip = c.scene.clips.items.len;
+                const dot_r = rect(tab.x + 8, tab.y + 9, 5, 5);
+                try c.box(dot_r, 2.5, p.success);
+                const dot_sc: f32 = if (c.scheduler.reduce_motion) 1.0 else std.math.clamp(0.2 + 0.8 * ans_p, 0.2, 1.2);
+                c.scene.applyPoseAndOpacity(dot_first, dot_clip, 0, 0, dot_sc, dot_sc, (dot_r.x + 2.5) * c.scale, (dot_r.y + 2.5) * c.scale, std.math.clamp(ans_p, 0, 1));
+            }
             const label = if (item.header.len > 0) item.header else try std.fmt.allocPrint(c.temp(), "{d}", .{i + 1});
-            try c.labelWeight(tab.inset(.{ .left = if (is_ans) 17 else 10, .right = 8 }), label, 11.5, if (is_active) .medium else .regular, if (is_active) p.text else p.text_muted, false);
+            try c.labelWeight(tab.inset(.{ .left = if (is_ans) 17 else 10, .right = 8 }), label, 11.5, if (is_active) .medium else .regular, theme.mix(p.text_muted, p.text, tab_p), false);
         }
         y += 27 * b.num((qs.len + columns - 1) / columns);
     }
+
+    const footer_h: f32 = 10 + 28 + 12 + (if (wrap_footer) @as(f32, 34) else 0);
+    const footer_top = if (resizing_card) r.y + card_h - footer_h else 0;
+    const body_clipped = resizing_card and footer_top > y;
+    if (body_clipped) try c.scene.pushClip(c.pixels(rect(r.x, y, r.w, @max(0, footer_top - y))), 0);
+    const body_first = c.scene.items.items.len;
+    const body_clip = c.scene.clips.items.len;
+    const step_p = draft.stepProgress(c);
+
     try question.emitGlyphs(c.scene, x * c.scale, y * c.scale + (question.line_height - question.metrics.ascent - question.metrics.descent) / 2, p.text);
     y += question_h + 7;
     const is_multi = multi(q);
@@ -1064,41 +1742,76 @@ fn paintQuestionsCard(
             c.requestFrame();
         }
         y += row.height + 5;
-        if (answer.custom) {
-            if (answer.editor == null) answer.editor = try Editor.init(state.allocator, .{ .multiline = false });
-            const field_rect = rect(x, y, width, 32);
-            const placeholder = f.s.tr("Type your answer…", "输入你的回答…");
-            if (q.secret or q.isSecret) {
-                try secretInput(c, input, field_rect, &answer.editor.?, placeholder);
-            } else {
-                _ = try b.w.textInput(c, input, field_rect, &answer.editor.?, .{ .placeholder = placeholder });
+        if (custom_p > 0.01) {
+            if (answer.custom and answer.editor == null) answer.editor = try Editor.init(state.allocator, .{ .multiline = false });
+            const slot_h = 38.0 * custom_p;
+            if (answer.editor != null) {
+                const anim_clip = custom_p < 0.995;
+                if (anim_clip) try c.scene.pushClip(c.pixels(rect(x, y, width, slot_h)), 8 * c.scale);
+                defer if (anim_clip) c.scene.popClip() catch unreachable;
+                const saved_events = c.events;
+                if (!answer.custom) c.events = .empty;
+                defer c.events = saved_events;
+                const field_first = c.scene.items.items.len;
+                const field_clip = c.scene.clips.items.len;
+                const field_rect = rect(x, y, width, 32);
+                const placeholder = f.s.tr("Type your answer…", "输入你的回答…");
+                if (q.secret or q.isSecret) {
+                    try secretInput(c, input, field_rect, &answer.editor.?, placeholder);
+                } else {
+                    _ = try b.w.textInput(c, input, field_rect, &answer.editor.?, .{ .placeholder = placeholder });
+                }
+                if (anim_clip) {
+                    const dy = if (c.scheduler.reduce_motion) @as(f32, 0) else -(1.0 - custom_p) * 6.0 * c.scale;
+                    c.scene.applyPoseAndOpacity(field_first, field_clip, 0, dy, 1, 1, 0, 0, std.math.clamp(custom_p, 0, 1));
+                }
             }
-            y += 38;
+            y += slot_h;
         }
     }
-    y += 4;
+    if (step_p < 0.999) {
+        const tx = if (c.scheduler.reduce_motion) @as(f32, 0) else (1.0 - step_p) * 16.0 * draft.step_dir * c.scale;
+        const op = std.math.clamp(0.15 + 0.85 * step_p, 0.15, 1.0);
+        c.scene.applyPoseAndOpacity(body_first, body_clip, tx, 0, 1, 1, 0, 0, op);
+    }
+    if (body_clipped) try c.scene.popClip();
+
+    y = if (resizing_card) footer_top else y + 4;
     try c.box(rect(x, y, width, 1), 0, p.border_subtle);
     y += 10;
+    var forget_draft = false;
     if (try askAction(c, b.keyId(key, "decline"), rect(x, y, skip_w, 28), skip_label, null, false, true)) {
+        const skip_detail = firstLineCompact(b.fallback(q.header, q.question));
         switch (mode) {
-            .approval => |ap| try decision(f, ap, "decline"),
+            .approval => |ap| {
+                try decision(f, ap, "decline");
+                try state.markDecided(id, key, c.now);
+                try state.beginExit(c, id, .skipped, card_h, f.s.tr("Skipped", "已跳过"), skip_detail);
+                forget_draft = true;
+            },
             .async_event => {
-                state.forgetKey(id);
+                try state.beginExit(c, id, .skipped, card_h, f.s.tr("Skipped", "已跳过"), skip_detail);
+                forget_draft = true;
                 dismissed = true;
             },
         }
     }
     if (wrap_footer) y += 34;
     const primary_x = x + width - primary_w;
-    if (step > 0 and try askAction(c, b.keyId(key, "prev"), rect(primary_x - 6 - prev_w, y, prev_w, 28), prev_label, .chevron_left, false, true)) {
-        draft.active = step - 1;
-        c.requestFrame();
+    if (step > 0 and try askAction(c, b.keyId(key, "prev"), rect(primary_x - 6 - prev_w, y, prev_w, 28), prev_label, .chevron_left, false, !forget_draft)) {
+        draft.setStep(step - 1, c);
     }
     const action_key = if (last) b.keyId(key, "submit") else b.keyId(key, "next");
-    if (try askAction(c, action_key, rect(primary_x, y, primary_w, 28), primary_label, if (last) .check else .chevron_right, true, !dismissed and answered(draft, qkey, q))) {
+    if (try askAction(c, action_key, rect(primary_x, y, primary_w, 28), primary_label, if (last) .check else .chevron_right, true, !dismissed and !forget_draft and answered(draft, qkey, q))) {
         if (last) {
+            const confirm_detail = try formatConfirmSummary(c.temp(), qs, key, draft);
             switch (mode) {
-                .approval => |ap| try submit(f, ap, key, draft, qs),
+                .approval => |ap| {
+                    try submit(f, ap, key, draft, qs);
+                    try state.markDecided(id, key, c.now);
+                    try state.beginExit(c, id, .submitted, card_h, f.s.tr("Answer submitted", "已提交回答"), confirm_detail);
+                    forget_draft = true;
+                },
                 .async_event => {
                     const formatted = try formatAnswersText(c.temp(), qs, key, draft);
                     if (formatted.len > 0) {
@@ -1108,16 +1821,17 @@ fn paintQuestionsCard(
                             .text = formatted,
                         } });
                     }
-                    state.forgetKey(id);
+                    try state.beginExit(c, id, .submitted, card_h, f.s.tr("Answer submitted", "已提交回答"), confirm_detail);
+                    forget_draft = true;
                     dismissed = true;
                 },
             }
         } else {
-            draft.active = step + 1;
-            c.requestFrame();
+            draft.setStep(step + 1, c);
         }
     }
-    return .{ .height = y + 28 + 12 - r.y, .dismissed = dismissed };
+    if (forget_draft) state.forgetKey(id);
+    return .{ .height = card_h, .dismissed = dismissed };
 }
 
 test "formatExpiry pads seconds without a signed plus prefix" {
@@ -1134,6 +1848,11 @@ test "formatExpiry pads seconds without a signed plus prefix" {
     state.language = .en;
     const en = (try formatExpiry(alloc, &state, "2026-12-15T04:40:05Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
     try std.testing.expectEqualStrings("7m 05s left", en.label);
+    const en_hr = (try formatExpiry(alloc, &state, "2026-12-15T05:33:00Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
+    try std.testing.expectEqualStrings("1h 00m 00s left", en_hr.label);
+    state.language = .zh_CN;
+    const zh_hr = (try formatExpiry(alloc, &state, "2026-12-15T05:33:00Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
+    try std.testing.expectEqualStrings("剩余 1 小时 00 分 00 秒", zh_hr.label);
 }
 
 test "human approval and question cards remain idle throughout a running turn" {
@@ -1158,4 +1877,280 @@ test "human approval and question cards remain idle throughout a running turn" {
         try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
         _ = try c.finishFrame(false);
     }
+}
+
+test "ask dock animates card pop-in and settles cleanly to 0 FPS" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "ask-dock-enter");
+    defer store.deinit();
+    store.connected = true;
+    store.active_thread = try a.dupe(u8, "t1");
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    const approvals = [_]b.p.Approval{
+        .{ .ID = "ask-enter", .ThreadID = "t1", .Digest = "d1", .Method = "item/tool/requestUserInput", .Summary = "{\"questions\":[{\"question\":\"Choose mode?\",\"options\":[{\"label\":\"Fast\"},{\"label\":\"Safe\"}]}]}" },
+    };
+    var frame = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = .{ .Approvals = &approvals },
+        .thread = .{ .ID = "t1" },
+        .thread_model = .{ .model = "", .runtime = "codex" },
+    };
+    // Frame 1 (cold mount empty) advances serial past 1.
+    try c.beginFrame(800, 600, 1, 1.0);
+    try std.testing.expectEqual(@as(f32, 0), try b.chat.askDockHeight(&frame, 560, 400));
+    _ = try c.finishFrame(false);
+
+    // Frame 2: ask card arrives dynamically in the dock -> entrance starts from 0 -> 1.
+    try state.timeline.approvals.append(a, 0);
+    const id = b.keyId(b.id("ask"), approvals[0].ID);
+    try c.beginFrame(800, 600, 1, 1.016);
+    const h0 = try b.chat.askDockHeight(&frame, 560, 400);
+    try std.testing.expect(h0 > 0);
+    try std.testing.expectEqual(@as(f32, 0), state.timeline.ask.enterProgress(id));
+    try b.chat.paintAskDock(&frame, rect(120, 580 - h0, 560, h0));
+    try std.testing.expect(c.needsFrame());
+    _ = try c.finishFrame(false);
+
+    // Mid-animation: height grows and entrance progresses smoothly.
+    var t_now: f64 = 1.016;
+    var saw_mid = false;
+    for (0..30) |_| {
+        t_now += 0.016;
+        try c.beginFrame(800, 600, 1, t_now);
+        const h = try b.chat.askDockHeight(&frame, 560, 400);
+        try b.chat.paintAskDock(&frame, rect(120, 580 - h, 560, h));
+        const ep = state.timeline.ask.enterProgress(id);
+        if (ep > 0.1 and ep < 0.99) {
+            saw_mid = true;
+            try std.testing.expect(h > h0);
+        }
+        _ = try c.finishFrame(false);
+    }
+    try std.testing.expect(saw_mid);
+    try std.testing.expectEqual(@as(f32, 1), state.timeline.ask.enterProgress(id));
+    try std.testing.expect(!state.timeline.ask.isAnimating());
+
+    // Final idle frame verifies 0 FPS at rest.
+    t_now += 0.016;
+    try c.beginFrame(800, 600, 1, t_now);
+    const h_settled = try b.chat.askDockHeight(&frame, 560, 400);
+    try b.chat.paintAskDock(&frame, rect(120, 580 - h_settled, 560, h_settled));
+    try std.testing.expect(h_settled > h0 * 2.0);
+    try std.testing.expect(!c.needsFrame());
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+    _ = try c.finishFrame(false);
+
+    // Also verify reduce_motion uses fade-only without height shrink and settles to 0 FPS.
+    state.timeline.ask.clearTransient();
+    c.scheduler.reduce_motion = true;
+    t_now += 0.016;
+    try c.beginFrame(800, 600, 1, t_now);
+    const h_rm = try b.chat.askDockHeight(&frame, 560, 400);
+    try std.testing.expectApproxEqAbs(h_settled, h_rm, 0.5);
+    try b.chat.paintAskDock(&frame, rect(120, 580 - h_rm, 560, h_rm));
+    try std.testing.expect(c.needsFrame());
+    _ = try c.finishFrame(false);
+    for (0..15) |_| {
+        t_now += 0.016;
+        try c.beginFrame(800, 600, 1, t_now);
+        const h = try b.chat.askDockHeight(&frame, 560, 400);
+        try b.chat.paintAskDock(&frame, rect(120, 580 - h, 560, h));
+        _ = try c.finishFrame(false);
+    }
+    t_now += 0.016;
+    try c.beginFrame(800, 600, 1, t_now);
+    const h_rm_done = try b.chat.askDockHeight(&frame, 560, 400);
+    try b.chat.paintAskDock(&frame, rect(120, 580 - h_rm_done, 560, h_rm_done));
+    try std.testing.expect(!c.needsFrame());
+    _ = try c.finishFrame(false);
+}
+
+test "selecting an option and advancing steps animate smoothly and settle to 0 FPS" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "ask-select-step");
+    defer store.deinit();
+    store.connected = true;
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var asks = AskState.init(a);
+    defer asks.deinit();
+    const ap = b.p.Approval{
+        .ID = "ask-multi",
+        .ThreadID = "t1",
+        .Digest = "d2",
+        .Method = "item/tool/requestUserInput",
+        .Summary = "{\"questions\":[{\"id\":\"q1\",\"header\":\"Step 1\",\"question\":\"Pick one\",\"options\":[{\"label\":\"Alpha\"},{\"label\":\"Beta\"}]},{\"id\":\"q2\",\"header\":\"Step 2\",\"question\":\"Confirm?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"},{\"label\":\"Later\"}]}]}",
+    };
+    var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{}, .thread = .{ .ID = "t1" }, .thread_model = .{ .model = "", .runtime = "codex" } };
+
+    const id = b.keyId(b.id("ask"), ap.ID);
+    const key = b.keyId(id, ap.Digest);
+    const q1_key = b.keyId(key, "q1");
+    const opt_alpha = b.keyId(q1_key, "Alpha");
+    const next_btn = b.keyId(key, "next");
+
+    // Frame 1: initial idle paint -> 0 FPS.
+    try c.beginFrame(640, 480, 1, 1.0);
+    _ = try paintApproval(&frame, &asks, rect(8, 8, 560, 0), ap);
+    try std.testing.expect(!c.needsFrame());
+    _ = try c.finishFrame(false);
+
+    // Frame 2: click Option Alpha -> mutates selection and requests animation frames.
+    try c.beginFrame(640, 480, 1, 1.016);
+    try c.events.append(c.temp(), .{ .target = opt_alpha, .input = .{ .up = .{} }, .clicked = true });
+    _ = try paintApproval(&frame, &asks, rect(8, 8, 560, 0), ap);
+    try std.testing.expect(c.needsFrame());
+    _ = try c.finishFrame(false);
+
+    // Frame 3: selection animation & pulse active, then settles after ~0.35s.
+    var t_now: f64 = 1.016;
+    for (0..28) |step_i| {
+        t_now += 0.016;
+        try c.beginFrame(640, 480, 1, t_now);
+        _ = try paintApproval(&frame, &asks, rect(8, 8, 560, 0), ap);
+        if (step_i == 0) try std.testing.expect(c.needsFrame());
+        _ = try c.finishFrame(false);
+    }
+    t_now += 0.016;
+    try c.beginFrame(640, 480, 1, t_now);
+    _ = try paintApproval(&frame, &asks, rect(8, 8, 560, 0), ap);
+    try std.testing.expect(!c.needsFrame());
+    _ = try c.finishFrame(false);
+
+    // Click Next -> triggers step slide/fade transition to Q2, then settles to 0 FPS.
+    t_now += 0.016;
+    try c.beginFrame(640, 480, 1, t_now);
+    try c.events.append(c.temp(), .{ .target = next_btn, .input = .{ .up = .{} }, .clicked = true });
+    _ = try paintApproval(&frame, &asks, rect(8, 8, 560, 0), ap);
+    const draft = asks.drafts.getPtr(id).?;
+    try std.testing.expectEqual(@as(usize, 1), draft.active);
+    try std.testing.expect(draft.step_tween.active);
+    try std.testing.expect(c.needsFrame());
+    _ = try c.finishFrame(false);
+
+    for (0..22) |_| {
+        t_now += 0.016;
+        try c.beginFrame(640, 480, 1, t_now);
+        _ = try paintApproval(&frame, &asks, rect(8, 8, 560, 0), ap);
+        _ = try c.finishFrame(false);
+    }
+    t_now += 0.016;
+    try c.beginFrame(640, 480, 1, t_now);
+    _ = try paintApproval(&frame, &asks, rect(8, 8, 560, 0), ap);
+    try std.testing.expect(!draft.step_tween.active);
+    try std.testing.expect(!c.needsFrame());
+    _ = try c.finishFrame(false);
+}
+
+test "submitting ask card transitions into confirmation morph and glides out cleanly" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "ask-submit-exit");
+    defer store.deinit();
+    store.connected = true;
+    store.active_thread = try a.dupe(u8, "t1");
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    const approvals = [_]b.p.Approval{
+        .{ .ID = "ask-exit", .ThreadID = "t1", .Digest = "d3", .Method = "item/tool/requestUserInput", .Summary = "{\"questions\":[{\"id\":\"q1\",\"question\":\"Deploy?\",\"options\":[{\"label\":\"Production (Recommended)\"},{\"label\":\"Staging\"}]}]}" },
+    };
+    var frame = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = .{ .Approvals = &approvals },
+        .thread = .{ .ID = "t1" },
+        .thread_model = .{ .model = "", .runtime = "codex" },
+    };
+    try state.timeline.approvals.append(a, 0);
+    const id = b.keyId(b.id("ask"), approvals[0].ID);
+    const key = b.keyId(id, approvals[0].Digest);
+    const q1_key = b.keyId(key, "q1");
+    const opt_prod = b.keyId(q1_key, "Production (Recommended)");
+    const submit_btn = b.keyId(key, "submit");
+
+    // Cold frame 1 (settled).
+    try c.beginFrame(800, 600, 1, 1.0);
+    const full_h = try b.chat.askDockHeight(&frame, 560, 400);
+    try b.chat.paintAskDock(&frame, rect(120, 580 - full_h, 560, full_h));
+    _ = try c.finishFrame(false);
+
+    // Frame 2: select Production.
+    try c.beginFrame(800, 600, 1, 1.016);
+    try c.events.append(c.temp(), .{ .target = opt_prod, .input = .{ .up = .{} }, .clicked = true });
+    const h_sel = try b.chat.askDockHeight(&frame, 560, 400);
+    try b.chat.paintAskDock(&frame, rect(120, 580 - h_sel, 560, h_sel));
+    _ = try c.finishFrame(false);
+
+    // Frame 3: click Submit -> emits answer_ask_user immediately and enters confirmation exit.
+    try c.beginFrame(800, 600, 1, 1.032);
+    try c.events.append(c.temp(), .{ .target = submit_btn, .input = .{ .up = .{} }, .clicked = true });
+    const h_sub = try b.chat.askDockHeight(&frame, 560, 400);
+    try b.chat.paintAskDock(&frame, rect(120, 580 - h_sub, 560, h_sub));
+    var saw_answer_action = false;
+    for (frame.actions.items) |act| {
+        if (act == .answer_ask_user) saw_answer_action = true;
+    }
+    try std.testing.expect(saw_answer_action);
+    try std.testing.expect(state.timeline.ask.hasExiting());
+    try std.testing.expectEqualStrings("Production", state.timeline.ask.exiting.items[0].detail());
+    try std.testing.expect(state.timeline.ask.isOptimisticallyHidden(id, key, c.now));
+    _ = try c.finishFrame(false);
+
+    // Step through morph -> hold -> glide-out while approval is still in snapshot (optimistically hidden).
+    var t_now: f64 = 1.032;
+    var saw_morphed = false;
+    var saw_collapsing = false;
+    for (0..45) |_| {
+        t_now += 0.016;
+        try c.beginFrame(800, 600, 1, t_now);
+        const h = try b.chat.askDockHeight(&frame, 560, 400);
+        if (h > 0) try b.chat.paintAskDock(&frame, rect(120, 580 - h, 560, h));
+        if (h > ExitingCard.confirm_h - 1 and h < full_h - 5) saw_morphed = true;
+        if (h > 0 and h < ExitingCard.confirm_h - 4) saw_collapsing = true;
+        _ = try c.finishFrame(false);
+    }
+    try std.testing.expect(saw_morphed);
+    try std.testing.expect(saw_collapsing);
+    try std.testing.expect(!state.timeline.ask.hasExiting());
+
+    // Final idle check: dock is 0 height and 0 FPS.
+    t_now += 0.016;
+    try c.beginFrame(800, 600, 1, t_now);
+    try std.testing.expectEqual(@as(f32, 0), try b.chat.askDockHeight(&frame, 560, 400));
+    try std.testing.expect(!c.needsFrame());
+    _ = try c.finishFrame(false);
+}
+
+test "copyTruncated respects UTF-8 boundaries and clearTransient resets animations" {
+    var buf: [10]u8 = undefined;
+    const len = copyTruncated(&buf, "中文选项测试名称");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(buf[0..len]));
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..len], "…"));
+
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    try c.beginFrame(640, 480, 1, 1.0);
+    _ = try c.finishFrame(false);
+    try c.beginFrame(640, 480, 1, 1.016);
+    var asks = AskState.init(a);
+    defer asks.deinit();
+    try asks.stepDockMotion(c, &.{42});
+    try asks.markDecided(42, 99, c.now);
+    try asks.beginExit(c, 42, .approved, 160, "Approved", "git status");
+    try std.testing.expect(asks.hasExiting());
+    asks.clearTransient();
+    try std.testing.expect(!asks.hasExiting());
+    try std.testing.expect(!asks.isAnimating());
+    try std.testing.expect(!asks.isOptimisticallyHidden(42, 99, c.now));
+    _ = try c.finishFrame(false);
 }

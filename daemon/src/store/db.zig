@@ -873,14 +873,15 @@ pub const Store = struct {
     }
 
     fn latestRunUsageEntryJsonAlloc(self: *Store, thread_id: []const u8, anchor_seq: i64) ?[]u8 {
-        const sql = "SELECT run_id, raw_text FROM run_usage WHERE thread_id=? AND raw_text<>'' ORDER BY rowid DESC LIMIT 1";
+        const sql = "SELECT run_id, runtime, raw_text FROM run_usage WHERE thread_id=? AND raw_text<>'' ORDER BY rowid DESC LIMIT 1";
         var stmt: ?*sqlite.Stmt = null;
         if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK or stmt == null) return null;
         defer _ = sqlite.sqlite3_finalize(stmt.?);
         sqlite.bindText(stmt.?, 1, thread_id) catch return null;
         if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return null;
         const rid = sqlite.columnSlice(stmt.?, 0);
-        const raw_text = sqlite.columnSlice(stmt.?, 1);
+        const rt = sqlite.columnSlice(stmt.?, 1);
+        const raw_text = sqlite.columnSlice(stmt.?, 2);
         if (raw_text.len == 0) return null;
         var rb: shared.json_raw.RawBuilder = .{};
         errdefer rb.deinit(self.allocator);
@@ -891,6 +892,7 @@ pub const Store = struct {
         const eid = std.fmt.bufPrint(&id_buf, "{s}-usage-ctx", .{if (rid.len > 0) rid else thread_id}) catch "usage-ctx";
         rb.fieldString(self.allocator, &f, "ID", eid) catch return null;
         if (rid.len > 0) rb.fieldString(self.allocator, &f, "RunID", rid) catch return null;
+        if (rt.len > 0) rb.fieldString(self.allocator, &f, "Runtime", rt) catch return null;
         rb.fieldString(self.allocator, &f, "Kind", "usage") catch return null;
         rb.fieldString(self.allocator, &f, "Title", "Usage") catch return null;
         rb.fieldString(self.allocator, &f, "Text", raw_text) catch return null;
@@ -1435,18 +1437,100 @@ pub const Store = struct {
             }
         }
 
+        // Enrich legacy warm-chunk / cold-archive entries that predate persisted `"Runtime"`
+        // using this thread's run records (zero extra queries on the fast path).
+        var run_runtimes: std.StringHashMapUnmanaged([]u8) = .empty;
+        defer {
+            var it_rt = run_runtimes.iterator();
+            while (it_rt.next()) |kv| {
+                a.free(kv.key_ptr.*);
+                a.free(kv.value_ptr.*);
+            }
+            run_runtimes.deinit(a);
+        }
+        const need_runtime_enrich = for (view) |it| {
+            if (std.mem.indexOf(u8, it.raw, "\"Runtime\":") == null and std.mem.indexOf(u8, it.raw, "\"RunID\":") != null) break true;
+        } else false;
+        if (need_runtime_enrich) {
+            self.loadThreadRunRuntimes(thread_id, &run_runtimes);
+        }
+
         var rb: shared.json_raw.RawBuilder = .{};
         errdefer rb.deinit(a);
         try rb.beginArray(a);
         var first = true;
         for (view, 0..) |it, idx| {
-            try rb.appendArrayRawItem(a, &first, it.raw);
+            var enriched: ?[]u8 = null;
+            defer if (enriched) |buf| a.free(buf);
+            if (run_runtimes.count() > 0 and std.mem.indexOf(u8, it.raw, "\"Runtime\":") == null) {
+                if (extractRunIdAlloc(a, it.raw)) |rid| {
+                    defer a.free(rid);
+                    if (run_runtimes.get(rid)) |rt| {
+                        enriched = injectRuntimeJsonAlloc(a, it.raw, rt) catch null;
+                    }
+                }
+            }
+            try rb.appendArrayRawItem(a, &first, enriched orelse it.raw);
             if (idx == 0) {
                 if (fallback_usage_raw) |u_raw| try rb.appendArrayRawItem(a, &first, u_raw);
             }
         }
         try rb.endArray(a);
         return .{ .entries_json = try rb.buf.toOwnedSlice(a), .has_older = has_older };
+    }
+
+    fn loadThreadRunRuntimes(self: *Store, thread_id: []const u8, out: *std.StringHashMapUnmanaged([]u8)) void {
+        const a = self.allocator;
+        const sql =
+            \\SELECT r.id,
+            \\       COALESCE(NULLIF(json_extract(CAST(r.data AS TEXT), '$.Runtime'), ''), u.runtime, '')
+            \\FROM runs r
+            \\LEFT JOIN run_usage u ON u.run_id = r.id
+            \\WHERE r.thread_id = ?
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK or stmt == null) return;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        sqlite.bindText(stmt.?, 1, thread_id) catch return;
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+            const rid = sqlite.columnSlice(stmt.?, 0);
+            const rt = std.mem.trim(u8, sqlite.columnSlice(stmt.?, 1), " \t\r\n");
+            if (rid.len == 0 or rt.len == 0 or out.contains(rid)) continue;
+            const k = a.dupe(u8, rid) catch continue;
+            const v = a.dupe(u8, rt) catch {
+                a.free(k);
+                continue;
+            };
+            out.put(a, k, v) catch {
+                a.free(k);
+                a.free(v);
+            };
+        }
+    }
+
+    fn extractRunIdAlloc(a: Allocator, raw: []const u8) ?[]u8 {
+        const View = struct { RunID: []const u8 = "" };
+        const parsed = std.json.parseFromSlice(View, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        if (parsed.value.RunID.len == 0) return null;
+        return a.dupe(u8, parsed.value.RunID) catch null;
+    }
+
+    fn injectRuntimeJsonAlloc(a: Allocator, raw: []const u8, rt: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return a.dupe(u8, raw);
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "Runtime", rt);
+        const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+        if (inner.len > 0) {
+            try rb.appendRaw(a, ",");
+            try rb.appendRaw(a, inner);
+        }
+        try rb.endObject(a);
+        return rb.buf.toOwnedSlice(a);
     }
 
     fn ensureNavMarkersIndexed(self: *Store, thread_id: []const u8) !void {
@@ -2488,4 +2572,65 @@ test "cachedThreads sorts by LastActiveAt descending across UTC and timezone off
     const col = try st.queryRawJsonArray("SELECT json_quote(last_active_at) FROM threads WHERE id=?", &.{"t-old"});
     defer a.free(col);
     try std.testing.expect(std.mem.indexOf(u8, col, "2026-12-14T08:15:00Z") != null);
+}
+
+test "backfillHistoricalRuntimes stamps legacy runs and timeline entries and enriches warm chunks" {
+    const a = std.testing.allocator;
+    var st = try Store.open(a, ":memory:");
+    defer st.close();
+
+    try st.upsertProject("p1", "/repo", "{\"ID\":\"p1\",\"Name\":\"Kephal\",\"Path\":\"/repo\"}");
+    try st.upsertThread("t1", "p1", "/repo", 1, "hot", "", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"agy\"}", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"agy\"}");
+
+    // Seed pre-fix legacy runs and timeline entries lacking `Runtime`.
+    try st.upsertRun("r1", "t1", "completed", 1, "{\"ID\":\"r1\",\"ThreadID\":\"t1\",\"State\":\"completed\"}", "{\"ID\":\"r1\",\"ThreadID\":\"t1\",\"State\":\"completed\"}");
+    try st.upsertRun("r2", "t1", "completed", 2, "{\"ID\":\"r2\",\"ThreadID\":\"t1\",\"State\":\"completed\"}", "{\"ID\":\"r2\",\"ThreadID\":\"t1\",\"State\":\"completed\"}");
+    try st.upsertRun("r3", "t1", "completed", 3, "{\"ID\":\"r3\",\"ThreadID\":\"t1\",\"State\":\"completed\"}", "{\"ID\":\"r3\",\"ThreadID\":\"t1\",\"State\":\"completed\"}");
+    try st.upsertRunUsage("r1", "t1", "codex", "gpt-5.4", "2026-12-16", 100, 60, 40, 0, 0, 1000, 40.0, "{}");
+    _ = try st.emitEvent("RunStarted", "claude", "t1", "r2", 1, 3);
+    try st.upsertTimelineEntry("e1", "t1", "r1", 1, "{\"ID\":\"e1\",\"ThreadID\":\"t1\",\"RunID\":\"r1\",\"Seq\":1,\"Kind\":\"assistant\",\"Text\":\"from codex\"}");
+    try st.upsertTimelineEntry("e2", "t1", "r2", 2, "{\"ID\":\"e2\",\"ThreadID\":\"t1\",\"RunID\":\"r2\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"from claude\"}");
+    try st.upsertTimelineEntry("e3", "t1", "r3", 3, "{\"ID\":\"e3\",\"ThreadID\":\"t1\",\"RunID\":\"r3\",\"Seq\":3,\"Kind\":\"assistant\",\"Text\":\"from agy\"}");
+
+    // Also add a warm timeline_chunks row lacking `"Runtime"` for r1 to test read-time enrichment.
+    try sqlite.exec(st.db,
+        \\INSERT INTO timeline_chunks(thread_id,run_id,min_seq,max_seq,entry_count,codec,raw_bytes,payload)
+        \\VALUES('t1','r1',0,0,1,'raw',75,'{"ID":"w0","ThreadID":"t1","RunID":"r1","Seq":0,"Kind":"input","Text":"hi"}');
+    );
+
+    // Clear backfill marker and re-run migrations to simulate upgrading an existing database.
+    try sqlite.exec(st.db, "DELETE FROM schema_backfills WHERE name='run_and_timeline_runtime_v1';");
+    try migrations.migrate(st.db, a, null);
+
+    // Switch thread to opencode AFTER backfill — historical runs/entries must remain untouched!
+    try st.updateThreadJson("t1", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"opencode\"}");
+
+    const r1_json = (try st.getRunJsonAlloc("r1")).?;
+    defer a.free(r1_json);
+    const r2_json = (try st.getRunJsonAlloc("r2")).?;
+    defer a.free(r2_json);
+    const r3_json = (try st.getRunJsonAlloc("r3")).?;
+    defer a.free(r3_json);
+    try std.testing.expect(std.mem.indexOf(u8, r1_json, "\"Runtime\":\"codex\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1_json, "\"Model\":\"gpt-5.4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r2_json, "\"Runtime\":\"claude\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r3_json, "\"Runtime\":\"agy\"") != null);
+
+    const page = try st.queryThreadTimelinePageAlloc("t1", 0, 0, 20);
+    defer a.free(page.entries_json);
+    const parsed = try shared.protocol.parse([]const shared.protocol.Entry, a, page.entries_json);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 5), parsed.value.len);
+    // Warm chunk entry seq=0 enriched from r1 -> codex; synthesized fallback usage entry -> codex;
+    // hot rows e1/e2/e3 keep codex/claude/agy even after thread switched to opencode.
+    try std.testing.expectEqualStrings("w0", parsed.value[0].ID);
+    try std.testing.expectEqualStrings("codex", parsed.value[0].Runtime);
+    try std.testing.expectEqualStrings("usage", parsed.value[1].Kind);
+    try std.testing.expectEqualStrings("codex", parsed.value[1].Runtime);
+    try std.testing.expectEqualStrings("e1", parsed.value[2].ID);
+    try std.testing.expectEqualStrings("codex", parsed.value[2].Runtime);
+    try std.testing.expectEqualStrings("e2", parsed.value[3].ID);
+    try std.testing.expectEqualStrings("claude", parsed.value[3].Runtime);
+    try std.testing.expectEqualStrings("e3", parsed.value[4].ID);
+    try std.testing.expectEqualStrings("agy", parsed.value[4].Runtime);
 }

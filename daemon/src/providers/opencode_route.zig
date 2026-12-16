@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const catalog = @import("catalog.zig");
 const opencode_oauth = @import("opencode_oauth.zig");
+const providers_mod = @import("providers.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
@@ -223,7 +224,7 @@ fn deriveMultiUrls(ar: Allocator, base_url: []const u8) ![4][]const u8 {
 const Endpoint = struct { wire: Wire, url: []const u8 };
 
 fn resolveEndpoint(ar: Allocator, p: ObjectMap, m: ObjectMap) !?Endpoint {
-    const api = catalog.normalizeApi(getStr(p, "api"));
+    const api = if (catalog.isMagpieProvider(getStr(p, "id"), getStr(p, "api"))) catalog.Api.magpie else catalog.normalizeApi(getStr(p, "api"));
     const base = std.mem.trimEnd(u8, getStr(p, "base_url"), "/");
     switch (api) {
         .magpie => {
@@ -385,10 +386,70 @@ pub fn routeAlloc(
     const parsed = std.json.parseFromSliceLeaky(Value, ar, trim(settings_json), .{}) catch return null;
     if (parsed != .object) return null;
     const root_obj = if (parsed.object.get("settings")) |sv| (if (sv == .object) sv.object else parsed.object) else parsed.object;
-    const mp_v = root_obj.get("model_providers") orelse return null;
-    if (mp_v != .array) return null;
+    const mp_v = root_obj.get("model_providers");
 
-    const hit = (try findModel(ar, mp_v.array.items, model_query)) orelse return null;
+    const hit_opt: ?Hit = if (mp_v) |mv| (if (mv == .array) try findModel(ar, mv.array.items, model_query) else null) else null;
+    const hit = hit_opt orelse {
+        // Fallback: shared Codex OAuth bridge (ONLY Codex OAuth may be shared with other agents).
+        if (providers_mod.codexOAuthModelId(model_query)) |codex_mid| {
+            if (try providers_mod.codexOAuthProxyEndpointAlloc(a, data_dir, settings_json, child_env)) |ep| {
+                defer ep.deinit(a);
+                var settings_obj: ObjectMap = .empty;
+                try settings_obj.put(ar, "baseURL", .{ .string = ep.base_url });
+                try settings_obj.put(ar, "apiKey", .{ .string = ep.proxy_token });
+
+                var caps_obj: ObjectMap = .empty;
+                try caps_obj.put(ar, "tools", .{ .bool = true });
+                var in_modal = std.json.Array.init(ar);
+                try in_modal.append(.{ .string = "text" });
+                try in_modal.append(.{ .string = "image" });
+                try caps_obj.put(ar, "input", .{ .array = in_modal });
+                var out_modal = std.json.Array.init(ar);
+                try out_modal.append(.{ .string = "text" });
+                try caps_obj.put(ar, "output", .{ .array = out_modal });
+                var r_obj: ObjectMap = .empty;
+                try r_obj.put(ar, "supported", .{ .bool = true });
+                try caps_obj.put(ar, "reasoning", .{ .object = r_obj });
+
+                var model_obj: ObjectMap = .empty;
+                try model_obj.put(ar, "modelID", .{ .string = codex_mid });
+                try model_obj.put(ar, "name", .{ .string = codex_mid });
+                try model_obj.put(ar, "capabilities", .{ .object = caps_obj });
+                var lim_obj: ObjectMap = .empty;
+                try lim_obj.put(ar, "context", .{ .integer = 400_000 });
+                try lim_obj.put(ar, "output", .{ .integer = 32_768 });
+                try model_obj.put(ar, "limit", .{ .object = lim_obj });
+
+                var models_map: ObjectMap = .empty;
+                try models_map.put(ar, codex_mid, .{ .object = model_obj });
+                var prov_obj: ObjectMap = .empty;
+                try prov_obj.put(ar, "name", .{ .string = "OpenAI (Codex OAuth)" });
+                try prov_obj.put(ar, "package", .{ .string = packageForWire(.responses) });
+                try prov_obj.put(ar, "settings", .{ .object = settings_obj });
+                try prov_obj.put(ar, "models", .{ .object = models_map });
+                var providers_map: ObjectMap = .empty;
+                try providers_map.put(ar, "kephal-codex-oauth", .{ .object = prov_obj });
+                var top_obj: ObjectMap = .empty;
+                try top_obj.put(ar, "providers", .{ .object = providers_map });
+
+                const cfg_json = try std.json.Stringify.valueAlloc(a, Value{ .object = top_obj }, .{});
+                errdefer a.free(cfg_json);
+                const out_pid = try a.dupe(u8, "kephal-codex-oauth");
+                errdefer a.free(out_pid);
+                const out_mid = try a.dupe(u8, codex_mid);
+                errdefer a.free(out_mid);
+                const out_var = if (explicit_variant) |v| try a.dupe(u8, v) else null;
+                return .{
+                    .config_content = cfg_json,
+                    .provider_id = out_pid,
+                    .model_id = out_mid,
+                    .variant = out_var,
+                    .fingerprint = std.hash.Wyhash.hash(0x0c0de0a7, cfg_json),
+                };
+            }
+        }
+        return null;
+    };
     const ep = (try resolveEndpoint(ar, hit.p, hit.m)) orelse return null;
     const final_url = try openCodeBaseUrlForWire(ar, ep.wire, ep.url);
     if (final_url.len == 0) return null;
@@ -412,7 +473,6 @@ pub fn routeAlloc(
     const model_name = if (getStr(hit.m, "name").len > 0) getStr(hit.m, "name") else upstream_mid;
 
     // Resolve credential (OAuth for OpenCode Go, Magpie token, or static/$ENV API key).
-    const api = catalog.normalizeApi(getStr(hit.p, "api"));
     const base_url = getStr(hit.p, "base_url");
     const is_oauth = catalog.isOAuthMode(getStr(hit.p, "auth_mode"));
     var resolved_key: []const u8 = "";
@@ -430,7 +490,7 @@ pub fn routeAlloc(
     if (resolved_key.len == 0) {
         resolved_key = try resolveKeyRef(ar, getStr(hit.p, "api_key"), env_ptr);
     }
-    if (api == .magpie) {
+    if (catalog.isMagpieProvider(getStr(hit.p, "id"), getStr(hit.p, "api"))) {
         const k = trim(resolved_key);
         resolved_key = if (k.len > 0 and !std.ascii.eqlIgnoreCase(k, "magpie")) k else "magpie-opencode";
     }

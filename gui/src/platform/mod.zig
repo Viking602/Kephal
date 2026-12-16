@@ -412,6 +412,10 @@ pub fn setNotificationHandlers(window: ?*Window, ctx: ?*anyopaque, on_outcome: ?
     }
 }
 
+pub fn registerNotificationIcon(rgba: []const u8, width: u32, height: u32) void {
+    if (builtin.os.tag == .windows) impl.registerNotificationIcon(rgba, width, height);
+}
+
 pub fn notifyAsync(a: std.mem.Allocator, spec: NotifySpec, tag: u64) void {
     switch (builtin.os.tag) {
         .windows, .macos, .linux => impl.notifyAsync(a, spec, tag),

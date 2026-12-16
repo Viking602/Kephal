@@ -870,6 +870,7 @@ const LiveSink = struct {
         rb.fieldString(self.a, &f, "ID", eid) catch return;
         rb.fieldString(self.a, &f, "ThreadID", self.thread_id) catch return;
         rb.fieldString(self.a, &f, "RunID", self.run_id) catch return;
+        if (self.runtime_id.len > 0) rb.fieldString(self.a, &f, "Runtime", self.runtime_id) catch return;
         rb.fieldInt(self.a, &f, "Seq", seq) catch return;
         rb.fieldString(self.a, &f, "Kind", kind) catch return;
         if (title.len > 0) rb.fieldString(self.a, &f, "Title", title) catch return;
@@ -1188,7 +1189,7 @@ fn runCodexLive(
     sink: *LiveSink,
     lock_guard: *thread_lock.TurnLockGuard,
 ) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
 
     const settings_snap = try daemon.snapshotSettingsJsonAlloc();
@@ -2520,7 +2521,7 @@ pub fn buildSessionHandoffPromptAlloc(
 
 /// Drive a live AGY ACP (`agy acp`) turn via standalone fallback ACP JSON-RPC 2.0 handshake.
 fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode });
     defer a.free(pool_key);
@@ -3125,7 +3126,7 @@ fn opencodeHttpReq(
 
 /// Drive a live OpenCode turn natively over `opencode serve` (HTTP/1.1 + SSE app-server).
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     const settings_snap = try daemon.snapshotSettingsJsonAlloc();
     defer daemon.allocator.free(settings_snap);
@@ -3600,9 +3601,7 @@ pub fn runOpenCodeEphemeral(
     timeout_ms: i64,
     sink: core.TurnSink,
 ) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var env = try buildChildEnv(a);
     defer env.deinit();
@@ -3990,9 +3989,18 @@ fn promptRuntimeCardAlloc(
 
 /// Drive a live Claude Code (`claude -p --input-format stream-json --output-format stream-json`) turn.
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
-    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.model, spec.effort, spec.permission_mode });
+    const settings_snap = daemon.snapshotSettingsJsonAlloc() catch try a.dupe(u8, "{}");
+    defer a.free(settings_snap);
+    var probe_env = try buildChildEnv(a);
+    defer probe_env.deinit();
+    const claude_route = try providers.claudeRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, &probe_env);
+    defer if (claude_route) |r| r.deinit(a);
+    const route_fp: u64 = if (claude_route) |r| r.fingerprint else 0;
+    const eff_model: []const u8 = if (claude_route) |r| r.upstream_model else spec.model;
+
+    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
@@ -4002,6 +4010,10 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         var env = try buildChildEnv(a);
         defer env.deinit();
         warm_pool.applyFastStartupEnv(&env);
+        if (claude_route) |r| {
+            for (r.strip_env) |k| _ = env.swapRemove(k);
+            for (r.env_vars) |ev| try env.put(ev.key, ev.value);
+        }
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(a);
@@ -4017,7 +4029,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             try argv.appendSlice(a, &.{ "--permission-mode", "plan" });
         }
         if (spec.provider_id.len > 0) try argv.appendSlice(a, &.{ "--resume", spec.provider_id });
-        if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
+        if (eff_model.len > 0) try argv.appendSlice(a, &.{ "--model", eff_model });
         if (spec.effort.len > 0) try argv.appendSlice(a, &.{ "--effort", spec.effort });
         var claude_mcp_cfg: ?[]u8 = null;
         defer if (claude_mcp_cfg) |cfg| a.free(cfg);
@@ -4273,10 +4285,19 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
 }
 
 fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
     const thinking = mapEffortToPiThinking(spec.effort);
 
-    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.model, thinking });
+    const settings_snap = daemon.snapshotSettingsJsonAlloc() catch try a.dupe(u8, "{}");
+    defer a.free(settings_snap);
+    var probe_env = try buildChildEnv(a);
+    defer probe_env.deinit();
+    const pi_route = try providers.piRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, &probe_env);
+    defer if (pi_route) |r| r.deinit(a);
+    const route_fp: u64 = if (pi_route) |r| r.fingerprint else 0;
+    const eff_model: []const u8 = if (pi_route) |r| r.upstream_model else spec.model;
+
+    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, thinking, route_fp });
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -4292,6 +4313,9 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         warm_pool.applyFastStartupEnv(&env);
         try env.put("PYTHONUTF8", "1");
         try env.put("PYTHONIOENCODING", "utf-8");
+        if (pi_route) |r| {
+            try env.put("PI_CODING_AGENT_DIR", r.agent_dir);
+        }
 
         const launch = try warm_pool.resolvePiDirectLaunchAlloc(a, io, exe, &env);
         defer launch.deinit(a);
@@ -4303,7 +4327,8 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         // Isolate from unmanaged host ~/.pi/agent extensions (which can fail startup when expired/broken),
         // matching Go `pi_materializer.go` clean startup flags while still using Pi's auth.json OAuth logins.
         try argv.appendSlice(a, &.{ "--mode", "rpc", "--no-extensions", "--no-themes", "--no-prompt-templates", "--no-approve" });
-        if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
+        if (pi_route) |r| try argv.appendSlice(a, &.{ "--provider", r.provider_id });
+        if (eff_model.len > 0) try argv.appendSlice(a, &.{ "--model", eff_model });
         if (thinking.len > 0) try argv.appendSlice(a, &.{ "--thinking", thinking });
         if (spec.provider_id.len > 0) {
             const usable = if (looksLikeFilePath(spec.provider_id))
@@ -4739,6 +4764,8 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             rrb.fieldString(a, &rf, "ID", spec.run_id) catch return;
             rrb.fieldString(a, &rf, "ThreadID", spec.thread_id) catch return;
             rrb.fieldString(a, &rf, "Kind", "agent") catch return;
+            rrb.fieldString(a, &rf, "Runtime", rt) catch return;
+            if (spec.model.len > 0) rrb.fieldString(a, &rf, "Model", spec.model) catch return;
             rrb.fieldString(a, &rf, "Input", spec.prompt) catch return;
             rrb.fieldString(a, &rf, "ProviderID", if (persist_bound_session) sink.outcome.bound_session_id else spec.provider_id) catch return;
             rrb.fieldString(a, &rf, "WriterID", spec.writer_id) catch return;
@@ -4770,7 +4797,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 ) catch {};
             }
             if (persist_bound_session) {
-                daemon.updateThreadProviderIdLocked(spec.thread_id, sink.outcome.bound_session_id, finished_at);
+                daemon.updateThreadProviderIdLocked(spec.thread_id, rt, sink.outcome.bound_session_id, finished_at);
             }
             const ev_seq = daemon.store.emitEvent("RunFinished", rt, spec.thread_id, spec.run_id, @as(i64, @intCast(spec.epoch)), null) catch 0;
             daemon.event_cv.broadcast(io);
@@ -4797,9 +4824,7 @@ pub fn executeSubprocessTurn(
     thread_id: []const u8,
     run_id: []const u8,
 ) !ExecutionOutcome {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var child = try std.process.spawn(io, .{
         .argv = argv,

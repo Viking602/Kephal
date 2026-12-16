@@ -386,4 +386,103 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
     try addColumnIfMissing(db, a, "dag_node_states", "attention_json", "TEXT NOT NULL DEFAULT ''");
     try sqlite.exec(db, sql_011);
     try sqlite.exec(db, sql_012);
+    try backfillHistoricalRuntimes(db);
+}
+
+/// One-time idempotent backfill stamping persisted `Runtime` (and `Model` when available)
+/// onto existing `runs` and hot `timeline` entries from `run_usage`, `events.source`, and
+/// finally the thread's recorded `Runtime` for older unattributed terminal runs, so switching
+/// agents in a session never retroactively alters historical turns.
+fn backfillHistoricalRuntimes(db: *sqlite.Db) !void {
+    try sqlite.exec(db,
+        \\CREATE TABLE IF NOT EXISTS schema_backfills (
+        \\    name TEXT PRIMARY KEY
+        \\);
+    );
+    if (try queryInt(db, "SELECT COUNT(*) FROM schema_backfills WHERE name='run_and_timeline_runtime_v1'") > 0) return;
+
+    try sqlite.exec(db, "BEGIN IMMEDIATE;");
+    errdefer sqlite.exec(db, "ROLLBACK;") catch {};
+    try sqlite.exec(db,
+        \\CREATE TEMP TABLE _rt_backfill (
+        \\    run_id TEXT PRIMARY KEY,
+        \\    runtime TEXT NOT NULL,
+        \\    model TEXT NOT NULL DEFAULT ''
+        \\);
+        \\INSERT OR IGNORE INTO _rt_backfill(run_id, runtime, model)
+        \\SELECT run_id, lower(trim(runtime)), COALESCE(model, '')
+        \\FROM run_usage
+        \\WHERE run_id != '' AND trim(runtime) != '';
+        \\INSERT OR IGNORE INTO _rt_backfill(run_id, runtime, model)
+        \\SELECT run_id, lower(trim(source)), ''
+        \\FROM events
+        \\WHERE run_id != ''
+        \\  AND lower(trim(source)) IN ('codex', 'agy', 'claude', 'dim', 'pi', 'opencode')
+        \\GROUP BY run_id;
+        \\INSERT OR IGNORE INTO _rt_backfill(run_id, runtime, model)
+        \\SELECT r.id,
+        \\       lower(trim(COALESCE(json_extract(CAST(r.data AS TEXT), '$.Runtime'), ''))),
+        \\       COALESCE(json_extract(CAST(r.data AS TEXT), '$.Model'), '')
+        \\FROM runs r
+        \\WHERE json_valid(CAST(r.data AS TEXT))
+        \\  AND json_type(CAST(r.data AS TEXT)) = 'object'
+        \\  AND trim(COALESCE(json_extract(CAST(r.data AS TEXT), '$.Runtime'), '')) != '';
+        \\INSERT OR IGNORE INTO _rt_backfill(run_id, runtime, model)
+        \\SELECT r.id,
+        \\       lower(trim(COALESCE(json_extract(CAST(t.data AS TEXT), '$.Runtime'), ''))),
+        \\       ''
+        \\FROM runs r
+        \\JOIN threads t ON t.id = r.thread_id
+        \\WHERE r.state != 'queued'
+        \\  AND json_valid(CAST(t.data AS TEXT))
+        \\  AND json_type(CAST(t.data AS TEXT)) = 'object'
+        \\  AND lower(trim(COALESCE(json_extract(CAST(t.data AS TEXT), '$.Runtime'), ''))) IN ('codex', 'agy', 'claude', 'dim', 'pi', 'opencode');
+        \\UPDATE runs
+        \\SET data = CAST(
+        \\      CASE
+        \\        WHEN COALESCE(json_extract(CAST(data AS TEXT), '$.Model'), '') = ''
+        \\             AND (SELECT b.model FROM _rt_backfill b WHERE b.run_id = runs.id) != ''
+        \\        THEN json_set(CAST(data AS TEXT), '$.Runtime', (SELECT b.runtime FROM _rt_backfill b WHERE b.run_id = runs.id), '$.Model', (SELECT b.model FROM _rt_backfill b WHERE b.run_id = runs.id))
+        \\        ELSE json_set(CAST(data AS TEXT), '$.Runtime', (SELECT b.runtime FROM _rt_backfill b WHERE b.run_id = runs.id))
+        \\      END AS BLOB
+        \\    ),
+        \\    summary_json = CAST(
+        \\      CASE
+        \\        WHEN state = 'queued' THEN
+        \\          json_set(CAST(data AS TEXT), '$.Runtime', (SELECT b.runtime FROM _rt_backfill b WHERE b.run_id = runs.id))
+        \\        ELSE
+        \\          json_remove(
+        \\            CASE
+        \\              WHEN COALESCE(json_extract(CAST(data AS TEXT), '$.Model'), '') = ''
+        \\                   AND (SELECT b.model FROM _rt_backfill b WHERE b.run_id = runs.id) != ''
+        \\              THEN json_set(CAST(data AS TEXT), '$.Runtime', (SELECT b.runtime FROM _rt_backfill b WHERE b.run_id = runs.id), '$.Model', (SELECT b.model FROM _rt_backfill b WHERE b.run_id = runs.id))
+        \\              ELSE json_set(CAST(data AS TEXT), '$.Runtime', (SELECT b.runtime FROM _rt_backfill b WHERE b.run_id = runs.id))
+        \\            END,
+        \\            '$.Input'
+        \\          )
+        \\      END AS BLOB
+        \\    )
+        \\WHERE json_valid(CAST(data AS TEXT))
+        \\  AND json_type(CAST(data AS TEXT)) = 'object'
+        \\  AND COALESCE(json_extract(CAST(data AS TEXT), '$.Runtime'), '') = ''
+        \\  AND EXISTS (SELECT 1 FROM _rt_backfill b WHERE b.run_id = runs.id);
+        \\UPDATE timeline
+        \\SET data = CAST(
+        \\      json_set(
+        \\        CAST(data AS TEXT),
+        \\        '$.Runtime',
+        \\        (SELECT b.runtime FROM _rt_backfill b WHERE b.run_id = COALESCE(NULLIF(timeline.run_id, ''), json_extract(CAST(timeline.data AS TEXT), '$.RunID')))
+        \\      ) AS BLOB
+        \\    )
+        \\WHERE json_valid(CAST(data AS TEXT))
+        \\  AND json_type(CAST(data AS TEXT)) = 'object'
+        \\  AND COALESCE(json_extract(CAST(data AS TEXT), '$.Runtime'), '') = ''
+        \\  AND EXISTS (
+        \\    SELECT 1 FROM _rt_backfill b
+        \\    WHERE b.run_id = COALESCE(NULLIF(timeline.run_id, ''), json_extract(CAST(timeline.data AS TEXT), '$.RunID'))
+        \\  );
+        \\DROP TABLE _rt_backfill;
+        \\INSERT OR REPLACE INTO schema_backfills(name) VALUES ('run_and_timeline_runtime_v1');
+    );
+    try sqlite.exec(db, "COMMIT;");
 }

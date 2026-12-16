@@ -64,11 +64,7 @@ pub const Timeouts = struct {
 /// reset credit, then read the new usage. A retry with the same idempotency key is safe,
 /// also after a timeout that may have happened after the redemption.
 pub fn resetAlloc(a: Allocator, cli_path: []const u8, env: *const std.process.Environ.Map, p: Params, limits: Timeouts) !Result {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
