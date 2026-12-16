@@ -517,7 +517,22 @@ test "Windows upgrade detects a main-branch install, rolls back busy files, regi
     try checkBusyUpgrade(&setup, old);
     try t.expectEqualStrings("new version", try cwd.readFileAlloc(io, old, a, .limited(1024)));
     try t.expectEqualStrings("MZ-Test", try cwd.readFileAlloc(io, uninstall, a, .limited(1024)));
-    for ([_][]const u8{ desktop, programs }) |path| try t.expect(try sys.attributes(a, try join(a, &.{ path, sys.app ++ ".lnk" })) != null);
+    for ([_][]const u8{ desktop, programs }) |path| {
+        const lnk = try join(a, &.{ path, sys.app ++ ".lnk" });
+        try t.expect(try sys.attributes(a, lnk) != null);
+        const got_aumid = (try sys.readShortcutAumidAlloc(a, lnk)).?;
+        try t.expectEqualStrings(sys.aumid, got_aumid);
+    }
+    {
+        var disp_buf: [128]u16 = undefined;
+        var disp_size: u32 = @sizeOf(@TypeOf(disp_buf));
+        try t.expectEqual(@as(c_long, 0), w.RegGetValueW(sandbox, sys.aumid_key_path, wide("DisplayName"), w.RRF_RT_REG_SZ, null, &disp_buf, &disp_size));
+        try t.expectEqualStrings(sys.app, try std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&disp_buf, 0)));
+        var show_settings: u32 = 0;
+        var show_size: u32 = @sizeOf(u32);
+        try t.expectEqual(@as(c_long, 0), w.RegGetValueW(sandbox, sys.aumid_key_path, wide("ShowInSettings"), w.RRF_RT_REG_DWORD, null, &show_settings, &show_size));
+        try t.expectEqual(@as(u32, 1), show_settings);
+    }
     try cwd.deleteFile(io, try join(a, &.{ src, "obsolete.dll" }));
     _ = try @import("main.zig").pack(t.allocator, io, stub, src, exe);
     try execute(&setup);
@@ -526,6 +541,11 @@ test "Windows upgrade detects a main-branch install, rolls back busy files, regi
     try files.removeStub(a, io, dir, exe);
     try t.expect(try sys.attributes(a, old) == null);
     try t.expect(try shell.location(a) == null);
+    {
+        var probe_buf: [32]u16 = undefined;
+        var probe_size: u32 = @sizeOf(@TypeOf(probe_buf));
+        try t.expect(w.RegGetValueW(sandbox, sys.aumid_key_path, wide("DisplayName"), w.RRF_RT_REG_SZ, null, &probe_buf, &probe_size) != 0);
+    }
     try t.expectEqualStrings("keep me", try cwd.readFileAlloc(io, user, a, .limited(1024)));
     for ([_][]const u8{ desktop, programs }) |path| try t.expect(try sys.attributes(a, try join(a, &.{ path, sys.app ++ ".lnk" })) == null);
 

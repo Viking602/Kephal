@@ -147,6 +147,7 @@ pub const Desktop = struct {
     new_service_tier: Str = "",
     new_orchestrator: ?app.protocol.OrchestratorConfig = null,
     last_app_icon_key: ?u32 = null,
+    last_notify_icon_key: ?u32 = null,
     pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.vk.Renderer) !Desktop {
         var prefs = if (config.persist)
             (app.prefs.load(a, io, config.dir) catch try app.protocol.parse(app.prefs.Prefs, a, "{}"))
@@ -1017,6 +1018,24 @@ pub const Desktop = struct {
             ) catch return;
             defer d.a.free(rgba);
             if (windows) wnd.setWindowIcon(rgba, icon_size, small) else wnd.setAppIcon(rgba, icon_size, icon_size);
+        }
+        if (windows and !wnd.smoke) {
+            const notify_key = (@as(u32, @backingInt(pal.preset)) << 1) | @intFromBool(pal.dark);
+            if (d.last_notify_icon_key != notify_key) {
+                if (rich.kephal_brand.rasterizeAppIcon(
+                    d.a,
+                    256,
+                    colorToRgb(brandAccent(pal)),
+                    colorToRgb(pal.canvas),
+                    colorToRgb(pal.bg2),
+                    pal.dark,
+                    false,
+                )) |rgba| {
+                    defer d.a.free(rgba);
+                    platform.registerNotificationIcon(rgba, 256, 256);
+                    d.last_notify_icon_key = notify_key;
+                } else |_| {}
+            }
         }
         d.last_app_icon_key = key;
     }

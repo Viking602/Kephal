@@ -162,7 +162,34 @@ try {
         [IO.File]::WriteAllText((Join-Path $bundleDir 'engine.json'), $engineMeta, [Text.UTF8Encoding]::new($false))
     }
 
-    # 4. Copy docs & license
+    # 4. Copy docs, license & 256x256 PNG notification icon extracted from kephal.ico
+    $icoPath = Join-Path $PSScriptRoot 'kephal.ico'
+    if (Test-Path -LiteralPath $icoPath) {
+        $icoBytes = [IO.File]::ReadAllBytes($icoPath)
+        if ($icoBytes.Length -ge 6) {
+            $imgCount = [BitConverter]::ToUInt16($icoBytes, 4)
+            $bestPng = $null
+            $bestDim = 0
+            for ($idx = 0; $idx -lt $imgCount; $idx++) {
+                $entryOff = 6 + $idx * 16
+                if ($entryOff + 16 -gt $icoBytes.Length) { break }
+                $dimW = [int]$icoBytes[$entryOff]; if ($dimW -eq 0) { $dimW = 256 }
+                $imgLen = [int][BitConverter]::ToUInt32($icoBytes, $entryOff + 8)
+                $imgPos = [int][BitConverter]::ToUInt32($icoBytes, $entryOff + 12)
+                if ($imgLen -ge 8 -and ($imgPos + $imgLen) -le $icoBytes.Length -and
+                    $icoBytes[$imgPos] -eq 0x89 -and $icoBytes[$imgPos + 1] -eq 0x50 -and
+                    $icoBytes[$imgPos + 2] -eq 0x4E -and $icoBytes[$imgPos + 3] -eq 0x47 -and
+                    $dimW -ge $bestDim) {
+                    $bestDim = $dimW
+                    $bestPng = New-Object byte[] $imgLen
+                    [Array]::Copy($icoBytes, $imgPos, $bestPng, 0, $imgLen)
+                }
+            }
+            if ($bestPng) {
+                [IO.File]::WriteAllBytes((Join-Path $stage 'kephal-notify.png'), $bestPng)
+            }
+        }
+    }
     Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination $stage -Force
     Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination $stage -Force
     $docs = Join-Path $stage 'docs'

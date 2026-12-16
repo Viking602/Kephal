@@ -83,6 +83,16 @@ fn devChannel(exe: []const u8) bool {
     return false;
 }
 
+fn setWindowsProcessAumid(self_exe: []const u8) void {
+    if (comptime builtin.os.tag != .windows) return;
+    const api = struct {
+        extern "shell32" fn SetCurrentProcessExplicitAppUserModelID(app_id: [*:0]const u16) callconv(.winapi) i32;
+    };
+    const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+    const aumid = if (devChannel(self_exe)) wide("dev.kephal.desktop.dev") else wide("dev.kephal.desktop");
+    _ = api.SetCurrentProcessExplicitAppUserModelID(aumid);
+}
+
 fn findSiblingGuiAlloc(a: std.mem.Allocator, self_exe: []const u8) ![]u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
     if (std.c.getenv("KEPHAL_GUI_EXE")) |v| {
@@ -248,6 +258,7 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(data_dir);
 
     if (std.mem.eql(u8, cmd, "gui")) {
+        setWindowsProcessAumid(self_exe);
         if (mode_opt) |m| if (!isGuiMode(m)) {
             std.Io.File.stderr().writeStreamingAll(std.Io.Threaded.global_single_threaded.io(), gui_mode_usage) catch {};
             std.process.exit(2);
@@ -259,6 +270,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "daemon")) {
+        setWindowsProcessAumid(self_exe);
         // A release build has no segfault handler by default, so a crash left no
         // line in daemon.log. Print the signal and the stack trace to stderr.
         if (std.debug.have_segfault_handling_support) std.debug.attachSegfaultHandler();
