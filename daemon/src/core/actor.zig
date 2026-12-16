@@ -3751,7 +3751,10 @@ pub const Daemon = struct {
         }
 
         if (std.mem.eql(u8, method, "settings.save")) {
-            const raw_settings = if (params_json.len > 0) params_json else "{}";
+            const raw_in = if (params_json.len > 0) params_json else "{}";
+            const sanitized_opt = providers_mod.sanitizeModelProvidersSettingsAlloc(a, raw_in) catch null;
+            defer if (sanitized_opt) |s| a.free(s);
+            const raw_settings = sanitized_opt orelse raw_in;
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
             var f = true;

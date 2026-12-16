@@ -2111,7 +2111,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     // 4b. UNIFIED Model + Effort Compound Capsule (h=26, r=13) on right, immediately left of Send/Stop.
     const has_orch = isOrchestratorAvailable(f, selected, current);
-    const has_effort = !has_orch and current != null and current.?.levels.len >= 2;
+    const has_effort = !has_orch and current != null and selected.runtime.len > 0;
     const orch_label: []const u8 = if (has_orch) blk: {
         const cfg = activeOrchestrator(f, try orchestratorRoles(f, current));
         break :blk try std.fmt.allocPrint(c.temp(), "{s}/{s}", .{ shortOrchToken(cfg.planner_model), shortOrchToken(cfg.executor_model) });

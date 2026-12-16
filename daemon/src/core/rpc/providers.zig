@@ -107,7 +107,7 @@ fn testConnection(ctx: *const rpc.Ctx) ![]u8 {
     const ar = arena.allocator();
     const p = try parseLeaky(ctx, ar, TestParams);
     const started = nowMs();
-    const result: catalog.TestResult = if (catalog.normalizeApi(p.api) == .magpie)
+    const result: catalog.TestResult = if (catalog.isMagpieProvider(p.provider_id, p.api))
         magpie.testResult(magpie.probe(ar, p.base_url, "custom", false, p.api_key, p.headers, 12_000))
     else
         catalog.testResultFromFetch(fetchWithAuth(ar, ctx.daemon, .{

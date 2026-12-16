@@ -7,6 +7,9 @@ const core = @import("core");
 const icons = @import("rich").icons;
 const w = ui.widgets;
 pub const protocol = app.protocol;
+pub const model_name = app.model_name;
+pub const model_studio = @import("model_studio.zig");
+pub const model_picker = @import("model_picker.zig");
 pub const Language = app.i18n.Language;
 pub const Theme = ui.theme.Preset;
 pub const Str = []const u8;
@@ -253,6 +256,7 @@ pub const SettingsAction = union(enum) {
     set_notifications: NotificationConfig,
     test_notification,
     refresh_runtimes,
+    refresh_models,
     open_releases,
     open_url: Str,
     copy_text: Str,
@@ -547,7 +551,7 @@ pub const SettingsState = struct {
     model_scroll: Scroll = .{},
     font_picker_open: ?u64 = null,
     font_picker_scroll: Scroll = .{},
-    settings_model_scroll: Scroll = .{},
+    model_picker: model_picker.PickerState,
     reduce_transparency_override: ?bool = null,
     system_reduce_transparency: bool = false,
     capability_filter: usize = 0,
@@ -663,9 +667,13 @@ pub const SettingsState = struct {
     editors: std.AutoHashMapUnmanaged(u64, *BoundEditor) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) SettingsState {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .model_picker = model_picker.PickerState.init(allocator),
+        };
     }
     pub fn deinit(s: *SettingsState) void {
+        s.model_picker.deinit();
         if (s.release_document) |*doc| doc.deinit();
         var it = s.editors.valueIterator();
         while (it.next()) |entry| {
@@ -869,3 +877,8 @@ pub const Frame = struct {
 pub const paintSettingsModal = @import("settings_modal.zig").paintSettingsModal;
 pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
+
+test {
+    _ = model_studio;
+    _ = model_picker;
+}

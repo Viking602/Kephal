@@ -443,6 +443,7 @@ pub fn columnWidth(tab: m.SettingsTab, pane_w: f32) f32 {
     const limit: f32 = switch (tab) {
         .usage => 1280,
         .agents, .extensions => 1080,
+        .model_providers => 1060,
         else => 980,
     };
     return std.math.clamp(pane_w - 2 * pad, 0, limit);
@@ -584,7 +585,7 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
                         const add_r = rect(actions.right() - add_w, actions.y, add_w, 28);
                         const ref_r = rect(add_r.x - ref_w - 8, actions.y, ref_w, 28);
                         if (ref_r.x >= actions.x and try layout.glassButton(c, m.id("provider.header.refresh"), ref_r, ref_lbl, .refresh, true)) {
-                            try f.emit(.refresh_runtimes);
+                            try f.emit(.refresh_models);
                         }
                         if (try layout.accentButton(c, m.id("provider.header.add"), add_r, add_lbl, .plus, true)) {
                             const saved = s.data.settings.model_providers orelse &.{};
@@ -611,13 +612,13 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
             }
         }
     }
-    pane.y += 16;
+    pane.y += if (s.tab == .model_providers and s.new_provider != null) @as(f32, 22) else 16;
     switch (s.tab) {
         .appearance, .agents, .shortcuts, .data_storage, .usage, .about => try general.paint(&pane),
         else => try advanced.paint(&pane),
     }
     try pane.endSection();
-    if (s.tab != .model_providers or pane.body.w < 620) pane.y += 16;
+    if (s.tab != .model_providers or s.new_provider != null or pane.body.w < 620) pane.y += if (s.tab == .model_providers and s.new_provider != null) @as(f32, 28) else 16;
     if (reveal_p < 0.999) {
         const dy = if (reveal_dir == 0) @as(f32, 0) else (1 - reveal_p) * 8 * reveal_dir * c.scale;
         const op = if (reveal_dir == 0) reveal_p else 0.65 + 0.35 * reveal_p;

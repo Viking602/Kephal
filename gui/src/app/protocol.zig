@@ -574,6 +574,7 @@ pub const ProviderConfig = struct {
     api: String = "",
     base_url: String = "",
     protocol_urls: ?Map(String) = null,
+    auth_mode: String = "",
     api_key: String = "",
     headers: ?Map(String) = null,
     /// Codex image tool output handling for Responses gateways: "" (auto), "user_message" or "native".
@@ -954,8 +955,10 @@ pub const ProviderQuotaInfo = struct {
 };
 
 pub const FetchProviderModelsParams = struct {
+    provider_id: String = "",
     api: String = "",
     base_url: String = "",
+    auth_mode: String = "",
     api_key: String = "",
     headers: ?Map(String) = null,
 };
@@ -968,8 +971,10 @@ pub const FetchProviderModelsResult = struct {
 };
 
 pub const TestProviderConnectionParams = struct {
+    provider_id: String = "",
     api: String = "",
     base_url: String = "",
+    auth_mode: String = "",
     api_key: String = "",
     headers: ?Map(String) = null,
     test_model: String = "",

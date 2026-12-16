@@ -581,13 +581,15 @@ fn renderQuickConfig(
     const s = &f.s.compose.picker;
     const width = @min(base_w, @max(0, c.viewport.w - 8));
     var chips: std.ArrayList(AgentChip) = .empty;
-    var provider = models.runtimeName(opener.choice.runtime);
+    var provider = if (opener.choice.provider.len > 0) models.providerDisplayName(f, opener.choice.provider) else models.runtimeName(opener.choice.runtime);
     var row = opener;
     for (s.catalog.?.groups.items) |g| for (g.rows.items) |candidate| {
         if (!opener.sameDeployment(candidate)) continue;
         const mkey = composer.modelKey(candidate.choice);
         if (s.config_model == mkey) row = candidate;
-        if (composer.modelKey(opener.choice) == mkey) provider = g.name;
+        if (composer.modelKey(opener.choice) == mkey) {
+            provider = if (opener.choice.provider.len > 0) models.providerDisplayName(f, opener.choice.provider) else g.name;
+        }
         for (chips.items) |chip| {
             if (b.same(chip.row.choice.runtime, candidate.choice.runtime)) break;
         } else try chips.append(c.temp(), .{ .row = if (b.same(opener.choice.runtime, candidate.choice.runtime)) opener else candidate, .bounds = .{} });
@@ -747,6 +749,12 @@ fn countEligibleAgents(f: *b.Frame, row: models.Row) usize {
     return @max(@as(usize, 1), seen.items.len);
 }
 
+fn rowEffortText(f: *b.Frame, row: models.Row, model_only: bool) !Str {
+    if (row.orchestrator != null) return f.s.tr("Dual", "双模");
+    if (model_only) return "";
+    return models.effortLabel(f.s, try composer.rowEffort(f, row));
+}
+
 fn rowSubtitle(f: *b.Frame, row: models.Row, group_name: Str, show_provider: bool) !Str {
     if (row.orchestrator != null) {
         const tag = f.s.tr("Planner · Executor", "规划 · 执行");
@@ -859,12 +867,7 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
             const concrete_efforts = countConcreteEfforts(row);
             const eligible_agents = countEligibleAgents(f, row);
             const can_config = !read_only and ((!s.picker.model_only and (concrete_efforts > 1 or is_orch)) or eligible_agents > 1);
-            const effort_text: Str = if (is_orch)
-                f.s.tr("Dual", "双模")
-            else if (s.picker.model_only or concrete_efforts <= 1)
-                ""
-            else
-                models.effortLabel(f.s, try composer.rowEffort(f, row));
+            const effort_text = try rowEffortText(f, row, s.picker.model_only);
             const subtitle = try rowSubtitle(f, row, item.group_name, item.show_provider);
             const painted = try w.modelRow(c, key, row_r.inset(.{ .bottom = 2 }), .{
                 .title = row.label,
@@ -922,17 +925,30 @@ fn connectedGroup(f: *const b.Frame, group: models.Group) bool {
         if (f.store.settings) |settings| for (settings.value.settings.model_providers orelse &.{}) |provider| {
             if (provider.enabled and b.same(group.provider_id, provider.id)) return true;
         };
+    } else if (b.same(group.provider_id, "opencode") and models.opencodeInstalled(f)) {
+        if (f.store.settings) |settings| for (settings.value.settings.model_providers orelse &.{}) |provider| {
+            if (provider.enabled and models.isOpenCodeGoProvider(provider)) return true;
+        };
     }
     for (f.s.runtimes) |runtime| {
-        if (!group.custom and !b.same(models.runtimeID(runtime), group.provider_id)) continue;
+        const rid = models.runtimeID(runtime);
+        if (!group.custom and !b.same(rid, group.provider_id)) continue;
+        const is_opencode = b.same(rid, "opencode");
+        if (!group.custom and is_opencode and !runtime.Available) continue;
         // Older discovery records provide a catalog without account metadata.
-        if (!group.custom and runtime.Account != null and (!runtime.Available or !officialAccount(models.runtimeID(runtime), runtime.Account.?))) continue;
+        // OpenCode exposes built-in free models whenever its CLI is installed, even without CLI OAuth login.
+        if (!group.custom and !is_opencode and runtime.Account != null and (!runtime.Available or !officialAccount(rid, runtime.Account.?))) continue;
         for (runtime.Models orelse &.{}) |model| {
             if (model.id.len == 0) continue;
             if (if (group.custom) b.same(group.provider_id, model.custom_provider_id) else model.custom_provider_id.len == 0) return true;
         }
     }
     return false;
+}
+
+fn dedupeKey(a: std.mem.Allocator, provider: Str, model_id: Str) !Str {
+    if (provider.len == 0) return model_id;
+    return std.fmt.allocPrint(a, "{s}\x00{s}", .{ provider, model_id });
 }
 
 fn emptyProviderAction(f: *b.Frame, key: u64, r: b.R, text: []const u8, open: bool) !bool {
@@ -1017,23 +1033,26 @@ fn content(c: *b.C, r: b.R) !void {
             if (read_only and !b.same(row.choice.runtime, active_sel.runtime)) continue;
             if (recent and !row.matches(active_sel) and std.mem.indexOfScalar(u64, p.recent[0..p.recent_len], key) == null) continue;
             if (fav and !s.favorites.contains(key)) continue;
+            const row_provider_name = if (row.choice.provider.len > 0) models.providerDisplayName(f, row.choice.provider) else g.name;
             var matches_id = std.ascii.eqlIgnoreCase(row.choice.model, query) or (row.resolved.len > 0 and std.ascii.eqlIgnoreCase(row.resolved, query));
-            var matches_text = by_provider or b.contains(row.label, query) or b.contains(row.choice.model, query) or b.contains(row.resolved, query) or b.contains(row.choice.runtime, query);
+            var matches_text = by_provider or b.contains(row.label, query) or b.contains(row.choice.model, query) or b.contains(row.resolved, query) or b.contains(row.choice.runtime, query) or b.contains(row.choice.provider, query) or b.contains(row_provider_name, query);
             for (row.aliases) |alias| {
                 matches_id = matches_id or std.ascii.eqlIgnoreCase(alias, query);
                 matches_text = matches_text or b.contains(alias, query);
             }
             if (!matches_text) continue;
             exact = exact or matches_id;
-            // Deduplicate multi-agent custom provider deployments in list display (keep active agent if matched).
+            // Deduplicate multi-agent custom provider (including OpenCode Go merged into OpenCode) & shared Codex OAuth
+            // deployments in list display (keep active agent if matched). Built-in OpenCode free models never share across agents.
+            const dedupe_row = g.custom or row.choice.provider.len > 0 or row.codex_oauth;
             var deduped = false;
-            if (g.custom) {
-                var existing_idx: ?usize = custom_seen.get(row.choice.model);
-                if (existing_idx == null and row.resolved.len > 0) existing_idx = custom_seen.get(row.resolved);
+            if (dedupe_row) {
+                var existing_idx: ?usize = custom_seen.get(try dedupeKey(c.temp(), row.choice.provider, row.choice.model));
+                if (existing_idx == null and row.resolved.len > 0) existing_idx = custom_seen.get(try dedupeKey(c.temp(), row.choice.provider, row.resolved));
                 if (existing_idx == null) {
                     for (row.aliases) |alias| {
                         if (alias.len == 0) continue;
-                        if (custom_seen.get(alias)) |idx| {
+                        if (custom_seen.get(try dedupeKey(c.temp(), row.choice.provider, alias))) |idx| {
                             existing_idx = idx;
                             break;
                         }
@@ -1044,19 +1063,23 @@ fn content(c: *b.C, r: b.R) !void {
                     if (existing.* == .model and existing.model.row.sameDeployment(row)) {
                         if (row.matches(active_sel)) existing.model.row = row;
                         deduped = true;
-                        if (row.choice.model.len > 0) try custom_seen.put(c.temp(), row.choice.model, idx);
-                        if (row.resolved.len > 0) try custom_seen.put(c.temp(), row.resolved, idx);
-                        for (row.aliases) |alias| if (alias.len > 0) try custom_seen.put(c.temp(), alias, idx);
+                        if (row.choice.model.len > 0) try custom_seen.put(c.temp(), try dedupeKey(c.temp(), row.choice.provider, row.choice.model), idx);
+                        if (row.resolved.len > 0) try custom_seen.put(c.temp(), try dedupeKey(c.temp(), row.choice.provider, row.resolved), idx);
+                        for (row.aliases) |alias| if (alias.len > 0) try custom_seen.put(c.temp(), try dedupeKey(c.temp(), row.choice.provider, alias), idx);
                     }
                 }
             }
             if (!deduped) {
                 const idx = items.items.len;
-                try items.append(c.temp(), .{ .model = .{ .row = row, .group_name = g.name, .show_provider = show_provider } });
-                if (g.custom) {
-                    if (row.choice.model.len > 0) try custom_seen.put(c.temp(), row.choice.model, idx);
-                    if (row.resolved.len > 0) try custom_seen.put(c.temp(), row.resolved, idx);
-                    for (row.aliases) |alias| if (alias.len > 0) try custom_seen.put(c.temp(), alias, idx);
+                try items.append(c.temp(), .{ .model = .{
+                    .row = row,
+                    .group_name = row_provider_name,
+                    .show_provider = show_provider or (!g.custom and row.choice.provider.len > 0),
+                } });
+                if (dedupe_row) {
+                    if (row.choice.model.len > 0) try custom_seen.put(c.temp(), try dedupeKey(c.temp(), row.choice.provider, row.choice.model), idx);
+                    if (row.resolved.len > 0) try custom_seen.put(c.temp(), try dedupeKey(c.temp(), row.choice.provider, row.resolved), idx);
+                    for (row.aliases) |alias| if (alias.len > 0) try custom_seen.put(c.temp(), try dedupeKey(c.temp(), row.choice.provider, alias), idx);
                 }
             }
         }
@@ -1227,6 +1250,133 @@ test "officialAccount accepts OAuth logins and excludes non-OAuth auth_token, ap
     try std.testing.expect(!officialAccount("codex", .{ .logged_in = true, .auth_method = "custom_providers" }));
     try std.testing.expect(!officialAccount("pi", .{ .logged_in = true, .auth_method = "codex_bridge" }));
     try std.testing.expect(!officialAccount("claude", .{ .logged_in = true, .auth_method = "none" }));
+}
+
+test "rowEffortText shows Default label for default-only models instead of blank text" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "effort-text-test");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 600, 400, true);
+    defer t.deinit();
+    var frame = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    try work.compose.bind(&frame);
+
+    const default_only = models.Row{
+        .choice = .{ .runtime = "codex", .model = "opencode-go/qwen3.7-plus", .provider = "opencode-go" },
+        .label = "Qwen3.7 Plus",
+    };
+    const multi_level = models.Row{
+        .choice = .{ .runtime = "codex", .model = "opencode-go/qwen4-max", .provider = "opencode-go" },
+        .label = "Qwen4 Max",
+        .levels = &.{ "low", "medium", "high" },
+        .default_effort = "high",
+    };
+    const orch = models.Row{
+        .choice = .{ .runtime = "agy", .model = "orchestrator" },
+        .label = "Orchestrator",
+        .orchestrator = .{},
+    };
+
+    work.language = .zh_CN;
+    try std.testing.expectEqualStrings("默认", try rowEffortText(&frame, default_only, false));
+    try std.testing.expectEqualStrings("高", try rowEffortText(&frame, multi_level, false));
+    try std.testing.expectEqualStrings("双模", try rowEffortText(&frame, orch, false));
+    try std.testing.expectEqualStrings("", try rowEffortText(&frame, default_only, true));
+
+    work.language = .en;
+    try std.testing.expectEqualStrings("Default", try rowEffortText(&frame, default_only, false));
+    try std.testing.expectEqualStrings("High", try rowEffortText(&frame, multi_level, false));
+    try std.testing.expectEqualStrings("Dual", try rowEffortText(&frame, orch, false));
+}
+
+test "connectedGroup exposes installed OpenCode free models without OAuth login and merges OpenCode Go" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "picker-opencode-test");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 600, 400, true);
+    defer tester.deinit();
+
+    const settings_json =
+        \\{"settings":{"model_providers":[{"id":"opencode-go","name":"OpenCode Go","api":"multi","base_url":"https://opencode.ai/inference/go","enabled":true,"agents":["codex","claude","pi","dim","opencode"],"models":[{"id":"qwen4-max","name":"Qwen4 Max","enabled":true},{"id":"subq-savant-1.4-free","name":"SubQ Savant 1.4 Free","enabled":true}]}]}}
+    ;
+    store.settings = try std.json.parseFromSlice(b.p.SettingsState, a, settings_json, .{ .ignore_unknown_fields = true });
+
+    const oc_models = [_]b.p.ModelInfo{
+        .{ .id = "opencode/big-pickle", .name = "Big Pickle" },
+        .{ .id = "opencode/subq-savant-1.4-free", .name = "SubQ Savant 1.4 Free" },
+    };
+    const installed_rts = [_]b.p.RuntimeInfo{
+        .{ .ID = "opencode", .Name = "OpenCode", .Available = true, .Account = .{ .logged_in = false }, .Models = &oc_models },
+    };
+    work.runtimes = &installed_rts;
+
+    var frame = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    const empty_sel = b.Model{ .runtime = "", .model = "" };
+    const cat = try models.Catalog.init(&frame, empty_sel, true);
+    try t.expectEqual(@as(usize, 1), cat.groups.items.len);
+    try t.expect(connectedGroup(&frame, cat.groups.items[0]));
+
+    work.compose.picker.catalog = cat;
+    defer work.compose.picker.catalog = null;
+    // Built-in OpenCode free model has only 1 eligible agent (opencode).
+    try t.expectEqual(@as(usize, 1), countEligibleAgents(&frame, cat.groups.items[0].rows.items[0]));
+    try t.expectEqual(@as(usize, 1), countEligibleAgents(&frame, cat.groups.items[0].rows.items[1]));
+    // Merged OpenCode Go model keeps 5 eligible shared agents (codex, claude, dim, pi, opencode).
+    try t.expectEqual(@as(usize, 5), countEligibleAgents(&frame, cat.groups.items[0].rows.items[2]));
+    try t.expectEqual(@as(usize, 5), countEligibleAgents(&frame, cat.groups.items[0].rows.items[7]));
+
+    // End-to-end picker content paint verifies deduplication: 2 free + 2*5 Go rows -> 1 header + 4 rows (no collision on shared name).
+    try work.compose.bind(&frame);
+    work.compose.picker_open = true;
+    work.compose.model_rect = rect(200, 340, 140, 26);
+    {
+        try tester.ctx.beginFrame(600, 400, 1, 0);
+        frame.c = tester.ctx;
+        work.compose.picker.catalog = try models.Catalog.init(&frame, empty_sel, true);
+        defer work.compose.picker.catalog = null;
+        const prev_ud = tester.ctx.user_data;
+        tester.ctx.user_data = &frame;
+        defer tester.ctx.user_data = prev_ud;
+        try content(tester.ctx, rect(100, 20, 364, 356));
+        try t.expectEqual(@as(usize, 5), work.compose.model_list.rows.items.len);
+        _ = try tester.ctx.finishFrame(false);
+    }
+
+    // Searching "OpenCode Go" inside the merged OpenCode group matches only the 2 OpenCode Go models (1 header + 2 rows + custom fallback).
+    try work.compose.search.setText("OpenCode Go");
+    {
+        try tester.ctx.beginFrame(600, 400, 1, 0.05);
+        frame.c = tester.ctx;
+        work.compose.picker.catalog = try models.Catalog.init(&frame, empty_sel, true);
+        defer work.compose.picker.catalog = null;
+        const prev_ud = tester.ctx.user_data;
+        tester.ctx.user_data = &frame;
+        defer tester.ctx.user_data = prev_ud;
+        try content(tester.ctx, rect(100, 20, 364, 356));
+        try t.expectEqual(@as(usize, 4), work.compose.model_list.rows.items.len);
+        _ = try tester.ctx.finishFrame(false);
+    }
+    try work.compose.search.setText("");
+
+    // When OpenCode is NOT installed, non-custom opencode group is hidden and standalone opencode-go stays connected.
+    const uninstalled_rts = [_]b.p.RuntimeInfo{
+        .{ .ID = "opencode", .Name = "OpenCode", .Available = false, .Account = .{ .logged_in = false }, .Models = &oc_models },
+    };
+    work.runtimes = &uninstalled_rts;
+    const cat2 = try models.Catalog.init(&frame, empty_sel, true);
+    var oc_visible = false;
+    var go_visible = false;
+    for (cat2.groups.items) |grp| {
+        if (!grp.custom and b.same(grp.provider_id, "opencode") and connectedGroup(&frame, grp)) oc_visible = true;
+        if (grp.custom and b.same(grp.provider_id, "opencode-go") and connectedGroup(&frame, grp)) go_visible = true;
+    }
+    try t.expect(!oc_visible);
+    try t.expect(go_visible);
 }
 
 pub fn paint(f: *b.Frame, catalog: models.Catalog) !void {

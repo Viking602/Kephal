@@ -815,12 +815,24 @@ fn providerList(a: std.mem.Allocator, settings: std.json.Value) !std.json.Value 
     };
 }
 
+fn stripAgyAgents(a: std.mem.Allocator, obj: *std.json.ObjectMap) !void {
+    const av = obj.getPtr("agents") orelse return;
+    if (av.* != .array) return;
+    var filtered = std.json.Array.init(a);
+    for (av.array.items) |it| {
+        if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) continue;
+        try filtered.append(it);
+    }
+    av.* = .{ .array = filtered };
+}
+
 pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
     if (v.id.len == 0) return error.ProviderIdRequired;
     var snapshot = try editableSettings(d);
     const a = d.c.temp();
     var providers = try providerList(a, snapshot);
     var patch = try jsonValue(a, v);
+    if (patch == .object) try stripAgyAgents(a, &patch.object);
     const index = entryIndex(providers.array.items, v.id);
     var entry: std.json.Value = if (index) |i| providers.array.items[i] else .{ .object = .empty };
     const staged = if (same(d.catalog.fetched_provider, v.id)) d.catalog.fetched_json else null;
@@ -833,8 +845,8 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
             if (key_val != .string) continue;
             const key = key_val.string;
             var row: std.json.Value = .{ .object = .empty };
-            // Preserve extensions attached to model records from both sources.
-            for ([_]?std.json.Value{ staged, entry.object.get("models") }) |source| {
+            // Preserve saved extensions first, then let fresh upstream staged metadata win over stale saved fields.
+            for ([_]?std.json.Value{ entry.object.get("models"), staged }) |source| {
                 if (source) |list| {
                     if (list == .array) {
                         if (entryIndex(list.array.items, key)) |i| try mergeFields(a, &row, list.array.items[i]);
@@ -842,11 +854,13 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
                 }
             }
             try mergeFields(a, &row, model);
+            if (row == .object) try stripAgyAgents(a, &row.object);
             try merged.append(row);
         }
         try patch.object.put(a, "models", .{ .array = merged });
     }
     try mergeFields(a, &entry, patch);
+    if (entry == .object) try stripAgyAgents(a, &entry.object);
     if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
     try snapshot.object.put(a, "model_providers", providers);
     try saveSettings(d, snapshot);
@@ -863,16 +877,70 @@ pub fn deleteProvider(d: *D, id: Str) !void {
     d.catalog.clearProviderDraft(id);
 }
 
+fn effectiveProviderAuthMode(d: *D, cfg: p.ProviderConfig) Str {
+    if (cfg.auth_mode.len > 0) return cfg.auth_mode;
+    if (cfg.api_key.len > 0) return "";
+    for (d.catalog.provider_oauth) |oauth| {
+        if (same(oauth.provider_id, cfg.id) and oauth.connected) return "oauth";
+    }
+    if (std.ascii.findIgnoreCase(cfg.id, "opencode") != null or std.ascii.findIgnoreCase(cfg.base_url, "opencode.ai") != null) {
+        return "oauth";
+    }
+    return "";
+}
+
 pub fn testProviderConnection(d: *D, cfg: p.ProviderConfig, test_model: Str) !void {
-    try d.rpc("providers.test_connection", p.TestProviderConnectionParams{ .api = cfg.api, .base_url = cfg.base_url, .api_key = cfg.api_key, .headers = cfg.headers, .test_model = test_model });
+    try d.rpc("providers.test_connection", p.TestProviderConnectionParams{
+        .provider_id = cfg.id,
+        .api = cfg.api,
+        .base_url = cfg.base_url,
+        .auth_mode = effectiveProviderAuthMode(d, cfg),
+        .api_key = cfg.api_key,
+        .headers = cfg.headers,
+        .test_model = test_model,
+    });
 }
 
 pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
+    try fetchProviderModelsEx(d, cfg, false);
+}
+
+pub fn fetchProviderModelsEx(d: *D, cfg: p.ProviderConfig, auto_save: bool) !void {
     const copy = try d.a.dupe(u8, cfg.id);
     errdefer d.a.free(copy);
-    d.catalog.fetch_ticket = try d.submit("providers.fetch_models", p.FetchProviderModelsParams{ .api = cfg.api, .base_url = cfg.base_url, .api_key = cfg.api_key, .headers = cfg.headers });
+    d.catalog.fetch_ticket = try d.submit("providers.fetch_models", p.FetchProviderModelsParams{
+        .provider_id = cfg.id,
+        .api = cfg.api,
+        .base_url = cfg.base_url,
+        .auth_mode = effectiveProviderAuthMode(d, cfg),
+        .api_key = cfg.api_key,
+        .headers = cfg.headers,
+    });
     if (d.catalog.fetch_id) |old| d.a.free(old);
     d.catalog.fetch_id = copy;
+    d.catalog.fetch_auto_save = auto_save;
+}
+
+pub fn refreshModels(d: *D) !void {
+    const sel = d.modal.provider orelse root.settings.model_studio.providerId("codex", true);
+    // 1. If a saved custom provider is selected, fetch its fresh upstream models and auto-save.
+    const providers = d.modal.data.settings.model_providers orelse &.{};
+    for (providers) |cfg| {
+        if (root.settings.model_studio.providerId(cfg.id, false) == sel) {
+            try fetchProviderModelsEx(d, cfg, true);
+            return;
+        }
+    }
+    // 2. If a built-in runtime is selected, force-probe that runtime directly so it gets the full upstream budget.
+    for ([_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" }) |rid| {
+        if (root.settings.model_studio.providerId(rid, true) == sel) {
+            d.catalog.model_refresh_ticket = try d.submit("probe", p.ProbeParams{ .Runtime = rid, .Force = true });
+            try d.rpc("settings.get", null);
+            return;
+        }
+    }
+    d.catalog.model_refresh_ticket = try d.submit("probe", p.ProbeParams{ .Force = true });
+    try d.rpc("settings.get", null);
 }
 
 pub fn refreshCliTerminal(d: *D) !void {
@@ -903,7 +971,7 @@ pub fn settingsCommand(d: *D, action: SettingsCommand) !void {
         .provider_save => |config| try saveProvider(d, config),
         .provider_delete => |id| try deleteProvider(d, id),
         .provider_test_connection => |config| try testProviderConnection(d, config, ""),
-        .provider_fetch_models => |config| try fetchProviderModels(d, config),
+        .provider_fetch_models => |config| try fetchProviderModelsEx(d, config, d.modal.new_provider == null),
     }
 }
 fn command(d: *D, name: Str) !void {
@@ -1007,6 +1075,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return;
         },
         .refresh_runtimes => return d.rpc("probe", .{ .Force = true }),
+        .refresh_models => return refreshModels(d),
         .open_releases => return platform.openUrl(d.a, "https://github.com/Viking602/Kephal/releases"),
         .check_updates => {
             if (editableSettings(d)) |settings_obj| {
@@ -1293,13 +1362,17 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             d.pane.terminal.font_size = @floatFromInt(v.size);
         },
         .select_model_default => |v| {
+            // Own strings BEFORE saveRuntime (which replaces settings_json and frees the old JSON buffer).
             const rt = try runtimeForDefault(d, v);
-            try saveRuntime(d, rt);
+            const owned_provider = try d.own(v.provider);
+            const owned_model = try d.own(rt.model);
+            const owned_effort = try d.own(v.effort);
+            try saveRuntime(d, .{ .runtime = rt.runtime, .model = owned_model, .effort = owned_effort });
             pref.LastRuntime = rt.runtime;
-            pref.LastProvider = try d.own(v.provider);
-            pref.LastModel = try d.own(rt.model);
+            pref.LastProvider = owned_provider;
+            pref.LastModel = owned_model;
             d.work.compose.has_resolved = false;
-            pref.LastEffort = try d.own(v.effort);
+            pref.LastEffort = owned_effort;
         },
         .toggle_favorite_model => |v| try favorite(d, .{ .model = v.model, .provider = v.provider, .runtime = pref.LastRuntime }, null),
         .thread_unarchive => |v| return d.rpc("thread.unarchive", .{ .ThreadID = v }),

@@ -16,6 +16,7 @@ const shared = @import("shared");
 const version_check = @import("version.zig");
 const auth_probe = @import("auth.zig");
 const build_info = @import("../build_info.zig");
+const provider_catalog = @import("../providers/catalog.zig");
 const workspace = @import("../workspace/workspace.zig");
 const opencode = @import("opencode.zig");
 const preview = @import("preview.zig");
@@ -1886,12 +1887,12 @@ pub fn parsePiRpcModelsJsonAlloc(a: Allocator, stdout: []const u8) ![]u8 {
                 try a.dupe(u8, raw_id);
             defer a.free(full_id);
 
-            const display_name = if (raw_name.len > 0) blk: {
-                if (provider.len > 0 and std.mem.indexOf(u8, raw_name, provider) == null) {
-                    break :blk try std.fmt.allocPrint(a, "{s} ({s})", .{ raw_name, provider });
-                }
-                break :blk try a.dupe(u8, raw_name);
-            } else try a.dupe(u8, full_id);
+            const resolved_base = try shared.model_name.resolveDisplayNameAlloc(a, raw_name, full_id);
+            defer a.free(resolved_base);
+            const display_name = if (provider.len > 0 and std.ascii.findIgnoreCase(resolved_base, provider) == null)
+                try std.fmt.allocPrint(a, "{s} ({s})", .{ resolved_base, provider })
+            else
+                try a.dupe(u8, resolved_base);
             defer a.free(display_name);
 
             const reasoning = if (mobj.get("reasoning")) |rv| (rv == .bool and rv.bool) else false;
@@ -2151,25 +2152,276 @@ fn probeListModelsJsonAlloc(
             try out.appendSlice(a, buf[0..n]);
         }
     }
-    return parseModelListJsonAlloc(a, out.items);
+    const catalog_bytes: ?[]u8 = if (std.mem.eql(u8, spec.id, "opencode"))
+        readOpenCodeModelsCatalogAlloc(a, io, &env, base_env)
+    else
+        null;
+    defer if (catalog_bytes) |buf| a.free(buf);
+    return parseModelListWithCatalogJsonAlloc(a, out.items, catalog_bytes);
 }
 
-/// Lines of the form `provider/model` become `{"id":..,"name":..}` entries. Other lines
-/// (banners, warnings, empty lines) are skipped.
+fn readOpenCodeModelsCatalogAlloc(
+    a: Allocator,
+    io: std.Io,
+    profile_env: *const std.process.Environ.Map,
+    base_env: *const std.process.Environ.Map,
+) ?[]u8 {
+    const max_bytes: usize = 24 << 20;
+    if (profile_env.get("XDG_CACHE_HOME")) |cache_root| {
+        const trimmed = std.mem.trim(u8, cache_root, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (std.fs.path.join(a, &.{ trimmed, "opencode", "models.json" })) |p| {
+                defer a.free(p);
+                if (std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(max_bytes)) catch null) |buf| return buf;
+            } else |_| {}
+        }
+    }
+    if (base_env.get("XDG_CACHE_HOME")) |cache_root| {
+        const trimmed = std.mem.trim(u8, cache_root, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (std.fs.path.join(a, &.{ trimmed, "opencode", "models.json" })) |p| {
+                defer a.free(p);
+                if (std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(max_bytes)) catch null) |buf| return buf;
+            } else |_| {}
+        }
+    }
+    const home = base_env.get("HOME") orelse base_env.get("USERPROFILE") orelse return null;
+    const trimmed_home = std.mem.trim(u8, home, " \t\r\n");
+    if (trimmed_home.len == 0) return null;
+    const p = std.fs.path.join(a, &.{ trimmed_home, ".cache", "opencode", "models.json" }) catch return null;
+    defer a.free(p);
+    return std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(max_bytes)) catch null;
+}
+
+const CatalogModelMeta = struct {
+    name: []const u8 = "",
+    reasoning: ?bool = null,
+    input_images: ?bool = null,
+    tool_calling: ?bool = null,
+    context_window: i64 = 0,
+    max_tokens: i64 = 0,
+};
+
+fn skipJsonWhitespace(s: []const u8, start: usize) usize {
+    var i = start;
+    while (i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\r' or s[i] == '\n')) : (i += 1) {}
+    return i;
+}
+
+fn skipJsonString(s: []const u8, start: usize) ?usize {
+    if (start >= s.len or s[start] != '"') return null;
+    var i = start + 1;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '\\') {
+            i += 1;
+            if (i >= s.len) return null;
+            continue;
+        }
+        if (s[i] == '"') return i + 1;
+    }
+    return null;
+}
+
+fn skipJsonValue(s: []const u8, start: usize) ?usize {
+    const pos = skipJsonWhitespace(s, start);
+    if (pos >= s.len) return null;
+    switch (s[pos]) {
+        '"' => return skipJsonString(s, pos),
+        '{', '[' => {
+            var depth: usize = 0;
+            var i = pos;
+            while (i < s.len) {
+                switch (s[i]) {
+                    '"' => i = skipJsonString(s, i) orelse return null,
+                    '{', '[' => {
+                        depth += 1;
+                        i += 1;
+                    },
+                    '}', ']' => {
+                        if (depth == 0) return null;
+                        depth -= 1;
+                        i += 1;
+                        if (depth == 0) return i;
+                    },
+                    else => i += 1,
+                }
+            }
+            return null;
+        },
+        else => {
+            var i = pos;
+            while (i < s.len) : (i += 1) {
+                switch (s[i]) {
+                    ' ', '\t', '\r', '\n', ',', '}', ']' => break,
+                    else => {},
+                }
+            }
+            return if (i > pos) i else null;
+        },
+    }
+}
+
+fn findTopLevelJsonObjectValue(json: []const u8, target_key: []const u8) ?[]const u8 {
+    var i = skipJsonWhitespace(json, 0);
+    if (i >= json.len or json[i] != '{') return null;
+    i += 1;
+    while (i < json.len) {
+        i = skipJsonWhitespace(json, i);
+        if (i >= json.len or json[i] == '}') return null;
+        if (json[i] == ',') {
+            i += 1;
+            continue;
+        }
+        const key_end = skipJsonString(json, i) orelse return null;
+        const key_slice = json[i + 1 .. key_end - 1];
+        i = skipJsonWhitespace(json, key_end);
+        if (i >= json.len or json[i] != ':') return null;
+        i = skipJsonWhitespace(json, i + 1);
+        const val_start = i;
+        const val_end = skipJsonValue(json, val_start) orelse return null;
+        if (std.mem.eql(u8, key_slice, target_key)) {
+            return json[val_start..val_end];
+        }
+        i = val_end;
+    }
+    return null;
+}
+
+fn jsonBoolFieldOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
+fn jsonStringField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const v = obj.get(key) orelse return "";
+    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
+}
+
+fn loadProviderCatalogMeta(
+    ar: Allocator,
+    catalog_json: []const u8,
+    provider_id: []const u8,
+    out_map: *std.StringHashMapUnmanaged(CatalogModelMeta),
+) void {
+    const prov_slice = findTopLevelJsonObjectValue(catalog_json, provider_id) orelse return;
+    const prov_val = std.json.parseFromSliceLeaky(std.json.Value, ar, prov_slice, .{}) catch return;
+    if (prov_val != .object) return;
+    const models_val = prov_val.object.get("models") orelse return;
+    if (models_val != .object) return;
+
+    var it = models_val.object.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* != .object) continue;
+        const mobj = kv.value_ptr.object;
+        var name = jsonStringField(mobj, "name");
+        if (name.len == 0) name = jsonStringField(mobj, "display_name");
+        if (name.len == 0) name = jsonStringField(mobj, "displayName");
+
+        var input_images: ?bool = null;
+        if (mobj.get("modalities")) |mod_v| if (mod_v == .object) {
+            if (mod_v.object.get("input")) |in_v| if (in_v == .array) {
+                var has_img = false;
+                for (in_v.array.items) |elem| {
+                    if (elem == .string and (std.ascii.eqlIgnoreCase(elem.string, "image") or std.ascii.startsWithIgnoreCase(elem.string, "image/"))) {
+                        has_img = true;
+                        break;
+                    }
+                }
+                input_images = has_img;
+            };
+        };
+
+        var ctx_window: i64 = 0;
+        var max_tokens: i64 = 0;
+        if (mobj.get("limit")) |lim_v| if (lim_v == .object) {
+            ctx_window = jsonIntField(lim_v.object, "context");
+            max_tokens = jsonIntField(lim_v.object, "output");
+        };
+
+        const full_key = std.fmt.allocPrint(ar, "{s}/{s}", .{ provider_id, kv.key_ptr.* }) catch continue;
+        out_map.put(ar, full_key, .{
+            .name = name,
+            .reasoning = jsonBoolFieldOpt(mobj, "reasoning"),
+            .input_images = input_images,
+            .tool_calling = jsonBoolFieldOpt(mobj, "tool_call"),
+            .context_window = ctx_window,
+            .max_tokens = max_tokens,
+        }) catch {};
+    }
+}
+
+/// Lines of the form `provider/model` become rich model JSON entries with resolved
+/// display names and capabilities. Other lines (banners, warnings, empty lines) are skipped.
 pub fn parseModelListJsonAlloc(a: Allocator, stdout: []const u8) ![]u8 {
-    const Model = struct { id: []const u8, name: []const u8 };
-    var models: std.ArrayList(Model) = .empty;
-    defer models.deinit(a);
+    return parseModelListWithCatalogJsonAlloc(a, stdout, null);
+}
+
+pub fn parseModelListWithCatalogJsonAlloc(a: Allocator, stdout: []const u8, catalog_json: ?[]const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    var providers: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, stdout, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         const slash = std.mem.indexOfScalar(u8, line, '/') orelse continue;
         if (slash == 0 or slash + 1 == line.len) continue;
         if (std.mem.indexOfAny(u8, line, " \t\"") != null) continue;
-        try models.append(a, .{ .id = line, .name = line });
+        try lines.append(ar, line);
+        const prov = line[0..slash];
+        const seen = for (providers.items) |p| {
+            if (std.mem.eql(u8, p, prov)) break true;
+        } else false;
+        if (!seen) try providers.append(ar, prov);
     }
-    if (models.items.len == 0) return error.NoModelsListed;
-    return std.json.Stringify.valueAlloc(a, models.items, .{});
+    if (lines.items.len == 0) return error.NoModelsListed;
+
+    var meta_map: std.StringHashMapUnmanaged(CatalogModelMeta) = .empty;
+    if (catalog_json) |cat_raw| {
+        for (providers.items) |prov| {
+            loadProviderCatalogMeta(ar, cat_raw, prov, &meta_map);
+        }
+    }
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.beginArray(a);
+    for (lines.items, 0..) |line, idx| {
+        if (idx > 0) try rb.appendByte(a, ',');
+        const slash = std.mem.indexOfScalar(u8, line, '/').?;
+        const bare = line[slash + 1 ..];
+        const low_bare = try std.ascii.allocLowerString(ar, bare);
+        const meta = meta_map.get(line) orelse CatalogModelMeta{};
+
+        const display_name = try shared.model_name.resolveDisplayName(ar, meta.name, line);
+        const reasoning = meta.reasoning orelse provider_catalog.inferReasoning(low_bare);
+        const input_images = meta.input_images orelse provider_catalog.inferVision(low_bare);
+        const tool_calling = meta.tool_calling orelse true;
+        const ctx_window = if (meta.context_window > 0) meta.context_window else provider_catalog.inferContextWindow(low_bare);
+        const max_tokens = if (meta.max_tokens > 0) meta.max_tokens else provider_catalog.inferMaxOutput(low_bare);
+
+        var mf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &mf, "id", line);
+        try rb.fieldString(a, &mf, "name", display_name);
+        try rb.fieldBool(a, &mf, "reasoning", reasoning);
+        try rb.fieldBool(a, &mf, "input_images", input_images);
+        try rb.fieldBool(a, &mf, "tool_calling", tool_calling);
+        if (max_tokens > 0) try rb.fieldInt(a, &mf, "max_tokens", max_tokens);
+        if (ctx_window > 0) {
+            try rb.fieldKey(a, &mf, "context_window");
+            var cf = true;
+            try rb.beginObject(a);
+            try rb.fieldInt(a, &cf, "default", ctx_window);
+            try rb.fieldInt(a, &cf, "max", ctx_window);
+            try rb.endObject(a);
+        }
+        try rb.endObject(a);
+    }
+    try rb.endArray(a);
+    return try rb.buf.toOwnedSlice(a);
 }
 
 fn probeRuntimeAlloc(
@@ -2894,12 +3146,78 @@ test "parsePiRpcModelsJsonAlloc parses Google AI Ultra and OpenAI Codex models w
     try testing.expectEqual(@as(usize, 6), c.get("efforts").?.array.items.len); // minimal..max
 }
 
-test "parseModelListJsonAlloc keeps provider/model lines only" {
+test "parseModelListJsonAlloc keeps provider/model lines only and resolves human-readable names" {
     const a = std.testing.allocator;
-    const out = try parseModelListJsonAlloc(a, "Warning: banner\nopencode/big-pickle\r\n\nanthropic/claude-x\nnot a model\n/bad\n");
+    const out = try parseModelListJsonAlloc(a, "Warning: banner\nopencode/big-pickle\r\n\nanthropic/claude-sonnet-4-6\nnot a model\n/bad\n");
     defer a.free(out);
-    try testing.expectEqualStrings("[{\"id\":\"opencode/big-pickle\",\"name\":\"opencode/big-pickle\"},{\"id\":\"anthropic/claude-x\",\"name\":\"anthropic/claude-x\"}]", out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+    const m0 = parsed.value.array.items[0].object;
+    try testing.expectEqualStrings("opencode/big-pickle", m0.get("id").?.string);
+    try testing.expectEqualStrings("Big Pickle", m0.get("name").?.string);
+    const m1 = parsed.value.array.items[1].object;
+    try testing.expectEqualStrings("anthropic/claude-sonnet-4-6", m1.get("id").?.string);
+    try testing.expectEqualStrings("Claude Sonnet 4.6", m1.get("name").?.string);
+    try testing.expect(m1.get("reasoning").?.bool);
+    try testing.expect(m1.get("input_images").?.bool);
     try testing.expectError(error.NoModelsListed, parseModelListJsonAlloc(a, "no models\n"));
+}
+
+test "parseModelListWithCatalogJsonAlloc enriches OpenCode 2 models from models.json cache" {
+    const a = std.testing.allocator;
+    const cat_json =
+        \\{
+        \\  "unrelated": {"id":"unrelated","models":{"foo":{"name":"Should Skip"}}},
+        \\  "opencode": {
+        \\    "id": "opencode",
+        \\    "models": {
+        \\      "deepseek-v4.1-flash-free": {
+        \\        "name": "DeepSeek V4.1 Flash 1214 Free",
+        \\        "reasoning": true,
+        \\        "tool_call": true,
+        \\        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        \\        "limit": {"context": 200000, "output": 32000}
+        \\      },
+        \\      "nemotron-3.5-super-vl-free": {
+        \\        "name": "Nemotron 3.5 Super VL Free",
+        \\        "reasoning": true,
+        \\        "tool_call": true,
+        \\        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        \\        "limit": {"context": 1048576, "output": 131072}
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    ;
+    const out = try parseModelListWithCatalogJsonAlloc(
+        a,
+        "opencode/deepseek-v4.1-flash-free\nopencode/nemotron-3.5-super-vl-free\nopencode/subq-savant-1.4-free\n",
+        cat_json,
+    );
+    defer a.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 3), parsed.value.array.items.len);
+
+    const ds = parsed.value.array.items[0].object;
+    try testing.expectEqualStrings("opencode/deepseek-v4.1-flash-free", ds.get("id").?.string);
+    try testing.expectEqualStrings("DeepSeek V4.1 Flash 1214 Free", ds.get("name").?.string);
+    try testing.expect(ds.get("reasoning").?.bool);
+    try testing.expect(ds.get("input_images").?.bool);
+    try testing.expect(ds.get("tool_calling").?.bool);
+    try testing.expectEqual(@as(i64, 32000), ds.get("max_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 200000), ds.get("context_window").?.object.get("default").?.integer);
+
+    const nem = parsed.value.array.items[1].object;
+    try testing.expectEqualStrings("Nemotron 3.5 Super VL Free", nem.get("name").?.string);
+    try testing.expectEqual(@as(i64, 1048576), nem.get("context_window").?.object.get("max").?.integer);
+    try testing.expectEqual(@as(i64, 131072), nem.get("max_tokens").?.integer);
+
+    // Model absent from models.json still resolves to a clean display name via fallback.
+    const subq = parsed.value.array.items[2].object;
+    try testing.expectEqualStrings("opencode/subq-savant-1.4-free", subq.get("id").?.string);
+    try testing.expectEqualStrings("SubQ Savant 1.4 Free", subq.get("name").?.string);
 }
 
 test "parseAgyModelsOutputAlloc collapses effort variants and consolidates Orchestrator" {

@@ -342,11 +342,14 @@ fn enabled(o: ObjectMap) bool {
     return v != .bool or v.bool;
 }
 
-/// True when an agents list is empty (all runtimes) or names "dim".
+/// True when an agents list is empty (all non-AGY runtimes) or names "dim" / "dimagent".
 fn agentsAllowDim(v: ?Value) bool {
     const x = v orelse return true;
     if (x != .array or x.array.items.len == 0) return true;
-    for (x.array.items) |it| if (it == .string and std.ascii.eqlIgnoreCase(trim(it.string), "dim")) return true;
+    for (x.array.items) |it| if (it == .string) {
+        const s = trim(it.string);
+        if (std.ascii.eqlIgnoreCase(s, "dim") or std.ascii.eqlIgnoreCase(s, "dimagent")) return true;
+    };
     return false;
 }
 
@@ -422,7 +425,7 @@ const Endpoint = struct { wire: Wire, url: []const u8 };
 /// Go ResolveMagpieModelEndpointForRuntime for runtime "dim". Dim supports
 /// all four wires; Magpie and multi-protocol providers prefer Responses.
 fn endpointFor(ar: Allocator, p: ObjectMap, m: ObjectMap) ?Endpoint {
-    const api = catalog.normalizeApi(getStr(p, "api"));
+    const api = if (catalog.isMagpieProvider(getStr(p, "id"), getStr(p, "api"))) catalog.Api.magpie else catalog.normalizeApi(getStr(p, "api"));
     const base = std.mem.trimEnd(u8, trim(getStr(p, "base_url")), "/");
     switch (api) {
         .magpie => {
@@ -432,20 +435,55 @@ fn endpointFor(ar: Allocator, p: ObjectMap, m: ObjectMap) ?Endpoint {
             return .{ .wire = .responses, .url = std.fmt.allocPrint(ar, "{s}/v1", .{root}) catch return null };
         },
         .multi => {
-            // Explicit protocol_urls only. Derived multi-protocol URLs are not ported.
-            const pu = p.get("protocol_urls") orelse return null;
-            if (pu != .object) return null;
             var urls: [4][]const u8 = .{ "", "", "", "" };
-            var it = pu.object.iterator();
-            while (it.next()) |kv| if (kv.value_ptr.* == .string) {
-                if (wireFromKey(kv.key_ptr.*)) |w| urls[@backingInt(w)] = trim(kv.value_ptr.string);
+            if (p.get("protocol_urls")) |pu| if (pu == .object) {
+                var it = pu.object.iterator();
+                while (it.next()) |kv| if (kv.value_ptr.* == .string) {
+                    if (wireFromKey(kv.key_ptr.*)) |w| urls[@backingInt(w)] = trim(kv.value_ptr.string);
+                };
             };
+            // Derive standard multi-protocol URLs for known hosts when `protocol_urls` is omitted.
+            if (base.len > 0) {
+                if (catalog.Url.parse(base)) |u| {
+                    const h = u.host;
+                    const o = u.origin;
+                    if (catalog.isOpenCodeHost(h)) {
+                        const oai = std.fmt.allocPrint(ar, "{s}/openai/v1", .{base}) catch "";
+                        const anth = std.fmt.allocPrint(ar, "{s}/anthropic", .{base}) catch "";
+                        const goog = std.fmt.allocPrint(ar, "{s}/google/v1beta", .{base}) catch "";
+                        if (urls[@backingInt(Wire.responses)].len == 0) urls[@backingInt(Wire.responses)] = oai;
+                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = oai;
+                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = anth;
+                        if (urls[@backingInt(Wire.google)].len == 0) urls[@backingInt(Wire.google)] = goog;
+                    } else if (std.ascii.eqlIgnoreCase(h, "api.deepseek.com")) {
+                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/v1", .{o}) catch "";
+                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/anthropic", .{o}) catch "";
+                    } else if (std.ascii.eqlIgnoreCase(h, "openrouter.ai") or std.ascii.eqlIgnoreCase(h, "www.openrouter.ai")) {
+                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/api/v1", .{o}) catch "";
+                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/api", .{o}) catch "";
+                    } else if (std.ascii.eqlIgnoreCase(h, "api.minimaxi.com") or std.ascii.eqlIgnoreCase(h, "api.minimax.io")) {
+                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/v1", .{o}) catch "";
+                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/anthropic", .{o}) catch "";
+                    } else if (std.ascii.eqlIgnoreCase(h, "open.bigmodel.cn") or std.ascii.eqlIgnoreCase(h, "api.z.ai")) {
+                        const coding = std.ascii.findIgnoreCase(u.path, "/coding") != null;
+                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}{s}", .{ o, if (coding) "/api/coding/paas/v4" else "/api/paas/v4" }) catch "";
+                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/api/anthropic", .{o}) catch "";
+                    } else if ((std.ascii.eqlIgnoreCase(h, "api.kimi.com") or std.ascii.eqlIgnoreCase(h, "api.kimi.ai")) and std.ascii.findIgnoreCase(u.path, "/coding") != null) {
+                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/coding/v1", .{o}) catch "";
+                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/coding", .{o}) catch "";
+                    } else if (std.ascii.eqlIgnoreCase(h, "api.siliconflow.cn") or std.ascii.eqlIgnoreCase(h, "api.siliconflow.com")) {
+                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/v1", .{o}) catch "";
+                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = o;
+                    }
+                }
+            }
             if (preferredNative(m)) |w| if (urls[@backingInt(w)].len > 0) return .{ .wire = w, .url = urls[@backingInt(w)] };
             if (std.ascii.findIgnoreCase(getStr(m, "id"), "claude") != null and urls[@backingInt(Wire.anthropic)].len > 0)
                 return .{ .wire = .anthropic, .url = urls[@backingInt(Wire.anthropic)] };
             for ([_]Wire{ .responses, .completions, .anthropic, .google }) |w| {
                 if (urls[@backingInt(w)].len > 0) return .{ .wire = w, .url = urls[@backingInt(w)] };
             }
+            if (base.len > 0) return .{ .wire = .completions, .url = base };
             return null;
         },
         else => {
@@ -499,21 +537,56 @@ fn findModel(providers: []const Value, raw: []const u8) ?Hit {
 /// model is not a custom provider model; the caller then uses the plain
 /// provider/model selection.
 pub fn resolveCustomModel(ar: Allocator, settings_json: []const u8, raw_model: []const u8, session_hint: []const u8) ?Binding {
+    return resolveCustomModelWithDataDir(ar, "", settings_json, raw_model, session_hint);
+}
+
+pub fn resolveCustomModelWithDataDir(ar: Allocator, data_dir: []const u8, settings_json: []const u8, raw_model: []const u8, session_hint: []const u8) ?Binding {
+    const providers_mod = @import("../providers/providers.zig");
+    const opencode_oauth = @import("../providers/opencode_oauth.zig");
     const q = trim(raw_model);
     if (q.len == 0 or settings_json.len == 0) return null;
     const parsed = std.json.parseFromSliceLeaky(Value, ar, settings_json, .{}) catch return null;
     if (parsed != .object) return null;
     const root = if (parsed.object.get("settings")) |s| (if (s == .object) s.object else parsed.object) else parsed.object;
-    const list = root.get("model_providers") orelse return null;
-    if (list != .array) return null;
-    const hit = findModel(list.array.items, q) orelse return null;
-    const ep = endpointFor(ar, hit.p, hit.m) orelse return null;
+    const hit: ?Hit = if (root.get("model_providers")) |list| (if (list == .array) findModel(list.array.items, q) else null) else null;
+    if (hit == null) {
+        // Fallback: shared Codex OAuth bridge (ONLY Codex OAuth may be shared with other agents).
+        if (data_dir.len > 0) if (providers_mod.codexOAuthModelId(q)) |codex_mid| {
+            if (providers_mod.codexOAuthProxyEndpointAlloc(ar, data_dir, settings_json, null) catch null) |ep| {
+                const Conn = struct { apiFormat: []const u8, baseUrl: []const u8, apiKey: []const u8 };
+                const Startup = struct { connection: Conn, contextWindow: u64 = 400_000, maxOutputTokens: u64 = 32_768 };
+                const startup = std.json.Stringify.valueAlloc(ar, Startup{
+                    .connection = .{
+                        .apiFormat = "openai-responses",
+                        .baseUrl = ep.base_url,
+                        .apiKey = ep.proxy_token,
+                    },
+                }, .{}) catch return null;
+                const model_id = std.fmt.allocPrint(ar, "kephal-codex-oauth/{s}", .{codex_mid}) catch return null;
+                return .{ .model_id = model_id, .startup_json = startup };
+            }
+        };
+        return null;
+    }
+    const matched = hit.?;
+    const ep = endpointFor(ar, matched.p, matched.m) orelse return null;
 
-    const api = catalog.normalizeApi(getStr(hit.p, "api"));
-    const raw_key = catalog.resolveKeyRefAlloc(ar, getStr(hit.p, "api_key")) catch return null;
+    const raw_key = catalog.resolveKeyRefAlloc(ar, getStr(matched.p, "api_key")) catch return null;
     var key: []const u8 = raw_key;
-    if (api == .magpie) {
-        const k = trim(raw_key);
+    var oauth_org: []const u8 = "";
+    if (key.len == 0 and data_dir.len > 0 and catalog.isOAuthMode(getStr(matched.p, "auth_mode"))) {
+        const pid = getStr(matched.p, "id");
+        if (opencode_oauth.providerSupportsOAuth(pid, ep.url)) {
+            if (opencode_oauth.forDataDir(data_dir)) |mgr| {
+                if (mgr.resolveBearer(ar, pid, ep.url, "")) |b| {
+                    if (b.access.len > 0) key = b.access;
+                    if (b.org_id.len > 0) oauth_org = b.org_id;
+                } else |_| {}
+            } else |_| {}
+        }
+    }
+    if (catalog.isMagpieProvider(getStr(matched.p, "id"), getStr(matched.p, "api"))) {
+        const k = trim(key);
         key = if (k.len > 0 and !std.ascii.eqlIgnoreCase(k, "magpie")) k else "magpie-dim";
     }
     const api_format: []const u8 = switch (ep.wire) {
@@ -528,7 +601,7 @@ pub fn resolveCustomModel(ar: Allocator, settings_json: []const u8, raw_model: [
         else => "authorization",
     };
     var headers: std.json.ObjectMap = .empty;
-    if (hit.p.get("headers")) |hv| if (hv == .object) {
+    if (matched.p.get("headers")) |hv| if (hv == .object) {
         var it = hv.object.iterator();
         while (it.next()) |kv| {
             const k = trim(kv.key_ptr.*);
@@ -538,13 +611,16 @@ pub fn resolveCustomModel(ar: Allocator, settings_json: []const u8, raw_model: [
             headers.put(ar, k, .{ .string = v }) catch return null;
         }
     };
+    if (oauth_org.len > 0 and !hasHeader(headers, "x-opencode-org-id")) {
+        headers.put(ar, "x-opencode-org-id", .{ .string = oauth_org }) catch return null;
+    }
     if (catalog.Url.parse(ep.url)) |u| if (catalog.isOpenCodeHost(u.host)) {
         if (!hasHeader(headers, "x-opencode-session") and trim(session_hint).len > 0)
             headers.put(ar, "x-opencode-session", .{ .string = std.fmt.allocPrint(ar, "ses_{s}", .{trim(session_hint)}) catch return null }) catch return null;
         if (!hasHeader(headers, "user-agent")) headers.put(ar, "User-Agent", .{ .string = "Kephal/1.0" }) catch return null;
     };
-    const ctx = getInt(hit.m, "context_window");
-    const max_out = getInt(hit.m, "max_tokens");
+    const ctx = getInt(matched.m, "context_window");
+    const max_out = getInt(matched.m, "max_tokens");
     const Conn = struct {
         apiFormat: []const u8,
         baseUrl: []const u8,
@@ -562,8 +638,8 @@ pub fn resolveCustomModel(ar: Allocator, settings_json: []const u8, raw_model: [
         .contextWindow = if (ctx > 0) @intCast(ctx) else null,
         .maxOutputTokens = if (max_out > 0) @intCast(max_out) else null,
     }, .{ .emit_null_optional_fields = false }) catch return null;
-    const slug = sanitizeProviderSlug(ar, getStr(hit.p, "id")) catch return null;
-    const mid = trim(getStr(hit.m, "id"));
+    const slug = sanitizeProviderSlug(ar, getStr(matched.p, "id")) catch return null;
+    const mid = trim(getStr(matched.m, "id"));
     const model_id = if (slug.len == 0) mid else if (mid.len == 0) slug else std.fmt.allocPrint(ar, "{s}/{s}", .{ slug, mid }) catch return null;
     return .{ .model_id = model_id, .startup_json = startup };
 }

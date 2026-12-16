@@ -138,9 +138,11 @@ pub const Models = struct {
     deferred_settings_save: bool = false,
     fetch_ticket: ?u64 = null,
     fetch_id: ?[]u8 = null,
+    fetch_auto_save: bool = false,
     fetched_provider: Str = "",
     fetched_models: []const p.CustomModelEntry = &.{},
     fetched_json: ?std.json.Value = null,
+    model_refresh_ticket: ?u64 = null,
     sandbox_status: Str = "",
     sandbox_test_result: ?p.SandboxTestResult = null,
     updater: ?p.AppUpdateState = null,
@@ -1830,7 +1832,10 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     projectCliLabels(d);
 }
 
-/// A discovery result is a draft. Keep manually configured models, switches and overrides.
+/// Fresh upstream discovery result: upstream metadata is the source of truth so
+/// re-fetching always picks up newly added/updated models and drops removed ones,
+/// while preserving only the user's local `enabled` and `agents` preferences for
+/// models that still exist upstream.
 fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: std.json.Value) !std.json.Value {
     if (response != .object) return error.InvalidModels;
     var models = response.object.get("models") orelse .null;
@@ -1839,19 +1844,32 @@ fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: 
     const saved = try parse(struct { settings: struct { model_providers: ?[]const struct { id: Str, models: ?[]const std.json.Value = null } = null } }, a, json orelse return models);
     for (saved.settings.model_providers orelse &.{}) |provider| {
         if (!same(id, provider.id)) continue;
-        for (provider.models orelse &.{}) |configured| {
-            if (configured != .object) continue;
-            const key = configured.object.get("id") orelse continue;
-            if (key != .string) continue;
-            for (models.array.items) |*row| {
-                if (row.* != .object) continue;
-                const model_id = row.object.get("id") orelse continue;
-                if (model_id != .string) continue;
-                if (!same(model_id.string, key.string)) continue;
-                var fields = configured.object.iterator();
-                while (fields.next()) |field| try row.object.put(a, field.key_ptr.*, field.value_ptr.*);
+        // Build lookup of previously saved model entries so we preserve user toggles without clobbering fresh upstream metadata.
+        for (models.array.items) |*row| {
+            if (row.* != .object) continue;
+            const model_id = row.object.get("id") orelse continue;
+            if (model_id != .string) continue;
+            var matched = false;
+            for (provider.models orelse &.{}) |configured| {
+                if (configured != .object) continue;
+                const key = configured.object.get("id") orelse continue;
+                if (key != .string or !same(model_id.string, key.string)) continue;
+                matched = true;
+                if (configured.object.get("enabled")) |en| if (en == .bool) {
+                    try row.object.put(a, "enabled", en);
+                };
+                if (configured.object.get("agents")) |ag| if (ag == .array and ag.array.items.len > 0) {
+                    var clean = std.json.Array.init(a);
+                    for (ag.array.items) |it| {
+                        if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) continue;
+                        try clean.append(it);
+                    }
+                    if (clean.items.len > 0) try row.object.put(a, "agents", .{ .array = clean });
+                };
                 break;
-            } else try models.array.append(configured);
+            }
+            // Newly discovered upstream models default to enabled.
+            if (!matched) try row.object.put(a, "enabled", .{ .bool = true });
         }
         break;
     }
@@ -2237,6 +2255,7 @@ fn consume(d: *D, node: *const Item) !void {
         dag_run_list,
         settings_get,
         browser_surface_open,
+        save_fetched_provider: Str,
     };
     var post_commit: PostCommit = .none;
     const slot: Slot = out: {
@@ -2387,6 +2406,10 @@ fn consume(d: *D, node: *const Item) !void {
             d.work.runtimes = runtimes;
             d.modal.data.runtimes = runtimes;
             if (d.config.persist and runtimes.len > 0) d.bootstrap.updateProbe(d.a, bytes);
+            if (m.model_refresh_ticket) |rt| if (node.ticket >= rt) {
+                m.model_refresh_ticket = null;
+                d.noticeKindIcon(.success, d.modal.local("Models refreshed", "模型列表已刷新"), .check_circle);
+            };
             break :out .probe;
         }
         if (same(method, "cli.config.get") or same(method, "cli.config.save")) {
@@ -2967,25 +2990,45 @@ fn consume(d: *D, node: *const Item) !void {
             return syncTerminal(d);
         }
         if (same(method, "providers.test_connection") or same(method, "providers.fetch_models")) {
+            const zh = d.modal.language() != .en;
             if (same(method, "providers.test_connection")) {
                 const v = try parse(p.TestProviderConnectionResult, a, bytes);
-                m.provider_status = if (v.ok) try std.fmt.allocPrint(a, "Connected · {d} ms", .{v.latency_ms}) else v.@"error";
+                if (v.ok) {
+                    const msg = if (zh)
+                        try std.fmt.allocPrint(a, "连接成功 · {d} ms", .{v.latency_ms})
+                    else
+                        try std.fmt.allocPrint(a, "Connected · {d} ms", .{v.latency_ms});
+                    m.provider_status = msg;
+                    d.noticeKindIcon(.success, msg, .check_circle);
+                } else {
+                    const err_msg = if (v.@"error".len > 0) v.@"error" else d.modal.local("Connection test failed", "连接测试失败");
+                    m.provider_status = err_msg;
+                    d.noticeKind(.err, err_msg);
+                }
             } else {
                 if (node.ticket != m.fetch_ticket) return;
+                const auto_save = m.fetch_auto_save;
+                m.fetch_auto_save = false;
                 const v = try parse(p.FetchProviderModelsResult, a, bytes);
                 if (v.@"error".len != 0) {
                     m.provider_status = v.@"error";
+                    d.noticeKind(.err, v.@"error");
                 } else {
                     const fetch_id = m.fetch_id orelse return;
                     const id = try a.dupe(u8, fetch_id);
                     const raw = try discoveredModels(a, m.settings_json, id, try parse(std.json.Value, a, bytes));
                     const models = try std.json.parseFromValueLeaky([]const p.CustomModelEntry, a, raw, p.parse_options);
-                    const status = try std.fmt.allocPrint(a, "{d} models available", .{models.len});
+                    const status = if (zh)
+                        try std.fmt.allocPrint(a, "已刷新 {d} 个模型", .{models.len})
+                    else
+                        try std.fmt.allocPrint(a, "Refreshed {d} models", .{models.len});
                     m.store_projection_revision = null;
                     m.fetched_provider = id;
                     m.fetched_json = raw;
                     m.fetched_models = models;
                     m.provider_status = status;
+                    d.noticeKindIcon(.success, status, .check_circle);
+                    if (auto_save) post_commit = .{ .save_fetched_provider = id };
                     break :out .fetched_models;
                 }
             }
@@ -3051,6 +3094,15 @@ fn consume(d: *D, node: *const Item) !void {
             if (d.work.workspace_open and d.pane.tab == .browser and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {
                 m.surface = try browser.Surface.open(d, d.pane.browser.engine.socket_path);
                 d.pane.browser.last_size = null;
+            }
+        },
+        .save_fetched_provider => |prov_id| {
+            for (d.modal.data.settings.model_providers orelse &.{}) |existing| {
+                if (!same(existing.id, prov_id)) continue;
+                var updated = existing;
+                updated.models = m.fetched_models;
+                @import("actions.zig").saveProvider(d, updated) catch {};
+                break;
             }
         },
     }

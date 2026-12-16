@@ -99,7 +99,7 @@ const provider_presets = [_]PresetSpec{
     .{ .id = "lmstudio", .name = "LM Studio (Local)", .name_zh = "LM Studio (本地)", .category = .local, .api = "openai-completions", .base_url = "http://127.0.0.1:1234/v1" },
     .{ .id = "vllm", .name = "vLLM (Self-hosted)", .name_zh = "vLLM (自部署)", .category = .local, .api = "openai-completions", .base_url = "http://127.0.0.1:8000/v1" },
     .{ .id = "newapi", .name = "New API / One API", .name_zh = "New API / One API 中转", .category = .local, .api = "multi", .base_url = "https://your-relay.example.com/v1" },
-    .{ .id = "magpie", .name = "Magpie (Local Gateway)", .name_zh = "Magpie (本地网关)", .category = .local, .api = "magpie", .base_url = "http://127.0.0.1:3425" },
+    .{ .id = "magpie", .name = "Magpie (Local Gateway)", .name_zh = "Magpie (本地网关)", .category = .local, .api = "multi", .base_url = "http://127.0.0.1:3425" },
 };
 
 // MyGo exposes one DeepSeek provider in the directory. Its Anthropic route
@@ -332,14 +332,27 @@ fn agentMiniChip(c: *w.UiContext, x: f32, y: f32, max_w: f32, rid: m.Str) !f32 {
     return pw;
 }
 
+fn normalizeDisplayApi(raw: m.Str) m.Str {
+    if (m.equal(raw, "magpie")) return "multi";
+    return m.fallback(raw, "openai-responses");
+}
+
 fn protocolShortLabel(s: *const m.SettingsState, api: m.Str) m.Str {
-    if (m.equal(api, "magpie")) return s.local("Magpie gateway", "Magpie 网关");
     if (m.equal(api, "openai-responses")) return "Responses";
     if (m.equal(api, "openai-completions")) return "OpenAI";
     if (m.equal(api, "anthropic-messages")) return "Anthropic";
     if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return "Gemini";
-    if (m.equal(api, "multi")) return s.local("Multi-protocol", "多协议");
+    if (m.equal(api, "multi") or m.equal(api, "magpie")) return s.local("Multi-protocol", "多协议");
     return m.fallback(api, s.local("Custom", "自定义"));
+}
+
+fn protocolDisplayLabel(s: *const m.SettingsState, api: m.Str) m.Str {
+    if (m.equal(api, "openai-responses")) return s.local("OpenAI Responses", "OpenAI 响应协议 (Responses)");
+    if (m.equal(api, "openai-completions")) return s.local("OpenAI Chat Completions", "OpenAI 兼容协议 (Completions)");
+    if (m.equal(api, "anthropic-messages")) return s.local("Anthropic Messages", "Anthropic 消息协议 (Messages)");
+    if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return s.local("Google Gemini", "Google Gemini 协议");
+    if (m.equal(api, "multi") or m.equal(api, "magpie")) return s.local("Multi-protocol (Auto)", "多协议 (自动路由)");
+    return m.fallback(api, s.local("Custom", "自定义协议"));
 }
 
 fn builtinDisplayName(rid: m.Str, fallback_name: m.Str) m.Str {
@@ -442,12 +455,58 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
     return e.text();
 }
 
+fn opencodeInstalled(data: *const m.SettingsData) bool {
+    const rt = g.runtime(data, "opencode") orelse return false;
+    return rt.Available;
+}
+
+fn isOpenCodeGoId(raw: m.Str) bool {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(t, "opencode-go") or std.ascii.startsWithIgnoreCase(t, "opencode-go-");
+}
+
+fn isOpenCodeGoUrl(raw: m.Str) bool {
+    const u = std.mem.trim(u8, raw, " \t\r\n");
+    if (u.len == 0) return false;
+    return matches(u, "/inference/go") or matches(u, "/zen/go");
+}
+
+fn isOpenCodeGoConfig(cfg: pcol.ProviderConfig) bool {
+    return isOpenCodeGoId(cfg.id) or isOpenCodeGoUrl(cfg.base_url);
+}
+
+/// Primary OpenCode Go custom provider merged into built-in `opencode` when OpenCode CLI is installed.
+fn mergedOpenCodeGoConfig(data: *const m.SettingsData) ?pcol.ProviderConfig {
+    if (!opencodeInstalled(data)) return null;
+    const saved = data.settings.model_providers orelse return null;
+    for (saved) |cfg| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, cfg.id, " \t\r\n"), "opencode-go")) return cfg;
+    }
+    for (saved) |cfg| {
+        if (isOpenCodeGoConfig(cfg)) return cfg;
+    }
+    return null;
+}
+
+fn isMergedIntoOpenCode(data: *const m.SettingsData, cfg: pcol.ProviderConfig) bool {
+    const merged = mergedOpenCodeGoConfig(data) orelse return false;
+    return std.ascii.eqlIgnoreCase(merged.id, cfg.id);
+}
+
 const Provider = struct {
     key: u64,
     config: pcol.ProviderConfig,
     builtin: bool = false,
     creating: bool = false,
     runtime: ?pcol.RuntimeInfo = null,
+    /// Attached OpenCode Go custom provider merged into built-in `opencode` when OpenCode CLI is installed.
+    attached_custom: ?pcol.ProviderConfig = null,
+
+    fn customProvider(self: Provider) ?Provider {
+        if (!self.builtin) return self;
+        const cfg = self.attached_custom orelse return null;
+        return .{ .key = providerId(cfg.id, false), .config = cfg };
+    }
 };
 
 fn startNewProvider(f: *m.Frame) !void {
@@ -497,8 +556,9 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
 
     const rt = prov.runtime orelse pcol.RuntimeInfo{};
     const runtime_models = rt.Models orelse &.{};
+    const attached_models = if (prov.attached_custom) |ac| (ac.models orelse &.{}) else &.{};
     const custom_models = prov.config.models orelse &.{};
-    const count = if (prov.builtin) runtime_models.len else custom_models.len;
+    const count = if (prov.builtin) runtime_models.len + attached_models.len else custom_models.len;
 
     const title = if (prov.builtin)
         builtinDisplayName(prov.config.id, prov.config.name)
@@ -528,6 +588,13 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
                     if (acc.email.len > 0) break :blk acc.email;
                     if (acc.logged_in) break :blk m.fallback(acc.workspace, s.local("Connected", "已连接"));
                 }
+            }
+            if (prov.attached_custom) |ac| {
+                const oauth = findProviderOAuth(&s.data, ac.id);
+                if (oauth != null and oauth.?.connected) {
+                    break :blk try f.fmt("Go OAuth · {d} {s}", .{ count, s.local(if (count == 1) "model" else "models", "个模型") });
+                }
+                break :blk try f.fmt("Go · {d} {s}", .{ count, s.local(if (count == 1) "model" else "models", "个模型") });
             }
             if (count > 0) break :blk try f.fmt("{d} {s}", .{ count, s.local(if (count == 1) "model" else "models", "个模型") });
             break :blk if (rt.Available) s.local("Installed", "已安装") else s.local("Not installed", "未安装");
@@ -606,11 +673,17 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     const saved = s.data.settings.model_providers orelse &.{};
     var current = s.provider orelse providerId("codex", true);
     if (s.new_provider == null) {
+        if (mergedOpenCodeGoConfig(&s.data)) |merged| {
+            if (providerId(merged.id, false) == current) {
+                current = providerId("opencode", true);
+                s.provider = current;
+            }
+        }
         const builtin = for (g.runtime_ids) |rid| {
             if (providerId(rid, true) == current) break true;
         } else false;
         const exists = for (saved) |cfg| {
-            if (providerId(cfg.id, false) == current) break true;
+            if (!isMergedIntoOpenCode(&s.data, cfg) and providerId(cfg.id, false) == current) break true;
         } else false;
         if (!builtin and !exists) {
             current = providerId("codex", true);
@@ -627,7 +700,9 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     // Pass 1: logged-in or available runtimes first
     for (g.runtime_ids, g.runtime_names, 0..) |rid, label, i| {
         const display = builtinDisplayName(rid, label);
-        if (matches(display, query) or matches(label, query) or matches(rid, query)) visible_builtins += 1;
+        const attached = if (m.equal(rid, "opencode")) mergedOpenCodeGoConfig(&s.data) else null;
+        const attached_hit = if (attached) |ac| (matches(ac.name, query) or matches(ac.id, query) or matches(ac.base_url, query)) else false;
+        if (matches(display, query) or matches(label, query) or matches(rid, query) or attached_hit) visible_builtins += 1;
         const rt = g.runtime(&s.data, rid);
         const ready = if (rt) |info| (if (std.ascii.eqlIgnoreCase(rid, "pi")) info.Available else (runtimeLoggedIn(info) or info.Available)) else false;
         if (ready) {
@@ -660,13 +735,16 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
         const rid = g.runtime_ids[idx];
         const label = g.runtime_names[idx];
         const display = builtinDisplayName(rid, label);
+        const attached = if (m.equal(rid, "opencode")) mergedOpenCodeGoConfig(&s.data) else null;
         const prov = Provider{
             .key = providerId(rid, true),
             .config = .{ .id = rid, .name = display },
             .builtin = true,
             .runtime = g.runtime(&s.data, rid),
+            .attached_custom = attached,
         };
-        const hit_query = matches(display, query) or matches(label, query) or matches(rid, query);
+        const attached_hit = if (attached) |ac| (matches(ac.name, query) or matches(ac.id, query) or matches(ac.base_url, query)) else false;
+        const hit_query = matches(display, query) or matches(label, query) or matches(rid, query) or attached_hit;
         if (hit_query) {
             const row_r = p.spacedRow(46, 3);
             if (try providerCardEx(p, prov, current, row_r, false)) current = prov.key;
@@ -680,10 +758,14 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
 
     // Section 2: Custom providers (N) with inline quick '+' icon button
     if (visible_builtins > 0 or query.len == 0) p.y += 8;
+    var unmerged_count: usize = 0;
+    for (saved) |cfg| {
+        if (!isMergedIntoOpenCode(&s.data, cfg)) unmerged_count += 1;
+    }
     const sec2 = p.spacedRow(22, 4);
     if (!sec2.intersect(p.view).isEmpty()) {
-        const hdr = if (saved.len > 0)
-            try f.fmt("{s} ({d})", .{ s.local("Custom providers", "自定义供应商"), saved.len })
+        const hdr = if (unmerged_count > 0)
+            try f.fmt("{s} ({d})", .{ s.local("Custom providers", "自定义供应商"), unmerged_count })
         else
             s.local("Custom providers", "自定义供应商");
         try c.labelWeight(rect(sec2.x + 6, sec2.y, @max(10, sec2.w - 30), sec2.h), hdr, 11, .medium, pal.text_subtle, false);
@@ -695,6 +777,7 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     }
 
     for (saved) |cfg| {
+        if (isMergedIntoOpenCode(&s.data, cfg)) continue;
         const prov = custom(cfg);
         const hit_query = matches(cfg.name, query) or matches(cfg.id, query) or matches(cfg.base_url, query);
         if (hit_query) {
@@ -722,15 +805,57 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     return selected;
 }
 
+fn cloneCustomModelEntry(aa: std.mem.Allocator, entry: pcol.CustomModelEntry) !pcol.CustomModelEntry {
+    var copy = entry;
+    copy.id = try aa.dupe(u8, entry.id);
+    copy.name = try aa.dupe(u8, entry.name);
+    copy.default_service_tier = try aa.dupe(u8, entry.default_service_tier);
+    copy.owned_by = try aa.dupe(u8, entry.owned_by);
+    if (entry.efforts) |list| {
+        const dup = try aa.alloc(m.Str, list.len);
+        for (list, dup) |s_in, *dst| dst.* = try aa.dupe(u8, s_in);
+        copy.efforts = dup;
+    }
+    if (entry.service_tiers) |tiers| {
+        const dup = try aa.alloc(pcol.ServiceTierOption, tiers.len);
+        for (tiers, dup) |t_in, *dst| {
+            dst.* = .{
+                .tier = try aa.dupe(u8, t_in.tier),
+                .name = try aa.dupe(u8, t_in.name),
+                .description = try aa.dupe(u8, t_in.description),
+            };
+        }
+        copy.service_tiers = dup;
+    }
+    if (entry.native_endpoints) |eps| {
+        const dup = try aa.alloc(m.Str, eps.len);
+        for (eps, dup) |ep, *dst| dst.* = try aa.dupe(u8, ep);
+        copy.native_endpoints = dup;
+    }
+    if (entry.agents) |agents| {
+        const dup = try aa.alloc(m.Str, agents.len);
+        for (agents, dup) |ag, *dst| dst.* = try aa.dupe(u8, ag);
+        copy.agents = dup;
+    }
+    return copy;
+}
+
 fn syncModelsDraft(s: *m.SettingsState, key: u64, saved: []const pcol.CustomModelEntry) !void {
     var h: u64 = key;
     for (saved) |entry| {
         h = m.keyed(h, entry.id);
         h = m.keyed(h, entry.name);
-        h ^= @as(u64, @intFromBool(entry.enabled)) << 1;
-        h ^= @as(u64, @intFromBool(entry.reasoning)) << 2;
-        h ^= @as(u64, @intFromBool(entry.input_images)) << 3;
-        h ^= @as(u64, @intCast(@max(0, entry.context_window)));
+        const flags: [1]u8 = .{
+            (@as(u8, @intFromBool(entry.enabled)) << 0) |
+                (@as(u8, @intFromBool(entry.reasoning)) << 1) |
+                (@as(u8, @intFromBool(entry.input_images)) << 2) |
+                (@as(u8, @intFromBool(entry.tool_calling orelse false)) << 3),
+        };
+        h = m.keyed(h, &flags);
+        h = m.keyed(h, std.mem.asBytes(&entry.context_window));
+        h = m.keyed(h, std.mem.asBytes(&entry.max_tokens));
+        for (entry.efforts orelse &.{}) |ef| h = m.keyed(h, ef);
+        for (entry.agents orelse &.{}) |ag| h = m.keyed(h, ag);
     }
     if (s.provider_models_key == key and s.provider_models_source_hash == h) return;
     s.provider_models_key = key;
@@ -740,10 +865,7 @@ fn syncModelsDraft(s: *m.SettingsState, key: u64, saved: []const pcol.CustomMode
     s.provider_models_arena = std.heap.ArenaAllocator.init(s.allocator);
     const aa = s.provider_models_arena.?.allocator();
     for (saved) |entry| {
-        var copy = entry;
-        copy.id = try aa.dupe(u8, entry.id);
-        copy.name = try aa.dupe(u8, entry.name);
-        try s.provider_models_draft.append(s.allocator, copy);
+        try s.provider_models_draft.append(s.allocator, try cloneCustomModelEntry(aa, entry));
     }
 }
 
@@ -752,10 +874,21 @@ fn ensureModelsArena(s: *m.SettingsState) std.mem.Allocator {
     return s.provider_models_arena.?.allocator();
 }
 
+/// Canonical agents eligible for third-party custom providers: every agent except `agy`.
+pub const custom_provider_agents = [_]m.Str{ "codex", "claude", "dim", "pi", "opencode" };
+
+/// Agents permitted to reuse shared Codex OAuth sessions (ONLY Codex OAuth may be shared; never `agy`).
+pub const codex_oauth_shared_agents = [_]m.Str{ "dim", "pi", "opencode" };
+
+fn isAgyId(raw: m.Str) bool {
+    return m.equal(pcol.canonicalRuntimeId(raw), "agy");
+}
+
 fn maskFromAgents(agents: []const m.Str, api: m.Str) u32 {
     var mask: u32 = 0;
     const list = if (agents.len > 0) agents else protocolRuntimes(api);
     for (g.runtime_ids, 0..) |rid, i| {
+        if (isAgyId(rid)) continue;
         if (hasAgent(list, rid)) mask |= (@as(u32, 1) << @intCast(i));
     }
     return mask;
@@ -764,6 +897,7 @@ fn maskFromAgents(agents: []const m.Str, api: m.Str) u32 {
 fn agentsFromMask(c: *w.UiContext, mask: u32) ![]const m.Str {
     var list: std.ArrayList(m.Str) = .empty;
     for (g.runtime_ids, 0..) |rid, i| {
+        if (isAgyId(rid)) continue;
         if ((mask & (@as(u32, 1) << @intCast(i))) != 0) try list.append(c.temp(), rid);
     }
     return list.items;
@@ -900,44 +1034,92 @@ test "OpenCode Go preset binds its canonical endpoint, agents and advertised mod
     try t.expectEqualStrings("https://opencode.ai/inference/go/anthropic", url.text());
 }
 
+fn presetHost(raw_url: m.Str) m.Str {
+    var s = std.mem.trim(u8, raw_url, " \t\r\n");
+    if (std.mem.startsWith(u8, s, "https://")) {
+        s = s["https://".len..];
+    } else if (std.mem.startsWith(u8, s, "http://")) {
+        s = s["http://".len..];
+    }
+    if (std.mem.indexOfScalar(u8, s, '/')) |slash| s = s[0..slash];
+    return s;
+}
+
 fn presetCatalog(p: *l.Pane, key: u64) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
+    const pal = c.palette;
     try p.section(s.local("Preset providers", "预设供应商"));
+    p.pad(18);
+    const saved_body = p.body;
+    const extra_x: f32 = if (p.body.w >= 420) 6 else 0;
+    p.body = p.body.inset(.symmetric(extra_x, 0));
+    defer p.body = saved_body;
+
     const search_key = w.childId(key, id("preset.search"));
     const search = try s.editor(search_key, "", false);
-    const search_r = p.spacedRow(30, 8);
-    if (!search_r.intersect(p.view).isEmpty()) {
-        _ = try glassSearchInput(c, search_key, search_r, search, s.local("Search preset providers…", "搜索预设供应商…"));
-    }
     const filter_key = w.childId(key, id("preset.category"));
     var category: PresetCategory = @fromBackingInt(@intCast((try c.memory(filter_key)).index));
     const labels = [_]m.Str{ s.local("All", "全部"), s.local("Cloud", "主流云端"), s.local("Anthropic API", "Anthropic 协议"), s.local("Gateway & local", "网关与本地") };
-    var filters = p.spacedRow(24, 8);
-    var x = filters.x;
-    for (labels, std.enums.values(PresetCategory)) |label, cat| {
-        const width = @min(filters.w, 18 + try textWidth(c, label, 11, .medium));
-        if (x > filters.x and x + width > filters.right()) {
-            filters = p.spacedRow(24, 8);
-            x = filters.x;
+
+    const single_bar = p.body.w >= 640;
+    if (single_bar) {
+        const bar = p.spacedRow(34, 18);
+        const search_w = std.math.clamp(bar.w * 0.32, 220, 280);
+        const search_r = rect(bar.right() - search_w, bar.y, search_w, 34);
+        if (!search_r.intersect(p.view).isEmpty()) {
+            _ = try glassSearchInput(c, search_key, search_r, search, s.local("Search preset providers…", "搜索预设供应商…"));
         }
-        const pill = rect(x, filters.y, width, filters.h);
-        x += width + 4;
-        if (pill.intersect(p.view).isEmpty()) continue;
-        const hit = try c.control(w.childId(filter_key, @backingInt(cat)), pill, true);
-        if (hit.clicked) {
-            category = cat;
-            (try c.memory(filter_key)).index = @backingInt(cat);
-            c.requestFrame();
+        var x = bar.x;
+        const pills_right = search_r.x - 14;
+        for (labels, std.enums.values(PresetCategory)) |label, cat| {
+            const width = @min(@max(0, pills_right - x), 24 + try textWidth(c, label, 11.5, .medium));
+            if (width < 28) break;
+            const pill = rect(x, bar.y + 2, width, 30);
+            x += width + 8;
+            if (pill.intersect(p.view).isEmpty()) continue;
+            const hit = try c.control(w.childId(filter_key, @backingInt(cat)), pill, true);
+            if (hit.clicked) {
+                category = cat;
+                (try c.memory(filter_key)).index = @backingInt(cat);
+                c.requestFrame();
+            }
+            const active = category == cat;
+            try c.border(pill, pill.h / 2, if (active) pal.accent_surface else if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (active) alpha(pal.accent, 0.55) else if (hit.hovered) ui.glass.glassHoverBorder(pal) else pal.border_subtle, 1 / c.scale);
+            try c.labelWeight(pill, label, 11.5, if (active) .semibold else .medium, if (active) pal.accent else pal.text_muted, true);
         }
-        const active = category == cat;
-        try c.border(pill, pill.h / 2, if (active) c.palette.accent_surface else if (hit.hovered) ui.glass.glassHoverBg(c.palette) else ui.glass.glassControlBg(c.palette, false), if (active) c.palette.accent else if (hit.hovered) ui.glass.glassHoverBorder(c.palette) else c.palette.border_subtle, 1 / c.scale);
-        try c.labelWeight(pill, label, 11, .medium, if (active) c.palette.accent else c.palette.text_muted, true);
+    } else {
+        const search_r = p.spacedRow(34, 12);
+        if (!search_r.intersect(p.view).isEmpty()) {
+            _ = try glassSearchInput(c, search_key, search_r, search, s.local("Search preset providers…", "搜索预设供应商…"));
+        }
+        var filters = p.spacedRow(30, 14);
+        var x = filters.x;
+        for (labels, std.enums.values(PresetCategory)) |label, cat| {
+            const width = @min(filters.w, 24 + try textWidth(c, label, 11.5, .medium));
+            if (x > filters.x and x + width > filters.right()) {
+                filters = p.spacedRow(30, 10);
+                x = filters.x;
+            }
+            const pill = rect(x, filters.y, width, filters.h);
+            x += width + 8;
+            if (pill.intersect(p.view).isEmpty()) continue;
+            const hit = try c.control(w.childId(filter_key, @backingInt(cat)), pill, true);
+            if (hit.clicked) {
+                category = cat;
+                (try c.memory(filter_key)).index = @backingInt(cat);
+                c.requestFrame();
+            }
+            const active = category == cat;
+            try c.border(pill, pill.h / 2, if (active) pal.accent_surface else if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (active) alpha(pal.accent, 0.55) else if (hit.hovered) ui.glass.glassHoverBorder(pal) else pal.border_subtle, 1 / c.scale);
+            try c.labelWeight(pill, label, 11.5, if (active) .semibold else .medium, if (active) pal.accent else pal.text_muted, true);
+        }
     }
 
-    const cols: usize = if (p.body.w >= 486) 3 else if (p.body.w >= 284) 2 else 1;
-    const gap: f32 = 8;
+    const cols: usize = if (p.body.w >= 620) 3 else if (p.body.w >= 380) 2 else 1;
+    const gap: f32 = 14;
+    const card_h: f32 = 94;
     var visible: usize = 0;
     var row: w.Rect = .{};
     const query = std.mem.trim(u8, search.text(), " \t\r\n");
@@ -946,45 +1128,69 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
         const label = pre.label(s);
         if (!matches(pre.name, query) and !matches(label, query) and !matches(pre.id, query) and !matches(pre.base_url, query)) continue;
         const col = visible % cols;
-        if (col == 0) row = p.spacedRow(68, gap);
+        if (col == 0) row = p.spacedRow(card_h, gap);
         visible += 1;
         const width = (row.w + gap) / @as(f32, @floatFromInt(cols)) - gap;
         const card = rect(row.x + @as(f32, @floatFromInt(col)) * (width + gap), row.y, width, row.h);
         if (card.intersect(p.view).isEmpty()) continue;
         const hit = try c.control(w.childId(id("provider.preset"), i), card, true);
-        const pal = c.palette;
-        try c.border(card, 10, if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (hit.hovered or (hit.focused and c.focus_visible)) pal.accent else ui.glass.glassCardBorder(pal), 1 / c.scale);
+        if (hit.hovered) {
+            var sh = c.pixels(card);
+            sh[1] += 2 * c.scale;
+            try c.scene.shadow(sh, 11 * c.scale, alpha(ui.theme.hex(0x121c2a), if (pal.dark) 0.28 else 0.06), 7 * c.scale, c.pixels(card), false);
+            const hover_fill = if (pal.dark) alpha(pal.surface_raised, 0.72) else alpha(white, 0.96);
+            try c.border(card, 11, hover_fill, alpha(pal.accent, 0.58), 1 / c.scale);
+        } else {
+            const rest_fill = if (pal.dark) alpha(white, 0.035) else alpha(white, 0.84);
+            try c.border(card, 11, rest_fill, if (hit.focused and c.focus_visible) pal.focus else ui.glass.glassCardBorder(pal), 1 / c.scale);
+        }
+
+        const pad_x: f32 = 14;
         const running = m.equal(pre.id, "magpie") and s.data.magpie_base_url.len != 0;
-        try brandTile(c, pre.id, label, rect(card.x + 8, card.y + 9, 26, 26), if (running) .success else .neutral);
-        try c.labelWeight(rect(card.x + 40, card.y + 6, card.w - 48, 30), label, 12.5, .semibold, pal.text, false);
+        const tile_r = rect(card.x + pad_x, card.y + 13, 34, 34);
+        try brandTile(c, pre.id, label, tile_r, if (running) .success else .neutral);
+
+        const title_x = tile_r.right() + 11;
+        const title_w = @max(10, card.right() - pad_x - title_x);
+        try c.labelWeight(rect(title_x, card.y + 12, title_w, 19), label, 13, .semibold, pal.text, false);
+        const host_url = if (m.equal(pre.id, "magpie")) m.fallback(s.data.magpie_base_url, pre.base_url) else pre.base_url;
+        try c.labelStyled(rect(title_x, card.y + 32, title_w, 15), presetHost(host_url), .{
+            .px = 11,
+            .mono = true,
+            .color = pal.text_subtle,
+        });
+
+        try c.box(rect(card.x + pad_x, card.y + 56, @max(0, card.w - 2 * pad_x), 1 / c.scale), 0, alpha(pal.border_subtle, 0.72));
 
         const agents = protocolRuntimes(pre.api);
-        const mark: f32 = 12;
-        const right = card.right() - 8;
+        const mark: f32 = 13;
+        const icon_gap: f32 = 5;
+        const right = card.right() - pad_x;
         const proto_lbl = protocolShortLabel(s, pre.api);
-        const badge_need = 12 + try textWidth(c, proto_lbl, 10, .medium);
-        const max_icons_w = @max(0, card.w - 22 - badge_need);
-        const max_icons: usize = @intFromFloat(@floor(max_icons_w / (mark + 2)));
+        const badge_need = 16 + try textWidth(c, proto_lbl, 10.5, .medium);
+        const max_icons_w = @max(0, card.w - 2 * pad_x - 10 - badge_need);
+        const max_icons: usize = @intFromFloat(@floor((max_icons_w + icon_gap) / (mark + icon_gap)));
         const shown_icons = if (agents.len <= max_icons) agents.len else @min(agents.len, max_icons -| 1);
         const overflow = agents.len - shown_icons;
         const overflow_txt = if (overflow > 0) try f.fmt("+{d}", .{overflow}) else "";
-        const overflow_w = if (overflow > 0) 6 + try textWidth(c, overflow_txt, 9.5, .medium) else 0;
-        const icons_total_w = @as(f32, @floatFromInt(shown_icons)) * (mark + 2) + overflow_w;
+        const overflow_w = if (overflow > 0) 6 + try textWidth(c, overflow_txt, 10, .medium) else 0;
+        const icons_total_w = (if (shown_icons > 0) @as(f32, @floatFromInt(shown_icons)) * mark + @as(f32, @floatFromInt(shown_icons - 1)) * icon_gap else 0) + (if (overflow > 0 and shown_icons > 0) icon_gap else 0) + overflow_w;
         var ax = right - icons_total_w;
-        const badge_w = @min(@max(0, ax - card.x - 10), badge_need);
-        const badge = rect(card.x + 8, card.y + 40, badge_w, 18);
-        try c.border(badge, 5, pal.accent_surface, pal.border_subtle, 1 / c.scale);
-        try c.labelWeight(badge, proto_lbl, 10, .medium, pal.text_muted, true);
-        for (agents[0..shown_icons]) |agent| {
-            try c.runtimeBrand(agent, rect(ax, badge.y + 3, mark, mark), pal.text);
-            ax += mark + 2;
+        const badge_w = @min(@max(0, ax - (card.x + pad_x) - 10), badge_need);
+        const badge = rect(card.x + pad_x, card.y + 64, badge_w, 20);
+        try c.border(badge, 6, pal.accent_surface, alpha(pal.accent, 0.16), 1 / c.scale);
+        try c.labelWeight(badge, proto_lbl, 10.5, .medium, pal.text_muted, true);
+        for (agents[0..shown_icons], 0..) |agent, ai| {
+            try c.runtimeBrand(agent, rect(ax, badge.y + 3.5, mark, mark), pal.text);
+            ax += mark + (if (ai + 1 < shown_icons or overflow > 0) icon_gap else 0);
         }
         if (overflow > 0) {
-            try c.labelWeight(rect(ax + 1, badge.y, overflow_w, badge.h), overflow_txt, 9.5, .medium, pal.text_subtle, false);
+            try c.labelWeight(rect(ax + 1, badge.y, overflow_w, badge.h), overflow_txt, 10, .medium, pal.text_subtle, false);
         }
         if (hit.clicked) try choosePreset(f, key, pre);
     }
-    if (visible == 0) try c.label(p.row(30), s.local("No matching providers", "没有匹配的供应商"), 12, c.palette.text_muted, true);
+    if (visible == 0) try c.label(p.spacedRow(36, 12), s.local("No matching providers", "没有匹配的供应商"), 12.5, pal.text_muted, true);
+    p.pad(6);
 }
 
 fn headersEditor(p: *l.Pane, key: u64, saved_headers: ?pcol.Map(m.Str)) !?pcol.Map(m.Str) {
@@ -997,15 +1203,15 @@ fn headersEditor(p: *l.Pane, key: u64, saved_headers: ?pcol.Map(m.Str)) !?pcol.M
         s.provider_header_synced = sync_key;
         s.provider_header_rows = count_saved;
     }
-    const hdr_r = p.spacedRow(28, 6);
+    const hdr_r = p.spacedRow(32, 8);
     if (!hdr_r.intersect(p.view).isEmpty()) {
-        try c.label(rect(hdr_r.x, hdr_r.y, @max(40, hdr_r.w - 160), 26), try f.fmt("{s} ({d})", .{ s.local("HTTP headers", "HTTP 请求头"), s.provider_header_rows }), 12.5, c.palette.text_muted, false);
+        try c.label(rect(hdr_r.x, hdr_r.y, @max(40, hdr_r.w - 160), 30), try f.fmt("{s} ({d})", .{ s.local("HTTP headers", "HTTP 请求头"), s.provider_header_rows }), 12.5, c.palette.text_muted, false);
         const bw: f32 = 72;
-        if (try l.glassButton(c, w.childId(key, 40), rect(hdr_r.right() - bw * 2 - 6, hdr_r.y, bw, 25), if (s.provider_headers_open) s.local("Hide", "收起") else s.local("Edit", "编辑"), null, true)) {
+        if (try l.glassButton(c, w.childId(key, 40), rect(hdr_r.right() - bw * 2 - 8, hdr_r.y + 2, bw, 28), if (s.provider_headers_open) s.local("Hide", "收起") else s.local("Edit", "编辑"), null, true)) {
             s.provider_headers_open = !s.provider_headers_open;
             c.requestFrame();
         }
-        if (try l.glassButton(c, w.childId(key, 41), rect(hdr_r.right() - bw, hdr_r.y, bw, 25), s.local("Add", "添加"), .plus, true)) {
+        if (try l.glassButton(c, w.childId(key, 41), rect(hdr_r.right() - bw, hdr_r.y + 2, bw, 28), s.local("Add", "添加"), .plus, true)) {
             s.provider_headers_open = true;
             s.provider_header_rows += 1;
             c.requestFrame();
@@ -1064,12 +1270,12 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
         s.provider_draft_agents = maskFromAgents(cfg.agents orelse &.{}, cfg.api);
     }
     const compat = protocolRuntimes(cfg.api);
-    const head_r = p.spacedRow(30, 6);
+    const head_r = p.spacedRow(32, 10);
     const lbl_w: f32 = @min(96, head_r.w * 0.25);
-    const chips_start_x = head_r.x + lbl_w + 4;
+    const chips_start_x = head_r.x + lbl_w + 6;
     const chips_avail_w = @max(60, head_r.right() - chips_start_x);
     if (!head_r.intersect(p.view).isEmpty()) {
-        try c.label(rect(head_r.x, head_r.y, lbl_w, 30), s.local("Agents", "绑定智能体"), 12.5, c.palette.text_muted, false);
+        try c.label(rect(head_r.x, head_r.y, lbl_w, 32), s.local("Agents", "绑定智能体"), 12.5, c.palette.text_muted, false);
     }
     var x = chips_start_x;
     var y = head_r.y;
@@ -1077,14 +1283,14 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
         const bit: u32 = @as(u32, 1) << @intCast(i);
         const supported = compat.len == 0 or hasAgent(compat, rid);
         const on = supported and (s.provider_draft_agents & bit) != 0;
-        const bw = @min(chips_avail_w, 13 + 5 + (try textWidth(c, name, 11.5, .medium)) + 18);
+        const bw = @min(chips_avail_w, 13 + 6 + (try textWidth(c, name, 11.5, .medium)) + 20);
         if (x > chips_start_x and x + bw > head_r.right()) {
-            const next_r = p.spacedRow(30, 4);
+            const next_r = p.spacedRow(32, 8);
             x = chips_start_x;
             y = next_r.y;
         }
-        const chip = rect(x, y, bw, 30);
-        x += bw + 6;
+        const chip = rect(x, y, bw, 32);
+        x += bw + 8;
         if (chip.intersect(p.view).isEmpty()) continue;
         const act = try c.control(w.childId(w.childId(key, 50), i), chip, supported);
         if (!supported) {
@@ -1094,8 +1300,19 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
         } else {
             try l.choiceSurface(c, chip, act, false);
         }
-        try c.runtimeBrand(rid, rect(chip.x + 8, chip.y + 8.5, 13, 13), if (!supported) c.palette.text_subtle else null);
+        try c.runtimeBrand(rid, rect(chip.x + 8, chip.y + 9.5, 13, 13), if (!supported) c.palette.text_subtle else null);
         try c.labelWeight(chip.inset(.{ .left = 26, .right = 6 }), name, 11.5, .medium, if (!supported) c.palette.text_subtle else if (on) c.palette.text else c.palette.text_muted, false);
+        if (!supported and act.hovered and isAgyId(rid)) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.35) {
+                try w.tooltip(c, chip, s.local(
+                    "AGY only uses its own OAuth account and does not support third-party custom providers.",
+                    "AGY 仅支持自身 OAuth 登录，不支持三方自定义供应商。",
+                ));
+            } else {
+                c.scheduleWake(0.35 - hover_age);
+            }
+        }
         if (act.clicked and supported) {
             s.provider_draft_agents ^= bit;
             c.requestFrame();
@@ -1176,7 +1393,7 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
                 const dname = std.mem.trim(u8, mname_ed.text(), " \t");
                 try s.provider_models_draft.append(s.allocator, .{
                     .id = try aa.dupe(u8, trimmed_id),
-                    .name = try aa.dupe(u8, if (dname.len > 0) dname else trimmed_id),
+                    .name = try m.model_name.resolveDisplayNameAlloc(aa, dname, trimmed_id),
                     .enabled = true,
                     .reasoning = false,
                     .input_images = false,
@@ -1195,7 +1412,10 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
 
     // Fetch / Import drawer
     if (s.provider_fetch_drawer_open and s.data.fetched_models.len > 0) {
-        try l.banner(p, s.local("Fetched models ready to import into this provider:", "已拉取到以下模型，可导入当前供应商："), .accent);
+        const cap_r = p.spacedRow(20, 4);
+        if (!cap_r.intersect(p.view).isEmpty()) {
+            try c.labelWeight(cap_r, s.local("Fetched models ready to import into this provider:", "已拉取到以下模型，可导入当前供应商："), 11.5, .medium, c.palette.text_muted, false);
+        }
         const imp_all = p.row(28);
         if (!imp_all.intersect(p.view).isEmpty() and try l.glassButton(c, w.childId(key, 75), rect(imp_all.x, imp_all.y, @min(imp_all.w, 150), 28), s.local("Import all", "全部导入"), .download, true)) {
             const aa = ensureModelsArena(s);
@@ -1204,9 +1424,8 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
                     if (m.equal(ex.id, fm.id)) break true;
                 } else false;
                 if (!dup) {
-                    var cp = fm;
-                    cp.id = try aa.dupe(u8, fm.id);
-                    cp.name = try aa.dupe(u8, m.fallback(fm.name, fm.id));
+                    var cp = try cloneCustomModelEntry(aa, fm);
+                    if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
                     cp.enabled = true;
                     try s.provider_models_draft.append(s.allocator, cp);
                 }
@@ -1225,12 +1444,12 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
         for (fetched[0..shown], 0..) |fm, fi| {
             const fr = p.row(28);
             if (fr.intersect(p.view).isEmpty()) continue;
-            try c.label(rect(fr.x, fr.y, @max(40, fr.w - imp_w - 8), 28), m.fallback(fm.name, fm.id), 12, c.palette.text, false);
+            const fm_title = try m.model_name.resolveDisplayName(c.temp(), fm.name, fm.id);
+            try c.label(rect(fr.x, fr.y, @max(40, fr.w - imp_w - 8), 28), fm_title, 12, c.palette.text, false);
             if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - imp_w, fr.y, imp_w, 26), imp_lbl, .plus, true)) {
                 const aa = ensureModelsArena(s);
-                var cp = fm;
-                cp.id = try aa.dupe(u8, fm.id);
-                cp.name = try aa.dupe(u8, m.fallback(fm.name, fm.id));
+                var cp = try cloneCustomModelEntry(aa, fm);
+                if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
                 cp.enabled = true;
                 try s.provider_models_draft.append(s.allocator, cp);
                 cfg.models = s.provider_models_draft.items;
@@ -1262,7 +1481,8 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
         const del_w: f32 = 26;
         const cap_w: f32 = 54;
         const right_used: f32 = del_w + 3 * (cap_w + 4) + 60;
-        try c.labelWeight(rect(mr.x, mr.y, @max(40, mr.w - right_used), 28), m.fallback(entry.name, entry.id), 12, .medium, if (entry.enabled) c.palette.text else c.palette.text_subtle, false);
+        const entry_title = try m.model_name.resolveDisplayName(c.temp(), entry.name, entry.id);
+        try c.labelWeight(rect(mr.x, mr.y, @max(40, mr.w - right_used), 28), entry_title, 12, .medium, if (entry.enabled) c.palette.text else c.palette.text_subtle, false);
         var cx = mr.right() - right_used + 4;
         const en_in = try c.control(w.childId(mkey, 0), rect(cx, mr.y + 3, 50, 22), true);
         try w.badge(c, rect(cx, mr.y + 3, 50, 22), if (entry.enabled) s.local("On", "开") else s.local("Off", "关"), if (entry.enabled) .success else .neutral);
@@ -1380,13 +1600,13 @@ fn toolImageCompatRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) !m.Str {
 fn readDraftConfig(s: *m.SettingsState, c: *w.UiContext, prov: Provider) !pcol.ProviderConfig {
     var cfg = prov.config;
     const key = prov.key;
-    const protocols = [_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi", "magpie", cfg.api };
+    const display_api = normalizeDisplayApi(cfg.api);
     const name_ed = try s.editor(w.childId(key, 6), cfg.name, false);
-    const proto_ed = try s.editor(w.childId(key, 7), m.fallback(cfg.api, protocols[0]), false);
+    const proto_ed = try s.editor(w.childId(key, 7), display_api, false);
     const url_ed = try s.editor(w.childId(key, 1), cfg.base_url, false);
     const key_ed = try s.editor(w.childId(key, 2), cfg.api_key, false);
     cfg.name = name_ed.text();
-    cfg.api = proto_ed.text();
+    cfg.api = normalizeDisplayApi(proto_ed.text());
     cfg.base_url = url_ed.text();
     cfg.api_key = key_ed.text();
     if (s.provider_draft_enabled_key == key) cfg.enabled = s.provider_draft_enabled orelse cfg.enabled;
@@ -1417,27 +1637,50 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     const key = prov.key;
 
     try p.beginSection();
+    // Generous internal card padding (beginSection provides 16px horizontal inset and 0 vertical inset).
+    p.pad(18);
+    const saved_body = p.body;
+    const extra_x: f32 = if (p.body.w >= 420) 6 else 0;
+    p.body = p.body.inset(.symmetric(extra_x, 0));
+    defer p.body = saved_body;
 
     // Top row of Config Card: Title + Enabled toggle (or Wizard 3-step indicator)
     if (prov.creating) {
         const steps = [_]m.Str{ s.local("Choose provider", "选择供应商"), s.local("Connect & test", "连接与测试"), s.local("Choose models", "选择模型") };
-        const row = p.spacedRow(26, 12);
+        const row = p.spacedRow(30, 14);
         var x = row.x;
         for (steps, 0..) |label, i| {
-            const width = @min((row.w - 32) / 3, (try textWidth(c, label, 12, .medium)) + 24);
-            const tile = rect(x, row.y, width, 26);
             const done = i < s.provider_wizard_step;
-            const ink = if (done) c.palette.success else if (i == s.provider_wizard_step) c.palette.accent else c.palette.text_muted;
-            try c.border(tile, 13, alpha(ink, 0.10), alpha(ink, 0.27), 1);
-            if (done) try c.icon(.check, rect(tile.x + 5, tile.y + 7.5, 11, 11), ink);
-            try c.labelWeight(tile.inset(.{ .left = if (done) 10 else 0 }), label, 12, .medium, ink, true);
+            const active_step = i == s.provider_wizard_step;
+            const badge_lbl = if (done) label else try f.fmt("{d}. {s}", .{ i + 1, label });
+            const width = @min((row.w - 40) / 3, (try textWidth(c, badge_lbl, 12, .medium)) + (if (done) @as(f32, 34) else 28));
+            const tile = rect(x, row.y, width, 30);
+            const ink = if (done) c.palette.success else if (active_step) c.palette.accent else c.palette.text_muted;
+            const fill = if (done)
+                c.palette.success_surface
+            else if (active_step)
+                c.palette.accent_surface
+            else if (c.palette.dark)
+                alpha(white, 0.04)
+            else
+                alpha(c.palette.surface, 0.72);
+            const edge = if (done) alpha(c.palette.success, 0.34) else if (active_step) alpha(c.palette.accent, 0.42) else c.palette.border_subtle;
+            try c.border(tile, 15, fill, edge, 1 / c.scale);
+            if (done) {
+                try c.icon(.check, rect(tile.x + 10, tile.y + 9.5, 11, 11), ink);
+                try c.labelWeight(tile.inset(.{ .left = 20, .right = 8 }), badge_lbl, 12, .medium, ink, true);
+            } else {
+                try c.labelWeight(tile, badge_lbl, 12, if (active_step) .semibold else .medium, ink, true);
+            }
             if ((try c.control(w.childId(w.childId(key, 30), i), tile, true)).clicked) s.provider_wizard_step = @intCast(i);
             x = tile.right();
             if (i + 1 < steps.len) {
-                try c.icon(.chevron_right, rect(x + 2, row.y + 7, 12, 12), c.palette.text_subtle);
-                x += 16;
+                try c.icon(.chevron_right, rect(x + 4, row.y + 9, 12, 12), c.palette.text_subtle);
+                x += 20;
             }
         }
+        try c.box(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale), 0, c.palette.border_subtle);
+        p.pad(18);
     }
 
     if (s.provider_draft_enabled_key != key) {
@@ -1446,9 +1689,9 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     }
     const enabled_val = s.provider_draft_enabled orelse cfg.enabled;
     if (!prov.creating) {
-        const head_r = p.spacedRow(26, 8);
+        const head_r = p.spacedRow(28, 12);
         if (!head_r.intersect(p.view).isEmpty()) {
-            try c.labelWeight(rect(head_r.x, head_r.y, @max(40, head_r.w - 130), head_r.h), s.local("Connection & protocol", "连接与协议配置"), 13, .semibold, c.palette.text, false);
+            try c.labelWeight(rect(head_r.x, head_r.y, @max(40, head_r.w - 130), head_r.h), s.local("Connection & protocol", "连接与协议配置"), 13.5, .semibold, c.palette.text, false);
             const en_lbl = s.local("Enabled", "启用");
             const ew = try textWidth(c, en_lbl, 12, .medium);
             try c.label(rect(head_r.right() - 50 - ew, head_r.y, ew, head_r.h), en_lbl, 12, c.palette.text_muted, false);
@@ -1457,57 +1700,64 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
                 c.requestFrame();
             }
         }
+        try c.box(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale), 0, c.palette.border_subtle);
+        p.pad(14);
     }
     cfg.enabled = s.provider_draft_enabled orelse cfg.enabled;
 
-    const protocols = [_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi", "magpie", cfg.api };
-    const protocol_count: usize = if (cfg.api.len > 0 and l.selected(&protocols, cfg.api) == 6) 7 else 6;
+    const display_api = normalizeDisplayApi(cfg.api);
+    const protocols = [_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi", display_api };
+    const protocol_count: usize = if (display_api.len > 0 and l.selected(&protocols, display_api) == 5) 6 else 5;
     const choices = protocols[0..protocol_count];
+    var choice_labels_buf: [6]m.Str = undefined;
+    for (choices, 0..) |api, idx| choice_labels_buf[idx] = protocolDisplayLabel(s, api);
+    const choice_labels = choice_labels_buf[0..protocol_count];
     // A new provider's current values come from these editors. Keep their
     // binding source stable until a saved provider arrives from the daemon.
     const source: pcol.ProviderConfig = if (prov.creating) .{} else prov.config;
     const name_ed = try s.editor(w.childId(key, 6), source.name, false);
-    const proto_ed = try s.editor(w.childId(key, 7), m.fallback(source.api, protocols[0]), false);
+    const proto_ed = try s.editor(w.childId(key, 7), normalizeDisplayApi(source.api), false);
     const url_ed = try s.editor(w.childId(key, 1), source.base_url, false);
+    const current_proto_idx = l.selected(choices, normalizeDisplayApi(proto_ed.text()));
 
     if (!prov.creating or s.provider_wizard_step <= 1) {
         if (p.body.w >= 460) {
-            // Compact 2-column form layout (saves vertical height so Model Cards remain visible immediately)
-            const gap: f32 = 12;
+            // Spacious 2-column form layout on a clean 4/8px vertical rhythm.
+            const gap: f32 = 20;
             const col_w = (p.body.w - gap) / 2;
 
-            const lbl1 = p.spacedRow(16, 4);
+            const lbl1 = p.spacedRow(18, 6);
             if (!lbl1.intersect(p.view).isEmpty()) {
-                try c.labelWeight(rect(lbl1.x, lbl1.y, col_w, 16), s.local("Name", "名称"), 11.5, .medium, c.palette.text_muted, false);
-                try c.labelWeight(rect(lbl1.x + col_w + gap, lbl1.y, col_w, 16), s.local("Protocol", "协议"), 11.5, .medium, c.palette.text_muted, false);
+                try c.labelWeight(rect(lbl1.x, lbl1.y, col_w, 18), s.local("Name", "名称"), 12, .medium, c.palette.text_muted, false);
+                try c.labelWeight(rect(lbl1.x + col_w + gap, lbl1.y, col_w, 18), s.local("Protocol", "协议"), 12, .medium, c.palette.text_muted, false);
             }
-            const row1 = p.spacedRow(32, 8);
+            const row1 = p.spacedRow(36, 16);
             if (!row1.intersect(p.view).isEmpty()) {
-                _ = try w.textInput(c, w.childId(key, 6), rect(row1.x, row1.y, col_w, 32), name_ed, .{ .placeholder = s.local("Provider name", "供应商名称"), .font = .{ .px = 12.5 } });
-                if (try l.choice(f, w.childId(key, 7), rect(row1.x + col_w + gap, row1.y, col_w, 32), choices, l.selected(choices, proto_ed.text()))) |i|
+                _ = try w.textInput(c, w.childId(key, 6), rect(row1.x, row1.y, col_w, 36), name_ed, .{ .placeholder = s.local("Provider name", "供应商名称"), .font = .{ .px = 13 } });
+                if (try l.choice(f, w.childId(key, 7), rect(row1.x + col_w + gap, row1.y, col_w, 36), choice_labels, current_proto_idx)) |i|
                     try selectProtocol(proto_ed, url_ed, choices[i]);
             }
 
-            const lbl2 = p.spacedRow(16, 4);
+            const lbl2 = p.spacedRow(18, 6);
             if (!lbl2.intersect(p.view).isEmpty()) {
-                try c.labelWeight(rect(lbl2.x, lbl2.y, col_w, 16), s.tr(.base_url), 11.5, .medium, c.palette.text_muted, false);
-                try c.labelWeight(rect(lbl2.x + col_w + gap, lbl2.y, col_w, 16), s.tr(.api_key), 11.5, .medium, c.palette.text_muted, false);
+                try c.labelWeight(rect(lbl2.x, lbl2.y, col_w, 18), s.tr(.base_url), 12, .medium, c.palette.text_muted, false);
+                try c.labelWeight(rect(lbl2.x + col_w + gap, lbl2.y, col_w, 18), s.tr(.api_key), 12, .medium, c.palette.text_muted, false);
             }
-            const row2 = p.spacedRow(32, 8);
+            const row2 = p.spacedRow(36, 12);
             if (!row2.intersect(p.view).isEmpty()) {
-                _ = try w.textInput(c, w.childId(key, 1), rect(row2.x, row2.y, col_w, 32), url_ed, .{ .placeholder = "https://…", .font = .{ .px = 12.5, .mono = true } });
-                cfg.api_key = try password(f, w.childId(key, 2), rect(row2.x + col_w + gap, row2.y, col_w, 32), cfg.api_key);
+                _ = try w.textInput(c, w.childId(key, 1), rect(row2.x, row2.y, col_w, 36), url_ed, .{ .placeholder = "https://…", .font = .{ .px = 13, .mono = true } });
+                cfg.api_key = try password(f, w.childId(key, 2), rect(row2.x + col_w + gap, row2.y, col_w, 36), cfg.api_key);
             } else {
                 cfg.api_key = (try s.editor(w.childId(key, 2), cfg.api_key, false)).text();
             }
         } else {
             // Narrow single-column stacked layout
-            const nr = try p.flatRow(s.local("Name", "名称"), "", 216, 30, true);
+            const nr = try p.flatRow(s.local("Name", "名称"), "", 240, 34, true);
             if (!nr.intersect(p.view).isEmpty()) _ = try w.textInput(c, w.childId(key, 6), nr, name_ed, .{ .placeholder = s.local("Provider name", "供应商名称"), .font = .{ .px = 12.5 } });
-            if (try l.choice(f, w.childId(key, 7), try p.flatRow(s.local("Protocol", "协议"), "", 216, 30, true), choices, l.selected(choices, proto_ed.text()))) |i| try selectProtocol(proto_ed, url_ed, choices[i]);
-            const ur = try p.flatRow(s.tr(.base_url), "", 216, 30, true);
+            if (try l.choice(f, w.childId(key, 7), try p.flatRow(s.local("Protocol", "协议"), "", 240, 34, true), choice_labels, current_proto_idx)) |i| try selectProtocol(proto_ed, url_ed, choices[i]);
+            const ur = try p.flatRow(s.tr(.base_url), "", 240, 34, true);
             if (!ur.intersect(p.view).isEmpty()) _ = try w.textInput(c, w.childId(key, 1), ur, url_ed, .{ .placeholder = "https://…", .font = .{ .px = 12.5, .mono = true } });
-            cfg.api_key = try password(f, w.childId(key, 2), try p.flatRow(s.tr(.api_key), "", 216, 30, false), cfg.api_key);
+            cfg.api_key = try password(f, w.childId(key, 2), try p.flatRow(s.tr(.api_key), "", 240, 34, false), cfg.api_key);
         }
     } else {
         cfg.api_key = (try s.editor(w.childId(key, 2), cfg.api_key, false)).text();
@@ -1518,6 +1768,7 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
 
     // Provider OAuth + Headers + Agent Bindings
     if (!prov.creating or s.provider_wizard_step == 1) {
+        p.pad(6);
         try providerOAuthSection(p, prov, cfg.base_url);
         cfg.headers = try headersEditor(p, key, cfg.headers);
         cfg.agents = try agentBindingsRow(p, key, cfg);
@@ -1539,37 +1790,56 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     // the row inline.
     const pin_footer = prov.creating and s.provider_wizard_step == 2 and p.view.h >= 420 and p.view.w >= 560;
     const action_r = if (pin_footer) blk: {
-        const footer_h: f32 = 44;
+        const footer_h: f32 = 54;
         _ = p.spacedRow(footer_h, 0);
         const bar = rect(p.view.x, p.view.bottom() - footer_h, p.view.w, footer_h);
         try c.box(bar, 0, c.palette.surface);
         try c.box(rect(bar.x, bar.y, bar.w, 1), 0, c.palette.border_subtle);
-        break :blk rect(p.body.x, bar.y + 8, p.body.w, 28);
-    } else p.spacedRow(30, 2);
+        break :blk rect(p.body.x, bar.y + 11, p.body.w, 32);
+    } else blk: {
+        p.pad(8);
+        try c.box(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale), 0, c.palette.border_subtle);
+        p.pad(14);
+        break :blk p.spacedRow(32, 0);
+    };
     if (!action_r.intersect(p.view).isEmpty()) {
         if (prov.creating) {
-            if (s.provider_wizard_step > 0 and try l.glassButton(c, w.childId(key, 32), rect(action_r.x, action_r.y, 82, 28), s.local("Back", "上一步"), .arrow_left, true)) {
-                s.provider_wizard_step -= 1;
-                c.requestFrame();
+            var left_x = action_r.x;
+            if (s.provider_wizard_step > 0) {
+                const back_lbl = s.local("Back", "上一步");
+                const back_w = @max(@as(f32, 88), try l.buttonWidth(c, back_lbl, .arrow_left));
+                if (try l.glassButton(c, w.childId(key, 32), rect(left_x, action_r.y, back_w, 32), back_lbl, .arrow_left, true)) {
+                    s.provider_wizard_step -= 1;
+                    c.requestFrame();
+                }
+                left_x += back_w + 10;
             }
-            if (s.provider_wizard_step < 2 and try l.glassButton(c, w.childId(key, 33), rect(action_r.x + (if (s.provider_wizard_step > 0) @as(f32, 88) else 0), action_r.y, 86, 28), s.local("Next", "下一步"), .arrow_right, true)) {
-                s.provider_wizard_step += 1;
-                c.requestFrame();
+            if (s.provider_wizard_step < 2) {
+                const next_lbl = s.local("Next", "下一步");
+                const next_w = @max(@as(f32, 92), try l.buttonWidth(c, next_lbl, .arrow_right));
+                if (try l.glassButton(c, w.childId(key, 33), rect(left_x, action_r.y, next_w, 32), next_lbl, .arrow_right, true)) {
+                    s.provider_wizard_step += 1;
+                    c.requestFrame();
+                }
             }
             const save_lbl = s.tr(.save);
-            const save_w = @min(action_r.w, try l.buttonWidth(c, save_lbl, .save));
-            if (try l.accentButton(c, w.childId(key, 5), rect(action_r.right() - save_w, action_r.y, save_w, 28), save_lbl, .save, true)) {
+            const save_w = @min(action_r.w, @max(@as(f32, 88), try l.buttonWidth(c, save_lbl, .save)));
+            if (try l.accentButton(c, w.childId(key, 5), rect(action_r.right() - save_w, action_r.y, save_w, 32), save_lbl, .save, true)) {
                 try f.emit(.{ .provider_save = cfg });
-                s.provider = providerId(cfg.id, false);
+                const will_merge_oc = opencodeInstalled(&s.data) and isOpenCodeGoConfig(cfg) and (mergedOpenCodeGoConfig(&s.data) == null or std.ascii.eqlIgnoreCase(mergedOpenCodeGoConfig(&s.data).?.id, cfg.id));
+                s.provider = if (will_merge_oc) providerId("opencode", true) else providerId(cfg.id, false);
             }
         } else {
             const del_lbl = s.tr(.delete);
-            const dw = try l.buttonWidth(c, del_lbl, .trash);
-            if (try l.dangerGlassButton(c, w.childId(key, 8), rect(action_r.x, action_r.y, @min(dw, action_r.w), 28), del_lbl, .trash, true)) try f.emit(.{ .provider_delete = cfg.id });
+            const dw = @max(@as(f32, 84), try l.buttonWidth(c, del_lbl, .trash));
+            if (try l.dangerGlassButton(c, w.childId(key, 8), rect(action_r.x, action_r.y, @min(dw, action_r.w), 32), del_lbl, .trash, true)) try f.emit(.{ .provider_delete = cfg.id });
         }
     }
+    if (!pin_footer) p.pad(16);
+    p.body = saved_body;
     try p.endSection();
     if (prov.creating and s.provider_wizard_step == 0) {
+        p.pad(8);
         try presetCatalog(p, key);
         try p.endSection();
     }
@@ -1618,12 +1888,12 @@ const Model = struct {
     agents: []const m.Str = &.{},
 };
 
-fn fromRuntime(model: pcol.ModelInfo) Model {
+fn fromRuntime(a: std.mem.Allocator, model: pcol.ModelInfo) !Model {
     const ctx = model.context_window orelse pcol.ContextWindowInfo{};
     const spd = serviceTierSpeed(model.service_tiers);
     return .{
         .key = model.id,
-        .name = model.name,
+        .name = try m.model_name.resolveDisplayName(a, model.name, model.id),
         .efforts = model.efforts orelse &.{},
         .effort = model.default_effort,
         .tokens = if (ctx.default > 0) ctx.default else ctx.max,
@@ -1637,11 +1907,11 @@ fn fromRuntime(model: pcol.ModelInfo) Model {
     };
 }
 
-fn fromProvider(model: pcol.CustomModelEntry) Model {
+fn fromProvider(a: std.mem.Allocator, model: pcol.CustomModelEntry) !Model {
     const spd = serviceTierSpeed(model.service_tiers);
     return .{
         .key = model.id,
-        .name = model.name,
+        .name = try m.model_name.resolveDisplayName(a, model.name, model.id),
         .efforts = model.efforts orelse &.{},
         .tokens = model.context_window,
         .max_tokens = model.max_tokens,
@@ -1669,12 +1939,9 @@ fn hasAgent(agents: []const m.Str, rid: m.Str) bool {
     return false;
 }
 
-fn protocolRuntimes(api: m.Str) []const m.Str {
-    if (m.equal(api, "openai-responses") or m.equal(api, "openai-completions")) return &.{ "codex", "dim", "pi", "opencode" };
-    if (m.equal(api, "anthropic-messages")) return &.{ "claude", "dim", "pi", "opencode" };
-    if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return &.{ "dim", "pi", "opencode" };
-    if (m.equal(api, "multi") or m.equal(api, "magpie")) return &.{ "codex", "claude", "dim", "pi", "opencode" };
-    return &.{};
+fn protocolRuntimes(_: m.Str) []const m.Str {
+    // Third-party custom providers can serve every agent except AGY.
+    return &custom_provider_agents;
 }
 
 const RuntimeChoices = struct {
@@ -1686,6 +1953,7 @@ const RuntimeChoices = struct {
 fn collectProviderRuntimes(s: *const m.SettingsState, prov: Provider) RuntimeChoices {
     var out = RuntimeChoices{};
     for (g.runtime_ids, g.runtime_names) |rid, label| {
+        if (isAgyId(rid)) continue;
         const advertised = if (g.runtime(&s.data, rid)) |rt| for (rt.Models orelse &.{}) |entry| {
             if (m.equal(entry.custom_provider_id, prov.config.id)) break true;
         } else false else false;
@@ -1700,7 +1968,7 @@ fn collectProviderRuntimes(s: *const m.SettingsState, prov: Provider) RuntimeCho
     if (out.count == 0) {
         const compatible = protocolRuntimes(prov.config.api);
         for (g.runtime_ids, g.runtime_names) |rid, label| {
-            if (!hasAgent(compatible, rid)) continue;
+            if (isAgyId(rid) or !hasAgent(compatible, rid)) continue;
             out.ids[out.count] = rid;
             out.labels[out.count] = label;
             out.count += 1;
@@ -1726,6 +1994,15 @@ fn resolveCardAgents(_: *const m.SettingsState, prov: Provider, model: Model, bu
     if (prov.builtin) {
         buf[n] = prov.config.id;
         n += 1;
+        // ONLY Codex OAuth is shared with other agents (enabled by default; all other OAuth logins stay isolated).
+        if (m.equal(prov.config.id, "codex")) {
+            for (codex_oauth_shared_agents) |shared_rid| {
+                if (n < buf.len) {
+                    buf[n] = shared_rid;
+                    n += 1;
+                }
+            }
+        }
         return buf[0..n];
     }
     const src = if (model.agents.len > 0)
@@ -1736,7 +2013,7 @@ fn resolveCardAgents(_: *const m.SettingsState, prov: Provider, model: Model, bu
         protocolRuntimes(prov.config.api);
     for (src) |raw| {
         const cid = pcol.canonicalRuntimeId(raw);
-        if (cid.len == 0 or n >= buf.len) continue;
+        if (cid.len == 0 or isAgyId(cid) or n >= buf.len) continue;
         const dup = for (buf[0..n]) |ex| {
             if (m.equal(ex, cid)) break true;
         } else false;
@@ -1748,6 +2025,163 @@ fn resolveCardAgents(_: *const m.SettingsState, prov: Provider, model: Model, bu
     return buf[0..n];
 }
 
+fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const key = prov.key;
+
+    const bar = p.spacedRow(28, 8);
+    if (!bar.intersect(p.view).isEmpty()) {
+        var x = bar.x;
+        const add_lbl = s.local("Add model", "添加模型");
+        const aw = @min(bar.w, try l.buttonWidth(c, add_lbl, .plus));
+        if (try l.glassButton(c, w.childId(key, 60), rect(x, bar.y, aw, 26), add_lbl, .plus, true)) {
+            s.provider_add_model_open = !s.provider_add_model_open;
+            c.requestFrame();
+        }
+        x += aw + 6;
+        const en_lbl = s.local("Enable all", "全部启用");
+        const ew = @min(bar.right() - x, try l.buttonWidth(c, en_lbl, null));
+        if (ew > 36 and try l.glassButton(c, w.childId(key, 61), rect(x, bar.y, ew, 26), en_lbl, null, s.provider_models_draft.items.len > 0)) {
+            for (s.provider_models_draft.items) |*entry| entry.enabled = true;
+            cfg.models = s.provider_models_draft.items;
+            try f.emit(.{ .provider_save = cfg.* });
+        }
+        x += ew + 6;
+        const dis_lbl = s.local("Disable all", "全部停用");
+        const dw = @min(bar.right() - x, try l.buttonWidth(c, dis_lbl, null));
+        if (dw > 36 and try l.glassButton(c, w.childId(key, 62), rect(x, bar.y, dw, 26), dis_lbl, null, s.provider_models_draft.items.len > 0)) {
+            for (s.provider_models_draft.items) |*entry| entry.enabled = false;
+            cfg.models = s.provider_models_draft.items;
+            try f.emit(.{ .provider_save = cfg.* });
+        }
+        x += dw + 6;
+        const has_fetched = s.data.fetched_models.len > 0 and (s.data.fetched_provider_id.len == 0 or std.ascii.eqlIgnoreCase(s.data.fetched_provider_id, prov.config.id));
+        var unimported: usize = 0;
+        if (has_fetched) {
+            for (s.data.fetched_models) |fm| {
+                const exists = for (s.provider_models_draft.items) |ex| {
+                    if (m.equal(ex.id, fm.id)) break true;
+                } else false;
+                if (!exists) unimported += 1;
+            }
+        }
+        if (unimported > 0) {
+            const imp_lbl = try f.fmt("{s} ({d})", .{ s.local("Import fetched", "导入拉取"), unimported });
+            const iw = @min(bar.right() - x, try l.buttonWidth(c, imp_lbl, .download));
+            if (iw > 36 and try l.glassButton(c, w.childId(key, 63), rect(x, bar.y, iw, 26), imp_lbl, .download, true)) {
+                s.provider_fetch_drawer_open = !s.provider_fetch_drawer_open;
+                c.requestFrame();
+            }
+        }
+    }
+
+    if (s.provider_add_model_open) {
+        try p.beginSection();
+        const mid_ed = try s.editor(w.childId(key, 70), "", false);
+        const mname_ed = try s.editor(w.childId(key, 71), "", false);
+        const ctx_ed = try s.editor(w.childId(key, 72), "128000", false);
+        const max_ed = try s.editor(w.childId(key, 73), "16384", false);
+        const r1 = p.row(30);
+        if (!r1.intersect(p.view).isEmpty()) {
+            const hw = (r1.w - 6) / 2;
+            _ = try w.textInput(c, w.childId(key, 70), rect(r1.x, r1.y, hw, 30), mid_ed, .{ .placeholder = s.local("Model ID (e.g. gpt-5)", "模型 ID（如 gpt-5）"), .font = .{ .px = 12.5, .mono = true } });
+            _ = try w.textInput(c, w.childId(key, 71), rect(r1.x + hw + 6, r1.y, hw, 30), mname_ed, .{ .placeholder = s.local("Display name", "显示名称"), .font = .{ .px = 12.5 } });
+        }
+        const r2 = p.row(30);
+        if (!r2.intersect(p.view).isEmpty()) {
+            const cw = (r2.w - 96) / 2;
+            _ = try w.textInput(c, w.childId(key, 72), rect(r2.x, r2.y, cw, 30), ctx_ed, .{ .placeholder = "Context window", .font = .{ .px = 12.5, .mono = true } });
+            _ = try w.textInput(c, w.childId(key, 73), rect(r2.x + cw + 6, r2.y, cw, 30), max_ed, .{ .placeholder = "Max tokens", .font = .{ .px = 12.5, .mono = true } });
+            const trimmed_id = std.mem.trim(u8, mid_ed.text(), " \t");
+            if (try l.accentButton(c, w.childId(key, 74), rect(r2.right() - 84, r2.y, 84, 30), s.local("Add", "添加"), .plus, trimmed_id.len > 0)) {
+                const aa = ensureModelsArena(s);
+                const ctx_val = std.fmt.parseInt(i64, std.mem.trim(u8, ctx_ed.text(), " \t"), 10) catch 128_000;
+                const max_val = std.fmt.parseInt(i64, std.mem.trim(u8, max_ed.text(), " \t"), 10) catch 16_384;
+                const dname = std.mem.trim(u8, mname_ed.text(), " \t");
+                try s.provider_models_draft.append(s.allocator, .{
+                    .id = try aa.dupe(u8, trimmed_id),
+                    .name = try m.model_name.resolveDisplayNameAlloc(aa, dname, trimmed_id),
+                    .enabled = true,
+                    .reasoning = false,
+                    .input_images = false,
+                    .tool_calling = true,
+                    .context_window = ctx_val,
+                    .max_tokens = max_val,
+                });
+                try mid_ed.setText("");
+                try mname_ed.setText("");
+                s.provider_add_model_open = false;
+                cfg.models = s.provider_models_draft.items;
+                try f.emit(.{ .provider_save = cfg.* });
+            }
+        }
+        try p.endSection();
+    }
+
+    if (s.provider_fetch_drawer_open and s.data.fetched_models.len > 0) {
+        try p.beginSection();
+        const cap_r = p.spacedRow(20, 4);
+        if (!cap_r.intersect(p.view).isEmpty()) {
+            try c.labelWeight(cap_r, s.local("Fetched models ready to import into this provider:", "已拉取到以下模型，可导入当前供应商："), 11.5, .medium, c.palette.text_muted, false);
+        }
+        const imp_all = p.row(28);
+        if (!imp_all.intersect(p.view).isEmpty() and try l.glassButton(c, w.childId(key, 75), rect(imp_all.x, imp_all.y, @min(imp_all.w, 150), 28), s.local("Import all", "全部导入"), .download, true)) {
+            const aa = ensureModelsArena(s);
+            for (s.data.fetched_models) |fm| {
+                const dup = for (s.provider_models_draft.items) |ex| {
+                    if (m.equal(ex.id, fm.id)) break true;
+                } else false;
+                if (!dup) {
+                    var cp = try cloneCustomModelEntry(aa, fm);
+                    if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
+                    cp.enabled = true;
+                    try s.provider_models_draft.append(s.allocator, cp);
+                }
+            }
+            s.provider_fetch_drawer_open = false;
+            s.provider_fetch_show_all = false;
+            cfg.models = s.provider_models_draft.items;
+            try f.emit(.{ .provider_save = cfg.* });
+        }
+        const imp_lbl = s.local("Import", "导入");
+        const imp_w = try l.buttonWidth(c, imp_lbl, .plus);
+        const fetched = s.data.fetched_models;
+        const shown = if (s.provider_fetch_show_all) fetched.len else @min(fetched.len, fetched_preview);
+        for (fetched[0..shown], 0..) |fm, fi| {
+            const fr = p.row(28);
+            if (fr.intersect(p.view).isEmpty()) continue;
+            const fm_title = try m.model_name.resolveDisplayName(c.temp(), fm.name, fm.id);
+            try c.label(rect(fr.x, fr.y, @max(40, fr.w - imp_w - 8), 28), fm_title, 12, c.palette.text, false);
+            if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - imp_w, fr.y, imp_w, 26), imp_lbl, .plus, true)) {
+                const aa = ensureModelsArena(s);
+                var cp = try cloneCustomModelEntry(aa, fm);
+                if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
+                cp.enabled = true;
+                try s.provider_models_draft.append(s.allocator, cp);
+                cfg.models = s.provider_models_draft.items;
+                try f.emit(.{ .provider_save = cfg.* });
+            }
+        }
+        if (fetched.len > fetched_preview) {
+            const tr = p.row(28);
+            if (!tr.intersect(p.view).isEmpty()) {
+                const lbl = if (s.provider_fetch_show_all)
+                    s.local("Collapse", "收起更多")
+                else
+                    try f.fmt("{s} ({d})", .{ s.local("Show all", "显示全部"), fetched.len });
+                const tw = try l.buttonWidth(c, lbl, null);
+                if (try l.glassButton(c, w.childId(key, 77), rect(tr.x, tr.y, @min(tr.w, tw), 26), lbl, null, true)) {
+                    s.provider_fetch_show_all = !s.provider_fetch_show_all;
+                    c.requestFrame();
+                }
+            }
+        }
+        try p.endSection();
+    }
+}
+
 const CardModelItem = struct {
     model: Model,
     mid: u64,
@@ -1757,31 +2191,85 @@ const CardModelItem = struct {
     effort: m.Str,
     pick: m.ModelChoice,
     fav: bool,
+    model_index: ?usize = null,
+    /// True when this card comes from a custom provider (standalone or merged OpenCode Go inside OpenCode 2).
+    from_custom: bool = false,
 };
 
-fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem, card_r: w.Rect) !void {
+const CardEditAction = enum { none, updated, deleted };
+
+fn paintCapToggleTile(c: *w.UiContext, key: u64, r: w.Rect, icon_id: w.IconId, tone: CapTone, active: bool, tip: m.Str) !bool {
+    const pal = c.palette;
+    const hit = try c.control(key, r, true);
+    if (active) {
+        try capIconTile(c, r, icon_id, tone);
+        if (hit.hovered) try c.border(r, 6, alpha(white, if (pal.dark) 0.08 else 0.25), pal.border_strong, 1 / c.scale);
+    } else {
+        const bg = if (hit.hovered)
+            ui.glass.glassHoverBg(pal)
+        else if (pal.dark)
+            alpha(white, 0.03)
+        else
+            alpha(pal.surface, 0.45);
+        const bd = if (hit.hovered) pal.border else pal.border_subtle;
+        try c.border(r, 6, bg, bd, 1 / c.scale);
+        const isz: f32 = 12.5;
+        const fg = if (hit.hovered) pal.text_muted else alpha(pal.text_subtle, 0.48);
+        try c.icon(icon_id, rect(r.x + (r.w - isz) / 2, r.y + (r.h - isz) / 2, isz, isz), fg);
+    }
+    if (hit.focused and c.focus_visible) try c.border(r, 6, @splat(0), pal.focus, 1 / c.scale);
+    if (hit.hovered and tip.len > 0) {
+        const hover_age = c.now - c.hover_since;
+        if (hover_age >= 0.4) try w.tooltip(c, r, tip) else c.scheduleWake(0.4 - hover_age);
+    }
+    return hit.clicked;
+}
+
+fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem, card_r: w.Rect) !CardEditAction {
     const f = p.f;
     const c = f.c;
     const s = f.s;
     const pal = c.palette;
     const model = item.model;
     const mid = item.mid;
+    const card_prov: Provider = if (item.from_custom) (prov.customProvider() orelse prov) else prov;
+    const editable = item.from_custom and item.model_index != null;
+    var edit_action: CardEditAction = .none;
 
-    if (card_r.intersect(p.view).isEmpty()) return;
+    if (card_r.intersect(p.view).isEmpty()) return .none;
 
     // 1. Register main card hit target FIRST, then top-right / middle-right child controls ON TOP.
-    const card_in = try c.control(mid, card_r, item.available);
+    const can_select = item.available and model.enabled;
+    const card_in = try c.control(mid, card_r, can_select);
 
     const pad_x: f32 = 12;
     const inner_x = card_r.x + pad_x;
     const inner_right = card_r.right() - pad_x;
 
-    // Top-right favorite star button (always registered at childId(mid, 0) for toggle_favorite_model!)
-    const star_r = rect(inner_right - 20, card_r.y + 11, 20, 20);
+    // Top-right management controls for custom providers: [☆] [开/关] [🗑]
+    var ctrl_right = inner_right;
+    var del_r = w.Rect{};
+    var del_in = w.Interaction{};
+    var en_r = w.Rect{};
+    var en_in = w.Interaction{};
+    if (editable) {
+        del_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
+        del_in = try c.control(w.childId(mid, 5), del_r, true);
+        ctrl_right = del_r.x - 4;
+
+        const en_lbl = if (model.enabled) s.local("On", "开") else s.local("Off", "关");
+        const en_w = @max(@as(f32, 28), (try textWidth(c, en_lbl, 10.5, .medium)) + 14);
+        en_r = rect(ctrl_right - en_w, card_r.y + 11, en_w, 20);
+        en_in = try c.control(w.childId(mid, 4), en_r, true);
+        ctrl_right = en_r.x - 4;
+    }
+
+    // Favorite star button (always registered at childId(mid, 0) for toggle_favorite_model!)
+    const star_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
     const star_in = try c.control(w.childId(mid, 0), star_r, true);
 
     // Middle-right compact effort selector pill (childId(mid, 1)) when selected & model supports efforts
-    const show_effort_pill = item.selected and item.available and model.efforts.len > 0;
+    const show_effort_pill = item.selected and can_select and model.efforts.len > 0;
     const effort_txt = if (show_effort_pill) effortLabel(s, item.effort) else "";
     var effort_r = w.Rect{};
     var effort_in = w.Interaction{};
@@ -1791,10 +2279,10 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
         effort_in = try c.control(w.childId(mid, 1), effort_r, true);
     }
 
-    const hovered = card_in.hovered or star_in.hovered or effort_in.hovered;
+    const hovered = card_in.hovered or star_in.hovered or effort_in.hovered or en_in.hovered or del_in.hovered;
 
     // 2. Card surface (crisp floating glass card; refined teal/accent border when selected)
-    if (item.selected) {
+    if (item.selected and model.enabled) {
         var shadow = c.pixels(card_r);
         shadow[1] += 3 * c.scale;
         try c.scene.shadow(shadow, 12 * c.scale, alpha(pal.accent, 0.14), 6 * c.scale, c.pixels(card_r), false);
@@ -1805,19 +2293,47 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
         try c.scene.shadow(shadow, 12 * c.scale, alpha(ui.theme.hex(0x121c2a), if (pal.dark) 0.28 else 0.06), 7 * c.scale, c.pixels(card_r), false);
         const fill = if (pal.dark) alpha(pal.surface_raised, 0.72) else alpha(white, 0.94);
         try c.border(card_r, 12, fill, pal.border_strong, 1 / c.scale);
+    } else if (!model.enabled) {
+        const muted_bg = if (pal.dark) alpha(pal.surface, 0.45) else alpha(pal.surface, 0.60);
+        try c.border(card_r, 12, muted_bg, pal.border_subtle, 1 / c.scale);
     } else {
         try l.glassCard(c, card_r);
     }
     if (card_in.focused and c.focus_visible) try c.border(card_r, 12, @splat(0), pal.focus, 1.5 / c.scale);
 
-    // 3. Top Header Row: 28x28 brand icon tile + 13.5px semibold Title + 11px mono ID + [Default] + Star
+    // 3. Top Header Row: 28x28 brand icon tile + 13.5px semibold Title + 11px mono ID + [Default] + Star + [On/Off] + [Trash]
     const icon_r = rect(inner_x, card_r.y + 12, 28, 28);
     const tile_fill = if (pal.dark) alpha(white, 0.06) else alpha(pal.surface, 0.78);
     try c.border(icon_r, 8, tile_fill, pal.border_subtle, 1 / c.scale);
-    const brand_slug = rich.ai_logo.catalogModelBrandSlug(m.fallback(prov.config.id, target), item.qualified, model.name);
+    const brand_slug = rich.ai_logo.catalogModelBrandSlug(m.fallback(card_prov.config.id, target), item.qualified, model.name);
     try c.brandSlug(brand_slug, l.centered(icon_r, 15.5, 15.5), null);
 
-    // Top-right badges (laid out right-to-left)
+    // Top-right badges & controls
+    if (editable) {
+        if (del_in.hovered or del_in.pressed) try c.box(del_r, 6, pal.danger_surface);
+        try c.icon(.trash, rect(del_r.x + 3.75, del_r.y + 3.75, 12.5, 12.5), if (del_in.hovered) pal.danger else alpha(pal.icon_muted, if (hovered) 0.85 else 0.50));
+        if (del_in.hovered) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.4) try w.tooltip(c, del_r, s.local("Delete model", "删除模型")) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (del_in.clicked) edit_action = .deleted;
+
+        const en_lbl = if (model.enabled) s.local("On", "开") else s.local("Off", "关");
+        const en_bg = if (model.enabled) pal.success_surface else if (en_in.hovered) ui.glass.glassHoverBg(pal) else pal.surface;
+        const en_bd = if (model.enabled) alpha(pal.success, if (en_in.hovered) 0.50 else 0.28) else pal.border_subtle;
+        const en_fg = if (model.enabled) pal.success else pal.text_subtle;
+        try c.border(en_r, 6, en_bg, en_bd, 1 / c.scale);
+        try c.labelWeight(en_r, en_lbl, 10.5, .medium, en_fg, true);
+        if (en_in.hovered) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.4) try w.tooltip(c, en_r, if (model.enabled) s.local("Disable model", "停用模型") else s.local("Enable model", "启用模型")) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (en_in.clicked) {
+            s.provider_models_draft.items[item.model_index.?].enabled = !model.enabled;
+            edit_action = .updated;
+        }
+    }
+
     var top_right_x = star_r.x - 4;
     if (item.fav or hovered or star_in.hovered or star_in.focused) {
         if (star_in.hovered or star_in.pressed) try c.box(star_r, 6, ui.glass.glassHoverBg(pal));
@@ -1827,7 +2343,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
             if (item.fav) pal.accent2 else alpha(pal.icon_muted, if (star_in.hovered) 0.95 else 0.65),
         );
     }
-    if (item.selected) {
+    if (item.selected and model.enabled) {
         const def_lbl = s.local("Default", "默认");
         const dw = (try textWidth(c, def_lbl, 10.5, .medium)) + 12;
         if (top_right_x - dw > icon_r.right() + 40) {
@@ -1840,30 +2356,53 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
     const title_w = @max(10, top_right_x - title_x);
     const title_color = if (!model.enabled) pal.text_subtle else pal.text;
     try c.labelWeight(rect(title_x, card_r.y + 10, title_w, 18), m.fallback(model.name, model.key), 13.5, .semibold, title_color, false);
-    try c.labelStyled(rect(title_x, card_r.y + 27, @max(10, inner_right - title_x - 22), 15), model.key, .{
+    try c.labelStyled(rect(title_x, card_r.y + 27, @max(10, top_right_x - title_x), 15), model.key, .{
         .px = 11,
         .mono = true,
         .color = pal.text_subtle,
     });
 
-    // 4. Middle Row (y + 49): Compact 24x24 semantic capability icon tiles + right-aligned Effort pill if active
+    // 4. Middle Row (y + 49): Compact 24x24 semantic capability icon tiles (clickable toggles on custom providers!)
     var cx = inner_x;
     const cy = card_r.y + 49;
     if (model.is_group) {
         try capIconTile(c, rect(cx, cy, 24, 24), .shuffle, .info);
         cx += 29;
     }
-    if (model.reasoning) {
-        try capIconTile(c, rect(cx, cy, 24, 24), .brain, .primary);
+    if (editable) {
+        const entry = &s.provider_models_draft.items[item.model_index.?];
+        const reason_tip = if (entry.reasoning) s.local("Reasoning: On", "深度思考：已开启") else s.local("Reasoning: Off", "深度思考：已关闭");
+        if (try paintCapToggleTile(c, w.childId(mid, 10), rect(cx, cy, 24, 24), .brain, .primary, entry.reasoning, reason_tip)) {
+            entry.reasoning = !entry.reasoning;
+            edit_action = .updated;
+        }
         cx += 29;
-    }
-    if (model.vision) {
-        try capIconTile(c, rect(cx, cy, 24, 24), .eye, .accent);
+        const vision_tip = if (entry.input_images) s.local("Vision: On", "视觉理解：已开启") else s.local("Vision: Off", "视觉理解：已关闭");
+        if (try paintCapToggleTile(c, w.childId(mid, 11), rect(cx, cy, 24, 24), .eye, .accent, entry.input_images, vision_tip)) {
+            entry.input_images = !entry.input_images;
+            edit_action = .updated;
+        }
         cx += 29;
-    }
-    if (model.tools) {
-        try capIconTile(c, rect(cx, cy, 24, 24), .wrench, .success);
+        const tools_on = entry.tool_calling orelse false;
+        const tools_tip = if (tools_on) s.local("Tool calling: On", "工具调用：已开启") else s.local("Tool calling: Off", "工具调用：已关闭");
+        if (try paintCapToggleTile(c, w.childId(mid, 12), rect(cx, cy, 24, 24), .wrench, .success, tools_on, tools_tip)) {
+            entry.tool_calling = !tools_on;
+            edit_action = .updated;
+        }
         cx += 29;
+    } else {
+        if (model.reasoning) {
+            try capIconTile(c, rect(cx, cy, 24, 24), .brain, .primary);
+            cx += 29;
+        }
+        if (model.vision) {
+            try capIconTile(c, rect(cx, cy, 24, 24), .eye, .accent);
+            cx += 29;
+        }
+        if (model.tools) {
+            try capIconTile(c, rect(cx, cy, 24, 24), .wrench, .success);
+            cx += 29;
+        }
     }
     if (model.ultrafast) {
         try capIconTile(c, rect(cx, cy, 24, 24), .rocket, .warning);
@@ -1910,7 +2449,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
 
     // Left-side bound Agent mini-chips with "+N" overflow pill when space is tight
     var agent_buf: [g.runtime_ids.len]m.Str = undefined;
-    const card_agents = resolveCardAgents(s, prov, model, &agent_buf);
+    const card_agents = resolveCardAgents(s, card_prov, model, &agent_buf);
     var ax = inner_x;
     const agent_limit = inner_right - specs_w - (if (specs_w > 0) @as(f32, 8) else 0);
     var shown_agents: usize = 0;
@@ -1935,16 +2474,16 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
     }
 
     // 6. Interactions
-    if (card_in.clicked and item.available) {
+    if (card_in.clicked and can_select and edit_action == .none) {
         try saveDefault(f, item.pick);
         c.requestFrame();
     }
     if (star_in.clicked) {
-        try f.emit(.{ .toggle_favorite_model = if (item.available) item.pick else .{ .provider = prov.config.id, .model = model.key } });
+        try f.emit(.{ .toggle_favorite_model = if (item.available) item.pick else .{ .provider = card_prov.config.id, .model = model.key } });
         c.requestFrame();
     }
     const menu_key = w.childId(mid, 2);
-    if (effort_in.clicked and item.available and model.efforts.len > 0) {
+    if (effort_in.clicked and can_select and model.efforts.len > 0) {
         s.menu = menu_key;
         c.requestFrame();
     }
@@ -1962,6 +2501,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
             c.requestFrame();
         }
     }
+    return edit_action;
 }
 
 fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_height: bool) !void {
@@ -1969,18 +2509,25 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     const s = f.s;
     const c = f.c;
     const pal = c.palette;
+    const custom_prov = prov.customProvider();
 
-    // Resolve target runtime for default model routing
-    const rt_choices = if (prov.builtin) RuntimeChoices{} else collectProviderRuntimes(s, prov);
-    var target: m.Str = if (prov.builtin) prov.config.id else "";
+    // Resolve target runtimes for default model routing (built-in runtime vs attached/standalone custom provider)
+    const rt_choices = if (custom_prov) |cp| collectProviderRuntimes(s, cp) else RuntimeChoices{};
+    const builtin_target: m.Str = if (prov.builtin) prov.config.id else "";
+    var custom_target: m.Str = "";
     var rt_index: usize = 0;
     var rt_ed: ?*m.Editor = null;
-    if (!prov.builtin and rt_choices.count > 0) {
-        const ed = try s.editor(w.childId(prov.key, 11), rt_choices.ids[l.selected(rt_choices.ids[0..rt_choices.count], s.prefs.LastRuntime)], false);
+    if (custom_prov) |cp| if (rt_choices.count > 0) {
+        const pref_rt = if (prov.builtin and hasAgent(rt_choices.ids[0..rt_choices.count], prov.config.id))
+            m.fallback(s.prefs.LastRuntime, prov.config.id)
+        else
+            s.prefs.LastRuntime;
+        const ed = try s.editor(w.childId(cp.key, 11), rt_choices.ids[l.selected(rt_choices.ids[0..rt_choices.count], pref_rt)], false);
         rt_ed = ed;
         rt_index = l.selected(rt_choices.ids[0..rt_choices.count], ed.text());
-        target = rt_choices.ids[rt_index];
-    }
+        custom_target = rt_choices.ids[rt_index];
+    };
+    const primary_target: m.Str = if (prov.builtin) builtin_target else custom_target;
 
     const query = try s.editor(id("model.search"), "", false);
 
@@ -2056,64 +2603,126 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         }
     }
 
+    // Sync live editable custom models draft before rendering toolbar + cards.
+    if (custom_prov) |cp| {
+        try syncModelsDraft(s, cp.key, cp.config.models orelse &.{});
+        try paintCustomModelToolbar(p, cp, draft_cfg);
+    }
+
     // Gather & filter visible models using the updated search query and capability filter
     const runtimes = if (prov.runtime) |rt| rt.Models orelse &.{} else &.{};
-    const models = prov.config.models orelse &.{};
-    const total_count = if (prov.builtin) runtimes.len else models.len;
-    const cfg = if (s.data.settings.runtimes) |map| map.map.get(target) orelse pcol.RuntimeConfig{} else pcol.RuntimeConfig{};
+    const custom_models = if (custom_prov != null) s.provider_models_draft.items else &.{};
     const chosen = s.data.selected_model;
     const legacy_custom = configuredProvider(&s.data, chosen.provider);
     const last_runtime = if (legacy_custom) s.prefs.LastRuntime else m.fallback(chosen.provider, s.prefs.LastRuntime);
-    const same_runtime = target.len > 0 and m.equal(pcol.canonicalRuntimeId(last_runtime), target);
-    const prefer_last = same_runtime and chosen.model.len > 0 and (!configuredProvider(&s.data, target) or cfg.model.len == 0);
 
+    var total_count: usize = 0;
     var visible: std.ArrayList(CardModelItem) = .empty;
-    for (0..total_count) |i| {
-        const model = if (prov.builtin) fromRuntime(runtimes[i]) else fromProvider(models[i]);
-        if (!matches(model.name, query.text()) and !matches(model.key, query.text())) continue;
-        const include = switch (s.capability_filter) {
-            1 => model.reasoning,
-            2 => model.vision,
-            3 => model.tools,
-            4 => model.tokens >= 200_000,
-            5 => model.fast or model.ultrafast,
-            else => true,
-        };
-        if (!include) continue;
-        const mid = modelId(prov.key, model.key);
-        const qualified = if (prov.builtin)
-            model.key
-        else
-            routedModel(&s.data, prov.config.id, model.key, target) orelse try f.fmt("{s}/{s}", .{ prov.config.id, model.key });
-        const available = target.len > 0 and (model.agents.len == 0 or hasAgent(model.agents, target));
-        const legacy_match = !prov.builtin and m.equal(chosen.provider, prov.config.id) and m.equal(chosen.model, model.key);
-        const selected = if (prefer_last)
-            m.equal(chosen.model, qualified) or legacy_match
-        else if (cfg.model.len > 0)
-            m.equal(cfg.model, qualified)
-        else
-            model.default;
-        const saved_effort = if (selected) (if (prefer_last) chosen.effort else cfg.effort) else "";
-        const preferred = m.fallback(saved_effort, model.effort);
-        const use_default = selected and (prefer_last or cfg.model.len > 0) and saved_effort.len == 0;
-        const effort = if (!use_default and model.efforts.len > 0) model.efforts[l.selected(model.efforts, preferred)] else "";
-        var fav = false;
-        for (s.data.favorites) |v| {
-            if ((m.equal(v.provider, target) and m.equal(v.model, qualified)) or (m.equal(v.provider, prov.config.id) and m.equal(v.model, model.key))) {
-                fav = true;
-                break;
+
+    if (prov.builtin) {
+        const cfg = if (s.data.settings.runtimes) |map| map.map.get(builtin_target) orelse pcol.RuntimeConfig{} else pcol.RuntimeConfig{};
+        const same_runtime = builtin_target.len > 0 and m.equal(pcol.canonicalRuntimeId(last_runtime), builtin_target);
+        const prefer_last = same_runtime and chosen.model.len > 0 and (!configuredProvider(&s.data, builtin_target) or cfg.model.len == 0);
+        for (runtimes) |rt_model| {
+            if (custom_prov != null and rt_model.custom_provider_id.len > 0) continue;
+            total_count += 1;
+            const model = try fromRuntime(c.temp(), rt_model);
+            if (!matches(model.name, query.text()) and !matches(model.key, query.text())) continue;
+            const include = switch (s.capability_filter) {
+                1 => model.reasoning,
+                2 => model.vision,
+                3 => model.tools,
+                4 => model.tokens >= 200_000,
+                5 => model.fast or model.ultrafast,
+                else => true,
+            };
+            if (!include) continue;
+            const mid = modelId(prov.key, model.key);
+            const qualified = model.key;
+            const available = builtin_target.len > 0 and (model.agents.len == 0 or hasAgent(model.agents, builtin_target));
+            const selected = if (prefer_last)
+                m.equal(chosen.model, qualified)
+            else if (cfg.model.len > 0)
+                m.equal(cfg.model, qualified)
+            else
+                model.default;
+            const saved_effort = if (selected) (if (prefer_last) chosen.effort else cfg.effort) else "";
+            const preferred = m.fallback(saved_effort, model.effort);
+            const use_default = selected and (prefer_last or cfg.model.len > 0) and saved_effort.len == 0;
+            const effort = if (!use_default and model.efforts.len > 0) model.efforts[l.selected(model.efforts, preferred)] else "";
+            var fav = false;
+            for (s.data.favorites) |v| {
+                if ((m.equal(v.provider, builtin_target) and m.equal(v.model, qualified)) or (m.equal(v.provider, prov.config.id) and m.equal(v.model, model.key))) {
+                    fav = true;
+                    break;
+                }
             }
+            try visible.append(c.temp(), .{
+                .model = model,
+                .mid = mid,
+                .qualified = qualified,
+                .available = available,
+                .selected = selected,
+                .effort = effort,
+                .pick = .{ .provider = builtin_target, .model = qualified, .effort = effort },
+                .fav = fav,
+                .model_index = null,
+                .from_custom = false,
+            });
         }
-        try visible.append(c.temp(), .{
-            .model = model,
-            .mid = mid,
-            .qualified = qualified,
-            .available = available,
-            .selected = selected,
-            .effort = effort,
-            .pick = .{ .provider = target, .model = qualified, .effort = effort },
-            .fav = fav,
-        });
+    }
+
+    if (custom_prov) |cp| {
+        const cfg = if (s.data.settings.runtimes) |map| map.map.get(custom_target) orelse pcol.RuntimeConfig{} else pcol.RuntimeConfig{};
+        const same_runtime = custom_target.len > 0 and m.equal(pcol.canonicalRuntimeId(last_runtime), custom_target);
+        const prefer_last = same_runtime and chosen.model.len > 0 and (!configuredProvider(&s.data, custom_target) or cfg.model.len == 0);
+        total_count += custom_models.len;
+        for (custom_models, 0..) |cm, i| {
+            const model = try fromProvider(c.temp(), cm);
+            if (!matches(model.name, query.text()) and !matches(model.key, query.text())) continue;
+            const include = switch (s.capability_filter) {
+                1 => model.reasoning,
+                2 => model.vision,
+                3 => model.tools,
+                4 => model.tokens >= 200_000,
+                5 => model.fast or model.ultrafast,
+                else => true,
+            };
+            if (!include) continue;
+            const mid = modelId(cp.key, model.key);
+            const qualified = routedModel(&s.data, cp.config.id, model.key, custom_target) orelse try f.fmt("{s}/{s}", .{ cp.config.id, model.key });
+            const available = custom_target.len > 0 and (model.agents.len == 0 or hasAgent(model.agents, custom_target));
+            const legacy_match = m.equal(chosen.provider, cp.config.id) and m.equal(chosen.model, model.key);
+            const selected = if (prefer_last)
+                m.equal(chosen.model, qualified) or legacy_match
+            else if (cfg.model.len > 0)
+                m.equal(cfg.model, qualified)
+            else
+                model.default;
+            const saved_effort = if (selected) (if (prefer_last) chosen.effort else cfg.effort) else "";
+            const preferred = m.fallback(saved_effort, model.effort);
+            const use_default = selected and (prefer_last or cfg.model.len > 0) and saved_effort.len == 0;
+            const effort = if (!use_default and model.efforts.len > 0) model.efforts[l.selected(model.efforts, preferred)] else "";
+            var fav = false;
+            for (s.data.favorites) |v| {
+                if ((m.equal(v.provider, custom_target) and m.equal(v.model, qualified)) or (m.equal(v.provider, cp.config.id) and m.equal(v.model, model.key))) {
+                    fav = true;
+                    break;
+                }
+            }
+            try visible.append(c.temp(), .{
+                .model = model,
+                .mid = mid,
+                .qualified = qualified,
+                .available = available,
+                .selected = selected,
+                .effort = effort,
+                .pick = .{ .provider = custom_target, .model = qualified, .effort = effort },
+                .fav = fav,
+                .model_index = i,
+                .from_custom = true,
+            });
+        }
     }
 
     // Paint exact "模型列表 (N)" header count (+ inline runtime selector for custom) into `hdr_row`
@@ -2122,17 +2731,17 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         const hw = try textWidth(c, list_hdr, 13, .semibold);
         try c.labelWeight(rect(hdr_row.x + 2, hdr_row.y, @min(hw + 6, search_r.x - hdr_row.x - 8), 30), list_hdr, 13, .semibold, pal.text, false);
 
-        if (!prov.builtin and rt_choices.count > 0) {
+        if (custom_prov) |cp| if (rt_choices.count > 0) {
             const pick_x = hdr_row.x + hw + 14;
             const avail_w = search_r.x - pick_x - 10;
             if (avail_w >= 88) {
                 const pick_r = rect(pick_x, hdr_row.y + 2, @min(148, avail_w), 26);
-                if (try l.choiceWithIcons(f, w.childId(prov.key, 11), pick_r, rt_choices.labels[0..rt_choices.count], rt_index, .{ .runtimes = rt_choices.ids[0..rt_choices.count] })) |i| {
+                if (try l.choiceWithIcons(f, w.childId(cp.key, 11), pick_r, rt_choices.labels[0..rt_choices.count], rt_index, .{ .runtimes = rt_choices.ids[0..rt_choices.count] })) |i| {
                     try rt_ed.?.setText(rt_choices.ids[i]);
                     c.requestFrame();
                 }
             }
-        }
+        };
     }
 
     // 3. 2-Column Model Cards Grid (Responsive: 2 cols >= 460px, 1 col narrower)
@@ -2143,24 +2752,47 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
 
     var idx: usize = 0;
     var effort_card: ?CardModelItem = null;
+    var models_dirty = false;
+    var delete_model_idx: ?usize = null;
     while (idx < visible.items.len) : (idx += cols) {
         const row_r = p.spacedRow(card_h, 10);
         const end = @min(idx + cols, visible.items.len);
         for (idx..end, 0..) |mi, ci| {
             const item = visible.items[mi];
             const card_r = rect(row_r.x + l.num(ci) * (card_w + col_gap), row_r.y, card_w, card_h);
-            try paintModelCard(p, prov, target, item, card_r);
-            if (item.selected and item.available and item.model.efforts.len > 0) {
+            const card_target = if (item.from_custom) custom_target else builtin_target;
+            switch (try paintModelCard(p, prov, card_target, item, card_r)) {
+                .none => {},
+                .updated => models_dirty = true,
+                .deleted => if (item.model_index) |del_i| {
+                    delete_model_idx = del_i;
+                },
+            }
+            if (item.selected and item.available and item.model.enabled and item.model.efforts.len > 0) {
                 effort_card = item;
             }
+        }
+    }
+    if (custom_prov != null) {
+        if (delete_model_idx) |di| {
+            if (di < s.provider_models_draft.items.len) {
+                _ = s.provider_models_draft.orderedRemove(di);
+                models_dirty = true;
+            }
+        }
+        if (models_dirty) {
+            draft_cfg.models = s.provider_models_draft.items;
+            try f.emit(.{ .provider_save = draft_cfg.* });
+            c.requestFrame();
         }
     }
     // Render thinking level strip cleanly BELOW the full 2-column model grid so the card grid stays uninterrupted
     if (effort_card) |sel| {
         try p.beginSection();
-        const track = m.keyed(m.keyed(id("catalog.effort"), target), sel.qualified);
+        const sel_target = sel.pick.provider;
+        const track = m.keyed(m.keyed(id("catalog.effort"), sel_target), sel.qualified);
         if (try @import("thinking_level.zig").control(p, track, sel.model.efforts, sel.effort)) |value| {
-            try saveDefault(f, .{ .provider = target, .model = sel.qualified, .effort = value });
+            try saveDefault(f, .{ .provider = sel_target, .model = sel.qualified, .effort = value });
         }
         try p.endSection();
     }
@@ -2169,33 +2801,9 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         try p.beginSection();
         try p.note(s.tr(.no_models));
         try p.endSection();
-    } else if (target.len == 0) {
+    } else if (primary_target.len == 0 and custom_target.len == 0) {
         try p.note(s.local("No runtime advertises these models yet.", "尚无运行时提供这些模型。"));
     }
-
-    // 4. Custom model CRUD card (for custom providers, tucked cleanly below the grid)
-    if (!prov.builtin) {
-        try p.section(s.local("Manage custom models", "自定义模型管理"));
-        try customModelCrudSection(p, prov, draft_cfg);
-        try p.endSection();
-    }
-
-    // 5. Gateway & global routing flags card (tucked cleanly below the grid)
-    p.y += 4;
-    try p.section(s.local("Gateway & routing", "本地网关与跨智能体路由"));
-    const magpie_desc = m.fallback(s.data.magpie_status, s.local("Detect a locally running Magpie gateway and import its routes.", "自动检测本地运行的 Magpie 网关并导入路由模型。"));
-    const detect_r = try p.flatRow(s.local("Local Magpie gateway", "本地 Magpie 网关"), magpie_desc, 136, 28, true);
-    if (!detect_r.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("provider.detect_magpie"), detect_r, s.local("Auto-detect", "自动检测"), .radar, true)) {
-        try f.emit(.provider_detect_magpie);
-    }
-    var auto_sync = s.data.settings.auto_sync_local_magpie orelse true;
-    const sync_r = try p.flatRow(s.local("Auto-sync Local Magpie", "自动同步本地 Magpie"), s.local("Keep local gateway models synchronized automatically.", "自动保持本地网关模型列表同步。"), 44, 24, false);
-    if (try p.toggleAt(id("provider.auto_sync_magpie"), sync_r, auto_sync)) |v| {
-        auto_sync = v;
-        s.data.settings.auto_sync_local_magpie = v;
-        try f.emit(.{ .set_provider_global_flags = .{ .auto_sync_local_magpie = auto_sync, .bridge_codex_to_pi = false } });
-    }
-    try p.endSection();
 
     if (fill_height) p.y = @max(p.y, p.start + p.view.h - 42);
     const footer = p.spacedRow(24, 0);
@@ -2225,8 +2833,9 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     const is_pi = prov.builtin and std.ascii.eqlIgnoreCase(prov.config.id, "pi");
     const acc = rt.Account orelse pcol.AccountInfo{};
     const is_connected = if (is_pi) rt.Available else if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
+    const custom_prov = prov.customProvider();
 
-    const show_custom_actions = !prov.builtin;
+    const show_custom_actions = custom_prov != null;
     const stack_actions = show_custom_actions and p.body.w < 540;
     const card_h: f32 = if (stack_actions) 98 else 64;
     const card = p.spacedRow(card_h, 12);
@@ -2247,7 +2856,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
 
     // Right action controls
     var actions_left = card.right() - 14;
-    if (show_custom_actions) {
+    if (custom_prov) |cp| {
         const test_lbl = s.local("Test", "测试");
         const fetch_lbl = s.local("Fetch", "拉取");
         const cfg_lbl = if (s.provider_config_open) s.local("Hide", "收起") else s.local("Configure", "配置");
@@ -2259,9 +2868,9 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         const fetch_r = rect(cfg_r.x - 6 - fw, ay, fw, 26);
         const test_r = rect(fetch_r.x - 6 - tw, ay, tw, 26);
 
-        if (try l.glassButton(c, w.childId(prov.key, 3), test_r, test_lbl, .wifi, true)) out.test_clicked = true;
-        if (try l.glassButton(c, w.childId(prov.key, 4), fetch_r, fetch_lbl, .refresh, true)) out.fetch_clicked = true;
-        if (try l.glassButton(c, w.childId(prov.key, 12), cfg_r, cfg_lbl, .sliders, !prov.creating)) {
+        if (try l.glassButton(c, w.childId(cp.key, 3), test_r, test_lbl, .wifi, true)) out.test_clicked = true;
+        if (try l.glassButton(c, w.childId(cp.key, 4), fetch_r, fetch_lbl, .refresh, true)) out.fetch_clicked = true;
+        if (try l.glassButton(c, w.childId(cp.key, 12), cfg_r, cfg_lbl, .sliders, !cp.creating)) {
             s.provider_config_open = !s.provider_config_open;
             c.requestFrame();
         }
@@ -2308,7 +2917,14 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         const sw = try statusDotPill(c, bx, card.y + 13, status_lbl, is_connected);
         bx += sw + 6;
     }
-    if (!prov.builtin and bx + 64 <= actions_left) {
+    if (prov.builtin) {
+        if (prov.attached_custom) |ac| {
+            const go_lbl = m.fallback(ac.name, "OpenCode Go");
+            if (bx + (try textWidth(c, go_lbl, 10.5, .medium)) + 14 <= actions_left) {
+                _ = try quietBadge(c, bx, card.y + 13.5, go_lbl, true);
+            }
+        }
+    } else if (bx + 64 <= actions_left) {
         const proto_lbl = protocolShortLabel(s, prov.config.api);
         if (bx + (try textWidth(c, proto_lbl, 10.5, .medium)) + 14 <= actions_left) {
             _ = try quietBadge(c, bx, card.y + 13.5, proto_lbl, false);
@@ -2322,6 +2938,15 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
                 break :blk try f.fmt("{s} · {s}", .{ acc.email, acc.workspace });
             }
             if (show_account_identity and acc.email.len > 0) break :blk acc.email;
+            if (prov.attached_custom) |ac| {
+                const oauth = findProviderOAuth(&s.data, ac.id);
+                const go_info: m.Str = if (oauth != null and oauth.?.connected)
+                    m.fallback(oauth.?.email, m.fallback(oauth.?.org_name, s.local("Go OAuth connected", "Go OAuth 已连接")))
+                else
+                    m.fallback(ac.base_url, m.fallback(ac.name, "OpenCode Go"));
+                if (rt.Version.len > 0) break :blk try f.fmt("{s} · {s}", .{ rt.Version, go_info });
+                break :blk go_info;
+            }
             if (rt.Version.len > 0) break :blk rt.Version;
             break :blk if (is_pi)
                 s.local("Model catalog synced from local Pi CLI.", "模型目录来自本地 Pi CLI。")
@@ -2359,7 +2984,7 @@ fn providerFooter(p: *l.Pane, prov: Provider, cfg: pcol.ProviderConfig) !void {
     const s = f.s;
     const key = prov.key;
     const old = prov.config;
-    const dirty = !m.equal(old.name, cfg.name) or !m.equal(m.fallback(old.api, "openai-responses"), cfg.api) or !m.equal(old.base_url, cfg.base_url) or !m.equal(old.api_key, cfg.api_key) or old.enabled != cfg.enabled or !sameHeaders(old.headers, cfg.headers) or maskFromAgents(old.agents orelse &.{}, old.api) != maskFromAgents(cfg.agents orelse &.{}, cfg.api) or
+    const dirty = !m.equal(old.name, cfg.name) or !m.equal(normalizeDisplayApi(old.api), normalizeDisplayApi(cfg.api)) or !m.equal(old.base_url, cfg.base_url) or !m.equal(old.api_key, cfg.api_key) or old.enabled != cfg.enabled or !sameHeaders(old.headers, cfg.headers) or maskFromAgents(old.agents orelse &.{}, old.api) != maskFromAgents(cfg.agents orelse &.{}, cfg.api) or
         ImageCompat.fromConfig(old.codex_tool_image_compat) != ImageCompat.fromConfig(cfg.codex_tool_image_compat);
     if (!dirty) {
         if (s.saving_provider == key) s.saving_provider = null;
@@ -2372,7 +2997,7 @@ fn providerFooter(p: *l.Pane, prov: Provider, cfg: pcol.ProviderConfig) !void {
             try f.emit(.{ .provider_save = cfg });
         },
         .reset => {
-            const values = [_]m.Str{ old.name, m.fallback(old.api, "openai-responses"), old.base_url, old.api_key };
+            const values = [_]m.Str{ old.name, normalizeDisplayApi(old.api), old.base_url, old.api_key };
             for ([_]usize{ 6, 7, 1, 2 }, values) |i, v| try (try s.editor(w.childId(key, i), v, false)).setText(v);
             const headers = old.headers orelse pcol.Map(m.Str){};
             for (0..@max(headers.map.count(), s.provider_header_rows)) |i| {
@@ -2401,28 +3026,25 @@ fn stage(p: *l.Pane, prov: Provider, fill_height: bool) !void {
     defer slide.finish(c);
     const hero_act = try paintProviderHero(p, prov);
 
-    if (s.data.provider_status.len > 0 and !prov.builtin) {
-        try l.banner(p, s.data.provider_status, .info);
-    }
-
-    // 2. Custom Provider Config / 3-Step Add Wizard Card (when open or creating)
-    var cfg = prov.config;
-    if (!prov.builtin) {
-        if (s.provider_config_open or prov.creating) {
-            cfg = try editor(p, prov);
+    // 2. Custom Provider Config / 3-Step Add Wizard Card (when open or creating; also supports OpenCode Go merged into OpenCode 2)
+    const custom_prov = prov.customProvider();
+    var cfg = if (custom_prov) |cp| cp.config else prov.config;
+    if (custom_prov) |cp| {
+        if (s.provider_config_open or cp.creating) {
+            cfg = try editor(p, cp);
         } else {
-            cfg = try readDraftConfig(s, c, prov);
+            cfg = try readDraftConfig(s, c, cp);
         }
     }
-    if (hero_act.test_clicked) try f.emit(if (prov.builtin) .refresh_runtimes else .{ .provider_test_connection = cfg });
-    if (hero_act.fetch_clicked) try f.emit(if (prov.builtin) .refresh_runtimes else .{ .provider_fetch_models = cfg });
+    if (hero_act.test_clicked) try f.emit(if (custom_prov != null) .{ .provider_test_connection = cfg } else .refresh_models);
+    if (hero_act.fetch_clicked) try f.emit(if (custom_prov != null) .{ .provider_fetch_models = cfg } else .refresh_models);
 
     // 3. Model List Header, Capability Filter Chips & 2-Column Model Cards Grid
     if (!prov.creating) {
         try catalog(p, prov, &cfg, fill_height);
-        if (!prov.builtin) {
-            if (!s.provider_config_open and s.provider_header_synced == m.keyed(prov.key, try f.fmt("hdr:{d}", .{if (prov.config.headers) |h| h.map.count() else 0}))) cfg.headers = try draftHeaders(s, c, prov.key, prov.config.headers);
-            try providerFooter(p, prov, cfg);
+        if (custom_prov) |cp| {
+            if (!s.provider_config_open and s.provider_header_synced == m.keyed(cp.key, try f.fmt("hdr:{d}", .{if (cp.config.headers) |h| h.map.count() else 0}))) cfg.headers = try draftHeaders(s, c, cp.key, cp.config.headers);
+            try providerFooter(p, cp, cfg);
         }
     }
 }
@@ -2469,15 +3091,22 @@ fn compactProviders(p: *l.Pane) !void {
     var cards: std.ArrayList(Provider) = .empty;
     for (g.runtime_ids, g.runtime_names) |rid, name| {
         const rt = g.runtime(&s.data, rid) orelse continue;
-        if (std.ascii.eqlIgnoreCase(rid, "pi")) {
+        const attached = if (m.equal(rid, "opencode")) mergedOpenCodeGoConfig(&s.data) else null;
+        if (std.ascii.eqlIgnoreCase(rid, "pi") or std.ascii.eqlIgnoreCase(rid, "opencode")) {
             if (!rt.Available) continue;
         } else if (!runtimeLoggedIn(rt)) continue;
-        if (selected_agent.len > 0 and !m.equal(rid, selected_agent)) continue;
-        if (!matches(name, query.text()) and !matches(rid, query.text())) continue;
-        try cards.append(c.temp(), .{ .key = providerId(rid, true), .config = .{ .id = rid, .name = builtinDisplayName(rid, name) }, .runtime = rt, .builtin = true });
+        if (selected_agent.len > 0) {
+            const shared_codex = m.equal(rid, "codex") and hasAgent(&codex_oauth_shared_agents, selected_agent);
+            const shared_go = if (attached) |ac| (!isAgyId(selected_agent) and hasAgent(ac.agents orelse protocolRuntimes(ac.api), selected_agent)) else false;
+            if (!m.equal(rid, selected_agent) and !shared_codex and !shared_go) continue;
+        }
+        const attached_hit = if (attached) |ac| (matches(ac.name, query.text()) or matches(ac.id, query.text()) or matches(ac.base_url, query.text())) else false;
+        if (!matches(name, query.text()) and !matches(rid, query.text()) and !attached_hit) continue;
+        try cards.append(c.temp(), .{ .key = providerId(rid, true), .config = .{ .id = rid, .name = builtinDisplayName(rid, name) }, .runtime = rt, .builtin = true, .attached_custom = attached });
     }
     for (providers) |cfg| {
-        if (selected_agent.len > 0 and !hasAgent(cfg.agents orelse protocolRuntimes(cfg.api), selected_agent)) continue;
+        if (isMergedIntoOpenCode(&s.data, cfg)) continue;
+        if (selected_agent.len > 0 and (isAgyId(selected_agent) or !hasAgent(cfg.agents orelse protocolRuntimes(cfg.api), selected_agent))) continue;
         if (matches(cfg.name, query.text()) or matches(cfg.id, query.text()) or matches(cfg.base_url, query.text())) try cards.append(c.temp(), custom(cfg));
     }
     if (cards.items.len == 0) {
@@ -2507,7 +3136,7 @@ pub fn paint(p: *l.Pane) !void {
         const draft = try wizardProvider(f, n);
         for (s.data.settings.model_providers orelse &.{}) |saved| if (m.equal(saved.id, draft.config.id)) {
             s.new_provider = null;
-            s.provider = providerId(saved.id, false);
+            s.provider = if (isMergedIntoOpenCode(&s.data, saved)) providerId("opencode", true) else providerId(saved.id, false);
             break;
         };
     }
@@ -2551,4 +3180,358 @@ pub fn paint(p: *l.Pane) !void {
         try body.finish();
         p.y = left.bottom();
     }
+}
+
+test "custom provider model management works directly on model cards without duplicate list or inline status banner" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1180, 760, true);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = true;
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.prefs.Language = "zh-Hans";
+
+    var models = [_]pcol.CustomModelEntry{
+        .{ .id = "beam-contributor", .name = "Beam Contributor", .enabled = true, .reasoning = true, .input_images = false, .tool_calling = true, .context_window = 1_000_000, .max_tokens = 131_072 },
+        .{ .id = "claude-haiku-5-5", .name = "Claude Haiku 5.5", .enabled = true, .reasoning = true, .input_images = true, .tool_calling = true, .context_window = 1_000_000, .max_tokens = 128_000 },
+        .{ .id = "deepseek-v4-pro", .name = "DeepSeek V4 Pro", .enabled = true, .reasoning = true, .input_images = false, .tool_calling = true, .context_window = 1_000_000, .max_tokens = 384_000 },
+        .{ .id = "glm-5.4", .name = "GLM-5.4", .enabled = false, .reasoning = true, .input_images = true, .tool_calling = true, .context_window = 1_000_000, .max_tokens = 131_072 },
+    };
+    const providers = [_]pcol.ProviderConfig{
+        .{
+            .id = "opencode-go",
+            .name = "OpenCode Go",
+            .api = "multi",
+            .base_url = "https://opencode.ai/inference/go",
+            .enabled = true,
+            .models = &models,
+        },
+    };
+    state.data.settings.model_providers = &providers;
+    state.data.provider_status = "31 models available";
+    state.provider = providerId("opencode-go", false);
+    state.provider_config_open = false;
+
+    const Host = struct {
+        s: *m.SettingsState,
+        last_action: ?m.SettingsAction = null,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const acts = try m.paintSettingsModal(c, r, h.s);
+            if (acts.len > 0) h.last_action = acts[acts.len - 1];
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    try tester.frame();
+
+    const pkey = providerId("opencode-go", false);
+    const mid0 = modelId(pkey, "beam-contributor");
+
+    // 1. Header "Refresh models" emits `.refresh_models`.
+    const ref_r = Host.region(tester.ctx, id("provider.header.refresh")) orelse return error.MissingRefreshButton;
+    try tester.click(ref_r.x + ref_r.w / 2, ref_r.y + ref_r.h / 2);
+    try tester.frame();
+    try t.expect(host.last_action != null and host.last_action.? == .refresh_models);
+
+    // 2. No duplicate bottom list rows (`childId(childId(pkey, 80), 0)` must not exist).
+    try t.expect(Host.region(tester.ctx, w.childId(w.childId(pkey, 80), 0)) == null);
+
+    // 3. Direct on-card vision toggle (`childId(mid0, 11)`) turns input_images on & emits `.provider_save`.
+    host.last_action = null;
+    const vis_r = Host.region(tester.ctx, w.childId(mid0, 11)) orelse return error.MissingVisionToggle;
+    try tester.click(vis_r.x + vis_r.w / 2, vis_r.y + vis_r.h / 2);
+    try tester.frame();
+    try t.expect(state.provider_models_draft.items[0].input_images);
+    try t.expect(host.last_action != null and host.last_action.? == .provider_save);
+
+    // 4. Direct on-card enable toggle (`childId(mid0, 4)`) disables the model & emits `.provider_save`.
+    host.last_action = null;
+    const en_r = Host.region(tester.ctx, w.childId(mid0, 4)) orelse return error.MissingEnableToggle;
+    try tester.click(en_r.x + en_r.w / 2, en_r.y + en_r.h / 2);
+    try tester.frame();
+    try t.expect(!state.provider_models_draft.items[0].enabled);
+    try t.expect(host.last_action != null and host.last_action.? == .provider_save);
+
+    // 5. Direct on-card delete (`childId(mid0, 5)`) removes the model & emits `.provider_save`.
+    host.last_action = null;
+    const del_r = Host.region(tester.ctx, w.childId(mid0, 5)) orelse return error.MissingDeleteButton;
+    try tester.click(del_r.x + del_r.w / 2, del_r.y + del_r.h / 2);
+    try tester.frame();
+    try t.expectEqual(@as(usize, 3), state.provider_models_draft.items.len);
+    try t.expect(host.last_action != null and host.last_action.? == .provider_save);
+}
+
+test "provider agent policy: only Codex OAuth shares across agents and custom providers serve all agents except AGY" {
+    const t = std.testing;
+    const c = try w.UiContext.init(t.allocator, null);
+    defer c.deinit();
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+
+    // 1. Every third-party protocol defaults to all 5 non-AGY agents, never AGY.
+    for ([_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi" }) |api| {
+        const agents = protocolRuntimes(api);
+        try t.expectEqual(@as(usize, 5), agents.len);
+        try t.expect(hasAgent(agents, "codex"));
+        try t.expect(hasAgent(agents, "claude"));
+        try t.expect(hasAgent(agents, "dim"));
+        try t.expect(hasAgent(agents, "pi"));
+        try t.expect(hasAgent(agents, "opencode"));
+        try t.expect(!hasAgent(agents, "agy"));
+    }
+
+    // 2. Legacy custom provider listing "agy" strips it from mask & card agents.
+    const dirty_agents = [_]m.Str{ "codex", "agy", "claude" };
+    const mask = maskFromAgents(&dirty_agents, "openai-completions");
+    const cleaned = try agentsFromMask(c, mask);
+    try t.expectEqual(@as(usize, 2), cleaned.len);
+    try t.expect(!hasAgent(cleaned, "agy"));
+
+    var buf: [g.runtime_ids.len]m.Str = undefined;
+    const dummy_model = Model{ .key = "m", .name = "M", .efforts = &.{}, .tokens = 0, .reasoning = false, .vision = false, .tools = true };
+
+    // 3. Built-in OAuth sharing: ONLY Codex shares by default to dim/pi/opencode (no toggle required).
+    const codex_prov = Provider{ .key = providerId("codex", true), .config = .{ .id = "codex" }, .builtin = true };
+    const shared = resolveCardAgents(&s, codex_prov, dummy_model, &buf);
+    try t.expectEqual(@as(usize, 4), shared.len);
+    try t.expect(hasAgent(shared, "codex"));
+    try t.expect(hasAgent(shared, "dim"));
+    try t.expect(hasAgent(shared, "pi"));
+    try t.expect(hasAgent(shared, "opencode"));
+    try t.expect(!hasAgent(shared, "agy"));
+
+    // All non-Codex OAuth runtimes NEVER share.
+    for ([_]m.Str{ "agy", "claude", "dim", "pi", "opencode" }) |rid| {
+        const prov = Provider{ .key = providerId(rid, true), .config = .{ .id = rid }, .builtin = true };
+        const res = resolveCardAgents(&s, prov, dummy_model, &buf);
+        try t.expectEqual(@as(usize, 1), res.len);
+        try t.expectEqualStrings(rid, res[0]);
+    }
+}
+
+test "syncModelsDraft deep-copies efforts and slices so clicking a model card never reads freed settings memory" {
+    const t = std.testing;
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+
+    const pkey = providerId("opencode-go", false);
+    {
+        var temp_arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer temp_arena.deinit();
+        const ta = temp_arena.allocator();
+        const efforts = try ta.alloc(m.Str, 3);
+        efforts[0] = try ta.dupe(u8, "low");
+        efforts[1] = try ta.dupe(u8, "high");
+        efforts[2] = try ta.dupe(u8, "max");
+        const agents = try ta.alloc(m.Str, 2);
+        agents[0] = try ta.dupe(u8, "codex");
+        agents[1] = try ta.dupe(u8, "claude");
+        const tiers = try ta.alloc(pcol.ServiceTierOption, 1);
+        tiers[0] = .{ .tier = try ta.dupe(u8, "fast"), .name = try ta.dupe(u8, "Fast"), .description = try ta.dupe(u8, "2x") };
+        const entries = [_]pcol.CustomModelEntry{.{
+            .id = try ta.dupe(u8, "deepseek-v4.1-flash"),
+            .name = try ta.dupe(u8, "DeepSeek V4.1 Flash"),
+            .enabled = true,
+            .reasoning = true,
+            .efforts = efforts,
+            .service_tiers = tiers,
+            .default_service_tier = try ta.dupe(u8, "fast"),
+            .owned_by = try ta.dupe(u8, "opencode"),
+            .agents = agents,
+        }};
+        try syncModelsDraft(&s, pkey, &entries);
+    }
+    // Source temp_arena is now completely freed! All copied slices must remain intact and valid.
+    try t.expectEqual(@as(usize, 1), s.provider_models_draft.items.len);
+    const m0 = s.provider_models_draft.items[0];
+    try t.expectEqualStrings("deepseek-v4.1-flash", m0.id);
+    try t.expectEqualStrings("DeepSeek V4.1 Flash", m0.name);
+    try t.expectEqual(@as(usize, 3), m0.efforts.?.len);
+    try t.expectEqualStrings("low", m0.efforts.?[0]);
+    try t.expectEqualStrings("high", m0.efforts.?[1]);
+    try t.expectEqualStrings("max", m0.efforts.?[2]);
+    try t.expectEqualStrings("fast", m0.service_tiers.?[0].tier);
+    try t.expectEqualStrings("codex", m0.agents.?[0]);
+}
+
+test "fromRuntime and fromProvider resolve raw OpenCode and custom model IDs into display names" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    const oc = try fromRuntime(ar, .{ .id = "opencode/deepseek-v4.1-flash-free", .name = "opencode/deepseek-v4.1-flash-free" });
+    try t.expectEqualStrings("opencode/deepseek-v4.1-flash-free", oc.key);
+    try t.expectEqualStrings("DeepSeek V4.1 Flash Free", oc.name);
+
+    const oc_rich = try fromRuntime(ar, .{ .id = "opencode/deepseek-v4.1-flash-free", .name = "DeepSeek V4.1 Flash 1214 Free" });
+    try t.expectEqualStrings("DeepSeek V4.1 Flash 1214 Free", oc_rich.name);
+
+    const custom_model = try fromProvider(ar, .{ .id = "nemotron-3.5-super-vl-free", .name = "nemotron-3.5-super-vl-free" });
+    try t.expectEqualStrings("Nemotron 3.5 Super VL Free", custom_model.name);
+}
+
+test "OpenCode Go merges into OpenCode 2 in Model Studio when installed while keeping Go OAuth editable and free models isolated" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1180, 760, true);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = true;
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.prefs.Language = "zh-Hans";
+
+    const oc_free = [_]pcol.ModelInfo{
+        .{ .id = "opencode/big-pickle", .name = "Big Pickle" },
+    };
+    const rts = [_]pcol.RuntimeInfo{
+        .{ .ID = "opencode", .Name = "OpenCode", .Available = true, .Account = .{ .logged_in = false }, .Models = &oc_free },
+    };
+    const go_models = [_]pcol.CustomModelEntry{
+        .{ .id = "qwen4-max", .name = "Qwen4 Max", .enabled = true, .reasoning = true, .input_images = true, .tool_calling = true, .context_window = 1_000_000 },
+    };
+    const providers = [_]pcol.ProviderConfig{
+        .{
+            .id = "opencode-go",
+            .name = "OpenCode Go",
+            .api = "multi",
+            .base_url = "https://opencode.ai/inference/go",
+            .enabled = true,
+            .models = &go_models,
+        },
+    };
+    state.data.runtimes = &rts;
+    state.data.settings.model_providers = &providers;
+    // Even if state.provider starts on the old custom opencode-go key, it redirects to built-in OpenCode 2.
+    state.provider = providerId("opencode-go", false);
+    state.provider_config_open = false;
+
+    const Host = struct {
+        s: *m.SettingsState,
+        last_action: ?m.SettingsAction = null,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const acts = try m.paintSettingsModal(c, r, h.s);
+            if (acts.len > 0) h.last_action = acts[acts.len - 1];
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    try tester.frame();
+
+    // 1. Merged into built-in opencode; no separate opencode-go item in the left rail.
+    try t.expectEqual(providerId("opencode", true), state.provider.?);
+    try t.expect(Host.region(tester.ctx, providerId("opencode", true)) != null);
+    try t.expect(Host.region(tester.ctx, providerId("opencode-go", false)) == null);
+
+    // 2. Both built-in free model card and merged OpenCode Go editable card are rendered on the stage.
+    const free_mid = modelId(providerId("opencode", true), "opencode/big-pickle");
+    const go_pkey = providerId("opencode-go", false);
+    const go_mid = modelId(go_pkey, "qwen4-max");
+    try t.expect(Host.region(tester.ctx, free_mid) != null);
+    try t.expect(Host.region(tester.ctx, go_mid) != null);
+    // Built-in free card is NOT editable (no delete button); OpenCode Go card IS editable (has enable/delete buttons).
+    try t.expect(Host.region(tester.ctx, w.childId(free_mid, 5)) == null);
+    try t.expect(Host.region(tester.ctx, w.childId(go_mid, 5)) != null);
+
+    // 3. Configure button on hero opens OpenCode Go config & OAuth editor.
+    try t.expect(Host.region(tester.ctx, w.childId(go_pkey, 12)) != null);
+    // 4. Local Magpie gateway / auto-sync global section is no longer rendered below the model grid.
+    try t.expect(Host.region(tester.ctx, id("provider.detect_magpie")) == null);
+    try t.expect(Host.region(tester.ctx, id("provider.auto_sync_magpie")) == null);
+}
+
+test "Add provider wizard and preset catalog maintain spacious card padding, toolbar alignment, and 94px preset grid" {
+    const t = std.testing;
+    try t.expectEqualStrings("api.openai.com", presetHost("https://api.openai.com/v1"));
+    try t.expectEqualStrings("opencode.ai", presetHost("https://opencode.ai/inference/go"));
+    try t.expectEqualStrings("localhost:11434", presetHost("http://localhost:11434/v1"));
+
+    const tester = try ui.tester.Tester.init(t.allocator, 1280, 900, true);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = true;
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.prefs.Language = "zh-Hans";
+    state.new_provider = 1;
+    state.provider_wizard_step = 0;
+
+    const Host = struct {
+        s: *m.SettingsState,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            _ = try m.paintSettingsModal(c, r, h.s);
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    try tester.frame();
+
+    const key = providerId("custom-1", false);
+    // Search input and category filter share the single spacious toolbar row on desktop width.
+    const search_r = Host.region(tester.ctx, w.childId(key, id("preset.search"))) orelse return error.MissingPresetSearch;
+    const all_pill = Host.region(tester.ctx, w.childId(w.childId(key, id("preset.category")), 0)) orelse return error.MissingCategoryPill;
+    try t.expectApproxEqAbs(search_r.y + 2, all_pill.y, 1.0);
+    try t.expect(all_pill.right() < search_r.x);
+
+    // Preset cards are 94px tall with 14px horizontal and vertical breathing gaps.
+    const card0 = Host.region(tester.ctx, w.childId(id("provider.preset"), 0)) orelse return error.MissingPresetCard0;
+    const card1 = Host.region(tester.ctx, w.childId(id("provider.preset"), 1)) orelse return error.MissingPresetCard1;
+    const card3 = Host.region(tester.ctx, w.childId(id("provider.preset"), 3)) orelse return error.MissingPresetCard3;
+    try t.expectApproxEqAbs(@as(f32, 94), card0.h, 0.5);
+    try t.expectApproxEqAbs(@as(f32, 14), card1.x - card0.right(), 1.0);
+    try t.expectApproxEqAbs(@as(f32, 14), card3.y - card0.bottom(), 1.0);
+    try t.expect(card0.y - search_r.bottom() >= 16);
+
+    // Clicking OpenCode Go preset (index 1) fills fields and advances cleanly to Step 1.
+    try tester.click(card1.x + card1.w / 2, card1.y + card1.h / 2);
+    try tester.frame();
+    try t.expectEqual(@as(u8, 1), state.provider_wizard_step);
+
+    // Magpie is a preset provider using the standard "multi" protocol, never a protocol option.
+    const magpie_pre = for (provider_presets) |preset| {
+        if (m.equal(preset.id, "magpie")) break preset;
+    } else return error.MissingMagpiePreset;
+    try t.expectEqualStrings("multi", magpie_pre.api);
+    try t.expectEqualStrings("multi", normalizeDisplayApi("magpie"));
+
+    // Protocol dropdown displays localized human-readable labels while preserving canonical wire IDs.
+    try t.expectEqualStrings("OpenAI 响应协议 (Responses)", protocolDisplayLabel(&state, "openai-responses"));
+    try t.expectEqualStrings("OpenAI 兼容协议 (Completions)", protocolDisplayLabel(&state, "openai-completions"));
+    try t.expectEqualStrings("Anthropic 消息协议 (Messages)", protocolDisplayLabel(&state, "anthropic-messages"));
+    try t.expectEqualStrings("Google Gemini 协议", protocolDisplayLabel(&state, "google-generative-ai"));
+    try t.expectEqualStrings("多协议 (自动路由)", protocolDisplayLabel(&state, "multi"));
+    state.prefs.Language = "en";
+    try t.expectEqualStrings("OpenAI Responses", protocolDisplayLabel(&state, "openai-responses"));
+    try t.expectEqualStrings("OpenAI Chat Completions", protocolDisplayLabel(&state, "openai-completions"));
+    try t.expectEqualStrings("Anthropic Messages", protocolDisplayLabel(&state, "anthropic-messages"));
+    try t.expectEqualStrings("Google Gemini", protocolDisplayLabel(&state, "google-generative-ai"));
+    try t.expectEqualStrings("Multi-protocol (Auto)", protocolDisplayLabel(&state, "multi"));
 }

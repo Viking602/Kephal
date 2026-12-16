@@ -147,7 +147,7 @@ pub fn apply(ar: Allocator, settings: *std.json.ObjectMap, st: magpie.Status) !b
     var providers: std.json.Array = if (settings.get("model_providers")) |v| (if (v == .array) v.array else .init(ar)) else .init(ar);
     for (providers.items) |*p| {
         if (p.* != .object) continue;
-        if (catalog.normalizeApi(str(p.object, "api")) != .magpie) continue;
+        if (!catalog.isMagpieProvider(str(p.object, "id"), str(p.object, "api"))) continue;
         if (!std.ascii.eqlIgnoreCase(catalog.magpieRoot(str(p.object, "base_url")), root)) continue;
         if (!boolOr(p.object, "enabled", false)) return false;
         const merged = try mergeModels(ar, p.object.get("models"), st.models);
@@ -165,7 +165,7 @@ pub fn apply(ar: Allocator, settings: *std.json.ObjectMap, st: magpie.Status) !b
     const prov = try toValue(ar, .{
         .id = try nextUniqueId(ar, providers.items),
         .name = "Magpie (Local Gateway)",
-        .api = "magpie",
+        .api = "multi",
         .base_url = root,
         .enabled = true,
         .agents = magpie_agents,
@@ -217,6 +217,7 @@ test "magpie sync merges models without overwriting user choices" {
     try std.testing.expect(try apply(ar, &s3.object, st));
     const np = s3.object.get("model_providers").?.array.items[1].object;
     try std.testing.expectEqualStrings("magpie-2", np.get("id").?.string);
+    try std.testing.expectEqualStrings("multi", np.get("api").?.string);
     try std.testing.expectEqualStrings("http://127.0.0.1:3425", np.get("base_url").?.string);
     try std.testing.expectEqual(@as(usize, 5), np.get("agents").?.array.items.len);
 
