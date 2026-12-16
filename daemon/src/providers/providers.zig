@@ -1251,6 +1251,7 @@ const AnthropicToResponsesSse = struct {
         output_index: usize,
         kind: BlockKind,
         closed: bool = false,
+        item_incomplete: bool = false,
         call_id: std.ArrayList(u8) = .empty,
         name: std.ArrayList(u8) = .empty,
         buf: std.ArrayList(u8) = .empty,
@@ -1270,6 +1271,8 @@ const AnthropicToResponsesSse = struct {
     output_tokens: i64 = 0,
     created_sent: bool = false,
     done: bool = false,
+    last_started_is_tracked: bool = false,
+    pending_close_index: ?usize = null,
     blocks: std.ArrayList(Block) = .empty,
 
     fn deinit(self: *AnthropicToResponsesSse) void {
@@ -1366,9 +1369,10 @@ const AnthropicToResponsesSse = struct {
         }
     }
 
-    fn closeBlock(self: *AnthropicToResponsesSse, blk: *Block, out: *std.ArrayList(u8)) !void {
+    fn closeBlock(self: *AnthropicToResponsesSse, blk: *Block, out: *std.ArrayList(u8), force_incomplete: bool) !void {
         if (blk.closed) return;
         blk.closed = true;
+        blk.item_incomplete = force_incomplete or self.isBlockTruncatedTool(blk);
         var id_buf: [32]u8 = undefined;
         switch (blk.kind) {
             .text => {
@@ -1436,12 +1440,21 @@ const AnthropicToResponsesSse = struct {
         try rb.beginObject(self.a);
         try rb.fieldString(self.a, &f, "type", "response.output_item.done");
         try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
-        const close_status: []const u8 = if (self.incompleteReason() != null or self.isBlockTruncatedTool(blk)) "incomplete" else "completed";
+        const close_status: []const u8 = if (blk.item_incomplete) "incomplete" else "completed";
         try rb.fieldKey(self.a, &f, "item");
         try self.appendItemJson(&rb, blk, close_status);
         try rb.endObject(self.a);
         try rb.appendRaw(self.a, "\n\n");
         try out.appendSlice(self.a, rb.bytes());
+    }
+
+    fn flushPendingClose(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8), force_incomplete: bool) !void {
+        if (self.pending_close_index) |pi| {
+            self.pending_close_index = null;
+            if (pi < self.blocks.items.len) {
+                try self.closeBlock(&self.blocks.items[pi], out, force_incomplete);
+            }
+        }
     }
 
     fn feedLine(self: *AnthropicToResponsesSse, raw: []const u8, out: *std.ArrayList(u8)) !void {
@@ -1479,6 +1492,8 @@ const AnthropicToResponsesSse = struct {
 
         if (std.mem.eql(u8, typ, "content_block_start")) {
             try self.ensureCreated(out);
+            // Any earlier stopped block finished cleanly before a subsequent block began.
+            try self.flushPendingClose(out, false);
             const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else @intCast(self.blocks.items.len)) else @intCast(self.blocks.items.len);
             const cbv = parsed.value.object.get("content_block") orelse return;
             if (cbv != .object) return;
@@ -1486,6 +1501,7 @@ const AnthropicToResponsesSse = struct {
             const out_idx = self.blocks.items.len;
             var id_buf: [32]u8 = undefined;
             if (std.mem.eql(u8, ctype, "text")) {
+                self.last_started_is_tracked = true;
                 try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .text });
                 const blk = &self.blocks.items[out_idx];
                 const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{out_idx});
@@ -1542,6 +1558,7 @@ const AnthropicToResponsesSse = struct {
                     try out.appendSlice(self.a, rb.bytes());
                 };
             } else if (std.mem.eql(u8, ctype, "tool_use")) {
+                self.last_started_is_tracked = true;
                 try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .tool_use });
                 const blk = &self.blocks.items[out_idx];
                 var fallback_cid: [48]u8 = undefined;
@@ -1573,6 +1590,10 @@ const AnthropicToResponsesSse = struct {
                 try rb.endObject(self.a);
                 try rb.appendRaw(self.a, "\n\n");
                 try out.appendSlice(self.a, rb.bytes());
+            } else {
+                // Non-translated block (e.g. `thinking`) started after any prior tracked block;
+                // truncation in this block must not retroactively mark an earlier item incomplete.
+                self.last_started_is_tracked = false;
             }
             return;
         }
@@ -1633,8 +1654,16 @@ const AnthropicToResponsesSse = struct {
 
         if (std.mem.eql(u8, typ, "content_block_stop")) {
             const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
-            if (self.findBlock(anth_idx)) |blk| {
-                try self.closeBlock(blk, out);
+            for (self.blocks.items, 0..) |*blk, idx| {
+                if (blk.anth_index == anth_idx) {
+                    if (self.pending_close_index != null and self.pending_close_index.? != idx) {
+                        try self.flushPendingClose(out, false);
+                    }
+                    // Defer emitting `output_item.done` until either the next block starts
+                    // or `message_delta`/`message_stop` supplies `stop_reason`.
+                    self.pending_close_index = idx;
+                    break;
+                }
             }
             return;
         }
@@ -1651,6 +1680,7 @@ const AnthropicToResponsesSse = struct {
                     self.output_tokens = v.integer;
                 };
             };
+            try self.flushPendingClose(out, self.incompleteReason() != null and self.last_started_is_tracked);
             return;
         }
 
@@ -1664,10 +1694,12 @@ const AnthropicToResponsesSse = struct {
         if (self.done) return;
         self.done = true;
         try self.ensureCreated(out);
-        for (self.blocks.items) |*blk| {
-            try self.closeBlock(blk, out);
-        }
         const inc_reason = self.incompleteReason();
+        try self.flushPendingClose(out, inc_reason != null and self.last_started_is_tracked);
+        for (self.blocks.items, 0..) |*blk, idx| {
+            const is_last_tracked = self.last_started_is_tracked and idx + 1 == self.blocks.items.len;
+            try self.closeBlock(blk, out, inc_reason != null and is_last_tracked);
+        }
         const event_name: []const u8 = if (inc_reason != null) "response.incomplete" else "response.completed";
         const resp_status: []const u8 = if (inc_reason != null) "incomplete" else "completed";
         var rb: shared.json_raw.RawBuilder = .{};
@@ -1696,8 +1728,7 @@ const AnthropicToResponsesSse = struct {
         try rb.beginArray(self.a);
         for (self.blocks.items, 0..) |*blk, idx| {
             if (idx > 0) try rb.appendByte(self.a, ',');
-            const is_last = idx + 1 == self.blocks.items.len;
-            const item_status: []const u8 = if ((inc_reason != null and is_last) or self.isBlockTruncatedTool(blk)) "incomplete" else "completed";
+            const item_status: []const u8 = if (blk.item_incomplete) "incomplete" else "completed";
             try self.appendItemJson(&rb, blk, item_status);
         }
         try rb.endArray(self.a);
@@ -4257,6 +4288,39 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
     try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "event: response.incomplete") != null);
     try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "\"reason\":\"max_output_tokens\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "event: response.completed") == null);
+
+    // 7. Truncated text block emits `incomplete` on BOTH `output_item.done` and `response.incomplete`,
+    //    whereas truncation in a later skipped `thinking` block keeps an earlier finished text item `completed`.
+    var a2r_txt_trunc: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r_txt_trunc.deinit();
+    var a2r_txt_out: std.ArrayList(u8) = .empty;
+    defer a2r_txt_out.deinit(a);
+    for ([_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t2\"}}",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
+        "data: {\"type\":\"message_stop\"}",
+    }) |ln| try a2r_txt_trunc.feedLine(ln, &a2r_txt_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_txt_out.items, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"incomplete\"") != null);
+
+    var a2r_think_trunc: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r_think_trunc.deinit();
+    var a2r_think_out: std.ArrayList(u8) = .empty;
+    defer a2r_think_out.deinit(a);
+    for ([_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t3\"}}",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done text\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
+        "data: {\"type\":\"message_stop\"}",
+    }) |ln| try a2r_think_trunc.feedLine(ln, &a2r_think_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_think_out.items, "\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"completed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_think_out.items, "event: response.incomplete") != null);
 }
 
 test "provider policy: codexRouteAlloc and claudeRouteAlloc support all protocols and translate tools" {
