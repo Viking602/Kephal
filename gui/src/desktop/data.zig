@@ -1283,6 +1283,7 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
             title: Str = "",
             location: Str = "",
             remote_target: Str = "",
+            agent: Str = "",
         }, d.a);
         defer update.deinit();
         if (update.value.frame) |f| {
@@ -1379,6 +1380,10 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
                     }
                     if (live_cwd.len > 0 and !same(tab.cwd, live_cwd)) {
                         tab.cwd = try d.own(live_cwd);
+                        meta_changed = true;
+                    }
+                    if (!same(tab.live_agent, update.value.agent)) {
+                        tab.live_agent = try d.own(update.value.agent);
                         meta_changed = true;
                     }
                     break;
@@ -1820,6 +1825,7 @@ const CliRow = struct {
     live_title: Str = "",
     live_location: Str = "",
     live_remote_target: Str = "",
+    live_agent: Str = "",
     agent_kind: Str = "",
     host_kind: Str = "",
     host_id: Str = "",
@@ -1871,6 +1877,7 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
             .block_id = row.block_id,
             .title = title,
             .agent_kind = row.agent_kind,
+            .live_agent = row.live_agent,
             .host_kind = fallback(row.host_kind, row.host_id),
             .host_label = row.host_label,
             .shell_label = row.shell_label,

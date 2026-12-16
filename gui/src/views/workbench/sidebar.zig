@@ -1532,6 +1532,30 @@ fn modeNav(f: *b.Frame, area: b.R, y: f32) !f32 {
     return y + 78;
 }
 
+pub const CliCounts = struct {
+    running_agents: usize = 0,
+    plain_shells: usize = 0,
+    live_shells: usize = 0,
+};
+
+pub fn isAgentCliTab(tab: b.CliTab) bool {
+    const kind = b.cli_stage.effectiveAgentKind(tab);
+    return kind.len > 0 and !b.same(kind, "shell");
+}
+
+pub fn countCliSessions(tabs: []const b.CliTab) CliCounts {
+    var out: CliCounts = .{};
+    for (tabs) |tab| {
+        if (isAgentCliTab(tab)) {
+            if (tab.live and !tab.exited) out.running_agents += 1;
+        } else {
+            out.plain_shells += 1;
+            if (tab.live and !tab.exited) out.live_shells += 1;
+        }
+    }
+    return out;
+}
+
 fn rebuildCliRows(f: *b.Frame) !void {
     const s = &f.s.side;
     const alloc = f.s.allocator;
@@ -1545,7 +1569,7 @@ fn rebuildCliRows(f: *b.Frame) !void {
     @memset(placed_dags, false);
 
     for (f.s.cli_tabs, 0..) |tab, i| {
-        if (!term and s.running_only and (!tab.live or tab.exited)) continue;
+        if (!term and s.running_only and (!tab.live or tab.exited or !isAgentCliTab(tab))) continue;
         if (!term and tab.project_id.len > 0 and !projectMatchesScope(s, tab.project_id)) continue;
         // Skip DAG node terminals when their parent run exists in dag_runs.
         const maybe_run_id = dag_tree.runIdFromTabTitle(tab.title);
@@ -1586,7 +1610,11 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         if (r.isEmpty()) return;
         try rebuildCliRows(f);
         if (f.s.side.cli_rows.items.len == 0) {
-            if (r.w >= 60) try f.c.label(rect(r.x + 12, r.y, r.w - 24, 32), f.s.tr("No running terminals", "暂无运行中的终端"), 12, f.c.palette.text_subtle, false);
+            const empty_msg = if (f.s.side.running_only and f.s.surface.chrome().sidebar_slot != .terminal)
+                f.s.tr("No running agents", "暂无运行中的 Agent")
+            else
+                f.s.tr("No running terminals", "暂无运行中的终端");
+            if (r.w >= 60) try f.c.label(rect(r.x + 12, r.y, r.w - 24, 32), empty_msg, 12, f.c.palette.text_subtle, false);
         } else {
             const c = f.c;
             const list_id = b.id("cli.tabs");
@@ -1910,14 +1938,12 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
         y += 34;
     }
 
-    // Always render "In progress · N" & borderless "Running only" toggle (h=24, r=7)
-    const live_count: usize = if (f.s.surface.usesSessions()) blk: {
-        var n: usize = 0;
-        for (f.s.cli_tabs) |tab| if (tab.live and !tab.exited) {
-            n += 1;
-        };
-        break :blk n;
-    } else s.runs.count();
+    // In CLI/Terminal session surfaces, "In progress · N" and "Terminals · M" share
+    // a single unified header row rendered below instead of stacking two rows.
+    if (f.s.surface.usesSessions()) return y;
+
+    // Desktop chat mode: render "In progress · N" & borderless "Running only" toggle (h=24, r=7)
+    const live_count: usize = s.runs.count();
     const bar = rect(area.x + 12, y, area.w - 22, 24);
     const count_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("In progress", "进行中"), live_count });
     const toggle_lbl = f.s.tr("Running only", "仅看运行中");
@@ -2398,17 +2424,8 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     if (chrome.studio_nav) y = try modeNav(f, area, y);
     if (!term) y = try paintScopeAndFilterBar(f, area, y);
     if (f.s.surface.usesSessions()) {
-        const hdr = rect(area.x + 12, y, area.w - 22, 28);
-        var live_terms: usize = 0;
-        for (f.s.cli_tabs) |tab| if (tab.live and !tab.exited) {
-            live_terms += 1;
-        };
-        const term_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("Terminals", "终端会话"), f.s.cli_tabs.len });
-        var tx = hdr.x + 3;
-        if (live_terms > 0) {
-            try c.box(rect(tx, hdr.y + 11, 6, 6), 3, c.palette.success);
-            tx += 11;
-        }
+        const hdr = rect(area.x + 10, y, area.w - 20, 28);
+        const counts = countCliSessions(f.s.cli_tabs);
         var rx = hdr.right();
         if ((try w.iconButton(c, b.id("cli.side.settings"), rect(rx - 26, hdr.y + 1, 26, 26), .sliders_horizontal, .{ .tooltip = f.s.tr("CLI terminal settings", "终端设置"), .icon_size = 13 })).clicked) {
             try f.emit(.open_terminal_settings);
@@ -2418,7 +2435,83 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
             try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.launch_project.ID) } });
         }
         rx -= 30;
-        try c.labelWeight(rect(tx, hdr.y, @max(0, rx - tx), hdr.h), term_lbl, 12, .medium, c.palette.text_muted, false);
+
+        // Unified single row: running agents ("进行中 · N") + plain terminal sessions ("终端会话 · M").
+        const agent_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("In progress", "进行中"), counts.running_agents });
+        const term_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("Terminals", "终端会话"), counts.plain_shells });
+        const agent_dot_col: w.Color = switch (c.palette.preset) {
+            .graphite => b.ui.theme.withAlpha(c.palette.text, 0.75),
+            .nebula => c.palette.primary,
+            .spring_missive, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => c.palette.run_accent,
+        };
+        const has_agent_dot = counts.running_agents > 0;
+        const agent_tw = @ceil(try b.textWidth(c, agent_lbl, 11.5, .medium));
+        const max_left = @max(0, rx - hdr.x);
+        const agent_pad_l: f32 = if (!term) 5 else 2;
+        const agent_pad_r: f32 = if (!term) 6 else 2;
+        const agent_w = @min(max_left, agent_pad_l + (if (has_agent_dot) @as(f32, 11) else 0) + agent_tw + agent_pad_r);
+        const agent_r = rect(hdr.x, hdr.y + 2, agent_w, 24);
+        var agent_hovered = false;
+        if (!term) {
+            const ahit = try c.control(b.id("side.running_only"), agent_r, true);
+            agent_hovered = ahit.hovered;
+            if (s.running_only) {
+                try c.border(agent_r, 7, b.ui.theme.withAlpha(c.palette.accent_fill, 0.14), b.ui.theme.withAlpha(c.palette.accent_fill, 0.32), 1);
+            } else if (ahit.hovered) {
+                try c.box(agent_r, 7, c.palette.sidebar_row_hover);
+            }
+            if (ahit.focused and c.focus_visible) try c.border(agent_r, 7, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+            if (ahit.hovered and !ahit.focused) {
+                const elapsed = c.now - c.hover_since;
+                if (elapsed >= 0.45) try w.tooltip(c, agent_r, if (s.running_only) f.s.tr("Show all sessions", "显示全部会话") else f.s.tr("Running agents only", "仅看进行中的 Agent")) else c.scheduleWake(0.45 - elapsed);
+            }
+            if (ahit.clicked) {
+                s.running_only = !s.running_only;
+                s.filter_hash = null;
+                c.requestFrame();
+            }
+        }
+        var ax = agent_r.x + agent_pad_l;
+        if (has_agent_dot and agent_r.w >= 16) {
+            try c.box(rect(ax, agent_r.y + 9, 6, 6), 3, agent_dot_col);
+            ax += 11;
+        }
+        const agent_ink = if (!term and s.running_only)
+            c.palette.accent
+        else if (agent_hovered or counts.running_agents > 0)
+            c.palette.text
+        else
+            b.ui.theme.withAlpha(c.palette.text_subtle, 0.84);
+        try c.labelWeight(rect(ax, agent_r.y, @max(0, agent_r.right() - ax - agent_pad_r + 1), agent_r.h), agent_lbl, 11.5, .medium, agent_ink, false);
+
+        const term_x = agent_r.right() + 6;
+        if (rx > term_x + 24) {
+            const term_r = rect(term_x, hdr.y + 2, rx - term_x, 24);
+            var term_hovered = false;
+            if (!term and s.running_only) {
+                const thit = try c.control(b.id("cli.side.show_all"), term_r, true);
+                term_hovered = thit.hovered;
+                if (thit.hovered) try c.box(term_r, 7, c.palette.sidebar_row_hover);
+                if (thit.clicked) {
+                    s.running_only = false;
+                    s.filter_hash = null;
+                    c.requestFrame();
+                }
+            }
+            var tx = term_r.x + (if (!term and s.running_only) @as(f32, 4) else 0);
+            if (counts.live_shells > 0 and term_r.right() - tx >= 16) {
+                const dot_alpha: f32 = if (!term and s.running_only and !term_hovered) 0.45 else 1.0;
+                try c.box(rect(tx, term_r.y + 9, 6, 6), 3, b.ui.theme.withAlpha(c.palette.success, dot_alpha));
+                tx += 10;
+            }
+            const term_ink = if (!term and s.running_only and !term_hovered)
+                b.ui.theme.withAlpha(c.palette.text_subtle, 0.56)
+            else if (counts.live_shells > 0 or term_hovered)
+                c.palette.text_muted
+            else
+                b.ui.theme.withAlpha(c.palette.text_subtle, 0.84);
+            try c.labelWeight(rect(tx, term_r.y, @max(0, term_r.right() - tx), term_r.h), term_lbl, 11.5, .medium, term_ink, false);
+        }
         y += 28;
     }
     const dock_y = area.bottom() - 44;
@@ -2705,4 +2798,22 @@ test "sidebar orders project threads by LastActiveAt descending so newly active 
     try std.testing.expectEqualStrings("t-5h", threads[state.side.rows.items[1].kind.thread].ID);
     try std.testing.expectEqualStrings("t-16m", threads[state.side.rows.items[2].kind.thread].ID);
     try std.testing.expectEqualStrings("t-45m", threads[state.side.rows.items[3].kind.thread].ID);
+}
+
+test "sidebar CLI session counts separate running agents from plain shells and filter agents only" {
+    const t = std.testing;
+    const tabs = [_]b.CliTab{
+        .{ .block_id = "b1", .agent_kind = "shell", .live = true }, // plain shell
+        .{ .block_id = "b2", .agent_kind = "shell", .live_agent = "claude", .live = true }, // shell running claude
+        .{ .block_id = "b3", .agent_kind = "codex", .live = true }, // direct codex tab
+        .{ .block_id = "b4", .agent_kind = "agy", .live = false, .exited = true }, // exited agent
+        .{ .block_id = "b5", .agent_kind = "shell", .live = false, .exited = true }, // exited plain shell
+    };
+    const counts = countCliSessions(&tabs);
+    try t.expectEqual(@as(usize, 2), counts.running_agents);
+    try t.expectEqual(@as(usize, 2), counts.plain_shells);
+    try t.expectEqual(@as(usize, 1), counts.live_shells);
+    try t.expect(!isAgentCliTab(tabs[0]));
+    try t.expect(isAgentCliTab(tabs[1]));
+    try t.expect(isAgentCliTab(tabs[2]));
 }

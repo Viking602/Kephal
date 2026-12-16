@@ -41,6 +41,7 @@ pub const CliTab = struct {
     block_id: []const u8 = "",
     title: []const u8 = "",
     agent_kind: []const u8 = "shell",
+    live_agent: []const u8 = "",
     host_kind: []const u8 = "builtin",
     host_label: []const u8 = "",
     shell_label: []const u8 = "",

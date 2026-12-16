@@ -4370,6 +4370,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
                 rb.fieldString(a, &f, "title", meta.title) catch break;
                 rb.fieldString(a, &f, "location", meta.location) catch break;
                 rb.fieldString(a, &f, "remote_target", meta.remote_target) catch break;
+                rb.fieldString(a, &f, "agent", meta.agent) catch break;
                 rb.endObject(a) catch break;
 
                 const reply_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{

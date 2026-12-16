@@ -64,6 +64,7 @@ pub const MetaSnapshot = struct {
     cwd: []u8,
     location: []u8,
     remote_target: []u8,
+    agent: []u8,
     meta_rev: u64,
 
     pub fn deinit(self: MetaSnapshot, a: Allocator) void {
@@ -71,6 +72,7 @@ pub const MetaSnapshot = struct {
         a.free(self.cwd);
         a.free(self.location);
         a.free(self.remote_target);
+        a.free(self.agent);
     }
 };
 
@@ -88,6 +90,7 @@ pub const LocationTracker = struct {
     ssh_depth: usize = 0,
     fg_ssh: SmallStr = .{},
     fg_cmd: SmallStr = .{},
+    fg_agent: SmallStr = .{},
 
     remote_user: SmallStr = .{},
     remote_host: SmallStr = .{},
@@ -462,10 +465,17 @@ pub const LocationTracker = struct {
     }
 
     pub fn applyForegroundProbe(self: *LocationTracker, fg_ssh: []const u8, fg_cmd: []const u8, at_local_shell: bool, probed_cwd: []const u8) void {
+        const inferred = if (at_local_shell or fg_ssh.len > 0) "" else detectAgentFromCommand(fg_cmd);
+        self.applyForegroundProbeWithAgent(fg_ssh, fg_cmd, inferred, at_local_shell, probed_cwd);
+    }
+
+    pub fn applyForegroundProbeWithAgent(self: *LocationTracker, fg_ssh: []const u8, fg_cmd: []const u8, fg_agent: []const u8, at_local_shell: bool, probed_cwd: []const u8) void {
         const ssh_trimmed = std.mem.trim(u8, fg_ssh, " \t\r\n");
         const cmd_trimmed = std.mem.trim(u8, fg_cmd, " \t\r\n");
+        const agent_trimmed = std.mem.trim(u8, fg_agent, " \t\r\n");
         if (at_local_shell) {
             self.clearRemote();
+            _ = self.fg_agent.clear();
             if (self.fg_cmd.clear() and self.title_set_in_fg) {
                 _ = self.osc_title.clear();
                 self.title_set_in_fg = false;
@@ -479,6 +489,7 @@ pub const LocationTracker = struct {
             const entering_ssh = !self.inRemoteSession();
             _ = self.fg_ssh.set(ssh_trimmed);
             _ = self.fg_cmd.clear();
+            _ = self.fg_agent.clear();
             self.title_set_in_fg = false;
             if (entering_ssh) {
                 _ = self.osc_title.clear();
@@ -501,6 +512,11 @@ pub const LocationTracker = struct {
             if (self.fg_cmd.set(cmd_trimmed)) {
                 self.title_set_in_fg = false;
             }
+            if (agent_trimmed.len > 0) {
+                _ = self.fg_agent.set(agent_trimmed);
+            } else {
+                _ = self.fg_agent.clear();
+            }
         }
         self.refreshSig();
     }
@@ -519,20 +535,37 @@ pub const LocationTracker = struct {
         if (fg_pgid == shell_pid) {
             var cwd_buf: [1024]u8 = undefined;
             const cwd = queryProcessCwd(shell_pid, &cwd_buf);
-            self.applyForegroundProbe("", "", true, cwd);
+            self.applyForegroundProbeWithAgent("", "", "", true, cwd);
             return;
         }
-        var args_buf: [512]u8 = undefined;
+        var args_buf: [1024]u8 = undefined;
         const cmdline = queryProcessCommandLine(fg_pgid, &args_buf);
         if (cmdline.len == 0) return;
         var ssh_buf: [256]u8 = undefined;
         if (parseSshCommand(cmdline, &ssh_buf)) |target| {
-            self.applyForegroundProbe(target, "", false, "");
+            self.applyForegroundProbeWithAgent(target, "", "", false, "");
         } else {
+            const agent = detectAgentFromCommand(cmdline);
             var clean_buf: [128]u8 = undefined;
             const clean = formatForegroundCommand(cmdline, &clean_buf);
-            self.applyForegroundProbe("", clean, false, "");
+            self.applyForegroundProbeWithAgent("", clean, agent, false, "");
         }
+    }
+
+    /// Windows ConPTY descendant process-tree probe: detects running CLI agents
+    /// launched inside a shell (nu.exe, pwsh.exe, cmd.exe, bash.exe) and reverts
+    /// cleanly once the agent exits back to the shell.
+    pub fn probeWindowsForeground(self: *LocationTracker, shell_pid: u32, force: bool) void {
+        if (comptime builtin.os.tag != .windows) return;
+        if (shell_pid == 0) return;
+        const now = nowMs();
+        if (!force and !self.probe_requested and now - self.last_probe_ms < 350) return;
+        self.last_probe_ms = now;
+        self.probe_requested = false;
+
+        const agent = queryWindowsDescendantAgent(shell_pid);
+        const changed = if (agent.len > 0) self.fg_agent.set(agent) else self.fg_agent.clear();
+        if (changed) self.refreshSig();
     }
 
     fn formatLiveLocation(self: *const LocationTracker, buf: []u8) []const u8 {
@@ -588,12 +621,20 @@ pub const LocationTracker = struct {
         return self.base_title.slice();
     }
 
+    fn resolveLiveAgent(self: *const LocationTracker) []const u8 {
+        if (self.fg_agent.len > 0) return self.fg_agent.slice();
+        const title_agent = detectAgentFromTitle(self.osc_title.slice());
+        if (title_agent.len > 0) return title_agent;
+        return "";
+    }
+
     fn refreshSig(self: *LocationTracker) void {
         var loc_buf: [320]u8 = undefined;
         const loc = self.formatLiveLocation(&loc_buf);
         var title_buf: [320]u8 = undefined;
         const title = self.resolveDisplayTitle(&title_buf, loc);
         const rt = self.liveRemoteTarget();
+        const agent = self.resolveLiveAgent();
         var h = std.hash.Wyhash.init(0x4c4f4354);
         h.update(title);
         h.update("\x00");
@@ -602,6 +643,8 @@ pub const LocationTracker = struct {
         h.update(loc);
         h.update("\x00");
         h.update(rt);
+        h.update("\x00");
+        h.update(agent);
         const sig = h.final();
         if (sig != self.last_sig) {
             self.last_sig = sig;
@@ -615,6 +658,7 @@ pub const LocationTracker = struct {
         var title_buf: [320]u8 = undefined;
         const title = self.resolveDisplayTitle(&title_buf, loc);
         const rt = self.liveRemoteTarget();
+        const agent = self.resolveLiveAgent();
         const title_dup = try a.dupe(u8, title);
         errdefer a.free(title_dup);
         const cwd_dup = try a.dupe(u8, self.cwd.slice());
@@ -622,11 +666,14 @@ pub const LocationTracker = struct {
         const loc_dup = try a.dupe(u8, loc);
         errdefer a.free(loc_dup);
         const rt_dup = try a.dupe(u8, rt);
+        errdefer a.free(rt_dup);
+        const agent_dup = try a.dupe(u8, agent);
         return .{
             .title = title_dup,
             .cwd = cwd_dup,
             .location = loc_dup,
             .remote_target = rt_dup,
+            .agent = agent_dup,
             .meta_rev = self.meta_rev,
         };
     }
@@ -1152,6 +1199,346 @@ fn queryProcessCommandLine(pid: i32, out_buf: []u8) []const u8 {
     return "";
 }
 
+// ── Live CLI agent detection (process tree + command line + OSC title) ──────
+
+fn stripExePathAndSuffix(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n\"'");
+    if (std.mem.lastIndexOfAny(u8, s, "/\\")) |sep| s = s[sep + 1 ..];
+    if (s.len > 1 and s[0] == '-') s = s[1..];
+    inline for (.{ ".exe", ".cmd", ".bat", ".ps1", ".com", ".mjs", ".cjs", ".js" }) |ext| {
+        if (s.len > ext.len and std.ascii.endsWithIgnoreCase(s, ext)) {
+            s = s[0 .. s.len - ext.len];
+            break;
+        }
+    }
+    return s;
+}
+
+fn matchAgentExeStem(stem: []const u8) []const u8 {
+    if (stem.len == 0) return "";
+    if (std.ascii.eqlIgnoreCase(stem, "claude") or std.ascii.eqlIgnoreCase(stem, "claude-code") or std.ascii.eqlIgnoreCase(stem, "superclaude")) return "claude";
+    if (std.ascii.eqlIgnoreCase(stem, "codex") or std.ascii.startsWithIgnoreCase(stem, "codex-")) return "codex";
+    if (std.ascii.eqlIgnoreCase(stem, "agy") or std.ascii.eqlIgnoreCase(stem, "antigravity")) return "agy";
+    if (std.ascii.eqlIgnoreCase(stem, "pi") or std.ascii.eqlIgnoreCase(stem, "pi-launcher") or std.ascii.eqlIgnoreCase(stem, "pi-coding-agent")) return "pi";
+    if (std.ascii.eqlIgnoreCase(stem, "dim") or std.ascii.eqlIgnoreCase(stem, "dima") or std.ascii.eqlIgnoreCase(stem, "dimcode") or std.ascii.eqlIgnoreCase(stem, "dimagent") or std.ascii.eqlIgnoreCase(stem, "dim-agent")) return "dim";
+    if (std.ascii.eqlIgnoreCase(stem, "opencode") or std.ascii.eqlIgnoreCase(stem, "opencode2") or std.ascii.eqlIgnoreCase(stem, "opencode-cli")) return "opencode";
+    if (std.ascii.eqlIgnoreCase(stem, "gemini") or std.ascii.eqlIgnoreCase(stem, "gemini-cli")) return "gemini";
+    if (std.ascii.eqlIgnoreCase(stem, "kimi") or std.ascii.eqlIgnoreCase(stem, "kimi-cli")) return "kimi";
+    if (std.ascii.eqlIgnoreCase(stem, "qwen") or std.ascii.eqlIgnoreCase(stem, "qwen-code")) return "qwen";
+    if (std.ascii.eqlIgnoreCase(stem, "kiro") or std.ascii.eqlIgnoreCase(stem, "kiro-cli")) return "kiro";
+    if (std.ascii.eqlIgnoreCase(stem, "goose")) return "goose";
+    if (std.ascii.eqlIgnoreCase(stem, "cline")) return "cline";
+    if (std.ascii.eqlIgnoreCase(stem, "amp")) return "amp";
+    if (std.ascii.eqlIgnoreCase(stem, "copilot") or std.ascii.eqlIgnoreCase(stem, "github-copilot")) return "copilot";
+    if (std.ascii.eqlIgnoreCase(stem, "cursor-agent")) return "cursor";
+    return "";
+}
+
+fn isScriptHostStem(stem: []const u8) bool {
+    inline for (.{
+        "node", "bun", "deno", "tsx", "npx", "pnpx", "bunx",
+        "python", "python3", "py", "uv", "uvx",
+        "cmd", "pwsh", "powershell", "sh", "bash", "zsh", "fish", "nu", "env",
+    }) |host| {
+        if (std.ascii.eqlIgnoreCase(stem, host)) return true;
+    }
+    return false;
+}
+
+fn isShellCommandWrapper(stem: []const u8) bool {
+    inline for (.{ "cmd", "pwsh", "powershell", "sh", "bash", "zsh", "fish", "nu", "env", "npx", "pnpx", "bunx", "uvx" }) |w| {
+        if (std.ascii.eqlIgnoreCase(stem, w)) return true;
+    }
+    return false;
+}
+
+fn matchAgentFromScriptPath(tok: []const u8) []const u8 {
+    const stem = stripExePathAndSuffix(tok);
+    const by_stem = matchAgentExeStem(stem);
+    if (by_stem.len > 0) return by_stem;
+
+    // Inspect path/package segments for npm/pip wrappers like:
+    // .../node_modules/@anthropic-ai/claude-code/cli.js
+    // .../node_modules/@openai/codex/bin/codex.js
+    // .../node_modules/@mariozechner/pi-coding-agent/dist/cli.js
+    var prev: []const u8 = "";
+    var it = std.mem.tokenizeAny(u8, tok, "/\\");
+    while (it.next()) |seg| {
+        if (std.ascii.eqlIgnoreCase(seg, "claude-code")) return "claude";
+        if (std.ascii.eqlIgnoreCase(seg, "pi-coding-agent")) return "pi";
+        if (std.ascii.eqlIgnoreCase(seg, "opencode") or std.ascii.eqlIgnoreCase(seg, "@opencode") or std.ascii.eqlIgnoreCase(seg, "opencode-ai")) return "opencode";
+        if (std.ascii.eqlIgnoreCase(seg, "gemini-cli")) return "gemini";
+        if (std.ascii.eqlIgnoreCase(seg, "qwen-code")) return "qwen";
+        if (std.ascii.eqlIgnoreCase(seg, "antigravity")) return "agy";
+        if (std.ascii.eqlIgnoreCase(seg, "dimagent") or std.ascii.eqlIgnoreCase(seg, "dim-agent") or std.ascii.eqlIgnoreCase(seg, "dimcode") or std.ascii.startsWithIgnoreCase(seg, "dimcode-")) return "dim";
+        if (std.ascii.eqlIgnoreCase(seg, "kimi-cli")) return "kimi";
+        if (std.ascii.eqlIgnoreCase(seg, "kiro-cli")) return "kiro";
+        if (std.ascii.eqlIgnoreCase(seg, "cursor-agent")) return "cursor";
+        if (std.ascii.eqlIgnoreCase(seg, "github-copilot")) return "copilot";
+        if (std.ascii.eqlIgnoreCase(prev, "@openai") and std.ascii.eqlIgnoreCase(seg, "codex")) return "codex";
+        if (std.ascii.eqlIgnoreCase(prev, "@github") and std.ascii.eqlIgnoreCase(seg, "copilot")) return "copilot";
+        if (std.ascii.eqlIgnoreCase(prev, "@sourcegraph") and std.ascii.eqlIgnoreCase(seg, "amp")) return "amp";
+        if (std.ascii.eqlIgnoreCase(prev, "node_modules") and std.ascii.eqlIgnoreCase(seg, "codex")) return "codex";
+        if (std.ascii.eqlIgnoreCase(prev, "node_modules") and std.ascii.eqlIgnoreCase(seg, "cline")) return "cline";
+        prev = seg;
+    }
+    return "";
+}
+
+const CmdTokenizer = struct {
+    src: []const u8,
+    pos: usize = 0,
+
+    fn next(self: *CmdTokenizer) ?[]const u8 {
+        while (self.pos < self.src.len and (self.src[self.pos] == ' ' or self.src[self.pos] == '\t')) : (self.pos += 1) {}
+        if (self.pos >= self.src.len) return null;
+        const quote = self.src[self.pos];
+        if (quote == '"' or quote == '\'') {
+            self.pos += 1;
+            const start = self.pos;
+            while (self.pos < self.src.len and self.src[self.pos] != quote) : (self.pos += 1) {}
+            const tok = self.src[start..self.pos];
+            if (self.pos < self.src.len) self.pos += 1;
+            return tok;
+        }
+        const start = self.pos;
+        while (self.pos < self.src.len and self.src[self.pos] != ' ' and self.src[self.pos] != '\t') : (self.pos += 1) {}
+        return self.src[start..self.pos];
+    }
+};
+
+pub fn detectAgentFromCommand(cmdline: []const u8) []const u8 {
+    return detectAgentFromCommandDepth(cmdline, 0);
+}
+
+fn detectAgentFromCommandDepth(cmdline: []const u8, depth: u8) []const u8 {
+    if (depth >= 4) return "";
+    var tok = CmdTokenizer{ .src = cmdline };
+    const first = tok.next() orelse return "";
+    const stem = stripExePathAndSuffix(first);
+    const direct = matchAgentExeStem(stem);
+    if (direct.len > 0) return direct;
+    if (!isScriptHostStem(stem)) return "";
+
+    const allow_nested_shell = isShellCommandWrapper(stem);
+    var scanned: usize = 0;
+    while (tok.next()) |arg| : (scanned += 1) {
+        if (scanned >= 12) break;
+        if (arg.len == 0) continue;
+        // Skip KEY=VALUE env assignments (e.g. `env FOO=1 claude`).
+        if (std.ascii.eqlIgnoreCase(stem, "env") and std.mem.indexOfScalar(u8, arg, '=') != null and arg[0] != '-') continue;
+        // Never treat inline JS/Python eval payloads (`node -e`, `python -c`) as agent paths.
+        if (!allow_nested_shell and (std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--eval") or std.mem.eql(u8, arg, "-c"))) {
+            return "";
+        }
+        if (arg[0] == '-' or (std.ascii.eqlIgnoreCase(stem, "cmd") and arg[0] == '/')) continue;
+        if (allow_nested_shell and std.mem.indexOfAny(u8, arg, " \t") != null) {
+            const inner = detectAgentFromCommandDepth(arg, depth + 1);
+            if (inner.len > 0) return inner;
+        }
+        const by_path = matchAgentFromScriptPath(arg);
+        if (by_path.len > 0) return by_path;
+        // Chained wrapper (e.g. `cmd /c node .../claude-code/cli.js` or `npx -y @openai/codex`).
+        const arg_stem = stripExePathAndSuffix(arg);
+        if (isScriptHostStem(arg_stem)) {
+            if (tok.pos < cmdline.len) {
+                const rest = detectAgentFromCommandDepth(cmdline[tok.pos - arg.len ..], depth + 1);
+                if (rest.len > 0) return rest;
+            }
+            continue;
+        }
+        // First non-flag script/target token wasn't an agent; stop so later prompt args never false-positive.
+        return "";
+    }
+    return "";
+}
+
+pub fn detectAgentFromProcess(exe_name: []const u8, cmdline: []const u8) []const u8 {
+    if (exe_name.len > 0) {
+        const stem = stripExePathAndSuffix(exe_name);
+        const direct = matchAgentExeStem(stem);
+        if (direct.len > 0) return direct;
+        if (!isScriptHostStem(stem)) return "";
+    }
+    if (cmdline.len > 0) return detectAgentFromCommand(cmdline);
+    return "";
+}
+
+fn titleHasWordBoundary(haystack: []const u8, needle: []const u8) bool {
+    var pos: usize = 0;
+    while (std.ascii.findIgnoreCase(haystack[pos..], needle)) |rel| {
+        const start = pos + rel;
+        const end = start + needle.len;
+        const before_ok = start == 0 or !std.ascii.isAlphanumeric(haystack[start - 1]);
+        const after_ok = end == haystack.len or !std.ascii.isAlphanumeric(haystack[end]);
+        if (before_ok and after_ok) return true;
+        pos = start + 1;
+    }
+    return false;
+}
+
+pub fn detectAgentFromTitle(raw: []const u8) []const u8 {
+    const title = std.mem.trim(u8, raw, " \t\r\n");
+    if (title.len == 0) return "";
+    if (titleHasWordBoundary(title, "claude code") or std.ascii.eqlIgnoreCase(title, "claude")) return "claude";
+    if (titleHasWordBoundary(title, "openai codex") or std.ascii.eqlIgnoreCase(title, "codex")) return "codex";
+    if (titleHasWordBoundary(title, "antigravity") or std.ascii.eqlIgnoreCase(title, "agy")) return "agy";
+    if (titleHasWordBoundary(title, "opencode")) return "opencode";
+    if (titleHasWordBoundary(title, "dimagent") or std.ascii.eqlIgnoreCase(title, "dim")) return "dim";
+    if (std.ascii.eqlIgnoreCase(title, "pi") or std.mem.startsWith(u8, title, "π ") or std.ascii.startsWithIgnoreCase(title, "pi ·") or std.ascii.startsWithIgnoreCase(title, "pi -")) return "pi";
+    if (titleHasWordBoundary(title, "gemini cli") or std.ascii.eqlIgnoreCase(title, "gemini")) return "gemini";
+    if (titleHasWordBoundary(title, "kimi cli") or std.ascii.eqlIgnoreCase(title, "kimi")) return "kimi";
+    if (titleHasWordBoundary(title, "qwen code")) return "qwen";
+    if (titleHasWordBoundary(title, "kiro cli") or std.ascii.eqlIgnoreCase(title, "kiro")) return "kiro";
+    if (titleHasWordBoundary(title, "github copilot")) return "copilot";
+    if (std.ascii.eqlIgnoreCase(title, "cursor-agent")) return "cursor";
+    return "";
+}
+
+const win_probe = if (builtin.os.tag == .windows) struct {
+    const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ProcessCommandLineInformation: c_int = 60;
+    const INVALID_HANDLE: usize = std.math.maxInt(usize);
+
+    const PROCESSENTRY32W = extern struct {
+        dwSize: u32,
+        cntUsage: u32,
+        th32ProcessID: u32,
+        th32DefaultHeapID: usize,
+        th32ModuleID: u32,
+        cntThreads: u32,
+        th32ParentProcessID: u32,
+        pcPriClassBase: i32,
+        dwFlags: u32,
+        szExeFile: [260]u16,
+    };
+
+    const UNICODE_STRING = extern struct {
+        Length: u16,
+        MaximumLength: u16,
+        Buffer: ?[*]const u16,
+    };
+
+    const NtQueryInformationProcessFn = *const fn (*anyopaque, c_int, *anyopaque, u32, *u32) callconv(.winapi) i32;
+
+    extern "kernel32" fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn Process32FirstW(hSnapshot: *anyopaque, lppe: *PROCESSENTRY32W) callconv(.winapi) i32;
+    extern "kernel32" fn Process32NextW(hSnapshot: *anyopaque, lppe: *PROCESSENTRY32W) callconv(.winapi) i32;
+    extern "kernel32" fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn CloseHandle(hObject: *anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn GetModuleHandleW(lpModuleName: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+
+    fn queryCommandLine(pid: u32, out_buf: []u8) []const u8 {
+        const ntdll = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("ntdll.dll")) orelse return "";
+        const proc_ptr = GetProcAddress(ntdll, "NtQueryInformationProcess") orelse return "";
+        const ntQuery: NtQueryInformationProcessFn = @ptrCast(proc_ptr);
+
+        const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return "";
+        defer _ = CloseHandle(h);
+
+        var raw: [4096]u8 align(@alignOf(UNICODE_STRING)) = undefined;
+        var ret_len: u32 = 0;
+        if (ntQuery(h, ProcessCommandLineInformation, &raw, raw.len, &ret_len) != 0) return "";
+        const us: *const UNICODE_STRING = @ptrCast(&raw);
+        const wbuf = us.Buffer orelse return "";
+        const wlen: usize = us.Length / 2;
+        if (wlen == 0) return "";
+        const n = std.unicode.utf16LeToUtf8(out_buf, wbuf[0..wlen]) catch blk: {
+            // Fall back to ASCII/truncation-safe conversion for very long command lines.
+            var out_i: usize = 0;
+            for (wbuf[0..wlen]) |cu| {
+                if (out_i >= out_buf.len) break;
+                out_buf[out_i] = if (cu < 0x80) @intCast(cu) else '?';
+                out_i += 1;
+            }
+            break :blk out_i;
+        };
+        return out_buf[0..n];
+    }
+
+    fn isConsoleHelper(exe: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(exe, "conhost.exe") or std.ascii.eqlIgnoreCase(exe, "OpenConsole.exe");
+    }
+
+    fn queryDescendantAgent(root_pid: u32) []const u8 {
+        const snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) orelse return "";
+        if (@intFromPtr(snap) == INVALID_HANDLE) return "";
+        defer _ = CloseHandle(snap);
+
+        const Proc = struct {
+            pid: u32,
+            ppid: u32,
+            name: [64]u8 = @splat(0),
+            name_len: u8 = 0,
+            depth: u8 = 0,
+        };
+        const a = std.heap.page_allocator;
+        var procs: std.ArrayListUnmanaged(Proc) = .empty;
+        defer procs.deinit(a);
+
+        var pe: PROCESSENTRY32W = std.mem.zeroes(PROCESSENTRY32W);
+        pe.dwSize = @sizeOf(PROCESSENTRY32W);
+        var ok = Process32FirstW(snap, &pe);
+        while (ok != 0) : (ok = Process32NextW(snap, &pe)) {
+            const wlen = std.mem.indexOfScalar(u16, &pe.szExeFile, 0) orelse pe.szExeFile.len;
+            var item: Proc = .{
+                .pid = pe.th32ProcessID,
+                .ppid = pe.th32ParentProcessID,
+                .depth = if (pe.th32ProcessID == root_pid) 1 else 0,
+            };
+            var tmp: [256]u8 = undefined;
+            const n = std.unicode.utf16LeToUtf8(&tmp, pe.szExeFile[0..wlen]) catch 0;
+            const copy_n = @min(n, item.name.len);
+            @memcpy(item.name[0..copy_n], tmp[0..copy_n]);
+            item.name_len = @intCast(copy_n);
+            procs.append(a, item) catch break;
+        }
+
+        // Mark all descendants of root_pid with their BFS depth (root=1, children=2, ...).
+        var cur_depth: u8 = 1;
+        while (cur_depth < 8) : (cur_depth += 1) {
+            var expanded = false;
+            for (procs.items) |*p| {
+                if (p.depth != 0 or p.ppid == 0) continue;
+                for (procs.items) |parent| {
+                    if (parent.pid == p.ppid and parent.depth == cur_depth) {
+                        p.depth = cur_depth + 1;
+                        expanded = true;
+                        break;
+                    }
+                }
+            }
+            if (!expanded) break;
+        }
+
+        var best_agent: []const u8 = "";
+        var best_depth: u8 = 0;
+        var cmd_buf: [2048]u8 = undefined;
+        for (procs.items) |p| {
+            if (p.depth == 0) continue;
+            const exe = p.name[0..p.name_len];
+            if (isConsoleHelper(exe)) continue;
+            var detected = detectAgentFromProcess(exe, "");
+            if (detected.len == 0 and isScriptHostStem(stripExePathAndSuffix(exe))) {
+                const cmd = queryCommandLine(p.pid, &cmd_buf);
+                if (cmd.len > 0) detected = detectAgentFromProcess(exe, cmd);
+            }
+            if (detected.len > 0 and p.depth >= best_depth) {
+                best_agent = detected;
+                best_depth = p.depth;
+            }
+        }
+        return best_agent;
+    }
+} else struct {};
+
+fn queryWindowsDescendantAgent(shell_pid: u32) []const u8 {
+    if (comptime builtin.os.tag == .windows) return win_probe.queryDescendantAgent(shell_pid);
+    return "";
+}
+
 test "LocationTracker tracks OSC 0/2, OSC 7, SSH hops, remote prompts, and clean local exit" {
     const a = std.testing.allocator;
     var loc = LocationTracker.init("zsh", "/Users/viking/Projects/test");
@@ -1237,5 +1624,53 @@ test "LocationTracker tracks OSC 0/2, OSC 7, SSH hops, remote prompts, and clean
         const s = try loc.snapshotAlloc(a);
         defer s.deinit(a);
         try std.testing.expectEqualStrings("zsh", s.title);
+    }
+}
+
+test "detectAgentFromCommand and detectAgentFromTitle identify CLI agents without false positives" {
+    const t = std.testing;
+    try t.expectEqualStrings("claude", detectAgentFromCommand("claude --resume"));
+    try t.expectEqualStrings("claude", detectAgentFromCommand("\"C:\\Program Files\\nodejs\\node.exe\" \"C:\\Users\\a\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" --verbose"));
+    try t.expectEqualStrings("codex", detectAgentFromCommand("codex-x86_64-pc-windows-msvc.exe"));
+    try t.expectEqualStrings("codex", detectAgentFromCommand("cmd.exe /d /s /c \"node C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js\""));
+    try t.expectEqualStrings("agy", detectAgentFromCommand("agy.exe --model gemini"));
+    try t.expectEqualStrings("pi", detectAgentFromCommand("node /opt/homebrew/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js"));
+    try t.expectEqualStrings("pi", detectAgentFromCommand("node.exe C:\\Users\\19000\\.pi\\agent\\bin\\pi-launcher.js"));
+    try t.expectEqualStrings("dim", detectAgentFromCommand("dim.exe"));
+    try t.expectEqualStrings("dim", detectAgentFromCommand("node.exe C:\\Users\\19000\\AppData\\Roaming\\npm\\node_modules\\dimcode-alpha\\bin\\dimcode.mjs"));
+    try t.expectEqualStrings("opencode", detectAgentFromCommand("opencode.exe"));
+    try t.expectEqualStrings("opencode", detectAgentFromCommand("pwsh.exe -File C:\\Users\\19000\\AppData\\Roaming\\npm\\opencode2.ps1"));
+    try t.expectEqualStrings("gemini", detectAgentFromCommand("npx @google/gemini-cli"));
+
+    // Must not misclassify ordinary tools, filenames, or substrings like pip/ping/pipe.
+    try t.expectEqualStrings("", detectAgentFromCommand("vim claude.md"));
+    try t.expectEqualStrings("", detectAgentFromCommand("git commit -m \"fix codex\""));
+    try t.expectEqualStrings("", detectAgentFromCommand("python3 -m pip install requests"));
+    try t.expectEqualStrings("", detectAgentFromCommand("ping 1.1.1.1"));
+    try t.expectEqualStrings("", detectAgentFromCommand("node server.js --agent claude"));
+    try t.expectEqualStrings("", detectAgentFromCommand("nu.exe"));
+
+    // Title detection for remote SSH sessions & OSC 0/2 fallback.
+    try t.expectEqualStrings("claude", detectAgentFromTitle("✳ Claude Code"));
+    try t.expectEqualStrings("opencode", detectAgentFromTitle("OpenCode · Akivili"));
+    try t.expectEqualStrings("codex", detectAgentFromTitle("OpenAI Codex"));
+    try t.expectEqualStrings("agy", detectAgentFromTitle("Antigravity (AGY)"));
+    try t.expectEqualStrings("", detectAgentFromTitle("nu.exe"));
+    try t.expectEqualStrings("", detectAgentFromTitle("pip install"));
+
+    // Live LocationTracker switches agent on start and clears cleanly on exit.
+    const a = t.allocator;
+    var loc = LocationTracker.init("nu.exe", "D:\\code\\Akivili");
+    loc.applyForegroundProbeWithAgent("", "claude", "claude", false, "");
+    {
+        const s = try loc.snapshotAlloc(a);
+        defer s.deinit(a);
+        try t.expectEqualStrings("claude", s.agent);
+    }
+    loc.applyForegroundProbeWithAgent("", "", "", true, "D:\\code\\Akivili");
+    {
+        const s = try loc.snapshotAlloc(a);
+        defer s.deinit(a);
+        try t.expectEqualStrings("", s.agent);
     }
 }

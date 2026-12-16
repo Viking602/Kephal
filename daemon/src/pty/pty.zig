@@ -1021,6 +1021,134 @@ pub const VtQueryResponder = struct {
     }
 };
 
+/// Streaming zero-allocation filter that strips `OSC 133;A` (`\x1b]133;A[;...](BEL|ST)`)
+/// from Windows ConPTY output.
+///
+/// Windows ConPTY (`OpenConsole.exe`) does not model FinalTerm `OSC 133;A` `fresh-line`
+/// cursor movement: during Reedline/Nushell prompt redraws it positions the cursor at
+/// column `cols - 1` on the bottom row (`CSI <cols>C` / `CUP <rows>;<2*cols+1>`) and
+/// flushes `OSC 133;A` right before repositioning back to the prompt row. Strict VT
+/// emulators such as `libghostty-vt` execute `fresh-line` (`\r\n`) on `OSC 133;A` when
+/// `cursor.x > 0`, scrolling the entire screen up by one line on every keystroke.
+/// Other `OSC 133` marks (`P`/`B`/`C`/`D`) and all other OSC sequences pass untouched.
+pub const ConPtyOsc133AFilter = struct {
+    state: State = .ground,
+    pending: [target.len]u8 = undefined,
+    pending_len: usize = 0,
+
+    const target = "\x1b]133;A";
+    const State = enum { ground, match_prefix, after_a, after_a_esc, drop_osc, drop_osc_esc };
+
+    fn emitByte(out: []u8, n: *usize, b: u8) void {
+        out[n.*] = b;
+        n.* += 1;
+    }
+
+    fn flushPending(self: *ConPtyOsc133AFilter, out: []u8, n: *usize) void {
+        if (self.pending_len > 0) {
+            @memcpy(out[n.* .. n.* + self.pending_len], self.pending[0..self.pending_len]);
+            n.* += self.pending_len;
+            self.pending_len = 0;
+        }
+    }
+
+    /// Filter `in` into `out` (`out.len` must be at least `in.len + target.len + 1`).
+    pub fn filterBuf(self: *ConPtyOsc133AFilter, in: []const u8, out: []u8) []const u8 {
+        var n: usize = 0;
+        for (in) |b| {
+            switch (self.state) {
+                .ground => {
+                    if (b == 0x1b) {
+                        self.pending[0] = 0x1b;
+                        self.pending_len = 1;
+                        self.state = .match_prefix;
+                    } else {
+                        emitByte(out, &n, b);
+                    }
+                },
+                .match_prefix => {
+                    if (b == target[self.pending_len]) {
+                        self.pending[self.pending_len] = b;
+                        self.pending_len += 1;
+                        if (self.pending_len == target.len) self.state = .after_a;
+                    } else if (b == 0x1b) {
+                        self.flushPending(out, &n);
+                        self.pending[0] = 0x1b;
+                        self.pending_len = 1;
+                    } else {
+                        self.flushPending(out, &n);
+                        emitByte(out, &n, b);
+                        self.state = .ground;
+                    }
+                },
+                .after_a => {
+                    if (b == 0x07) {
+                        self.pending_len = 0;
+                        self.state = .ground;
+                    } else if (b == ';') {
+                        self.pending_len = 0;
+                        self.state = .drop_osc;
+                    } else if (b == 0x1b) {
+                        self.state = .after_a_esc;
+                    } else {
+                        self.flushPending(out, &n);
+                        emitByte(out, &n, b);
+                        self.state = .ground;
+                    }
+                },
+                .after_a_esc => {
+                    if (b == '\\') {
+                        self.pending_len = 0;
+                        self.state = .ground;
+                    } else {
+                        self.flushPending(out, &n);
+                        if (b == ']') {
+                            self.pending[0] = 0x1b;
+                            self.pending[1] = ']';
+                            self.pending_len = 2;
+                            self.state = .match_prefix;
+                        } else if (b == 0x1b) {
+                            emitByte(out, &n, 0x1b);
+                            self.pending[0] = 0x1b;
+                            self.pending_len = 1;
+                            self.state = .match_prefix;
+                        } else {
+                            emitByte(out, &n, 0x1b);
+                            emitByte(out, &n, b);
+                            self.state = .ground;
+                        }
+                    }
+                },
+                .drop_osc => {
+                    if (b == 0x07) {
+                        self.state = .ground;
+                    } else if (b == 0x1b) {
+                        self.state = .drop_osc_esc;
+                    }
+                },
+                .drop_osc_esc => {
+                    if (b == '\\' or b == 0x07) {
+                        self.state = .ground;
+                    } else if (b == 0x1b) {
+                        // stay in drop_osc_esc
+                    } else if (b == ']') {
+                        self.pending[0] = 0x1b;
+                        self.pending[1] = ']';
+                        self.pending_len = 2;
+                        self.state = .match_prefix;
+                    } else {
+                        // ECMA-48: unexpected ESC aborts the OSC string and starts a new sequence.
+                        emitByte(out, &n, 0x1b);
+                        emitByte(out, &n, b);
+                        self.state = .ground;
+                    }
+                },
+            }
+        }
+        return out[0..n];
+    }
+};
+
 fn readLoop(self: *PtySession) void {
         const live_threads = self.owner_live_threads;
         defer if (live_threads) |c| {
@@ -1029,7 +1157,9 @@ fn readLoop(self: *PtySession) void {
         defer self.release();
         const io = std.Io.Threaded.global_single_threaded.io();
         var buf: [8192]u8 = undefined;
+        var win_filtered: [8192 + 16]u8 = undefined;
         var vt_responder: VtQueryResponder = .{};
+        var conpty_osc_filter: ConPtyOsc133AFilter = .{};
         while (if (is_windows) true else !self.closed.load(.acquire)) {
             const n_bytes: usize = if (is_windows) blk: {
                 const h = self.win_out_read orelse break;
@@ -1044,7 +1174,9 @@ fn readLoop(self: *PtySession) void {
             };
             // On Windows, keep draining ConPTY pipe until EOF even after stop() so ClosePseudoConsole never blocks.
             if (self.closed.load(.acquire)) continue;
-            const chunk = buf[0..n_bytes];
+            const raw_chunk = buf[0..n_bytes];
+            const chunk = if (is_windows) conpty_osc_filter.filterBuf(raw_chunk, &win_filtered) else raw_chunk;
+            if (chunk.len == 0) continue;
             self.mu.lockUncancelable(io);
             self.ring.append(chunk);
             self.loc.feedOutput(chunk);
@@ -1151,8 +1283,12 @@ fn readLoop(self: *PtySession) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (!is_windows and !self.closed.load(.acquire) and !self.exited.load(.acquire) and self.master_fd >= 0) {
-            self.loc.probeOsForeground(self.master_fd, @intCast(self.child_pid), force_probe);
+        if (!self.closed.load(.acquire) and !self.exited.load(.acquire)) {
+            if (is_windows) {
+                self.loc.probeWindowsForeground(self.child_pid, force_probe);
+            } else if (self.master_fd >= 0) {
+                self.loc.probeOsForeground(self.master_fd, @intCast(self.child_pid), force_probe);
+            }
         }
         return self.loc.snapshotAlloc(a);
     }
@@ -2917,6 +3053,7 @@ pub const PtyManager = struct {
             const live_cwd = if (meta) |m| (if (m.cwd.len > 0) m.cwd else tab.cwd) else tab.cwd;
             const live_loc = if (meta) |m| m.location else "";
             const live_rt = if (meta) |m| m.remote_target else "";
+            const live_agent = if (meta) |m| m.agent else "";
             try rb.beginObject(a);
             try rb.fieldString(a, &tf, "block_id", tab.block_id);
             try rb.fieldString(a, &tf, "parent_id", tab.parent_id);
@@ -2924,6 +3061,7 @@ pub const PtyManager = struct {
             try rb.fieldString(a, &tf, "live_title", live_title);
             try rb.fieldString(a, &tf, "live_location", live_loc);
             try rb.fieldString(a, &tf, "live_remote_target", live_rt);
+            try rb.fieldString(a, &tf, "live_agent", live_agent);
             try rb.fieldString(a, &tf, "agent_kind", tab.agent_kind);
             try rb.fieldString(a, &tf, "host_kind", tab.host_kind);
             try rb.fieldString(a, &tf, "host_id", tab.host_kind);
@@ -3192,6 +3330,45 @@ test "Issue #25: live PTY responds to fish-style DA1 query automatically" {
     defer a.free(out);
     // "\x1b[?62;22c" in hex bytes = "1b 5b 3f 36 32 3b 32 32 63"
     try std.testing.expect(std.mem.indexOf(u8, out, "1b") != null and std.mem.indexOf(u8, out, "3f") != null and std.mem.indexOf(u8, out, "63") != null);
+}
+
+test "ConPtyOsc133AFilter strips OSC 133;A across split chunks while keeping other OSCs intact" {
+    const t = std.testing;
+    var f: PtySession.ConPtyOsc133AFilter = .{};
+    var out: [512]u8 = undefined;
+
+    // 1. Exact Nushell ConPTY sequence: drops 133;A;k=i;click_events=1, keeps 133;P, 133;B, 0;, 9;9;
+    const sample =
+        "\x1b]0;D:\\code\\Akivili\x07" ++
+        "\x1b]9;9;D:\\code\\Akivili\x1b\\" ++
+        "\x1b[120C\x1b]133;A;k=i;click_events=1\x1b\\" ++
+        "\x1b[18;1HD:\\code\\Akivili> " ++
+        "\x1b]133;P;k=r\x1b\\2026年12月16日\x1b]133;B\x1b\\" ++
+        "\x1b]133;A\x07\x1b]133;A\x1b\\\x1b]133;C\x1b\\\x1b]133;D;0\x1b\\";
+    const want =
+        "\x1b]0;D:\\code\\Akivili\x07" ++
+        "\x1b]9;9;D:\\code\\Akivili\x1b\\" ++
+        "\x1b[120C" ++
+        "\x1b[18;1HD:\\code\\Akivili> " ++
+        "\x1b]133;P;k=r\x1b\\2026年12月16日\x1b]133;B\x1b\\" ++
+        "\x1b]133;C\x1b\\\x1b]133;D;0\x1b\\";
+    try t.expectEqualStrings(want, f.filterBuf(sample, &out));
+
+    // 2. Byte-by-byte streaming produces the exact same output (worst-case chunk splitting).
+    var f2: PtySession.ConPtyOsc133AFilter = .{};
+    var acc: std.ArrayList(u8) = .empty;
+    defer acc.deinit(t.allocator);
+    var tiny: [16]u8 = undefined;
+    for (sample) |byte| {
+        const piece = f2.filterBuf(&.{byte}, &tiny);
+        try acc.appendSlice(t.allocator, piece);
+    }
+    try t.expectEqualStrings(want, acc.items);
+
+    // 3. Non-133;A sequences with shared prefix (e.g. 133;AB) pass through intact.
+    var f3: PtySession.ConPtyOsc133AFilter = .{};
+    const other = "\x1b]133;AB;x=1\x1b\\ok\x1b[32mhi";
+    try t.expectEqualStrings(other, f3.filterBuf(other, &out));
 }
 
 test "PtyManager.deinit waits for recently closed CLI tabs before returning" {
