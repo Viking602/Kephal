@@ -537,6 +537,7 @@ pub const State = struct {
     dismissed_async_asks: Set = .empty,
     ask_dock_scroll: f32 = 0,
     ask_dock_rect: b.R = .{},
+    ask_dock_max_h: f32 = 0,
     navigator: b.chat_navigator.NavState = .{},
     annotations: b.chat_annotations.AnnotationState = .{},
     live_collapsed: Set = .empty,
@@ -5502,8 +5503,10 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.dock_drag = null;
         s.segments.clearRetainingCapacity();
         s.async_asks.clearRetainingCapacity();
+        s.ask.clearTransient();
         s.ask_dock_scroll = 0;
         s.ask_dock_rect = .{};
+        s.ask_dock_max_h = 0;
         s.queued_runs.clearRetainingCapacity();
         s.queued_revision = null;
         s.queue_collapsed = false;
@@ -6202,7 +6205,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     const has_recovery = failed_run != null and !(s.segments.items.len > 0 and s.segments.items[s.segments.items.len - 1].start < f.store.timeline.len and b.same(f.store.timeline[s.segments.items[s.segments.items.len - 1].start].Kind, "result"));
     const q_rows = queueRowCount(s);
     const count = s.segments.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now)) + q_rows;
-    const has_docked_asks = s.approvals.items.len > 0 or s.async_asks.items.len > 0;
+    const has_docked_asks = s.approvals.items.len > 0 or s.async_asks.items.len > 0 or s.ask.hasExiting();
 
     // Centered New Session Canvas uses the full pane around the centered composer dock.
     if (count == 0 and !has_docked_asks and !f.store.has_older and b.composer.isNewSessionCanvas(f)) {
@@ -6308,6 +6311,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
             !s.queue_drag.active and
             !s.queue_edit.enter_tween.active and
             !s.queue_edit.exit_tween.active and
+            !s.ask.isAnimating() and
             s.reveal_start == null and
             !s.history_moving and
             s.arrival_times.count() == 0 and
@@ -6429,43 +6433,113 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     }
 }
 
-pub fn askDockHeight(f: *b.Frame, width: f32, max_h: f32) !f32 {
+const AskDockMetrics = struct {
+    content_h: f32 = 0,
+    natural_h: f32 = 0,
+    animated_h: f32 = 0,
+    count: usize = 0,
+    has_live: bool = false,
+};
+
+fn syncAskDockMotion(f: *b.Frame) !void {
     const s = &f.s.timeline;
-    const total_cards = s.approvals.items.len + s.async_asks.items.len;
-    if (total_cards == 0 or width <= 1 or max_h <= 1) {
-        s.ask_dock_rect = .{};
-        s.ask_dock_scroll = 0;
-        return 0;
-    }
-    var total_h: f32 = 0;
-    var count: usize = 0;
+    const c = f.c;
+    var live_ids: std.ArrayList(u64) = .empty;
     if (f.snap.Approvals) |all_approvals| {
         for (s.approvals.items) |idx| {
             if (idx >= all_approvals.len) continue;
-            const ch = try ask_card.measureApproval(f, &s.ask, width, all_approvals[idx]);
+            const ap = all_approvals[idx];
+            const id = b.keyId(b.id("ask"), ap.ID);
+            const key = b.keyId(id, ap.Digest);
+            if (s.ask.isOptimisticallyHidden(id, key, c.now)) continue;
+            try live_ids.append(c.temp(), id);
+        }
+    }
+    const entries = f.store.timeline;
+    for (s.async_asks.items) |ei| {
+        if (ei >= entries.len) continue;
+        try live_ids.append(c.temp(), ask_card.asyncDraftId(entries[ei]));
+    }
+    try s.ask.stepDockMotion(c, live_ids.items);
+}
+
+fn measureAskDock(f: *b.Frame, width: f32, max_h: f32) !AskDockMetrics {
+    const s = &f.s.timeline;
+    const c = f.c;
+    try syncAskDockMotion(f);
+    if ((s.approvals.items.len == 0 and s.async_asks.items.len == 0 and !s.ask.hasExiting()) or width <= 1 or max_h <= 1) {
+        return .{};
+    }
+    var m: AskDockMetrics = .{};
+    const rm = c.scheduler.reduce_motion;
+    if (f.snap.Approvals) |all_approvals| {
+        for (s.approvals.items) |idx| {
+            if (idx >= all_approvals.len) continue;
+            const ap = all_approvals[idx];
+            const id = b.keyId(b.id("ask"), ap.ID);
+            const key = b.keyId(id, ap.Digest);
+            if (s.ask.isOptimisticallyHidden(id, key, c.now)) continue;
+            const ch = try ask_card.measureApproval(f, &s.ask, width, ap);
             if (ch > 0) {
-                if (count > 0) total_h += 8;
-                total_h += ch;
-                count += 1;
+                const ep = s.ask.enterProgress(id);
+                const reveal: f32 = if (rm) 1.0 else (0.08 + 0.92 * ep);
+                if (m.count > 0) {
+                    m.content_h += 8;
+                    m.animated_h += 8 * reveal;
+                }
+                m.content_h += ch;
+                m.animated_h += ch * reveal;
+                m.count += 1;
+                m.has_live = true;
             }
         }
     }
     const entries = f.store.timeline;
     for (s.async_asks.items) |ei| {
         if (ei >= entries.len) continue;
-        const ch = try ask_card.measureAsyncEvent(f, &s.ask, width, entries[ei]);
+        const ae = entries[ei];
+        const ch = try ask_card.measureAsyncEvent(f, &s.ask, width, ae);
         if (ch > 0) {
-            if (count > 0) total_h += 8;
-            total_h += ch;
-            count += 1;
+            const ep = s.ask.enterProgress(ask_card.asyncDraftId(ae));
+            const reveal: f32 = if (rm) 1.0 else (0.08 + 0.92 * ep);
+            if (m.count > 0) {
+                m.content_h += 8;
+                m.animated_h += 8 * reveal;
+            }
+            m.content_h += ch;
+            m.animated_h += ch * reveal;
+            m.count += 1;
+            m.has_live = true;
         }
     }
-    if (count == 0) {
+    for (s.ask.exiting.items) |*ex| {
+        const eh = ex.reservedHeight();
+        if (eh > 0) {
+            if (m.count > 0) {
+                m.content_h += 8;
+                m.animated_h += 8;
+            }
+            m.content_h += eh;
+            m.animated_h += eh;
+            m.count += 1;
+        }
+    }
+    if (m.count == 0) return .{};
+    m.natural_h = @min(m.content_h, max_h);
+    m.animated_h = @min(m.animated_h, max_h);
+    return m;
+}
+
+pub fn askDockHeight(f: *b.Frame, width: f32, max_h: f32) !f32 {
+    const s = &f.s.timeline;
+    s.ask_dock_max_h = max_h;
+    const m = try measureAskDock(f, width, max_h);
+    if (m.count == 0 or m.animated_h <= 0) {
         s.ask_dock_rect = .{};
         s.ask_dock_scroll = 0;
         return 0;
     }
-    return @min(total_h, max_h);
+    return m.animated_h;
 }
 
 /// Paint pending approvals and `ask_user` cards anchored to the bottom of the chat pane
@@ -6473,21 +6547,26 @@ pub fn askDockHeight(f: *b.Frame, width: f32, max_h: f32) !f32 {
 pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
     const c = f.c;
     const s = &f.s.timeline;
-    const total_cards = s.approvals.items.len + s.async_asks.items.len;
-    if (total_cards == 0 or dock_rect.isEmpty()) {
+    if (dock_rect.isEmpty()) {
         s.ask_dock_rect = .{};
         s.ask_dock_scroll = 0;
         return;
     }
-    s.ask_dock_rect = dock_rect;
-    const total_h = try askDockHeight(f, dock_rect.w, 1e6);
-    if (total_h <= 0) return;
+    const max_h = if (s.ask_dock_max_h > 1) s.ask_dock_max_h else dock_rect.h;
+    const m = try measureAskDock(f, dock_rect.w, max_h);
+    if (m.count == 0 or m.content_h <= 0) {
+        s.ask_dock_rect = .{};
+        s.ask_dock_scroll = 0;
+        return;
+    }
+    const natural_rect = rect(dock_rect.x, dock_rect.bottom() - m.natural_h, dock_rect.w, m.natural_h);
+    s.ask_dock_rect = if (m.has_live) natural_rect else .{};
 
     const dock_id = b.id("chat.ask_dock");
-    try c.region(dock_id, dock_rect, false, .default);
-    const max_scroll = @max(@as(f32, 0), total_h - dock_rect.h);
+    if (m.has_live) try c.region(dock_id, natural_rect, false, .default);
+    const max_scroll = if (m.has_live) @max(@as(f32, 0), m.content_h - m.natural_h) else 0;
     if (max_scroll > 0.5) {
-        _ = try c.smoothScroll(dock_id, &s.ask_dock_scroll, max_scroll, .{ .hit_rect = dock_rect });
+        _ = try c.smoothScroll(dock_id, &s.ask_dock_scroll, max_scroll, .{ .hit_rect = natural_rect });
     } else {
         s.ask_dock_scroll = 0;
     }
@@ -6496,9 +6575,9 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
     const old_clip = c.layer.clip;
     const old_hit_clip = c.layer.hit_clip;
     if (clipped) {
-        c.layer.clip = old_clip.intersect(dock_rect);
-        c.layer.hit_clip = c.layer.hitClip().intersect(dock_rect);
-        try c.scene.pushClip(c.pixels(dock_rect), 14 * c.scale);
+        c.layer.clip = old_clip.intersect(natural_rect);
+        c.layer.hit_clip = c.layer.hitClip().intersect(natural_rect);
+        try c.scene.pushClip(c.pixels(natural_rect), 14 * c.scale);
     }
     defer if (clipped) {
         c.scene.popClip() catch unreachable;
@@ -6506,13 +6585,21 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
         c.layer.hit_clip = old_hit_clip;
     };
 
-    var y = if (clipped) dock_rect.y - s.ask_dock_scroll else dock_rect.bottom() - total_h;
+    const exiting_count = s.ask.exiting.items.len;
+    var y = if (clipped) natural_rect.y - s.ask_dock_scroll else dock_rect.bottom() - m.content_h;
     var painted: usize = 0;
     if (f.snap.Approvals) |all_approvals| {
         for (s.approvals.items) |idx| {
             if (idx >= all_approvals.len) continue;
+            const ap = all_approvals[idx];
+            const id = b.keyId(b.id("ask"), ap.ID);
+            const key = b.keyId(id, ap.Digest);
+            if (s.ask.isOptimisticallyHidden(id, key, c.now)) continue;
             if (painted > 0) y += 8;
-            const h = try ask_card.paintApproval(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, 0), all_approvals[idx]);
+            const card_first = c.scene.items.items.len;
+            const card_clip = c.scene.clips.items.len;
+            const h = try ask_card.paintApproval(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, 0), ap);
+            ask_card.applyCardEntrance(c, rect(dock_rect.x, y, dock_rect.w, h), s.ask.enterProgress(id), card_first, card_clip);
             y += h;
             painted += 1;
         }
@@ -6522,7 +6609,10 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
         if (ei >= entries.len) continue;
         const ae = entries[ei];
         if (painted > 0) y += 8;
+        const card_first = c.scene.items.items.len;
+        const card_clip = c.scene.clips.items.len;
         const res = try ask_card.paintAsyncEvent(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, 0), ae);
+        ask_card.applyCardEntrance(c, rect(dock_rect.x, y, dock_rect.w, res.height), s.ask.enterProgress(ask_card.asyncDraftId(ae)), card_first, card_clip);
         y += res.height;
         painted += 1;
         if (res.dismissed) {
@@ -6530,6 +6620,14 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
             s.revision = null;
             c.requestFrame();
         }
+    }
+    for (s.ask.exiting.items[0..exiting_count]) |*ex| {
+        const eh = ex.reservedHeight();
+        if (eh <= 0) continue;
+        if (painted > 0) y += 8;
+        try ask_card.paintExitingCard(f, rect(dock_rect.x, y, dock_rect.w, eh), ex);
+        y += eh;
+        painted += 1;
     }
 }
 
