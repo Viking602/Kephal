@@ -131,20 +131,6 @@ pub const Row = struct {
     }
 };
 
-// Enabled settings can arrive before runtime discovery. Legacy providers without
-// an explicit agent list inherit the daemon's protocol-compatible runtimes.
-fn providerAgents(p: b.p.ProviderConfig) []const Str {
-    if (p.agents) |agents| if (agents.len > 0) return agents;
-    const api = std.mem.trim(u8, p.api, " \r\n\t");
-    inline for (.{ "anthropic", "anthropic-messages", "claude" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "claude", "dim", "pi", "opencode" };
-    inline for (.{ "google", "gemini", "google-generative-ai" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "dim", "pi", "opencode" };
-    inline for (.{ "multi", "multi-protocol", "magpie", "magpie-gateway", "opencode-go", "opencode_go", "opencode" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "codex", "claude", "dim", "pi", "opencode" };
-    return &.{ "codex", "dim", "pi", "opencode" };
-}
-
 pub const Group = struct {
     key: u64,
     name: Str,
@@ -210,7 +196,7 @@ pub const Catalog = struct {
                 if (!m.enabled or m.is_group or m.id.len == 0) continue;
                 const qualified = try std.fmt.allocPrint(cat.a, "{s}/{s}", .{ p.id, m.id });
                 if (!full and !b.same(qualified, selected.model) and !b.same(m.id, selected.model)) continue;
-                for (providerAgents(p)) |agent| {
+                for (b.p.providerAgents(p)) |agent| {
                     const runtime = b.p.canonicalRuntimeId(agent);
                     if (runtime.len == 0 or (!full and !b.same(runtime, selected.runtime))) continue;
                     if (m.agents) |agents| if (agents.len > 0) {

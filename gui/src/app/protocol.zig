@@ -339,6 +339,21 @@ pub fn canonicalRuntimeId(raw: String) String {
     return "";
 }
 
+/// The runtimes that a custom provider serves. Enabled settings can arrive
+/// before runtime discovery, so a legacy provider without an explicit agent
+/// list inherits the daemon's protocol-compatible runtimes.
+pub fn providerAgents(provider: ProviderConfig) []const String {
+    if (provider.agents) |agents| if (agents.len > 0) return agents;
+    const api = std.mem.trim(u8, provider.api, " \r\n\t");
+    inline for (.{ "anthropic", "anthropic-messages", "claude" }) |name|
+        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "claude", "dim", "pi", "opencode" };
+    inline for (.{ "google", "gemini", "google-generative-ai" }) |name|
+        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "dim", "pi", "opencode" };
+    inline for (.{ "multi", "multi-protocol", "magpie", "magpie-gateway", "opencode-go", "opencode_go", "opencode" }) |name|
+        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "codex", "claude", "dim", "pi", "opencode" };
+    return &.{ "codex", "dim", "pi", "opencode" };
+}
+
 pub const RuntimeInfo = struct {
     ID: String = "",
     Name: String = "",

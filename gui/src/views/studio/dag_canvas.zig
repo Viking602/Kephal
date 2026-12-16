@@ -5,6 +5,7 @@ const p = @import("app").protocol;
 const g = @import("drawing.zig");
 const studio = @import("mod.zig");
 const attention = @import("dag_attention.zig");
+const route = @import("dag_route.zig");
 const tr = studio.tr;
 const Point = g.Point;
 const Rect = g.Rect;
@@ -63,6 +64,9 @@ pub const State = struct {
     workflow: p.DagWorkflow = .{},
     workflows: []const p.WorkflowMeta = &.{},
     node_plugins: []const p.NodePlugin = &.{},
+    /// Borrowed each frame from the GUI catalog for the node inspector pick lists.
+    runtimes: []const p.RuntimeInfo = &.{},
+    providers: []const p.ProviderConfig = &.{},
     nodes: std.ArrayList(p.DAGNode) = .empty,
     edges: std.ArrayList(p.DAGEdge) = .empty,
     string_pool: std.ArrayList([]u8) = .empty,
@@ -126,6 +130,7 @@ pub const State = struct {
     ed_model: Editor,
     ed_effort: Editor,
     ed_sandbox: Editor,
+    pick_open: [@typeInfo(Pick).@"enum".field_names.len]bool = @splat(false),
     ed_prompt: Editor,
     ed_timeout: Editor,
     ed_soft_timeout: Editor,
@@ -734,31 +739,10 @@ pub const State = struct {
     }
 
     fn hitTestEdge(d: *const State, a: std.mem.Allocator, screen_pt: Point) !?usize {
-        for (d.edges.items, 0..) |e, ei| {
-            const from_i = d.findIndexById(e.from) orelse continue;
-            const to_i = d.findIndexById(e.to) orelse continue;
-            const from = d.nodes.items[from_i];
-            const to = d.nodes.items[to_i];
-            const world_pts = try routeEdgeManhattan(a, d.nodes.items, from_i, to_i, e.fromPort, e.backEdge);
-            defer a.free(world_pts);
-            if (d.orthogonal_edges or edgeObstructed(d.nodes.items, from_i, to_i, from, to, e.fromPort, e.backEdge)) {
-                for (1..world_pts.len) |pi| {
-                    const sa = d.worldToScreen(world_pts[pi - 1]);
-                    const sb = d.worldToScreen(world_pts[pi]);
-                    if (distToSegSq(screen_pt, sa, sb) <= 64) return ei;
-                }
-            } else {
-                const sa = d.worldToScreen(.{ .x = @as(f32, @floatCast(from.x)) + width, .y = @as(f32, @floatCast(from.y)) + portY(from, e.fromPort) });
-                const sb = d.worldToScreen(.{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 56 });
-                const handle = std.math.clamp(@abs(sb.x - sa.x) * 0.48, 42 * d.zoom, 210 * d.zoom);
-                const c1 = Point{ .x = sa.x + handle, .y = sa.y };
-                const c2 = Point{ .x = sb.x - handle, .y = sb.y };
-                var prev = sa;
-                for (1..17) |si| {
-                    const next = g.bezier(sa, c1, c2, sb, g.num(si) / 16);
-                    if (distToSegSq(screen_pt, prev, next) <= 64) return ei;
-                    prev = next;
-                }
+        const er = try edgeRoutes(d, a, null);
+        for (er.routes, er.owners) |rt, ei| {
+            for (rt.pts[0 .. rt.pts.len - 1], rt.pts[1..]) |p0, p1| {
+                if (distToSegSq(screen_pt, d.worldToScreen(p0), d.worldToScreen(p1)) <= 64) return ei;
             }
         }
         return null;
@@ -954,113 +938,53 @@ fn portY(n: p.DAGNode, port: []const u8) f32 {
     return 66 + (g.num(index) + 0.5) / g.num(ports.len) * @max(20, nodeHeight(n) - 98);
 }
 
-// ============================================================================
-// Obstacle-Avoiding Orthogonal Manhattan Edge Routing
-// ============================================================================
+const EdgeRoutes = struct {
+    routes: []const route.Route,
+    /// owners[i] is the index in State.edges of routes[i].
+    owners: []const usize,
+};
 
-fn segHitsRect(a: Point, b: Point, r: Rect) bool {
-    const min_x = @min(a.x, b.x);
-    const max_x = @max(a.x, b.x);
-    const min_y = @min(a.y, b.y);
-    const max_y = @max(a.y, b.y);
-    return max_x > r.x and min_x < r.right() and max_y > r.y and min_y < r.bottom();
+/// Routes every edge whose two nodes exist. With a UI context the routes
+/// also get label boxes; hit tests pass null.
+fn edgeRoutes(d: *const State, a: std.mem.Allocator, c: ?*g.C) !EdgeRoutes {
+    const boxes = try a.alloc(Rect, d.nodes.items.len);
+    for (d.nodes.items, boxes) |n, *b| b.* = rect(@floatCast(n.x), @floatCast(n.y), width, nodeHeight(n));
+    var ends: std.ArrayList(route.End) = .empty;
+    var owners: std.ArrayList(usize) = .empty;
+    for (d.edges.items, 0..) |e, ei| {
+        const from_i = d.findIndexById(e.from) orelse continue;
+        const to_i = d.findIndexById(e.to) orelse continue;
+        const from = d.nodes.items[from_i];
+        const to = d.nodes.items[to_i];
+        const lbl = edgeLabel(e);
+        const label_w: f32 = if (c != null and lbl.len > 0)
+            @min(route.label_max_w, (try c.?.text.measure(lbl, .{ .px = route.label_px * c.?.scale }, 0)).width / c.?.scale + 18)
+        else
+            0;
+        try ends.append(a, .{
+            .from = from_i,
+            .to = to_i,
+            .start = .{ .x = @as(f32, @floatCast(from.x)) + width, .y = @as(f32, @floatCast(from.y)) + portY(from, e.fromPort) },
+            .end = .{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 56 },
+            .back = e.backEdge,
+            .label_w = label_w,
+        });
+        try owners.append(a, ei);
+    }
+    return .{ .routes = try route.routeAll(a, boxes, ends.items, d.orthogonal_edges), .owners = owners.items };
 }
 
-fn polyHitsAny(pts: []const Point, obstacles: []const Rect) bool {
-    for (1..pts.len) |i| {
-        for (obstacles) |obs| {
-            if (segHitsRect(pts[i - 1], pts[i], obs)) return true;
-        }
-    }
-    return false;
+fn edgeLabel(e: p.DAGEdge) []const u8 {
+    return if (e.label.len > 0) e.label else if (!eq(u8, e.fromPort, "next")) e.fromPort else "";
 }
 
-fn edgeObstructed(nodes: []const p.DAGNode, from_i: usize, to_i: usize, from: p.DAGNode, to: p.DAGNode, from_port: []const u8, back_edge: bool) bool {
-    if (back_edge or to.x <= from.x + width - 10) return true;
-    const sx: f32 = @as(f32, @floatCast(from.x)) + width;
-    const sy: f32 = @as(f32, @floatCast(from.y)) + portY(from, from_port);
-    const tx: f32 = @floatCast(to.x);
-    const ty: f32 = @as(f32, @floatCast(to.y)) + 56;
-    const corridor = rect(@min(sx, tx), @min(sy, ty) - 10, @abs(tx - sx), @abs(ty - sy) + 20);
-    for (nodes, 0..) |n, idx| {
-        if (idx == from_i or idx == to_i) continue;
-        const nr = rect(@floatCast(n.x), @floatCast(n.y), width, nodeHeight(n));
-        if (!corridor.intersect(nr).isEmpty()) return true;
-    }
-    return false;
-}
-
-/// Compute an obstacle-avoiding orthogonal Manhattan polyline in world coordinates.
-/// Caller owns returned slice.
-pub fn routeEdgeManhattan(a: std.mem.Allocator, nodes: []const p.DAGNode, from_i: usize, to_i: usize, from_port: []const u8, back_edge: bool) ![]Point {
-    const from = nodes[from_i];
-    const to = nodes[to_i];
-    const p_start = Point{ .x = @as(f32, @floatCast(from.x)) + width, .y = @as(f32, @floatCast(from.y)) + portY(from, from_port) };
-    const p_end = Point{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 56 };
-    const stub: f32 = 26;
-    const margin: f32 = 16;
-    const sx = p_start.x + stub;
-    const tx = p_end.x - stub;
-
-    var obstacles: std.ArrayList(Rect) = .empty;
-    defer obstacles.deinit(a);
-    var min_y: f32 = @min(p_start.y, p_end.y) - 90;
-    var max_y: f32 = @max(p_start.y, p_end.y) + 90;
-    for (nodes, 0..) |n, idx| {
-        const nr = rect(@floatCast(n.x), @floatCast(n.y), width, nodeHeight(n));
-        min_y = @min(min_y, nr.y - 36);
-        max_y = @max(max_y, nr.bottom() + 36);
-        if (idx == from_i or idx == to_i) continue;
-        try obstacles.append(a, nr.outset(.all(margin)));
-    }
-
-    // 1. Forward direct 4-point Manhattan path if clear
-    if (!back_edge and tx >= sx) {
-        const mid_x = (sx + tx) * 0.5;
-        const direct = [_]Point{ p_start, .{ .x = mid_x, .y = p_start.y }, .{ .x = mid_x, .y = p_end.y }, p_end };
-        if (!polyHitsAny(&direct, obstacles.items)) {
-            return a.dupe(Point, &direct);
-        }
-        // Try alternate vertical channels near obstacle edges
-        for (obstacles.items) |obs| {
-            for ([_]f32{ obs.x - 4, obs.right() + 4 }) |cand_x| {
-                if (cand_x < sx or cand_x > tx) continue;
-                const alt = [_]Point{ p_start, .{ .x = cand_x, .y = p_start.y }, .{ .x = cand_x, .y = p_end.y }, p_end };
-                if (!polyHitsAny(&alt, obstacles.items)) return a.dupe(Point, &alt);
-            }
-        }
-    }
-
-    // 2. Escape around obstacles via horizontal channel (above or below)
-    var best_y = max_y;
-    var best_cost: f32 = std.math.inf(f32);
-    const cand_ys = [_]f32{ max_y, min_y, max_y + 44, min_y - 44 };
-    for (cand_ys) |cy| {
-        const path = [_]Point{
-            p_start,
-            .{ .x = sx, .y = p_start.y },
-            .{ .x = sx, .y = cy },
-            .{ .x = tx, .y = cy },
-            .{ .x = tx, .y = p_end.y },
-            p_end,
-        };
-        if (!polyHitsAny(&path, obstacles.items)) {
-            const cost = @abs(cy - p_start.y) + @abs(cy - p_end.y);
-            if (cost < best_cost) {
-                best_cost = cost;
-                best_y = cy;
-            }
-        }
-    }
-    const detour = [_]Point{
-        p_start,
-        .{ .x = sx, .y = p_start.y },
-        .{ .x = sx, .y = best_y },
-        .{ .x = tx, .y = best_y },
-        .{ .x = tx, .y = p_end.y },
-        p_end,
-    };
-    return a.dupe(Point, &detour);
+/// An opaque backing cuts the edge line under the text. A floating label
+/// sits on top of the nodes and uses the panel color.
+fn paintEdgeLabel(c: *g.C, d: *const State, box: Rect, text: []const u8, ink: g.Color, floating: bool) !void {
+    const at = d.worldToScreen(.{ .x = box.x, .y = box.y });
+    const r = rect(at.x, at.y, box.w * d.zoom, box.h * d.zoom);
+    try c.box(r, r.h / 2, if (floating) c.palette.panel_opaque else c.palette.bg2);
+    try g.pill(c, r, text, ink, route.label_px * d.zoom);
 }
 
 fn distToSegSq(pt: Point, a: Point, b: Point) f32 {
@@ -1240,12 +1164,98 @@ fn syncNodeEditors(d: *State, n: p.DAGNode) !void {
     try d.ed_model.setText(n.model);
     try d.ed_effort.setText(n.effort);
     try d.ed_sandbox.setText(n.sandbox);
+    d.pick_open = @splat(false);
     try d.ed_prompt.setText(if (n.prompt.len > 0) n.prompt else n.desc);
     var buf: [32]u8 = undefined;
     try d.ed_timeout.setText(if (n.timeout_sec > 0) try std.fmt.bufPrint(&buf, "{d}", .{n.timeout_sec}) else "");
     try d.ed_max_loops.setText(if (n.max_loops > 0) try std.fmt.bufPrint(&buf, "{d}", .{n.max_loops}) else "");
     try d.ed_soft_timeout.setText(attention.format(&buf, n.agent_soft_timeout_sec));
     try d.ed_join.setText(n.join);
+}
+
+const Pick = enum { runner, model, effort, sandbox };
+
+/// The lead agents of the launch capsule. A node without a runner runs on the
+/// lead agent (daemon dag/engine.zig startJob).
+const lead_agents = [_][]const u8{ "claude", "codex", "agy", "pi", "dim", "opencode" };
+
+/// The node sandbox modes that the daemon names (daemon/src/sandbox/launch.zig NodeSandbox).
+const sandbox_modes = [_][]const u8{ "readonly", "blackboard", "container", "host" };
+
+/// The pick lists of the node inspector. Models follow the runner and efforts follow the model.
+const Picks = struct { runners: []const []const u8, models: []const []const u8, efforts: []const []const u8 };
+
+fn runtimeKey(raw: []const u8) []const u8 {
+    return g.fallback(p.canonicalRuntimeId(raw), raw);
+}
+
+fn addPick(a: std.mem.Allocator, list: *std.ArrayList([]const u8), value: []const u8) !void {
+    if (value.len == 0) return;
+    for (list.items) |item| if (eq(u8, item, value)) return;
+    try list.append(a, value);
+}
+
+/// Values of the probed runtimes and the enabled custom providers, with the
+/// rules of the workbench model catalog.
+fn nodePicks(a: std.mem.Allocator, d: *const State) !Picks {
+    var runners: std.ArrayList([]const u8) = .empty;
+    var models: std.ArrayList([]const u8) = .empty;
+    var efforts: std.ArrayList([]const u8) = .empty;
+    var chosen: ?[]const []const u8 = null;
+    const typed = std.mem.trim(u8, d.ed_runner.text(), " \t");
+    const runner = if (typed.len > 0) runtimeKey(typed) else lead_agents[d.lead_agent];
+    const model = std.mem.trim(u8, d.ed_model.text(), " \t");
+    for (d.runtimes) |rt| {
+        const id = runtimeKey(g.fallback(rt.ID, rt.Name));
+        if (rt.Available) try addPick(a, &runners, id);
+        if (!std.ascii.eqlIgnoreCase(id, runner)) continue;
+        for (rt.Models orelse &.{}) |m| {
+            try addPick(a, &models, m.id);
+            for (m.efforts orelse &.{}) |level| try addPick(a, &efforts, level);
+            const hit = if (model.len == 0) m.is_default else eq(u8, m.id, model) or eq(u8, m.resolved_id, model);
+            if (hit) chosen = m.efforts orelse &.{};
+        }
+    }
+    for (d.providers) |prov| {
+        if (!prov.enabled) continue;
+        for (p.providerAgents(prov)) |agent| {
+            if (std.ascii.eqlIgnoreCase(runtimeKey(agent), runner)) break;
+        } else continue;
+        for (prov.models orelse &.{}) |m| {
+            if (!m.enabled or m.is_group or m.id.len == 0) continue;
+            if (m.agents) |allowed| if (allowed.len > 0) {
+                for (allowed) |agent| {
+                    if (std.ascii.eqlIgnoreCase(runtimeKey(agent), runner)) break;
+                } else continue;
+            };
+            const qualified = try std.fmt.allocPrint(a, "{s}/{s}", .{ prov.id, m.id });
+            try addPick(a, &models, qualified);
+            for (m.efforts orelse &.{}) |level| try addPick(a, &efforts, level);
+            if (eq(u8, qualified, model) or eq(u8, m.id, model)) chosen = m.efforts orelse &.{};
+        }
+    }
+    return .{ .runners = runners.items, .models = models.items, .efforts = chosen orelse efforts.items };
+}
+
+/// A node text field with a pick list under `row`. Typing stays free and a
+/// pick replaces the text. Returns the text after a change.
+fn pickField(c: *g.C, d: *State, comptime field: Pick, r: Rect, row: Rect, placeholder: []const u8, options: []const []const u8) !?[]const u8 {
+    const key = "dag.ed." ++ @tagName(field);
+    const ed = &@field(d, "ed_" ++ @tagName(field));
+    const open = &d.pick_open[@backingInt(field)];
+    var changed = (try g.w.textInput(c, g.id(key), r, ed, .{ .placeholder = placeholder, .font = .{ .px = 12 }, .trailing_inset = 18 })).changed;
+    const button = rect(r.right() - 24, r.y + (r.h - 20) / 2, 20, 20);
+    if ((try g.w.iconButton(c, g.id(key ++ ".pick"), button, .chevron_down, .{ .active = open.*, .disabled = options.len == 0 })).clicked) open.* = !open.*;
+    const text = std.mem.trim(u8, ed.text(), " \t");
+    const current = for (options, 0..) |o, i| {
+        if (eq(u8, o, text)) break i;
+    } else std.math.maxInt(usize);
+    const pick = try g.w.contextMenu(c, g.id(key ++ ".menu"), row, options, current, open);
+    if (pick.changed) {
+        try ed.setText(options[pick.index]);
+        changed = true;
+    }
+    return if (changed) ed.text() else null;
 }
 
 fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
@@ -1370,22 +1380,15 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         try c.label(rect(x, y, half, 16), tr(lang, "Runner", "执行器"), 11, c.palette.text_muted, false);
         try c.label(rect(x + half + 6, y, half, 16), tr(lang, "Model", "模型"), 11, c.palette.text_muted, false);
         y += 17;
-        if ((try g.w.textInput(c, g.id("dag.ed.runner"), rect(x, y, half, 27), &d.ed_runner, .{ .placeholder = "codex", .font = .{ .px = 12 } })).changed) {
-            n_ptr.runner = try d.intern(s.allocator, d.ed_runner.text());
-        }
-        if ((try g.w.textInput(c, g.id("dag.ed.model"), rect(x + half + 6, y, half, 27), &d.ed_model, .{ .placeholder = "default", .font = .{ .px = 12 } })).changed) {
-            n_ptr.model = try d.intern(s.allocator, d.ed_model.text());
-        }
+        const picks = try nodePicks(c.temp(), d);
+        if (try pickField(c, d, .runner, rect(x, y, half, 27), rect(x, y, w, 27), "codex", picks.runners)) |text| n_ptr.runner = try d.intern(s.allocator, text);
+        if (try pickField(c, d, .model, rect(x + half + 6, y, half, 27), rect(x, y, w, 27), "default", picks.models)) |text| n_ptr.model = try d.intern(s.allocator, text);
         y += 32;
         try c.label(rect(x, y, half, 16), tr(lang, "Effort", "推理强度"), 11, c.palette.text_muted, false);
         try c.label(rect(x + half + 6, y, half, 16), tr(lang, "Sandbox", "沙箱"), 11, c.palette.text_muted, false);
         y += 17;
-        if ((try g.w.textInput(c, g.id("dag.ed.effort"), rect(x, y, half, 27), &d.ed_effort, .{ .placeholder = "medium", .font = .{ .px = 12 } })).changed) {
-            n_ptr.effort = try d.intern(s.allocator, d.ed_effort.text());
-        }
-        if ((try g.w.textInput(c, g.id("dag.ed.sandbox"), rect(x + half + 6, y, half, 27), &d.ed_sandbox, .{ .placeholder = "auto", .font = .{ .px = 12 } })).changed) {
-            n_ptr.sandbox = try d.intern(s.allocator, d.ed_sandbox.text());
-        }
+        if (try pickField(c, d, .effort, rect(x, y, half, 27), rect(x, y, w, 27), "medium", picks.efforts)) |text| n_ptr.effort = try d.intern(s.allocator, text);
+        if (try pickField(c, d, .sandbox, rect(x + half + 6, y, half, 27), rect(x, y, w, 27), "auto", &sandbox_modes)) |text| n_ptr.sandbox = try d.intern(s.allocator, text);
         y += 32;
         const third = (w - 8) / 3;
         try c.label(rect(x, y, third, 16), tr(lang, "Timeout(s)", "超时(秒)"), 10.5, c.palette.text_muted, false);
@@ -1926,11 +1929,14 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
             try c.labelStyled(card.inset(.{ .left = 12 * d.zoom, .top = 44 * d.zoom, .right = 12 * d.zoom }), g.fallback(d.run_summary, d.run_id), .{ .px = 11.5 * d.zoom, .mono = true, .color = c.palette.text_muted });
         }
 
-        for (d.edges.items, 0..) |e, ei| {
-            const from_i = d.findIndexById(e.from) orelse continue;
-            const to_i = d.findIndexById(e.to) orelse continue;
-            const from = d.nodes.items[from_i];
-            const to = d.nodes.items[to_i];
+        const er = try edgeRoutes(d, c.temp(), c);
+        // Labels with no free place show on hover or selection, above the nodes.
+        const Floating = struct { box: Rect, text: []const u8, ink: g.Color };
+        var floating: std.ArrayList(Floating) = .empty;
+        for (er.routes, er.owners) |rt, ei| {
+            const e = d.edges.items[ei];
+            const from = d.nodes.items[d.findIndexById(e.from).?];
+            const to = d.nodes.items[d.findIndexById(e.to).?];
             const is_sel = d.selected_edge == ei;
             const from_st = d.execution(from).status;
             const to_st = d.execution(to).status;
@@ -1938,41 +1944,21 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
             const animate_flow = s.host_connected and !c.paused() and !c.scheduler.reduce_motion and
                 (is_sel or connected_hov or d.run_active or from_st == .active or to_st == .active);
             const ink = if (is_sel) c.palette.accent else statusColor(c, from_st);
-            const use_ortho = d.orthogonal_edges or edgeObstructed(d.nodes.items, from_i, to_i, from, to, e.fromPort, e.backEdge);
-            if (use_ortho) {
-                const world_pts = try routeEdgeManhattan(c.temp(), d.nodes.items, from_i, to_i, e.fromPort, e.backEdge);
-                const screen_pts = try c.temp().alloc(Point, world_pts.len);
-                for (world_pts, screen_pts) |wp, *sp| sp.* = d.worldToScreen(wp);
-                try g.orthoEdge(c, screen_pts, d.zoom, ink, is_sel);
-                if (animate_flow and screen_pts.len >= 2) {
-                    const phase: f32 = @floatCast(@mod(c.workbench_time * 0.55 + @as(f64, @floatFromInt(ei % 5)) * 0.2, 1.0));
-                    try drawPolylineFlowDot(c, screen_pts, d.zoom, ink, phase);
-                    c.animateAmbient();
-                }
-                const lbl = if (e.label.len > 0) e.label else if (!eq(u8, e.fromPort, "next")) e.fromPort else "";
-                if (lbl.len > 0 and screen_pts.len >= 2) {
-                    const mid = screen_pts[screen_pts.len / 2];
-                    const lw = @min(110, 14 + g.num(lbl.len) * 6.2) * d.zoom;
-                    try g.pill(c, rect(mid.x - lw * 0.5, mid.y - 10 * d.zoom, lw, 18 * d.zoom), lbl, ink, 11.5 * d.zoom);
-                }
-            } else {
-                const a = d.worldToScreen(.{ .x = @as(f32, @floatCast(from.x)) + width, .y = @as(f32, @floatCast(from.y)) + portY(from, e.fromPort) });
-                const b = d.worldToScreen(.{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 56 });
-                try g.edge(c, a, b, d.zoom, ink);
-                if (animate_flow) {
-                    const phase: f32 = @floatCast(@mod(c.workbench_time * 0.55 + @as(f64, @floatFromInt(ei % 5)) * 0.2, 1.0));
-                    const dx = (b.x - a.x) * 0.48;
-                    const pt = g.bezier(a, .{ .x = a.x + dx, .y = a.y }, .{ .x = b.x - dx, .y = b.y }, b, phase);
-                    try g.dot(c, pt, 5.5 * d.zoom, g.theme.withAlpha(ink, 0.28));
-                    try g.dot(c, pt, 3.0 * d.zoom, ink);
-                    c.animateAmbient();
-                }
-                const lbl = if (e.label.len > 0) e.label else if (!eq(u8, e.fromPort, "next")) e.fromPort else "";
-                if (lbl.len > 0) {
-                    const mid = Point{ .x = (a.x + b.x) * 0.5, .y = (a.y + b.y) * 0.5 };
-                    const lw = @min(110, 14 + g.num(lbl.len) * 6.2) * d.zoom;
-                    try g.pill(c, rect(mid.x - lw * 0.5, mid.y - 9 * d.zoom, lw, 18 * d.zoom), lbl, ink, 11.5 * d.zoom);
-                }
+            const screen_pts = try c.temp().alloc(Point, rt.pts.len);
+            for (rt.pts, screen_pts) |wp, *sp| sp.* = d.worldToScreen(wp);
+            try g.polyEdge(c, screen_pts, d.zoom, ink, is_sel);
+            if (animate_flow) {
+                const phase: f32 = @floatCast(@mod(c.workbench_time * 0.55 + @as(f64, @floatFromInt(ei % 5)) * 0.2, 1.0));
+                try drawPolylineFlowDot(c, screen_pts, d.zoom, ink, phase);
+                c.animateAmbient();
+            }
+            const lbl = edgeLabel(e);
+            if (lbl.len == 0) continue;
+            if (rt.label) |box| {
+                try paintEdgeLabel(c, d, box, lbl, ink, false);
+            } else if (is_sel or connected_hov) {
+                const lw = @min(route.label_max_w, (try c.text.measure(lbl, .{ .px = route.label_px * c.scale }, 0)).width / c.scale + 18);
+                try floating.append(c.temp(), .{ .box = rect(rt.mid.x - lw / 2, rt.mid.y - route.label_h / 2, lw, route.label_h), .text = lbl, .ink = ink });
             }
         }
 
@@ -1983,6 +1969,7 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
         }
 
         for (d.nodes.items) |n| try drawNode(c, s, n);
+        for (floating.items) |f| try paintEdgeLabel(c, d, f.box, f.text, f.ink, true);
         if (d.nodes.items.len == 0) try c.label(v, tr(lang, "No workflow nodes", "暂无工作流节点"), 16, c.palette.text_muted, true);
 
         // Possible-timeout notices of every listed run, not only the selected one.
@@ -2021,7 +2008,6 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
 fn launchCapsule(c: *g.C, cap: Rect, s: *studio.StudioState) !void {
     const d = &s.dag;
     const lang = s.language;
-    const agents = [_][]const u8{ "claude", "codex", "agy", "pi", "dim", "opencode" };
     const names = [_][]const u8{ "Claude", "Codex", "AGY", "Pi", "DimAgent", "OpenCode" };
     try c.border(cap, 9, c.palette.surface, c.palette.border, 1);
     const runner = rect(cap.x + 6, cap.y + 3, @min(89, cap.w * 0.27), 24);
@@ -2029,7 +2015,7 @@ fn launchCapsule(c: *g.C, cap: Rect, s: *studio.StudioState) !void {
         const selected = try g.w.dropdown(c, g.id("dag.lead"), runner, &names, d.lead_agent, &d.lead_menu);
         if (selected.changed) d.lead_agent = selected.index;
     } else {
-        try c.runtimeBrand(agents[d.lead_agent], rect(runner.x + 3, runner.y + 5, 14, 14), null);
+        try c.runtimeBrand(lead_agents[d.lead_agent], rect(runner.x + 3, runner.y + 5, 14, 14), null);
         try c.labelWeight(rect(runner.x + 22, runner.y, runner.w - 22, runner.h), names[d.lead_agent], 12, g.w.numericWeight(560), c.palette.text, false);
     }
     try c.box(rect(runner.right() + 6, cap.y + 8, 1, 14), 0, c.palette.border_subtle);
@@ -2038,7 +2024,7 @@ fn launchCapsule(c: *g.C, cap: Rect, s: *studio.StudioState) !void {
     const typed = try g.w.textInput(c, g.id("dag.goal"), field, &d.goal, .{ .placeholder = tr(lang, "Optional goal…", "输入任务目标（可选）…"), .font = .{ .px = 12 }, .borderless = true, .read_only = d.launch_flow == null });
     const clicked = (try g.w.button(c, g.id("dag.run"), run, .{ .leading = if (d.run_active) .stop else .play, .label = if (d.run_active) tr(lang, "Cancel", "取消") else tr(lang, "Run Flow", "启动编排"), .variant = if (d.run_active) .secondary else .primary, .disabled = d.nodes.items.len == 0 })).clicked;
     if (clicked or (typed.submitted and d.nodes.items.len != 0)) {
-        if (d.run_active) s.emit(.{ .dag_cancel_run = d.run_id }) else if (d.launch_flow) |launch| launch(s.action_context, d.workflow, agents[d.lead_agent], d.goal.text()) else s.emit(.{ .dag_start_run = d.workflow });
+        if (d.run_active) s.emit(.{ .dag_cancel_run = d.run_id }) else if (d.launch_flow) |launch| launch(s.action_context, d.workflow, lead_agents[d.lead_agent], d.goal.text()) else s.emit(.{ .dag_start_run = d.workflow });
     }
 }
 fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
