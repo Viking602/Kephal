@@ -430,7 +430,8 @@ test "providers.detect_magpie syncs the local gateway models into settings" {
     }
     const disk = try tmp.dir.readFileAlloc(io, "settings.json", a, .limited(1 << 20));
     defer a.free(disk);
-    try std.testing.expect(std.mem.indexOf(u8, disk, "\"api\":\"magpie\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk, "\"id\":\"magpie\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk, "\"api\":\"multi\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, disk, "zz-model") != null);
 
     // Same models again: nothing to write.

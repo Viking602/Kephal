@@ -1130,6 +1130,14 @@ pub fn translateAnthropicResponseToResponsesAlloc(a: Allocator, anth_body: []con
 
     const resp_id = if (obj.get("id")) |v| (if (v == .string and v.string.len > 0) v.string else "resp_kephal") else "resp_kephal";
     const model = if (obj.get("model")) |v| (if (v == .string) v.string else "") else "";
+    const stop_reason = if (obj.get("stop_reason")) |v| (if (v == .string) v.string else "") else "";
+    const incomplete_reason: ?[]const u8 = if (std.mem.eql(u8, stop_reason, "max_tokens"))
+        "max_output_tokens"
+    else if (std.mem.eql(u8, stop_reason, "refusal"))
+        "content_filter"
+    else
+        null;
+    const resp_status: []const u8 = if (incomplete_reason != null) "incomplete" else "completed";
     var in_tok: i64 = 0;
     var out_tok: i64 = 0;
     if (obj.get("usage")) |uv| if (uv == .object) {
@@ -1147,7 +1155,14 @@ pub fn translateAnthropicResponseToResponsesAlloc(a: Allocator, anth_body: []con
     try rb.beginObject(a);
     try rb.fieldString(a, &first, "id", resp_id);
     try rb.fieldString(a, &first, "object", "response");
-    try rb.fieldString(a, &first, "status", "completed");
+    try rb.fieldString(a, &first, "status", resp_status);
+    if (incomplete_reason) |ir| {
+        try rb.fieldKey(a, &first, "incomplete_details");
+        var idf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &idf, "reason", ir);
+        try rb.endObject(a);
+    }
     if (model.len > 0) try rb.fieldString(a, &first, "model", model);
 
     var full_text: std.ArrayList(u8) = .empty;
@@ -1157,8 +1172,10 @@ pub fn translateAnthropicResponseToResponsesAlloc(a: Allocator, anth_body: []con
     var of = true;
     var out_idx: usize = 0;
     if (obj.get("content")) |cv| if (cv == .array) {
-        for (cv.array.items) |blk| {
+        for (cv.array.items, 0..) |blk, bi| {
             if (blk != .object) continue;
+            const is_last_blk = bi + 1 == cv.array.items.len;
+            const item_status: []const u8 = if (incomplete_reason != null and is_last_blk) "incomplete" else "completed";
             const btype = if (blk.object.get("type")) |v| (if (v == .string) v.string else "") else "";
             if (std.mem.eql(u8, btype, "text")) {
                 const txt = if (blk.object.get("text")) |v| (if (v == .string) v.string else "") else "";
@@ -1171,7 +1188,7 @@ pub fn translateAnthropicResponseToResponsesAlloc(a: Allocator, anth_body: []con
                 try rb.beginObject(a);
                 try rb.fieldString(a, &mf, "id", item_id);
                 try rb.fieldString(a, &mf, "type", "message");
-                try rb.fieldString(a, &mf, "status", "completed");
+                try rb.fieldString(a, &mf, "status", item_status);
                 try rb.fieldString(a, &mf, "role", "assistant");
                 try rb.fieldKey(a, &mf, "content");
                 try rb.beginArray(a);
@@ -1204,7 +1221,7 @@ pub fn translateAnthropicResponseToResponsesAlloc(a: Allocator, anth_body: []con
                 try rb.beginObject(a);
                 try rb.fieldString(a, &ff, "id", item_id);
                 try rb.fieldString(a, &ff, "type", "function_call");
-                try rb.fieldString(a, &ff, "status", "completed");
+                try rb.fieldString(a, &ff, "status", item_status);
                 try rb.fieldString(a, &ff, "call_id", cid);
                 try rb.fieldString(a, &ff, "name", fname);
                 try rb.fieldString(a, &ff, "arguments", args_str);
@@ -1248,6 +1265,7 @@ const AnthropicToResponsesSse = struct {
     a: Allocator,
     resp_id: std.ArrayList(u8) = .empty,
     model: std.ArrayList(u8) = .empty,
+    stop_reason: std.ArrayList(u8) = .empty,
     input_tokens: i64 = 0,
     output_tokens: i64 = 0,
     created_sent: bool = false,
@@ -1257,8 +1275,23 @@ const AnthropicToResponsesSse = struct {
     fn deinit(self: *AnthropicToResponsesSse) void {
         self.resp_id.deinit(self.a);
         self.model.deinit(self.a);
+        self.stop_reason.deinit(self.a);
         for (self.blocks.items) |*blk| blk.deinit(self.a);
         self.blocks.deinit(self.a);
+    }
+
+    fn incompleteReason(self: *const AnthropicToResponsesSse) ?[]const u8 {
+        if (std.mem.eql(u8, self.stop_reason.items, "max_tokens")) return "max_output_tokens";
+        if (std.mem.eql(u8, self.stop_reason.items, "refusal")) return "content_filter";
+        return null;
+    }
+
+    fn isBlockTruncatedTool(self: *const AnthropicToResponsesSse, blk: *const Block) bool {
+        if (blk.kind != .tool_use or blk.buf.items.len == 0) return false;
+        if (std.json.parseFromSlice(std.json.Value, self.a, blk.buf.items, .{})) |p| {
+            p.deinit();
+            return false;
+        } else |_| return true;
     }
 
     fn effectiveRespId(self: *const AnthropicToResponsesSse) []const u8 {
@@ -1295,7 +1328,7 @@ const AnthropicToResponsesSse = struct {
         return null;
     }
 
-    fn appendCompletedItemJson(self: *AnthropicToResponsesSse, rb: *shared.json_raw.RawBuilder, blk: *const Block) !void {
+    fn appendItemJson(self: *AnthropicToResponsesSse, rb: *shared.json_raw.RawBuilder, blk: *const Block, status_str: []const u8) !void {
         var id_buf: [32]u8 = undefined;
         switch (blk.kind) {
             .text => {
@@ -1304,7 +1337,7 @@ const AnthropicToResponsesSse = struct {
                 try rb.beginObject(self.a);
                 try rb.fieldString(self.a, &mf, "id", item_id);
                 try rb.fieldString(self.a, &mf, "type", "message");
-                try rb.fieldString(self.a, &mf, "status", "completed");
+                try rb.fieldString(self.a, &mf, "status", status_str);
                 try rb.fieldString(self.a, &mf, "role", "assistant");
                 try rb.fieldKey(self.a, &mf, "content");
                 try rb.beginArray(self.a);
@@ -1324,7 +1357,7 @@ const AnthropicToResponsesSse = struct {
                 try rb.beginObject(self.a);
                 try rb.fieldString(self.a, &ff, "id", item_id);
                 try rb.fieldString(self.a, &ff, "type", "function_call");
-                try rb.fieldString(self.a, &ff, "status", "completed");
+                try rb.fieldString(self.a, &ff, "status", status_str);
                 try rb.fieldString(self.a, &ff, "call_id", blk.call_id.items);
                 try rb.fieldString(self.a, &ff, "name", blk.name.items);
                 try rb.fieldString(self.a, &ff, "arguments", args);
@@ -1403,8 +1436,9 @@ const AnthropicToResponsesSse = struct {
         try rb.beginObject(self.a);
         try rb.fieldString(self.a, &f, "type", "response.output_item.done");
         try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+        const close_status: []const u8 = if (self.incompleteReason() != null or self.isBlockTruncatedTool(blk)) "incomplete" else "completed";
         try rb.fieldKey(self.a, &f, "item");
-        try self.appendCompletedItemJson(&rb, blk);
+        try self.appendItemJson(&rb, blk, close_status);
         try rb.endObject(self.a);
         try rb.appendRaw(self.a, "\n\n");
         try out.appendSlice(self.a, rb.bytes());
@@ -1606,6 +1640,12 @@ const AnthropicToResponsesSse = struct {
         }
 
         if (std.mem.eql(u8, typ, "message_delta")) {
+            if (parsed.value.object.get("delta")) |dv| if (dv == .object) {
+                if (dv.object.get("stop_reason")) |sr| if (sr == .string and sr.string.len > 0) {
+                    self.stop_reason.clearRetainingCapacity();
+                    try self.stop_reason.appendSlice(self.a, sr.string);
+                };
+            };
             if (parsed.value.object.get("usage")) |uv| if (uv == .object) {
                 if (uv.object.get("output_tokens")) |v| if (v == .integer) {
                     self.output_tokens = v.integer;
@@ -1627,24 +1667,38 @@ const AnthropicToResponsesSse = struct {
         for (self.blocks.items) |*blk| {
             try self.closeBlock(blk, out);
         }
+        const inc_reason = self.incompleteReason();
+        const event_name: []const u8 = if (inc_reason != null) "response.incomplete" else "response.completed";
+        const resp_status: []const u8 = if (inc_reason != null) "incomplete" else "completed";
         var rb: shared.json_raw.RawBuilder = .{};
         defer rb.deinit(self.a);
-        try rb.appendRaw(self.a, "event: response.completed\ndata: ");
+        try rb.appendRaw(self.a, "event: ");
+        try rb.appendRaw(self.a, event_name);
+        try rb.appendRaw(self.a, "\ndata: ");
         var f = true;
         try rb.beginObject(self.a);
-        try rb.fieldString(self.a, &f, "type", "response.completed");
+        try rb.fieldString(self.a, &f, "type", event_name);
         try rb.fieldKey(self.a, &f, "response");
         var rf = true;
         try rb.beginObject(self.a);
         try rb.fieldString(self.a, &rf, "id", self.effectiveRespId());
         try rb.fieldString(self.a, &rf, "object", "response");
-        try rb.fieldString(self.a, &rf, "status", "completed");
+        try rb.fieldString(self.a, &rf, "status", resp_status);
+        if (inc_reason) |ir| {
+            try rb.fieldKey(self.a, &rf, "incomplete_details");
+            var idf = true;
+            try rb.beginObject(self.a);
+            try rb.fieldString(self.a, &idf, "reason", ir);
+            try rb.endObject(self.a);
+        }
         if (self.model.items.len > 0) try rb.fieldString(self.a, &rf, "model", self.model.items);
         try rb.fieldKey(self.a, &rf, "output");
         try rb.beginArray(self.a);
         for (self.blocks.items, 0..) |*blk, idx| {
             if (idx > 0) try rb.appendByte(self.a, ',');
-            try self.appendCompletedItemJson(&rb, blk);
+            const is_last = idx + 1 == self.blocks.items.len;
+            const item_status: []const u8 = if ((inc_reason != null and is_last) or self.isBlockTruncatedTool(blk)) "incomplete" else "completed";
+            try self.appendItemJson(&rb, blk, item_status);
         }
         try rb.endArray(self.a);
         try rb.fieldKey(self.a, &rf, "usage");
@@ -4177,6 +4231,32 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
     try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.function_call_arguments.done") != null);
     try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "\"call_id\":\"toolu_7\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.completed") != null);
+
+    // 6. Truncated Anthropic replies (`stop_reason: "max_tokens"`) emit `incomplete` status and `response.incomplete`.
+    const trunc_resp =
+        \\{"id":"msg_trunc","type":"message","role":"assistant","stop_reason":"max_tokens","content":[{"type":"text","text":"cut off"}],"usage":{"input_tokens":5,"output_tokens":50}}
+    ;
+    const trunc_out = try translateAnthropicResponseToResponsesAlloc(a, trunc_resp);
+    defer a.free(trunc_out);
+    try std.testing.expect(std.mem.indexOf(u8, trunc_out, "\"status\":\"incomplete\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trunc_out, "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}") != null);
+
+    var a2r_trunc: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r_trunc.deinit();
+    var a2r_trunc_out: std.ArrayList(u8) = .empty;
+    defer a2r_trunc_out.deinit(a);
+    const trunc_sse = [_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t1\",\"model\":\"claude-sonnet-4-6\"}}",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_t\",\"name\":\"shell\",\"input\":{}}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":20}}",
+        "data: {\"type\":\"message_stop\"}",
+    };
+    for (trunc_sse) |ln| try a2r_trunc.feedLine(ln, &a2r_trunc_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "event: response.incomplete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "\"reason\":\"max_output_tokens\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_trunc_out.items, "event: response.completed") == null);
 }
 
 test "provider policy: codexRouteAlloc and claudeRouteAlloc support all protocols and translate tools" {

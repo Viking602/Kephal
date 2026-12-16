@@ -1610,19 +1610,25 @@ fn appendShellSingleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8)
     try out.append(a, '\'');
 }
 
+fn shellBasename(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    if (std.mem.lastIndexOfAny(u8, trimmed, "/\\")) |idx| return trimmed[idx + 1 ..];
+    return trimmed;
+}
+
 fn isNushell(shell_str: []const u8) bool {
-    const base = std.fs.path.basename(shell_str);
+    const base = shellBasename(shell_str);
     return std.ascii.eqlIgnoreCase(base, "nu.exe") or std.ascii.eqlIgnoreCase(base, "nu");
 }
 
 fn isPowerShell(shell_str: []const u8) bool {
-    const base = std.fs.path.basename(shell_str);
+    const base = shellBasename(shell_str);
     return std.ascii.eqlIgnoreCase(base, "pwsh.exe") or std.ascii.eqlIgnoreCase(base, "pwsh") or
         std.ascii.eqlIgnoreCase(base, "powershell.exe") or std.ascii.eqlIgnoreCase(base, "powershell");
 }
 
 fn isPosixShell(shell_str: []const u8) bool {
-    const base = std.fs.path.basename(shell_str);
+    const base = shellBasename(shell_str);
     for ([_][]const u8{ "bash.exe", "bash", "zsh.exe", "zsh", "sh.exe", "sh", "fish.exe", "fish", "dash.exe", "dash", "ash.exe", "ash" }) |name| {
         if (std.ascii.eqlIgnoreCase(base, name)) return true;
     }
