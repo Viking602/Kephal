@@ -472,6 +472,8 @@ pub fn project(d: *D) void {
     d.pane.git.pr_detail = m.pr_detail;
     d.pane.git.check_logs = m.check_logs;
     d.studio.dag.run_history = m.dag_runs;
+    d.studio.dag.runtimes = m.runtimes;
+    d.studio.dag.providers = if (d.store.settings) |v| v.value.settings.model_providers orelse &.{} else &.{};
     d.studio.host_connected = d.store.connected;
     if (store_changed) d.studio.hud.readStore(&d.store);
     d.studio.hud.setClock(d.work.now_unix, d.c.now);
@@ -1736,6 +1738,7 @@ pub fn applyCachedProbe(d: *D, bytes: Str) void {
     d.catalog.runtimes = runtimes;
     d.work.runtimes = runtimes;
     d.modal.data.runtimes = runtimes;
+    d.studio.dag.runtimes = runtimes;
 }
 
 pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
@@ -2601,6 +2604,7 @@ fn consume(d: *D, node: *const Item) !void {
             m.runtimes = runtimes;
             d.work.runtimes = runtimes;
             d.modal.data.runtimes = runtimes;
+            d.studio.dag.runtimes = runtimes;
             if (d.config.persist and runtimes.len > 0) d.bootstrap.updateProbe(d.a, bytes);
             if (m.model_refresh_ticket) |rt| if (node.ticket >= rt) {
                 m.model_refresh_ticket = null;

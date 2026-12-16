@@ -130,7 +130,7 @@ pub const Row = struct {
 };
 
 /// Canonical agents eligible for third-party custom providers: every agent except `agy`.
-pub const custom_provider_agents = [_]Str{ "codex", "claude", "dim", "pi", "opencode" };
+pub const custom_provider_agents = b.p.custom_provider_agents;
 
 /// Agents permitted to reuse shared Codex OAuth sessions (ONLY Codex OAuth may be shared; never `agy`).
 pub const codex_oauth_shared_agents = [_]Str{ "dim", "pi", "opencode" };
@@ -210,13 +210,6 @@ fn appendProviderModelRow(
         .default_service_tier = m.default_service_tier,
         .context = m.context_window,
     });
-}
-
-// Enabled settings can arrive before runtime discovery. Third-party custom providers
-// default to every agent except AGY.
-fn providerAgents(p: b.p.ProviderConfig) []const Str {
-    if (p.agents) |agents| if (agents.len > 0) return agents;
-    return &custom_provider_agents;
 }
 
 pub const Group = struct {
@@ -318,7 +311,7 @@ pub const Catalog = struct {
                 grp.name = b.fallback(p.name, p.id);
                 break :blk grp;
             };
-            const agents = providerAgents(p);
+            const agents = b.p.providerAgents(p);
             for (p.models orelse &.{}) |m| {
                 if (!m.enabled or m.is_group or m.id.len == 0) continue;
                 const qualified = try std.fmt.allocPrint(cat.a, "{s}/{s}", .{ p.id, m.id });
@@ -382,7 +375,7 @@ test "sameDeployment shares only Codex OAuth and third-party custom providers, n
     try t.expect(custom_codex.sameDeployment(custom_claude));
 
     // 4. Default agents for any custom provider API are all 5 non-AGY agents.
-    const agents = providerAgents(.{ .id = "p", .api = "anthropic-messages" });
+    const agents = b.p.providerAgents(.{ .id = "p", .api = "anthropic-messages" });
     try t.expectEqual(@as(usize, 5), agents.len);
     for (agents) |a| try t.expect(!b.same(a, "agy"));
 }

@@ -342,6 +342,17 @@ pub fn canonicalRuntimeId(raw: String) String {
     return "";
 }
 
+/// Canonical agents eligible for third-party custom providers: every agent except `agy`.
+pub const custom_provider_agents = [_]String{ "codex", "claude", "dim", "pi", "opencode" };
+
+/// The runtimes that a custom provider serves. Enabled settings can arrive
+/// before runtime discovery; third-party custom providers default to every
+/// built-in agent except `agy`.
+pub fn providerAgents(provider: ProviderConfig) []const String {
+    if (provider.agents) |agents| if (agents.len > 0) return agents;
+    return &custom_provider_agents;
+}
+
 pub const RuntimeInfo = struct {
     ID: String = "",
     Name: String = "",

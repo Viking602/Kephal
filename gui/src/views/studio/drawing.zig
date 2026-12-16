@@ -116,22 +116,23 @@ pub fn edge(c: *C, a: Point, end: Point, scale: f32, ink: Color) !void {
     }
 }
 
-pub fn orthoEdge(c: *C, pts: []const Point, scale: f32, ink: Color, selected: bool) !void {
+/// Strokes a flattened edge path and puts an arrowhead on its end.
+pub fn polyEdge(c: *C, pts: []const Point, scale: f32, ink: Color, selected: bool) !void {
     if (pts.len < 2) return;
-    const stroke = @max(1.5, (if (selected) @as(f32, 3.4) else 2.5) * scale);
-    for (1..pts.len) |i| {
-        try line(c, pts[i - 1], pts[i], stroke, ink);
-    }
-    const prev = pts[pts.len - 2];
+    const stroke = @max(1.4, (if (selected) @as(f32, 3.0) else 2.1) * scale);
+    for (pts[0 .. pts.len - 1], pts[1..]) |a, b| try line(c, a, b, stroke, ink);
     const end = pts[pts.len - 1];
-    const d = end.sub(prev);
+    // A flattened curve has short last segments. Take the direction over a few pixels.
+    var i = pts.len - 2;
+    while (i > 0 and @abs(end.x - pts[i].x) + @abs(end.y - pts[i].y) < 6 * scale) i -= 1;
+    const d = end.sub(pts[i]);
     const len = @sqrt(d.x * d.x + d.y * d.y);
     if (len < 0.001) return;
     const dx = d.x / len;
     const dy = d.y / len;
-    const tip = Point{ .x = end.x - 4 * scale * dx, .y = end.y - 4 * scale * dy };
+    const tip = Point{ .x = end.x - 5 * scale * dx, .y = end.y - 5 * scale * dy };
     for ([_]f32{ -1, 1 }) |side| {
-        try line(c, tip, .{ .x = tip.x - (8 * dx + side * 4 * dy) * scale, .y = tip.y - (8 * dy - side * 4 * dx) * scale }, stroke, ink);
+        try line(c, tip, .{ .x = tip.x - (7 * dx + side * 3.5 * dy) * scale, .y = tip.y - (7 * dy - side * 3.5 * dx) * scale }, stroke, ink);
     }
 }
 

@@ -1953,9 +1953,36 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     const live_count: usize = s.runs.count();
     const bar = rect(area.x + 12, y, area.w - 22, 24);
     const count_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("In progress", "进行中"), live_count });
+    const toggle_x = try runningOnlyToggle(f, bar.right(), bar.y, bar.w * 0.56);
+    var cnt_x = bar.x + 2;
+    if (live_count > 0) {
+        const dot_col: w.Color = switch (c.palette.preset) {
+            .graphite => b.ui.theme.withAlpha(c.palette.text, 0.75),
+            .nebula => c.palette.primary,
+            .spring_missive, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => c.palette.run_accent,
+        };
+        try c.box(rect(cnt_x, bar.y + 9, 6, 6), 3, dot_col);
+        cnt_x += 12;
+    }
+    try c.labelWeight(
+        rect(cnt_x, bar.y, @max(0, toggle_x - cnt_x - 6), bar.h),
+        count_lbl,
+        11.5,
+        .medium,
+        if (live_count > 0) c.palette.text else b.ui.theme.withAlpha(c.palette.text_subtle, 0.84),
+        false,
+    );
+    y += 28;
+    return y;
+}
+
+/// Borderless "Running only" toggle (h=24, r=7) that ends at `right`. Returns its left edge.
+fn runningOnlyToggle(f: *b.Frame, right: f32, y: f32, max_w: f32) !f32 {
+    const c = f.c;
+    const s = &f.s.side;
     const toggle_lbl = f.s.tr("Running only", "仅看运行中");
-    const tw = @min(bar.w * 0.56, 18 + try b.textWidth(c, toggle_lbl, 11.5, .medium));
-    const toggle_r = rect(bar.right() - tw, bar.y, tw, 24);
+    const tw = @min(max_w, 18 + try b.textWidth(c, toggle_lbl, 11.5, .medium));
+    const toggle_r = rect(right - tw, y, tw, 24);
     const hit = try c.control(b.id("side.running_only"), toggle_r, true);
     if (s.running_only) {
         try c.border(toggle_r, 7, b.ui.theme.withAlpha(c.palette.accent_fill, 0.14), b.ui.theme.withAlpha(c.palette.accent_fill, 0.32), 1);
@@ -1970,26 +1997,7 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
         s.filter_hash = null;
         c.requestFrame();
     }
-    var cnt_x = bar.x + 2;
-    if (live_count > 0) {
-        const dot_col: w.Color = switch (c.palette.preset) {
-            .graphite => b.ui.theme.withAlpha(c.palette.text, 0.75),
-            .nebula => c.palette.primary,
-            .spring_missive, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => c.palette.run_accent,
-        };
-        try c.box(rect(cnt_x, bar.y + 9, 6, 6), 3, dot_col);
-        cnt_x += 12;
-    }
-    try c.labelWeight(
-        rect(cnt_x, bar.y, @max(0, toggle_r.x - cnt_x - 6), bar.h),
-        count_lbl,
-        11.5,
-        .medium,
-        if (live_count > 0) c.palette.text else b.ui.theme.withAlpha(c.palette.text_subtle, 0.84),
-        false,
-    );
-    y += 28;
-    return y;
+    return toggle_r.x;
 }
 
 /// True when the sidebar of the current surface takes no width.
@@ -2442,7 +2450,6 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
             try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.launch_project.ID) } });
         }
         rx -= 30;
-
         // Unified single row: running agents ("进行中 · N") + plain terminal sessions ("终端会话 · M").
         const agent_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("In progress", "进行中"), counts.running_agents });
         const term_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("Terminals", "终端会话"), counts.plain_shells });
