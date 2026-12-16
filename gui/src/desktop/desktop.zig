@@ -111,6 +111,7 @@ pub const Desktop = struct {
     terminal_ensure: bool = false,
     /// A `cli.spawn` has no reply yet. While true, a `cli.status` reply with 0 tabs keeps `work.cli_starting`.
     cli_spawn_in_flight: bool = false,
+    subagent_pane_jobs: []const wb.WorkbenchAction = &.{},
     disconnect_retry_clicked: bool = false,
     toast: [384]u8 = undefined,
     toast_len: usize = 0,
@@ -184,7 +185,8 @@ pub const Desktop = struct {
         errdefer pane.deinit();
         pane.files.split = prefs.value.DiffSplit;
         pane.git.layout = prefs.value.GitLog;
-        pane.tab = @fromBackingInt(@intCast(std.math.clamp(prefs.value.WorkspacePage, 0, 5)));
+        const max_ws_tab: i32 = @intCast(std.enums.values(workspace.WorkspaceTab).len - 1);
+        pane.tab = @fromBackingInt(@intCast(std.math.clamp(prefs.value.WorkspacePage, 0, max_ws_tab)));
         if ((work.surface.usesSessions() or work.drawer_open) and pane.tab == .terminal) pane.tab = .files;
         var st = try studio.StudioState.init(a);
         errdefer st.deinit();
@@ -1250,6 +1252,13 @@ pub const Desktop = struct {
     pub fn terminalVisible(d: *const Desktop) bool {
         return d.activeCliPtyBlock() != null or (d.work.workspace_open and d.pane.tab == .terminal);
     }
+    pub fn subagentPanelOpen(d: *const Desktop) bool {
+        return d.work.workspace_open and d.pane.tab == .subagents and !d.pane.launcher_open;
+    }
+    fn paintSubagentsInWorkspace(ctx: ?*anyopaque, c: *w.UiContext, bounds: w.Rect) anyerror!void {
+        const d: *Desktop = @ptrCast(@alignCast(ctx orelse return));
+        d.subagent_pane_jobs = try wb.paintSubagentPanel(c, &d.work, &d.store, bounds);
+    }
     // All terminal surfaces share one session, stream and native input region.
     fn releaseWorkspaceTerminal(d: *Desktop) bool {
         if (d.pane.tab == .terminal) {
@@ -1675,6 +1684,12 @@ pub const Desktop = struct {
         d.work.wallpaper_visible = d.wallpaper != 0 or std.mem.startsWith(u8, d.prefs.value.Wallpaper, "preset:");
         d.work.settings_open = d.modal.open;
         d.work.palette_open = d.modal.palette.open;
+        d.work.subagent_drawer.open = d.subagentPanelOpen();
+        const sa_stats = wb.subagentStats(&d.store);
+        d.pane.subagent_count = sa_stats.count;
+        d.pane.subagent_running = sa_stats.running;
+        d.pane.paint_subagents = paintSubagentsInWorkspace;
+        d.subagent_pane_jobs = &.{};
         c.wallpaper_visible = d.work.wallpaper_visible;
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
         if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
@@ -1790,6 +1805,9 @@ pub const Desktop = struct {
             }) else wnd.setCursor(.arrow);
         }
         for (work_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);
+        const subagent_jobs = d.subagent_pane_jobs;
+        d.subagent_pane_jobs = &.{};
+        for (subagent_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);
         data.syncSubagentTimeline(d) catch |err| d.notice(@errorName(err));
         for ([_][]const settings.SettingsAction{ modal_jobs, palette_jobs, picker_jobs }) |jobs| for (jobs) |job| actions.settingsAction(d, job) catch |err| d.noticeError(err);
         if (d.disconnect_retry_clicked) {

@@ -496,15 +496,35 @@ pub fn hasRunningChild(f: *const b.Frame, run: b.p.Run, entries: []const b.p.Ent
 
 pub const isAgentControl = b.p.Entry.isAgentControl;
 
-pub fn countForThread(f: *const b.Frame) usize {
-    var count = f.store.timeline_agent_count;
-    const tid = f.store.active_thread;
-    if (tid.len > 0) {
-        for (f.snap.Tasks orelse &.{}) |task| {
-            if (b.same(task.SourceThreadID, tid) or b.same(task.TargetThreadID, tid) or b.same(task.WorkerThreadID, tid)) count += 1;
+pub const Stats = struct {
+    count: usize = 0,
+    running: bool = false,
+};
+
+pub fn statsForStore(store: *const b.Store) Stats {
+    const snap: b.p.Snapshot = if (store.snapshot) |sn| sn.value else .{};
+    const tid = store.active_thread;
+    var count = store.timeline_agent_count;
+    var running = false;
+    for (store.timeline) |e| {
+        if (e.EndedAt.len == 0 and isSubagentEntry(e) and !isAgentControl(e) and statusOf(e.Status, true) == .running) {
+            running = true;
+            break;
         }
     }
-    return count;
+    if (tid.len > 0) {
+        for (snap.Tasks orelse &.{}) |task| {
+            if (!taskInThread(task, tid)) continue;
+            if (task.WorkerThreadID.len > 0 and b.same(task.WorkerThreadID, tid)) continue;
+            count += 1;
+            if (activeTask(task)) running = true;
+        }
+    }
+    return .{ .count = count, .running = running };
+}
+
+pub fn countForThread(f: *const b.Frame) usize {
+    return statsForStore(f.store).count;
 }
 
 fn jumpToEntry(f: *b.Frame, entry_index: usize) void {
@@ -826,6 +846,27 @@ fn paintFollowupComposer(f: *b.Frame, box: b.R, child: b.p.Thread, active_run: ?
     }
 }
 
+/// Paints the ChatGPT-style subagent conversation panel directly inside the Right
+/// Workspace Pane (no floating overlay, no duplicate outer glass frame or close button).
+pub fn paintPanel(f: *b.Frame, panel: b.R) !void {
+    const c = f.c;
+    const d = &f.s.subagent_drawer;
+    d.setWantedChildThread("");
+    if (panel.isEmpty()) return;
+
+    const prev_clip = c.layer.clip;
+    const prev_wheel = c.layer.wheel;
+    c.layer.clip = prev_clip.intersect(panel);
+    defer {
+        c.layer.clip = prev_clip;
+        c.layer.wheel = prev_wheel;
+    }
+    try c.scene.pushClip(c.pixels(panel), 0);
+    defer c.scene.popClip() catch unreachable;
+
+    try paintPanelBody(f, panel, false);
+}
+
 pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     const c = f.c;
     const d = &f.s.subagent_drawer;
@@ -883,27 +924,49 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     try c.scene.pushClip(c.pixels(panel.inset(.all(1))), if (layout.bottom) 0 else 13 * c.scale);
     defer c.scene.popClip() catch unreachable;
 
+    try paintPanelBody(f, panel, true);
+}
+
+fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
+    const c = f.c;
+    const d = &f.s.subagent_drawer;
+    const p = c.palette;
     const items = try collectItems(f, c.temp());
     const active_idx = selectActiveIndex(items, d);
+
+    if (active_idx == null and !show_close) {
+        _ = try b.w.emptyState(
+            c,
+            panel,
+            .sparkles,
+            f.s.tr("No subagents yet", "当前会话暂无子智能体"),
+            f.s.tr("Delegated subagent conversations, thinking, and tool calls appear here.", "委派的子智能体对话、思考过程与工具调用将显示在此处。"),
+            "",
+        );
+        return;
+    }
 
     // ── Header Bar (52px) ────────────────────────────────────────────────────
     const hdr_h: f32 = 52;
     const head = rect(panel.x + 14, panel.y, @max(0, panel.w - 28), hdr_h);
     var actions_left = head.right();
 
-    // Close button
-    const close_r = rect(actions_left - 26, head.y + (hdr_h - 26) / 2, 26, 26);
-    if ((try b.w.iconButton(c, b.id("subagent.drawer.close"), close_r, .x, .{ .tooltip = f.s.tr("Close", "关闭") })).clicked) {
-        d.open = false;
-        c.requestFrame();
+    // Close button (standalone drawer mode only; right workspace pane provides its own tab/pane chrome).
+    if (show_close) {
+        const close_r = rect(actions_left - 26, head.y + (hdr_h - 26) / 2, 26, 26);
+        if ((try b.w.iconButton(c, b.id("subagent.drawer.close"), close_r, .x, .{ .tooltip = f.s.tr("Close", "关闭") })).clicked) {
+            d.open = false;
+            try f.emit(.{ .set_subagents_pane = false });
+            c.requestFrame();
+        }
+        actions_left = close_r.x - 4;
     }
-    actions_left = close_r.x - 4;
 
     if (active_idx) |ai| {
         const active = items[ai];
         const child_th = childThread(f, active.data.thread_id);
         const child_run = if (child_th) |th| activeChildRun(f, th.ID) else null;
-        if (d.open) {
+        if (d.open or !show_close) {
             if (child_th) |th| d.setWantedChildThread(th.ID);
         }
 
@@ -915,6 +978,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
             })).clicked) {
                 try f.emit(.{ .select_thread = .{ .project = th.ProjectID, .thread = th.ID } });
                 d.open = false;
+                try f.emit(.{ .set_subagents_pane = false });
                 c.requestFrame();
             }
             actions_left = open_r.x - 4;

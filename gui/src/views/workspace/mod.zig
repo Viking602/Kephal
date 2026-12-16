@@ -18,7 +18,7 @@ pub const terminal_view = @import("terminal_view.zig");
 pub const browser_view = @import("browser_view.zig");
 const Editor = @import("core").editor_core.EditorCore;
 
-pub const WorkspaceTab = enum { files, changes, git_log, github, terminal, browser, runs, handoffs };
+pub const WorkspaceTab = enum { files, changes, git_log, github, terminal, browser, runs, handoffs, subagents };
 
 pub const FileLineTarget = struct { path: []const u8, line: i64 };
 
@@ -319,6 +319,9 @@ pub const WorkspaceState = struct {
     runs_content_h: f32 = 0,
     handoffs_scroll: f32 = 0,
     handoffs_content_h: f32 = 0,
+    subagent_count: usize = 0,
+    subagent_running: bool = false,
+    paint_subagents: ?*const fn (?*anyopaque, *w.UiContext, w.Rect) anyerror!void = null,
 
     pub fn init(a: std.mem.Allocator) !WorkspaceState {
         var files = try files_diff.State.init(a);
@@ -379,13 +382,14 @@ const PageMotion = struct {
 
     fn apply(m: *PageMotion, c: *w.UiContext, s: *WorkspaceState, first: usize, clips: usize) void {
         const page = activePanel(s);
-        const rank: u8 = if (s.launcher_open) 7 else switch (page.tab) {
+        const rank: u8 = if (s.launcher_open) 10 else switch (page.tab) {
             .files => 0,
             .changes => 1,
             .runs => 2,
             .handoffs => 3,
-            .browser => 4,
-            .github => if (page.issues) @as(u8, 6) else 5,
+            .subagents => 4,
+            .browser => 5,
+            .github => if (page.issues) @as(u8, 7) else 6,
             .terminal => 8,
             .git_log => 9,
         };
@@ -417,6 +421,7 @@ const entries = [_]Entry{
     .{ .key = .{ .tab = .browser }, .short = "Browser", .zh_short = "浏览器", .en = "Browser", .zh = "浏览器", .desc = "Preview local dev servers and web pages", .zh_desc = "预览本地开发服务和网页", .icon = .globe },
     .{ .key = .{ .tab = .runs }, .short = "Runs", .zh_short = "运行", .en = "Background runs", .zh = "后台运行", .desc = "Inspect agent turns and verification checks", .zh_desc = "查看智能体回合与验证检查", .icon = .activity },
     .{ .key = .{ .tab = .handoffs }, .short = "Handoffs", .zh_short = "移交", .en = "Handoffs", .zh = "任务移交", .desc = "Inspect delegated tasks and handoffs", .zh_desc = "查看委派的任务与移交", .icon = .git_fork },
+    .{ .key = .{ .tab = .subagents }, .short = "Subagents", .zh_short = "子智能体", .en = "Subagents", .zh = "子智能体", .desc = "Inspect and chat with delegated subagents", .zh_desc = "查看并与委派的子智能体对话", .icon = .sparkles },
     .{ .key = .{ .tab = .terminal }, .short = "Terminal", .zh_short = "终端", .en = "Terminal", .zh = "终端", .desc = "Open integrated session terminal in right panel", .zh_desc = "打开内置会话终端", .icon = .terminal },
     .{ .key = .{ .tab = .git_log }, .short = "Git log", .zh_short = "Git 记录", .en = "Git log", .zh = "Git 记录", .desc = "Inspect branches and commit history", .zh_desc = "查看分支与提交历史", .icon = .git_branch },
 };
@@ -454,6 +459,7 @@ const DockIndicator = struct {
         const n = switch (key.tab) {
             .changes => if (s.files.changes.len > 0) s.files.changes.len else s.files.diff.counts.len,
             .handoffs => s.tasks.len,
+            .subagents => s.subagent_count,
             .github => if (key.issues) s.git.issues.len else if (launcher) s.git.pull_requests.len else 0,
             else => 0,
         };
@@ -462,6 +468,7 @@ const DockIndicator = struct {
             const size = try c.text.measure(text, .{ .px = 10.5 * c.scale, .mono = true, .weight = if (launcher) .medium else .regular }, 0);
             return .{ .text = text, .width = size.width / c.scale + if (launcher) @as(f32, 11) else 0 };
         }
+        if (key.tab == .subagents and s.subagent_running) return .{ .dot = c.palette.run_accent, .width = 5 };
         if (!launcher and key.tab == .terminal and s.terminal.terminal != null and !s.terminal.exited) return .{ .dot = c.palette.success, .width = 5 };
         if (!launcher and key.tab == .github and !key.issues) {
             const status = blk: {
@@ -525,7 +532,8 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
             'B' => 4,
             'R' => 5,
             'H' => 6,
-            'T' => 7,
+            'S' => 7,
+            'T' => 8,
             else => continue,
         };
         selectPanel(c, s, entries[index].key);
@@ -556,10 +564,10 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
         } else false;
         const tail = row.right() - 12;
         try c.icon(.chevron_right, w.rect(tail - 12.5, row.y + 20.75, 12.5, 12.5), c.palette.text_subtle);
-        if (i < 8) {
+        if (i < 9) {
             const hint = w.rect(tail - 47.5, row.y + 16, 22, 22);
             try c.border(hint, 6, ui.theme.withAlpha(c.palette.surface, 0.55), ui.theme.withAlpha(ui.glass.liquidGlassBorder(c.palette), 0.75), 1);
-            try c.labelStyled(hint, "FDPIBRHT"[i..][0..1], .{ .px = 10.5, .weight = .medium, .mono = true, .align_x = .center, .color = c.palette.text_muted });
+            try c.labelStyled(hint, "FDPIBRHST"[i..][0..1], .{ .px = 10.5, .weight = .medium, .mono = true, .align_x = .center, .color = c.palette.text_muted });
         }
         try c.icon(entry.icon, w.rect(x + 15, row.y + 19, 16, 16), if (hit.hovered) c.palette.accent else if (open) c.palette.text else c.palette.icon_muted);
         const title = tr(s.language, entry.en, entry.zh);
@@ -583,7 +591,7 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
 }
 
 fn dockTabId(key: DockKey) u64 {
-    return if (key.browser_id != 0) browser_view.tabId(key.browser_id) else w.childId(tabs_id, if (key.issues) 8 else @as(usize, @backingInt(key.tab)));
+    return if (key.browser_id != 0) browser_view.tabId(key.browser_id) else w.childId(tabs_id, if (key.issues) 16 else @as(usize, @backingInt(key.tab)));
 }
 fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
     const selected = activePanel(s);
@@ -677,7 +685,12 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
             if (elapsed >= 0.5) try w.tooltip(c, tile, layout.label) else c.scheduleWake(0.5 - elapsed);
         }
         const icon = w.rect(tile.x + 7, tile.y + 7.75, 12.5, 12.5);
-        if (browser) |record| try browser_view.paintFavicon(c, &s.browser, record, icon) else try c.icon(layout.entry.icon, icon, if (active) c.palette.accent else c.palette.icon_muted);
+        if (browser) |record|
+            try browser_view.paintFavicon(c, &s.browser, record, icon)
+        else if (key.tab == .subagents and s.subagent_running)
+            try ui.kubai_motion.paintIcon(c, .kephal_spin, w.rect(tile.x + 5.5, tile.y + 6.25, 15.5, 15.5), c.workbench_time, ui.kubai_motion.resolveKephalSpinColors(c.palette), 1.0, !c.paused())
+        else
+            try c.icon(layout.entry.icon, icon, if (active) c.palette.accent else c.palette.icon_muted);
         const pin_w: f32 = if (browser != null and browser.?.pinned) 16 else 0;
         if (pin_w != 0) try c.icon(.pin, w.rect(icon.right() + 6, tile.y + 9, 10, 10), c.palette.icon_muted);
         const title_x = icon.right() + 6 + pin_w;
@@ -886,6 +899,59 @@ test "run clocks normalize offsets across midnight before applying the local tim
     var a: [5]u8 = undefined;
     var b: [5]u8 = undefined;
     try std.testing.expectEqualStrings(runClock("2026-12-09T23:45:35Z", &a), runClock("2026-12-10T05:15:35.501+05:30", &b));
+}
+
+test "subagents panel tab has unique dock ID, appears in Add Panel launcher, and invokes host renderer" {
+    const t = std.testing;
+    // Ensure .subagents tab ID never collides with Issues or any other dock tab.
+    try t.expect(dockTabId(.{ .tab = .subagents }) != dockTabId(.{ .tab = .github, .issues = true }));
+    for (entries) |entry| {
+        if (entry.key.tab != .subagents) {
+            try t.expect(dockTabId(.{ .tab = .subagents }) != dockTabId(entry.key));
+        }
+    }
+
+    const Hook = struct {
+        called: bool = false,
+        got_rect: w.Rect = .{},
+        fn paintSub(ctx: ?*anyopaque, _: *w.UiContext, r: w.Rect) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.called = true;
+            self.got_rect = r;
+        }
+    };
+    const View = struct {
+        state: *WorkspaceState,
+        fn draw(c: *w.UiContext, area: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try paint(c, area, self.state);
+        }
+    };
+
+    var ws = try WorkspaceState.init(t.allocator);
+    defer ws.deinit();
+    var hook: Hook = .{};
+    ws.sink.context = &hook;
+    ws.paint_subagents = Hook.paintSub;
+    ws.subagent_count = 2;
+    ws.subagent_running = true;
+    ws.launcher_open = true;
+
+    const tester = try ui.tester.Tester.init(t.allocator, 460, 700, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var v: View = .{ .state = &ws };
+    tester.setView(View.draw, &v);
+    try tester.frame();
+
+    // Pressing 'S' in Add Panel launcher switches directly to .subagents and invokes paint_subagents.
+    try tester.keyDown(@fromBackingInt('S'), .{});
+    try tester.frame();
+    try t.expectEqual(WorkspaceTab.subagents, ws.tab);
+    try t.expect(!ws.launcher_open);
+    try tester.frame();
+    try t.expect(hook.called);
+    try t.expect(hook.got_rect.w > 300 and hook.got_rect.h > 500);
 }
 
 fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
@@ -1278,6 +1344,11 @@ fn paintWorkspace(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState, on_gl
         .browser => try browser_view.paint(c, pane, &state.browser, state.sink),
         .runs => try paintRunsPanel(c, pane, state),
         .handoffs => try paintHandoffsPanel(c, pane, state),
+        .subagents => if (state.paint_subagents) |paint_fn| {
+            try paint_fn(state.sink.context, c, pane);
+        } else {
+            _ = try w.emptyState(c, pane, .sparkles, tr(state.language, "No subagents yet", "当前会话暂无子智能体"), tr(state.language, "Delegated subagent conversations appear here.", "委派的子智能体对话将显示在此处。"), "");
+        },
     }
 }
 

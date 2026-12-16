@@ -1856,6 +1856,7 @@ fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary, run_id:
     const hit = try c.control(key, pill, true);
     if (hit.clicked) {
         agents.toggleForRun(f, run_id);
+        try f.emit(.{ .set_subagents_pane = f.s.subagent_drawer.open });
         c.requestFrame();
     }
     const active = f.s.subagent_drawer.open;
@@ -2677,8 +2678,10 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             if (v.clicked) {
                 if (side_active) {
                     f.s.subagent_drawer.open = false;
+                    try f.emit(.{ .set_subagents_pane = false });
                 } else {
                     agents.focusItem(f, side_key);
+                    try f.emit(.{ .set_subagents_pane = true });
                 }
                 c.requestFrame();
             }
@@ -5445,7 +5448,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     const s = &f.s.timeline;
     const compose = &f.s.compose;
     const composer_has_escape = compose.picker_open or compose.effort_open or compose.perm_open or compose.tier_open or compose.orch_open or compose.worktree_open or (f.c.layout.focused == b.id("composer.editor") and (compose.draft().editor.composition() != null or (compose.trigger_key != null and compose.hidden_trigger != compose.trigger_key)));
-    if (f.run != null and !s.dock_expanded and !s.queue_edit.isActive() and !s.queue_drag.active and !f.s.subagent_drawer.open and f.c.layout.focus_trap == null and !composer_has_escape and !f.s.lightbox.open and !f.s.quota_open and !f.s.side.menu and !f.s.chrome.branch_open and f.c.layout.focused != b.id("side.search")) {
+    if (f.run != null and !s.dock_expanded and !s.queue_edit.isActive() and !s.queue_drag.active and f.c.layout.focus_trap == null and !composer_has_escape and !f.s.lightbox.open and !f.s.quota_open and !f.s.side.menu and !f.s.chrome.branch_open and f.c.layout.focused != b.id("side.search") and f.c.layout.focused != b.id("subagent.side.input")) {
         for (f.c.events.items) |event| {
             if (event.input == .key and event.input.key.code == .escape) {
                 try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });

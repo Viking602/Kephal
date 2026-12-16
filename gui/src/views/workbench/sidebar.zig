@@ -1855,7 +1855,9 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
             4 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .dag }),
             5 => try f.emit(.toggle_workspace_pane),
             else => {
-                s.subagent_drawer.open = !s.subagent_drawer.open;
+                const next = !s.subagent_drawer.open;
+                s.subagent_drawer.open = next;
+                try f.emit(.{ .set_subagents_pane = next });
                 c.requestFrame();
             },
         };
@@ -2557,7 +2559,9 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
             0 => try f.emit(.open_command_palette),
             1 => try f.emit(.toggle_workspace_pane),
             else => {
-                f.s.subagent_drawer.open = !f.s.subagent_drawer.open;
+                const next = !f.s.subagent_drawer.open;
+                f.s.subagent_drawer.open = next;
+                try f.emit(.{ .set_subagents_pane = next });
                 c.requestFrame();
             },
         };

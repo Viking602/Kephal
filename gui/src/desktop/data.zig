@@ -822,7 +822,7 @@ fn clearSubagentTimeline(d: *D) void {
 pub fn syncSubagentTimeline(d: *D) !void {
     const m = &d.catalog;
     const wanted = d.work.subagent_drawer.wantedChildThread();
-    if (!d.work.subagent_drawer.open or wanted.len == 0 or same(wanted, d.store.active_thread)) {
+    if (!d.subagentPanelOpen() or wanted.len == 0 or same(wanted, d.store.active_thread)) {
         if (m.subagent_timeline_thread.len > 0 or d.work.subagent_drawer.child_thread_id.len > 0) {
             clearSubagentTimeline(d);
         }
@@ -1035,7 +1035,7 @@ pub fn loadPane(d: *D) !void {
                 try gitHubList(d, git.hub_tab);
         },
         .terminal => {},
-        .runs, .handoffs => {},
+        .runs, .handoffs, .subagents => {},
         .browser => {
             try d.rpc("browser.ensure", .{});
             try browserStatus(d);
@@ -2078,7 +2078,7 @@ fn consume(d: *D, node: *const Item) !void {
                 if (finished) d.catalog.branches_dirty = true;
                 workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "FileDeleted") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
-                if (d.work.subagent_drawer.open and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
+                if (d.subagentPanelOpen() and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
                     d.catalog.subagent_timeline_dirty = true;
                 }
                 if (same(ev.kind, "RuntimeInstallFinished")) {

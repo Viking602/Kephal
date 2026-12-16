@@ -500,6 +500,17 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.changed();
         },
         .toggle_workspace_pane => try d.togglePane(),
+        .set_subagents_pane => |want_open| {
+            if (want_open) {
+                d.pane.tab = .subagents;
+                d.pane.launcher_open = false;
+                pref.WorkspacePage = @backingInt(d.pane.tab);
+                if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
+            } else if (d.work.workspace_open and d.pane.tab == .subagents) {
+                try d.togglePane();
+            }
+            d.changed();
+        },
         .switch_studio_mode => |v| try d.switchMode(v),
         .refresh_quotas => |force| try d.rpc("providers.quotas", p.ProviderQuotasParams{ .force = force }),
         .set_context_window => |v| {

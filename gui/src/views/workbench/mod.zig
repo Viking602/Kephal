@@ -130,6 +130,7 @@ pub const WorkbenchAction = union(enum) {
     toggle_theme_dark: Point,
     switch_theme_preset: ui.theme.Preset,
     toggle_workspace_pane,
+    set_subagents_pane: bool,
     toggle_drawer,
     set_surface: Surface,
     cli_spawn: struct { agent: []const u8, prompt: []const u8, project_id: []const u8 },
@@ -728,6 +729,23 @@ pub fn paintChecked(c: *C, s: *WorkbenchState, store: *const Store, viewport: R)
     return paintOnBackdrop(c, s, store, viewport);
 }
 
+pub fn subagentStats(store: *const Store) subagent_card.Stats {
+    return subagent_card.statsForStore(store);
+}
+
+/// Paints the ChatGPT-style subagent conversation panel inside the Right Workspace Pane.
+pub fn paintSubagentPanel(c: *C, s: *WorkbenchState, store: *const Store, bounds: R) ![]const WorkbenchAction {
+    if (bounds.isEmpty()) return &.{};
+    c.is_zh = s.language != .en;
+    var f = Frame{ .c = c, .s = s, .store = store, .snap = if (store.snapshot) |snap| snap.value else .{} };
+    const caller = c.user_data;
+    c.user_data = &f;
+    defer c.user_data = caller;
+    try sidebar.prepare(&f);
+    try subagent_card.paintPanel(&f, bounds);
+    return f.actions.items;
+}
+
 /// Desktop has already composed the window backdrop and optional wallpaper.
 pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport: R) ![]const WorkbenchAction {
     s.cli_terminal_rect = .{};
@@ -904,26 +922,20 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             s.compose.resetTransition();
             try chat.paintOpenProject(&f, pane);
         } else if (s.mode == .chat and !pane.isEmpty()) {
-            const island = pane;
-            pane = try subagent_card.conversationRect(&f, island);
-            s.content_rect = pane;
-            if (!pane.isEmpty()) {
-                const rest_dock = composer.restBounds(&f, pane);
-                const dock = composer.animatedBounds(&f, pane, rest_dock);
-                s.compose.dock_rect = dock;
-                const anchor = try chat.prepare(&f);
-                const plan = try chat.activePlan(&f);
-                const top_guard: f32 = if (plan != null) 42 else 14;
-                const avail_ask = @max(@as(f32, 0), (rest_dock.y - 8) - (pane.y + top_guard));
-                const max_ask_h = @min(avail_ask, @max(@as(f32, 220), pane.h * 0.62));
-                const ask_h = try chat.askDockHeight(&f, rest_dock.w, max_ask_h);
-                const bottom_inset = (pane.bottom() - rest_dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
-                try chat.paint(&f, pane, bottom_inset, plan != null, anchor);
-                if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
-                try composer.paint(&f, dock);
-                if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
-            }
-            try subagent_card.paintDrawer(&f, island);
+            const rest_dock = composer.restBounds(&f, pane);
+            const dock = composer.animatedBounds(&f, pane, rest_dock);
+            s.compose.dock_rect = dock;
+            const anchor = try chat.prepare(&f);
+            const plan = try chat.activePlan(&f);
+            const top_guard: f32 = if (plan != null) 42 else 14;
+            const avail_ask = @max(@as(f32, 0), (rest_dock.y - 8) - (pane.y + top_guard));
+            const max_ask_h = @min(avail_ask, @max(@as(f32, 220), pane.h * 0.62));
+            const ask_h = try chat.askDockHeight(&f, rest_dock.w, max_ask_h);
+            const bottom_inset = (pane.bottom() - rest_dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
+            try chat.paint(&f, pane, bottom_inset, plan != null, anchor);
+            if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
+            try composer.paint(&f, dock);
+            if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
             try chat_annotations.paintSelectionPill(&f);
             try chat_annotations.paintContextMenu(&f);
         } else {
