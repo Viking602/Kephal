@@ -159,21 +159,21 @@ fn compact(c: *g.C, n: i64) ![]const u8 {
 fn countdown(c: *g.C, lang: studio.Language, reset: i64, now: i64) ![]const u8 {
     if (reset <= 0 or now <= 0) return tr(lang, "Reset unavailable", "重置时间未知");
     if (reset <= now) return tr(lang, "Reset due", "即将重置");
-    const minutes = @divFloor((reset - now) +| 59, 60);
+    const minutes: u64 = @intCast(@divFloor((reset - now) +| 59, 60));
     if (minutes >= 1440) {
-        const d = @divFloor(minutes, 1440);
-        const h = @mod(@divFloor(minutes, 60), 24);
+        const d = minutes / 1440;
+        const h = (minutes / 60) % 24;
         return if (lang == .zh_CN)
-            std.fmt.allocPrint(c.temp(), "{d}天{d}小时后重置", .{ d, h })
+            std.fmt.allocPrint(c.temp(), "{d}天{d:0>2}小时后重置", .{ d, h })
         else
-            std.fmt.allocPrint(c.temp(), "Resets in {d}d {d}h", .{ d, h });
+            std.fmt.allocPrint(c.temp(), "Resets in {d}d {d:0>2}h", .{ d, h });
     }
-    const h = @divFloor(minutes, 60);
-    const m = @mod(minutes, 60);
+    const h = minutes / 60;
+    const m = minutes % 60;
     return if (lang == .zh_CN)
-        std.fmt.allocPrint(c.temp(), "{d}小时{d}分后重置", .{ h, m })
+        std.fmt.allocPrint(c.temp(), "{d}小时{d:0>2}分后重置", .{ h, m })
     else
-        std.fmt.allocPrint(c.temp(), "Resets in {d}h {d}m", .{ h, m });
+        std.fmt.allocPrint(c.temp(), "Resets in {d}h {d:0>2}m", .{ h, m });
 }
 
 fn providerBucketSlice(provider: *const Provider, single_buf: *[1]p.QuotaBucket) []const p.QuotaBucket {

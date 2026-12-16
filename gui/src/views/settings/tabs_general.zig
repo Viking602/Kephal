@@ -762,18 +762,16 @@ fn formatQuotaReset(f: *m.Frame, s: *const m.SettingsState, resets_at: i64) !m.S
     const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
     const diff = stamp - now;
     if (diff <= 60) return s.local("Resets soon", "即将重置");
-    const mins = @divTrunc(diff, 60);
+    const mins: u64 = @intCast(@divTrunc(diff, 60));
     if (mins < 60) return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), mins, s.local("m", " 分钟后重置") });
-    const hours = @divTrunc(mins, 60);
-    const rem_mins = @mod(mins, 60);
+    const hours = mins / 60;
+    const rem_mins = mins % 60;
     if (hours < 24) {
-        if (rem_mins > 0) return f.fmt("{s} {d}{s} {d}{s}", .{ s.local("Resets in", "约"), hours, s.local("h", " 小时"), rem_mins, s.local("m", " 分钟后重置") });
-        return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), hours, s.local("h", " 小时后重置") });
+        return f.fmt("{s} {d}{s} {d:0>2}{s}", .{ s.local("Resets in", "约"), hours, s.local("h", " 小时"), rem_mins, s.local("m", " 分钟后重置") });
     }
-    const days = @divTrunc(hours, 24);
-    const rem_hours = @mod(hours, 24);
-    if (rem_hours > 0) return f.fmt("{s} {d}{s} {d}{s}", .{ s.local("Resets in", "约"), days, s.local("d", " 天"), rem_hours, s.local("h", " 小时后重置") });
-    return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), days, s.local("d", " 天后重置") });
+    const days = hours / 24;
+    const rem_hours = hours % 24;
+    return f.fmt("{s} {d}{s} {d:0>2}{s}", .{ s.local("Resets in", "约"), days, s.local("d", " 天"), rem_hours, s.local("h", " 小时后重置") });
 }
 
 fn localizedSpeedLabel(s: *const m.SettingsState, tier_id: m.Str, raw_name: m.Str) m.Str {

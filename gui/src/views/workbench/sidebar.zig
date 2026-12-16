@@ -352,13 +352,18 @@ fn elapsedLabel(f: *const b.Frame, run: b.p.Run) ![]const u8 {
     const en = f.s.language == .en;
     if (secs < 60) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}s", .{secs}) else std.fmt.allocPrint(f.c.temp(), "{d} 秒", .{secs});
     const hours = secs / 3600;
-    const mins = secs / 60 % 60;
+    const mins = (secs / 60) % 60;
+    const rem_secs = secs % 60;
     if (hours > 0) {
-        if (mins == 0) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}h", .{hours}) else std.fmt.allocPrint(f.c.temp(), "{d} 小时", .{hours});
-        return if (en) std.fmt.allocPrint(f.c.temp(), "{d}h {d}m", .{ hours, mins }) else std.fmt.allocPrint(f.c.temp(), "{d} 小时 {d} 分", .{ hours, mins });
+        return if (en)
+            std.fmt.allocPrint(f.c.temp(), "{d}h {d:0>2}m {d:0>2}s", .{ hours, mins, rem_secs })
+        else
+            std.fmt.allocPrint(f.c.temp(), "{d} 小时 {d:0>2} 分 {d:0>2} 秒", .{ hours, mins, rem_secs });
     }
-    if (secs % 60 == 0) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}m", .{mins}) else std.fmt.allocPrint(f.c.temp(), "{d} 分", .{mins});
-    return if (en) std.fmt.allocPrint(f.c.temp(), "{d}m {d}s", .{ mins, secs % 60 }) else std.fmt.allocPrint(f.c.temp(), "{d} 分 {d} 秒", .{ mins, secs % 60 });
+    return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}m {d:0>2}s", .{ mins, rem_secs })
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d} 分 {d:0>2} 秒", .{ mins, rem_secs });
 }
 
 fn sidebarSectionDividerColor(p: b.ui.theme.Palette) w.Color {
@@ -2596,7 +2601,16 @@ test "sidebar activity phases gate wakes and report live duration" {
     try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
     try std.testing.expect(b.isAnimatingRun(&f, run));
     state.now_unix = 185;
-    try std.testing.expectEqualStrings("2m 5s", try elapsedLabel(&f, run));
+    try std.testing.expectEqualStrings("2m 05s", try elapsedLabel(&f, run));
+    state.now_unix = 660;
+    try std.testing.expectEqualStrings("10m 00s", try elapsedLabel(&f, run));
+    state.now_unix = 3660;
+    try std.testing.expectEqualStrings("1h 00m 00s", try elapsedLabel(&f, run));
+    state.language = .zh_CN;
+    try std.testing.expectEqualStrings("1 小时 00 分 00 秒", try elapsedLabel(&f, run));
+    state.now_unix = 660;
+    try std.testing.expectEqualStrings("10 分 00 秒", try elapsedLabel(&f, run));
+    state.language = .en;
     try paintMiniArcSpinner(&f, 50, 50, 6);
     try std.testing.expect(c.needsFrame());
     try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);

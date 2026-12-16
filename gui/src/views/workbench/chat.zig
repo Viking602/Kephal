@@ -2108,7 +2108,26 @@ fn workTimeLabel(f: *b.Frame, seconds: i64, live: bool) ![]const u8 {
 }
 
 fn timeLabel(f: *b.Frame, seconds: i64, en: []const u8, zh: []const u8) ![]const u8 {
-    return if (f.s.language == .en) std.fmt.allocPrint(f.c.temp(), "{s} {d} second{s}", .{ en, seconds, if (seconds == 1) "" else "s" }) else std.fmt.allocPrint(f.c.temp(), "{s} {d} 秒", .{ zh, seconds });
+    const total: u64 = @intCast(@max(0, seconds));
+    if (total < 60) {
+        return if (f.s.language == .en)
+            std.fmt.allocPrint(f.c.temp(), "{s} {d} second{s}", .{ en, total, if (total == 1) "" else "s" })
+        else
+            std.fmt.allocPrint(f.c.temp(), "{s} {d} 秒", .{ zh, total });
+    }
+    const h = total / 3600;
+    const m = (total / 60) % 60;
+    const s = total % 60;
+    if (h > 0) {
+        return if (f.s.language == .en)
+            std.fmt.allocPrint(f.c.temp(), "{s} {d}h {d:0>2}m {d:0>2}s", .{ en, h, m, s })
+        else
+            std.fmt.allocPrint(f.c.temp(), "{s} {d} 小时 {d:0>2} 分 {d:0>2} 秒", .{ zh, h, m, s });
+    }
+    return if (f.s.language == .en)
+        std.fmt.allocPrint(f.c.temp(), "{s} {d}m {d:0>2}s", .{ en, m, s })
+    else
+        std.fmt.allocPrint(f.c.temp(), "{s} {d} 分 {d:0>2} 秒", .{ zh, m, s });
 }
 
 fn startTurnFold(f: *b.Frame, key: u64, open: bool) !void {

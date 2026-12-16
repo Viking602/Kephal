@@ -656,9 +656,16 @@ pub fn formatExpiry(a: A, s: *const b.WorkbenchState, expires_at: []const u8, no
             try std.fmt.allocPrint(a, "剩余 {d} 秒", .{remain});
         return .{ .label = lbl, .tone = tone };
     }
-    const mins: u64 = @intCast(@divTrunc(remain, 60));
-    const secs: u64 = @intCast(@mod(remain, 60));
-    const lbl = if (s.language == .en)
+    const total: u64 = @intCast(remain);
+    const hours = total / 3600;
+    const mins = (total / 60) % 60;
+    const secs = total % 60;
+    const lbl = if (hours > 0)
+        (if (s.language == .en)
+            try std.fmt.allocPrint(a, "{d}h {d:0>2}m {d:0>2}s left", .{ hours, mins, secs })
+        else
+            try std.fmt.allocPrint(a, "剩余 {d} 小时 {d:0>2} 分 {d:0>2} 秒", .{ hours, mins, secs }))
+    else if (s.language == .en)
         try std.fmt.allocPrint(a, "{d}m {d:0>2}s left", .{ mins, secs })
     else
         try std.fmt.allocPrint(a, "剩余 {d} 分 {d:0>2} 秒", .{ mins, secs });
@@ -1841,6 +1848,11 @@ test "formatExpiry pads seconds without a signed plus prefix" {
     state.language = .en;
     const en = (try formatExpiry(alloc, &state, "2026-12-15T04:40:05Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
     try std.testing.expectEqualStrings("7m 05s left", en.label);
+    const en_hr = (try formatExpiry(alloc, &state, "2026-12-15T05:33:00Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
+    try std.testing.expectEqualStrings("1h 00m 00s left", en_hr.label);
+    state.language = .zh_CN;
+    const zh_hr = (try formatExpiry(alloc, &state, "2026-12-15T05:33:00Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
+    try std.testing.expectEqualStrings("剩余 1 小时 00 分 00 秒", zh_hr.label);
 }
 
 test "human approval and question cards remain idle throughout a running turn" {

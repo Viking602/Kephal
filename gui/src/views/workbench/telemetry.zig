@@ -1253,16 +1253,29 @@ fn contextContent(c: *b.C, panel: b.R) !void {
 }
 
 fn duration(f: *b.Frame, ms: i64) ![]const u8 {
-    const sec = @divTrunc(ms, 1000);
-    if (sec == 0 and ms > 0 and f.run == null) return f.s.tr("<1s", "不到 1 秒");
-    if (sec < 60) return std.fmt.allocPrint(f.c.temp(), "{d}{s}", .{ sec, f.s.tr("s", " 秒") });
-    const hours = sec >= 3600;
-    const major = if (hours) @divTrunc(sec, 3600) else @divTrunc(sec, 60);
-    const minor = if (hours) @rem(@divTrunc(sec, 60), 60) else @rem(sec, 60);
-    const major_unit = if (hours) f.s.tr("h", " 小时") else f.s.tr("m", " 分");
-    const minor_unit = if (hours) f.s.tr("m", " 分") else f.s.tr("s", " 秒");
-    if (minor == 0) return std.fmt.allocPrint(f.c.temp(), "{d}{s}", .{ major, major_unit });
-    return std.fmt.allocPrint(f.c.temp(), "{d}{s} {d}{s}", .{ major, major_unit, minor, minor_unit });
+    const raw_sec = @divTrunc(ms, 1000);
+    if (raw_sec <= 0 and ms > 0 and f.run == null) return f.s.tr("<1s", "不到 1 秒");
+    const total: u64 = @intCast(@max(0, raw_sec));
+    const en = f.s.language == .en;
+    if (total < 60) {
+        return if (en)
+            std.fmt.allocPrint(f.c.temp(), "{d}s", .{total})
+        else
+            std.fmt.allocPrint(f.c.temp(), "{d} 秒", .{total});
+    }
+    const h = total / 3600;
+    const m = (total / 60) % 60;
+    const s = total % 60;
+    if (h > 0) {
+        return if (en)
+            std.fmt.allocPrint(f.c.temp(), "{d}h {d:0>2}m {d:0>2}s", .{ h, m, s })
+        else
+            std.fmt.allocPrint(f.c.temp(), "{d} 小时 {d:0>2} 分 {d:0>2} 秒", .{ h, m, s });
+    }
+    return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}m {d:0>2}s", .{ m, s })
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d} 分 {d:0>2} 秒", .{ m, s });
 }
 
 fn turnLabel(f: *b.Frame, n: usize) ![]const u8 {
@@ -1917,4 +1930,31 @@ test "ContextFx animates context rises and compactions cleanly, ignores thread/w
     try t.expectEqual(ContextFx.Kind.idle, state.context_fx.kind);
     try t.expectApproxEqAbs(@as(f32, 75.0), state.context_fx.display_pct, 0.001);
     _ = try tester.ctx.finishFrame(false);
+}
+
+test "duration keeps zero-padded minutes and seconds whenever a higher unit is present" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "dur-test");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+
+    state.language = .zh_CN;
+    try t.expectEqualStrings("不到 1 秒", try duration(&f, 400));
+    try t.expectEqualStrings("4 秒", try duration(&f, 4_000));
+    try t.expectEqualStrings("10 分 00 秒", try duration(&f, 600_000));
+    try t.expectEqualStrings("10 分 01 秒", try duration(&f, 601_000));
+    try t.expectEqualStrings("10 分 04 秒", try duration(&f, 604_000));
+    try t.expectEqualStrings("1 小时 00 分 00 秒", try duration(&f, 3_600_000));
+    try t.expectEqualStrings("1 小时 00 分 05 秒", try duration(&f, 3_605_000));
+    try t.expectEqualStrings("1 小时 02 分 09 秒", try duration(&f, 3_729_000));
+
+    state.language = .en;
+    try t.expectEqualStrings("10m 00s", try duration(&f, 600_000));
+    try t.expectEqualStrings("10m 04s", try duration(&f, 604_000));
+    try t.expectEqualStrings("1h 00m 00s", try duration(&f, 3_600_000));
+    try t.expectEqualStrings("1h 02m 09s", try duration(&f, 3_729_000));
 }
