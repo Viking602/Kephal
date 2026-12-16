@@ -1478,7 +1478,7 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
     var clicked: ?usize = null;
     var row_start: usize = 0;
     for (images, 0..) |*img, i| {
-        if (f.s.images) |*cache| img.texture = try cache.get(c, img.path, .full);
+        if (f.s.images) |*cache| img.texture = try cache.get(c, img.path, .inline_view);
         const dims: ThumbnailSize = if (img.texture) |tex| imageDimensions(b.num(tex.original_width), b.num(tex.original_height), area.w, images.len > 1) else .{ .w = @min(area.w, 38.5 + try b.textWidth(c, img.alt, 12, b.weight(560))), .h = 28, .radius = 8 };
         const footer = img.texture != null and img.local and img.link.len == 0 and area.w >= 28;
         const width = if (footer) @min(area.w, @max(dims.w, 180)) else dims.w;

@@ -393,6 +393,7 @@ pub const Engine = struct {
         anchor: CompositeAnchor,
         premul_rgba: [4]u8,
         font_family: []const u8,
+        target_width: f32,
     ) void {
         if (bytes.len == 0 or dst_w == 0 or dst_h == 0 or premul_rgba[3] == 0 or dst.len < @as(usize, dst_w) * dst_h * 4) return;
         const prev_sans = e.preferred_sans;
@@ -413,6 +414,17 @@ pub const Engine = struct {
         defer e.preferred_sans = prev_sans;
         var line = e.shapeSingleLine(bytes, spec) catch return;
         defer line.deinit();
+        // Never stretch glyphs apart (which breaks Verdana badge spacing), but if a
+        // fallback font shapes wider than SVG `textLength`, scale font size down gently
+        // so middle-anchored labels never overflow their badge segment.
+        if (target_width > 0 and line.width > target_width * 1.03) {
+            var fit_spec = spec;
+            fit_spec.px = @max(@as(f32, 4.0), spec.px * (target_width / line.width));
+            if (e.shapeSingleLine(bytes, fit_spec)) |shrunk| {
+                line.deinit();
+                line = shrunk;
+            } else |_| {}
+        }
         const origin_x: f32 = switch (anchor) {
             .start => x,
             .middle => x - line.width * 0.5,

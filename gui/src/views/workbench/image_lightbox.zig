@@ -7,7 +7,7 @@ const decode = b.rich.image_decode;
 const rect = b.rect;
 const remote = @import("remote_image.zig");
 
-pub const ImageSize = enum { thumbnail, full };
+pub const ImageSize = enum { thumbnail, full, inline_view };
 pub const Texture = struct {
     handle: u64,
     width: u32,
@@ -19,10 +19,10 @@ pub const Texture = struct {
     svg_scale: f32 = 0,
 };
 const Entry = struct {
-    textures: [2]?Texture = .{ null, null },
-    last_used: [2]u64 = .{ 0, 0 },
-    last_serial: [2]u64 = .{ 0, 0 },
-    in_flight: [2]bool = .{ false, false },
+    textures: [3]?Texture = .{ null, null, null },
+    last_used: [3]u64 = .{ 0, 0, 0 },
+    last_serial: [3]u64 = .{ 0, 0, 0 },
+    in_flight: [3]bool = .{ false, false, false },
     retry_after: f64 = 0,
     remote_retry_delay: f64 = 8,
 };
@@ -113,7 +113,7 @@ fn compositeSvgTexts(a: std.mem.Allocator, c: *b.C, pixels: []u8, w: u32, h: u32
             const tmp = a.alloc(u8, byte_len) catch continue;
             defer a.free(tmp);
             @memset(tmp, 0);
-            c.text.compositeIntoRgba(tmp, w, h, run.text, spec, run.x, run.y, anchor, run.color, run.font_family);
+            c.text.compositeIntoRgba(tmp, w, h, run.text, spec, run.x, run.y, anchor, run.color, run.font_family, run.text_length);
             b.rich.svg.blurPremulRgba(a, tmp, w, h, run.blur_sigma);
             var i: usize = 0;
             while (i < byte_len) : (i += 4) {
@@ -126,7 +126,7 @@ fn compositeSvgTexts(a: std.mem.Allocator, c: *b.C, pixels: []u8, w: u32, h: u32
                 pixels[i + 3] = @intCast(@min(@as(u16, 255), sa + (@as(u16, pixels[i + 3]) * inv_a + 127) / 255));
             }
         } else {
-            c.text.compositeIntoRgba(pixels, w, h, run.text, spec, run.x, run.y, anchor, run.color, run.font_family);
+            c.text.compositeIntoRgba(pixels, w, h, run.text, spec, run.x, run.y, anchor, run.color, run.font_family, run.text_length);
         }
     }
 }
@@ -141,11 +141,12 @@ fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, si
     if (isSvgPath(path) or std.mem.startsWith(u8, header, "<svg") or (std.mem.startsWith(u8, header, "<?xml") and std.mem.indexOf(u8, header, "<svg") != null)) {
         const natural = svgSize(bytes);
         const max_nat = b.num(@max(natural[0], natural[1]));
-        // Inline badges and brand lockups paint at 1:1 DIP on screen; rasterize them at the
-        // window's exact physical DPI scale so text stems grid-fit 1:1 to screen pixels with
-        // zero bilinear downsampling blur across 100%, 125%, 150%, and 200% displays.
+        // Inline badges and brand lockups paint at 1:1 DIP on screen; rasterize inline/thumbnail
+        // slots at the window's exact physical DPI scale so text stems grid-fit 1:1 to screen pixels,
+        // while keeping `.full` high-resolution for lightbox zoom.
         const is_small_inline = natural[1] <= 72 and natural[0] <= 480;
-        const factor: f32 = if (is_small_inline)
+        const use_inline_dpi = is_small_inline and size != .full;
+        const factor: f32 = if (use_inline_dpi)
             quantizedDpiScale(dpi_scale)
         else blk: {
             const target_max: f32 = if (size == .thumbnail) 256.0 else 1024.0;
@@ -164,7 +165,7 @@ fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, si
             .original_width = natural[0],
             .original_height = natural[1],
             .is_svg = true,
-            .svg_scale = if (is_small_inline) factor else 0,
+            .svg_scale = if (use_inline_dpi) factor else 0,
         };
     }
     var img = try decode.decode(a, bytes);
@@ -315,8 +316,8 @@ pub const ImageCache = struct {
             var victim_entry: ?*Entry = null;
             var victim_idx: usize = 0;
             var victim_used: u64 = std.math.maxInt(u64);
-            // Prefer evicting stale full-resolution lightbox textures before thumbnails.
-            for ([_]usize{ @backingInt(ImageSize.full), @backingInt(ImageSize.thumbnail) }) |pass_idx| {
+            // Prefer evicting stale full-resolution lightbox textures before inline/thumbnail slots.
+            for ([_]usize{ @backingInt(ImageSize.full), @backingInt(ImageSize.inline_view), @backingInt(ImageSize.thumbnail) }) |pass_idx| {
                 var it = self.entries.valueIterator();
                 while (it.next()) |entry| {
                     if (entry.textures[pass_idx] == null) continue;
@@ -448,6 +449,19 @@ pub const ImageCache = struct {
                 }
             }
             return image;
+        }
+        // Raster images and large SVGs decoded for `.inline_view` already have full resolution;
+        // reuse them directly for `.full` lightbox requests without duplicating decode or VRAM.
+        if (size == .full) {
+            const inline_idx = @backingInt(ImageSize.inline_view);
+            if (entry.textures[inline_idx]) |inline_tex| {
+                if (!inline_tex.is_svg or inline_tex.svg_scale == 0) {
+                    self.access_clock +%= 1;
+                    entry.last_used[inline_idx] = self.access_clock;
+                    entry.last_serial[inline_idx] = c.serial;
+                    return inline_tex;
+                }
+            }
         }
         if (c.now < entry.retry_after) return null;
         const is_favicon = std.mem.startsWith(u8, path, "favicon://");
@@ -1157,7 +1171,10 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
 
     const path = if (closing) lb.closing_path[0..lb.path_len] else lb.path_buf[0..lb.path_len];
     const title = if (closing) lb.closing_title[0..lb.title_len] else lb.title_buf[0..lb.title_len];
-    const thumb_cached = if (cache.entries.get(path)) |entry| entry.textures[0] else null;
+    const thumb_cached = if (cache.entries.get(path)) |entry|
+        entry.textures[@backingInt(ImageSize.thumbnail)] orelse entry.textures[@backingInt(ImageSize.inline_view)]
+    else
+        null;
     // Paint the cached thumbnail at full geometry while the full resolution upload is in flight,
     // and hand off directly to the thumbnail texture on the final resting close frame (`k == 0`)
     // so the frame-N -> frame-N+1 transition back to `sourceThumbnail` is bit-for-bit identical.

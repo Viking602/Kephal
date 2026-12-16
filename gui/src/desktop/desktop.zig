@@ -428,7 +428,7 @@ pub const Desktop = struct {
         const d: *Desktop = @ptrCast(@alignCast(ctx orelse return null));
         const cache = if (d.work.images) |*im| im else return null;
         const path = (try d.resolveWorkspaceImagePath(c.temp(), doc_path, raw_url)) orelse return null;
-        const tex = (try cache.get(c, path, .full)) orelse return null;
+        const tex = (try cache.get(c, path, .inline_view)) orelse return null;
         return .{
             .handle = tex.handle,
             .width = tex.width,
