@@ -345,18 +345,20 @@ pub fn paintIcon(c: *C, kind: Kind, dst: Rect, t: f64, cols: Colors, opacity: f3
         .kephal_spin => {
             // Kubai layered star-ring motion emblem: Kephal v6's horizontal figure-8
             // star-ring stays anchored while ONE single luminous orbital stream glides
-            // endlessly around the right and left loops (1.95s linear ∞ orbit), paired
-            // with an independently twinkling 4-point creation star at the center (0.82s).
-            const orbit_u: f32 = if (moving) cycle(time / 1.95, 1.0) else 0;
+            // smoothly around the right and left loops (2.60s linear ∞ orbit), tucking
+            // cleanly behind the center star at the crossing so it never pumps the star.
+            // Meanwhile the center 4-point star stays solidly present at all times with
+            // only a subtle, decoupled dual-frequency starlight shimmer (0.73s / 1.19s).
+            const orbit_u: f32 = if (moving) cycle(time / 2.60, 1.0) else 0;
             const dark = c.palette.dark;
 
-            // Subtle orbital illumination wash following the single comet across each ring.
+            // Gentle orbital illumination wash following the single comet across each ring.
             const right_glow: f32 = if (moving) @max(0.0, @sin(orbit_u * 2.0 * std.math.pi)) else 0;
             const left_glow: f32 = if (moving) @max(0.0, -@sin(orbit_u * 2.0 * std.math.pi)) else 0;
-            const base_alpha_l: f32 = if (moving) (if (dark) @as(f32, 0.40) else 0.36) + 0.16 * left_glow else 1.0;
-            const base_alpha_r: f32 = if (moving) (if (dark) @as(f32, 0.44) else 0.40) + 0.16 * right_glow else 1.0;
-            const left_col = fade(theme.mix(primary, secondary, if (moving) 0.14 + 0.26 * left_glow else 0.0), base_alpha_l);
-            const right_col = fade(theme.mix(primary, secondary, if (moving) 0.42 + 0.28 * right_glow else 0.75), base_alpha_r);
+            const base_alpha_l: f32 = if (moving) (if (dark) @as(f32, 0.42) else 0.38) + 0.08 * left_glow else 1.0;
+            const base_alpha_r: f32 = if (moving) (if (dark) @as(f32, 0.46) else 0.42) + 0.08 * right_glow else 1.0;
+            const left_col = fade(theme.mix(primary, secondary, if (moving) 0.14 + 0.22 * left_glow else 0.0), base_alpha_l);
+            const right_col = fade(theme.mix(primary, secondary, if (moving) 0.42 + 0.22 * right_glow else 0.75), base_alpha_r);
             try p.part(.kephal_loop_left, left_col, .{});
             try p.part(.kephal_loop_right, right_col, .{});
 
@@ -375,56 +377,62 @@ pub fn paintIcon(c: *C, kind: Kind, dst: Rect, t: f64, cols: Colors, opacity: f3
                 else
                     theme.mix(primary, theme.hex(0x021F18), 0.38);
 
-                // One single graceful comet stream (14 tight tangent-aligned segments spanning
-                // ~22% of the figure-8) gliding continuously across both rings with no center pause.
-                const segs: usize = 14;
+                // One single graceful comet stream (15 tight tangent-aligned segments spanning
+                // ~26% of the figure-8) gliding continuously across both rings and feathering
+                // cleanly behind the center star core so crossing never triggers a fake star pulse.
+                const segs: usize = 15;
                 var si: usize = segs;
                 while (si > 0) {
                     si -= 1;
                     const frac = @as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(segs));
-                    const s = sampleKephalOrbit(orbit_u - @as(f32, @floatFromInt(si)) * 0.0165);
+                    const s = sampleKephalOrbit(orbit_u - @as(f32, @floatFromInt(si)) * 0.0175);
                     const dist_c = @sqrt((s.x - 12.0) * (s.x - 12.0) + (s.y - 12.0) * (s.y - 12.0));
-                    const pinch = std.math.clamp((dist_c - 0.85) / 1.45, 0.44, 1.0);
-                    const taper = 1.0 - frac * 0.66;
-                    const base_r = std.math.clamp(s.width * 0.31, 0.27, 0.68) * taper;
-                    const alpha = (0.98 * (1.0 - frac * 0.88) * (1.0 - frac * 0.22)) * pinch;
+                    const pinch = smooth(std.math.clamp((dist_c - 0.95) / 1.90, 0.0, 1.0));
+                    const taper = 1.0 - frac * 0.68;
+                    const base_r = std.math.clamp(s.width * 0.30, 0.26, 0.66) * taper;
+                    const alpha = (0.98 * (1.0 - frac * 0.88) * (1.0 - frac * 0.20)) * pinch;
                     const col = if (si == 0) head_ink else theme.mix(stream_ink, tail_ink, frac);
-                    try p.part(.kephal_orbit_orb, fade(col, alpha), orbitPose(s.x, s.y, s.degrees, base_r * 1.46, base_r * 0.84));
+                    try p.part(.kephal_orbit_orb, fade(col, alpha), orbitPose(s.x, s.y, s.degrees, base_r * 1.48, base_r * 0.84));
                 }
 
                 // Crisp stardust leading core right at the comet tip.
                 const head = sampleKephalOrbit(orbit_u);
                 const head_dist = @sqrt((head.x - 12.0) * (head.x - 12.0) + (head.y - 12.0) * (head.y - 12.0));
-                const head_pinch = std.math.clamp((head_dist - 0.80) / 1.40, 0.48, 1.0);
-                const core_r = std.math.clamp(head.width * 0.22, 0.25, 0.48);
+                const head_pinch = smooth(std.math.clamp((head_dist - 0.90) / 1.85, 0.0, 1.0));
+                const core_r = std.math.clamp(head.width * 0.22, 0.24, 0.46);
                 try p.part(.kephal_orbit_orb, fade(core_col, 0.98 * head_pinch), orbitPose(head.x, head.y, head.degrees, core_r * 1.26, core_r * 0.88));
             } else {
                 // Warm the orb mask so the first active frame hits the atlas cleanly.
                 _ = try c.icons.motionMask(.kephal_orbit_orb, @max(dst.w, dst.h) * c.scale);
             }
 
-            // Center 4-point creation star: dead-centered, unrotated, continuously twinkling
-            // on its own independent 0.82s jewel sparkle cadence.
-            const wave: f32 = if (moving) 0.5 + 0.5 * sin(time * (2.0 * std.math.pi / 0.82) + 0.35) else 1.0;
-            const glint: f32 = smooth(wave);
-            const flare: f32 = glint * glint;
+            // Center 4-point creation star: always solidly present, dead-centered and unrotated,
+            // with only a subtle, organic dual-wave starlight shimmer (0.73s + 1.19s) completely
+            // decoupled from the 2.60s orbital loop.
+            const shimmer_raw: f32 = if (moving)
+                0.5 + 0.33 * sin(time * (2.0 * std.math.pi / 0.73) + 0.4) + 0.17 * sin(time * (2.0 * std.math.pi / 1.19) + 1.85)
+            else
+                1.0;
+            const shimmer: f32 = smooth(std.math.clamp(shimmer_raw, 0.0, 1.0));
+            const glint: f32 = shimmer * shimmer;
 
-            const halo_scale: f32 = if (moving) 0.72 + 0.50 * glint else 1.0;
-            const halo_peak: f32 = if (dark) 0.58 else 0.32;
-            const halo_alpha: f32 = if (moving) 0.08 + halo_peak * flare else 0.18;
+            const halo_scale: f32 = if (moving) 0.88 + 0.22 * shimmer else 1.0;
+            const halo_base: f32 = if (dark) 0.14 else 0.08;
+            const halo_span: f32 = if (dark) 0.24 else 0.14;
+            const halo_alpha: f32 = if (moving) halo_base + halo_span * glint else 0.18;
             try p.part(.kephal_star_halo, fade(secondary, halo_alpha), scaleAt(12, 12, halo_scale));
 
             const star_base = if (dark)
-                theme.mix(secondary, theme.hex(0xFFFFFF), 0.44)
+                theme.mix(secondary, theme.hex(0xFFFFFF), 0.70)
             else
-                theme.mix(primary, secondary, 0.24);
+                theme.mix(primary, theme.hex(0x03261E), 0.22);
             const star_peak = if (dark)
-                theme.mix(secondary, theme.hex(0xFFFFFF), 0.95)
+                theme.mix(secondary, theme.hex(0xFFFFFF), 0.97)
             else
-                theme.mix(primary, theme.hex(0x03261E), 0.42);
-            const star_col = if (moving) theme.mix(star_base, star_peak, 0.88 * flare) else star_peak;
-            const star_alpha: f32 = if (moving) 0.42 + 0.58 * glint else 1.0;
-            const star_scale: f32 = if (moving) 0.76 + 0.42 * glint else 1.0;
+                theme.mix(primary, theme.hex(0x021A14), 0.46);
+            const star_col = if (moving) theme.mix(star_base, star_peak, 0.35 + 0.65 * glint) else star_peak;
+            const star_alpha: f32 = if (moving) 0.86 + 0.14 * shimmer else 1.0;
+            const star_scale: f32 = if (moving) 0.94 + 0.11 * shimmer else 1.0;
             try p.part(.kephal_star, fade(star_col, star_alpha), scaleAt(12, 12, star_scale));
         },
         .circle_check, .circle_alert, .circle_pause => {
@@ -548,33 +556,36 @@ test "kephal_spin layers rasterize cleanly, orbit along horizontal star-ring, tw
     };
     const host = try @import("tester.zig").Tester.init(t.allocator, 200, 100, false);
     defer host.deinit();
-    // t = 0.16s: near independent star twinkle peak (`sin(2π*0.16/0.82 + 0.35) ≈ 1.0`).
-    var st: State = .{ .anim_t = 0.16 };
+    // t = 0.14s: near star shimmer crest while the single comet emerges onto the right loop.
+    var st: State = .{ .anim_t = 0.14 };
     host.setView(State.view, &st);
     try host.frame();
-    try t.expectEqual(@as(usize, 19), st.count);
+    try t.expectEqual(@as(usize, 20), st.count);
     const head_t1 = st.head_t0;
     const star_a1 = st.star_alpha;
     // Ribbon stays horizontal (identity transform: off-diagonal == 0).
     try t.expectApproxEqAbs(@as(f32, 0), st.loop_t0[1], 1e-4);
-    // Star stays unrotated (off-diagonal == 0).
+    // Star stays unrotated (off-diagonal == 0) and solidly present (> 0.85 alpha).
     try t.expectApproxEqAbs(@as(f32, 0), st.star_t0[1], 1e-4);
+    try t.expect(star_a1 >= 0.85);
 
-    // t = 0.57s: half a star twinkle cycle later (trough) while the single orbit stream glides smoothly.
-    st.anim_t = 0.57;
+    // t = 0.52s: near shimmer trough while the single comet glides farther along the right loop.
+    st.anim_t = 0.52;
     host.ctx.requestFrame();
     try host.frame();
-    try t.expectEqual(@as(usize, 19), st.count);
+    try t.expectEqual(@as(usize, 20), st.count);
     const head_t2 = st.head_t0;
     const star_a2 = st.star_alpha;
     // Comet tip translated cleanly along the right loop.
-    try t.expect(@abs(head_t1[2] - head_t2[2]) > 3.0);
-    // Star opacity twinkled distinctly between independent peak and trough.
-    try t.expect(@abs(star_a1 - star_a2) > 0.45);
+    try t.expect(@abs(head_t1[2] - head_t2[2]) > 2.0);
+    // Star stays solidly present (>= 0.85) with only subtle shimmer variation.
+    try t.expect(star_a2 >= 0.85);
+    try t.expect(@abs(star_a1 - star_a2) > 0.06);
+    try t.expect(@abs(star_a1 - star_a2) < 0.20);
 
     // 5. Reduced motion freezes cleanly to the static 4-layer horizontal mark with full star visibility.
     host.ctx.scheduler.reduce_motion = true;
-    st.anim_t = 0.57;
+    st.anim_t = 0.52;
     host.ctx.requestFrame();
     try host.frame();
     try t.expectEqual(@as(usize, 4), st.count);
