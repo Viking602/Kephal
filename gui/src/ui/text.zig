@@ -418,12 +418,16 @@ pub const Engine = struct {
         // fallback font shapes wider than SVG `textLength`, scale font size down gently
         // so middle-anchored labels never overflow their badge segment.
         if (target_width > 0 and line.width > target_width * 1.03) {
-            var fit_spec = spec;
-            fit_spec.px = @max(@as(f32, 4.0), spec.px * (target_width / line.width));
-            if (e.shapeSingleLine(bytes, fit_spec)) |shrunk| {
-                line.deinit();
-                line = shrunk;
-            } else |_| {}
+            const min_px = @min(spec.px, @as(f32, 4.0));
+            const scaled_px = @max(min_px, spec.px * (target_width / line.width));
+            if (scaled_px < spec.px) {
+                var fit_spec = spec;
+                fit_spec.px = scaled_px;
+                if (e.shapeSingleLine(bytes, fit_spec)) |shrunk| {
+                    line.deinit();
+                    line = shrunk;
+                } else |_| {}
+            }
         }
         const origin_x: f32 = switch (anchor) {
             .start => x,
