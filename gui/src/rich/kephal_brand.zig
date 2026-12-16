@@ -247,3 +247,44 @@ pub fn rasterizeAppIcon(
     if (macos_dock) try applySoftMacDockShadow(a, pixels, size, dark);
     return pixels;
 }
+
+/// Rasterizes a standalone transparent Kephal v6 small-optical mark for Windows 10/11
+/// desktop notification attribution headers (16×16 DIP toast header & Settings list).
+///
+/// Windows 11 Light Mode automatically RGB-inverts predominantly white `IconUri` PNGs
+/// (like our light glass-tile app icon, whose average luminance is ~0.91), turning the
+/// white squircle black and the emerald ribbon coral-red. Rendering only the bold
+/// small-optical infinity mark on a transparent canvas with mid-luminance saturated
+/// brand stops keeps crisp legibility on both Light and Dark Windows surfaces and
+/// never triggers OS color inversion. Returns tightly packed premultiplied RGBA.
+pub fn rasterizeNotificationIcon(
+    a: std.mem.Allocator,
+    size: u16,
+    accent_rgb: Rgb,
+) ![]u8 {
+    const default_brand = Rgb{ 0x22, 0x9D, 0x7D };
+    const raw = Lch.from(accent_rgb);
+    const base = if (raw.c < 0.045) Lch.from(default_brand) else raw;
+    const l_mid = std.math.clamp(base.l, 0.54, 0.63);
+    const c_mid = std.math.clamp(base.c, 0.09, 0.19);
+    const h = base.h;
+    const dh: f64 = -14.0 * std.math.pi / 180.0;
+
+    const a3 = rgbFrom(l_mid - 0.08, c_mid * 0.96, h + dh);
+    const a2 = rgbFrom(l_mid, c_mid, h);
+    const a1 = rgbFrom(@min(l_mid + 0.08, 0.72), c_mid * 0.90, h - dh);
+    const star = rgbFrom(@max(l_mid - 0.15, 0.40), c_mid * 0.92, h + dh * 0.5);
+
+    const markup = try std.fmt.allocPrint(
+        a,
+        "<svg viewBox='-4 -29 108 108'><defs>" ++
+            "<linearGradient id='ribbon' x1='0' y1='1' x2='1' y2='0'>" ++
+            "<stop stop-color='#{x}'/><stop offset='.5' stop-color='#{x}'/><stop offset='1' stop-color='#{x}'/>" ++
+            "</linearGradient></defs>" ++
+            "<path d='{s}' fill='url(#ribbon)' fill-rule='evenodd'/>" ++
+            "<path d='{s}' fill='#{x}'/></svg>",
+        .{ &a3, &a2, &a1, kephalV6SmLoopPath, kephalV6SmStarPath, &star },
+    );
+    defer a.free(markup);
+    return svg.rasterizeRgba(a, markup, size, size, .{ 255, 255, 255, 255 }, false);
+}

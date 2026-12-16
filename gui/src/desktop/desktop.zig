@@ -1022,14 +1022,10 @@ pub const Desktop = struct {
         if (windows and !wnd.smoke) {
             const notify_key = (@as(u32, @backingInt(pal.preset)) << 1) | @intFromBool(pal.dark);
             if (d.last_notify_icon_key != notify_key) {
-                if (rich.kephal_brand.rasterizeAppIcon(
+                if (rich.kephal_brand.rasterizeNotificationIcon(
                     d.a,
                     256,
                     colorToRgb(brandAccent(pal)),
-                    colorToRgb(pal.canvas),
-                    colorToRgb(pal.bg2),
-                    pal.dark,
-                    false,
                 )) |rgba| {
                     defer d.a.free(rgba);
                     platform.registerNotificationIcon(rgba, 256, 256);

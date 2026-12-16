@@ -3,7 +3,7 @@
 //! Properly registers Kephal across all three Windows AppUserModelID layers:
 //! 1. Process AUMID via `SetCurrentProcessExplicitAppUserModelID`.
 //! 2. Per-user shell metadata under `HKCU\Software\Classes\AppUserModelId\<aumid>`
-//!    (`DisplayName`, `IconUri`, `IconBackgroundColor`, `ShowInSettings=1`).
+//!    (`DisplayName`, `IconUri`, `ShowInSettings=1`).
 //! 3. Start Menu `.lnk` shortcut `PKEY_AppUserModel_ID` (`System.AppUserModel.ID`),
 //!    repaired in-place for existing installs and created cleanly for non-build installs.
 //!
@@ -265,7 +265,9 @@ pub fn writeAppUserModelRegistry(
     }
     defer _ = w.RegCloseKey(key);
     try regSetString(a, key, wide("DisplayName"), display_name);
-    try regSetString(a, key, wide("IconBackgroundColor"), "0");
+    // Do not set IconBackgroundColor (and strip any legacy "0" value): a transparent
+    // mid-luminance mark PNG renders natively across Light and Dark Windows themes.
+    _ = w.RegDeleteValueW(key, wide("IconBackgroundColor"));
     try regSetDword(key, wide("ShowInSettings"), 1);
     if (icon_uri) |uri| {
         if (uri.len > 0) try regSetString(a, key, wide("IconUri"), uri);
@@ -285,16 +287,74 @@ fn knownFolderAlloc(a: std.mem.Allocator, csidl: c_int) ?[]u8 {
     return std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&buf, 0)) catch null;
 }
 
-fn cachedNotifyIconPathAlloc(a: std.mem.Allocator, ch: Channel) ?[]u8 {
+fn cachedNotifyIconDirAlloc(a: std.mem.Allocator, ch: Channel) ?[]u8 {
     const local_app_data = knownFolderAlloc(a, w.CSIDL_LOCAL_APPDATA) orelse return null;
     defer a.free(local_app_data);
-    return std.fs.path.join(a, &.{ local_app_data, ch.appDirName(), "notification-icon.png" }) catch null;
+    return std.fs.path.join(a, &.{ local_app_data, ch.appDirName() }) catch null;
+}
+
+fn isVersionedNotifyIconName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "notification-icon-") and std.mem.endsWith(u8, name, ".png");
+}
+
+fn isAnyNotifyIconName(name: []const u8) bool {
+    return (std.ascii.eqlIgnoreCase(name, "notification-icon.png") or isVersionedNotifyIconName(name));
+}
+
+pub fn unpremultiplyRgbaAlloc(a: std.mem.Allocator, premul: []const u8) ![]u8 {
+    const out = try a.alloc(u8, premul.len);
+    var i: usize = 0;
+    while (i + 3 < premul.len) : (i += 4) {
+        const alpha = premul[i + 3];
+        if (alpha == 0) {
+            out[i] = 0;
+            out[i + 1] = 0;
+            out[i + 2] = 0;
+            out[i + 3] = 0;
+        } else if (alpha == 255) {
+            out[i] = premul[i];
+            out[i + 1] = premul[i + 1];
+            out[i + 2] = premul[i + 2];
+            out[i + 3] = 255;
+        } else {
+            const half = @as(u32, alpha) / 2;
+            inline for (0..3) |c| {
+                const v = (@as(u32, premul[i + c]) * 255 + half) / @as(u32, alpha);
+                out[i + c] = @intCast(@min(v, 255));
+            }
+            out[i + 3] = alpha;
+        }
+    }
+    return out;
+}
+
+fn pruneOldNotifyIcons(dir_path: []const u8, keep_name: []const u8) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!isAnyNotifyIconName(entry.name)) continue;
+        if (std.ascii.eqlIgnoreCase(entry.name, keep_name)) continue;
+        dir.deleteFile(io, entry.name) catch {};
+    }
 }
 
 fn preferredIconUriAlloc(a: std.mem.Allocator, ch: Channel, exe_path: ?[]const u8) ?[]u8 {
-    if (cachedNotifyIconPathAlloc(a, ch)) |cached| {
-        if (fileExists(a, cached)) return cached;
-        a.free(cached);
+    if (cachedNotifyIconDirAlloc(a, ch)) |dir_path| {
+        defer a.free(dir_path);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true })) |d_val| {
+            var dir = d_val;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind == .file and isVersionedNotifyIconName(entry.name)) {
+                    if (std.fs.path.join(a, &.{ dir_path, entry.name }) catch null) |found| return found;
+                }
+            }
+        } else |_| {}
     }
     if (exe_path) |exe| {
         if (std.fs.path.dirname(exe)) |dir| {
@@ -485,21 +545,29 @@ fn writeIconPngAndRegisterSync(rgba: []const u8, width: u32, height: u32) void {
     defer arena.deinit();
     const a = arena.allocator();
     const ch = detectChannel();
-    const png_path = cachedNotifyIconPathAlloc(a, ch) orelse return;
-    const png_bytes = win32.encodeRgbaToPng(a, width, height, rgba) catch return;
+    const dir = cachedNotifyIconDirAlloc(a, ch) orelse return;
+    const straight = unpremultiplyRgbaAlloc(a, rgba) catch return;
+    const png_bytes = win32.encodeRgbaToPng(a, width, height, straight) catch return;
 
-    const dir = std.fs.path.dirname(png_path) orelse return;
+    // Content-hashed filename busts Windows Shell's IconUri path cache immediately
+    // on upgrades and theme changes without requiring an Explorer restart.
+    const hash32: u32 = @truncate(std.hash.Wyhash.hash(0, png_bytes));
+    const file_name = std.fmt.allocPrint(a, "notification-icon-{x:0>8}.png", .{hash32}) catch return;
+    const png_path = std.fs.path.join(a, &.{ dir, file_name }) catch return;
+
     const io = std.Io.Threaded.global_single_threaded.io();
     std.Io.Dir.cwd().createDirPath(io, dir) catch return;
 
-    const tmp_path = std.fmt.allocPrint(a, "{s}.tmp", .{png_path}) catch return;
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = png_bytes }) catch return;
+    if (!fileExists(a, png_path)) {
+        const tmp_path = std.fmt.allocPrint(a, "{s}.tmp", .{png_path}) catch return;
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = png_bytes }) catch return;
 
-    const tmp_w = std.unicode.utf8ToUtf16LeAllocZ(a, tmp_path) catch return;
-    const dst_w = std.unicode.utf8ToUtf16LeAllocZ(a, png_path) catch return;
-    if (w.MoveFileExW(tmp_w, dst_w, w.MOVEFILE_REPLACE_EXISTING) == 0) {
-        _ = w.DeleteFileW(tmp_w);
-        return;
+        const tmp_w = std.unicode.utf8ToUtf16LeAllocZ(a, tmp_path) catch return;
+        const dst_w = std.unicode.utf8ToUtf16LeAllocZ(a, png_path) catch return;
+        if (w.MoveFileExW(tmp_w, dst_w, w.MOVEFILE_REPLACE_EXISTING) == 0) {
+            _ = w.DeleteFileW(tmp_w);
+            return;
+        }
     }
 
     var hkcu: w.HKEY = null;
@@ -507,6 +575,7 @@ fn writeIconPngAndRegisterSync(rgba: []const u8, width: u32, height: u32) void {
         defer _ = w.RegCloseKey(hkcu);
         writeAppUserModelRegistry(a, hkcu, ch.regSubkeyW().ptr, ch.displayName(), png_path) catch {};
     }
+    pruneOldNotifyIcons(dir, file_name);
 }
 
 // ── ToastGeneric XML builder ────────────────────────────────────────────────
@@ -1203,7 +1272,18 @@ test "isolated HKCU AppUserModelId registry and .lnk PKEY_AppUserModel_ID round-
     defer _ = w.RegCloseKey(sandbox);
 
     const subkey = Channel.release.regSubkeyW();
+    // Pre-populate a legacy IconBackgroundColor="0" value and verify registration strips it.
+    {
+        var legacy_key: w.HKEY = null;
+        try t.expectEqual(@as(c_long, 0), w.RegCreateKeyExW(sandbox, subkey.ptr, 0, null, 0, w.KEY_SET_VALUE, null, &legacy_key, null));
+        defer _ = w.RegCloseKey(legacy_key);
+        try regSetString(a, legacy_key, wide("IconBackgroundColor"), "0");
+    }
     try writeAppUserModelRegistry(a, sandbox, subkey.ptr, "Kephal", "C:\\Test\\kephal-notify.png");
+
+    var bg_buf: [32]u16 = undefined;
+    var bg_size: u32 = @sizeOf(@TypeOf(bg_buf));
+    try t.expect(w.RegGetValueW(sandbox, subkey.ptr, wide("IconBackgroundColor"), w.RRF_RT_REG_SZ, null, &bg_buf, &bg_size) != 0);
 
     var str_buf: [256]u16 = undefined;
     var str_size: u32 = @sizeOf(@TypeOf(str_buf));
@@ -1327,4 +1407,20 @@ test "live WinRT COM ABI constructs ToastNotifier, XmlDocument, ToastNotificatio
     try t.expect(token.value != 0);
     try t.expect(toast.?.lpVtbl.remove_Activated(toast.?, token) >= 0);
     try t.expectEqual(@as(u32, 0), handler.iface.lpVtbl.Release(&handler.iface));
+}
+
+test "unpremultiplyRgbaAlloc converts premultiplied RGBA into straight PNG RGBA" {
+    const t = std.testing;
+    const premul = [_]u8{
+        0,   0,   0,   0, // transparent
+        12,  100, 80,  255, // opaque
+        17,  79,  63,  128, // 50% alpha
+        255, 255, 255, 128, // clamped overflow
+    };
+    const straight = try unpremultiplyRgbaAlloc(t.allocator, &premul);
+    defer t.allocator.free(straight);
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, straight[0..4]);
+    try t.expectEqualSlices(u8, &.{ 12, 100, 80, 255 }, straight[4..8]);
+    try t.expectEqualSlices(u8, &.{ 34, 157, 126, 128 }, straight[8..12]);
+    try t.expectEqualSlices(u8, &.{ 255, 255, 255, 128 }, straight[12..16]);
 }

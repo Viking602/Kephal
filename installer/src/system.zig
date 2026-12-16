@@ -140,7 +140,7 @@ pub const Shell = struct {
         if (w.RegCreateKeyExW(s.root, aumid_key_path, 0, null, 0, w.KEY_SET_VALUE, null, &aumid_key, null) != 0) return error.RegistryWriteFailed;
         defer _ = w.RegCloseKey(aumid_key);
         try setString(a, aumid_key, "DisplayName", app);
-        try setString(a, aumid_key, "IconBackgroundColor", "0");
+        _ = w.RegDeleteValueW(aumid_key, wide("IconBackgroundColor"));
         try setValue(aumid_key, "ShowInSettings", w.REG_DWORD, std.mem.asBytes(&@as(u32, 1)));
         const notify_png = try std.fs.path.join(a, &.{ dir, "kephal-notify.png" });
         const icon_uri = if (try attributes(a, notify_png) != null)

@@ -361,6 +361,38 @@ test "Kephal v6 small ribbon, creation star, large radial glow and contain fit" 
     try t.expectEqual(svg.Color{ 25, 19, 49, 52 }, glow);
     try t.expect(glow[3] > 0 and glow[3] < 128);
 }
+test "Kephal notification icon uses transparent mid-luminance mark to prevent Windows 11 Light Mode inversion" {
+    const cases = [_]mark.Rgb{
+        .{ 0x22, 0x9D, 0x7D }, // Spring Missive emerald
+        .{ 0x7C, 0x5C, 0xF0 }, // Violet
+        .{ 0x18, 0x18, 0x1B }, // Monochrome near-black -> falls back to brand emerald
+        .{ 0xF4, 0xF4, 0xF5 }, // Monochrome near-white -> falls back to brand emerald
+    };
+    for (cases) |accent| {
+        const rgba = try mark.rasterizeNotificationIcon(t.allocator, 64, accent);
+        defer t.allocator.free(rgba);
+        // Corners must be fully transparent (no white squircle box).
+        try t.expectEqual(@as(u8, 0), pixel(rgba, 64, 0, 0)[3]);
+        try t.expectEqual(@as(u8, 0), pixel(rgba, 64, 63, 0)[3]);
+        try t.expectEqual(@as(u8, 0), pixel(rgba, 64, 0, 63)[3]);
+        try t.expectEqual(@as(u8, 0), pixel(rgba, 64, 63, 63)[3]);
+        // Center star must be opaque and mid-luminance (neither white-out nor black-out).
+        var opaque_count: usize = 0;
+        var lum_sum: f64 = 0;
+        for (0..64 * 64) |idx| {
+            const p = rgba[idx * 4 ..][0..4];
+            if (p[3] < 200) continue;
+            opaque_count += 1;
+            const r = @as(f64, @floatFromInt(p[0])) / @as(f64, @floatFromInt(p[3]));
+            const g = @as(f64, @floatFromInt(p[1])) / @as(f64, @floatFromInt(p[3]));
+            const b = @as(f64, @floatFromInt(p[2])) / @as(f64, @floatFromInt(p[3]));
+            lum_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+        try t.expect(opaque_count > 300);
+        const avg_lum = lum_sum / @as(f64, @floatFromInt(opaque_count));
+        try t.expect(avg_lum > 0.20 and avg_lum < 0.70);
+    }
+}
 test "links, attachments and tree rows resolve the same Kubai symbol from the filename" {
     for ([_]struct { []const u8, icons.IconId }{
         .{ "D:\\dist\\Kephal-Setup-windows-amd64-dc1ceb1.exe", .package },
