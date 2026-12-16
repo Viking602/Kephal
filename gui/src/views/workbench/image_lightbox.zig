@@ -16,6 +16,7 @@ pub const Texture = struct {
     original_height: u32,
     size_bytes: i64 = 0,
     is_svg: bool = false,
+    svg_scale: f32 = 0,
 };
 const Entry = struct {
     textures: [2]?Texture = .{ null, null },
@@ -29,6 +30,7 @@ const Entry = struct {
 const DecodeJob = struct {
     path: []u8,
     size: ImageSize,
+    dpi_scale: f32 = 1.0,
 };
 
 const DecodedResult = struct {
@@ -37,6 +39,7 @@ const DecodedResult = struct {
     ok: bool = false,
     size_bytes: i64 = 0,
     is_svg: bool = false,
+    svg_scale: f32 = 0,
     pixels: []u8 = &.{},
     svg_texts: []const b.rich.svg.TextRun = &.{},
     width: u32 = 0,
@@ -93,27 +96,61 @@ fn svgSize(bytes: []const u8) [2]u32 {
     return .{ @intFromFloat(std.math.clamp(@round(w), 1, std.math.maxInt(u32))), @intFromFloat(std.math.clamp(@round(h), 1, std.math.maxInt(u32))) };
 }
 
-fn compositeSvgTexts(c: *b.C, pixels: []u8, w: u32, h: u32, runs: []const b.rich.svg.TextRun) void {
+fn compositeSvgTexts(a: std.mem.Allocator, c: *b.C, pixels: []u8, w: u32, h: u32, runs: []const b.rich.svg.TextRun) void {
+    const byte_len = @as(usize, w) * h * 4;
+    if (pixels.len < byte_len) return;
     for (runs) |run| {
         const anchor: b.ui.text.Engine.CompositeAnchor = switch (run.anchor) {
             .start => .start,
             .middle => .middle,
             .end => .end,
         };
-        c.text.compositeIntoRgba(pixels, w, h, run.text, .{
+        const spec = b.ui.text.FontSpec{
             .px = run.px,
             .weight = if (run.bold) .bold else .regular,
-        }, run.x, run.y, anchor, run.color, run.text_length);
+        };
+        if (run.blur_sigma > 0.1) {
+            const tmp = a.alloc(u8, byte_len) catch continue;
+            defer a.free(tmp);
+            @memset(tmp, 0);
+            c.text.compositeIntoRgba(tmp, w, h, run.text, spec, run.x, run.y, anchor, run.color, run.font_family);
+            b.rich.svg.blurPremulRgba(a, tmp, w, h, run.blur_sigma);
+            var i: usize = 0;
+            while (i < byte_len) : (i += 4) {
+                const sa: u16 = tmp[i + 3];
+                if (sa == 0) continue;
+                const inv_a: u16 = 255 - sa;
+                pixels[i + 0] = @intCast(@min(@as(u16, 255), @as(u16, tmp[i + 0]) + (@as(u16, pixels[i + 0]) * inv_a + 127) / 255));
+                pixels[i + 1] = @intCast(@min(@as(u16, 255), @as(u16, tmp[i + 1]) + (@as(u16, pixels[i + 1]) * inv_a + 127) / 255));
+                pixels[i + 2] = @intCast(@min(@as(u16, 255), @as(u16, tmp[i + 2]) + (@as(u16, pixels[i + 2]) * inv_a + 127) / 255));
+                pixels[i + 3] = @intCast(@min(@as(u16, 255), sa + (@as(u16, pixels[i + 3]) * inv_a + 127) / 255));
+            }
+        } else {
+            c.text.compositeIntoRgba(pixels, w, h, run.text, spec, run.x, run.y, anchor, run.color, run.font_family);
+        }
     }
 }
 
-fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, size: ImageSize) !struct { pixels: []u8, svg_texts: []const b.rich.svg.TextRun = &.{}, width: u32, height: u32, original_width: u32, original_height: u32, is_svg: bool } {
+fn quantizedDpiScale(scale: f32) f32 {
+    if (!std.math.isFinite(scale) or scale <= 1.0) return 1.0;
+    return std.math.clamp(@round(scale * 4.0) / 4.0, 1.0, 4.0);
+}
+
+fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, size: ImageSize, dpi_scale: f32) !struct { pixels: []u8, svg_texts: []const b.rich.svg.TextRun = &.{}, width: u32, height: u32, original_width: u32, original_height: u32, is_svg: bool, svg_scale: f32 = 0 } {
     const header = std.mem.trimStart(u8, bytes[0..@min(256, bytes.len)], " \t\r\n");
     if (isSvgPath(path) or std.mem.startsWith(u8, header, "<svg") or (std.mem.startsWith(u8, header, "<?xml") and std.mem.indexOf(u8, header, "<svg") != null)) {
         const natural = svgSize(bytes);
         const max_nat = b.num(@max(natural[0], natural[1]));
-        const target_max: f32 = if (size == .thumbnail) std.math.clamp(max_nat * 3.0, 256.0, 768.0) else 1024.0;
-        const factor = target_max / max_nat;
+        // Inline badges and brand lockups paint at 1:1 DIP on screen; rasterize them at the
+        // window's exact physical DPI scale so text stems grid-fit 1:1 to screen pixels with
+        // zero bilinear downsampling blur across 100%, 125%, 150%, and 200% displays.
+        const is_small_inline = natural[1] <= 72 and natural[0] <= 480;
+        const factor: f32 = if (is_small_inline)
+            quantizedDpiScale(dpi_scale)
+        else blk: {
+            const target_max: f32 = if (size == .thumbnail) 256.0 else 1024.0;
+            break :blk @min(4.0, target_max / max_nat);
+        };
         const width: u16 = @intFromFloat(@max(1, @round(b.num(natural[0]) * factor)));
         const height: u16 = @intFromFloat(@max(1, @round(b.num(natural[1]) * factor)));
         const rgba = try b.rich.svg.rasterizeRgba(a, bytes, width, height, .{ 255, 255, 255, 255 }, true);
@@ -127,6 +164,7 @@ fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, si
             .original_width = natural[0],
             .original_height = natural[1],
             .is_svg = true,
+            .svg_scale = if (is_small_inline) factor else 0,
         };
     }
     var img = try decode.decode(a, bytes);
@@ -177,13 +215,13 @@ const AsyncDecoder = struct {
         self.allocator.destroy(self);
     }
 
-    fn enqueue(self: *AsyncDecoder, path: []const u8, size: ImageSize) !void {
+    fn enqueue(self: *AsyncDecoder, path: []const u8, size: ImageSize, dpi_scale: f32) !void {
         const duped = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(duped);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) return error.DecoderStopped;
-        try self.pending.append(self.allocator, .{ .path = duped, .size = size });
+        try self.pending.append(self.allocator, .{ .path = duped, .size = size, .dpi_scale = dpi_scale });
         self.cv.broadcast(self.io);
     }
 
@@ -217,10 +255,11 @@ const AsyncDecoder = struct {
                 else
                     std.Io.Dir.cwd().readFileAlloc(self.io, job.path, a, .limited(128 << 20))) catch break :blk;
                 defer a.free(bytes);
-                const img = decodeFileBytes(a, job.path, bytes, job.size) catch break :blk;
+                const img = decodeFileBytes(a, job.path, bytes, job.size, job.dpi_scale) catch break :blk;
                 res.ok = true;
                 res.size_bytes = @intCast(bytes.len);
                 res.is_svg = img.is_svg;
+                res.svg_scale = img.svg_scale;
                 res.pixels = img.pixels;
                 res.svg_texts = img.svg_texts;
                 res.width = img.width;
@@ -352,7 +391,7 @@ pub const ImageCache = struct {
                 entry.retry_after = c.now + 5;
                 continue;
             }
-            if (item.svg_texts.len > 0) compositeSvgTexts(c, item.pixels, item.width, item.height, item.svg_texts);
+            if (item.svg_texts.len > 0) compositeSvgTexts(self.allocator, c, item.pixels, item.width, item.height, item.svg_texts);
             if (r.cb == null) r.begin() catch {
                 entry.retry_after = c.now + 2;
                 continue;
@@ -370,6 +409,7 @@ pub const ImageCache = struct {
                 .original_width = item.original_width,
                 .original_height = item.original_height,
                 .is_svg = item.is_svg,
+                .svg_scale = item.svg_scale,
                 .size_bytes = item.size_bytes,
             });
         }
@@ -392,11 +432,21 @@ pub const ImageCache = struct {
             break :fresh kv.value_ptr;
         };
         const idx = @backingInt(size);
+        const dpi = quantizedDpiScale(c.scale);
         const slot = &entry.textures[idx];
         if (slot.*) |image| {
             self.access_clock +%= 1;
             entry.last_used[idx] = self.access_clock;
             entry.last_serial[idx] = c.serial;
+            if (image.is_svg and image.svg_scale > 0 and @abs(image.svg_scale - dpi) > 0.05 and !entry.in_flight[idx] and c.now >= entry.retry_after) {
+                if (c.window != null or std.ascii.startsWithIgnoreCase(path, "https://")) {
+                    if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
+                    entry.in_flight[idx] = true;
+                    self.decoder.?.enqueue(path, size, dpi) catch {
+                        entry.in_flight[idx] = false;
+                    };
+                }
+            }
             return image;
         }
         if (c.now < entry.retry_after) return null;
@@ -405,7 +455,7 @@ pub const ImageCache = struct {
             if (c.window != null and !entry.in_flight[idx]) {
                 if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
                 entry.in_flight[idx] = true;
-                self.decoder.?.enqueue(path, size) catch {
+                self.decoder.?.enqueue(path, size, dpi) catch {
                     entry.in_flight[idx] = false;
                 };
             }
@@ -415,7 +465,7 @@ pub const ImageCache = struct {
             if (!entry.in_flight[idx]) {
                 if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
                 entry.in_flight[idx] = true;
-                self.decoder.?.enqueue(path, size) catch {
+                self.decoder.?.enqueue(path, size, dpi) catch {
                     entry.in_flight[idx] = false;
                 };
             }
@@ -429,7 +479,7 @@ pub const ImageCache = struct {
             },
         };
         defer self.allocator.free(bytes);
-        const img = decodeFileBytes(self.allocator, path, bytes, size) catch |err| switch (err) {
+        const img = decodeFileBytes(self.allocator, path, bytes, size, dpi) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 entry.retry_after = c.now + 2;
@@ -438,7 +488,7 @@ pub const ImageCache = struct {
         };
         defer self.allocator.free(img.pixels);
         defer b.rich.svg.freeTextRuns(self.allocator, img.svg_texts);
-        if (img.svg_texts.len > 0) compositeSvgTexts(c, img.pixels, img.width, img.height, img.svg_texts);
+        if (img.svg_texts.len > 0) compositeSvgTexts(self.allocator, c, img.pixels, img.width, img.height, img.svg_texts);
         if (r.cb == null) try r.begin();
         const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
         const tex = Texture{
@@ -448,6 +498,7 @@ pub const ImageCache = struct {
             .original_width = img.original_width,
             .original_height = img.original_height,
             .is_svg = img.is_svg,
+            .svg_scale = img.svg_scale,
             .size_bytes = @intCast(bytes.len),
         };
         self.storeTexture(c, r, entry, idx, tex);
@@ -467,10 +518,11 @@ pub const ImageCache = struct {
         if (host.len == 0 or host.len > 253) return null;
         var key_buf: [280]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "favicon://{s}", .{host}) catch return null;
-        const img = try decodeFileBytes(self.allocator, key, bytes, .thumbnail);
+        const dpi = quantizedDpiScale(c.scale);
+        const img = try decodeFileBytes(self.allocator, key, bytes, .thumbnail, dpi);
         defer self.allocator.free(img.pixels);
         defer b.rich.svg.freeTextRuns(self.allocator, img.svg_texts);
-        if (img.svg_texts.len > 0) compositeSvgTexts(c, img.pixels, img.width, img.height, img.svg_texts);
+        if (img.svg_texts.len > 0) compositeSvgTexts(self.allocator, c, img.pixels, img.width, img.height, img.svg_texts);
         if (r.cb == null) try r.begin();
         const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
         const entry = self.entries.getPtr(key) orelse fresh: {
@@ -487,6 +539,7 @@ pub const ImageCache = struct {
             .original_width = img.original_width,
             .original_height = img.original_height,
             .is_svg = img.is_svg,
+            .svg_scale = img.svg_scale,
             .size_bytes = @intCast(bytes.len),
         };
         self.storeTexture(c, r, entry, @backingInt(ImageSize.thumbnail), tex);

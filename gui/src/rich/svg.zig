@@ -886,17 +886,89 @@ pub const TextAnchor = enum { start, middle, end };
 
 pub const TextRun = struct {
     text: []u8,
+    font_family: []u8 = &.{},
     x: f32,
     y: f32,
     px: f32,
     text_length: f32 = 0,
+    blur_sigma: f32 = 0,
     bold: bool = false,
     anchor: TextAnchor = .start,
     color: Color = .{ 0, 0, 0, 255 },
 };
 
+/// Apply a separable 1D Gaussian blur in-place to a tightly packed premultiplied RGBA buffer.
+/// Used to composite `<text filter="url(#blur)">` soft shadows (e.g. shields.io badges).
+pub fn blurPremulRgba(a: Allocator, pixels: []u8, w: u32, h: u32, sigma: f32) void {
+    if (w == 0 or h == 0 or !std.math.isFinite(sigma) or sigma <= 0.1) return;
+    const clamped = @min(sigma, 24.0);
+    const radius: usize = @intFromFloat(@max(@as(f32, 1.0), @ceil(clamped * 2.5)));
+    if (radius == 0 or radius > 64) return;
+    var weights: [129]f32 = undefined;
+    const klen = radius * 2 + 1;
+    var wsum: f32 = 0;
+    const inv2s2 = 1.0 / (2.0 * clamped * clamped);
+    for (0..klen) |k| {
+        const d: f32 = @as(f32, @floatFromInt(k)) - @as(f32, @floatFromInt(radius));
+        const wt = @exp(-(d * d) * inv2s2);
+        weights[k] = wt;
+        wsum += wt;
+    }
+    if (wsum <= 0) return;
+    for (0..klen) |k| weights[k] /= wsum;
+
+    const total = @as(usize, w) * h * 4;
+    if (pixels.len < total) return;
+    const tmp = a.alloc(u8, total) catch return;
+    defer a.free(tmp);
+
+    const wu: usize = w;
+    const hu: usize = h;
+    const irad: isize = @intCast(radius);
+    const iw: isize = @intCast(wu);
+    const ih: isize = @intCast(hu);
+
+    // Horizontal pass: pixels -> tmp (zero-padded outside image edges so badge edges never bleed).
+    for (0..hu) |y| {
+        const row = y * wu;
+        for (0..wu) |x| {
+            var acc = [4]f32{ 0, 0, 0, 0 };
+            const ix: isize = @intCast(x);
+            for (0..klen) |k| {
+                const sx = ix + @as(isize, @intCast(k)) - irad;
+                if (sx < 0 or sx >= iw) continue;
+                const off = (row + @as(usize, @intCast(sx))) * 4;
+                const wt = weights[k];
+                inline for (0..4) |c| acc[c] += @as(f32, @floatFromInt(pixels[off + c])) * wt;
+            }
+            const dst_off = (row + x) * 4;
+            inline for (0..4) |c| tmp[dst_off + c] = @intFromFloat(std.math.clamp(@round(acc[c]), 0, 255));
+        }
+    }
+
+    // Vertical pass: tmp -> pixels.
+    for (0..hu) |y| {
+        const iy: isize = @intCast(y);
+        for (0..wu) |x| {
+            var acc = [4]f32{ 0, 0, 0, 0 };
+            for (0..klen) |k| {
+                const sy = iy + @as(isize, @intCast(k)) - irad;
+                if (sy < 0 or sy >= ih) continue;
+                const off = (@as(usize, @intCast(sy)) * wu + x) * 4;
+                const wt = weights[k];
+                inline for (0..4) |c| acc[c] += @as(f32, @floatFromInt(tmp[off + c])) * wt;
+            }
+            const dst_off = (y * wu + x) * 4;
+            inline for (0..4) |c| pixels[dst_off + c] = @intFromFloat(std.math.clamp(@round(acc[c]), 0, 255));
+        }
+    }
+}
+
 pub fn freeTextRuns(a: Allocator, runs: []const TextRun) void {
-    for (runs) |r| a.free(r.text);
+    for (runs) |r| {
+        a.free(r.text);
+        if (r.font_family.len > 0) a.free(r.font_family);
+    }
     if (runs.len > 0) a.free(runs);
 }
 
@@ -989,14 +1061,17 @@ fn parseBoldWeight(raw: []const u8) bool {
     return n >= 600;
 }
 
-/// Extract `<text>` elements from `data` mapped into destination `(w, h)` pixel
-/// coordinates matching `rasterizeRgba`. Enables crisp text rendering in brand
-/// lockups and shields.io SVG badges across all platforms.
+/// Extract `<text>` elements from `data` (including nested `data:image/svg+xml` `<image>`
+/// payloads) mapped into destination `(w, h)` pixel coordinates matching `rasterizeRgba`.
+/// Enables crisp text rendering in brand lockups and shields.io SVG badges across all platforms.
 pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba: Color, dark: bool) ![]TextRun {
-    if (w == 0 or h == 0 or std.ascii.findIgnoreCase(data, "<text") == null) return &.{};
+    if (w == 0 or h == 0) return &.{};
+    if (std.ascii.findIgnoreCase(data, "<text") == null and std.ascii.findIgnoreCase(data, "<image") == null) return &.{};
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const doc = try xml.Document.parse(arena.allocator(), data, dark);
+    const ar = arena.allocator();
+    const doc = try xml.Document.parse(ar, data, dark);
+    if (doc.nodes.items.len == 0) return &.{};
     const root = doc.nodes.items[0];
     var origin: P = .{ 0, 0 };
     var size: P = .{ paint.number(root.attr("width") orelse "", 24), paint.number(root.attr("height") orelse "", 24) };
@@ -1011,23 +1086,54 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
     const pad = geom.times(grid - geom.times(size, fit), 0.5);
     const root_m: Matrix = .{ .a = fit, .d = fit, .e = pad[0] - origin[0] * fit, .f = pad[1] - origin[1] * fit };
 
+    var runs: std.ArrayList(TextRun) = .empty;
+    errdefer {
+        for (runs.items) |r| {
+            a.free(r.text);
+            if (r.font_family.len > 0) a.free(r.font_family);
+        }
+        runs.deinit(a);
+    }
+    try extractTextRunsInto(a, ar, data, doc, root_m, size, ink_rgba, dark, &runs, 0);
+    return runs.toOwnedSlice(a);
+}
+
+fn extractTextRunsInto(
+    a: Allocator,
+    ar: Allocator,
+    data: []const u8,
+    doc: xml.Document,
+    root_m: Matrix,
+    view_size: P,
+    ink_rgba: Color,
+    dark: bool,
+    runs: *std.ArrayList(TextRun),
+    embed_depth: usize,
+) anyerror!void {
+    if (embed_depth > 12) return;
     const TextState = struct {
         m: Matrix,
         fill: []const u8 = "black",
+        font_family: []const u8 = "",
         opacity: f64 = 1,
         font_size: f64 = 16,
         bold: bool = false,
         anchor: TextAnchor = .start,
-        has_filter: bool = false,
+        filter_id: ?usize = null,
+        unsupported_filter: bool = false,
     };
     var stack: [32]TextState = undefined;
     var depth: usize = 1;
     stack[0] = .{ .m = root_m };
-
-    var runs: std.ArrayList(TextRun) = .empty;
-    errdefer {
-        for (runs.items) |r| a.free(r.text);
-        runs.deinit(a);
+    if (doc.nodes.items.len > 0) {
+        const root = doc.nodes.items[0];
+        if (root.prop("fill")) |f| stack[0].fill = f;
+        if (root.prop("font-family")) |ff| stack[0].font_family = ff;
+        if (root.prop("font-size")) |fs| stack[0].font_size = paint.number(fs, stack[0].font_size);
+        if (root.prop("font-weight")) |fw| stack[0].bold = parseBoldWeight(fw);
+        if (root.prop("text-anchor")) |ta| {
+            if (std.ascii.eqlIgnoreCase(ta, "middle")) stack[0].anchor = .middle else if (std.ascii.eqlIgnoreCase(ta, "end")) stack[0].anchor = .end else stack[0].anchor = .start;
+        }
     }
 
     var i: usize = 0;
@@ -1061,7 +1167,8 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
 
         const is_g = std.ascii.eqlIgnoreCase(tag, "g");
         const is_text = std.ascii.eqlIgnoreCase(tag, "text");
-        if (!is_g and !is_text) {
+        const is_image = std.ascii.eqlIgnoreCase(tag, "image");
+        if (!is_g and !is_text and !is_image) {
             i = gt + 1;
             continue;
         }
@@ -1069,6 +1176,7 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
         var st = stack[depth - 1];
         if (findXmlAttr(raw_tag, "transform")) |tr| st.m = st.m.mul(geom.transform(tr));
         if (findXmlAttr(raw_tag, "fill")) |f| st.fill = f;
+        if (findXmlAttr(raw_tag, "font-family")) |ff| st.font_family = ff;
         if (findXmlAttr(raw_tag, "opacity")) |op| st.opacity *= std.math.clamp(paint.measure(op, 1, 1), 0, 1);
         if (findXmlAttr(raw_tag, "fill-opacity")) |op| st.opacity *= std.math.clamp(paint.measure(op, 1, 1), 0, 1);
         if (findXmlAttr(raw_tag, "font-size")) |fs| st.font_size = paint.number(fs, st.font_size);
@@ -1078,7 +1186,29 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
         }
         if (findXmlAttr(raw_tag, "filter")) |flt| {
             const tf = std.mem.trim(u8, flt, " \t\r\n");
-            if (tf.len > 0 and !std.ascii.eqlIgnoreCase(tf, "none")) st.has_filter = true;
+            if (tf.len == 0 or std.ascii.eqlIgnoreCase(tf, "none")) {
+                st.filter_id = null;
+                st.unsupported_filter = false;
+            } else if (doc.ref(tf)) |fid| {
+                const fnode = doc.nodes.items[fid];
+                var has_blur = false;
+                for (doc.nodes.items[fid + 1 .. fnode.end]) |child| {
+                    if (eq(child.name, "feGaussianBlur")) {
+                        has_blur = true;
+                        break;
+                    }
+                }
+                if (has_blur) {
+                    st.filter_id = fid;
+                    st.unsupported_filter = false;
+                } else {
+                    st.filter_id = null;
+                    st.unsupported_filter = true;
+                }
+            } else {
+                st.filter_id = null;
+                st.unsupported_filter = true;
+            }
         }
 
         if (is_g) {
@@ -1087,6 +1217,51 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
                 depth += 1;
             }
             i = gt + 1;
+            continue;
+        }
+
+        if (is_image) {
+            i = gt + 1;
+            if (st.opacity <= 0.01 or st.unsupported_filter or st.filter_id != null) continue;
+            const href = std.mem.trim(u8, findXmlAttr(raw_tag, "href") orelse findXmlAttr(raw_tag, "xlink:href") orelse continue, " \t\r\n");
+            const sub_svg = decodeEmbeddedSvgDataUri(ar, href) orelse continue;
+            if (std.ascii.findIgnoreCase(sub_svg, "<text") == null and std.ascii.findIgnoreCase(sub_svg, "<image") == null) continue;
+            const ix = if (findXmlAttr(raw_tag, "x")) |xv| paint.measure(xv, view_size[0], 0) else 0;
+            const iy = if (findXmlAttr(raw_tag, "y")) |yv| paint.measure(yv, view_size[1], 0) else 0;
+            const iw = if (findXmlAttr(raw_tag, "width")) |wv| paint.measure(wv, view_size[0], 0) else 0;
+            const ih = if (findXmlAttr(raw_tag, "height")) |hv| paint.measure(hv, view_size[1], 0) else 0;
+            if (iw <= 0 or ih <= 0) continue;
+            const sub_doc = xml.Document.parse(ar, sub_svg, dark) catch continue;
+            if (sub_doc.nodes.items.len == 0) continue;
+            const sub_root = sub_doc.nodes.items[0];
+            var sub_origin: P = .{ 0, 0 };
+            var sub_size: P = .{ paint.number(sub_root.attr("width") orelse "", iw), paint.number(sub_root.attr("height") orelse "", ih) };
+            if (sub_root.attr("viewBox")) |box| {
+                var nums: geom.Numbers = .{ .s = box };
+                var parsed_box: [4]f64 = undefined;
+                var ok = true;
+                for (0..4) |k| {
+                    if (nums.next()) |v| parsed_box[k] = v else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    sub_origin = .{ parsed_box[0], parsed_box[1] };
+                    sub_size = .{ parsed_box[2], parsed_box[3] };
+                }
+            }
+            if (sub_size[0] <= 0 or sub_size[1] <= 0) continue;
+            const sub_fit = @min(iw / sub_size[0], ih / sub_size[1]);
+            const sub_px = ix + (iw - sub_size[0] * sub_fit) * 0.5;
+            const sub_py = iy + (ih - sub_size[1] * sub_fit) * 0.5;
+            const sub_local: Matrix = .{
+                .a = sub_fit,
+                .d = sub_fit,
+                .e = sub_px - sub_origin[0] * sub_fit,
+                .f = sub_py - sub_origin[1] * sub_fit,
+            };
+            try extractTextRunsInto(a, ar, sub_svg, sub_doc, st.m.mul(sub_local), sub_size, ink_rgba, dark, runs, embed_depth + 1);
             continue;
         }
 
@@ -1102,8 +1277,21 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
         const inner = data[gt + 1 .. gt + 1 + close_rel];
         i = gt + 1 + close_rel + 7;
 
-        if (st.opacity <= 0.01 or std.ascii.eqlIgnoreCase(st.fill, "none") or st.has_filter) continue;
-        // Skip hidden accessibility duplicates (e.g. aria-hidden="true" shadow text is kept, fill="none" and blurred shadow duplicates skipped).
+        if (st.opacity <= 0.01 or std.ascii.eqlIgnoreCase(st.fill, "none") or st.unsupported_filter) continue;
+        // Resolve Gaussian blur sigma if this run references a `<filter>` with `<feGaussianBlur>`.
+        var blur_sigma: f32 = 0;
+        if (st.filter_id) |fid| {
+            const fnode = doc.nodes.items[fid];
+            for (doc.nodes.items[fid + 1 .. fnode.end]) |child| {
+                if (eq(child.name, "feGaussianBlur")) {
+                    const s = blurSigma(child, st.m);
+                    if (std.math.isFinite(s[0]) and std.math.isFinite(s[1])) {
+                        blur_sigma = @floatCast(@min(@as(f64, 24.0), @max(s[0], s[1])));
+                    }
+                    break;
+                }
+            }
+        }
         const ux = if (findXmlAttr(raw_tag, "x")) |xv| paint.number(xv, 0) else 0;
         const uy = if (findXmlAttr(raw_tag, "y")) |yv| paint.number(yv, 0) else 0;
         const pos = st.m.apply(.{ ux, uy });
@@ -1129,18 +1317,21 @@ pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba:
             a.free(decoded);
             continue;
         }
+        const fam_copy: []u8 = if (st.font_family.len > 0) try a.dupe(u8, st.font_family) else &.{};
+        errdefer if (fam_copy.len > 0) a.free(fam_copy);
         try runs.append(a, .{
             .text = decoded,
+            .font_family = fam_copy,
             .x = @floatCast(pos[0]),
             .y = @floatCast(pos[1]),
             .px = px,
             .text_length = text_length,
+            .blur_sigma = blur_sigma,
             .bold = st.bold,
             .anchor = st.anchor,
             .color = col,
         });
     }
-    return runs.toOwnedSlice(a);
 }
 
 test "extractTextRuns parses lockup and shields.io SVG text with transform, anchor and premultiplied opacity" {
@@ -1209,11 +1400,26 @@ test "extractTextRuns parses lockup and shields.io SVG text with transform, anch
     }
     try std.testing.expect(logo_white_px > 200);
 
-    // Filtered blur shadow is skipped, keeping crisp 30% drop shadow + white label with scaled textLength.
+    // Blurred halo shadow (sigma = 16 * 0.1 * 3 = 4.8px), crisp 30% drop shadow, and white label.
     const runs3 = try extractTextRuns(a, zig_badge, 267, 60, .{ 255, 255, 255, 255 }, false);
     defer freeTextRuns(a, runs3);
-    try std.testing.expectEqual(@as(usize, 2), runs3.len);
+    try std.testing.expectEqual(@as(usize, 3), runs3.len);
     try std.testing.expectEqualStrings("Zig", runs3[0].text);
-    try std.testing.expectApproxEqAbs(@as(f32, 51), runs3[0].text_length, 0.5);
-    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, runs3[1].color);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.8), runs3[0].blur_sigma, 0.1);
+    try std.testing.expectEqual(@as(f32, 0), runs3[1].blur_sigma);
+    try std.testing.expectApproxEqAbs(@as(f32, 51), runs3[1].text_length, 0.5);
+    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, runs3[2].color);
+
+    // Embedded SVG <image> containing <text> also extracts text runs mapped into the parent canvas.
+    const nested_text_svg =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+        \\  <image x="10" y="0" width="20" height="20" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2020%2020%22%3E%3Ctext%20x%3D%2210%22%20y%3D%2214%22%20font-size%3D%2210%22%20fill%3D%22%23fff%22%3EHi%3C%2Ftext%3E%3C%2Fsvg%3E"/>
+        \\</svg>
+    ;
+    const runs4 = try extractTextRuns(a, nested_text_svg, 80, 40, .{ 255, 255, 255, 255 }, false);
+    defer freeTextRuns(a, runs4);
+    try std.testing.expectEqual(@as(usize, 1), runs4.len);
+    try std.testing.expectEqualStrings("Hi", runs4[0].text);
+    try std.testing.expectApproxEqAbs(@as(f32, 40), runs4[0].x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 28), runs4[0].y, 0.5);
 }

@@ -435,6 +435,7 @@ pub const Desktop = struct {
             .height = tex.height,
             .original_width = tex.original_width,
             .original_height = tex.original_height,
+            .is_svg = tex.is_svg,
         };
     }
     fn openWorkspaceLightbox(ctx: ?*anyopaque, c: *w.UiContext, doc_path: Str, raw_url: Str, alt: Str, box: w.Rect, key: u64) void {
