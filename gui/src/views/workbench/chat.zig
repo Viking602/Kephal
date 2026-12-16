@@ -181,6 +181,8 @@ const Segment = struct {
     end: usize,
     key: u64,
     parent_turn: u64 = 0,
+    /// Canonical built-in runtime ID (static literal) of the agent that executed this turn.
+    runtime: []const u8 = "",
     calls: usize = 0,
     edits: usize = 0,
     subagents: AgentSummary = .{},
@@ -1019,6 +1021,55 @@ fn assistantRuntime(f: *const b.Frame, title: []const u8) []const u8 {
     }
     return "";
 }
+
+fn runRuntime(f: *const b.Frame, run_id: []const u8) []const u8 {
+    if (run_id.len == 0) return "";
+    if (f.run) |active| if (b.same(active.ID, run_id)) {
+        const rt = b.p.canonicalRuntimeId(active.Runtime);
+        if (rt.len > 0) return rt;
+    };
+    for (f.snap.Runs orelse &.{}) |run| {
+        if (!b.same(run.ID, run_id)) continue;
+        const rt = b.p.canonicalRuntimeId(run.Runtime);
+        if (rt.len > 0) return rt;
+        break;
+    }
+    return "";
+}
+
+fn entryRuntime(f: *const b.Frame, e: b.p.Entry) []const u8 {
+    const from_entry = b.p.canonicalRuntimeId(e.Runtime);
+    if (from_entry.len > 0) return from_entry;
+    const from_title = b.p.canonicalRuntimeId(e.Title);
+    if (from_title.len > 0) return from_title;
+    const from_run = runRuntime(f, e.RunID);
+    if (from_run.len > 0) return from_run;
+    return assistantRuntime(f, "");
+}
+
+fn turnRuntimeFor(f: *const b.Frame, rows: []const Segment, run_id: []const u8) []const u8 {
+    const entries = f.store.timeline;
+    for (rows) |seg| {
+        const end = @min(seg.end, entries.len);
+        if (seg.start >= end) continue;
+        for (entries[seg.start..end]) |entry| {
+            const rt = b.p.canonicalRuntimeId(entry.Runtime);
+            if (rt.len > 0) return rt;
+        }
+    }
+    const from_run = runRuntime(f, run_id);
+    if (from_run.len > 0) return from_run;
+    for (rows) |seg| {
+        const end = @min(seg.end, entries.len);
+        if (seg.start >= end) continue;
+        for (entries[seg.start..end]) |entry| {
+            if (!b.same(entry.Kind, "assistant")) continue;
+            const rt = b.p.canonicalRuntimeId(entry.Title);
+            if (rt.len > 0) return rt;
+        }
+    }
+    return assistantRuntime(f, "");
+}
 const Status = enum {
     complete,
     running,
@@ -1203,13 +1254,14 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     const s = &f.s.timeline;
     const a = f.s.allocator;
     const entries = f.store.timeline;
+    const turn_runtime = turnRuntimeFor(f, rows, run_id);
     var body = rows;
     if (body.len > 0 and inputEntry(entries[body[0].start])) {
         try s.segments.append(a, body[0]);
         body = body[1..];
     }
     if (!live and body.len == 0) return;
-    var header = Segment{ .kind = .turn, .key = turnKey(f.store.active_thread, run_id), .start = if (body.len > 0) body[0].start else entries.len, .end = if (body.len > 0) body[body.len - 1].end else entries.len, .live = live };
+    var header = Segment{ .kind = .turn, .key = turnKey(f.store.active_thread, run_id), .start = if (body.len > 0) body[0].start else entries.len, .end = if (body.len > 0) body[body.len - 1].end else entries.len, .runtime = turn_runtime, .live = live };
     if (live) {
         header.expandable = body.len > 0;
         for (body) |g| {
@@ -2149,7 +2201,7 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
         seconds = s.displayed_seconds;
     }
     const open = if (g.live) !f.s.timeline.live_collapsed.contains(g.key) else f.s.timeline.expanded.contains(g.key);
-    try turnLine(f, g, head, assistantRuntime(f, ""), if (g.live or g.duration_us > 0) seconds else null, f.s.timeline.turnFoldProgress(g.key, open));
+    try turnLine(f, g, head, if (g.runtime.len > 0) g.runtime else assistantRuntime(f, ""), if (g.live or g.duration_us > 0) seconds else null, f.s.timeline.turnFoldProgress(g.key, open));
     const age = c.workbench_time - f.s.timeline.header_start;
     if (g.live and age >= 0 and age < 0.22 and !c.instant_transition and !c.paused() and b.isAnimatingRun(f, f.run)) {
         const u: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, age / 0.22));
@@ -3075,6 +3127,70 @@ test "live and settled replies share turn branding and both subagent chips open 
     try std.testing.expect(!s.segments.items[0].omit_avatar and s.segments.items[1].omit_avatar);
 }
 
+test "switching current session agent does not change historically executed turn or entry agents" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "agent-history-test");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    const t = try b.ui.tester.Tester.init(a, 800, 500, true);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    try store.select("project", "thread");
+
+    const runs = [_]b.p.Run{
+        .{ .ID = "r1", .ThreadID = "thread", .State = "completed", .Runtime = "codex", .StartedAt = "2026-12-16T00:00:00Z", .FinishedAt = "2026-12-16T00:00:05Z" },
+        .{ .ID = "r2", .ThreadID = "thread", .State = "completed", .Runtime = "claude", .StartedAt = "2026-12-16T00:01:00Z", .FinishedAt = "2026-12-16T00:01:08Z" },
+        .{ .ID = "r3", .ThreadID = "thread", .State = "running", .Runtime = "agy", .StartedAt = "2026-12-16T00:02:00Z" },
+    };
+    const entries = [_]b.p.Entry{
+        // Turn 1: explicit Entry.Runtime = "codex"
+        .{ .Seq = 1, .ID = "e1", .RunID = "r1", .Runtime = "codex", .Kind = "input", .Text = "First question" },
+        .{ .Seq = 2, .ID = "e2", .RunID = "r1", .Runtime = "codex", .Kind = "tool", .Title = "read", .Text = "{}", .Status = "completed" },
+        .{ .Seq = 3, .ID = "e3", .RunID = "r1", .Runtime = "codex", .Kind = "assistant", .Text = "Codex answer", .Status = "completed" },
+        // Turn 2: legacy Entry with empty Runtime, resolved via Run.Runtime = "claude"
+        .{ .Seq = 4, .ID = "e4", .RunID = "r2", .Kind = "input", .Text = "Second question" },
+        .{ .Seq = 5, .ID = "e5", .RunID = "r2", .Kind = "assistant", .Text = "Claude answer", .Status = "completed" },
+        // Turn 3: active live run executing on AGY
+        .{ .Seq = 6, .ID = "e6", .RunID = "r3", .Runtime = "agy", .Kind = "input", .Text = "Third question" },
+        .{ .Seq = 7, .ID = "e7", .RunID = "r3", .Runtime = "agy", .Kind = "assistant", .Text = "AGY streaming", .Status = "inProgress" },
+    };
+    store.timeline = &entries;
+
+    // User switches the current session composer to OpenCode while history contains Codex/Claude and AGY is running.
+    var frame = b.Frame{
+        .c = t.ctx,
+        .s = &work,
+        .store = &store,
+        .snap = .{ .Runs = &runs },
+        .thread = .{ .ID = "thread", .Runtime = "opencode", .Model = "opencode/big-pickle" },
+        .run = runs[2],
+    };
+    try work.compose.bind(&frame);
+    try std.testing.expectEqualStrings("opencode", frame.thread_model.runtime);
+    try std.testing.expectEqualStrings("agy", b.composer.activeRunRuntime(&frame));
+
+    _ = try segments(&frame);
+    var turn_runtimes: [3][]const u8 = @splat("");
+    var turn_n: usize = 0;
+    for (work.timeline.segments.items) |seg| {
+        if (seg.kind == .turn and turn_n < turn_runtimes.len) {
+            turn_runtimes[turn_n] = seg.runtime;
+            turn_n += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), turn_n);
+    try std.testing.expectEqualStrings("codex", turn_runtimes[0]);
+    try std.testing.expectEqualStrings("claude", turn_runtimes[1]);
+    try std.testing.expectEqualStrings("agy", turn_runtimes[2]);
+
+    // Entry-level assistant avatar & usage resolvers also retain each turn's original runtime.
+    try std.testing.expectEqualStrings("codex", entryRuntime(&frame, entries[2]));
+    try std.testing.expectEqualStrings("claude", entryRuntime(&frame, entries[4]));
+    try std.testing.expectEqualStrings("agy", entryRuntime(&frame, entries[6]));
+}
+
 fn motionAllowed(f: *b.Frame) bool {
     if (f.c.paused() or f.c.instant_transition or !f.store.connected or f.s.needs_reconcile) return false;
     if (f.run != null) return b.isAnimatingRun(f, f.run);
@@ -3320,7 +3436,7 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const cache_known = (known == .bool and known.bool) or inclusive_cache or cached_tok > 0 or write_tok > 0;
     const dur_ms = @max(tools.number(doc.args, &.{"duration_ms"}), tools.number(usage, &.{"duration_ms"}));
     const seconds = @as(f64, @floatFromInt(dur_ms)) / 1000;
-    const rate = b.telemetry.captionRate(doc.args, f.thread.Runtime);
+    const rate = b.telemetry.captionRate(doc.args, entryRuntime(f, e));
     var line = UsageLine{ .area = r, .x = r.x, .y = r.y };
     if (rate > 0) {
         const tps = if (rate >= 100) try std.fmt.allocPrint(a, "{d:.0} tok/s", .{rate}) else try std.fmt.allocPrint(a, "{d:.1} tok/s", .{rate});
@@ -3459,7 +3575,7 @@ fn queuePromotionFor(f: *const b.Frame, run: b.p.Run) b.p.PromoteRunParams {
     const active = f.run orelse return out;
     if (!b.same(active.State, "running") or f.thread.TaskID.len > 0) return out;
     if (active.Kind.len > 0 and !b.same(active.Kind, "agent")) return out;
-    const rt = b.fallback(f.thread_model.runtime, f.thread.Runtime);
+    const rt = b.fallback(active.Runtime, b.fallback(f.thread_model.runtime, f.thread.Runtime));
     if (!b.composer.supportsSteerRuntime(rt)) return out;
     const has_del = if (run.Delegations) |dl| dl.len > 0 else false;
     const has_sk = if (run.Skills) |sk| sk.len > 0 else false;
@@ -4238,11 +4354,11 @@ fn recoveryAction(c: *b.C, key: u64, r: b.R, icon: w.IconId, label: []const u8, 
     return hit.clicked;
 }
 
-fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, status: []const u8, detail: []const u8) !f32 {
+fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_hint: []const u8, status: []const u8, detail: []const u8) !f32 {
     const c = f.c;
     const p = c.palette;
     const interrupted = b.contains(status, "interrupt") or b.contains(status, "cancel");
-    const agent = b.fallback(f.thread.Runtime, f.thread_model.runtime);
+    const agent = b.fallback(b.p.canonicalRuntimeId(runtime_hint), b.fallback(runRuntime(f, run_id), b.fallback(f.thread.Runtime, f.thread_model.runtime)));
     const heading = if (interrupted)
         try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ assistantName(b.p.canonicalRuntimeId(agent)) orelse b.fallback(agent, "Kephal"), f.s.tr("Interrupted", "已中断") })
     else
@@ -4610,7 +4726,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         } else if (b.same(e.Kind, "hook")) {
             h = try paintHookRow(f, key, r, e);
         } else if (b.same(e.Kind, "result") and (b.contains(e.Status, "fail") or b.contains(e.Status, "err") or b.contains(e.Status, "interrupt") or b.contains(e.Status, "cancel"))) {
-            h = try paintRecoveryBar(f, key, r, e.RunID, e.Status, e.Text);
+            h = try paintRecoveryBar(f, key, r, e.RunID, e.Runtime, e.Status, e.Text);
         } else if (segment.kind == .reasoning) {
             // paintReasoning animates the body separately from its action strip.
             if (segment.live and intro != null) arrival_key = null;
@@ -4632,7 +4748,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 const avatar = rect(r.x, r.y, 22, 22);
                 try c.border(avatar, 7, p.surface_raised, p.border, 1);
                 const mark = rect(avatar.x + 4.25, avatar.y + 4.25, 13.5, 13.5);
-                const runtime = assistantRuntime(f, e.Title);
+                const runtime = entryRuntime(f, e);
                 if (runtime.len == 0) try c.kephalMark(mark) else try agents.paintBrand(c, runtime, mark);
                 try c.labelWeight(rect(r.x + 29, r.y, r.w - 36, 22), assistantName(runtime) orelse "Kephal", 12.5, .semibold, p.text, false);
                 h = 28;
@@ -4708,7 +4824,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         if (!b.chat_navigator.isSelfHighlightedRow(segment.kind, e)) try b.chat_navigator.paintArrivalHighlight(f, key, rect(r.x, r.y, r.w, h));
     } else if (has_recovery and i < recovery_end) {
         const fr = failed_run.?;
-        h = try paintRecoveryBar(f, b.keyId(b.id("chat.recovery"), fr.ID), r, fr.ID, fr.State, fr.Detail);
+        h = try paintRecoveryBar(f, b.keyId(b.id("chat.recovery"), fr.ID), r, fr.ID, fr.Runtime, fr.State, fr.Detail);
     } else if (s.show_now and i < now_end) {
         s.live_row_painted = true;
         h = try unfoldStatus(f, r, null);

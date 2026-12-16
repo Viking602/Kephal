@@ -1113,7 +1113,7 @@ fn finishJobLocked(d: *Daemon, ar: Allocator, job: *Job, out_in: Outcome) !void 
     }
     const rid = try std.fmt.allocPrint(ar, "{s}-result", .{run_id});
     try saveEntryLocked(d, ar, .{ .id = rid, .thread_id = thread_id, .run_id = run_id, .kind = "result", .text = out.detail, .status = out.state }, "EntryUpdated", epoch);
-    if (out.session_id.len > 0) d.updateThreadProviderIdLocked(thread_id, out.session_id, now);
+    if (out.session_id.len > 0) d.updateThreadProviderIdLocked(thread_id, if (job.spec.kind == .review) "claude" else "", out.session_id, now);
 
     const ev = try d.store.emitEvent("RunFinished", "host", thread_id, run_id, epoch, null);
     d.event_cv.broadcast(gio());

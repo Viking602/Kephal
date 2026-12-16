@@ -870,6 +870,7 @@ const LiveSink = struct {
         rb.fieldString(self.a, &f, "ID", eid) catch return;
         rb.fieldString(self.a, &f, "ThreadID", self.thread_id) catch return;
         rb.fieldString(self.a, &f, "RunID", self.run_id) catch return;
+        if (self.runtime_id.len > 0) rb.fieldString(self.a, &f, "Runtime", self.runtime_id) catch return;
         rb.fieldInt(self.a, &f, "Seq", seq) catch return;
         rb.fieldString(self.a, &f, "Kind", kind) catch return;
         if (title.len > 0) rb.fieldString(self.a, &f, "Title", title) catch return;
@@ -4763,6 +4764,8 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             rrb.fieldString(a, &rf, "ID", spec.run_id) catch return;
             rrb.fieldString(a, &rf, "ThreadID", spec.thread_id) catch return;
             rrb.fieldString(a, &rf, "Kind", "agent") catch return;
+            rrb.fieldString(a, &rf, "Runtime", rt) catch return;
+            if (spec.model.len > 0) rrb.fieldString(a, &rf, "Model", spec.model) catch return;
             rrb.fieldString(a, &rf, "Input", spec.prompt) catch return;
             rrb.fieldString(a, &rf, "ProviderID", if (persist_bound_session) sink.outcome.bound_session_id else spec.provider_id) catch return;
             rrb.fieldString(a, &rf, "WriterID", spec.writer_id) catch return;
@@ -4794,7 +4797,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 ) catch {};
             }
             if (persist_bound_session) {
-                daemon.updateThreadProviderIdLocked(spec.thread_id, sink.outcome.bound_session_id, finished_at);
+                daemon.updateThreadProviderIdLocked(spec.thread_id, rt, sink.outcome.bound_session_id, finished_at);
             }
             const ev_seq = daemon.store.emitEvent("RunFinished", rt, spec.thread_id, spec.run_id, @as(i64, @intCast(spec.epoch)), null) catch 0;
             daemon.event_cv.broadcast(io);

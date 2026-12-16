@@ -626,6 +626,14 @@ pub fn supportsSteerRuntime(rt: []const u8) bool {
     return b.same(rt, "codex") or b.same(rt, "agy") or b.same(rt, "dim") or b.same(rt, "pi") or b.same(rt, "opencode");
 }
 
+pub fn activeRunRuntime(f: *const b.Frame) []const u8 {
+    if (f.run) |run| {
+        const rt = b.p.canonicalRuntimeId(run.Runtime);
+        if (rt.len > 0) return rt;
+    }
+    return f.thread_model.runtime;
+}
+
 pub fn canSteer(active: ?b.p.Run, runtime: []const u8) bool {
     const run = active orelse return false;
     return b.same(run.State, "running") and (run.Kind.len == 0 or b.same(run.Kind, "agent")) and supportsSteerRuntime(runtime);
@@ -851,7 +859,8 @@ fn submitMode(f: *b.Frame, force_steer: bool) !void {
     const has_ann = f.s.timeline.annotations.items.items.len > 0;
     if (raw_src.len == 0 and !hasStructuredDraft(d) and !has_ann) return;
     const steer = f.run != null and force_steer;
-    if (steer and (!f.store.connected or !canSteer(f.run, f.thread_model.runtime) or !canSteerDraft(d, f.thread_model.runtime))) return;
+    const run_rt = activeRunRuntime(f);
+    if (steer and (!f.store.connected or !canSteer(f.run, run_rt) or !canSteerDraft(d, run_rt))) return;
     const a = f.c.temp();
     const formatted = if (has_ann) try b.chat_annotations.formatForPrompt(a, f.s.timeline.annotations.items.items, raw_src) else try a.dupe(u8, raw_src);
     if (steer and formatted.len > 32 * 1024) return;
@@ -1080,7 +1089,7 @@ fn intercept(f: *b.Frame, k: w.Key, mods: w.Mods) !bool {
 
 fn composerPlaceholder(f: *b.Frame) []const u8 {
     if (f.run == null) return f.s.tr("Ask anything…", "想问什么都可以…");
-    if (canSteer(f.run, f.thread_model.runtime)) {
+    if (canSteer(f.run, activeRunRuntime(f))) {
         return f.s.tr("Type a message to queue or steer…", "输入下一条排队消息，或直接引导当前回合…");
     }
     return f.s.tr("Type a message to queue…", "输入下一条排队消息，当前回合结束后自动发送…");
@@ -2048,7 +2057,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         try c.icon(.arrow_up, rect(send_r.x + 7.5, send_r.y + 7.5, 15, 15), if (ready) b.ui.theme.hex(0xffffff) else p.text_subtle);
         if (send_hit.focused and c.focus_visible) try c.border(send_r, 15, @splat(0), p.focus, 1.5);
         if (send_hit.hovered and ready) {
-            const tip = if (canSteer(f.run, f.thread_model.runtime))
+            const tip = if (canSteer(f.run, activeRunRuntime(f)))
                 f.s.tr("Enter: Queue message · Alt+Enter: Steer", "Enter 排队发送 · Alt+Enter 立即插话")
             else if (f.run != null)
                 f.s.tr("Queue message (Enter)", "排队发送 (Enter)")
@@ -2078,11 +2087,12 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         right_x = stop_r.x - 6;
     }
 
-    if (canSteer(f.run, f.thread_model.runtime) and ready) {
+    const run_rt = activeRunRuntime(f);
+    if (canSteer(f.run, run_rt) and ready) {
         const steer_lbl = f.s.tr("Steer", "引导");
         const steer_w = 40 + try b.textWidth(c, steer_lbl, 12, b.weight(540));
         const steer_r = rect(right_x - steer_w, toolbar_y, steer_w, 30);
-        const disabled = !f.store.connected or !canSteerDraft(d, f.thread_model.runtime) or d.editor.text().len > 32 * 1024;
+        const disabled = !f.store.connected or !canSteerDraft(d, run_rt) or d.editor.text().len > 32 * 1024;
         const sh = try c.control(b.id("composer.steer"), steer_r, !disabled);
         const theme = b.ui.theme;
         const white = theme.hex(0xffffff);

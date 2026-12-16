@@ -240,6 +240,7 @@ pub const Entry = struct {
     ID: String = "",
     ThreadID: String = "",
     RunID: String = "",
+    Runtime: String = "",
     Seq: i64 = 0,
     Kind: String = "",
     Title: String = "",
