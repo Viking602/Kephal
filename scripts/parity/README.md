@@ -1,7 +1,7 @@
-# Parity gates
+# Historical Migration Parity Gates
 
-These scripts compare the Go reference tree with the Zig tree.
-They read the repository only. They write to `OUT`, or to a new temporary directory when `OUT` is not set.
+These archival audit scripts compare the historical Go reference commit (`adcd38fc72cb7720bdea75beff7ed9f6f4620c76`) against the current pure-Zig repository.
+They read the repository only and write reports to `OUT`, or to a new temporary directory when `OUT` is not set.
 
 Run all gates:
 
