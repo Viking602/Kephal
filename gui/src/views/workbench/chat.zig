@@ -1837,7 +1837,7 @@ fn meta(f: *b.Frame, x: *f32, head: b.R, label: []const u8, ink: w.Color) !void 
 }
 
 // Return the space left for the disclosure or activity beside this chip.
-fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary) !b.R {
+fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary, run_id: []const u8) !b.R {
     const total = summary.total;
     if (total == 0 or area.w < 25) return area;
     const c = f.c;
@@ -1854,7 +1854,7 @@ fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary) !b.R {
     const pill = rect(area.right() - width, area.y + (area.h - 22) / 2, width, 22);
     const hit = try c.control(key, pill, true);
     if (hit.clicked) {
-        f.s.subagent_drawer.open = !f.s.subagent_drawer.open;
+        agents.toggleForRun(f, run_id);
         c.requestFrame();
     }
     const active = f.s.subagent_drawer.open;
@@ -1882,7 +1882,7 @@ fn liveActions(f: *b.Frame, head: b.R) !b.R {
     try stop(f, rect(head.right() - sw - 6, head.y + (head.h - 22) / 2, sw, 22));
     const area = rect(head.x, head.y, @max(0, head.w - sw - 10), head.h);
     const s = &f.s.timeline;
-    return subagentChip(f, b.keyId(b.id("trace.subagents"), f.run.?.ID), area, s.live_agents);
+    return subagentChip(f, b.keyId(b.id("trace.subagents"), f.run.?.ID), area, s.live_agents, f.run.?.ID);
 }
 
 const TextMorph = struct { current: []u8, previous: ?[]u8 = null, changed: f64 = 0 };
@@ -2227,7 +2227,8 @@ fn turnLine(f: *b.Frame, g: Segment, r: b.R, rt: []const u8, seconds: ?i64, prog
         f.s.tr("Worked", "已工作");
     var right_edge = r.right();
     if (!g.live and g.subagents.total > 0) {
-        const available = try subagentChip(f, b.keyId(g.key, "subagents"), rect(r.x, r.y, right_edge - r.x, 26), g.subagents);
+        const seg_run = if (g.start < f.store.timeline.len) f.store.timeline[g.start].RunID else "";
+        const available = try subagentChip(f, b.keyId(g.key, "subagents"), rect(r.x, r.y, right_edge - r.x, 26), g.subagents, seg_run);
         right_edge = available.right();
     }
     const bar = rect(r.x, r.y, @max(0, right_edge - r.x - 18), 26);
@@ -2251,8 +2252,10 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const strip = rect(r.x, r.y, r.w, activity_height);
     const active = g.live or (s.reply_intro != null and s.reply_intro.?.source == g.key);
     var head = if (active) try liveActions(f, strip.inset(.{ .left = 4 })) else strip;
-    if (g.subagents.total > 0 and (!active or g.subagents.total != s.live_agents.total))
-        head = try subagentChip(f, b.keyId(g.key, "subagents"), head, g.subagents);
+    if (g.subagents.total > 0 and (!active or g.subagents.total != s.live_agents.total)) {
+        const seg_run = if (g.start < f.store.timeline.len) f.store.timeline[g.start].RunID else "";
+        head = try subagentChip(f, b.keyId(g.key, "subagents"), head, g.subagents, seg_run);
+    }
     const hit = try c.control(g.key, head, true);
     if (hit.clicked) try chooseStep(f, g);
     const open = stepOpen(f, g);
@@ -2353,7 +2356,7 @@ fn toggleInspection(f: *b.Frame, key: u64) !void {
     f.c.requestFrame();
 }
 
-fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, read_path: []const u8, clicked: bool, agent_live: ?bool, comptime nested: bool) !f32 {
+fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, read_path: []const u8, clicked: bool) !f32 {
     const c = f.c;
     const inspected = &f.s.timeline.inspected;
     if (clicked) try toggleInspection(f, key);
@@ -2369,10 +2372,6 @@ fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tool
     if (tw.value <= 0) return 0;
     const reveal = try ToolReveal.begin(c, detail, @floatCast(tw.value));
     defer reveal.end(c);
-    if (!nested) if (agent_live) |live| {
-        const data = try agents.conversation(f, c.temp(), e, live, true);
-        return reveal.height(c, try agentBody(f, b.keyId(key, "agent"), detail, data));
-    };
     return reveal.height(c, try inspect(f, key, detail, e, info, read_path));
 }
 
@@ -2657,21 +2656,33 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         const delegation = tm.is_subagent and !tm.is_agent_control;
         const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
         const status = Status.from(e, step_active);
+        const side_key = if (delegation) b.w.childId(b.id("subagent.drawer.item"), entryKey(f.store.active_thread, e)) else 0;
+        const side_active = delegation and f.s.subagent_drawer.open and f.s.subagent_drawer.selected_key == side_key;
         const v: w.Interaction = if (visible and interactive and progress >= 1) try c.control(key, tile, true) else .{};
         if (visible) {
-            if (v.hovered or v.focused) {
+            if (side_active) {
+                try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.accent, if (c.palette.dark) 0.14 else 0.10), b.ui.theme.withAlpha(c.palette.accent, 0.38), 1);
+            } else if (v.hovered or v.focused) {
                 try c.box(tile, 8, c.palette.surface_hover);
             } else if (inspected) {
                 try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
             }
             if (delegation) {
-                const fold = if (s.inspected.get(key)) |tw| tw.value else 0;
-                try agentHeading(f, key, tile, agentIdentity(tm), @floatCast(fold));
+                try agentHeading(f, key, tile, agentIdentity(tm), side_active);
             } else try paintToolStatus(f, key, tile, &tm.motion, info, status, e.Status, g.live);
         }
         y += reveal.heightWithSlide(c, tile.h, 6);
-        if (inspected or v.clicked) {
-            const details = try inspectionHeight(f, key, rect(tile.x + 26, y, @max(1, tile.w - 31), 0), e, info, tm.read_path, v.clicked, if (delegation) active else null, false);
+        if (delegation) {
+            if (v.clicked) {
+                if (side_active) {
+                    f.s.subagent_drawer.open = false;
+                } else {
+                    agents.focusItem(f, side_key);
+                }
+                c.requestFrame();
+            }
+        } else if (inspected or v.clicked) {
+            const details = try inspectionHeight(f, key, rect(tile.x + 26, y, @max(1, tile.w - 31), 0), e, info, tm.read_path, v.clicked);
             y += details;
             extra += details;
         }
@@ -2679,9 +2690,9 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
     }
     return extra;
 }
-// A delegation is a nested conversation. Its controls use the entry's key,
-// never the parent's live actions, interrupt target or timeline offsets.
-fn agentHeading(f: *b.Frame, key: u64, r: b.R, identity: agents.Identity, progress: f32) !void {
+// A delegation row in the main chat acts as a lightweight jump pill into the
+// right-hand Subagent Side Chat panel.
+fn agentHeading(f: *b.Frame, key: u64, r: b.R, identity: agents.Identity, active_in_side: bool) !void {
     const c = f.c;
     if (r.intersect(c.layer.clip).isEmpty()) return;
     const runtime = b.fallback(identity.runtime, f.thread.Runtime);
@@ -2697,7 +2708,7 @@ fn agentHeading(f: *b.Frame, key: u64, r: b.R, identity: agents.Identity, progre
         .running => c.palette.run_accent,
         .waiting => c.palette.wait_accent,
         .failed => c.palette.fail_accent,
-        else => c.palette.text_muted,
+        else => if (active_in_side) c.palette.accent else c.palette.text_muted,
     };
     const cy = r.y + r.h / 2;
     const slot = rect(r.x + 2, cy - 10, 20, 20);
@@ -2707,12 +2718,12 @@ fn agentHeading(f: *b.Frame, key: u64, r: b.R, identity: agents.Identity, progre
     const state_w = @min(@max(0, r.w * 0.38), 3 + try b.textWidth(c, status, 12, .regular));
     const state_x = r.right() - 22 - state_w;
     const name_w = @min(@max(0, state_x - r.x - 34), 2 + try b.textWidth(c, name, 12.5, .semibold));
-    try c.labelWeight(rect(r.x + 27, r.y, name_w, r.h), name, 12.5, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(r.x + 27, r.y, name_w, r.h), name, 12.5, .semibold, if (active_in_side) c.palette.accent else c.palette.text, false);
     var x = r.x + 27 + name_w;
     if (identity.model.len > 0 and state_x - x > 60)
         try meta(f, &x, rect(r.x, r.y, state_x - r.x - 8, r.h), identity.model, c.palette.text_subtle);
     try traceText(f, b.keyId(key, "state"), rect(state_x, r.y, state_w, r.h), status, 12, .regular, ink, moving or (!live and !c.scheduler.reduce_motion and identity.status != .waiting), moving);
-    try b.live_shimmer.paintChevron(c, rect(r.right() - 16, cy - 6, 12, 12), progress);
+    try c.icon(.chevron_right, rect(r.right() - 16, cy - 6, 12, 12), if (active_in_side) c.palette.accent else c.palette.icon_muted);
 }
 
 fn childDisclosure(f: *b.Frame, key: u64, initial: bool, clicked: bool) !struct { open: bool, progress: f32 } {
@@ -2732,41 +2743,301 @@ fn agentIdentity(tm: *const CachedToolMeta) agents.Identity {
     return .{ .runtime = tm.agent_runtime, .title = tm.target, .model = tm.agent_model, .status = tm.agent_status };
 }
 
-// The drawer can list a long history. It shares the timeline's metadata
-// and only decodes individual step payloads for expanded conversations.
-pub const AgentSource = union(enum) {
-    parsed: agents.SubagentData,
-    row: struct { entry: b.p.Entry, active: bool },
-
-    pub fn identity(self: AgentSource, f: *b.Frame) !agents.Identity {
-        return switch (self) {
-            .parsed => |data| agents.identity(f.c.temp(), data),
-            .row => |item| agentIdentity(try cachedToolMeta(f, f.c.temp(), item.entry, item.active)),
-        };
-    }
+pub const SideConversation = struct {
+    entries: []const b.p.Entry,
+    runtime: []const u8,
+    running: bool,
+    started_at: []const u8 = "",
+    ended_at: []const u8 = "",
+    step_count_hint: usize = 0,
+    child_run: ?b.p.Run = null,
 };
 
-pub fn agentCard(f: *b.Frame, key: u64, r: b.R, source: AgentSource, header: agents.Identity, open: *bool) !f32 {
+fn isSideWorkKind(kind: []const u8) bool {
+    return b.same(kind, "reasoning") or b.same(kind, "tool") or b.same(kind, "subagent") or b.same(kind, "trace");
+}
+
+fn sideEntryKey(base: u64, e: b.p.Entry, idx: usize) u64 {
+    if (e.ID.len > 0) return b.keyId(base, e.ID);
+    if (e.Seq > 0) return w.childId(base, @intCast(e.Seq));
+    return w.childId(base, idx + 1);
+}
+
+fn paintSideCallout(f: *b.Frame, r: b.R, text: []const u8, is_error: bool) !f32 {
     const c = f.c;
-    const head = rect(r.x, r.y, r.w, 32);
-    const hit = try c.control(key, head, true);
-    if (hit.clicked) {
-        open.* = !open.*;
-        f.s.timeline.content_version +%= 1;
-        c.requestFrame();
+    const p = c.palette;
+    const bg = if (is_error) p.danger_surface else p.surface;
+    const bd = if (is_error) b.ui.theme.withAlpha(p.danger, 0.35) else p.border_subtle;
+    const ink = if (is_error) p.danger else p.text_muted;
+    var lay = try c.text.layoutLines(c.temp(), text, .{ .px = 12.5 * c.scale }, @max(40, r.w - 42) * c.scale, .word, false);
+    defer lay.deinit();
+    const h = @max(@as(f32, 34), 16 + b.num(lay.lines.items.len) * lay.line_height / c.scale);
+    const box_r = rect(r.x, r.y, r.w, h);
+    if (!box_r.intersect(c.layer.clip).isEmpty()) {
+        try c.border(box_r, 10, bg, bd, 1);
+        try c.icon(if (is_error) .alert_triangle else .info, rect(box_r.x + 11, box_r.y + 10, 14, 14), ink);
+        try lay.emitGlyphs(c.scene, (box_r.x + 32) * c.scale, (box_r.y + 8) * c.scale, ink);
     }
-    const p = try c.tweenInteractive(b.keyId(key, "expand"), if (open.*) 1 else 0, if (open.*) 0.24 else 0.19, if (open.*) .disclosureOpen else .easeInOutCubic);
-    if (hit.hovered or (hit.focused and c.focus_visible)) try c.box(head, 7, c.palette.surface_hover);
-    try agentHeading(f, key, head, header, p);
-    if (p <= 0) return head.h;
-    const body = rect(r.x + 4, head.bottom(), @max(1, r.w - 8), 0);
-    const reveal = try ToolReveal.begin(c, body, p);
-    defer reveal.end(c);
-    const data = switch (source) {
-        .parsed => |data| data,
-        .row => |item| try agents.conversation(f, c.temp(), item.entry, item.active, true),
-    };
-    return head.h + reveal.height(c, try agentBody(f, key, body, data));
+    return h;
+}
+
+/// Renders a subagent's full conversation stream inside the right-hand Side Chat
+/// panel using the exact same visual primitives as the main chat timeline:
+/// user bubbles, turn work headers, collapsible thinking/reasoning blocks,
+/// live tool rows with inline read/diff/shell inspection, and full Markdown prose.
+pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversation) !f32 {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const saved_run = f.run;
+    if (conv.child_run != null) {
+        f.run = conv.child_run;
+    } else if (conv.running and f.run == null) {
+        f.run = .{ .ID = "side-live", .State = "running", .StartedAt = conv.started_at };
+    }
+    defer f.run = saved_run;
+
+    const rt = b.fallback(conv.runtime, f.thread.Runtime);
+    const entries = conv.entries;
+    var height: f32 = 4;
+
+    if (entries.len == 0) {
+        const hint = if (conv.running) f.s.tr("Waiting for subagent output…", "等待子智能体输出…") else f.s.tr("No messages yet", "暂无对话内容");
+        if (conv.running and f.s.stream_config.wait_figure) {
+            try stream.paintWaitFigure(c, rect(r.x + 2, r.y + height + 3, 18, 18), f.s.stream_config.resolveEffect(.prose), motionAllowed(f), 1.0);
+            try c.label(rect(r.x + 26, r.y + height, @max(0, r.w - 26), 24), hint, 12.5, c.palette.text_subtle, false);
+        } else {
+            try c.label(rect(r.x + 2, r.y + height, r.w, 24), hint, 12.5, c.palette.text_subtle, false);
+        }
+        return height + 28;
+    }
+
+    // Track newly appended steps for smooth arrival animation without replaying history.
+    const seen = try c.memory(b.keyId(key, "side.seen"));
+    const continuing = seen.index != 0 and c.serial -% seen.index <= 1;
+    const previous_len = seen.first;
+    seen.index = @intCast(c.serial);
+    seen.first = entries.len;
+
+    var idx: usize = 0;
+    var work_group_ord: usize = 0;
+    while (idx < entries.len) {
+        const e = entries[idx];
+        if (hiddenEntry(e)) {
+            idx += 1;
+            continue;
+        }
+        const e_key = sideEntryKey(key, e, idx);
+
+        if (inputEntry(e)) {
+            if (tools.trim(e.Text).len > 0 or (if (e.Attachments) |att| att.len > 0 else false)) {
+                height += try userBubble(f, b.keyId(e_key, "u"), rect(r.x, r.y + height, r.w, 0), e, true);
+                height += 18;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if (b.same(e.Kind, "assistant")) {
+            if (e.Text.len > 0) {
+                const is_tail = blk: {
+                    var k = idx + 1;
+                    while (k < entries.len) : (k += 1) {
+                        if (hiddenEntry(entries[k])) continue;
+                        if (inputEntry(entries[k]) or b.same(entries[k].Kind, "assistant")) break :blk false;
+                    }
+                    break :blk true;
+                };
+                height += try agentProse(f, b.keyId(e_key, "a"), rect(r.x, r.y + height, r.w, 0), e.Text, conv.running and is_tail, is_tail);
+                height += if (is_tail) @as(f32, 8) else 14;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if (b.same(e.Kind, "error") or b.same(e.Kind, "status") or b.same(e.Kind, "result") or isVisibleDiagnostic(e)) {
+            const msg = b.fallback(e.Text, b.fallback(e.OutputTail, e.OutputHead));
+            if (msg.len > 0) {
+                const is_err = b.same(e.Kind, "error") or b.same(e.Status, "failed") or (b.same(e.Kind, "diagnostic") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.Title, " \t\r\n"), "error"));
+                height += try paintSideCallout(f, rect(r.x, r.y + height, r.w, 0), msg, is_err);
+                height += 12;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if (isSideWorkKind(e.Kind)) {
+            const run_start = idx;
+            while (idx < entries.len and (isSideWorkKind(entries[idx].Kind) or hiddenEntry(entries[idx]))) : (idx += 1) {}
+            const run_end = idx;
+            const raw_slice = entries[run_start..run_end];
+            var filtered: std.ArrayList(b.p.Entry) = .empty;
+            for (raw_slice) |se| {
+                if (!hiddenEntry(se) and isSideWorkKind(se.Kind)) try filtered.append(c.temp(), se);
+            }
+            const slice = filtered.items;
+            if (slice.len == 0) continue;
+            const work_key = w.childId(b.keyId(key, "side.work"), work_group_ord);
+            work_group_ord += 1;
+
+            // Pre-classify tool steps and summarize counts + elapsed duration for the turn header.
+            const infos = try c.temp().alloc(tools.ToolInfo, slice.len);
+            var g = Segment{
+                .key = work_key,
+                .start = 0,
+                .end = slice.len,
+                .live = conv.running and run_end == entries.len,
+                .expandable = slice.len > 0,
+                .runtime = rt,
+            };
+            var first_ts: ?i64 = null;
+            var last_ts: ?i64 = null;
+            for (slice, 0..) |se, si| {
+                if (b.same(se.Kind, "reasoning")) {
+                    infos[si] = .{ .category = .reasoning, .icon = .brain, .verb_en = "Thought", .verb_zh = "思考" };
+                    g.notes += 1;
+                } else {
+                    infos[si] = try tools.classifyIn(c.temp(), se);
+                    g.calls += 1;
+                    g.edits += @intFromBool(infos[si].category == .edit);
+                }
+                if (timestamp(se.StartedAt)) |ts| {
+                    if (first_ts == null or ts < first_ts.?) first_ts = ts;
+                }
+                if (timestamp(se.EndedAt)) |te| {
+                    if (last_ts == null or te > last_ts.?) last_ts = te;
+                }
+            }
+            const block_dur: i64 = blk: {
+                if (first_ts != null and last_ts != null and last_ts.? >= first_ts.?) break :blk last_ts.? - first_ts.?;
+                if (work_group_ord == 1) {
+                    const fallback_dur = elapsed(conv.started_at, conv.ended_at);
+                    if (fallback_dur > 0) break :blk fallback_dur;
+                }
+                break :blk 0;
+            };
+            const live_sec: ?i64 = if (g.live) blk: {
+                const ref_start = first_ts orelse timestamp(conv.started_at);
+                if (ref_start) |ts| {
+                    const now_us: i64 = if (f.s.now_unix > 0) f.s.now_unix * 1_000_000 else 0;
+                    if (now_us > ts) break :blk @divTrunc(now_us - ts, 1_000_000);
+                }
+                break :blk if (block_dur > 0) @divTrunc(block_dur, 1_000_000) else null;
+            } else if (block_dur > 0) @divTrunc(block_dur, 1_000_000) else null;
+
+            const has_reply_after = run_end < entries.len and b.same(entries[run_end].Kind, "assistant") and entries[run_end].Text.len > 0;
+            if (work_group_ord == 1 and conv.step_count_hint > slice.len and run_end == entries.len) {
+                const hint = try std.fmt.allocPrint(c.temp(), "{s}{d}{s}{d}{s}", .{ f.s.tr("", "共 "), conv.step_count_hint, f.s.tr(" steps · ", " 步 · 可查看 "), slice.len, f.s.tr(" available", " 步") });
+                try c.label(rect(r.x, r.y + height, r.w, 20), hint, 11.5, c.palette.text_subtle, false);
+                height += 22;
+            }
+
+            const head = rect(r.x, r.y + height, r.w, 32);
+            const head_clicked = g.expandable and (try c.control(work_key, head, true)).clicked;
+            const fold = try childDisclosure(f, work_key, g.live or !f.s.auto_fold or !has_reply_after, head_clicked);
+            try turnLine(f, g, head, rt, live_sec, fold.progress);
+            height += head.h;
+
+            if (g.expandable and fold.progress > 0) {
+                const body = rect(r.x, r.y + height, r.w, 0);
+                const reveal = try ToolReveal.begin(c, body, fold.progress);
+                defer reveal.end(c);
+                var inner_h: f32 = 4;
+                var prev_tool: ?b.p.Entry = null;
+
+                for (slice, 0..) |se, si| {
+                    const abs_idx = run_start + si;
+                    const step_id = sideEntryKey(work_key, se, abs_idx);
+                    const is_last_step = si + 1 == slice.len;
+                    const step_live = g.live and se.EndedAt.len == 0 and (Status.from(se, is_last_step) == .running or is_last_step);
+
+                    if (b.same(se.Kind, "reasoning")) {
+                        prev_tool = null;
+                        const rh = rect(body.x, body.y + inner_h, body.w, 24);
+                        const rhit = try c.control(step_id, rh, true);
+                        const rfold = try childDisclosure(f, step_id, step_live or !f.s.auto_fold, rhit.clicked);
+                        const rg = Segment{
+                            .key = step_id,
+                            .start = 0,
+                            .end = 1,
+                            .kind = .reasoning,
+                            .notes = 1,
+                            .live = step_live,
+                            .duration_us = elapsed(se.StartedAt, se.EndedAt),
+                        };
+                        inner_h += try reasoningBody(f, rg, rh, rh, rhit, rfold.open, rfold.progress, se);
+                        inner_h += 6;
+                        continue;
+                    }
+
+                    // Tool / trace / nested subagent step row — identical to main chat `steps()`.
+                    const row_r = rect(body.x + 14, body.y + inner_h, @max(1, body.w - 16), 28);
+                    const visible = !row_r.intersect(c.layer.clip).isEmpty();
+                    const inspected = s.inspected.contains(step_id);
+                    const next_tool: ?b.p.Entry = if (si + 1 < slice.len and !b.same(slice[si + 1].Kind, "reasoning")) slice[si + 1] else null;
+                    const parallel = (prev_tool != null and overlaps(prev_tool.?, se, g.live)) or (next_tool != null and overlaps(se, next_tool.?, g.live));
+                    prev_tool = se;
+                    if (!visible and !inspected) {
+                        inner_h += row_r.h;
+                        continue;
+                    }
+                    const motion = (try s.child_tools.getOrPutValue(f.s.allocator, step_id, .{})).value_ptr;
+                    if (continuing and conv.running and abs_idx >= previous_len and motion.seen == 0 and motionAllowed(f) and !c.scheduler.reduce_motion)
+                        motion.arrival = c.now;
+                    const progress = if (motion.arrival) |at| (ToolArrival{ .group = work_key, .at = at }).progress(c.now) else 1;
+                    if (progress < 1) c.animateAmbient() else motion.arrival = null;
+                    const hit: w.Interaction = if (visible and progress >= 1) try c.control(step_id, row_r, true) else .{};
+                    const row_start_y = inner_h;
+                    {
+                        const srev = try ToolReveal.begin(c, row_r, progress);
+                        defer srev.end(c);
+                        if (visible) {
+                            if (hit.hovered or hit.focused) {
+                                try c.box(row_r, 8, c.palette.surface_hover);
+                            } else if (inspected) {
+                                try c.border(row_r, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
+                            }
+                            var status = Status.from(se, step_live);
+                            if (status == .running and !step_live) status = if (!conv.running or se.EndedAt.len > 0) .complete else .stopped;
+                            try paintToolStatus(f, step_id, row_r, motion, infos[si], status, se.Status, step_live);
+                        }
+                        inner_h += srev.heightWithSlide(c, row_r.h, 6);
+                    }
+                    if (inspected or hit.clicked) {
+                        const child_read_path = if (infos[si].read_paths.len > 0) infos[si].read_paths[0] else read_card.stripRangeSuffix(infos[si].target);
+                        inner_h += try inspectionHeight(f, step_id, rect(row_r.x + 22, body.y + inner_h, @max(1, row_r.w - 26), 0), se, infos[si], child_read_path, hit.clicked);
+                    }
+                    if (parallel) {
+                        try c.box(rect(body.x + 6, body.y + row_start_y, 2, inner_h - row_start_y), 0, b.ui.theme.withAlpha(c.palette.run_accent, 0.45));
+                    }
+                }
+                height += reveal.height(c, inner_h);
+            }
+            height += 10;
+            continue;
+        }
+
+        idx += 1;
+    }
+
+    // Live activity strip while running (matches main chat's active pulse strip).
+    if (conv.running) {
+        const last = entries[entries.len - 1];
+        const waiting_next = inputEntry(last) or last.EndedAt.len > 0;
+        if (waiting_next) {
+            const act_r = rect(r.x, r.y + height, r.w, 26);
+            if (!act_r.intersect(c.layer.clip).isEmpty()) {
+                const icon_r = rect(act_r.x + 2, act_r.y + 3, 20, 20);
+                const moving = motionAllowed(f);
+                try b.live_shimmer.paintActivity(f, icon_r, 13, .brain, moving);
+                const verb = f.s.tr("Thinking…", "正在思考…");
+                const vw = @min(@max(0, act_r.w - 32), 2 + try b.tnumWidth(c, verb, 12.5, .medium));
+                try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "side.live"), rect(act_r.x + 28, act_r.y, vw, act_r.h), verb, 12.5, .medium, c.palette.text_muted, c.palette.run_accent, moving);
+            }
+            height += 28;
+        }
+    }
+
+    return height + 8;
 }
 
 fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final: bool) !f32 {
@@ -2787,140 +3058,6 @@ fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final
     if ((show and opacity < 0.999) or (!show and opacity > 0.001)) s.live_row_painted = true;
     if (opacity > 0.01) try paintMessageAction(f, copy, area, if (copied) w.IconId.check else w.IconId.copy, f.s.tr("Copy", "复制"), opacity);
     return height + 26;
-}
-
-fn agentSteps(f: *b.Frame, key: u64, r: b.R, data: agents.SubagentData) !f32 {
-    const c = f.c;
-    const s = &f.s.timeline;
-    const running = data.status == .running;
-    var height: f32 = 0;
-    // Do not replay history when opening the drawer. Only a newly appended
-    // step in a continuously visible conversation gets the arrival animation.
-    const seen = try c.memory(b.keyId(key, "child.seen"));
-    const continuing = seen.index != 0 and c.serial -% seen.index <= 1;
-    const previous = seen.first;
-    seen.index = @intCast(c.serial);
-    seen.first = data.step_count;
-    for (data.steps, 0..) |step, i| {
-        const e = step.entry;
-        const ordinal = (data.step_count -| data.steps.len) + i;
-        const id = if (e.ID.len > 0) b.keyId(key, e.ID) else w.childId(key, ordinal);
-        const last = i + 1 == data.steps.len;
-        const live = running and e.EndedAt.len == 0 and Status.from(e, last) == .running;
-        const y = r.y + height;
-        if (b.same(e.Kind, "reasoning")) {
-            const head = rect(r.x, y, r.w, 24);
-            const hit = try c.control(id, head, true);
-            const fold = try childDisclosure(f, id, live or !f.s.auto_fold, hit.clicked);
-            const g = Segment{ .key = id, .start = 0, .end = 1, .kind = .reasoning, .notes = 1, .live = live, .duration_us = elapsed(e.StartedAt, e.EndedAt) };
-            height += try reasoningBody(f, g, head, head, hit, fold.open, fold.progress, e);
-            height += 4;
-            continue;
-        }
-        if (b.same(e.Kind, "assistant")) {
-            if (e.Text.len > 0) height += 8 + try agentProse(f, id, rect(r.x, y + 4, r.w, 0), e.Text, live, false);
-            continue;
-        }
-        const row_r = rect(r.x + 18, y, @max(1, r.w - 20), 28);
-        const visible = !row_r.intersect(c.layer.clip).isEmpty();
-        const inspected = s.inspected.contains(id);
-        if (!visible and !inspected) {
-            height += row_r.h;
-            continue;
-        }
-        const motion = (try s.child_tools.getOrPutValue(f.s.allocator, id, .{})).value_ptr;
-        if (continuing and running and ordinal >= previous and motion.seen == 0 and motionAllowed(f) and !c.scheduler.reduce_motion)
-            motion.arrival = c.now;
-        const progress = if (motion.arrival) |at| (ToolArrival{ .group = key, .at = at }).progress(c.now) else 1;
-        if (progress < 1) c.animateAmbient() else motion.arrival = null;
-        const hit: w.Interaction = if (visible and progress >= 1) try c.control(id, row_r, true) else .{};
-        {
-            const reveal = try ToolReveal.begin(c, row_r, progress);
-            defer reveal.end(c);
-            if (visible) {
-                if (hit.hovered or hit.focused) {
-                    try c.box(row_r, 8, c.palette.surface_hover);
-                } else if (inspected) {
-                    try c.border(row_r, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
-                }
-                var status = Status.from(e, live);
-                if (status == .running and !live) status = if (data.status == .completed or e.EndedAt.len > 0) .complete else .stopped;
-                try paintToolStatus(f, id, row_r, motion, step.tool, status, e.Status, live);
-            }
-            height += reveal.heightWithSlide(c, row_r.h, 6);
-        }
-        if (inspected or hit.clicked) {
-            const child_read_path = if (step.tool.read_paths.len > 0) step.tool.read_paths[0] else read_card.stripRangeSuffix(step.tool.target);
-            height += try inspectionHeight(f, id, rect(row_r.x + 26, r.y + height, @max(1, row_r.w - 31), 0), e, step.tool, child_read_path, hit.clicked, null, true);
-        }
-    }
-    return height;
-}
-
-fn agentBody(f: *b.Frame, key: u64, r: b.R, input: agents.SubagentData) !f32 {
-    const c = f.c;
-    const data = try agents.withHistory(f, input);
-    const live = data.status == .running;
-    var height: f32 = 6;
-    if (data.prompt.len != 0) {
-        const prompt = b.p.Entry{ .Kind = "user", .Text = data.prompt };
-        height += try userBubble(f, b.keyId(key, "prompt"), rect(r.x, r.y + height, r.w, 0), prompt, true);
-        height += 16;
-    }
-    const work = b.keyId(key, "work");
-    var g = Segment{ .key = work, .start = 0, .end = data.steps.len, .live = live, .expandable = data.steps.len > 0 };
-    for (data.steps) |step| {
-        if (b.same(step.entry.Kind, "reasoning")) {
-            g.notes += 1;
-        } else if (!b.same(step.entry.Kind, "assistant")) {
-            g.calls += 1;
-            g.edits += @intFromBool(step.tool.category == .edit);
-        }
-    }
-    const duration = elapsed(data.started_at, data.ended_at);
-    if (data.step_count > data.steps.len) {
-        const hint = try std.fmt.allocPrint(c.temp(), "{s}{d}{s}{d}{s}", .{ f.s.tr("", "共 "), data.step_count, f.s.tr(" steps · ", " 步 · 可查看 "), data.steps.len, f.s.tr(" available", " 步") });
-        try c.label(rect(r.x, r.y + height, r.w, 22), hint, 11.5, c.palette.text_subtle, false);
-        height += 22;
-    }
-    if (data.steps.len > 0 or duration > 0) {
-        const head = rect(r.x, r.y + height, r.w, 32);
-        const clicked = g.expandable and (try c.control(work, head, true)).clicked;
-        const fold = try childDisclosure(f, work, live or !f.s.auto_fold or data.summary.len == 0, clicked);
-        const seconds = if (duration > 0) @divTrunc(duration, 1000000) else null;
-        try turnLine(f, g, head, b.fallback(data.runtime, f.thread.Runtime), seconds, fold.progress);
-        height += head.h;
-        if (g.expandable and fold.progress > 0) {
-            const body = rect(r.x, r.y + height, r.w, 0);
-            const reveal = try ToolReveal.begin(c, body, fold.progress);
-            defer reveal.end(c);
-            height += reveal.height(c, 4 + try agentSteps(f, work, body, data));
-        }
-        height += 8;
-    }
-    if (data.summary.len > 0) {
-        height += try agentProse(f, b.keyId(key, "reply"), rect(r.x, r.y + height, r.w, 0), data.summary, live, true);
-    } else if (data.prompt.len == 0 and data.steps.len == 0 and duration == 0) {
-        const hint = if (live) f.s.tr("Waiting for output…", "等待子智能体输出…") else f.s.tr("No output", "无输出");
-        if (live and f.s.stream_config.wait_figure) {
-            try stream.paintWaitFigure(c, rect(r.x, r.y + height + 3, 18, 18), f.s.stream_config.resolveEffect(.prose), motionAllowed(f), 1.0);
-            try c.label(rect(r.x + 24, r.y + height, @max(0, r.w - 24), 24), hint, 12, c.palette.text_subtle, false);
-        } else {
-            try c.label(rect(r.x, r.y + height, r.w, 24), hint, 12, c.palette.text_subtle, false);
-        }
-        height += 24;
-    }
-    if (agents.childThread(f, data.thread_id)) |th| {
-        const caption = f.s.tr("Open conversation", "打开子会话");
-        const width = @min(r.w, 24 + try b.textWidth(c, caption, 12.5, .medium));
-        const hit = try w.button(c, b.keyId(key, "open_thread"), rect(r.x, r.y + height, width, 26), .{ .label = caption, .variant = .ghost });
-        if (hit.clicked) {
-            try f.emit(.{ .select_thread = .{ .project = th.ProjectID, .thread = th.ID } });
-            f.s.subagent_drawer.open = false;
-        }
-        height += 28;
-    }
-    return height + 6;
 }
 
 fn startsReasoningBody(text: []const u8) bool {

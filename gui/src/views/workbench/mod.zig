@@ -113,6 +113,7 @@ pub const WorkbenchAction = union(enum) {
     archive_thread: p.ArchiveThreadParams,
     delete_thread: p.DeleteThreadParams,
     send_message: p.TextParams,
+    send_subagent_followup: struct { thread_id: []const u8, text: []const u8 },
     steer_run: p.TextParams,
     cancel_run: p.RunParams,
     select_model: Model,
@@ -356,7 +357,7 @@ pub const WorkbenchState = struct {
     mermaid_bitmaps: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     mermaid_bitmap_lookup: ?MermaidBitmapLookup = null,
     mermaid_bitmap_ctx: ?*anyopaque = null,
-    subagent_drawer: subagent_card.DrawerState = .{},
+    subagent_drawer: subagent_card.DrawerState,
     images: ?image_lightbox.ImageCache = null,
     lightbox: image_lightbox.LightboxState = .{},
     mention_files: []const []const u8 = &.{},
@@ -382,6 +383,8 @@ pub const WorkbenchState = struct {
         errdefer chrome.deinit();
         var timeline = try chat.State.init(a);
         errdefer timeline.deinit(a);
+        var subagent_drawer = try subagent_card.DrawerState.init(a);
+        errdefer subagent_drawer.deinit(a);
         var tabs = core.virtual_list.VirtualList.init(a);
         tabs.setEstimatedHeight(46);
         return .{
@@ -389,6 +392,7 @@ pub const WorkbenchState = struct {
             .quota_list = .init(a),
             .side = side,
             .timeline = timeline,
+            .subagent_drawer = subagent_drawer,
             .compose = try composer.State.init(a),
             .chrome = chrome,
             .cli_tab_list = tabs,
@@ -665,22 +669,6 @@ fn header(f: *Frame, r: R) !void {
         }
         if (v.clicked) try f.emit(.{ .open_changes = "" });
         edge = pill.x - 7;
-    }
-    const subagent_count = subagent_card.countForThread(f);
-    if (subagent_count > 0 and edge - r.x > 260) {
-        const slbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ s.tr("Agents", "子智能体"), subagent_count });
-        const sw = 28 + try textWidth(c, slbl, 11.5, .medium);
-        const sr = rect(edge - sw, r.y + 9, sw, 22);
-        const hit = try c.control(id("header.subagents"), sr, true);
-        const active = s.subagent_drawer.open;
-        try c.border(sr, 11, if (active) c.palette.accent_surface else ui.glass.glassControlBg(c.palette, hit.hovered), if (active) c.palette.accent else if (hit.hovered) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1);
-        try c.icon(.users, rect(sr.x + 7, sr.y + 4.5, 13, 13), if (active) c.palette.accent else c.palette.icon_muted);
-        try c.labelWeight(rect(sr.x + 23, sr.y, sw - 28, sr.h), slbl, 11.5, .medium, if (active) c.palette.accent else c.palette.text_muted, false);
-        if (hit.clicked) {
-            s.subagent_drawer.open = !s.subagent_drawer.open;
-            c.requestFrame();
-        }
-        edge = sr.x - 6;
     }
     edge = try telemetry.paintSessionPill(f, r, edge);
     if (needs_reconcile and edge - r.x > 190) {

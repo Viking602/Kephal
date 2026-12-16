@@ -671,6 +671,7 @@ pub const Desktop = struct {
             d.recovery_due = false;
             if (before != d.store.dirty_any) d.c.requestFrame();
         }
+        data.syncSubagentTimeline(d) catch |err| d.notice(@errorName(err));
         d.drainNotifications();
         if (d.config.persist and d.bootstrap.dirty and !d.bootstrap.flushed_live and d.store.connected and !d.catalog.first_snapshot and d.store.settings != null and d.catalog.runtimes.len > 0) {
             d.bootstrap.save(d.a, d.io, d.config.dir);
@@ -1758,6 +1759,7 @@ pub const Desktop = struct {
             }) else wnd.setCursor(.arrow);
         }
         for (work_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);
+        data.syncSubagentTimeline(d) catch |err| d.notice(@errorName(err));
         for ([_][]const settings.SettingsAction{ modal_jobs, palette_jobs, picker_jobs }) |jobs| for (jobs) |job| actions.settingsAction(d, job) catch |err| d.noticeError(err);
         if (d.disconnect_retry_clicked) {
             d.store.refresh_info = true;

@@ -375,6 +375,14 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .archive_thread => |v| try d.rpc("thread.archive", v),
         .delete_thread => |v| try d.rpc("thread.delete", v),
         .send_message => |v| try d.send(d.store.active_project, v, false),
+        .send_subagent_followup => |v| {
+            const body = std.mem.trim(u8, v.text, " \t\r\n");
+            if (v.thread_id.len > 0 and body.len > 0) {
+                try d.rpc("run.send", p.TextParams{ .ThreadID = v.thread_id, .Text = body });
+                d.catalog.subagent_timeline_dirty = true;
+                d.store.refresh_snapshot = true;
+            }
+        },
         .steer_run => |v| try d.send(d.store.active_project, v, true),
         .cancel_run => |v| try d.rpc("run.cancel", v),
         .select_model => |v| {

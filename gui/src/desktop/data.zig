@@ -63,6 +63,7 @@ const Slot = enum {
     codex_reset,
     quota_err,
     storage_maintain,
+    subagent_timeline,
 };
 /// The runtime.commands catalog of the GUI slash menu (Go
 /// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
@@ -190,6 +191,9 @@ pub const Models = struct {
     diffs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     commit_hash: ?[]u8 = null,
     commit_diffs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    subagent_timeline_thread: []u8 = &.{},
+    subagent_timeline_dirty: bool = false,
+    subagent_timeline_in_flight: bool = false,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         if (m.surface) |s| s.close();
         m.projected_providers.deinit(a);
@@ -202,6 +206,7 @@ pub const Models = struct {
         if (m.settings_projection) |v| v.deinit();
         if (m.fetch_id) |id| a.free(id);
         if (m.commit_hash) |h| a.free(h);
+        if (m.subagent_timeline_thread.len > 0) a.free(m.subagent_timeline_thread);
         for (&m.arenas) |*v| if (v.*) |*arena| arena.deinit();
         m.clearDiffs(a);
         m.clearCommitDiffs(a);
@@ -754,6 +759,8 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
         d.catalog.branches_dirty = true;
     }
     d.work.chrome.branch_open = false;
+    d.work.subagent_drawer.resetForThreadSwitch();
+    clearSubagentTimeline(d);
     d.work.changes = .{};
     d.refresh_change_summary = true;
     d.catalog.clearDiffs(d.a);
@@ -789,6 +796,60 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     try d.studio.board.load(d.a, .{});
     try loadPane(d);
     try loadStudio(d);
+}
+
+fn clearSubagentTimeline(d: *D) void {
+    const m = &d.catalog;
+    if (m.subagent_timeline_thread.len > 0) {
+        d.a.free(m.subagent_timeline_thread);
+        m.subagent_timeline_thread = &.{};
+    }
+    m.subagent_timeline_dirty = false;
+    m.subagent_timeline_in_flight = false;
+    d.work.subagent_drawer.child_thread_id = "";
+    d.work.subagent_drawer.child_entries = &.{};
+    const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
+    if (dest.*) |*old| {
+        old.deinit();
+        dest.* = null;
+    }
+}
+
+pub fn syncSubagentTimeline(d: *D) !void {
+    const m = &d.catalog;
+    const wanted = d.work.subagent_drawer.wantedChildThread();
+    if (!d.work.subagent_drawer.open or wanted.len == 0 or same(wanted, d.store.active_thread)) {
+        if (m.subagent_timeline_thread.len > 0 or d.work.subagent_drawer.child_thread_id.len > 0) {
+            clearSubagentTimeline(d);
+        }
+        return;
+    }
+    if (!same(wanted, m.subagent_timeline_thread)) {
+        const copy = try d.a.dupe(u8, wanted);
+        if (m.subagent_timeline_thread.len > 0) d.a.free(m.subagent_timeline_thread);
+        m.subagent_timeline_thread = copy;
+        d.work.subagent_drawer.child_thread_id = "";
+        d.work.subagent_drawer.child_entries = &.{};
+        const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
+        if (dest.*) |*old| {
+            old.deinit();
+            dest.* = null;
+        }
+        m.subagent_timeline_dirty = true;
+        m.subagent_timeline_in_flight = false;
+    }
+    if (m.subagent_timeline_dirty and !m.subagent_timeline_in_flight and d.worker != null and d.store.connected) {
+        m.subagent_timeline_dirty = false;
+        m.subagent_timeline_in_flight = true;
+        d.rpc("history", p.HistoryParams{
+            .ThreadID = m.subagent_timeline_thread,
+            .Before = 0,
+            .Limit = 240,
+        }) catch |err| {
+            m.subagent_timeline_in_flight = false;
+            return err;
+        };
+    }
 }
 pub fn stopTerminal(d: *D) void {
     d.terminal_ready = false;
@@ -1938,6 +1999,9 @@ fn consume(d: *D, node: *const Item) !void {
                 if (finished) d.catalog.branches_dirty = true;
                 workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
+                if (d.work.subagent_drawer.open and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
+                    d.catalog.subagent_timeline_dirty = true;
+                }
                 if (same(ev.kind, "RuntimeInstallFinished")) {
                     try d.rpc("runtime.install.status", null);
                     if (ev.thread_id.len > 0) {
@@ -2041,7 +2105,14 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
-        if (same(method, "history")) d.pending_history_target_seq = 0;
+        if (same(method, "history")) {
+            const hp: p.HistoryParams = parse(p.HistoryParams, d.c.temp(), node.params_json) catch .{};
+            if (m.subagent_timeline_thread.len > 0 and same(hp.ThreadID, m.subagent_timeline_thread)) {
+                m.subagent_timeline_in_flight = false;
+                return;
+            }
+            d.pending_history_target_seq = 0;
+        }
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -2090,13 +2161,19 @@ fn consume(d: *D, node: *const Item) !void {
     if (result.response.value.@"error") |err| {
         // An older daemon has no layout or markers method; a gone terminal has no layout.
         if (same(method, "terminal.layout") or same(method, "cli.pty.layout") or same(method, "thread.markers")) return;
-        if (same(method, "history")) d.pending_history_target_seq = 0;
+        if (same(method, "history")) {
+            const hp: p.HistoryParams = parse(p.HistoryParams, d.c.temp(), node.params_json) catch .{};
+            if (m.subagent_timeline_thread.len > 0 and same(hp.ThreadID, m.subagent_timeline_thread)) {
+                m.subagent_timeline_in_flight = false;
+                return;
+            }
+            d.pending_history_target_seq = 0;
+        }
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
         }
         if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
-        if (same(method, "history")) d.pending_history_target_seq = 0;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -2209,6 +2286,19 @@ fn consume(d: *D, node: *const Item) !void {
         return d.select(t.ProjectID, t.ID);
     }
     if (same(method, "history")) {
+        const params: p.HistoryParams = parse(p.HistoryParams, a, node.params_json) catch .{};
+        if (m.subagent_timeline_thread.len > 0 and same(params.ThreadID, m.subagent_timeline_thread) and !same(params.ThreadID, d.store.active_thread)) {
+            m.subagent_timeline_in_flight = false;
+            const hist = try parse(p.History, a, bytes);
+            d.work.subagent_drawer.child_thread_id = try a.dupe(u8, params.ThreadID);
+            d.work.subagent_drawer.child_entries = hist.Entries orelse &.{};
+            d.c.requestFrame();
+            const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
+            if (dest.*) |*old| old.deinit();
+            dest.* = arena;
+            arena = .init(d.a);
+            return;
+        }
         if (d.pending_history_target_seq > 0) {
             if (d.store.has_older and d.store.oldest_seq > d.pending_history_target_seq) {
                 try d.loadOlderHistoryToSeq(d.pending_history_target_seq);
