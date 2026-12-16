@@ -353,6 +353,7 @@ pub const WorkbenchState = struct {
     needs_reconcile: bool = false,
     session_telemetry: SessionTelemetry = .{},
     telemetry_cache: telemetry.Cache = .{},
+    context_fx: telemetry.ContextFx = .{},
     draft_save_debounce_sec: f64 = 0.6,
     mermaid_bitmaps: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     mermaid_bitmap_lookup: ?MermaidBitmapLookup = null,
@@ -634,6 +635,7 @@ fn header(f: *Frame, r: R) !void {
     try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, 0.18));
     try c.box(dot, 3.5, ink);
     var edge = r.right() - 14;
+    edge = try telemetry.paintSessionPill(f, r, edge);
     if (s.changes.files > 0 and r.w > 230) {
         const labels = [_][]const u8{
             try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
@@ -647,30 +649,31 @@ fn header(f: *Frame, r: R) !void {
             tw.* = try textWidth(c, label, 11, face_weight);
             width += tw.*;
         }
-        const pill = rect(edge - width, r.y + (r.h - 24) / 2, width, 24);
-        const v = try c.control(id("header.changes"), pill, true);
-        const white = ui.theme.hex(0xffffff);
-        const bg = if (p_pal.dark)
-            ui.theme.withAlpha(white, if (v.hovered) 0.12 else 0.07)
-        else
-            ui.theme.withAlpha(white, if (v.hovered) 0.72 else 0.48);
-        const bd = if (c.focus_visible and v.focused)
-            p_pal.focus
-        else if (p_pal.dark)
-            ui.theme.withAlpha(white, if (v.hovered) 0.24 else 0.14)
-        else
-            ui.theme.withAlpha(white, if (v.hovered) 0.92 else 0.78);
-        try c.border(pill, 8, bg, bd, 1);
-        const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
-        var x = pill.x + 9;
-        for (labels, weights, widths, inks) |label, face_weight, tw, text_ink| {
-            try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, face_weight, text_ink, false);
-            x += tw + 6;
+        if (edge - width >= r.x + 80) {
+            const pill = rect(edge - width, r.y + (r.h - 24) / 2, width, 24);
+            const v = try c.control(id("header.changes"), pill, true);
+            const white = ui.theme.hex(0xffffff);
+            const bg = if (p_pal.dark)
+                ui.theme.withAlpha(white, if (v.hovered) 0.12 else 0.07)
+            else
+                ui.theme.withAlpha(white, if (v.hovered) 0.72 else 0.48);
+            const bd = if (c.focus_visible and v.focused)
+                p_pal.focus
+            else if (p_pal.dark)
+                ui.theme.withAlpha(white, if (v.hovered) 0.24 else 0.14)
+            else
+                ui.theme.withAlpha(white, if (v.hovered) 0.92 else 0.78);
+            try c.border(pill, 8, bg, bd, 1);
+            const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
+            var x = pill.x + 9;
+            for (labels, weights, widths, inks) |label, face_weight, tw, text_ink| {
+                try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, face_weight, text_ink, false);
+                x += tw + 6;
+            }
+            if (v.clicked) try f.emit(.{ .open_changes = "" });
+            edge = pill.x - 7;
         }
-        if (v.clicked) try f.emit(.{ .open_changes = "" });
-        edge = pill.x - 7;
     }
-    edge = try telemetry.paintSessionPill(f, r, edge);
     if (needs_reconcile and edge - r.x > 190) {
         const lbl = s.tr("Needs reconcile", "待对账");
         const bw = 18 + try textWidth(c, lbl, 11, .medium);

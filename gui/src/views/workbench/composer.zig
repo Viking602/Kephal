@@ -2128,7 +2128,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     } else "";
 
     const tel = try b.computeSessionTelemetry(f);
-    const ctx_width = try b.telemetry.contextPillWidth(c, tel);
+    const ctx_width = try b.telemetry.contextPillWidth(f, tel);
     const min_left_reserve: f32 = 34 + ctx_width + 4;
     const max_capsule_w = @max(64, right_x - (r.x + side_pad + min_left_reserve));
     const right_zone_w: f32 = if (has_effort)
