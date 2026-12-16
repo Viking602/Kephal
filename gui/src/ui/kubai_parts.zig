@@ -25,16 +25,23 @@ fn fillEvenOdd(comptime path: []const u8, comptime transform: []const u8) []cons
     return header ++ "<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"" ++ path ++ "\"" ++ attr ++ "/></svg>";
 }
 // Exact center of kephalV6SmStarPath is (52.28, 25.29) in 100x50 space.
-// Mapping to (12, 12) at scale 0.222 fits the full 360-degree rotation inside a
-// 22.3-unit circle (Kubai keyline 23) with zero clipping; the center star uses a
-// 0.265 optical boost so its 4-point silhouette stays razor-crisp at 13–17px.
-const kephalRibbonXform = "translate(12 12) scale(0.222) translate(-52.28 -25.29)";
-const kephalStarXform = "translate(12 12) scale(0.265) translate(-52.28 -25.29)";
+// Mapping to (12, 12) at scale 0.236 keeps Kephal's iconic horizontal star-ring
+// comfortably inside Kubai's 23-unit keyline with zero clipping; the center star
+// uses a 0.285 optical boost so its 4-point silhouette stays razor-crisp at 13–17px.
+const kephalRibbonXform = "translate(12 12) scale(0.236) translate(-52.28 -25.29)";
+const kephalStarXform = "translate(12 12) scale(0.285) translate(-52.28 -25.29)";
 const kephalStarHaloSvg = header ++
     "<defs><radialGradient id=\"kh\"><stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\"1\"/>" ++
     "<stop offset=\"0.5\" stop-color=\"#fff\" stop-opacity=\"0.34\"/>" ++
     "<stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"0\"/></radialGradient></defs>" ++
     "<circle cx=\"12\" cy=\"12\" r=\"4.3\" fill=\"url(#kh)\"/></svg>";
+// Soft-core circular orb mask reused by GPU affine transforms to form continuous
+// tangent-aligned orbital comet streams along Kephal's figure-8 star-ring.
+const kephalOrbitOrbSvg = header ++
+    "<defs><radialGradient id=\"ko\"><stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\"1\"/>" ++
+    "<stop offset=\"0.58\" stop-color=\"#fff\" stop-opacity=\"0.86\"/>" ++
+    "<stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"0\"/></radialGradient></defs>" ++
+    "<circle cx=\"12\" cy=\"12\" r=\"2.0\" fill=\"url(#ko)\"/></svg>";
 pub const Part = enum {
     sparkles_big_fill,
     sparkles_big_stroke,
@@ -103,6 +110,7 @@ pub const Part = enum {
     radar_trail,
     kephal_loop_left,
     kephal_loop_right,
+    kephal_orbit_orb,
     kephal_star_halo,
     kephal_star,
     pub fn svg(part: Part) []const u8 {
@@ -174,6 +182,7 @@ pub const Part = enum {
             .radar_trail => stroke("M10.814 4.898A7.2 7.2 0 0 1 17.091 6.909", "2.16", ""),
             .kephal_loop_left => fillEvenOdd(brand.kephalV6SmLoopLeft, kephalRibbonXform),
             .kephal_loop_right => fillEvenOdd(brand.kephalV6SmLoopRight, kephalRibbonXform),
+            .kephal_orbit_orb => kephalOrbitOrbSvg,
             .kephal_star_halo => kephalStarHaloSvg,
             .kephal_star => fill(brand.kephalV6SmStarPath, kephalStarXform),
         };
