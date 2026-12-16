@@ -501,10 +501,15 @@ pub const PtySession = struct {
             null;
         defer if (login_argv0) |s| a.free(s);
 
-        const agent_cmd_z: ?[:0]u8 = if (!is_shell)
-            try buildAgentCommandZ(a, opts.agent_kind, opts.initial_prompt)
-        else
-            null;
+        const agent_is_nu = isNushell(shell_str);
+        const agent_cmd_z: ?[:0]u8 = if (!is_shell) blk: {
+            const resolved_bin = try resolveAgentBinaryAlloc(a, opts.agent_kind);
+            defer a.free(resolved_bin);
+            break :blk if (agent_is_nu)
+                try buildNushellAgentCommandZ(a, resolved_bin, opts.initial_prompt)
+            else
+                try buildPosixAgentCommandZ(a, resolved_bin, opts.initial_prompt);
+        } else null;
         defer if (agent_cmd_z) |s| a.free(s);
 
         // Optional custom shell args split on whitespace (max 16 args).
@@ -609,9 +614,16 @@ pub const PtySession = struct {
             }
 
             if (agent_cmd_z) |cmd| {
-                const dash_lc = "-lc";
-                const argv = [_:null]?[*:0]const u8{ shell_z.ptr, dash_lc.ptr, cmd.ptr, null };
-                _ = unix_pty.execvp(shell_z.ptr, &argv);
+                if (agent_is_nu) {
+                    const dash_l = "-l";
+                    const dash_c = "-c";
+                    const argv = [_:null]?[*:0]const u8{ shell_z.ptr, dash_l.ptr, dash_c.ptr, cmd.ptr, null };
+                    _ = unix_pty.execvp(shell_z.ptr, &argv);
+                } else {
+                    const dash_lc = "-lc";
+                    const argv = [_:null]?[*:0]const u8{ shell_z.ptr, dash_lc.ptr, cmd.ptr, null };
+                    _ = unix_pty.execvp(shell_z.ptr, &argv);
+                }
             } else if (custom_arg_count > 0) {
                 var argv: [18]?[*:0]const u8 = @splat(null);
                 argv[0] = if (login_argv0) |la| la.ptr else shell_z.ptr;
@@ -1598,22 +1610,92 @@ fn appendShellSingleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8)
     try out.append(a, '\'');
 }
 
+fn isNushell(shell_str: []const u8) bool {
+    const base = std.fs.path.basename(shell_str);
+    return std.ascii.eqlIgnoreCase(base, "nu.exe") or std.ascii.eqlIgnoreCase(base, "nu");
+}
+
+fn isPowerShell(shell_str: []const u8) bool {
+    const base = std.fs.path.basename(shell_str);
+    return std.ascii.eqlIgnoreCase(base, "pwsh.exe") or std.ascii.eqlIgnoreCase(base, "pwsh") or
+        std.ascii.eqlIgnoreCase(base, "powershell.exe") or std.ascii.eqlIgnoreCase(base, "powershell");
+}
+
+fn isPosixShell(shell_str: []const u8) bool {
+    const base = std.fs.path.basename(shell_str);
+    for ([_][]const u8{ "bash.exe", "bash", "zsh.exe", "zsh", "sh.exe", "sh", "fish.exe", "fish", "dash.exe", "dash", "ash.exe", "ash" }) |name| {
+        if (std.ascii.eqlIgnoreCase(base, name)) return true;
+    }
+    return false;
+}
+
+fn isSimpleBareCommand(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return false;
+    }
+    return true;
+}
+
 fn resolveAgentBinary(agent_kind: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(agent_kind, "antigravity") or std.ascii.eqlIgnoreCase(agent_kind, "agy")) return "agy";
     if (std.ascii.eqlIgnoreCase(agent_kind, "claude")) return "claude";
     if (std.ascii.eqlIgnoreCase(agent_kind, "codex")) return "codex";
     if (std.ascii.eqlIgnoreCase(agent_kind, "pi")) return "pi";
-    if (std.ascii.eqlIgnoreCase(agent_kind, "dim")) return "dim";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "dim") or std.ascii.eqlIgnoreCase(agent_kind, "dimagent")) return "dim";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "opencode") or std.ascii.eqlIgnoreCase(agent_kind, "opencode2")) return "opencode";
     return agent_kind;
 }
 
-fn buildAgentCommandZ(a: Allocator, agent_kind: []const u8, initial_prompt: []const u8) ![:0]u8 {
-    const bin = resolveAgentBinary(agent_kind);
+fn resolveAgentBinaryAlloc(a: Allocator, agent_kind: []const u8) ![]u8 {
+    const canon = resolveAgentBinary(agent_kind);
+    if (discover.findSpec(canon)) |spec| {
+        if (discover.findRuntimeExecutableAlloc(a, spec) catch null) |found| return found;
+    }
+    return try a.dupe(u8, canon);
+}
 
+fn appendNushellDoubleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(a, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '"' => try out.appendSlice(a, "\\\""),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            else => try out.append(a, ch),
+        }
+    }
+    try out.append(a, '"');
+}
+
+fn buildNushellAgentCommandZ(a: Allocator, bin: []const u8, initial_prompt: []const u8) ![:0]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.append(a, '^');
+    if (isSimpleBareCommand(bin)) {
+        try buf.appendSlice(a, bin);
+    } else {
+        try appendNushellDoubleQuoted(a, &buf, bin);
+    }
+    const trimmed = std.mem.trim(u8, initial_prompt, " \t\r\n");
+    if (trimmed.len > 0) {
+        try buf.append(a, ' ');
+        try appendNushellDoubleQuoted(a, &buf, trimmed);
+    }
+    return try a.dupeSentinel(u8, buf.items, 0);
+}
+
+fn buildPosixAgentCommandZ(a: Allocator, bin: []const u8, initial_prompt: []const u8) ![:0]u8 {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
     try buf.appendSlice(a, "exec ");
-    try buf.appendSlice(a, bin);
+    if (isSimpleBareCommand(bin)) {
+        try buf.appendSlice(a, bin);
+    } else {
+        try appendShellSingleQuoted(a, &buf, bin);
+    }
     const trimmed = std.mem.trim(u8, initial_prompt, " \t\r\n");
     if (trimmed.len > 0) {
         try buf.append(a, ' ');
@@ -1666,17 +1748,31 @@ fn buildWindowsCommandLineAlloc(
     initial_prompt: []const u8,
     custom_args: []const u8,
 ) ![]u8 {
-    const base = std.fs.path.basename(shell_str);
-    const is_pwsh = std.ascii.eqlIgnoreCase(base, "pwsh.exe") or std.ascii.eqlIgnoreCase(base, "pwsh") or
-        std.ascii.eqlIgnoreCase(base, "powershell.exe") or std.ascii.eqlIgnoreCase(base, "powershell");
-    const is_bash = std.ascii.eqlIgnoreCase(base, "bash.exe") or std.ascii.eqlIgnoreCase(base, "bash");
     const is_shell = agent_kind.len == 0 or std.ascii.eqlIgnoreCase(agent_kind, "shell");
+    if (is_shell) {
+        return buildWindowsCommandLineForBinAlloc(a, shell_str, "", initial_prompt, custom_args);
+    }
+    const bin = try resolveAgentBinaryAlloc(a, agent_kind);
+    defer a.free(bin);
+    return buildWindowsCommandLineForBinAlloc(a, shell_str, bin, initial_prompt, custom_args);
+}
+
+fn buildWindowsCommandLineForBinAlloc(
+    a: Allocator,
+    shell_str: []const u8,
+    bin: []const u8,
+    initial_prompt: []const u8,
+    custom_args: []const u8,
+) ![]u8 {
+    const is_pwsh = isPowerShell(shell_str);
+    const is_nu = isNushell(shell_str);
+    const is_posix = isPosixShell(shell_str);
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     try appendWinDoubleQuoted(a, &out, shell_str);
 
-    if (is_shell) {
+    if (bin.len == 0) {
         const trimmed_args = std.mem.trim(u8, custom_args, " \t");
         if (trimmed_args.len > 0) {
             try out.append(a, ' ');
@@ -1687,10 +1783,16 @@ fn buildWindowsCommandLineAlloc(
         return try out.toOwnedSlice(a);
     }
 
-    const bin = resolveAgentBinary(agent_kind);
     const trimmed_prompt = std.mem.trim(u8, initial_prompt, " \t\r\n");
-    if (is_bash) {
-        const cmd_z = try buildAgentCommandZ(a, agent_kind, trimmed_prompt);
+    if (is_nu) {
+        const cmd_z = try buildNushellAgentCommandZ(a, bin, trimmed_prompt);
+        defer a.free(cmd_z);
+        try out.appendSlice(a, " -l -c ");
+        try appendWinDoubleQuoted(a, &out, cmd_z);
+        return try out.toOwnedSlice(a);
+    }
+    if (is_posix) {
+        const cmd_z = try buildPosixAgentCommandZ(a, bin, trimmed_prompt);
         defer a.free(cmd_z);
         try out.appendSlice(a, " -lc ");
         try appendWinDoubleQuoted(a, &out, cmd_z);
@@ -1700,7 +1802,11 @@ fn buildWindowsCommandLineAlloc(
         var ps_cmd: std.ArrayList(u8) = .empty;
         defer ps_cmd.deinit(a);
         try ps_cmd.appendSlice(a, "& ");
-        try ps_cmd.appendSlice(a, bin);
+        if (isSimpleBareCommand(bin)) {
+            try ps_cmd.appendSlice(a, bin);
+        } else {
+            try appendPowerShellSingleQuoted(a, &ps_cmd, bin);
+        }
         if (trimmed_prompt.len > 0) {
             try ps_cmd.append(a, ' ');
             try appendPowerShellSingleQuoted(a, &ps_cmd, trimmed_prompt);
@@ -1709,12 +1815,19 @@ fn buildWindowsCommandLineAlloc(
         try appendWinDoubleQuoted(a, &out, ps_cmd.items);
         return try out.toOwnedSlice(a);
     }
-    // cmd.exe or generic shell fallback
-    try out.appendSlice(a, " /c ");
-    try out.appendSlice(a, bin);
-    if (trimmed_prompt.len > 0) {
-        try out.append(a, ' ');
-        try appendWinDoubleQuoted(a, &out, trimmed_prompt);
+    // cmd.exe fallback: `/s /c "..."` preserves inner quotes when bin or prompt contain spaces.
+    const needs_inner_quotes = !isSimpleBareCommand(bin) or trimmed_prompt.len > 0;
+    if (needs_inner_quotes) {
+        try out.appendSlice(a, " /s /c \"");
+        try appendWinDoubleQuoted(a, &out, bin);
+        if (trimmed_prompt.len > 0) {
+            try out.append(a, ' ');
+            try appendWinDoubleQuoted(a, &out, trimmed_prompt);
+        }
+        try out.append(a, '"');
+    } else {
+        try out.appendSlice(a, " /c ");
+        try out.appendSlice(a, bin);
     }
     return try out.toOwnedSlice(a);
 }
@@ -3381,4 +3494,34 @@ test "PtyManager.deinit waits for recently closed CLI tabs before returning" {
         defer a.free(bid);
         try std.testing.expect(mgr.closeCliTab(bid));
     }
+}
+
+test "buildWindowsCommandLineForBinAlloc uses native flags for Nushell, PowerShell, POSIX shells, and cmd.exe" {
+    const a = std.testing.allocator;
+
+    // Nushell must use `-l -c` with external `^` invocation, NEVER cmd.exe `/c`.
+    const nu_bare = try buildWindowsCommandLineForBinAlloc(a, "C:\\Program Files\\nu\\bin\\nu.exe", "claude", "", "");
+    defer a.free(nu_bare);
+    try std.testing.expectEqualStrings("\"C:\\Program Files\\nu\\bin\\nu.exe\" -l -c ^claude", nu_bare);
+    try std.testing.expect(std.mem.indexOf(u8, nu_bare, " /c ") == null);
+
+    const nu_full = try buildWindowsCommandLineForBinAlloc(a, "C:\\nu\\nu.exe", "C:\\Program Files\\Codex\\codex.exe", "fix \"bug\"", "");
+    defer a.free(nu_full);
+    try std.testing.expect(std.mem.startsWith(u8, nu_full, "C:\\nu\\nu.exe -l -c "));
+    try std.testing.expect(std.mem.indexOf(u8, nu_full, "^\\\"C:\\\\Program Files\\\\Codex\\\\codex.exe\\\"") != null);
+
+    // PowerShell quotes full paths containing spaces with `& '...'`.
+    const pwsh_full = try buildWindowsCommandLineForBinAlloc(a, "pwsh.exe", "C:\\Program Files\\Codex\\codex.exe", "hi", "");
+    defer a.free(pwsh_full);
+    try std.testing.expectEqualStrings("pwsh.exe -NoLogo -Command \"& 'C:\\Program Files\\Codex\\codex.exe' 'hi'\"", pwsh_full);
+
+    // cmd.exe uses `/s /c "..."` when paths or prompts require quoting.
+    const cmd_full = try buildWindowsCommandLineForBinAlloc(a, "C:\\Windows\\System32\\cmd.exe", "C:\\Program Files\\Codex\\codex.exe", "hi there", "");
+    defer a.free(cmd_full);
+    try std.testing.expectEqualStrings("C:\\Windows\\System32\\cmd.exe /s /c \"\"C:\\Program Files\\Codex\\codex.exe\" \"hi there\"\"", cmd_full);
+
+    // POSIX shells on Windows (Git Bash / zsh / fish) use `-lc`.
+    const bash_cmd = try buildWindowsCommandLineForBinAlloc(a, "C:\\Git\\bin\\bash.exe", "claude", "check", "");
+    defer a.free(bash_cmd);
+    try std.testing.expectEqualStrings("C:\\Git\\bin\\bash.exe -lc \"exec claude 'check'\"", bash_cmd);
 }

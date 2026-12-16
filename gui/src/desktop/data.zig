@@ -136,6 +136,7 @@ pub const Models = struct {
     favorites_dirty: bool = true,
     settings_ticket: u64 = 0,
     cli_save_ticket: ?u64 = null,
+    cli_status_pending: bool = false,
     deferred_settings_save: bool = false,
     fetch_ticket: ?u64 = null,
     fetch_id: ?[]u8 = null,
@@ -973,6 +974,7 @@ fn openTerminalAt(d: *D, path: []const u8) !void {
 pub fn syncTerminal(d: *D) !void {
     if (!d.terminalVisible()) return stopTerminal(d);
     const cli = d.activeCliPtyBlock();
+    if (cli != null and d.catalog.cli_status_pending) return;
     const target = cli orelse sessionTerminalTarget(d);
     if (target.len == 0) return stopTerminal(d);
     if (!same(d.terminal_target, target) or d.terminal_is_cli != (cli != null)) {
@@ -1107,6 +1109,12 @@ pub fn drainTerminal(d: *D) !void {
             return;
         };
         if (result.response.value.@"error") |err| {
+            // A terminal that exited or closed before the stream subscribed returns NotFound;
+            // transition cleanly via endTerminal instead of flashing a raw error toast.
+            if (isNotFoundRpcError(err)) {
+                endTerminal(d) catch stopTerminal(d);
+                return;
+            }
             var nbuf: [384]u8 = undefined;
             d.notice(err.noticeText(&nbuf));
             stopTerminal(d);
@@ -1264,6 +1272,21 @@ fn isPaneLayoutMethod(method: Str) bool {
         if (method.len == "cli.pty.".len + name.len and std.mem.startsWith(u8, method, "cli.pty.") and std.mem.endsWith(u8, method, name)) return true;
     }
     return false;
+}
+
+fn isNotFoundRpcError(err: root.app.ipc_client.framing.RpcError) bool {
+    return same(err.code, "not_found") or same(err.message, "NotFound") or same(err.message, "PaneNotFound");
+}
+
+fn isTerminalSessionRpc(method: Str) bool {
+    return std.mem.startsWith(u8, method, "cli.pty.") or
+        same(method, "cli.send") or
+        same(method, "cli.reopen") or
+        same(method, "cli.relaunch") or
+        same(method, "terminal.attach") or
+        same(method, "terminal.input") or
+        same(method, "terminal.resize") or
+        isPaneLayoutMethod(method);
 }
 
 pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
@@ -2111,6 +2134,7 @@ fn consume(d: *D, node: *const Item) !void {
         d.cli_spawn_in_flight = false;
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
     }
+    if (same(method, "cli.status")) m.cli_status_pending = false;
     const result = node.outcome.rpc catch |err| {
         if (same(method, "updater.check")) {
             showUpdateHint(d);
@@ -2173,6 +2197,17 @@ fn consume(d: *D, node: *const Item) !void {
     if (result.response.value.@"error") |err| {
         // An older daemon has no layout or markers method; a gone terminal has no layout.
         if (same(method, "terminal.layout") or same(method, "cli.pty.layout") or same(method, "thread.markers")) return;
+        // A CLI/session terminal that exited or closed on the daemon while an attach, input,
+        // reopen, or pane command was in flight returns NotFound/PaneNotFound. Reconcile state
+        // quietly instead of surfacing a raw "NotFound" banner.
+        if (isTerminalSessionRpc(method) and isNotFoundRpcError(err)) {
+            if (attach or !same(err.message, "PaneNotFound")) stopTerminal(d);
+            if (std.mem.startsWith(u8, method, "cli.")) {
+                if (d.worker != null) m.cli_status_pending = true;
+                try refreshCli(d);
+            }
+            return;
+        }
         if (same(method, "history")) {
             const hp: p.HistoryParams = parse(p.HistoryParams, d.c.temp(), node.params_json) catch .{};
             if (m.subagent_timeline_thread.len > 0 and same(hp.ThreadID, m.subagent_timeline_thread)) {
@@ -3578,4 +3613,26 @@ test "reconcileFileNodes preserves expanded subtrees on root refresh and removes
     const stale_b = [_]p.FileNode{.{ .Name = "ghost.txt", .Path = "b/ghost.txt", .Directory = false }};
     const t7 = try reconcileFileNodes(a, t6, "b", &stale_b);
     try t.expectEqual(@as(usize, 4), t7.len);
+}
+
+test "isTerminalSessionRpc and isNotFoundRpcError catch stale terminal NotFound races without hiding non-terminal errors" {
+    const t = std.testing;
+    const nf_code: root.app.ipc_client.framing.RpcError = .{ .code = "not_found", .message = "NotFound" };
+    const pane_nf: root.app.ipc_client.framing.RpcError = .{ .code = "not_found", .message = "PaneNotFound" };
+    const other_err: root.app.ipc_client.framing.RpcError = .{ .code = "internal", .message = "ForkFailed" };
+
+    try t.expect(isNotFoundRpcError(nf_code));
+    try t.expect(isNotFoundRpcError(pane_nf));
+    try t.expect(!isNotFoundRpcError(other_err));
+
+    try t.expect(isTerminalSessionRpc("cli.pty.attach"));
+    try t.expect(isTerminalSessionRpc("cli.pty.input"));
+    try t.expect(isTerminalSessionRpc("cli.pty.split"));
+    try t.expect(isTerminalSessionRpc("cli.reopen"));
+    try t.expect(isTerminalSessionRpc("terminal.attach"));
+    try t.expect(isTerminalSessionRpc("terminal.input"));
+    try t.expect(isTerminalSessionRpc("terminal.focus"));
+    try t.expect(!isTerminalSessionRpc("cli.spawn"));
+    try t.expect(!isTerminalSessionRpc("thread.delete"));
+    try t.expect(!isTerminalSessionRpc("file.delete"));
 }

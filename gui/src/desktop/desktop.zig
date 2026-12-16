@@ -1275,7 +1275,11 @@ pub const Desktop = struct {
         }
         d.storeSurface(next);
         d.changed();
-        if (cli) try data.refreshCli(d);
+        if (cli) {
+            data.stopTerminal(d);
+            if (d.worker != null) d.catalog.cli_status_pending = true;
+            try data.refreshCli(d);
+        }
         try d.switchMode(.chat);
         if (reload_files) try data.loadPane(d);
     }

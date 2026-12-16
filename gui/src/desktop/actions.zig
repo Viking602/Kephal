@@ -445,15 +445,16 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             try data.syncTerminal(d);
         },
         .cli_close_tab => |id| {
-            try d.rpc("cli.close", .{ .block_id = id });
             if (same(d.work.active_cli_block, id)) {
                 const fallback = for (d.work.cli_tabs) |tab| {
                     if (!same(tab.block_id, id)) break tab.block_id;
                 } else "";
                 try d.setActiveCliBlock(fallback);
                 d.work.cli_composing = fallback.len == 0;
-                try data.syncTerminal(d);
+                data.stopTerminal(d);
+                if (fallback.len != 0) try data.syncTerminal(d);
             }
+            try d.rpc("cli.close", .{ .block_id = id });
         },
         .cli_reopen_tab => |id| {
             const known = data.hasKnownTerminalSize(d);
@@ -1576,7 +1577,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .github_close => |v| try d.rpc(if (v.kind == .issues) "github.issue.state" else "github.pr.action", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Action = "close" }),
         .github_reopen_issue => |number| try d.rpc("github.issue.state", .{ .ProjectID = pid, .ThreadID = tid, .Number = number, .Action = "reopen" }),
         .terminal_input => |v| {
-            if (!d.terminalVisible()) return;
+            if (!d.terminal_ready or !d.terminalVisible()) return;
             const enc = std.base64.standard.Encoder;
             const buf = try d.a.alloc(u8, enc.calcSize(v.len));
             defer d.a.free(buf);
