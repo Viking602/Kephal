@@ -1,5 +1,6 @@
 //! Kubai Line (MIT) layers from internal/ui/kubai_motion.go at adcd38f.
 //! The atlas rasterizes each path once per physical size, independently of ink and pose.
+const brand = @import("rich").kephal_brand;
 const dCircle = "M3 12A9 9 0 1 1 21 12A9 9 0 1 1 3 12Z";
 const dBrain = "M12 17A3.75 3.75 0 1 1 5.028 15.081A3.75 3.75 0 0 1 5.327 8.281A3.75 3.75 0 0 1 12 4.879A3.75 3.75 0 0 1 18.673 8.281A3.75 3.75 0 0 1 18.972 15.081A3.75 3.75 0 1 1 12 17Z";
 const dSparkBig = "M9.441 8.114C10.084 5.831 10.319 5 11 5C11.681 5 11.916 5.831 12.559 8.114L13.154 10.224C13.211 10.424 13.25 10.565 13.343 10.657C13.435 10.75 13.576 10.789 13.776 10.846L15.886 11.441C18.169 12.084 19 12.319 19 13C19 13.681 18.169 13.916 15.886 14.559L13.776 15.154C13.576 15.211 13.435 15.25 13.343 15.343C13.25 15.435 13.211 15.576 13.154 15.776L12.559 17.886C11.916 20.169 11.681 21 11 21C10.319 21 10.084 20.169 9.441 17.886L8.846 15.776C8.789 15.576 8.75 15.435 8.657 15.343C8.565 15.25 8.424 15.211 8.224 15.154L6.114 14.559C3.831 13.916 3 13.681 3 13C3 12.319 3.831 12.084 6.114 11.441L8.224 10.846C8.424 10.789 8.565 10.75 8.657 10.657C8.75 10.565 8.789 10.424 8.846 10.224Z";
@@ -19,6 +20,21 @@ fn fill(comptime path: []const u8, comptime transform: []const u8) []const u8 {
     const attr = if (transform.len == 0) "" else " transform=\"" ++ transform ++ "\"";
     return header ++ "<path fill=\"currentColor\" d=\"" ++ path ++ "\"" ++ attr ++ "/></svg>";
 }
+fn fillEvenOdd(comptime path: []const u8, comptime transform: []const u8) []const u8 {
+    const attr = if (transform.len == 0) "" else " transform=\"" ++ transform ++ "\"";
+    return header ++ "<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"" ++ path ++ "\"" ++ attr ++ "/></svg>";
+}
+// Exact center of kephalV6SmStarPath is (52.28, 25.29) in 100x50 space.
+// Mapping to (12, 12) at scale 0.222 fits the full 360-degree rotation inside a
+// 22.3-unit circle (Kubai keyline 23) with zero clipping; the center star uses a
+// 0.265 optical boost so its 4-point silhouette stays razor-crisp at 13–17px.
+const kephalRibbonXform = "translate(12 12) scale(0.222) translate(-52.28 -25.29)";
+const kephalStarXform = "translate(12 12) scale(0.265) translate(-52.28 -25.29)";
+const kephalStarHaloSvg = header ++
+    "<defs><radialGradient id=\"kh\"><stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\"1\"/>" ++
+    "<stop offset=\"0.5\" stop-color=\"#fff\" stop-opacity=\"0.34\"/>" ++
+    "<stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"0\"/></radialGradient></defs>" ++
+    "<circle cx=\"12\" cy=\"12\" r=\"4.3\" fill=\"url(#kh)\"/></svg>";
 pub const Part = enum {
     sparkles_big_fill,
     sparkles_big_stroke,
@@ -85,6 +101,10 @@ pub const Part = enum {
     circle_pause_p1,
     circle_pause_p2,
     radar_trail,
+    kephal_loop_left,
+    kephal_loop_right,
+    kephal_star_halo,
+    kephal_star,
     pub fn svg(part: Part) []const u8 {
         return switch (part) {
             .sparkles_big_fill => fill(dSparkBig, ""),
@@ -152,6 +172,10 @@ pub const Part = enum {
             .circle_pause_p1 => fill("M4.8 5.6C4.8 4.164 5.964 3 7.4 3L7.4 3C8.836 3 10 4.164 10 5.6L10 18.4C10 19.836 8.836 21 7.4 21L7.4 21C5.964 21 4.8 19.836 4.8 18.4Z", "translate(12 12) scale(0.5) translate(-12 -12)"),
             .circle_pause_p2 => fill("M14 5.6C14 4.164 15.164 3 16.6 3L16.6 3C18.036 3 19.2 4.164 19.2 5.6L19.2 18.4C19.2 19.836 18.036 21 16.6 21L16.6 21C15.164 21 14 19.836 14 18.4Z", "translate(12 12) scale(0.5) translate(-12 -12)"),
             .radar_trail => stroke("M10.814 4.898A7.2 7.2 0 0 1 17.091 6.909", "2.16", ""),
+            .kephal_loop_left => fillEvenOdd(brand.kephalV6SmLoopLeft, kephalRibbonXform),
+            .kephal_loop_right => fillEvenOdd(brand.kephalV6SmLoopRight, kephalRibbonXform),
+            .kephal_star_halo => kephalStarHaloSvg,
+            .kephal_star => fill(brand.kephalV6SmStarPath, kephalStarXform),
         };
     }
 };

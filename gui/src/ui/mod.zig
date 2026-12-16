@@ -15,4 +15,5 @@ pub const vk_renderer = @import("vk");
 test {
     _ = platform;
     _ = stream_text;
+    _ = kubai_motion;
 }

@@ -9,7 +9,7 @@ const Rect = ui.Rect;
 const Color = ui.Color;
 const theme = ui.theme;
 
-pub const Kind = enum { sparkles, brain, terminal, radar, pencil_line, flask, globe, hurricane, bell_ring, hourglass, list_checks, list_todo, loader, circle_check, circle_alert, circle_pause };
+pub const Kind = enum { sparkles, brain, terminal, radar, pencil_line, flask, globe, hurricane, bell_ring, hourglass, list_checks, list_todo, loader, kephal_spin, circle_check, circle_alert, circle_pause };
 pub const Phase = enum { thinking, tool_shell, tool_search, tool_edit, tool_test, tool_web, streaming, approval, confirm, tool_wait, done, error_state, interrupted, idle };
 pub const Colors = struct { primary: Color, secondary: Color, tint: Color };
 
@@ -54,6 +54,46 @@ pub fn resolveThemeColors(p: theme.Palette, phase: Phase) Colors {
         },
     };
     return .{ .primary = pair[0], .secondary = pair[1], .tint = fade(pair[0], tint) };
+}
+
+/// Brand-faithful two-tone colors for Kephal's animated spinning-ribbon + twinkling-star
+/// activity emblem across all 7 themes in both light and dark modes.
+pub fn resolveKephalSpinColors(p: theme.Palette) Colors {
+    const pair: [2]Color = switch (p.preset) {
+        .spring_missive => if (p.dark)
+            .{ p.primary_fill, p.primary }
+        else
+            .{ p.primary, p.primary_fill },
+        .nebula => if (p.dark)
+            .{ p.primary, theme.mix(p.primary, p.accent, 0.42) }
+        else
+            .{ p.primary, theme.mix(p.primary_fill, p.accent, 0.35) },
+        .graphite => if (p.dark)
+            .{ theme.hex(0x9CA5B5), theme.hex(0xE2E7F0) }
+        else
+            .{ theme.hex(0x363D4A), theme.hex(0x697488) },
+        .velvet_eclipse => if (p.dark)
+            .{ p.primary_fill, theme.mix(p.primary_fill, p.primary, 0.45) }
+        else
+            .{ p.primary, theme.mix(p.primary_fill, theme.hex(0xE57A93), 0.25) },
+        .glacier_violet => if (p.dark)
+            .{ p.primary_fill, p.primary }
+        else
+            .{ p.primary, p.primary_fill },
+        .wonder_horizon => if (p.dark)
+            .{ p.primary_fill, p.primary }
+        else
+            .{ p.primary, p.primary_fill },
+        .aurora_slate => if (p.dark)
+            .{ p.primary_fill, p.primary }
+        else
+            .{ p.primary, p.primary_fill },
+    };
+    return .{
+        .primary = pair[0],
+        .secondary = pair[1],
+        .tint = fade(pair[1], if (p.dark) 0.48 else 0.40),
+    };
 }
 
 /// Pivot and translation use the original 24-unit drawing coordinates.
@@ -217,6 +257,42 @@ pub fn paintIcon(c: *C, kind: Kind, dst: Rect, t: f64, cols: Colors, opacity: f3
                 try p.part(spoke, fade(col, a), .{});
             }
         },
+        .kephal_spin => {
+            // Kubai layered motion emblem: Kephal v6 infinity ribbon spins continuously
+            // clockwise (linear 165 deg/s) with overhead-light lobe shading, while the
+            // anchored center 4-point creation star twinkles independently (1.05s cycle).
+            const rot_deg: f32 = if (moving) cycle(time * 165.0, 360.0) else 0;
+            const rot_rad: f32 = rot_deg * (std.math.pi / 180.0);
+            const top_left: f32 = if (moving) 0.5 - 0.5 * @sin(rot_rad) else 0;
+            const top_right: f32 = if (moving) 0.5 + 0.5 * @sin(rot_rad) else 1;
+            const left_col = theme.mix(primary, secondary, if (moving) 0.10 + 0.38 * top_left else 0.0);
+            const right_col = theme.mix(primary, secondary, if (moving) 0.30 + 0.45 * top_right else 0.75);
+            const ribbon_pose = Pose{ .x = 12, .y = 12, .degrees = rot_deg };
+            try p.part(.kephal_loop_left, left_col, ribbon_pose);
+            try p.part(.kephal_loop_right, right_col, ribbon_pose);
+
+            const wave: f32 = if (moving) 0.5 + 0.5 * sin(time * (2.0 * std.math.pi / 1.05)) else 1;
+            const glint: f32 = smooth(wave);
+            const flare: f32 = glint * glint;
+
+            const halo_scale: f32 = if (moving) 0.68 + 0.54 * glint else 1.0;
+            const halo_peak: f32 = if (c.palette.dark) 0.54 else 0.30;
+            const halo_alpha: f32 = if (moving) 0.04 + halo_peak * flare else 0.16;
+            try p.part(.kephal_star_halo, fade(secondary, halo_alpha), scaleAt(12, 12, halo_scale));
+
+            const star_base = if (c.palette.dark)
+                theme.mix(secondary, theme.hex(0xFFFFFF), 0.45)
+            else
+                theme.mix(primary, secondary, 0.35);
+            const star_peak = if (c.palette.dark)
+                theme.mix(secondary, theme.hex(0xFFFFFF), 0.88)
+            else
+                theme.mix(primary, theme.hex(0x042B22), 0.34);
+            const star_col = if (moving) theme.mix(star_base, star_peak, 0.82 * flare) else star_peak;
+            const star_alpha: f32 = if (moving) 0.18 + 0.82 * glint else 1.0;
+            const star_scale: f32 = if (moving) 0.66 + 0.56 * glint else 1.0;
+            try p.part(.kephal_star, fade(star_col, star_alpha), scaleAt(12, 12, star_scale));
+        },
         .circle_check, .circle_alert, .circle_pause => {
             try p.part(.circle_ring_fill, tint, .{});
             try p.part(.circle_ring_stroke, primary, .{});
@@ -279,4 +355,77 @@ pub fn paintArcGauge(c: *C, dst: Rect, stroke: f32, pct: f32, fg: Color, track: 
     try arc(c, cx, cy, rad, stroke, frac, fg);
     try dot(c, ex, ey, stroke * 0.72, fade(fg, 0.28));
     try dot(c, ex, ey, stroke * 0.38, theme.rgba(255, 255, 255, 0.85));
+}
+
+test "kephal_spin layers rasterize cleanly, rotate ribbon continuously, twinkle center star, and settle under reduce_motion" {
+    const t = std.testing;
+    const rich = @import("rich");
+    // 1. All 4 Kephal Kubai motion masks rasterize with clean non-empty ink and zero clipped corners.
+    for ([_]Part{ .kephal_loop_left, .kephal_loop_right, .kephal_star_halo, .kephal_star }) |part| {
+        const mask = try rich.svg.rasterizeAlphaMask(t.allocator, part.svg(), 32, 32);
+        defer t.allocator.free(mask);
+        try t.expectEqual(@as(u8, 0), mask[0]);
+        try t.expectEqual(@as(u8, 0), mask[31]);
+        try t.expectEqual(@as(u8, 0), mask[31 * 32]);
+        try t.expectEqual(@as(u8, 0), mask[31 * 32 + 31]);
+        var ink: usize = 0;
+        for (mask) |v| if (v > 32) {
+            ink += 1;
+        };
+        try t.expect(ink > 8);
+    }
+
+    // 2. Center pixel of kephal_star is solid (dead-centered at (12, 12)).
+    const star_mask = try rich.svg.rasterizeAlphaMask(t.allocator, Part.kephal_star.svg(), 32, 32);
+    defer t.allocator.free(star_mask);
+    try t.expect(star_mask[16 * 32 + 16] > 200);
+
+    // 3. Paint kephal_spin at two timestamps and verify ribbon rotates while center star stays unrotated & twinkles.
+    const State = struct {
+        anim_t: f64 = 0.25,
+        loop_t0: [4]f32 = .{ 0, 0, 0, 0 },
+        star_t0: [4]f32 = .{ 0, 0, 0, 0 },
+        star_alpha: f32 = 0,
+        count: usize = 0,
+        fn view(c: *C, _: Rect) !void {
+            const st: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const box = ui.rect(10, 10, 17, 17);
+            const cols = resolveKephalSpinColors(c.palette);
+            const before = c.scene.items.items.len;
+            try paintIcon(c, .kephal_spin, box, st.anim_t, cols, 1.0, true);
+            st.count = c.scene.items.items.len - before;
+            st.loop_t0 = c.scene.items.items[before].i.transform0;
+            st.star_t0 = c.scene.items.items[before + 3].i.transform0;
+            st.star_alpha = c.scene.items.items[before + 3].i.color[3];
+        }
+    };
+    const host = try @import("tester.zig").Tester.init(t.allocator, 200, 100, false);
+    defer host.deinit();
+    var st: State = .{ .anim_t = 0.25 };
+    host.setView(State.view, &st);
+    try host.frame();
+    try t.expectEqual(@as(usize, 4), st.count);
+    const loop_t1 = st.loop_t0;
+    const star_a1 = st.star_alpha;
+    // Star does not rotate (off-diagonal transform0[1] == 0).
+    try t.expectApproxEqAbs(@as(f32, 0), st.star_t0[1], 1e-4);
+
+    st.anim_t = 0.80;
+    host.ctx.requestFrame();
+    try host.frame();
+    try t.expectEqual(@as(usize, 4), st.count);
+    const loop_t2 = st.loop_t0;
+    const star_a2 = st.star_alpha;
+    // Ribbon rotation matrix advanced cleanly.
+    try t.expect(@abs(loop_t1[0] - loop_t2[0]) > 0.1 or @abs(loop_t1[1] - loop_t2[1]) > 0.1);
+    // Star opacity twinkled distinctly between bright peak (t=0.25s) and dim trough (t=0.80s).
+    try t.expect(@abs(star_a1 - star_a2) > 0.35);
+
+    // 4. Reduced motion freezes cleanly at 0° rotation with full star visibility.
+    host.ctx.scheduler.reduce_motion = true;
+    st.anim_t = 1.25;
+    host.ctx.requestFrame();
+    try host.frame();
+    try t.expectEqual(@as(usize, 4), st.count);
+    try t.expectApproxEqAbs(@as(f32, 1.0), st.star_alpha, 1e-3);
 }
