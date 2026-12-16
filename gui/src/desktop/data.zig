@@ -2007,7 +2007,11 @@ fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: 
                         if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) continue;
                         try clean.append(it);
                     }
-                    if (clean.items.len > 0) try row.object.put(a, "agents", .{ .array = clean });
+                    if (clean.items.len > 0) {
+                        try row.object.put(a, "agents", .{ .array = clean });
+                    } else {
+                        try row.object.put(a, "enabled", .{ .bool = false });
+                    }
                 };
                 break;
             }

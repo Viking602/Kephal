@@ -89,7 +89,13 @@ fn stripAgyFromAgentsArray(ar: Allocator, obj: *std.json.ObjectMap) bool {
         out.append(it) catch return false;
     }
     if (!removed) return false;
+    const empty_after_strip = out.items.len == 0;
     av.* = .{ .array = out };
+    // Never turn an explicitly AGY-only allowlist into an unrestricted empty list:
+    // disable the entry so no non-AGY agent can inherit it implicitly.
+    if (empty_after_strip) {
+        obj.put(ar, "enabled", .{ .bool = false }) catch return false;
+    }
     return true;
 }
 
@@ -491,7 +497,10 @@ pub const ProviderProxy = struct {
                 return;
             };
             defer resp.deinit(a);
-            const anth_body = translateChatResponseToAnthropicAlloc(a, resp.body) catch resp.body;
+            const anth_body = if (resp.status >= 200 and resp.status < 300)
+                (translateChatResponseToAnthropicAlloc(a, resp.body) catch resp.body)
+            else
+                resp.body;
             defer if (anth_body.ptr != resp.body.ptr) a.free(anth_body);
             http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", anth_body);
             return;
@@ -551,7 +560,12 @@ pub const ProviderProxy = struct {
                 return;
             };
             defer resp.deinit(a);
-            http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", resp.body);
+            const resp_body = if (resp.status >= 200 and resp.status < 300)
+                (translateAnthropicResponseToResponsesAlloc(a, resp.body) catch resp.body)
+            else
+                resp.body;
+            defer if (resp_body.ptr != resp.body.ptr) a.free(resp_body);
+            http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", resp_body);
             return;
         }
         if (std.mem.startsWith(u8, req.target, "/_kephal/codex-chat/")) {
@@ -800,12 +814,41 @@ fn relayRawPassthroughStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, hea
     }
 }
 
-/// Translates an OpenAI Responses request body into an Anthropic `/v1/messages` payload.
+/// Translates an OpenAI Responses request body into an Anthropic `/v1/messages` payload,
+/// preserving system/developer instructions, function `tools`, `tool_choice`, `function_call`
+/// (`tool_use`), `function_call_output` (`tool_result`), text, and input images while
+/// coalescing consecutive same-role turns into single Anthropic messages.
 pub fn translateResponsesToAnthropicRequestAlloc(a: Allocator, responses_body: []const u8) ![]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, responses_body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidResponsesBody;
     const obj = parsed.value.object;
+
+    var sys_buf: std.ArrayList(u8) = .empty;
+    defer sys_buf.deinit(a);
+    if (obj.get("instructions")) |ins| if (ins == .string and ins.string.len > 0) {
+        try sys_buf.appendSlice(a, ins.string);
+    };
+    if (obj.get("input")) |inp| if (inp == .array) {
+        for (inp.array.items) |item| {
+            if (item != .object) continue;
+            const role_raw = if (item.object.get("role")) |r| (if (r == .string) r.string else "") else "";
+            if (!std.ascii.eqlIgnoreCase(role_raw, "system") and !std.ascii.eqlIgnoreCase(role_raw, "developer")) continue;
+            if (item.object.get("content")) |cv| switch (cv) {
+                .string => |s| if (s.len > 0) {
+                    if (sys_buf.items.len > 0) try sys_buf.appendSlice(a, "\n\n");
+                    try sys_buf.appendSlice(a, s);
+                },
+                .array => |carr| for (carr.items) |part| if (part == .object) {
+                    if (part.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                        if (sys_buf.items.len > 0) try sys_buf.appendSlice(a, "\n\n");
+                        try sys_buf.appendSlice(a, tv.string);
+                    };
+                },
+                else => {},
+            };
+        }
+    };
 
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
@@ -816,53 +859,807 @@ pub fn translateResponsesToAnthropicRequestAlloc(a: Allocator, responses_body: [
     try rb.fieldInt(a, &first, "max_tokens", max_out);
     const stream = if (obj.get("stream")) |s| (s == .bool and s.bool) else false;
     try rb.fieldBool(a, &first, "stream", stream);
-    if (obj.get("instructions")) |ins| if (ins == .string and ins.string.len > 0) {
-        try rb.fieldString(a, &first, "system", ins.string);
+    if (sys_buf.items.len > 0) {
+        try rb.fieldString(a, &first, "system", sys_buf.items);
+    }
+
+    // Translate OpenAI Responses `tools` (both flat `{type:"function",name,description,parameters}`
+    // and nested `{type:"function",function:{...}}`) to Anthropic `tools`.
+    if (obj.get("tools")) |tv| if (tv == .array and tv.array.items.len > 0) {
+        var tools_rb: shared.json_raw.RawBuilder = .{};
+        defer tools_rb.deinit(a);
+        var tf = true;
+        var tool_count: usize = 0;
+        for (tv.array.items) |t_item| {
+            if (t_item != .object) continue;
+            const fn_obj = if (t_item.object.get("function")) |fv| (if (fv == .object) fv.object else t_item.object) else t_item.object;
+            const tname = if (fn_obj.get("name")) |v| (if (v == .string) v.string else "") else "";
+            if (tname.len == 0) continue;
+            const tdesc = if (fn_obj.get("description")) |v| (if (v == .string) v.string else "") else "";
+            const schema_raw = if (fn_obj.get("parameters")) |pv|
+                (if (pv == .object) try std.json.Stringify.valueAlloc(a, pv, .{}) else try a.dupe(u8, "{\"type\":\"object\",\"properties\":{}}"))
+            else
+                try a.dupe(u8, "{\"type\":\"object\",\"properties\":{}}");
+            defer a.free(schema_raw);
+            if (!tf) try tools_rb.appendByte(a, ',') else tf = false;
+            var bf = true;
+            try tools_rb.beginObject(a);
+            try tools_rb.fieldString(a, &bf, "name", tname);
+            if (tdesc.len > 0) try tools_rb.fieldString(a, &bf, "description", tdesc);
+            try tools_rb.fieldRaw(a, &bf, "input_schema", schema_raw);
+            try tools_rb.endObject(a);
+            tool_count += 1;
+        }
+        if (tool_count > 0) {
+            try rb.fieldKey(a, &first, "tools");
+            try rb.beginArray(a);
+            try rb.appendRaw(a, tools_rb.bytes());
+            try rb.endArray(a);
+        }
     };
+
+    if (obj.get("tool_choice")) |tcv| switch (tcv) {
+        .string => |s| {
+            if (std.ascii.eqlIgnoreCase(s, "auto")) {
+                try rb.fieldRaw(a, &first, "tool_choice", "{\"type\":\"auto\"}");
+            } else if (std.ascii.eqlIgnoreCase(s, "required")) {
+                try rb.fieldRaw(a, &first, "tool_choice", "{\"type\":\"any\"}");
+            } else if (std.ascii.eqlIgnoreCase(s, "none")) {
+                try rb.fieldRaw(a, &first, "tool_choice", "{\"type\":\"none\"}");
+            }
+        },
+        .object => |tco| {
+            const fn_obj = if (tco.get("function")) |fv| (if (fv == .object) fv.object else tco) else tco;
+            if (fn_obj.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
+                try rb.fieldKey(a, &first, "tool_choice");
+                var cf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &cf, "type", "tool");
+                try rb.fieldString(a, &cf, "name", nv.string);
+                try rb.endObject(a);
+            };
+        },
+        else => {},
+    };
+
+    const MsgWriter = struct {
+        a: Allocator,
+        rb: *shared.json_raw.RawBuilder,
+        cur_role: ?[]const u8 = null,
+        msg_first: bool = true,
+        blk_first: bool = true,
+
+        fn beginBlock(self: *@This(), role: []const u8) !void {
+            if (self.cur_role) |cr| {
+                if (!std.mem.eql(u8, cr, role)) {
+                    try self.rb.endArray(self.a);
+                    try self.rb.endObject(self.a);
+                    self.cur_role = null;
+                }
+            }
+            if (self.cur_role == null) {
+                if (!self.msg_first) try self.rb.appendByte(self.a, ',') else self.msg_first = false;
+                var rf = true;
+                try self.rb.beginObject(self.a);
+                try self.rb.fieldString(self.a, &rf, "role", role);
+                try self.rb.fieldKey(self.a, &rf, "content");
+                try self.rb.beginArray(self.a);
+                self.cur_role = role;
+                self.blk_first = true;
+            }
+            if (!self.blk_first) try self.rb.appendByte(self.a, ',') else self.blk_first = false;
+        }
+
+        fn finish(self: *@This()) !void {
+            if (self.cur_role != null) {
+                try self.rb.endArray(self.a);
+                try self.rb.endObject(self.a);
+                self.cur_role = null;
+            }
+        }
+    };
+
     try rb.fieldKey(a, &first, "messages");
     try rb.beginArray(a);
-    var mf = true;
+    var mw: MsgWriter = .{ .a = a, .rb = &rb };
     if (obj.get("input")) |inp| {
         switch (inp) {
-            .string => |txt| {
-                if (!mf) try rb.appendByte(a, ',') else mf = false;
-                var uf = true;
+            .string => |txt| if (txt.len > 0) {
+                try mw.beginBlock("user");
+                var bf = true;
                 try rb.beginObject(a);
-                try rb.fieldString(a, &uf, "role", "user");
-                try rb.fieldString(a, &uf, "content", txt);
+                try rb.fieldString(a, &bf, "type", "text");
+                try rb.fieldString(a, &bf, "text", txt);
                 try rb.endObject(a);
             },
             .array => |arr| for (arr.items) |item| {
                 if (item != .object) continue;
+                const itype = if (item.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                if (std.mem.eql(u8, itype, "function_call")) {
+                    const cname = if (item.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                    if (cname.len == 0) continue;
+                    const cid = if (item.object.get("call_id")) |v|
+                        (if (v == .string and v.string.len > 0) v.string else "toolu_kephal")
+                    else if (item.object.get("id")) |v|
+                        (if (v == .string and v.string.len > 0) v.string else "toolu_kephal")
+                    else
+                        "toolu_kephal";
+                    var input_owned: ?[]u8 = null;
+                    defer if (input_owned) |io_buf| a.free(io_buf);
+                    var input_raw: []const u8 = "{}";
+                    if (item.object.get("arguments")) |av| switch (av) {
+                        .string => |s| {
+                            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+                            if (trimmed.len > 0) {
+                                if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |ap| {
+                                    defer ap.deinit();
+                                    if (ap.value == .object) input_raw = trimmed;
+                                } else |_| {}
+                            }
+                        },
+                        .object => {
+                            input_owned = try std.json.Stringify.valueAlloc(a, av, .{});
+                            input_raw = input_owned.?;
+                        },
+                        else => {},
+                    };
+                    try mw.beginBlock("assistant");
+                    var bf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &bf, "type", "tool_use");
+                    try rb.fieldString(a, &bf, "id", cid);
+                    try rb.fieldString(a, &bf, "name", cname);
+                    try rb.fieldRaw(a, &bf, "input", input_raw);
+                    try rb.endObject(a);
+                    continue;
+                }
+                if (std.mem.eql(u8, itype, "function_call_output")) {
+                    const cid = if (item.object.get("call_id")) |v|
+                        (if (v == .string and v.string.len > 0) v.string else "toolu_kephal")
+                    else if (item.object.get("id")) |v|
+                        (if (v == .string and v.string.len > 0) v.string else "toolu_kephal")
+                    else
+                        "toolu_kephal";
+                    var out_txt: std.ArrayList(u8) = .empty;
+                    defer out_txt.deinit(a);
+                    if (item.object.get("output")) |ov| switch (ov) {
+                        .string => |s| try out_txt.appendSlice(a, s),
+                        .array => |oarr| for (oarr.items) |op| if (op == .object) {
+                            if (op.object.get("text")) |tv| if (tv == .string) {
+                                if (out_txt.items.len > 0) try out_txt.append(a, '\n');
+                                try out_txt.appendSlice(a, tv.string);
+                            };
+                        },
+                        .object => {
+                            const js = try std.json.Stringify.valueAlloc(a, ov, .{});
+                            defer a.free(js);
+                            try out_txt.appendSlice(a, js);
+                        },
+                        else => {},
+                    };
+                    try mw.beginBlock("user");
+                    var bf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &bf, "type", "tool_result");
+                    try rb.fieldString(a, &bf, "tool_use_id", cid);
+                    try rb.fieldString(a, &bf, "content", out_txt.items);
+                    try rb.endObject(a);
+                    continue;
+                }
+
                 const role_raw = if (item.object.get("role")) |r| (if (r == .string) r.string else "user") else "user";
+                if (std.ascii.eqlIgnoreCase(role_raw, "system") or std.ascii.eqlIgnoreCase(role_raw, "developer")) continue;
                 const role = if (std.ascii.eqlIgnoreCase(role_raw, "assistant")) "assistant" else "user";
-                var content_txt: std.ArrayList(u8) = .empty;
-                defer content_txt.deinit(a);
                 if (item.object.get("content")) |cv| switch (cv) {
-                    .string => |s| try content_txt.appendSlice(a, s),
+                    .string => |s| if (s.len > 0) {
+                        try mw.beginBlock(role);
+                        var bf = true;
+                        try rb.beginObject(a);
+                        try rb.fieldString(a, &bf, "type", "text");
+                        try rb.fieldString(a, &bf, "text", s);
+                        try rb.endObject(a);
+                    },
                     .array => |carr| for (carr.items) |part| if (part == .object) {
-                        if (part.object.get("text")) |tv| if (tv == .string) {
-                            if (content_txt.items.len > 0) try content_txt.append(a, '\n');
-                            try content_txt.appendSlice(a, tv.string);
+                        const ptype = if (part.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+                        if (std.mem.eql(u8, ptype, "input_image")) {
+                            const url_str: []const u8 = if (part.object.get("image_url")) |iv| switch (iv) {
+                                .string => |s| s,
+                                .object => |io_obj| if (io_obj.get("url")) |u| (if (u == .string) u.string else "") else "",
+                                else => "",
+                            } else "";
+                            if (std.mem.startsWith(u8, url_str, "data:")) {
+                                if (std.mem.indexOf(u8, url_str, ";base64,")) |sep| {
+                                    const media_type = if (sep > 5) url_str[5..sep] else "image/png";
+                                    const b64 = url_str[sep + ";base64,".len ..];
+                                    if (b64.len > 0) {
+                                        try mw.beginBlock(role);
+                                        var bf = true;
+                                        try rb.beginObject(a);
+                                        try rb.fieldString(a, &bf, "type", "image");
+                                        try rb.fieldKey(a, &bf, "source");
+                                        var sf = true;
+                                        try rb.beginObject(a);
+                                        try rb.fieldString(a, &sf, "type", "base64");
+                                        try rb.fieldString(a, &sf, "media_type", media_type);
+                                        try rb.fieldString(a, &sf, "data", b64);
+                                        try rb.endObject(a);
+                                        try rb.endObject(a);
+                                    }
+                                }
+                            } else if (url_str.len > 0) {
+                                try mw.beginBlock(role);
+                                var bf = true;
+                                try rb.beginObject(a);
+                                try rb.fieldString(a, &bf, "type", "image");
+                                try rb.fieldKey(a, &bf, "source");
+                                var sf = true;
+                                try rb.beginObject(a);
+                                try rb.fieldString(a, &sf, "type", "url");
+                                try rb.fieldString(a, &sf, "url", url_str);
+                                try rb.endObject(a);
+                                try rb.endObject(a);
+                            }
+                        } else if (part.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                            try mw.beginBlock(role);
+                            var bf = true;
+                            try rb.beginObject(a);
+                            try rb.fieldString(a, &bf, "type", "text");
+                            try rb.fieldString(a, &bf, "text", tv.string);
+                            try rb.endObject(a);
                         };
                     },
                     else => {},
                 };
-                if (content_txt.items.len == 0) continue;
-                if (!mf) try rb.appendByte(a, ',') else mf = false;
-                var uf = true;
-                try rb.beginObject(a);
-                try rb.fieldString(a, &uf, "role", role);
-                try rb.fieldString(a, &uf, "content", content_txt.items);
-                try rb.endObject(a);
             },
             else => {},
         }
     }
+    try mw.finish();
     try rb.endArray(a);
     try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
 }
+
+/// Translates a non-streaming Anthropic `/v1/messages` JSON response into an OpenAI Responses
+/// API JSON payload (preserving assistant text messages, `tool_use` -> `function_call`, and usage).
+pub fn translateAnthropicResponseToResponsesAlloc(a: Allocator, anth_body: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, anth_body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidAnthropicBody;
+    const obj = parsed.value.object;
+
+    const resp_id = if (obj.get("id")) |v| (if (v == .string and v.string.len > 0) v.string else "resp_kephal") else "resp_kephal";
+    const model = if (obj.get("model")) |v| (if (v == .string) v.string else "") else "";
+    var in_tok: i64 = 0;
+    var out_tok: i64 = 0;
+    if (obj.get("usage")) |uv| if (uv == .object) {
+        if (uv.object.get("input_tokens")) |v| if (v == .integer) {
+            in_tok = v.integer;
+        };
+        if (uv.object.get("output_tokens")) |v| if (v == .integer) {
+            out_tok = v.integer;
+        };
+    };
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var first = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &first, "id", resp_id);
+    try rb.fieldString(a, &first, "object", "response");
+    try rb.fieldString(a, &first, "status", "completed");
+    if (model.len > 0) try rb.fieldString(a, &first, "model", model);
+
+    var full_text: std.ArrayList(u8) = .empty;
+    defer full_text.deinit(a);
+    try rb.fieldKey(a, &first, "output");
+    try rb.beginArray(a);
+    var of = true;
+    var out_idx: usize = 0;
+    if (obj.get("content")) |cv| if (cv == .array) {
+        for (cv.array.items) |blk| {
+            if (blk != .object) continue;
+            const btype = if (blk.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+            if (std.mem.eql(u8, btype, "text")) {
+                const txt = if (blk.object.get("text")) |v| (if (v == .string) v.string else "") else "";
+                try full_text.appendSlice(a, txt);
+                if (!of) try rb.appendByte(a, ',') else of = false;
+                var id_buf: [32]u8 = undefined;
+                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{out_idx});
+                out_idx += 1;
+                var mf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &mf, "id", item_id);
+                try rb.fieldString(a, &mf, "type", "message");
+                try rb.fieldString(a, &mf, "status", "completed");
+                try rb.fieldString(a, &mf, "role", "assistant");
+                try rb.fieldKey(a, &mf, "content");
+                try rb.beginArray(a);
+                var pf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &pf, "type", "output_text");
+                try rb.fieldString(a, &pf, "text", txt);
+                try rb.fieldRaw(a, &pf, "annotations", "[]");
+                try rb.endObject(a);
+                try rb.endArray(a);
+                try rb.endObject(a);
+            } else if (std.mem.eql(u8, btype, "tool_use")) {
+                const fname = if (blk.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                if (fname.len == 0) continue;
+                var fallback_cid: [48]u8 = undefined;
+                const cid = if (blk.object.get("id")) |v|
+                    (if (v == .string and v.string.len > 0) v.string else try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx}))
+                else
+                    try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx});
+                const args_str = if (blk.object.get("input")) |iv|
+                    try std.json.Stringify.valueAlloc(a, iv, .{})
+                else
+                    try a.dupe(u8, "{}");
+                defer a.free(args_str);
+                if (!of) try rb.appendByte(a, ',') else of = false;
+                var id_buf: [32]u8 = undefined;
+                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{out_idx});
+                out_idx += 1;
+                var ff = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &ff, "id", item_id);
+                try rb.fieldString(a, &ff, "type", "function_call");
+                try rb.fieldString(a, &ff, "status", "completed");
+                try rb.fieldString(a, &ff, "call_id", cid);
+                try rb.fieldString(a, &ff, "name", fname);
+                try rb.fieldString(a, &ff, "arguments", args_str);
+                try rb.endObject(a);
+            }
+        }
+    };
+    try rb.endArray(a);
+    try rb.fieldString(a, &first, "output_text", full_text.items);
+    try rb.fieldKey(a, &first, "usage");
+    var uf = true;
+    try rb.beginObject(a);
+    try rb.fieldInt(a, &uf, "input_tokens", in_tok);
+    try rb.fieldInt(a, &uf, "output_tokens", out_tok);
+    try rb.fieldInt(a, &uf, "total_tokens", in_tok + out_tok);
+    try rb.endObject(a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Stateful translator from Anthropic Messages SSE events into OpenAI Responses SSE events,
+/// forwarding both assistant text deltas and `tool_use` -> `function_call` streams.
+const AnthropicToResponsesSse = struct {
+    const BlockKind = enum { text, tool_use };
+    const Block = struct {
+        anth_index: i64,
+        output_index: usize,
+        kind: BlockKind,
+        closed: bool = false,
+        call_id: std.ArrayList(u8) = .empty,
+        name: std.ArrayList(u8) = .empty,
+        buf: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *Block, a: Allocator) void {
+            self.call_id.deinit(a);
+            self.name.deinit(a);
+            self.buf.deinit(a);
+        }
+    };
+
+    a: Allocator,
+    resp_id: std.ArrayList(u8) = .empty,
+    model: std.ArrayList(u8) = .empty,
+    input_tokens: i64 = 0,
+    output_tokens: i64 = 0,
+    created_sent: bool = false,
+    done: bool = false,
+    blocks: std.ArrayList(Block) = .empty,
+
+    fn deinit(self: *AnthropicToResponsesSse) void {
+        self.resp_id.deinit(self.a);
+        self.model.deinit(self.a);
+        for (self.blocks.items) |*blk| blk.deinit(self.a);
+        self.blocks.deinit(self.a);
+    }
+
+    fn effectiveRespId(self: *const AnthropicToResponsesSse) []const u8 {
+        return if (self.resp_id.items.len > 0) self.resp_id.items else "resp_kephal";
+    }
+
+    fn ensureCreated(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8)) !void {
+        if (self.created_sent) return;
+        self.created_sent = true;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: response.created\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", "response.created");
+        try rb.fieldKey(self.a, &f, "response");
+        var rf = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &rf, "id", self.effectiveRespId());
+        try rb.fieldString(self.a, &rf, "object", "response");
+        try rb.fieldString(self.a, &rf, "status", "in_progress");
+        if (self.model.items.len > 0) try rb.fieldString(self.a, &rf, "model", self.model.items);
+        try rb.fieldRaw(self.a, &rf, "output", "[]");
+        try rb.endObject(self.a);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+
+    fn findBlock(self: *AnthropicToResponsesSse, anth_index: i64) ?*Block {
+        for (self.blocks.items) |*blk| {
+            if (blk.anth_index == anth_index) return blk;
+        }
+        return null;
+    }
+
+    fn appendCompletedItemJson(self: *AnthropicToResponsesSse, rb: *shared.json_raw.RawBuilder, blk: *const Block) !void {
+        var id_buf: [32]u8 = undefined;
+        switch (blk.kind) {
+            .text => {
+                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
+                var mf = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &mf, "id", item_id);
+                try rb.fieldString(self.a, &mf, "type", "message");
+                try rb.fieldString(self.a, &mf, "status", "completed");
+                try rb.fieldString(self.a, &mf, "role", "assistant");
+                try rb.fieldKey(self.a, &mf, "content");
+                try rb.beginArray(self.a);
+                var pf = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &pf, "type", "output_text");
+                try rb.fieldString(self.a, &pf, "text", blk.buf.items);
+                try rb.fieldRaw(self.a, &pf, "annotations", "[]");
+                try rb.endObject(self.a);
+                try rb.endArray(self.a);
+                try rb.endObject(self.a);
+            },
+            .tool_use => {
+                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
+                const args = if (blk.buf.items.len > 0) blk.buf.items else "{}";
+                var ff = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &ff, "id", item_id);
+                try rb.fieldString(self.a, &ff, "type", "function_call");
+                try rb.fieldString(self.a, &ff, "status", "completed");
+                try rb.fieldString(self.a, &ff, "call_id", blk.call_id.items);
+                try rb.fieldString(self.a, &ff, "name", blk.name.items);
+                try rb.fieldString(self.a, &ff, "arguments", args);
+                try rb.endObject(self.a);
+            },
+        }
+    }
+
+    fn closeBlock(self: *AnthropicToResponsesSse, blk: *Block, out: *std.ArrayList(u8)) !void {
+        if (blk.closed) return;
+        blk.closed = true;
+        var id_buf: [32]u8 = undefined;
+        switch (blk.kind) {
+            .text => {
+                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
+                {
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.output_text.done\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.output_text.done");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldString(self.a, &f, "text", blk.buf.items);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                }
+                {
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.content_part.done\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.content_part.done");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldKey(self.a, &f, "part");
+                    var pf = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &pf, "type", "output_text");
+                    try rb.fieldString(self.a, &pf, "text", blk.buf.items);
+                    try rb.fieldRaw(self.a, &pf, "annotations", "[]");
+                    try rb.endObject(self.a);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                }
+            },
+            .tool_use => {
+                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
+                const args = if (blk.buf.items.len > 0) blk.buf.items else "{}";
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.a);
+                try rb.appendRaw(self.a, "event: response.function_call_arguments.done\ndata: ");
+                var f = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &f, "type", "response.function_call_arguments.done");
+                try rb.fieldString(self.a, &f, "item_id", item_id);
+                try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                try rb.fieldString(self.a, &f, "call_id", blk.call_id.items);
+                try rb.fieldString(self.a, &f, "name", blk.name.items);
+                try rb.fieldString(self.a, &f, "arguments", args);
+                try rb.endObject(self.a);
+                try rb.appendRaw(self.a, "\n\n");
+                try out.appendSlice(self.a, rb.bytes());
+            },
+        }
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: response.output_item.done\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", "response.output_item.done");
+        try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+        try rb.fieldKey(self.a, &f, "item");
+        try self.appendCompletedItemJson(&rb, blk);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+
+    fn feedLine(self: *AnthropicToResponsesSse, raw: []const u8, out: *std.ArrayList(u8)) !void {
+        if (self.done) return;
+        const l = std.mem.trim(u8, raw, " \r");
+        if (!std.mem.startsWith(u8, l, "data:")) return;
+        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        const parsed = std.json.parseFromSlice(std.json.Value, self.a, data, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const typ = if (parsed.value.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+
+        if (std.mem.eql(u8, typ, "message_start")) {
+            if (parsed.value.object.get("message")) |mv| if (mv == .object) {
+                if (mv.object.get("id")) |v| if (v == .string and v.string.len > 0) {
+                    self.resp_id.clearRetainingCapacity();
+                    try self.resp_id.appendSlice(self.a, v.string);
+                };
+                if (mv.object.get("model")) |v| if (v == .string and v.string.len > 0) {
+                    self.model.clearRetainingCapacity();
+                    try self.model.appendSlice(self.a, v.string);
+                };
+                if (mv.object.get("usage")) |uv| if (uv == .object) {
+                    if (uv.object.get("input_tokens")) |v| if (v == .integer) {
+                        self.input_tokens = v.integer;
+                    };
+                    if (uv.object.get("output_tokens")) |v| if (v == .integer) {
+                        self.output_tokens = v.integer;
+                    };
+                };
+            };
+            try self.ensureCreated(out);
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "content_block_start")) {
+            try self.ensureCreated(out);
+            const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else @intCast(self.blocks.items.len)) else @intCast(self.blocks.items.len);
+            const cbv = parsed.value.object.get("content_block") orelse return;
+            if (cbv != .object) return;
+            const ctype = if (cbv.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+            const out_idx = self.blocks.items.len;
+            var id_buf: [32]u8 = undefined;
+            if (std.mem.eql(u8, ctype, "text")) {
+                try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .text });
+                const blk = &self.blocks.items[out_idx];
+                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{out_idx});
+                {
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.output_item.added\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.output_item.added");
+                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
+                    try rb.fieldKey(self.a, &f, "item");
+                    var mf = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &mf, "id", item_id);
+                    try rb.fieldString(self.a, &mf, "type", "message");
+                    try rb.fieldString(self.a, &mf, "status", "in_progress");
+                    try rb.fieldString(self.a, &mf, "role", "assistant");
+                    try rb.fieldRaw(self.a, &mf, "content", "[]");
+                    try rb.endObject(self.a);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                }
+                {
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.content_part.added\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.content_part.added");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldRaw(self.a, &f, "part", "{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                }
+                if (cbv.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                    try blk.buf.appendSlice(self.a, tv.string);
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.output_text.delta\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.output_text.delta");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldString(self.a, &f, "delta", tv.string);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                };
+            } else if (std.mem.eql(u8, ctype, "tool_use")) {
+                try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .tool_use });
+                const blk = &self.blocks.items[out_idx];
+                var fallback_cid: [48]u8 = undefined;
+                const cid = if (cbv.object.get("id")) |v|
+                    (if (v == .string and v.string.len > 0) v.string else try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx}))
+                else
+                    try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx});
+                const fname = if (cbv.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                try blk.call_id.appendSlice(self.a, cid);
+                try blk.name.appendSlice(self.a, fname);
+                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{out_idx});
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.a);
+                try rb.appendRaw(self.a, "event: response.output_item.added\ndata: ");
+                var f = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &f, "type", "response.output_item.added");
+                try rb.fieldInt(self.a, &f, "output_index", out_idx);
+                try rb.fieldKey(self.a, &f, "item");
+                var ff = true;
+                try rb.beginObject(self.a);
+                try rb.fieldString(self.a, &ff, "id", item_id);
+                try rb.fieldString(self.a, &ff, "type", "function_call");
+                try rb.fieldString(self.a, &ff, "status", "in_progress");
+                try rb.fieldString(self.a, &ff, "call_id", blk.call_id.items);
+                try rb.fieldString(self.a, &ff, "name", blk.name.items);
+                try rb.fieldString(self.a, &ff, "arguments", "");
+                try rb.endObject(self.a);
+                try rb.endObject(self.a);
+                try rb.appendRaw(self.a, "\n\n");
+                try out.appendSlice(self.a, rb.bytes());
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "content_block_delta")) {
+            try self.ensureCreated(out);
+            const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
+            const dv = parsed.value.object.get("delta") orelse return;
+            if (dv != .object) return;
+            const dtype = if (dv.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+            if (std.mem.eql(u8, dtype, "text_delta") or dv.object.get("text") != null) {
+                if (dv.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                    const blk = self.findBlock(anth_idx) orelse blk_new: {
+                        const out_idx = self.blocks.items.len;
+                        try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .text });
+                        break :blk_new &self.blocks.items[out_idx];
+                    };
+                    try blk.buf.appendSlice(self.a, tv.string);
+                    var id_buf: [32]u8 = undefined;
+                    const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.output_text.delta\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.output_text.delta");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                    try rb.fieldInt(self.a, &f, "content_index", 0);
+                    try rb.fieldString(self.a, &f, "delta", tv.string);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                };
+            } else if (std.mem.eql(u8, dtype, "input_json_delta") or dv.object.get("partial_json") != null) {
+                if (dv.object.get("partial_json")) |pv| if (pv == .string and pv.string.len > 0) {
+                    const blk = self.findBlock(anth_idx) orelse return;
+                    if (blk.kind != .tool_use) return;
+                    try blk.buf.appendSlice(self.a, pv.string);
+                    var id_buf: [32]u8 = undefined;
+                    const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.a);
+                    try rb.appendRaw(self.a, "event: response.function_call_arguments.delta\ndata: ");
+                    var f = true;
+                    try rb.beginObject(self.a);
+                    try rb.fieldString(self.a, &f, "type", "response.function_call_arguments.delta");
+                    try rb.fieldString(self.a, &f, "item_id", item_id);
+                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+                    try rb.fieldString(self.a, &f, "delta", pv.string);
+                    try rb.endObject(self.a);
+                    try rb.appendRaw(self.a, "\n\n");
+                    try out.appendSlice(self.a, rb.bytes());
+                };
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "content_block_stop")) {
+            const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
+            if (self.findBlock(anth_idx)) |blk| {
+                try self.closeBlock(blk, out);
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "message_delta")) {
+            if (parsed.value.object.get("usage")) |uv| if (uv == .object) {
+                if (uv.object.get("output_tokens")) |v| if (v == .integer) {
+                    self.output_tokens = v.integer;
+                };
+            };
+            return;
+        }
+
+        if (std.mem.eql(u8, typ, "message_stop")) {
+            try self.finish(out);
+            return;
+        }
+    }
+
+    fn finish(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8)) !void {
+        if (self.done) return;
+        self.done = true;
+        try self.ensureCreated(out);
+        for (self.blocks.items) |*blk| {
+            try self.closeBlock(blk, out);
+        }
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: response.completed\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", "response.completed");
+        try rb.fieldKey(self.a, &f, "response");
+        var rf = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &rf, "id", self.effectiveRespId());
+        try rb.fieldString(self.a, &rf, "object", "response");
+        try rb.fieldString(self.a, &rf, "status", "completed");
+        if (self.model.items.len > 0) try rb.fieldString(self.a, &rf, "model", self.model.items);
+        try rb.fieldKey(self.a, &rf, "output");
+        try rb.beginArray(self.a);
+        for (self.blocks.items, 0..) |*blk, idx| {
+            if (idx > 0) try rb.appendByte(self.a, ',');
+            try self.appendCompletedItemJson(&rb, blk);
+        }
+        try rb.endArray(self.a);
+        try rb.fieldKey(self.a, &rf, "usage");
+        var uf = true;
+        try rb.beginObject(self.a);
+        try rb.fieldInt(self.a, &uf, "input_tokens", self.input_tokens);
+        try rb.fieldInt(self.a, &uf, "output_tokens", self.output_tokens);
+        try rb.fieldInt(self.a, &uf, "total_tokens", self.input_tokens + self.output_tokens);
+        try rb.endObject(self.a);
+        try rb.endObject(self.a);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+};
 
 fn relayAnthropicToResponsesStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
     const Relay = struct {
@@ -871,10 +1668,15 @@ fn relayAnthropicToResponsesStream(a: Allocator, cfd: std.c.fd_t, url: []const u
         status: u16 = 0,
         started: bool = false,
         failed: bool = false,
-        done: bool = false,
+        sse: AnthropicToResponsesSse,
         pending: std.ArrayList(u8) = .empty,
         err_body: std.ArrayList(u8) = .empty,
 
+        fn deinit(self: *@This()) void {
+            self.sse.deinit();
+            self.pending.deinit(self.a);
+            self.err_body.deinit(self.a);
+        }
         fn onStatus(ctx: *anyopaque, status: u16) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.status = status;
@@ -901,35 +1703,24 @@ fn relayAnthropicToResponsesStream(a: Allocator, cfd: std.c.fd_t, url: []const u
             self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
         }
         fn finish(self: *@This()) void {
-            if (self.done) return;
-            self.done = true;
-            self.write("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"kephal-proxy\"}}\n\n");
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.finish(&out) catch {
+                self.failed = true;
+                return;
+            };
+            if (out.items.len > 0) self.write(out.items);
         }
         fn line(self: *@This(), raw: []const u8) void {
-            if (self.failed or self.done) return;
-            const l = std.mem.trim(u8, raw, " \r");
-            if (!std.mem.startsWith(u8, l, "data:")) return;
-            const data = std.mem.trim(u8, l["data:".len..], " \t");
-            const parsed = std.json.parseFromSlice(std.json.Value, self.a, data, .{}) catch return;
-            defer parsed.deinit();
-            if (parsed.value != .object) return;
-            const typ = if (parsed.value.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
-            if (std.mem.eql(u8, typ, "message_stop")) {
-                self.finish();
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.feedLine(raw, &out) catch {
+                self.failed = true;
                 return;
-            }
-            if (std.mem.eql(u8, typ, "content_block_delta")) {
-                if (parsed.value.object.get("delta")) |dv| if (dv == .object) {
-                    if (dv.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
-                        var rb: shared.json_raw.RawBuilder = .{};
-                        defer rb.deinit(self.a);
-                        rb.appendRaw(self.a, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":") catch return;
-                        rb.appendQuoted(self.a, tv.string) catch return;
-                        rb.appendRaw(self.a, "}\n\n") catch return;
-                        self.write(rb.bytes());
-                    };
-                };
-            }
+            };
+            if (out.items.len > 0) self.write(out.items);
         }
         fn write(self: *@This(), bytes: []const u8) void {
             if (self.failed) return;
@@ -946,9 +1737,8 @@ fn relayAnthropicToResponsesStream(a: Allocator, cfd: std.c.fd_t, url: []const u
             };
         }
     };
-    var r: Relay = .{ .a = a, .cfd = cfd };
-    defer r.pending.deinit(a);
-    defer r.err_body.deinit(a);
+    var r: Relay = .{ .a = a, .cfd = cfd, .sse = .{ .a = a } };
+    defer r.deinit();
     const status = http.fetchStream(a, .{
         .method = "POST",
         .url = url,
@@ -1116,6 +1906,10 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
                 // and collect any remaining text/image blocks into a user message.
                 var user_txt: std.ArrayList(u8) = .empty;
                 defer user_txt.deinit(a);
+                var parts_rb: shared.json_raw.RawBuilder = .{};
+                defer parts_rb.deinit(a);
+                var has_image = false;
+                var part_first = true;
                 for (cv.array.items) |blk| {
                     if (blk != .object) continue;
                     const btype = if (blk.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
@@ -1140,12 +1934,58 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
                         if (tid.len > 0) try rb.fieldString(a, &tf, "tool_call_id", tid);
                         try rb.fieldString(a, &tf, "content", res_txt.items);
                         try rb.endObject(a);
+                    } else if (std.mem.eql(u8, btype, "image")) {
+                        if (blk.object.get("source")) |sv| if (sv == .object) {
+                            const stype = if (sv.object.get("type")) |v| (if (v == .string) v.string else "base64") else "base64";
+                            var img_url_owned: ?[]u8 = null;
+                            defer if (img_url_owned) |u| a.free(u);
+                            var img_url: []const u8 = "";
+                            if (std.mem.eql(u8, stype, "base64")) {
+                                const data_str = if (sv.object.get("data")) |v| (if (v == .string) v.string else "") else "";
+                                const media_raw = if (sv.object.get("media_type")) |v| (if (v == .string and v.string.len > 0) v.string else "image/png") else "image/png";
+                                if (data_str.len > 0) {
+                                    img_url_owned = try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ media_raw, data_str });
+                                    img_url = img_url_owned.?;
+                                }
+                            } else if (std.mem.eql(u8, stype, "url")) {
+                                img_url = if (sv.object.get("url")) |v| (if (v == .string) v.string else "") else "";
+                            }
+                            if (img_url.len > 0) {
+                                if (!part_first) try parts_rb.appendByte(a, ',') else part_first = false;
+                                var pf = true;
+                                try parts_rb.beginObject(a);
+                                try parts_rb.fieldString(a, &pf, "type", "image_url");
+                                try parts_rb.fieldKey(a, &pf, "image_url");
+                                var uf = true;
+                                try parts_rb.beginObject(a);
+                                try parts_rb.fieldString(a, &uf, "url", img_url);
+                                try parts_rb.endObject(a);
+                                try parts_rb.endObject(a);
+                                has_image = true;
+                            }
+                        };
                     } else if (blk.object.get("text")) |tv| if (tv == .string) {
                         if (user_txt.items.len > 0) try user_txt.append(a, '\n');
                         try user_txt.appendSlice(a, tv.string);
+                        if (!part_first) try parts_rb.appendByte(a, ',') else part_first = false;
+                        var pf = true;
+                        try parts_rb.beginObject(a);
+                        try parts_rb.fieldString(a, &pf, "type", "text");
+                        try parts_rb.fieldString(a, &pf, "text", tv.string);
+                        try parts_rb.endObject(a);
                     };
                 }
-                if (user_txt.items.len > 0) {
+                if (has_image) {
+                    if (!mf) try rb.appendByte(a, ',') else mf = false;
+                    var sf = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &sf, "role", role);
+                    try rb.fieldKey(a, &sf, "content");
+                    try rb.beginArray(a);
+                    try rb.appendRaw(a, parts_rb.bytes());
+                    try rb.endArray(a);
+                    try rb.endObject(a);
+                } else if (user_txt.items.len > 0) {
                     if (!mf) try rb.appendByte(a, ',') else mf = false;
                     var sf = true;
                     try rb.beginObject(a);
@@ -1219,22 +2059,179 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
     return rb.buf.toOwnedSlice(a);
 }
 
+/// Stateful translator from OpenAI Chat Completions SSE lines to Anthropic Messages SSE.
+/// Text deltas stream immediately while parallel tool calls are accumulated by OpenAI `index`
+/// so interleaved tool-call argument chunks stay intact and emit as valid sequential Anthropic
+/// `tool_use` content blocks.
+const ChatToAnthropicSse = struct {
+    const ToolSlot = struct {
+        slot: i64,
+        id: std.ArrayList(u8) = .empty,
+        name: std.ArrayList(u8) = .empty,
+        args: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *ToolSlot, a: Allocator) void {
+            self.id.deinit(a);
+            self.name.deinit(a);
+            self.args.deinit(a);
+        }
+    };
+
+    a: Allocator,
+    text_open: bool = false,
+    text_block_idx: usize = 0,
+    next_block_idx: usize = 0,
+    has_tool_use: bool = false,
+    done: bool = false,
+    tool_slots: std.ArrayList(ToolSlot) = .empty,
+
+    fn deinit(self: *ChatToAnthropicSse) void {
+        for (self.tool_slots.items) |*ts| ts.deinit(self.a);
+        self.tool_slots.deinit(self.a);
+    }
+
+    fn closeTextBlock(self: *ChatToAnthropicSse, out: *std.ArrayList(u8)) !void {
+        if (!self.text_open) return;
+        var buf: [128]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.text_block_idx});
+        try out.appendSlice(self.a, msg);
+        self.text_open = false;
+    }
+
+    fn ensureTextBlock(self: *ChatToAnthropicSse, out: *std.ArrayList(u8)) !void {
+        if (self.text_open) return;
+        self.text_block_idx = self.next_block_idx;
+        self.next_block_idx += 1;
+        self.text_open = true;
+        var buf: [192]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n", .{self.text_block_idx});
+        try out.appendSlice(self.a, msg);
+    }
+
+    fn getOrCreateSlot(self: *ChatToAnthropicSse, slot: i64) !*ToolSlot {
+        for (self.tool_slots.items) |*ts| {
+            if (ts.slot == slot) return ts;
+        }
+        try self.tool_slots.append(self.a, .{ .slot = slot });
+        return &self.tool_slots.items[self.tool_slots.items.len - 1];
+    }
+
+    fn feedLine(self: *ChatToAnthropicSse, raw: []const u8, out: *std.ArrayList(u8)) !void {
+        if (self.done) return;
+        const l = std.mem.trim(u8, raw, " \r");
+        if (!std.mem.startsWith(u8, l, "data:")) return;
+        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        if (std.mem.eql(u8, data, "[DONE]")) {
+            try self.finish(out);
+            return;
+        }
+        const parsed = std.json.parseFromSlice(std.json.Value, self.a, data, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const choices = parsed.value.object.get("choices") orelse return;
+        if (choices != .array or choices.array.items.len == 0 or choices.array.items[0] != .object) return;
+        const delta = choices.array.items[0].object.get("delta") orelse return;
+        if (delta != .object) return;
+
+        if (delta.object.get("content")) |tv| if (tv == .string and tv.string.len > 0) {
+            try self.ensureTextBlock(out);
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(self.a);
+            try rb.appendRaw(self.a, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+            var ibuf: [32]u8 = undefined;
+            const idx_s = try std.fmt.bufPrint(&ibuf, "{d}", .{self.text_block_idx});
+            try rb.appendRaw(self.a, idx_s);
+            try rb.appendRaw(self.a, ",\"delta\":{\"type\":\"text_delta\",\"text\":");
+            try rb.appendQuoted(self.a, tv.string);
+            try rb.appendRaw(self.a, "}}\n\n");
+            try out.appendSlice(self.a, rb.bytes());
+        };
+
+        if (delta.object.get("tool_calls")) |tcs| if (tcs == .array) {
+            for (tcs.array.items) |tc| {
+                if (tc != .object) continue;
+                try self.closeTextBlock(out);
+                const slot: i64 = if (tc.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
+                const ts = try self.getOrCreateSlot(slot);
+                self.has_tool_use = true;
+                if (tc.object.get("id")) |v| if (v == .string and v.string.len > 0 and ts.id.items.len == 0) {
+                    try ts.id.appendSlice(self.a, v.string);
+                };
+                if (tc.object.get("function")) |fv| if (fv == .object) {
+                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0 and ts.name.items.len == 0) {
+                        try ts.name.appendSlice(self.a, nv.string);
+                    };
+                    if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
+                        try ts.args.appendSlice(self.a, av.string);
+                    };
+                };
+            }
+        };
+    }
+
+    fn finish(self: *ChatToAnthropicSse, out: *std.ArrayList(u8)) !void {
+        if (self.done) return;
+        self.done = true;
+        try self.closeTextBlock(out);
+        for (self.tool_slots.items) |ts| {
+            const blk_idx = self.next_block_idx;
+            self.next_block_idx += 1;
+            var fallback_id_buf: [48]u8 = undefined;
+            const tid = if (ts.id.items.len > 0)
+                ts.id.items
+            else
+                try std.fmt.bufPrint(&fallback_id_buf, "toolu_kephal_{d}", .{blk_idx});
+            var ibuf: [32]u8 = undefined;
+            const idx_s = try std.fmt.bufPrint(&ibuf, "{d}", .{blk_idx});
+            {
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.a);
+                try rb.appendRaw(self.a, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+                try rb.appendRaw(self.a, idx_s);
+                try rb.appendRaw(self.a, ",\"content_block\":{\"type\":\"tool_use\",\"id\":");
+                try rb.appendQuoted(self.a, tid);
+                try rb.appendRaw(self.a, ",\"name\":");
+                try rb.appendQuoted(self.a, ts.name.items);
+                try rb.appendRaw(self.a, ",\"input\":{}}}\n\n");
+                try out.appendSlice(self.a, rb.bytes());
+            }
+            if (ts.args.items.len > 0) {
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.a);
+                try rb.appendRaw(self.a, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                try rb.appendRaw(self.a, idx_s);
+                try rb.appendRaw(self.a, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":");
+                try rb.appendQuoted(self.a, ts.args.items);
+                try rb.appendRaw(self.a, "}}\n\n");
+                try out.appendSlice(self.a, rb.bytes());
+            }
+            var sbuf: [128]u8 = undefined;
+            const stop_msg = try std.fmt.bufPrint(&sbuf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{blk_idx});
+            try out.appendSlice(self.a, stop_msg);
+        }
+        const stop_reason = if (self.has_tool_use) "tool_use" else "end_turn";
+        var buf: [256]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":0}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{stop_reason});
+        try out.appendSlice(self.a, msg);
+    }
+};
+
 fn relayChatToAnthropicStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
     const Relay = struct {
         a: Allocator,
         cfd: std.c.fd_t,
         status: u16 = 0,
         started: bool = false,
-        text_open: bool = false,
-        active_block_idx: usize = 0,
-        next_block_idx: usize = 0,
-        current_tool_slot: ?i64 = null,
-        has_tool_use: bool = false,
         failed: bool = false,
-        done: bool = false,
+        sse: ChatToAnthropicSse,
         pending: std.ArrayList(u8) = .empty,
         err_body: std.ArrayList(u8) = .empty,
 
+        fn deinit(self: *@This()) void {
+            self.sse.deinit();
+            self.pending.deinit(self.a);
+            self.err_body.deinit(self.a);
+        }
         fn onStatus(ctx: *anyopaque, status: u16) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.status = status;
@@ -1263,102 +2260,25 @@ fn relayChatToAnthropicStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, he
                     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
             );
         }
-        fn closeOpenBlock(self: *@This()) void {
-            if (!self.text_open and self.current_tool_slot == null) return;
-            var buf: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.active_block_idx}) catch return;
-            self.write(msg);
-            self.text_open = false;
-            self.current_tool_slot = null;
-        }
-        fn ensureTextBlock(self: *@This()) void {
-            if (self.text_open) return;
-            self.closeOpenBlock();
-            self.active_block_idx = self.next_block_idx;
-            self.next_block_idx += 1;
-            self.text_open = true;
-            var buf: [192]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n", .{self.active_block_idx}) catch return;
-            self.write(msg);
-        }
         fn finish(self: *@This()) void {
-            if (self.done) return;
-            self.done = true;
-            self.closeOpenBlock();
-            const stop_reason = if (self.has_tool_use) "tool_use" else "end_turn";
-            var buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":0}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{stop_reason}) catch return;
-            self.write(msg);
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.finish(&out) catch {
+                self.failed = true;
+                return;
+            };
+            if (out.items.len > 0) self.write(out.items);
         }
         fn line(self: *@This(), raw: []const u8) void {
-            if (self.failed or self.done) return;
-            const l = std.mem.trim(u8, raw, " \r");
-            if (!std.mem.startsWith(u8, l, "data:")) return;
-            const data = std.mem.trim(u8, l["data:".len..], " \t");
-            if (std.mem.eql(u8, data, "[DONE]")) {
-                self.finish();
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.feedLine(raw, &out) catch {
+                self.failed = true;
                 return;
-            }
-            const parsed = std.json.parseFromSlice(std.json.Value, self.a, data, .{}) catch return;
-            defer parsed.deinit();
-            if (parsed.value != .object) return;
-            const choices = parsed.value.object.get("choices") orelse return;
-            if (choices != .array or choices.array.items.len == 0 or choices.array.items[0] != .object) return;
-            const delta = choices.array.items[0].object.get("delta") orelse return;
-            if (delta != .object) return;
-            if (delta.object.get("content")) |tv| if (tv == .string and tv.string.len > 0) {
-                self.ensureTextBlock();
-                var rb: shared.json_raw.RawBuilder = .{};
-                defer rb.deinit(self.a);
-                rb.appendRaw(self.a, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":") catch return;
-                const idx_s = std.fmt.allocPrint(self.a, "{d}", .{self.active_block_idx}) catch return;
-                defer self.a.free(idx_s);
-                rb.appendRaw(self.a, idx_s) catch return;
-                rb.appendRaw(self.a, ",\"delta\":{\"type\":\"text_delta\",\"text\":") catch return;
-                rb.appendQuoted(self.a, tv.string) catch return;
-                rb.appendRaw(self.a, "}}\n\n") catch return;
-                self.write(rb.bytes());
             };
-            if (delta.object.get("tool_calls")) |tcs| if (tcs == .array) {
-                for (tcs.array.items) |tc| {
-                    if (tc != .object) continue;
-                    const slot: i64 = if (tc.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
-                    const fn_obj = if (tc.object.get("function")) |fv| (if (fv == .object) fv.object else null) else null;
-                    if (self.current_tool_slot == null or self.current_tool_slot.? != slot) {
-                        self.closeOpenBlock();
-                        self.active_block_idx = self.next_block_idx;
-                        self.next_block_idx += 1;
-                        self.current_tool_slot = slot;
-                        self.has_tool_use = true;
-                        const tid = if (tc.object.get("id")) |v| (if (v == .string and v.string.len > 0) v.string else "toolu_kephal") else "toolu_kephal";
-                        const fname = if (fn_obj) |fo| (if (fo.get("name")) |v| (if (v == .string) v.string else "") else "") else "";
-                        var rb: shared.json_raw.RawBuilder = .{};
-                        defer rb.deinit(self.a);
-                        rb.appendRaw(self.a, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":") catch return;
-                        const idx_s = std.fmt.allocPrint(self.a, "{d}", .{self.active_block_idx}) catch return;
-                        defer self.a.free(idx_s);
-                        rb.appendRaw(self.a, idx_s) catch return;
-                        rb.appendRaw(self.a, ",\"content_block\":{\"type\":\"tool_use\",\"id\":") catch return;
-                        rb.appendQuoted(self.a, tid) catch return;
-                        rb.appendRaw(self.a, ",\"name\":") catch return;
-                        rb.appendQuoted(self.a, fname) catch return;
-                        rb.appendRaw(self.a, ",\"input\":{}}}\n\n") catch return;
-                        self.write(rb.bytes());
-                    }
-                    if (fn_obj) |fo| if (fo.get("arguments")) |av| if (av == .string and av.string.len > 0) {
-                        var rb: shared.json_raw.RawBuilder = .{};
-                        defer rb.deinit(self.a);
-                        rb.appendRaw(self.a, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":") catch return;
-                        const idx_s = std.fmt.allocPrint(self.a, "{d}", .{self.active_block_idx}) catch return;
-                        defer self.a.free(idx_s);
-                        rb.appendRaw(self.a, idx_s) catch return;
-                        rb.appendRaw(self.a, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":") catch return;
-                        rb.appendQuoted(self.a, av.string) catch return;
-                        rb.appendRaw(self.a, "}}\n\n") catch return;
-                        self.write(rb.bytes());
-                    };
-                }
-            };
+            if (out.items.len > 0) self.write(out.items);
         }
         fn write(self: *@This(), bytes: []const u8) void {
             if (self.failed) return;
@@ -1375,9 +2295,8 @@ fn relayChatToAnthropicStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, he
             };
         }
     };
-    var r: Relay = .{ .a = a, .cfd = cfd };
-    defer r.pending.deinit(a);
-    defer r.err_body.deinit(a);
+    var r: Relay = .{ .a = a, .cfd = cfd, .sse = .{ .a = a } };
+    defer r.deinit();
     const status = http.fetchStream(a, .{
         .method = "POST",
         .url = url,
@@ -3146,6 +4065,118 @@ test "provider policy: custom providers serve all agents except agy and sanitize
     defer a.free(sanitized);
     try std.testing.expect(std.mem.indexOf(u8, sanitized, "\"agy\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, sanitized, "\"claude\"") != null);
+
+    // Explicitly AGY-only providers or models must be disabled instead of turning into universal empty allowlists.
+    const agy_only_raw =
+        \\{"model_providers":[
+        \\  {"id":"agy-only","api":"openai-responses","base_url":"https://api.example.com/v1","api_key":"sk-1","enabled":true,"agents":["agy"],"models":[{"id":"m-agy","enabled":true}]},
+        \\  {"id":"mixed","api":"openai-responses","base_url":"https://api.example.com/v1","api_key":"sk-2","enabled":true,"agents":["codex","antigravity"],"models":[{"id":"m-agy-only","enabled":true,"agents":["antigravity"]},{"id":"m-ok","enabled":true,"agents":["codex"]}]}
+        \\]}
+    ;
+    const agy_san = (try sanitizeModelProvidersSettingsAlloc(a, agy_only_raw)) orelse return error.ExpectedSanitized;
+    defer a.free(agy_san);
+    const agy_parsed = try std.json.parseFromSlice(std.json.Value, a, agy_san, .{});
+    defer agy_parsed.deinit();
+    const list = agy_parsed.value.object.get("model_providers").?.array.items;
+    try std.testing.expect(!jsonEnabled(list[0].object));
+    try std.testing.expect(jsonEnabled(list[1].object));
+    const mixed_models = list[1].object.get("models").?.array.items;
+    try std.testing.expect(!jsonEnabled(mixed_models[0].object));
+    try std.testing.expect(jsonEnabled(mixed_models[1].object));
+}
+
+test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and Codex<->Anthropic tools" {
+    const a = std.testing.allocator;
+
+    // 1. Anthropic -> OpenAI Chat preserves base64 & URL images (including image-only messages).
+    const img_req =
+        \\{"model":"gpt-5","max_tokens":512,"stream":false,"messages":[
+        \\  {"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},{"type":"text","text":"describe"}]},
+        \\  {"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]}
+        \\]}
+    ;
+    const img_chat = try translateAnthropicToChatRequestAlloc(a, img_req);
+    defer a.free(img_chat);
+    try std.testing.expect(std.mem.indexOf(u8, img_chat, "\"type\":\"image_url\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, img_chat, "data:image/png;base64,iVBORw0KGgo=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, img_chat, "https://example.com/a.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, img_chat, "\"text\":\"describe\"") != null);
+
+    // 2. Interleaved parallel OpenAI tool_calls deltas reassemble cleanly into two intact Anthropic tool_use blocks.
+    var c2a: ChatToAnthropicSse = .{ .a = a };
+    defer c2a.deinit();
+    var c2a_out: std.ArrayList(u8) = .empty;
+    defer c2a_out.deinit(a);
+    const interleaved_lines = [_][]const u8{
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"dir\\\":\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.zig\\\"}\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"src\\\"}\"}}]}}]}",
+        "data: [DONE]",
+    };
+    for (interleaved_lines) |ln| try c2a.feedLine(ln, &c2a_out);
+    try std.testing.expectEqual(@as(usize, 2), c2a.tool_slots.items.len);
+    try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", c2a.tool_slots.items[0].args.items);
+    try std.testing.expectEqualStrings("{\"dir\":\"src\"}", c2a.tool_slots.items[1].args.items);
+    // Exactly two content_block_start events (no split blocks).
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, c2a_out.items, "event: content_block_start"));
+    try std.testing.expect(std.mem.indexOf(u8, c2a_out.items, "\"stop_reason\":\"tool_use\"") != null);
+
+    // 3. OpenAI Responses -> Anthropic request preserves tools, tool_choice, function_call, and function_call_output.
+    const resp_req =
+        \\{"model":"claude-sonnet-4-6","instructions":"be terse","stream":true,"tool_choice":"auto",
+        \\ "tools":[{"type":"function","name":"shell","description":"run cmd","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],
+        \\ "input":[
+        \\   {"role":"user","content":[{"type":"input_text","text":"list files"}]},
+        \\   {"type":"function_call","call_id":"call_42","name":"shell","arguments":"{\"cmd\":\"ls\"}"},
+        \\   {"type":"function_call_output","call_id":"call_42","output":"main.zig"}
+        \\ ]}
+    ;
+    const anth_from_resp = try translateResponsesToAnthropicRequestAlloc(a, resp_req);
+    defer a.free(anth_from_resp);
+    try std.testing.expect(std.mem.indexOf(u8, anth_from_resp, "\"tools\":[{\"name\":\"shell\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, anth_from_resp, "\"tool_choice\":{\"type\":\"auto\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, anth_from_resp, "\"type\":\"tool_use\",\"id\":\"call_42\",\"name\":\"shell\",\"input\":{\"cmd\":\"ls\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, anth_from_resp, "\"type\":\"tool_result\",\"tool_use_id\":\"call_42\",\"content\":\"main.zig\"") != null);
+
+    // 4. Anthropic non-streaming response -> OpenAI Responses JSON translates both text and tool_use.
+    const anth_resp =
+        \\{"id":"msg_123","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[
+        \\  {"type":"text","text":"Running tool."},
+        \\  {"type":"tool_use","id":"toolu_9","name":"shell","input":{"cmd":"pwd"}}
+        \\],"usage":{"input_tokens":12,"output_tokens":8}}
+    ;
+    const resp_out = try translateAnthropicResponseToResponsesAlloc(a, anth_resp);
+    defer a.free(resp_out);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"object\":\"response\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"output_text\":\"Running tool.\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"type\":\"function_call\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"call_id\":\"toolu_9\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"total_tokens\":20") != null);
+
+    // 5. Anthropic SSE -> OpenAI Responses SSE relays text deltas and tool_use function_call streams.
+    var a2r: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r.deinit();
+    var a2r_out: std.ArrayList(u8) = .empty;
+    defer a2r_out.deinit(a);
+    const anth_sse_lines = [_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_7\",\"name\":\"shell\",\"input\":{}}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}",
+        "data: {\"type\":\"message_stop\"}",
+    };
+    for (anth_sse_lines) |ln| try a2r.feedLine(ln, &a2r_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.created") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.output_text.delta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.function_call_arguments.delta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.function_call_arguments.done") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "\"call_id\":\"toolu_7\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_out.items, "event: response.completed") != null);
 }
 
 test "provider policy: codexRouteAlloc and claudeRouteAlloc support all protocols and translate tools" {

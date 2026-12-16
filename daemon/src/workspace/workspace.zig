@@ -1898,7 +1898,7 @@ fn assertNoIntermediateSymlinkEscape(a: Allocator, io: std.Io, norm_root: []cons
                 if (std.Io.Dir.cwd().readLink(io, cur, &link_buf)) |_| {
                     return error.PathEscapesRoot;
                 } else |err| switch (err) {
-                    error.NotLink, error.InvalidArgument => {},
+                    error.NotLink => {},
                     error.FileNotFound => return error.FileNotFound,
                     else => return err,
                 }

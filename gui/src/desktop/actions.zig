@@ -845,11 +845,19 @@ fn stripAgyAgents(a: std.mem.Allocator, obj: *std.json.ObjectMap) !void {
     const av = obj.getPtr("agents") orelse return;
     if (av.* != .array) return;
     var filtered = std.json.Array.init(a);
+    var removed = false;
     for (av.array.items) |it| {
-        if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) continue;
+        if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) {
+            removed = true;
+            continue;
+        }
         try filtered.append(it);
     }
+    const empty_after_strip = removed and filtered.items.len == 0;
     av.* = .{ .array = filtered };
+    if (empty_after_strip) {
+        try obj.put(a, "enabled", .{ .bool = false });
+    }
 }
 
 pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {

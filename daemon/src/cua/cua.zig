@@ -159,8 +159,10 @@ var install_mu: std.Io.Mutex = .init;
 var install_state: InstallState = .{};
 
 pub const NotifyFn = *const fn (ctx: *anyopaque) void;
+var notify_cv: std.Io.Condition = .init;
 var notify_ctx: ?*anyopaque = null;
 var notify_fn: ?NotifyFn = null;
+var notify_in_flight: usize = 0;
 
 pub fn setNotify(ctx: *anyopaque, cb: NotifyFn) void {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -177,6 +179,9 @@ pub fn clearNotify(ctx: *anyopaque) void {
     if (notify_ctx == ctx) {
         notify_ctx = null;
         notify_fn = null;
+    }
+    while (notify_in_flight > 0) {
+        notify_cv.waitUncancelable(io, &install_mu);
     }
 }
 
@@ -799,10 +804,21 @@ fn finishInstallJob(seq: u64, status: []const u8, err_msg: []const u8) void {
                 install_state.pushLog("cua-driver installation completed.");
             }
         }
-        cb_ctx = notify_ctx;
-        cb_fn = notify_fn;
+        if (notify_fn != null and notify_ctx != null) {
+            cb_ctx = notify_ctx;
+            cb_fn = notify_fn;
+            notify_in_flight += 1;
+        }
     }
-    if (cb_fn) |f| if (cb_ctx) |ctx| f(ctx);
+    if (cb_fn) |f| if (cb_ctx) |ctx| {
+        defer {
+            install_mu.lockUncancelable(io);
+            notify_in_flight -= 1;
+            if (notify_in_flight == 0) notify_cv.broadcast(io);
+            install_mu.unlock(io);
+        }
+        f(ctx);
+    };
 }
 
 /// True while a cua-driver install or update job runs. A restart must wait for it.
@@ -1089,6 +1105,65 @@ test "CUA install logs sanitize Windows GBK/non-UTF-8 bytes and keep state JSON 
     for (logs) |item| {
         try std.testing.expect(std.unicode.utf8ValidateSlice(item.string));
     }
+}
+
+test "clearNotify waits for in-flight finishInstallJob callback before returning" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const State = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        completed: std.atomic.Value(bool) = .init(false),
+        clear_done: std.atomic.Value(bool) = .init(false),
+        fn onNotify(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.store(true, .release);
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            while (!self.release.load(.acquire)) {
+                t_io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+            self.completed.store(true, .release);
+        }
+        fn workerFinish(seq: u64) void {
+            finishInstallJob(seq, "succeeded", "");
+        }
+        fn workerClear(self: *@This()) void {
+            clearNotify(self);
+            self.clear_done.store(true, .release);
+        }
+    };
+
+    var st: State = .{};
+    const seq: u64 = blk: {
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        install_state = .{};
+        install_state.seq = 42;
+        install_state.status.set("running");
+        break :blk install_state.seq;
+    };
+    defer {
+        clearNotify(&st);
+        install_mu.lockUncancelable(io);
+        install_state = .{};
+        install_mu.unlock(io);
+    }
+
+    setNotify(&st, State.onNotify);
+    const t_finish = try std.Thread.spawn(.{}, State.workerFinish, .{seq});
+    while (!st.entered.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch break;
+    }
+
+    const t_clear = try std.Thread.spawn(.{}, State.workerClear, .{&st});
+    io.sleep(.fromMilliseconds(25), .awake) catch {};
+    // clearNotify must remain blocked while onNotify is still executing.
+    try std.testing.expect(!st.clear_done.load(.acquire));
+
+    st.release.store(true, .release);
+    t_finish.join();
+    t_clear.join();
+    try std.testing.expect(st.completed.load(.acquire));
+    try std.testing.expect(st.clear_done.load(.acquire));
 }
 
 test {
