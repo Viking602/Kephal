@@ -12,6 +12,7 @@ pub const notifications = @import("notifications.zig");
 pub const wallpapers = @import("wallpapers.zig");
 pub const mermaid_sidecar = @import("mermaid_sidecar.zig");
 pub const bootstrap_cache = @import("bootstrap_cache.zig");
+pub const fs_watch = @import("fs_watch.zig");
 const platform = ui.platform;
 const w = ui.widgets;
 const draw = ui.scene;
@@ -96,6 +97,8 @@ pub const Desktop = struct {
     awakened: bool = false,
     notifications: notifications.Engine,
     mermaid_cache: mermaid_sidecar.Cache,
+    fs_watcher: fs_watch.Watcher,
+    last_watch_changes_at: f64 = -10,
     os_fonts: []const Str = &.{},
     os_fonts_loaded: bool = false,
     os_fonts_thread: ?std.Thread = null,
@@ -205,6 +208,7 @@ pub const Desktop = struct {
             .terminal_ensure = work.surface == .terminal,
             .notifications = notifications.Engine.init(a),
             .mermaid_cache = mermaid_cache,
+            .fs_watcher = fs_watch.Watcher.init(a, io),
         };
         out.refreshWallpapers();
         if (config.persist and config.dir.len > 0) {
@@ -288,6 +292,7 @@ pub const Desktop = struct {
     }
     pub fn deinit(d: *Desktop) void {
         if (d.window != null) platform.setNotificationHandlers(null, null, null, null);
+        d.fs_watcher.deinit();
         if (d.starter) |t| {
             t.join();
             d.starter = null;
@@ -337,6 +342,7 @@ pub const Desktop = struct {
             d.c.clipboard = .{ .context = wnd, .read = platform.clipboardRead, .write = platform.clipboardWrite };
             platform.setNotificationHandlers(wnd, d, onNotifyOutcome, onNotifyClick);
         }
+        d.fs_watcher.setWake(wake, window);
         d.modal.prefs = d.prefs.value;
         d.store.on_result = data.completion;
         d.store.result_context = d;
@@ -364,7 +370,7 @@ pub const Desktop = struct {
         const d: *Desktop = @ptrCast(@alignCast(ctx orelse return null));
         return d.mermaid_cache.paths.get(hash ^ @as(u64, @intFromBool(dark)));
     }
-    fn activeWorkspaceRoot(d: *const Desktop) Str {
+    pub fn activeWorkspaceRoot(d: *const Desktop) Str {
         const snap = (d.store.snapshot orelse return "").value;
         for (snap.Threads orelse &.{}) |thread| {
             if (wb.same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
@@ -678,6 +684,8 @@ pub const Desktop = struct {
             d.bootstrap.flushed_live = true;
         }
         try data.drainTerminal(d);
+        try data.drainFileWatcher(d);
+        data.syncFileWatcher(d);
     }
     pub fn rpc(d: *Desktop, method: Str, value: anytype) !void {
         const ticket = d.submit(method, value) catch |err| {
@@ -1626,6 +1634,7 @@ pub const Desktop = struct {
         try c.beginFrame(width, height, scale, now);
         c.user_data = d;
         data.refreshBranchesIfNeeded(d) catch |err| d.notice(@errorName(err));
+        data.syncFileWatcher(d);
         data.project(d);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {
             d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));
@@ -1800,4 +1809,9 @@ pub const loadOlderHistory = Desktop.loadOlderHistory;
 pub fn dagProjectId(d: *const Desktop) []const u8 {
     const projects: []const app.protocol.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
     return wb.sidebar.scopedProjectId(&d.work.side, projects, d.store.active_project);
+}
+
+test {
+    _ = data;
+    _ = fs_watch;
 }

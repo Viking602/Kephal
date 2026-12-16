@@ -3950,6 +3950,25 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
         }
 
+        if (std.mem.eql(u8, method, "file.delete")) {
+            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            const root_dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse return error.WorkspaceNotFound;
+            defer a.free(root_dir);
+            try workspace.deletePathJailed(a, root_dir, p.value.Path);
+            _ = self.store.emitEvent("FileDeleted", "core", p.value.ThreadID, "", 0, null) catch {};
+            task_life.staleForThreadLocked(self, p.value.ThreadID);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            var rb: shared.json_raw.RawBuilder = .{};
+            errdefer rb.deinit(a);
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f, "Path", p.value.Path);
+            try rb.endObject(a);
+            return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
+        }
+
         // Runs under actor_mu, so no work can start between the idle check and the stop.
         if (std.mem.eql(u8, method, "daemon.prepare_restart")) {
             if (self.activeJobCount() != 0) return error.DaemonBusy;

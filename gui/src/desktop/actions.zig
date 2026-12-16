@@ -1412,7 +1412,9 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
     const pid = d.store.active_project;
     switch (a) {
         .open_file => |path| try d.rpc("file", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
-        .open_dir => |path| try d.rpc("files", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
+        .open_dir => |path| try data.openDirChain(d, path),
+        .refresh_files => try data.refreshFilesTree(d),
+        .delete_file => |path| try d.rpc("file.delete", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
         .reveal_file => |path| {
             const root_dir = workspaceRoot(d) catch "";
             const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};

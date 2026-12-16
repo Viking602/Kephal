@@ -193,6 +193,8 @@ pub const VerificationCheck = struct {
 pub const WorkspaceAction = union(enum) {
     open_file: []const u8,
     open_dir: []const u8,
+    refresh_files,
+    delete_file: []const u8,
     reveal_file: []const u8,
     open_external_file: []const u8,
     open_file_line: FileLineTarget,
@@ -880,6 +882,7 @@ fn runClock(stamp: []const u8, buf: *[5]u8) []const u8 {
     return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) }) catch fallback;
 }
 test "run clocks normalize offsets across midnight before applying the local time zone" {
+    _ = files_diff;
     var a: [5]u8 = undefined;
     var b: [5]u8 = undefined;
     try std.testing.expectEqualStrings(runClock("2026-12-09T23:45:35Z", &a), runClock("2026-12-10T05:15:35.501+05:30", &b));

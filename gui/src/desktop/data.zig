@@ -771,7 +771,7 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     }
     d.catalog.pr_detail = null;
     d.catalog.check_logs = &.{};
-    d.pane.files.nodes = &.{};
+    d.pane.files.resetTree();
     d.pane.files.changes = &.{};
     d.work.mention_files = &.{};
     d.citation = null;
@@ -795,6 +795,7 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     d.pane.git.detail_load = .{};
     try d.studio.board.load(d.a, .{});
     try loadPane(d);
+    syncFileWatcher(d);
     try loadStudio(d);
 }
 
@@ -1004,12 +1005,16 @@ pub fn loadPane(d: *D) !void {
             d.catalog.surface = null;
         }
     }
-    if (!pane_shown) return;
+    if (!pane_shown) {
+        syncFileWatcher(d);
+        return;
+    }
+    syncFileWatcher(d);
     if (d.worker == null) return;
     const target = p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread };
     if (target.ProjectID.len == 0 and target.ThreadID.len == 0 and d.pane.tab != .browser and d.pane.tab != .terminal) return;
     switch (d.pane.tab) {
-        .files => try d.rpc("files", target),
+        .files => try refreshFilesTree(d),
         .changes => {
             try d.rpc("changes", target);
             d.refresh_change_summary = false;
@@ -1997,7 +2002,7 @@ fn consume(d: *D, node: *const Item) !void {
                 cli_dirty = cli_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "cli.");
                 const finished = same(ev.kind, "RunFinished");
                 if (finished) d.catalog.branches_dirty = true;
-                workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges");
+                workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "FileDeleted") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
                 if (d.work.subagent_drawer.open and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
                     d.catalog.subagent_timeline_dirty = true;
@@ -2597,59 +2602,52 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .quota;
         }
         if (same(method, "files")) {
+            if (node.ticket < d.scope_start) return;
             const FilesReq = struct { Path: Str = "" };
             const req: FilesReq = parse(FilesReq, a, node.params_json) catch .{};
             const incoming = (try parse(?[]const p.FileNode, a, bytes)) orelse &.{};
-            const nodes: []const p.FileNode = if (req.Path.len > 0 and d.pane.files.nodes.len > 0) merge: {
-                var merged: std.ArrayList(p.FileNode) = .empty;
-                var seen = std.StringHashMapUnmanaged(void).empty;
-                defer seen.deinit(a);
-                var inserted = false;
-                for (d.pane.files.nodes) |existing| {
-                    const copy = p.FileNode{
-                        .Name = try a.dupe(u8, existing.Name),
-                        .Path = try a.dupe(u8, existing.Path),
-                        .Directory = existing.Directory,
-                    };
-                    if (!seen.contains(copy.Path)) {
-                        try seen.put(a, copy.Path, {});
-                        try merged.append(a, copy);
-                    }
-                    if (!inserted and same(existing.Path, req.Path)) {
-                        inserted = true;
-                        for (incoming) |child| {
-                            if (seen.contains(child.Path)) continue;
-                            try seen.put(a, child.Path, {});
-                            try merged.append(a, child);
-                        }
-                    }
-                }
-                if (!inserted) {
-                    for (incoming) |child| {
-                        if (seen.contains(child.Path)) continue;
-                        try seen.put(a, child.Path, {});
-                        try merged.append(a, child);
-                    }
-                }
-                break :merge try merged.toOwnedSlice(a);
-            } else incoming;
+            const nodes = try reconcileFileNodes(a, d.pane.files.nodes, req.Path, incoming);
             var paths: std.ArrayList(Str) = .empty;
             for (nodes) |file| if (!file.Directory and file.Path.len > 0) try paths.append(a, file.Path);
             d.pane.files.nodes = nodes;
+            d.pane.files.pruneDirStates(nodes);
             d.work.mention_files = paths.items;
             break :out .files;
         }
         if (same(method, "file")) {
+            if (node.ticket < d.scope_start) return;
             if (d.citation) |citation| if (node.ticket < citation.ticket) return;
-            try d.pane.files.loadDocument(try parse(p.File, a, bytes));
+            const incoming_file = try parse(p.File, a, bytes);
+            const same_doc = same(d.pane.files.path, incoming_file.Path);
+            // Never overwrite unsaved user edits during background live-reload.
+            if (same_doc and d.pane.files.dirty()) return;
+            const changed = if (same_doc)
+                try d.pane.files.reloadDocumentPreservingScroll(incoming_file)
+            else blk: {
+                try d.pane.files.loadDocument(incoming_file);
+                break :blk true;
+            };
             if (d.citation) |citation| if (node.ticket == citation.ticket) d.pane.files.revealLines(citation.first, citation.last);
             d.citation = null;
-            d.c.requestFrame();
+            if (changed) d.c.requestFrame();
             return;
         }
         if (same(method, "file.save")) {
             const request = try parse(struct { Digest: Str = "" }, a, node.params_json);
             if (try d.pane.files.acceptSave(request.Digest, try parse(p.File, a, bytes))) d.c.requestFrame();
+            return;
+        }
+        if (same(method, "file.delete")) {
+            if (node.ticket < d.scope_start) return;
+            const DelRes = struct { Path: Str = "" };
+            const res: DelRes = parse(DelRes, a, bytes) catch .{};
+            if (res.Path.len > 0 and d.pane.files.path.len > 0 and (same(d.pane.files.path, res.Path) or isDescendantPath(d.pane.files.path, res.Path))) {
+                try d.pane.files.loadDocument(.{});
+                d.pane.files.file_list_visible = true;
+            }
+            d.refresh_change_summary = true;
+            try refreshFilesTree(d);
+            d.c.requestFrame();
             return;
         }
         if (same(method, "changes")) {
@@ -3200,4 +3198,377 @@ fn consume(d: *D, node: *const Item) !void {
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
     return rich.diff.generateUnifiedDiff(a, v.Path, v.Before, v.After);
+}
+
+// ── File explorer incremental reconciliation & live filesystem auto-watch ───
+
+fn isDescendantPath(path: Str, dir: Str) bool {
+    if (dir.len == 0) return path.len > 0;
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and (path[dir.len] == '/' or path[dir.len] == '\\');
+}
+
+fn cloneFileNode(a: std.mem.Allocator, node: p.FileNode) !p.FileNode {
+    return .{
+        .Name = try a.dupe(u8, node.Name),
+        .Path = try a.dupe(u8, node.Path),
+        .Directory = node.Directory,
+    };
+}
+
+/// Reconciles a single-directory `files` RPC result (`dir_path == ""` for workspace root,
+/// or a relative folder path like `"gui/src"`) into the existing preorder file tree:
+/// - Adds newly created entries and removes deleted entries (and deleted folder subtrees)
+/// - Preserves already-loaded deeper descendants under surviving directories
+/// - Ignores stale replies for folders not present in a non-empty tree
+pub fn reconcileFileNodes(
+    a: std.mem.Allocator,
+    existing: []const p.FileNode,
+    dir_path: Str,
+    incoming: []const p.FileNode,
+) ![]const p.FileNode {
+    const Span = struct { start: usize, end: usize };
+    var merged: std.ArrayList(p.FileNode) = .empty;
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(a);
+
+    if (dir_path.len == 0) {
+        var desc_spans = std.StringHashMapUnmanaged(Span).empty;
+        defer desc_spans.deinit(a);
+        var i: usize = 0;
+        while (i < existing.len) {
+            const node = existing[i];
+            if (node.Directory and std.mem.indexOfAny(u8, node.Path, "/\\") == null) {
+                var end = i + 1;
+                while (end < existing.len and isDescendantPath(existing[end].Path, node.Path)) : (end += 1) {}
+                if (end > i + 1) try desc_spans.put(a, node.Path, .{ .start = i + 1, .end = end });
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        for (incoming) |item| {
+            const copy = try cloneFileNode(a, item);
+            if (seen.contains(copy.Path)) continue;
+            try seen.put(a, copy.Path, {});
+            try merged.append(a, copy);
+            if (copy.Directory) {
+                if (desc_spans.get(copy.Path)) |span| {
+                    for (existing[span.start..span.end]) |desc| {
+                        const dcopy = try cloneFileNode(a, desc);
+                        if (seen.contains(dcopy.Path)) continue;
+                        try seen.put(a, dcopy.Path, {});
+                        try merged.append(a, dcopy);
+                    }
+                }
+            }
+        }
+        return try merged.toOwnedSlice(a);
+    }
+
+    const parent_idx_opt: ?usize = for (existing, 0..) |node, idx| {
+        if (same(node.Path, dir_path)) break idx;
+    } else null;
+
+    if (parent_idx_opt == null) {
+        if (existing.len > 0) {
+            for (existing) |node| {
+                const copy = try cloneFileNode(a, node);
+                if (seen.contains(copy.Path)) continue;
+                try seen.put(a, copy.Path, {});
+                try merged.append(a, copy);
+            }
+            return try merged.toOwnedSlice(a);
+        }
+        for (incoming) |item| {
+            const copy = try cloneFileNode(a, item);
+            if (seen.contains(copy.Path)) continue;
+            try seen.put(a, copy.Path, {});
+            try merged.append(a, copy);
+        }
+        return try merged.toOwnedSlice(a);
+    }
+
+    const parent_idx = parent_idx_opt.?;
+    var parent_end = parent_idx + 1;
+    while (parent_end < existing.len and isDescendantPath(existing[parent_end].Path, dir_path)) : (parent_end += 1) {}
+
+    var child_spans = std.StringHashMapUnmanaged(Span).empty;
+    defer child_spans.deinit(a);
+    var k: usize = parent_idx + 1;
+    while (k < parent_end) {
+        const node = existing[k];
+        if (node.Directory) {
+            const tail = node.Path[dir_path.len + 1 ..];
+            if (std.mem.indexOfAny(u8, tail, "/\\") == null) {
+                var end = k + 1;
+                while (end < parent_end and isDescendantPath(existing[end].Path, node.Path)) : (end += 1) {}
+                if (end > k + 1) try child_spans.put(a, node.Path, .{ .start = k + 1, .end = end });
+                k = end;
+                continue;
+            }
+        }
+        k += 1;
+    }
+
+    for (existing[0 .. parent_idx + 1]) |node| {
+        const copy = try cloneFileNode(a, node);
+        if (seen.contains(copy.Path)) continue;
+        try seen.put(a, copy.Path, {});
+        try merged.append(a, copy);
+    }
+    for (incoming) |item| {
+        const copy = try cloneFileNode(a, item);
+        if (seen.contains(copy.Path)) continue;
+        try seen.put(a, copy.Path, {});
+        try merged.append(a, copy);
+        if (copy.Directory) {
+            if (child_spans.get(copy.Path)) |span| {
+                for (existing[span.start..span.end]) |desc| {
+                    const dcopy = try cloneFileNode(a, desc);
+                    if (seen.contains(dcopy.Path)) continue;
+                    try seen.put(a, dcopy.Path, {});
+                    try merged.append(a, dcopy);
+                }
+            }
+        }
+    }
+    for (existing[parent_end..]) |node| {
+        const copy = try cloneFileNode(a, node);
+        if (seen.contains(copy.Path)) continue;
+        try seen.put(a, copy.Path, {});
+        try merged.append(a, copy);
+    }
+    return try merged.toOwnedSlice(a);
+}
+
+fn stripDirsFromTree(d: *D, dirs: []const Str) !void {
+    if (dirs.len == 0 or d.pane.files.nodes.len == 0) return;
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var kept: std.ArrayList(p.FileNode) = .empty;
+    var paths: std.ArrayList(Str) = .empty;
+    for (d.pane.files.nodes) |node| {
+        var drop = false;
+        for (dirs) |dir| {
+            if (isDescendantPath(node.Path, dir)) {
+                drop = true;
+                break;
+            }
+        }
+        if (drop) continue;
+        const copy = try cloneFileNode(a, node);
+        try kept.append(a, copy);
+        if (!copy.Directory and copy.Path.len > 0) try paths.append(a, copy.Path);
+    }
+    const next_nodes = try kept.toOwnedSlice(a);
+    const next_mentions = try paths.toOwnedSlice(a);
+    d.pane.files.nodes = next_nodes;
+    d.work.mention_files = next_mentions;
+    const dest = &d.catalog.arenas[@backingInt(Slot.files)];
+    if (dest.*) |*old| old.deinit();
+    dest.* = arena;
+    d.c.requestFrame();
+}
+
+/// Refreshes the workspace root AND every currently visible expanded folder, while
+/// evicting cached children of collapsed folders so they load fresh on next expand.
+pub fn refreshFilesTree(d: *D) !void {
+    if (d.worker == null) return;
+    const pid = d.store.active_project;
+    const tid = d.store.active_thread;
+    if (pid.len == 0 and tid.len == 0) return;
+
+    const evicted = try d.pane.files.invalidateCollapsedDirs(d.a);
+    defer {
+        for (evicted) |e| d.a.free(e);
+        d.a.free(evicted);
+    }
+    if (evicted.len > 0) try stripDirsFromTree(d, evicted);
+
+    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
+
+    const expanded = try d.pane.files.collectExpandedDirs(d.a);
+    defer {
+        for (expanded) |e| d.a.free(e);
+        d.a.free(expanded);
+    }
+    const max_refresh_dirs: usize = 32;
+    for (expanded[0..@min(expanded.len, max_refresh_dirs)]) |dir| {
+        try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = dir });
+    }
+}
+
+/// Loads `path` and any missing ancestor folders first (for breadcrumb navigation).
+pub fn openDirChain(d: *D, path: Str) !void {
+    if (d.worker == null) return;
+    const pid = d.store.active_project;
+    const tid = d.store.active_thread;
+    if (pid.len == 0 and tid.len == 0) return;
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        if (path[i] != '/' and path[i] != '\\') continue;
+        const anc = path[0..i];
+        if (anc.len == 0) continue;
+        const has_children = for (d.pane.files.nodes) |node| {
+            if (isDescendantPath(node.Path, anc)) break true;
+        } else false;
+        if (!has_children) {
+            try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = anc });
+        }
+    }
+    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = path });
+}
+
+pub fn syncFileWatcher(d: *D) void {
+    const pane_shown = d.work.workspace_open and d.work.surface.chrome().workspace_pane;
+    const want = pane_shown and (d.pane.tab == .files or d.pane.tab == .changes) and d.store.connected;
+    if (!want) {
+        d.fs_watcher.stop();
+        return;
+    }
+    const root_dir = d.activeWorkspaceRoot();
+    if (root_dir.len == 0) {
+        d.fs_watcher.stop();
+        return;
+    }
+    var targets: [root.fs_watch.max_targets]root.fs_watch.WatchTarget = undefined;
+    var count: usize = 0;
+    targets[count] = .{ .prefix = "", .path = root_dir };
+    count += 1;
+    // Multi-folder workspaces link bound folders as junctions/symlinks under `root_dir`,
+    // which OS subtree watchers do not traverse automatically — watch each folder directly too.
+    if (d.store.snapshot) |snap| {
+        for (snap.value.Projects orelse &.{}) |pr| {
+            if (!same(pr.ID, d.store.active_project)) continue;
+            for (pr.Folders orelse &.{}) |folder| {
+                if (count >= targets.len) break;
+                if (folder.Path.len == 0 or same(folder.Path, root_dir)) continue;
+                targets[count] = .{ .prefix = folder.Alias, .path = folder.Path };
+                count += 1;
+            }
+            break;
+        }
+    }
+    d.fs_watcher.sync(targets[0..count]) catch {};
+}
+
+pub fn drainFileWatcher(d: *D) !void {
+    const batch = (try d.fs_watcher.takeBatch(d.a)) orelse return;
+    defer batch.deinit(d.a);
+    if (batch.isEmpty() or d.worker == null) return;
+    const pane_shown = d.work.workspace_open and d.work.surface.chrome().workspace_pane;
+    if (!pane_shown) return;
+    const pid = d.store.active_project;
+    const tid = d.store.active_thread;
+    if (pid.len == 0 and tid.len == 0) return;
+
+    if (d.pane.tab == .files) {
+        if (batch.tree_overflow) {
+            try refreshFilesTree(d);
+        } else {
+            var to_strip: std.ArrayList(Str) = .empty;
+            defer to_strip.deinit(d.a);
+            for (batch.dirty_dirs) |dir| {
+                if (dir.len == 0) {
+                    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
+                } else if (d.pane.files.isDirExpanded(dir)) {
+                    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = dir });
+                } else if (d.pane.files.invalidateDir(dir)) {
+                    try to_strip.append(d.a, dir);
+                }
+            }
+            if (to_strip.items.len > 0) try stripDirsFromTree(d, to_strip.items);
+        }
+        // Live-reload the currently open document when modified on disk and clean in editor.
+        if (d.pane.files.path.len > 0 and !d.pane.files.dirty() and !d.pane.files.file_list_visible) {
+            if (batch.tree_overflow or batch.containsModifiedFile(d.pane.files.path)) {
+                try d.rpc("file", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = d.pane.files.path });
+            }
+        }
+    } else if (d.pane.tab == .changes and (batch.content_changed or batch.tree_overflow)) {
+        if (d.c.now - d.last_watch_changes_at >= 1.0) {
+            d.last_watch_changes_at = d.c.now;
+            try d.rpc("changes", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
+            d.refresh_change_summary = false;
+        }
+    }
+    if (batch.content_changed and d.pane.tab != .changes and d.c.now - d.last_watch_changes_at >= 2.0) {
+        d.last_watch_changes_at = d.c.now;
+        d.refresh_change_summary = true;
+    }
+}
+
+test "reconcileFileNodes preserves expanded subtrees on root refresh and removes deleted items in subdirectories" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Initial root load
+    const root_v1 = [_]p.FileNode{
+        .{ .Name = "a", .Path = "a", .Directory = true },
+        .{ .Name = "b", .Path = "b", .Directory = true },
+        .{ .Name = "README.md", .Path = "README.md", .Directory = false },
+    };
+    const t1 = try reconcileFileNodes(a, &.{}, "", &root_v1);
+    try t.expectEqual(@as(usize, 3), t1.len);
+
+    // 2. Expand "a" and nested "a/sub"
+    const a_v1 = [_]p.FileNode{
+        .{ .Name = "sub", .Path = "a/sub", .Directory = true },
+        .{ .Name = "old.zig", .Path = "a/old.zig", .Directory = false },
+    };
+    const t2 = try reconcileFileNodes(a, t1, "a", &a_v1);
+    const sub_v1 = [_]p.FileNode{
+        .{ .Name = "deep.zig", .Path = "a/sub/deep.zig", .Directory = false },
+    };
+    const t3 = try reconcileFileNodes(a, t2, "a/sub", &sub_v1);
+    try t.expectEqual(@as(usize, 6), t3.len);
+    try t.expectEqualStrings("a/sub/deep.zig", t3[2].Path);
+
+    // 3. Subdirectory refresh on "a": deletes "a/old.zig", adds "a/new.zig", keeps "a/sub/deep.zig"!
+    const a_v2 = [_]p.FileNode{
+        .{ .Name = "sub", .Path = "a/sub", .Directory = true },
+        .{ .Name = "new.zig", .Path = "a/new.zig", .Directory = false },
+    };
+    const t4 = try reconcileFileNodes(a, t3, "a", &a_v2);
+    try t.expectEqual(@as(usize, 6), t4.len);
+    try t.expectEqualStrings("a", t4[0].Path);
+    try t.expectEqualStrings("a/sub", t4[1].Path);
+    try t.expectEqualStrings("a/sub/deep.zig", t4[2].Path);
+    try t.expectEqualStrings("a/new.zig", t4[3].Path);
+    try t.expectEqualStrings("b", t4[4].Path);
+    try t.expectEqualStrings("README.md", t4[5].Path);
+
+    // 4. Root refresh: drops deleted "b", adds "c.txt", preserves expanded "a" subtree!
+    const root_v2 = [_]p.FileNode{
+        .{ .Name = "a", .Path = "a", .Directory = true },
+        .{ .Name = "c.txt", .Path = "c.txt", .Directory = false },
+        .{ .Name = "README.md", .Path = "README.md", .Directory = false },
+    };
+    const t5 = try reconcileFileNodes(a, t4, "", &root_v2);
+    try t.expectEqual(@as(usize, 6), t5.len);
+    try t.expectEqualStrings("a", t5[0].Path);
+    try t.expectEqualStrings("a/sub", t5[1].Path);
+    try t.expectEqualStrings("a/sub/deep.zig", t5[2].Path);
+    try t.expectEqualStrings("a/new.zig", t5[3].Path);
+    try t.expectEqualStrings("c.txt", t5[4].Path);
+    try t.expectEqualStrings("README.md", t5[5].Path);
+
+    // 5. Deleting "a/sub" removes both "a/sub" and its descendant "a/sub/deep.zig".
+    const a_v3 = [_]p.FileNode{
+        .{ .Name = "new.zig", .Path = "a/new.zig", .Directory = false },
+    };
+    const t6 = try reconcileFileNodes(a, t5, "a", &a_v3);
+    try t.expectEqual(@as(usize, 4), t6.len);
+    try t.expectEqualStrings("a", t6[0].Path);
+    try t.expectEqualStrings("a/new.zig", t6[1].Path);
+    try t.expectEqualStrings("c.txt", t6[2].Path);
+    try t.expectEqualStrings("README.md", t6[3].Path);
+
+    // 6. Stale reply for deleted directory "b" does not inject orphan nodes into the tree.
+    const stale_b = [_]p.FileNode{.{ .Name = "ghost.txt", .Path = "b/ghost.txt", .Directory = false }};
+    const t7 = try reconcileFileNodes(a, t6, "b", &stale_b);
+    try t.expectEqual(@as(usize, 4), t7.len);
 }

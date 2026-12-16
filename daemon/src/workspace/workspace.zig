@@ -1800,7 +1800,59 @@ pub fn saveFileChecked(a: Allocator, root: []const u8, rel: []const u8, expected
     return sha256Hex(new_text);
 }
 
-test "workspace path jail, SHA-256 optimistic lock, and turn attribution diff" {
+fn isProtectedWorkspaceRel(rel: []const u8) bool {
+    const trimmed = std.mem.trim(u8, rel, " \t\r\n/\\");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "..")) return true;
+    var it = std.mem.splitAny(u8, trimmed, "/\\");
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(seg, ".git")) return true;
+    }
+    return false;
+}
+
+/// Safely deletes a file or directory inside `root`, refusing workspace escape,
+/// root deletion, `.git` paths, and recursive traversal into directory symlinks/junctions.
+pub fn deletePathJailed(a: Allocator, root: []const u8, rel: []const u8) !void {
+    if (isProtectedWorkspaceRel(rel)) return error.ProtectedPath;
+    const full = try resolveJailedPath(a, root, rel);
+    defer a.free(full);
+    const norm_root = try std.fs.path.resolveAlloc(a, &.{root});
+    defer a.free(norm_root);
+    if (std.mem.eql(u8, full, norm_root)) return error.CannotDeleteRoot;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (@import("builtin").os.tag == .windows) {
+        const wpath = try std.unicode.utf8ToUtf16LeAllocZ(a, full);
+        defer a.free(wpath);
+        const k32 = struct {
+            const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
+            extern "kernel32" fn RemoveDirectoryW([*:0]const u16) callconv(.winapi) i32;
+        };
+        const attrs = k32.GetFileAttributesW(wpath.ptr);
+        if (attrs == k32.INVALID_FILE_ATTRIBUTES) return error.FileNotFound;
+        if ((attrs & k32.FILE_ATTRIBUTE_REPARSE_POINT) != 0 and (attrs & k32.FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (k32.RemoveDirectoryW(wpath.ptr) == 0) return error.DeleteFailed;
+            return;
+        }
+        if ((attrs & k32.FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            try std.Io.Dir.cwd().deleteTree(io, full);
+            return;
+        }
+        try std.Io.Dir.cwd().deleteFile(io, full);
+        return;
+    }
+
+    std.Io.Dir.cwd().deleteFile(io, full) catch |err| switch (err) {
+        error.IsDir => try std.Io.Dir.cwd().deleteTree(io, full),
+        else => return err,
+    };
+}
+
+test "workspace path jail, SHA-256 optimistic lock, delete safety, and turn attribution diff" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.PathEscapesRoot, resolveJailedPath(a, "/tmp/proj", "../../etc/passwd"));
     const safe = try resolveJailedPath(a, "/tmp/proj", "src/main.zig");
@@ -1808,6 +1860,29 @@ test "workspace path jail, SHA-256 optimistic lock, and turn attribution diff" {
     const expected = try std.fs.path.resolveAlloc(a, &.{ "/tmp/proj", "src", "main.zig" });
     defer a.free(expected);
     try std.testing.expectEqualStrings(expected, safe);
+
+    // Path-jailed deletion deletes files & subdirectories while blocking escapes, root, and .git.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "sub/nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "remove.txt", .data = "bye" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/nested/a.txt", .data = "nested" });
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_path);
+
+    try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, ""));
+    try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, "."));
+    try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, ".git"));
+    try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, ".git/HEAD"));
+    try std.testing.expectError(error.PathEscapesRoot, deletePathJailed(a, root_path, "../escape.txt"));
+
+    try deletePathJailed(a, root_path, "remove.txt");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "remove.txt", .{}));
+    try deletePathJailed(a, root_path, "sub");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "sub/nested/a.txt", .{}));
+    _ = try tmp.dir.statFile(io, "keep.txt", .{});
 
     const attr = try diffTurnAttributionAlloc(a, " M a.go\n", " M a.go\n?? b.zig\n M c.zig\n");
     defer a.free(attr);
