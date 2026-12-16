@@ -1687,6 +1687,17 @@ fn buildNushellAgentCommandZ(a: Allocator, bin: []const u8, initial_prompt: []co
     return try a.dupeSentinel(u8, buf.items, 0);
 }
 
+fn isWindowsBatchShim(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    return std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat");
+}
+
+fn regularFileExists(path: []const u8) bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return st.kind == .file;
+}
+
 fn buildPosixAgentCommandZ(a: Allocator, bin: []const u8, initial_prompt: []const u8) ![:0]u8 {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
@@ -1696,6 +1707,28 @@ fn buildPosixAgentCommandZ(a: Allocator, bin: []const u8, initial_prompt: []cons
     } else {
         try appendShellSingleQuoted(a, &buf, bin);
     }
+    const trimmed = std.mem.trim(u8, initial_prompt, " \t\r\n");
+    if (trimmed.len > 0) {
+        try buf.append(a, ' ');
+        try appendShellSingleQuoted(a, &buf, trimmed);
+    }
+    return try a.dupeSentinel(u8, buf.items, 0);
+}
+
+/// On Windows, POSIX shells (Git Bash / MSYS2 / zsh / fish) cannot directly `exec` a
+/// `.cmd` or `.bat` batch shim. Prefer an extensionless sibling POSIX wrapper (standard
+/// for npm installs), otherwise launch the batch shim via `cmd.exe /c` with
+/// `MSYS_NO_PATHCONV=1` so MSYS2 does not rewrite `/c` into a drive path.
+fn buildWindowsPosixAgentCommandZ(a: Allocator, bin: []const u8, initial_prompt: []const u8) ![:0]u8 {
+    if (!isWindowsBatchShim(bin)) return buildPosixAgentCommandZ(a, bin, initial_prompt);
+    const stem_path = bin[0 .. bin.len - 4];
+    if (stem_path.len > 0 and regularFileExists(stem_path)) {
+        return buildPosixAgentCommandZ(a, stem_path, initial_prompt);
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a, "exec env MSYS_NO_PATHCONV=1 cmd.exe /c ");
+    try appendShellSingleQuoted(a, &buf, bin);
     const trimmed = std.mem.trim(u8, initial_prompt, " \t\r\n");
     if (trimmed.len > 0) {
         try buf.append(a, ' ');
@@ -1792,7 +1825,7 @@ fn buildWindowsCommandLineForBinAlloc(
         return try out.toOwnedSlice(a);
     }
     if (is_posix) {
-        const cmd_z = try buildPosixAgentCommandZ(a, bin, trimmed_prompt);
+        const cmd_z = try buildWindowsPosixAgentCommandZ(a, bin, trimmed_prompt);
         defer a.free(cmd_z);
         try out.appendSlice(a, " -lc ");
         try appendWinDoubleQuoted(a, &out, cmd_z);
@@ -3524,4 +3557,26 @@ test "buildWindowsCommandLineForBinAlloc uses native flags for Nushell, PowerShe
     const bash_cmd = try buildWindowsCommandLineForBinAlloc(a, "C:\\Git\\bin\\bash.exe", "claude", "check", "");
     defer a.free(bash_cmd);
     try std.testing.expectEqualStrings("C:\\Git\\bin\\bash.exe -lc \"exec claude 'check'\"", bash_cmd);
+
+    // POSIX shells cannot directly exec `.cmd`/`.bat` shims; fall back to `cmd.exe /c` (with MSYS_NO_PATHCONV=1)
+    // unless an extensionless POSIX sibling wrapper exists beside the `.cmd` shim.
+    const bash_shim = try buildWindowsCommandLineForBinAlloc(a, "C:\\Git\\bin\\bash.exe", "C:\\NonExistent\\opencode.cmd", "hi", "");
+    defer a.free(bash_shim);
+    try std.testing.expectEqualStrings("C:\\Git\\bin\\bash.exe -lc \"exec env MSYS_NO_PATHCONV=1 cmd.exe /c 'C:\\NonExistent\\opencode.cmd' 'hi'\"", bash_shim);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "dima", .data = "#!/bin/sh\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dima.cmd", .data = "@echo off\r\n" });
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_root);
+    const dima_cmd = try std.fs.path.join(a, &.{ tmp_root, "dima.cmd" });
+    defer a.free(dima_cmd);
+    const dima_posix = try std.fs.path.join(a, &.{ tmp_root, "dima" });
+    defer a.free(dima_posix);
+    const bash_sibling = try buildWindowsCommandLineForBinAlloc(a, "C:\\Git\\bin\\bash.exe", dima_cmd, "", "");
+    defer a.free(bash_sibling);
+    try std.testing.expect(std.mem.indexOf(u8, bash_sibling, dima_posix) != null);
+    try std.testing.expect(std.mem.indexOf(u8, bash_sibling, ".cmd") == null);
 }

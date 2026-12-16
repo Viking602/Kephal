@@ -445,16 +445,22 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             try data.syncTerminal(d);
         },
         .cli_close_tab => |id| {
-            if (same(d.work.active_cli_block, id)) {
-                const fallback = for (d.work.cli_tabs) |tab| {
+            const closing_active = same(d.work.active_cli_block, id);
+            const fallback = if (closing_active)
+                for (d.work.cli_tabs) |tab| {
                     if (!same(tab.block_id, id)) break tab.block_id;
-                } else "";
+                } else ""
+            else
+                "";
+            // Send `cli.close` to the daemon before switching tabs or re-syncing the
+            // terminal so a fallback/sync failure can never orphan the closed tab.
+            try d.rpc("cli.close", .{ .block_id = id });
+            if (closing_active) {
+                data.stopTerminal(d);
                 try d.setActiveCliBlock(fallback);
                 d.work.cli_composing = fallback.len == 0;
-                data.stopTerminal(d);
                 if (fallback.len != 0) try data.syncTerminal(d);
             }
-            try d.rpc("cli.close", .{ .block_id = id });
         },
         .cli_reopen_tab => |id| {
             const known = data.hasKnownTerminalSize(d);

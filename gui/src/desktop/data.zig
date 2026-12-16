@@ -136,7 +136,9 @@ pub const Models = struct {
     favorites_dirty: bool = true,
     settings_ticket: u64 = 0,
     cli_save_ticket: ?u64 = null,
-    cli_status_pending: bool = false,
+    /// Ticket of the latest gated `cli.status` request. While non-null, `syncTerminal`
+    /// waits for a `cli.status` completion with `ticket >= cli_status_pending_ticket`.
+    cli_status_pending_ticket: ?u64 = null,
     deferred_settings_save: bool = false,
     fetch_ticket: ?u64 = null,
     fetch_id: ?[]u8 = null,
@@ -859,6 +861,7 @@ pub fn stopTerminal(d: *D) void {
     d.terminal_seq = 0;
     d.terminal_pane = 0;
     d.terminal_attach_ticket = null;
+    d.terminal_session_ticket = 0;
     d.terminal_ended = false;
     if (d.terminal_worker) |q| {
         q.destroy();
@@ -974,7 +977,7 @@ fn openTerminalAt(d: *D, path: []const u8) !void {
 pub fn syncTerminal(d: *D) !void {
     if (!d.terminalVisible()) return stopTerminal(d);
     const cli = d.activeCliPtyBlock();
-    if (cli != null and d.catalog.cli_status_pending) return;
+    if (cli != null and d.catalog.cli_status_pending_ticket != null) return;
     const target = cli orelse sessionTerminalTarget(d);
     if (target.len == 0) return stopTerminal(d);
     if (!same(d.terminal_target, target) or d.terminal_is_cli != (cli != null)) {
@@ -990,10 +993,12 @@ pub fn syncTerminal(d: *D) !void {
     }
     if (d.pane.terminal.terminal == null) try openTerminalLibrary(d);
     if (d.worker == null) return;
-    d.terminal_attach_ticket = if (cli != null)
+    const attach_ticket = if (cli != null)
         try d.submit("cli.pty.attach", .{ .block_id = target, .attachment = &d.attachment, .protocol = 1, .size = size })
     else
         try d.submit("terminal.attach", .{ .ThreadID = target, .Attachment = &d.attachment, .protocol = 1, .Reopen = true, .size = size });
+    d.terminal_attach_ticket = attach_ticket;
+    d.terminal_session_ticket = attach_ticket;
     d.catalog.pending_terminal = true;
 }
 
@@ -1287,6 +1292,35 @@ fn isTerminalSessionRpc(method: Str) bool {
         same(method, "terminal.input") or
         same(method, "terminal.resize") or
         isPaneLayoutMethod(method);
+}
+
+fn clearCliStatusPending(pending: *?u64, completed_ticket: u64) void {
+    if (pending.*) |gate_ticket| {
+        if (completed_ticket >= gate_ticket) pending.* = null;
+    }
+}
+
+fn matchesCurrentTerminalReply(
+    a: std.mem.Allocator,
+    method: Str,
+    params_json: Str,
+    reply_ticket: u64,
+    active_is_cli: bool,
+    active_target: Str,
+    active_attach_ticket: ?u64,
+    active_session_ticket: u64,
+) bool {
+    if (active_target.len == 0) return false;
+    const is_attach = same(method, "terminal.attach") or same(method, "cli.pty.attach");
+    if (is_attach) {
+        return active_attach_ticket != null and active_attach_ticket.? == reply_ticket;
+    }
+    if (active_session_ticket != 0 and reply_ticket < active_session_ticket) return false;
+    const req_is_cli = std.mem.startsWith(u8, method, "cli.");
+    if (req_is_cli != active_is_cli) return false;
+    const req = parse(struct { ThreadID: Str = "", block_id: Str = "" }, a, params_json) catch return false;
+    const target = if (req_is_cli) req.block_id else req.ThreadID;
+    return target.len != 0 and same(target, active_target);
 }
 
 pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
@@ -1800,6 +1834,16 @@ pub fn refreshCli(d: *D) !void {
     if (d.work.cli_host_label.len == 0 or d.work.cli_shell_label.len == 0) try loadTab(d, .cli_terminal);
 }
 
+/// Queue a `cli.status` refresh and gate `syncTerminal` until that specific
+/// `cli.status` request (or a newer one) finishes. Only arms the gate after
+/// `d.submit("cli.status", null)` succeeds so a failed enqueue never strands it.
+pub fn refreshCliGated(d: *D) !void {
+    if (d.worker == null) return;
+    const ticket = try d.submit("cli.status", null);
+    d.catalog.cli_status_pending_ticket = ticket;
+    if (d.work.cli_host_label.len == 0 or d.work.cli_shell_label.len == 0) try loadTab(d, .cli_terminal);
+}
+
 const CliCapabilities = struct {
     config: p.CliTerminal = .{},
     hosts: ?[]const p.CliTerminalHostOption = null,
@@ -2134,7 +2178,7 @@ fn consume(d: *D, node: *const Item) !void {
         d.cli_spawn_in_flight = false;
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
     }
-    if (same(method, "cli.status")) m.cli_status_pending = false;
+    if (same(method, "cli.status")) clearCliStatusPending(&m.cli_status_pending_ticket, node.ticket);
     const result = node.outcome.rpc catch |err| {
         if (same(method, "updater.check")) {
             showUpdateHint(d);
@@ -2198,13 +2242,28 @@ fn consume(d: *D, node: *const Item) !void {
         // An older daemon has no layout or markers method; a gone terminal has no layout.
         if (same(method, "terminal.layout") or same(method, "cli.pty.layout") or same(method, "thread.markers")) return;
         // A CLI/session terminal that exited or closed on the daemon while an attach, input,
-        // reopen, or pane command was in flight returns NotFound/PaneNotFound. Reconcile state
-        // quietly instead of surfacing a raw "NotFound" banner.
+        // reopen, or pane command was in flight returns NotFound/PaneNotFound. Only tear down
+        // the active terminal if this reply still targets the currently attached session/block.
         if (isTerminalSessionRpc(method) and isNotFoundRpcError(err)) {
-            if (attach or !same(err.message, "PaneNotFound")) stopTerminal(d);
+            const matches_current = matchesCurrentTerminalReply(
+                d.c.temp(),
+                method,
+                node.params_json,
+                node.ticket,
+                d.terminal_is_cli,
+                d.terminal_target,
+                d.terminal_attach_ticket,
+                d.terminal_session_ticket,
+            );
+            if (matches_current and (attach or !same(err.message, "PaneNotFound"))) {
+                stopTerminal(d);
+            }
             if (std.mem.startsWith(u8, method, "cli.")) {
-                if (d.worker != null) m.cli_status_pending = true;
-                try refreshCli(d);
+                if (matches_current) {
+                    try refreshCliGated(d);
+                } else {
+                    try refreshCli(d);
+                }
             }
             return;
         }
@@ -3037,6 +3096,11 @@ fn consume(d: *D, node: *const Item) !void {
         if (std.mem.startsWith(u8, method, "runtime.")) return d.rpc("probe", .{ .Force = true });
         if (std.mem.startsWith(u8, method, "extensions.") and !same(method, "extensions.get") and !same(method, "extensions.save")) return d.rpc("extensions.get", extensionsQuery(d));
         if (same(method, "cli.status")) {
+            // An older in-flight `cli.status` must not overwrite tabs or arm terminal
+            // startup while a newer gated `cli.status` is still outstanding.
+            if (m.cli_status_pending_ticket) |pending| {
+                if (node.ticket < pending) return;
+            }
             try projectCliStatus(d, a, bytes);
             try d.ensureTerminalSession();
             break :out .cli_status;
@@ -3635,4 +3699,35 @@ test "isTerminalSessionRpc and isNotFoundRpcError catch stale terminal NotFound 
     try t.expect(!isTerminalSessionRpc("cli.spawn"));
     try t.expect(!isTerminalSessionRpc("thread.delete"));
     try t.expect(!isTerminalSessionRpc("file.delete"));
+}
+
+test "matchesCurrentTerminalReply rejects stale tab/session replies and ticket-gated cli_status_pending ignores older completions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Matching CLI input for the active block & generation
+    try t.expect(matchesCurrentTerminalReply(a, "cli.pty.input", "{\"block_id\":\"blk-2\"}", 22, true, "blk-2", null, 20));
+    // Stale CLI input from a previously closed/switched block must not stop blk-2
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.pty.input", "{\"block_id\":\"blk-1\"}", 22, true, "blk-2", null, 20));
+    // Stale CLI input for the SAME block from an earlier attachment generation (before reopen) must not stop blk-2
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.pty.input", "{\"block_id\":\"blk-2\"}", 19, true, "blk-2", null, 20));
+    // Stale cli.reopen for a background tab must not stop the active block
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.reopen", "{\"block_id\":\"blk-other\"}", 25, true, "blk-2", null, 20));
+    // Session terminal reply must not stop a CLI terminal (even if IDs collided)
+    try t.expect(!matchesCurrentTerminalReply(a, "terminal.input", "{\"ThreadID\":\"blk-2\"}", 25, true, "blk-2", null, 20));
+    // Matching session terminal reply
+    try t.expect(matchesCurrentTerminalReply(a, "terminal.input", "{\"ThreadID\":\"thr-9\"}", 31, false, "thr-9", null, 30));
+    // Attach checks exact attach ticket
+    try t.expect(matchesCurrentTerminalReply(a, "cli.pty.attach", "{\"block_id\":\"blk-2\"}", 20, true, "blk-2", 20, 20));
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.pty.attach", "{\"block_id\":\"blk-2\"}", 15, true, "blk-2", 20, 20));
+    try t.expect(!matchesCurrentTerminalReply(a, "cli.pty.attach", "{\"block_id\":\"blk-2\"}", 20, true, "blk-2", null, 20));
+
+    // Ticket-based cli_status_pending gate ignores older cli.status completions
+    var pending: ?u64 = 42;
+    clearCliStatusPending(&pending, 40);
+    try t.expectEqual(@as(?u64, 42), pending);
+    clearCliStatusPending(&pending, 42);
+    try t.expectEqual(@as(?u64, null), pending);
 }

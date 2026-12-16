@@ -252,6 +252,29 @@ fn regSetDword(key: w.HKEY, name_w: [*:0]const u16, value: u32) !void {
     }
 }
 
+pub fn readAppUserModelIconUriAlloc(
+    a: std.mem.Allocator,
+    root: w.HKEY,
+    subkey_w: [*:0]const u16,
+) ?[]u8 {
+    var byte_len: u32 = 0;
+    if (w.RegGetValueW(root, subkey_w, wide("IconUri"), w.RRF_RT_REG_SZ, null, null, &byte_len) != 0) {
+        return null;
+    }
+    if (byte_len < 2) return null;
+    const u16_cap = @divCeil(byte_len, 2) + 1;
+    const buf = a.alloc(u16, u16_cap) catch return null;
+    defer a.free(buf);
+    var actual_bytes: u32 = @intCast(buf.len * @sizeOf(u16));
+    if (w.RegGetValueW(root, subkey_w, wide("IconUri"), w.RRF_RT_REG_SZ, null, buf.ptr, &actual_bytes) != 0) {
+        return null;
+    }
+    const max_units = @min(buf.len, actual_bytes / @sizeOf(u16));
+    const units = std.mem.sliceTo(buf[0..max_units], 0);
+    if (units.len == 0) return null;
+    return std.unicode.utf16LeToUtf8Alloc(a, units) catch null;
+}
+
 pub fn writeAppUserModelRegistry(
     a: std.mem.Allocator,
     root: w.HKEY,
@@ -328,33 +351,158 @@ pub fn unpremultiplyRgbaAlloc(a: std.mem.Allocator, premul: []const u8) ![]u8 {
     return out;
 }
 
-fn pruneOldNotifyIcons(dir_path: []const u8, keep_name: []const u8) void {
+const max_retained_versioned_icons: usize = 16;
+
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 0 and (path[end - 1] == '\\' or path[end - 1] == '/')) end -= 1;
+    return path[0..end];
+}
+
+fn sameDirWindows(a_path: []const u8, b_path: []const u8) bool {
+    const ta = trimTrailingSlashes(a_path);
+    const tb = trimTrailingSlashes(b_path);
+    if (ta.len != tb.len) return false;
+    for (ta, tb) |ca, cb| {
+        const na: u8 = if (ca == '/') '\\' else std.ascii.toLower(ca);
+        const nb: u8 = if (cb == '/') '\\' else std.ascii.toLower(cb);
+        if (na != nb) return false;
+    }
+    return true;
+}
+
+const CachedIconEntry = struct {
+    name: []u8,
+    mtime_ns: i96,
+};
+
+fn cachedIconNewerFirst(_: void, lhs: CachedIconEntry, rhs: CachedIconEntry) bool {
+    if (lhs.mtime_ns != rhs.mtime_ns) return lhs.mtime_ns > rhs.mtime_ns;
+    return std.mem.order(u8, lhs.name, rhs.name) == .gt;
+}
+
+/// Remove the legacy unhashed `notification-icon.png` and prune only the oldest
+/// excess `notification-icon-*.png` files beyond `max_keep_versioned`. Retaining a
+/// bounded recent window (and always keeping `keep_name` plus `also_keep_name`) ensures
+/// concurrent GUI instances sharing the same LocalAppData directory never delete each
+/// other's registered notification icons.
+fn pruneOldNotifyIcons(
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+    keep_name: []const u8,
+    also_keep_name: ?[]const u8,
+    max_keep_versioned: usize,
+) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return;
     defer dir.close(io);
+
+    var candidates: std.ArrayList(CachedIconEntry) = .empty;
+    defer {
+        for (candidates.items) |entry| a.free(entry.name);
+        candidates.deinit(a);
+    }
+
+    var pinned_count: usize = 0;
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         if (entry.kind != .file) continue;
         if (!isAnyNotifyIconName(entry.name)) continue;
-        if (std.ascii.eqlIgnoreCase(entry.name, keep_name)) continue;
-        dir.deleteFile(io, entry.name) catch {};
+        const is_keep = std.ascii.eqlIgnoreCase(entry.name, keep_name) or
+            (also_keep_name != null and std.ascii.eqlIgnoreCase(entry.name, also_keep_name.?));
+        if (is_keep) {
+            if (isVersionedNotifyIconName(entry.name)) pinned_count += 1;
+            continue;
+        }
+        if (!isVersionedNotifyIconName(entry.name)) {
+            // Legacy unhashed `notification-icon.png` can always be removed once a
+            // versioned icon has been registered successfully.
+            dir.deleteFile(io, entry.name) catch {};
+            continue;
+        }
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        const dup = a.dupe(u8, entry.name) catch continue;
+        candidates.append(a, .{
+            .name = dup,
+            .mtime_ns = st.mtime.nanoseconds,
+        }) catch {
+            a.free(dup);
+            continue;
+        };
+    }
+
+    std.mem.sort(CachedIconEntry, candidates.items, {}, cachedIconNewerFirst);
+    const keep_extra = if (max_keep_versioned > pinned_count) max_keep_versioned - pinned_count else 0;
+    if (candidates.items.len <= keep_extra) return;
+    for (candidates.items[keep_extra..]) |stale| {
+        dir.deleteFile(io, stale.name) catch {};
     }
 }
 
-fn preferredIconUriAlloc(a: std.mem.Allocator, ch: Channel, exe_path: ?[]const u8) ?[]u8 {
+/// Select the preferred cached notification icon inside `dir_path`:
+/// 1. Prefer `registered_uri` if it is an existing versioned icon inside `dir_path`.
+/// 2. Otherwise pick the versioned `notification-icon-*.png` with the newest mtime
+///    (breaking ties deterministically by filename) instead of relying on filesystem
+///    directory iteration order.
+fn selectPreferredNotifyIconAlloc(
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+    registered_uri: ?[]const u8,
+) ?[]u8 {
+    if (registered_uri) |uri| {
+        if (std.fs.path.dirname(uri)) |reg_dir| {
+            const base = std.fs.path.basename(uri);
+            if (isVersionedNotifyIconName(base) and sameDirWindows(reg_dir, dir_path) and fileExists(a, uri)) {
+                return a.dupe(u8, uri) catch null;
+            }
+        }
+    }
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+
+    var best_name: ?[]u8 = null;
+    defer if (best_name) |bn| a.free(bn);
+    var best_mtime: i96 = std.math.minInt(i96);
+
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file or !isVersionedNotifyIconName(entry.name)) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        const mtime = st.mtime.nanoseconds;
+        const better = if (best_name) |cur|
+            (mtime > best_mtime) or (mtime == best_mtime and std.mem.order(u8, entry.name, cur) == .gt)
+        else
+            true;
+        if (better) {
+            const dup = a.dupe(u8, entry.name) catch continue;
+            if (best_name) |old| a.free(old);
+            best_name = dup;
+            best_mtime = mtime;
+        }
+    }
+    if (best_name) |bn| {
+        return std.fs.path.join(a, &.{ dir_path, bn }) catch null;
+    }
+    return null;
+}
+
+fn preferredIconUriAlloc(
+    a: std.mem.Allocator,
+    hkcu: ?w.HKEY,
+    ch: Channel,
+    exe_path: ?[]const u8,
+) ?[]u8 {
+    const registered_uri = if (hkcu) |root_key|
+        readAppUserModelIconUriAlloc(a, root_key, ch.regSubkeyW().ptr)
+    else
+        null;
+    defer if (registered_uri) |u| a.free(u);
+
     if (cachedNotifyIconDirAlloc(a, ch)) |dir_path| {
         defer a.free(dir_path);
-        const io = std.Io.Threaded.global_single_threaded.io();
-        if (std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true })) |d_val| {
-            var dir = d_val;
-            defer dir.close(io);
-            var it = dir.iterate();
-            while (it.next(io) catch null) |entry| {
-                if (entry.kind == .file and isVersionedNotifyIconName(entry.name)) {
-                    if (std.fs.path.join(a, &.{ dir_path, entry.name }) catch null) |found| return found;
-                }
-            }
-        } else |_| {}
+        if (selectPreferredNotifyIconAlloc(a, dir_path, registered_uri)) |found| return found;
     }
     if (exe_path) |exe| {
         if (std.fs.path.dirname(exe)) |dir| {
@@ -513,7 +661,7 @@ fn ensureShellRegistrationSync() void {
     var hkcu: w.HKEY = null;
     if (w.RegOpenCurrentUser(w.KEY_READ | w.KEY_WRITE, &hkcu) == 0 and hkcu != null) {
         defer _ = w.RegCloseKey(hkcu);
-        const icon_uri = preferredIconUriAlloc(a, ch, exe_path);
+        const icon_uri = preferredIconUriAlloc(a, hkcu, ch, exe_path);
         writeAppUserModelRegistry(a, hkcu, ch.regSubkeyW().ptr, ch.displayName(), icon_uri) catch {};
     }
 
@@ -559,7 +707,9 @@ fn writeIconPngAndRegisterSync(rgba: []const u8, width: u32, height: u32) void {
     std.Io.Dir.cwd().createDirPath(io, dir) catch return;
 
     if (!fileExists(a, png_path)) {
-        const tmp_path = std.fmt.allocPrint(a, "{s}.tmp", .{png_path}) catch return;
+        var nonce: [6]u8 = undefined;
+        io.random(&nonce);
+        const tmp_path = std.fmt.allocPrint(a, "{s}.{s}.tmp", .{ png_path, std.fmt.bytesToHex(nonce, .lower) }) catch return;
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = png_bytes }) catch return;
 
         const tmp_w = std.unicode.utf8ToUtf16LeAllocZ(a, tmp_path) catch return;
@@ -568,14 +718,31 @@ fn writeIconPngAndRegisterSync(rgba: []const u8, width: u32, height: u32) void {
             _ = w.DeleteFileW(tmp_w);
             return;
         }
+    } else {
+        // Refresh mtime when reusing a cached theme icon so newest-mtime selection
+        // and bounded LRU pruning treat it as active.
+        if (std.Io.Dir.cwd().openFile(io, png_path, .{ .mode = .read_write })) |f| {
+            defer f.close(io);
+            f.setTimestampsNow(io) catch {};
+        } else |_| {}
     }
 
+    var registered = false;
+    var active_icon_name: ?[]const u8 = null;
     var hkcu: w.HKEY = null;
     if (w.RegOpenCurrentUser(w.KEY_READ | w.KEY_WRITE, &hkcu) == 0 and hkcu != null) {
         defer _ = w.RegCloseKey(hkcu);
-        writeAppUserModelRegistry(a, hkcu, ch.regSubkeyW().ptr, ch.displayName(), png_path) catch {};
+        if (writeAppUserModelRegistry(a, hkcu, ch.regSubkeyW().ptr, ch.displayName(), png_path)) |_| {
+            registered = true;
+            if (readAppUserModelIconUriAlloc(a, hkcu, ch.regSubkeyW().ptr)) |cur_uri| {
+                const base = std.fs.path.basename(cur_uri);
+                if (isVersionedNotifyIconName(base)) active_icon_name = base;
+            }
+        } else |_| {}
     }
-    pruneOldNotifyIcons(dir, file_name);
+    if (registered) {
+        pruneOldNotifyIcons(a, dir, file_name, active_icon_name, max_retained_versioned_icons);
+    }
 }
 
 // ── ToastGeneric XML builder ────────────────────────────────────────────────
@@ -1292,9 +1459,7 @@ test "isolated HKCU AppUserModelId registry and .lnk PKEY_AppUserModel_ID round-
     defer a.free(got_name);
     try t.expectEqualStrings("Kephal", got_name);
 
-    str_size = @sizeOf(@TypeOf(str_buf));
-    try t.expectEqual(@as(c_long, 0), w.RegGetValueW(sandbox, subkey.ptr, wide("IconUri"), w.RRF_RT_REG_SZ, null, &str_buf, &str_size));
-    const got_icon = try std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&str_buf, 0));
+    const got_icon = readAppUserModelIconUriAlloc(a, sandbox, subkey.ptr).?;
     defer a.free(got_icon);
     try t.expectEqualStrings("C:\\Test\\kephal-notify.png", got_icon);
 
@@ -1423,4 +1588,60 @@ test "unpremultiplyRgbaAlloc converts premultiplied RGBA into straight PNG RGBA"
     try t.expectEqualSlices(u8, &.{ 12, 100, 80, 255 }, straight[4..8]);
     try t.expectEqualSlices(u8, &.{ 34, 157, 126, 128 }, straight[8..12]);
     try t.expectEqualSlices(u8, &.{ 255, 255, 255, 128 }, straight[12..16]);
+}
+
+test "selectPreferredNotifyIconAlloc prefers registered IconUri or newest mtime, and pruneOldNotifyIcons preserves concurrent icons" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir_path);
+
+    const names = [_][]const u8{
+        "notification-icon.png",
+        "notification-icon-11111111.png",
+        "notification-icon-22222222.png",
+        "notification-icon-33333333.png",
+        "notification-icon-44444444.png",
+    };
+    const mtimes = [_]i96{
+        1_700_000_000_000_000_000,
+        1_700_000_010_000_000_000,
+        1_700_000_030_000_000_000,
+        1_700_000_020_000_000_000,
+        1_700_000_040_000_000_000,
+    };
+    for (names, mtimes) |name, ts| {
+        var f = try tmp.dir.createFile(t.io, name, .{ .read = true });
+        defer f.close(t.io);
+        try f.writeStreamingAll(t.io, "PNG");
+        try f.setTimestamps(t.io, .{
+            .access_timestamp = .{ .new = .{ .nanoseconds = ts } },
+            .modify_timestamp = .{ .new = .{ .nanoseconds = ts } },
+        });
+    }
+
+    // 1. Without registered URI, selects newest mtime (44444444), not first/lexicographic entry.
+    const newest = selectPreferredNotifyIconAlloc(a, dir_path, null).?;
+    defer a.free(newest);
+    try t.expect(std.mem.endsWith(u8, newest, "notification-icon-44444444.png"));
+
+    // 2. With an existing registered URI in the same cache directory, preserves it even if older.
+    const registered = try std.fs.path.join(a, &.{ dir_path, "notification-icon-22222222.png" });
+    defer a.free(registered);
+    const chosen = selectPreferredNotifyIconAlloc(a, dir_path, registered).?;
+    defer a.free(chosen);
+    try t.expectEqualStrings(registered, chosen);
+
+    // 3. Pruning with max_keep_versioned=3 removes legacy unhashed icon + oldest excess (11111111),
+    //    while retaining both this instance's keep_name (22222222), concurrent also_keep_name (33333333),
+    //    and the newest cached icon (44444444).
+    pruneOldNotifyIcons(a, dir_path, "notification-icon-22222222.png", "notification-icon-33333333.png", 3);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "notification-icon.png", .{}));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "notification-icon-11111111.png", .{}));
+    _ = try tmp.dir.statFile(t.io, "notification-icon-22222222.png", .{});
+    _ = try tmp.dir.statFile(t.io, "notification-icon-33333333.png", .{});
+    _ = try tmp.dir.statFile(t.io, "notification-icon-44444444.png", .{});
 }

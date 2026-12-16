@@ -129,6 +129,10 @@ pub const Desktop = struct {
     terminal_target: Str = "",
     terminal_is_cli: bool = false,
     terminal_attach_ticket: ?u64 = null,
+    /// Ticket of the `*.attach` request that opened the current terminal attachment.
+    /// Kept until `stopTerminal` so stale `NotFound` replies from an earlier attachment
+    /// (even for the same block after reopen) cannot tear down the current session.
+    terminal_session_ticket: u64 = 0,
     terminal_ended: bool = false,
     /// One stream per extra pane of a split terminal (docs/terminal-panes.md).
     /// The root stream (`terminal_worker`) carries the first pane.
@@ -1273,8 +1277,7 @@ pub const Desktop = struct {
         d.changed();
         if (cli) {
             data.stopTerminal(d);
-            if (d.worker != null) d.catalog.cli_status_pending = true;
-            try data.refreshCli(d);
+            try data.refreshCliGated(d);
         }
         try d.switchMode(.chat);
         if (reload_files) try data.loadPane(d);

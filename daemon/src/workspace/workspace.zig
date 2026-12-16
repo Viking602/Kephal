@@ -1752,14 +1752,50 @@ pub fn diffTurnAttributionAlloc(a: Allocator, before_status: []const u8, after_s
 
 // ── Path-Jailed File I/O with SHA-256 Optimistic Locking ─────────────────────
 
+fn isUnsafePathSegment(seg: []const u8) bool {
+    if (seg.len == 0) return false;
+    if (std.mem.indexOfAny(u8, seg, "\x00:") != null) return true;
+    // Windows strips trailing spaces and dots from each path component before opening it
+    // (turning ".. " into ".." and ".git." into ".git"). Reject any non-canonical segment
+    // that reduces to empty / "." / ".." universally, and any trailing space/dot on Windows.
+    if (!std.mem.eql(u8, seg, ".") and !std.mem.eql(u8, seg, "..")) {
+        const trimmed = std.mem.trimEnd(u8, seg, " .");
+        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "..")) return true;
+        if (@import("builtin").os.tag == .windows and (seg[seg.len - 1] == ' ' or seg[seg.len - 1] == '.')) return true;
+    }
+    return false;
+}
+
+fn pathStartsWithBoundary(path: []const u8, root: []const u8) bool {
+    if (path.len < root.len) return false;
+    const prefix_matches = if (@import("builtin").os.tag == .windows)
+        std.ascii.eqlIgnoreCase(path[0..root.len], root)
+    else
+        std.mem.eql(u8, path[0..root.len], root);
+    if (!prefix_matches) return false;
+    if (path.len == root.len) return true;
+    if (root.len > 0 and (root[root.len - 1] == '/' or root[root.len - 1] == '\\')) return true;
+    return path[root.len] == '/' or path[root.len] == '\\';
+}
+
+fn pathEqualsPlatform(a_path: []const u8, b_path: []const u8) bool {
+    return if (@import("builtin").os.tag == .windows)
+        std.ascii.eqlIgnoreCase(a_path, b_path)
+    else
+        std.mem.eql(u8, a_path, b_path);
+}
+
 pub fn resolveJailedPath(a: Allocator, root: []const u8, rel: []const u8) ![]u8 {
     if (std.fs.path.isAbsolute(rel)) return error.PathEscapesRoot;
+    var seg_it = std.mem.splitAny(u8, rel, "/\\");
+    while (seg_it.next()) |seg| {
+        if (isUnsafePathSegment(seg)) return error.PathEscapesRoot;
+    }
     const joined = try std.fs.path.resolveAlloc(a, &.{ root, rel });
     errdefer a.free(joined);
     const norm_root = try std.fs.path.resolveAlloc(a, &.{root});
     defer a.free(norm_root);
-    if (!std.mem.startsWith(u8, joined, norm_root)) return error.PathEscapesRoot;
-    if (joined.len > norm_root.len and joined[norm_root.len] != std.fs.path.sep) return error.PathEscapesRoot;
+    if (!pathStartsWithBoundary(joined, norm_root)) return error.PathEscapesRoot;
     return joined;
 }
 
@@ -1806,12 +1842,71 @@ fn isProtectedWorkspaceRel(rel: []const u8) bool {
     var it = std.mem.splitAny(u8, trimmed, "/\\");
     while (it.next()) |seg| {
         if (seg.len == 0) continue;
-        if (std.ascii.eqlIgnoreCase(seg, ".git")) return true;
+        const win_norm = std.mem.trimEnd(u8, seg, " .");
+        if (std.ascii.eqlIgnoreCase(seg, ".git") or std.ascii.eqlIgnoreCase(win_norm, ".git")) return true;
     }
     return false;
 }
 
+/// Verifies that no intermediate directory between `norm_root` and `full` is a symlink/junction
+/// and that the real canonical parent directory remains inside `realPath(norm_root)`.
+fn assertNoIntermediateSymlinkEscape(a: Allocator, io: std.Io, norm_root: []const u8, full: []const u8) !void {
+    const real_root = try std.Io.Dir.cwd().realPathFileAlloc(io, norm_root, a);
+    defer a.free(real_root);
+
+    var tail = full[norm_root.len..];
+    while (tail.len > 0 and (tail[0] == '/' or tail[0] == '\\')) tail = tail[1..];
+    if (tail.len == 0) return error.CannotDeleteRoot;
+
+    // Collect relative components; all except the final component are intermediate directories.
+    var comps: std.ArrayList([]const u8) = .empty;
+    defer comps.deinit(a);
+    var it = std.mem.splitAny(u8, tail, "/\\");
+    while (it.next()) |seg| {
+        if (seg.len > 0) try comps.append(a, seg);
+    }
+    if (comps.items.len == 0) return error.CannotDeleteRoot;
+
+    var cur = try a.dupe(u8, norm_root);
+    defer a.free(cur);
+    if (comps.items.len > 1) {
+        for (comps.items[0 .. comps.items.len - 1]) |seg| {
+            const next = try std.fs.path.join(a, &.{ cur, seg });
+            a.free(cur);
+            cur = next;
+
+            if (@import("builtin").os.tag == .windows) {
+                const wprefix = try std.unicode.utf8ToUtf16LeAllocZ(a, cur);
+                defer a.free(wprefix);
+                const k32 = struct {
+                    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
+                };
+                const attrs = k32.GetFileAttributesW(wprefix.ptr);
+                if (attrs == k32.INVALID_FILE_ATTRIBUTES) return error.FileNotFound;
+                if ((attrs & k32.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.PathEscapesRoot;
+            } else {
+                var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (std.Io.Dir.cwd().readLink(io, cur, &link_buf)) |_| {
+                    return error.PathEscapesRoot;
+                } else |err| switch (err) {
+                    error.NotLink, error.InvalidArgument => {},
+                    error.FileNotFound => return error.FileNotFound,
+                    else => return err,
+                }
+            }
+        }
+    }
+
+    // Confirm the canonical parent directory resolves inside canonical `real_root`.
+    const real_parent = try std.Io.Dir.cwd().realPathFileAlloc(io, cur, a);
+    defer a.free(real_parent);
+    if (!pathStartsWithBoundary(real_parent, real_root)) return error.PathEscapesRoot;
+}
+
 /// Safely deletes a file or directory inside `root`, refusing workspace escape,
+/// Windows trailing dot/space normalization tricks, intermediate symlinks/junctions,
 /// root deletion, `.git` paths, and recursive traversal into directory symlinks/junctions.
 pub fn deletePathJailed(a: Allocator, root: []const u8, rel: []const u8) !void {
     if (isProtectedWorkspaceRel(rel)) return error.ProtectedPath;
@@ -1819,9 +1914,11 @@ pub fn deletePathJailed(a: Allocator, root: []const u8, rel: []const u8) !void {
     defer a.free(full);
     const norm_root = try std.fs.path.resolveAlloc(a, &.{root});
     defer a.free(norm_root);
-    if (std.mem.eql(u8, full, norm_root)) return error.CannotDeleteRoot;
+    if (pathEqualsPlatform(full, norm_root)) return error.CannotDeleteRoot;
 
     const io = std.Io.Threaded.global_single_threaded.io();
+    try assertNoIntermediateSymlinkEscape(a, io, norm_root, full);
+
     if (@import("builtin").os.tag == .windows) {
         const wpath = try std.unicode.utf8ToUtf16LeAllocZ(a, full);
         defer a.free(wpath);
@@ -1855,34 +1952,73 @@ pub fn deletePathJailed(a: Allocator, root: []const u8, rel: []const u8) !void {
 test "workspace path jail, SHA-256 optimistic lock, delete safety, and turn attribution diff" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.PathEscapesRoot, resolveJailedPath(a, "/tmp/proj", "../../etc/passwd"));
+    try std.testing.expectError(error.PathEscapesRoot, resolveJailedPath(a, "/tmp/proj", ".. /outside.txt"));
+    try std.testing.expectError(error.PathEscapesRoot, resolveJailedPath(a, "/tmp/proj", "sub/.. /outside.txt"));
     const safe = try resolveJailedPath(a, "/tmp/proj", "src/main.zig");
     defer a.free(safe);
     const expected = try std.fs.path.resolveAlloc(a, &.{ "/tmp/proj", "src", "main.zig" });
     defer a.free(expected);
     try std.testing.expectEqualStrings(expected, safe);
 
-    // Path-jailed deletion deletes files & subdirectories while blocking escapes, root, and .git.
+    // Path-jailed deletion deletes files & subdirectories while blocking escapes, root, .git,
+    // Windows trailing-space/dot tricks, and intermediate symlink/junction traversal.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
-    try tmp.dir.createDirPath(io, "sub/nested");
-    try tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "ok" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "remove.txt", .data = "bye" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "sub/nested/a.txt", .data = "nested" });
-    const root_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "ws/sub/nested");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.txt", .data = "safe" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/keep.txt", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/remove.txt", .data = "bye" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/sub/nested/a.txt", .data = "nested" });
+    const root_path = try tmp.dir.realPathFileAlloc(io, "ws", a);
     defer a.free(root_path);
+    const outside_path = try tmp.dir.realPathFileAlloc(io, "outside", a);
+    defer a.free(outside_path);
 
     try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, ""));
     try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, "."));
     try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, ".git"));
+    try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, ".git."));
+    try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, ".git /HEAD"));
     try std.testing.expectError(error.ProtectedPath, deletePathJailed(a, root_path, ".git/HEAD"));
-    try std.testing.expectError(error.PathEscapesRoot, deletePathJailed(a, root_path, "../escape.txt"));
+    try std.testing.expectError(error.PathEscapesRoot, deletePathJailed(a, root_path, "../outside/victim.txt"));
+    try std.testing.expectError(error.PathEscapesRoot, deletePathJailed(a, root_path, ".. /outside/victim.txt"));
+
+    // Create a junction (Windows) or symlink (POSIX) inside workspace pointing to `outside`,
+    // and verify deleting through it is blocked without harming `outside/victim.txt`.
+    const link_path = try std.fs.path.join(a, &.{ root_path, "extlink" });
+    defer a.free(link_path);
+    var link_created = false;
+    if (@import("builtin").os.tag == .windows) {
+        const res = std.process.run(a, sharedProcIo(), .{
+            .argv = &.{ "cmd.exe", "/c", "mklink", "/J", link_path, outside_path },
+        }) catch null;
+        if (res) |r| {
+            a.free(r.stdout);
+            a.free(r.stderr);
+            link_created = switch (r.term) {
+                .exited => |code| code == 0,
+                else => false,
+            };
+        }
+    } else {
+        std.Io.Dir.cwd().symLink(io, outside_path, link_path, .{ .is_directory = true }) catch {};
+        link_created = true;
+    }
+    if (link_created) {
+        try std.testing.expectError(error.PathEscapesRoot, deletePathJailed(a, root_path, "extlink/victim.txt"));
+        _ = try tmp.dir.statFile(io, "outside/victim.txt", .{});
+        // Deleting the junction/symlink itself removes only the link, leaving `outside/victim.txt` intact.
+        try deletePathJailed(a, root_path, "extlink");
+        _ = try tmp.dir.statFile(io, "outside/victim.txt", .{});
+    }
 
     try deletePathJailed(a, root_path, "remove.txt");
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "remove.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "ws/remove.txt", .{}));
     try deletePathJailed(a, root_path, "sub");
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "sub/nested/a.txt", .{}));
-    _ = try tmp.dir.statFile(io, "keep.txt", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "ws/sub/nested/a.txt", .{}));
+    _ = try tmp.dir.statFile(io, "ws/keep.txt", .{});
 
     const attr = try diffTurnAttributionAlloc(a, " M a.go\n", " M a.go\n?? b.zig\n M c.zig\n");
     defer a.free(attr);
