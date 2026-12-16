@@ -155,9 +155,9 @@ pub fn breathInk(f: *b.Frame, active: bool) b.w.Color {
 pub fn paintActivity(f: *b.Frame, slot: b.R, size: f32, glyph: b.w.IconId, live: bool) !void {
     const c = f.c;
     const moving = live and !c.paused() and !c.instant_transition;
-    if (glyph == .loader) {
-        // Replace the static 8-spoke spinner with Kephal's Kubai-layered dynamic emblem
-        // (horizontal star-ring with orbiting energy streams + twinkling center star).
+    if (glyph == .loader or glyph == .brain) {
+        // Use Kephal's Kubai-layered orbital star-ring + twinkling center star emblem
+        // for both live activity spinners and live thinking indicators.
         const emblem_size = @min(@min(slot.w, slot.h), @max(size + 3.5, 16.5));
         const emblem_r = centered(slot, emblem_size);
         if (emblem_r.intersect(c.layer.clip).isEmpty()) return;

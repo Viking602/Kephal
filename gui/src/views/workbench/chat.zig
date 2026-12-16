@@ -3439,9 +3439,18 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
         (try c.memory(settle_key)).tween = .init(target, target, 0, .linear);
         break :blk target;
     };
-    const icon = b.live_shimmer.centered(rect(r.x + 2, r.y + 2, 20, 20), 13.5 - 0.5 * k);
-    const live_ink = b.live_shimmer.breathInk(f, k < 1 and motionAllowed(f) and !head.intersect(c.layer.clip).isEmpty());
-    try b.live_shimmer.paintGlyph(c, .brain, icon, b.ui.theme.mix(live_ink, c.palette.icon_muted, k));
+    const icon_slot = rect(r.x + 2, r.y + 2, 20, 20);
+    const emblem_size = @min(@min(icon_slot.w, icon_slot.h), 17.0 - 0.8 * k);
+    const emblem_r = b.live_shimmer.centered(icon_slot, emblem_size);
+    const live_cols = b.ui.kubai_motion.resolveKephalSpinColors(c.palette);
+    const muted = c.palette.icon_muted;
+    const cols: b.ui.kubai_motion.Colors = .{
+        .primary = b.ui.theme.mix(live_cols.primary, muted, k),
+        .secondary = b.ui.theme.mix(live_cols.secondary, muted, k),
+        .tint = b.ui.theme.mix(live_cols.tint, b.ui.theme.withAlpha(muted, muted[3] * 0.35), k),
+    };
+    const thinking_moving = g.live and motionAllowed(f) and !head.intersect(c.layer.clip).isEmpty();
+    try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, c.workbench_time, cols, 1.0, thinking_moving);
     const width = @min(@max(0, head.w - 46), try b.tnumWidth(c, caption, 12, b.weight(540)));
     try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
     const chevron = rect(r.x + width + 34, r.y + 6.25, 11.5, 11.5);
