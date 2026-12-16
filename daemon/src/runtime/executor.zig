@@ -1188,7 +1188,7 @@ fn runCodexLive(
     sink: *LiveSink,
     lock_guard: *thread_lock.TurnLockGuard,
 ) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
 
     const settings_snap = try daemon.snapshotSettingsJsonAlloc();
@@ -2520,7 +2520,7 @@ pub fn buildSessionHandoffPromptAlloc(
 
 /// Drive a live AGY ACP (`agy acp`) turn via standalone fallback ACP JSON-RPC 2.0 handshake.
 fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode });
     defer a.free(pool_key);
@@ -3125,7 +3125,7 @@ fn opencodeHttpReq(
 
 /// Drive a live OpenCode turn natively over `opencode serve` (HTTP/1.1 + SSE app-server).
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     const settings_snap = try daemon.snapshotSettingsJsonAlloc();
     defer daemon.allocator.free(settings_snap);
@@ -3600,9 +3600,7 @@ pub fn runOpenCodeEphemeral(
     timeout_ms: i64,
     sink: core.TurnSink,
 ) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var env = try buildChildEnv(a);
     defer env.deinit();
@@ -3990,7 +3988,7 @@ fn promptRuntimeCardAlloc(
 
 /// Drive a live Claude Code (`claude -p --input-format stream-json --output-format stream-json`) turn.
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.model, spec.effort, spec.permission_mode });
     defer a.free(pool_key);
@@ -4273,7 +4271,7 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
 }
 
 fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
     const thinking = mapEffortToPiThinking(spec.effort);
 
     const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.model, thinking });
@@ -4797,9 +4795,7 @@ pub fn executeSubprocessTurn(
     thread_id: []const u8,
     run_id: []const u8,
 ) !ExecutionOutcome {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var child = try std.process.spawn(io, .{
         .argv = argv,

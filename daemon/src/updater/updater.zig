@@ -969,7 +969,7 @@ fn launchInstaller(setup_path: []const u8, install_dir: []const u8) !void {
 }
 
 fn spawnDetached(argv: []const []const u8) anyerror!void {
-    const child = try std.process.spawn(io(), .{
+    const child = try std.process.spawn(@import("../workspace/workspace.zig").sharedProcIo(), .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,

@@ -356,9 +356,7 @@ fn runOpener(a: Allocator, target: []u8) void {
         .windows => "explorer",
         else => "xdg-open",
     };
-    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
     var child = std.process.spawn(io, .{
         .argv = &.{ prog, target },
         .create_no_window = true,
@@ -1233,9 +1231,7 @@ pub const BrowserManager = struct {
         }
 
         const a = self.allocator;
-        var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
-        defer threaded.deinit();
-        const io = threaded.io();
+        const io = workspace.sharedProcIo();
 
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(self.data_dir, &digest, .{});

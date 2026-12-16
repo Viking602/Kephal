@@ -1927,6 +1927,10 @@ fn consume(d: *D, node: *const Item) !void {
                     }
                     try d.rpc("probe", p.ProbeParams{ .Runtime = ev.thread_id, .Force = true });
                 }
+                if (same(ev.kind, "ComputerInstallFinished")) {
+                    try d.rpc("computer.status", null);
+                    try d.rpc("computer.check_update", .{ .force = false });
+                }
                 if (same(ev.kind, "RuntimeAuthFinished")) {
                     auth_dirty = true;
                     if (same(ev.thread_id, "pi")) {

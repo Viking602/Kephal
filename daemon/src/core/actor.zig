@@ -97,8 +97,8 @@ pub const Subscriber = struct {
 pub const Daemon = struct {
     allocator: Allocator,
     /// Live child processes share one spawn mutex and an allocator for argv, cwd and env.
-    /// The global single-threaded Io uses Allocator.failing and cannot spawn processes.
-    runtime_io: std.Io.Threaded,
+    /// The global single-threaded Io uses Allocator.failing and cannot spawn processes;
+    /// all spawns share `workspace.sharedProcIo()` so Windows `process_spawn_mutex` is unified.
     data_dir: []u8,
     version: []const u8,
     build_id: []u8,
@@ -183,7 +183,6 @@ pub const Daemon = struct {
 
         self.* = .{
             .allocator = a,
-            .runtime_io = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() }),
             .data_dir = dir_copy,
             .version = version,
             .build_id = bid_copy,
@@ -199,8 +198,20 @@ pub const Daemon = struct {
         self.pty.setExitCallback(self, onCliTabExited);
         self.pty.applySettingsJson(a, def_settings) catch {};
         self.auth_mgr.setNotify(self, onRuntimeAuthChanged);
+        cua.setNotify(self, onComputerInstallFinished);
         auth_probe.detachLegacyCodexAuthHardlinks(a, dir_copy);
         return self;
+    }
+
+    fn onComputerInstallFinished(ctx: *anyopaque) void {
+        const self: *Daemon = @ptrCast(@alignCast(ctx));
+        if (self.stopping.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        if (self.stopping.load(.acquire)) return;
+        _ = self.store.emitEvent("ComputerInstallFinished", "cua", "", "", 0, null) catch {};
+        self.event_cv.broadcast(io);
     }
 
     fn onRuntimeAuthChanged(ctx: *anyopaque, runtime_id: []const u8, finished: bool) void {
@@ -449,6 +460,7 @@ pub const Daemon = struct {
 
     pub fn deinit(self: *Daemon) void {
         self.stopping.store(true, .release);
+        cua.clearNotify(self);
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         @import("../runtime/warm_pool.zig").shutdownAll();
         self.install_mgr.deinit();
@@ -502,7 +514,6 @@ pub const Daemon = struct {
         self.relay_mgr.deinit();
         self.auth_mgr.deinit();
         self.pty.deinit();
-        self.runtime_io.deinit();
         self.store.close();
         self.allocator.free(self.probe_json);
         if (self.extensions_settings_json) |ej| self.allocator.free(ej);
@@ -1660,7 +1671,8 @@ pub const Daemon = struct {
             };
             defer a.free(prev);
             defer a.free(settings);
-            const result = try discover.probeAllJsonAlloc(a, self.data_dir, prev, settings, if (full) "" else only, 8_000);
+            const probe_timeout_ms: i64 = if (force) 20_000 else 8_000;
+            const result = try discover.probeAllJsonAlloc(a, self.data_dir, prev, settings, if (full) "" else only, probe_timeout_ms);
             errdefer a.free(result);
 
             self.actor_mu.lockUncancelable(io);

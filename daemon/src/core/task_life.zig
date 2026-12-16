@@ -1134,9 +1134,7 @@ const ProcResult = struct {
 /// registered pid. Output buffers come from ar.
 fn runProcess(ar: Allocator, d: *Daemon, run_id: []const u8, argv: []const []const u8, cwd: []const u8, stdin: []const u8, env: *const std.process.Environ.Map, timeout_ms: i64) !ProcResult {
     const a = d.allocator;
-    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,

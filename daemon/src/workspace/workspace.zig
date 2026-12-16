@@ -9,6 +9,32 @@ pub fn processEnviron() std.process.Environ {
     return .{ .block = if (@import("builtin").os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) } };
 }
 
+var proc_io_mu: std.Io.Mutex = .init;
+var proc_io_ready: std.atomic.Value(bool) = .init(false);
+var proc_io_instance: std.Io.Threaded = undefined;
+
+/// Process-wide `std.Io.Threaded` shared by every child-process spawn in the daemon.
+/// On Windows, `std.Io.Threaded` serializes `CreateProcessW(..., bInheritHandles = TRUE)`
+/// with a per-instance `process_spawn_mutex` so inheritable stdio pipes created by one
+/// thread cannot leak into a concurrent thread's child process (which otherwise keeps
+/// stdout/stderr write handles open after a fast CLI like `--version` exits and triggers
+/// false `error.Timeout` failures). Sharing one singleton guarantees every spawn acquires
+/// the exact same mutex.
+pub fn sharedProcIo() std.Io {
+    if (!proc_io_ready.load(.acquire)) {
+        const g = std.Io.Threaded.global_single_threaded.io();
+        proc_io_mu.lockUncancelable(g);
+        defer proc_io_mu.unlock(g);
+        if (!proc_io_ready.load(.monotonic)) {
+            proc_io_instance = std.Io.Threaded.init(std.heap.c_allocator, .{
+                .environ = processEnviron(),
+            });
+            proc_io_ready.store(true, .release);
+        }
+    }
+    return proc_io_instance.io();
+}
+
 /// The variables that the launcher wrapper of a Kephal package (the Nix package
 /// wraps bin/kephal) prefixes for Kephal's own binaries: kephal-gui and the CEF
 /// engine load libraries and GTK/GIO modules through them. The wrapper saves the
@@ -48,6 +74,10 @@ pub fn restoreHostEnviron() void {
     const g = std.Io.Threaded.global_single_threaded;
     g.environ = .{ .process_environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } } };
     g.environ_initialized = false;
+    if (proc_io_ready.load(.acquire)) {
+        proc_io_instance.environ = .{ .process_environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } } };
+        proc_io_instance.environ_initialized = false;
+    }
     std.log.info("daemon: restored {d} host environment variable(s) from the launcher wrapper", .{changed});
 }
 
@@ -69,11 +99,7 @@ pub const CommandOutput = struct {
 };
 
 pub fn runCommand(a: Allocator, cwd: []const u8, argv: []const []const u8) !CommandOutput {
-    // `Threaded.init(.{})` defaults to an EMPTY child environment; git then runs without
-    // HOME/USERPROFILE (no global excludesFile, safe.directory, autocrlf ...). Inherit ours.
-    var threaded = std.Io.Threaded.init(a, .{ .environ = processEnviron() });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = sharedProcIo();
 
     const res = try std.process.run(a, io, .{
         .argv = argv,

@@ -135,9 +135,7 @@ fn probeStdio(a: Allocator, cfg: ext.MCPServerConfig, timeout_ms: i64, res: *Pro
         res.@"error" = "Stdio MCP command is required";
         return;
     }
-    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
     var env_map = try workspace.processEnviron().createMap(a);
     defer env_map.deinit();
     for (cfg.env) |kv| try env_map.put(kv.key, kv.val);

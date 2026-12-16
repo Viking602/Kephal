@@ -16,6 +16,7 @@ const shared = @import("shared");
 const version_check = @import("version.zig");
 const auth_probe = @import("auth.zig");
 const build_info = @import("../build_info.zig");
+const workspace = @import("../workspace/workspace.zig");
 const opencode = @import("opencode.zig");
 const preview = @import("preview.zig");
 const Allocator = std.mem.Allocator;
@@ -422,6 +423,7 @@ pub const ProbeResult = struct {
     models_json: []u8 = &.{},
     diagnostic: []u8 = &.{},
     available: bool = false,
+    timed_out: bool = false,
     /// Go agent.Info.Launch: the launch preview JSON for the configured runtime.
     launch_json: []u8 = &.{},
 
@@ -471,30 +473,34 @@ pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, en
     var res: ProbeResult = .{ .path = try a.dupe(u8, path) };
     errdefer res.deinit(a);
 
-    // Inherit the daemon environment: `Threaded.init(.{})` would hand the child an empty one,
-    // so npm `.cmd` shims could not even find `node` (no PATH/PATHEXT).
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    // Use the process-wide shared Io so every concurrent spawn acquires the same
+    // Windows `process_spawn_mutex` and never leaks inheritable stdio pipes across children.
+    const io = workspace.sharedProcIo();
 
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var env = try environ_map.clone(arena.allocator());
     const argv = try fixedCliArgv(arena.allocator(), path, &.{"--version"}, &env);
-    const run = std.process.run(a, io, .{
-        .argv = argv,
-        .environ_map = &env,
-        .stdout_limit = .limited(256 << 10),
-        .stderr_limit = .limited(256 << 10),
-        .timeout = timeout.toDeadline(io),
-        .create_no_window = true,
-    }) catch |err| {
-        res.diagnostic = try std.fmt.allocPrint(a, "CLI found at {s} but `--version` failed: {s}", .{ path, @errorName(err) });
-        return res;
-    };
+    var run: std.process.RunResult = undefined;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
+        run = std.process.run(a, io, .{
+            .argv = argv,
+            .environ_map = &env,
+            .stdout_limit = .limited(256 << 10),
+            .stderr_limit = .limited(256 << 10),
+            .timeout = timeout.toDeadline(io),
+            .create_no_window = true,
+        }) catch |err| {
+            // Retry once on a transient timeout (e.g. cold AV scan or brief I/O stall).
+            if (err == error.Timeout and attempt == 0) continue;
+            res.timed_out = (err == error.Timeout);
+            res.diagnostic = try std.fmt.allocPrint(a, "CLI found at {s} but `--version` failed: {s}", .{ path, @errorName(err) });
+            return res;
+        };
+        break;
+    }
     defer a.free(run.stdout);
     defer a.free(run.stderr);
     const code: u32 = switch (run.term) {
@@ -1006,11 +1012,7 @@ fn probeAgyModelsJsonAlloc(
     data_dir: []const u8,
     timeout_ms: i64,
 ) ![]u8 {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
 
     var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "agy", &.{"CLOUD_CODE_URL"});
     defer env.deinit();
@@ -1045,7 +1047,7 @@ fn probeAgyModelsJsonAlloc(
             .create_no_window = true,
         })) |child_val| {
             var child = child_val;
-            var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 6000) };
+            var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
             const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
             defer {
                 wd.done.store(true, .release);
@@ -1113,7 +1115,7 @@ fn probeAgyModelsJsonAlloc(
     }
 
     // 2. Fallback: `agy models` TSV output.
-    if (auth_probe.runCliAlloc(a, path, &.{"models"}, @min(@max(timeout_ms, 3000), 6000), &env, cwd_path)) |run_val| {
+    if (auth_probe.runCliAlloc(a, path, &.{"models"}, @min(@max(timeout_ms, 3000), 25_000), &env, cwd_path)) |run_val| {
         var run = run_val;
         defer run.deinit(a);
         if (run.stdout.len > 0) {
@@ -1332,11 +1334,7 @@ fn probeCodexModelsJsonAlloc(
     settings: ?std.json.Value,
     timeout_ms: i64,
 ) ![]u8 {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
 
     var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
     defer env.deinit();
@@ -1350,11 +1348,7 @@ fn probeCodexModelsJsonAlloc(
         windows: std.StringHashMapUnmanaged(CodexContextWindow) = .empty,
 
         fn run(self: *@This()) void {
-            var threaded_d = std.Io.Threaded.init(self.a, .{ .environ = .{
-                .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-            } });
-            defer threaded_d.deinit();
-            const dio = threaded_d.io();
+            const dio = workspace.sharedProcIo();
             var d_arena = std.heap.ArenaAllocator.init(self.a);
             defer d_arena.deinit();
             var env_copy = self.env.clone(self.a) catch return;
@@ -1394,7 +1388,7 @@ fn probeCodexModelsJsonAlloc(
         .a = a,
         .path = path,
         .env = &env,
-        .timeout_ms = @min(@max(timeout_ms, 2500), 4000),
+        .timeout_ms = @min(@max(timeout_ms, 2500), 12_000),
     };
     var dbg_th = std.Thread.spawn(.{}, DebugJob.run, .{&dbg_job}) catch null;
     defer {
@@ -1416,7 +1410,7 @@ fn probeCodexModelsJsonAlloc(
         .stderr = .ignore,
         .create_no_window = true,
     });
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 6000) };
+    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
     const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
     defer {
         wd.done.store(true, .release);
@@ -1685,11 +1679,7 @@ fn probeClaudeModelsJsonAlloc(
     settings: ?std.json.Value,
     timeout_ms: i64,
 ) ![]u8 {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
 
     var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "claude", &.{ "CLAUDECODE", "CODEX_THREAD_ID" });
     defer env.deinit();
@@ -1722,7 +1712,7 @@ fn probeClaudeModelsJsonAlloc(
         .stderr = .ignore,
         .create_no_window = true,
     });
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 6000) };
+    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
     const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
     defer {
         wd.done.store(true, .release);
@@ -2011,11 +2001,7 @@ fn probePiModelsJsonAlloc(
     settings: ?std.json.Value,
     timeout_ms: i64,
 ) ![]u8 {
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
 
     var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "pi", &.{});
     defer env.deinit();
@@ -2111,11 +2097,7 @@ fn probeListModelsJsonAlloc(
     data_dir: []const u8,
     timeout_ms: i64,
 ) ![]u8 {
-    var threaded = std.Io.Threaded.init(a, .{
-        .environ = .{ .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) } },
-    });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = workspace.sharedProcIo();
 
     var env = try base_env.clone(a);
     defer env.deinit();
@@ -2133,12 +2115,17 @@ fn probeListModelsJsonAlloc(
         .stderr = .ignore,
         .create_no_window = true,
     });
+    const budget_ms: i64 = @min(@max(timeout_ms, 2500), 25_000);
+    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = budget_ms };
+    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
     defer {
+        wd.done.store(true, .release);
         if (child.stdin) |*in_f| {
             in_f.close(io);
             child.stdin = null;
         }
         child.kill(io);
+        if (wth) |th| th.join();
     }
     if (child.stdin) |*in_f| {
         in_f.close(io);
@@ -2148,7 +2135,6 @@ fn probeListModelsJsonAlloc(
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     const limit: usize = 2 << 20;
-    const budget_ms: i64 = @max(timeout_ms, 2500);
     const deadline_ms: i64 = std.Io.Clock.awake.now(io).toMilliseconds() + budget_ms;
     if (child.stdout) |out_f| {
         var buf: [8192]u8 = undefined;
@@ -2304,7 +2290,7 @@ fn probeRuntimeAlloc(
         .env = child_env,
         .settings = settings,
         .data_dir = data_dir,
-        .timeout_ms = @min(@max(timeout_ms, 3000), 6000),
+        .timeout_ms = @min(@max(timeout_ms, 3000), 25_000),
     };
 
     const want_models = probe_auth_cli and (std.mem.eql(u8, spec.id, "agy") or
@@ -2598,6 +2584,21 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
                 try rb.fieldRaw(a, &f, spec.id, raw);
                 continue;
             }
+        }
+        // If a previously verified executable at the exact same path suffered only a
+        // transient `--version` timeout, keep the cached entry rather than falsely marking
+        // an installed CLI as "not installed" and purging it from probe_cache.json.
+        if (!jobs[i].result.available and jobs[i].result.timed_out and jobs[i].result.path.len > 0) {
+            if (prev_entry) |entry| if (entry == .object) {
+                const prev_avail = if (entry.object.get("Available")) |v| (v == .bool and v.bool) else false;
+                const prev_path = jsonStrField(entry.object, "Path");
+                if (prev_avail and prev_path.len > 0 and eqlPath(prev_path, jobs[i].result.path)) {
+                    const raw = try std.json.Stringify.valueAlloc(a, entry, .{});
+                    defer a.free(raw);
+                    try rb.fieldRaw(a, &f, spec.id, raw);
+                    continue;
+                }
+            };
         }
         const info = try infoJsonAlloc(a, spec, &jobs[i].result, prev_entry);
         defer a.free(info);
@@ -3041,4 +3042,65 @@ test "mergeVerifiedRuntimeJsonAlloc immediately marks installed runtime availabl
     try testing.expectEqualStrings("C:\\npm\\opencode2.cmd", oc.get("Path").?.string);
     try testing.expectEqualStrings("opencode v2.5.1", oc.get("Version").?.string);
     try testing.expect(!oc.get("UpdateAvailable").?.bool);
+}
+
+test "sharedProcIo prevents concurrent child spawns from leaking stdio pipe handles and causing --version timeouts" {
+    if (!is_windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = workspace.sharedProcIo();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const fast_bat = try std.fs.path.join(a, &.{ root, "fast.cmd" });
+    defer a.free(fast_bat);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fast.cmd", .data = "@echo 1.2.3\r\n" });
+
+    var env = try Env.initProcess(a);
+    defer env.deinit();
+
+    // Launch a long-lived sibling child through sharedProcIo concurrently with 6 fast
+    // verifyExecutableAlloc calls; with unified process_spawn_mutex, none of the fast
+    // --version pipes can be inherited by the sleeper, so all 6 complete well under 1.5s.
+    const SleepJob = struct {
+        io: std.Io,
+        started: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            var child = std.process.spawn(self.io, .{
+                .argv = &.{ "cmd.exe", "/d", "/c", "ping -n 4 127.0.0.1 >nul" },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+                .create_no_window = true,
+            }) catch return;
+            self.started.store(true, .release);
+            _ = child.wait(self.io) catch {};
+        }
+    };
+    const FastJob = struct {
+        a: Allocator,
+        path: []const u8,
+        env: *const std.process.Environ.Map,
+        ok: bool = false,
+        fn run(self: *@This()) void {
+            var r = verifyExecutableAlloc(self.a, self.path, 1500, self.env) catch return;
+            defer r.deinit(self.a);
+            self.ok = r.available and std.mem.eql(u8, r.version, "1.2.3");
+        }
+    };
+
+    var sleepers: [2]SleepJob = .{ .{ .io = io }, .{ .io = io } };
+    var sleep_ths: [2]std.Thread = undefined;
+    for (&sleepers, 0..) |*sj, i| sleep_ths[i] = try std.Thread.spawn(.{}, SleepJob.run, .{sj});
+    defer for (sleep_ths) |th| th.join();
+
+    var fasts: [6]FastJob = undefined;
+    var fast_ths: [6]std.Thread = undefined;
+    for (&fasts, 0..) |*fj, i| {
+        fj.* = .{ .a = a, .path = fast_bat, .env = &env.map };
+        fast_ths[i] = try std.Thread.spawn(.{}, FastJob.run, .{fj});
+    }
+    for (fast_ths) |th| th.join();
+    for (fasts) |fj| try testing.expect(fj.ok);
 }

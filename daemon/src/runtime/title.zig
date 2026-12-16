@@ -576,9 +576,7 @@ pub fn runEphemeralTurnAlloc(
 }
 
 fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8, prompt: []const u8, collector: *TitleCollector) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var env = try executor.buildChildEnv(a);
     defer env.deinit();
@@ -802,9 +800,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
 }
 
 fn runClaudeTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8, prompt: []const u8, collector: *TitleCollector) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var env = try executor.buildChildEnv(a);
     defer env.deinit();
@@ -888,9 +884,7 @@ fn runClaudeTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const
 }
 
 fn runPiTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8, prompt: []const u8, collector: *TitleCollector) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var env = try executor.buildChildEnv(a);
     defer env.deinit();
@@ -964,9 +958,7 @@ fn runPiTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8,
 }
 
 fn runAgyTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8, prompt: []const u8, collector: *TitleCollector) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var env = try executor.buildChildEnv(a);
     defer env.deinit();

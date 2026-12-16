@@ -13,11 +13,7 @@ pub const Error = error{ DriverTimeout, DriverClosed, DriverProtocol };
 /// with a JSON-RPC error, `{"isError":true,"error":<error>}`.
 pub fn callToolAlloc(a: Allocator, bin: []const u8, name: []const u8, args_json: []const u8, timeout_ms: i64) ![]u8 {
     // Spawning needs an Io with an allocator and the environment (PATH, HOME).
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
-        .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    } });
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
     var child = try std.process.spawn(io, .{
         .argv = &.{ bin, "mcp" },
         .stdin = .pipe,
