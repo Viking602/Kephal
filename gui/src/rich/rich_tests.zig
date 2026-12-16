@@ -361,24 +361,28 @@ test "Kephal v6 small ribbon, creation star, large radial glow and contain fit" 
     try t.expectEqual(svg.Color{ 25, 19, 49, 52 }, glow);
     try t.expect(glow[3] > 0 and glow[3] < 128);
 }
-test "Kephal notification icon uses transparent mid-luminance mark to prevent Windows 11 Light Mode inversion" {
-    const cases = [_]mark.Rgb{
-        .{ 0x22, 0x9D, 0x7D }, // Spring Missive emerald
-        .{ 0x7C, 0x5C, 0xF0 }, // Violet
-        .{ 0x18, 0x18, 0x1B }, // Monochrome near-black -> falls back to brand emerald
-        .{ 0xF4, 0xF4, 0xF5 }, // Monochrome near-white -> falls back to brand emerald
+test "Kephal notification icon adapts across all chromatic and Graphite themes without triggering Windows 11 inversion" {
+    const cases = [_]struct { accent: mark.Rgb, expect_neutral: bool }{
+        .{ .accent = .{ 0x25, 0xA9, 0x99 }, .expect_neutral = false }, // FireFly (spring-missive)
+        .{ .accent = .{ 0x7C, 0x3A, 0xED }, .expect_neutral = false }, // Nebula Glass
+        .{ .accent = .{ 0x23, 0x26, 0x2D }, .expect_neutral = true }, // Graphite light
+        .{ .accent = .{ 0xE6, 0xE9, 0xEF }, .expect_neutral = true }, // Graphite dark
+        .{ .accent = .{ 0x9A, 0x2E, 0x4B }, .expect_neutral = false }, // Velvet Eclipse
+        .{ .accent = .{ 0x6E, 0x60, 0xAE }, .expect_neutral = false }, // Glacier Violet
+        .{ .accent = .{ 0xB8, 0x3E, 0x91 }, .expect_neutral = false }, // Wonder Horizon
+        .{ .accent = .{ 0x2B, 0x8B, 0x84 }, .expect_neutral = false }, // Aurora Slate
     };
-    for (cases) |accent| {
-        const rgba = try mark.rasterizeNotificationIcon(t.allocator, 64, accent);
+    for (cases) |c| {
+        const rgba = try mark.rasterizeNotificationIcon(t.allocator, 64, c.accent);
         defer t.allocator.free(rgba);
         // Corners must be fully transparent (no white squircle box).
         try t.expectEqual(@as(u8, 0), pixel(rgba, 64, 0, 0)[3]);
         try t.expectEqual(@as(u8, 0), pixel(rgba, 64, 63, 0)[3]);
         try t.expectEqual(@as(u8, 0), pixel(rgba, 64, 0, 63)[3]);
         try t.expectEqual(@as(u8, 0), pixel(rgba, 64, 63, 63)[3]);
-        // Center star must be opaque and mid-luminance (neither white-out nor black-out).
         var opaque_count: usize = 0;
         var lum_sum: f64 = 0;
+        var chroma_sum: f64 = 0;
         for (0..64 * 64) |idx| {
             const p = rgba[idx * 4 ..][0..4];
             if (p[3] < 200) continue;
@@ -387,10 +391,17 @@ test "Kephal notification icon uses transparent mid-luminance mark to prevent Wi
             const g = @as(f64, @floatFromInt(p[1])) / @as(f64, @floatFromInt(p[3]));
             const b = @as(f64, @floatFromInt(p[2])) / @as(f64, @floatFromInt(p[3]));
             lum_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            chroma_sum += @max(r, @max(g, b)) - @min(r, @min(g, b));
         }
         try t.expect(opaque_count > 300);
         const avg_lum = lum_sum / @as(f64, @floatFromInt(opaque_count));
-        try t.expect(avg_lum > 0.20 and avg_lum < 0.70);
+        const avg_chroma = chroma_sum / @as(f64, @floatFromInt(opaque_count));
+        try t.expect(avg_lum > 0.16 and avg_lum < 0.70);
+        if (c.expect_neutral) {
+            try t.expect(avg_chroma < 0.15);
+        } else {
+            try t.expect(avg_chroma > 0.15);
+        }
     }
 }
 test "links, attachments and tree rows resolve the same Kubai symbol from the filename" {

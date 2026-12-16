@@ -262,18 +262,17 @@ pub fn rasterizeNotificationIcon(
     size: u16,
     accent_rgb: Rgb,
 ) ![]u8 {
-    const default_brand = Rgb{ 0x22, 0x9D, 0x7D };
     const raw = Lch.from(accent_rgb);
-    const base = if (raw.c < 0.045) Lch.from(default_brand) else raw;
-    const l_mid = std.math.clamp(base.l, 0.54, 0.63);
-    const c_mid = std.math.clamp(base.c, 0.09, 0.19);
-    const h = base.h;
-    const dh: f64 = -14.0 * std.math.pi / 180.0;
+    const neutral = raw.c < 0.04;
+    const l_mid = if (neutral) @as(f64, 0.54) else std.math.clamp(raw.l, 0.54, 0.63);
+    const c_mid = if (neutral) @max(raw.c, 0.020) else std.math.clamp(raw.c, 0.09, 0.19);
+    const h = if (neutral and raw.c < 0.002) @as(f64, 260.0 * std.math.pi / 180.0) else raw.h;
+    const dh: f64 = if (neutral) 0 else -14.0 * std.math.pi / 180.0;
 
     const a3 = rgbFrom(l_mid - 0.08, c_mid * 0.96, h + dh);
     const a2 = rgbFrom(l_mid, c_mid, h);
     const a1 = rgbFrom(@min(l_mid + 0.08, 0.72), c_mid * 0.90, h - dh);
-    const star = rgbFrom(@max(l_mid - 0.15, 0.40), c_mid * 0.92, h + dh * 0.5);
+    const star = rgbFrom(@max(l_mid - 0.15, 0.38), c_mid * 0.92, h + dh * 0.5);
 
     const markup = try std.fmt.allocPrint(
         a,
