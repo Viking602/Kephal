@@ -1607,6 +1607,8 @@ const AnthropicToResponsesSse = struct {
             if (std.mem.eql(u8, dtype, "text_delta") or dv.object.get("text") != null) {
                 if (dv.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
                     const blk = self.findBlock(anth_idx) orelse blk_new: {
+                        try self.flushPendingClose(out, false);
+                        self.last_started_is_tracked = true;
                         const out_idx = self.blocks.items.len;
                         try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .text });
                         break :blk_new &self.blocks.items[out_idx];
@@ -1669,10 +1671,12 @@ const AnthropicToResponsesSse = struct {
         }
 
         if (std.mem.eql(u8, typ, "message_delta")) {
+            var saw_stop_reason = false;
             if (parsed.value.object.get("delta")) |dv| if (dv == .object) {
                 if (dv.object.get("stop_reason")) |sr| if (sr == .string and sr.string.len > 0) {
                     self.stop_reason.clearRetainingCapacity();
                     try self.stop_reason.appendSlice(self.a, sr.string);
+                    saw_stop_reason = true;
                 };
             };
             if (parsed.value.object.get("usage")) |uv| if (uv == .object) {
@@ -1680,7 +1684,9 @@ const AnthropicToResponsesSse = struct {
                     self.output_tokens = v.integer;
                 };
             };
-            try self.flushPendingClose(out, self.incompleteReason() != null and self.last_started_is_tracked);
+            if (saw_stop_reason) {
+                try self.flushPendingClose(out, self.incompleteReason() != null and self.last_started_is_tracked);
+            }
             return;
         }
 
@@ -4321,6 +4327,22 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
     }) |ln| try a2r_think_trunc.feedLine(ln, &a2r_think_out);
     try std.testing.expect(std.mem.indexOf(u8, a2r_think_out.items, "\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"completed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, a2r_think_out.items, "event: response.incomplete") != null);
+
+    // 8. Usage-only message_delta must NOT prematurely close a pending block before a later stop_reason=max_tokens.
+    var a2r_usage_first: AnthropicToResponsesSse = .{ .a = a };
+    defer a2r_usage_first.deinit();
+    var a2r_uf_out: std.ArrayList(u8) = .empty;
+    defer a2r_uf_out.deinit(a);
+    for ([_][]const u8{
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t4\"}}",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cut\"}}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
+        "data: {\"type\":\"message_stop\"}",
+    }) |ln| try a2r_usage_first.feedLine(ln, &a2r_uf_out);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_uf_out.items, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"incomplete\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a2r_uf_out.items, "event: response.incomplete") != null);
 }
 
 test "provider policy: codexRouteAlloc and claudeRouteAlloc support all protocols and translate tools" {
