@@ -392,23 +392,34 @@ pub const Engine = struct {
         baseline_y: f32,
         anchor: CompositeAnchor,
         premul_rgba: [4]u8,
+        target_width: f32,
     ) void {
         if (bytes.len == 0 or dst_w == 0 or dst_h == 0 or premul_rgba[3] == 0) return;
         var line = e.shapeSingleLine(bytes, spec) catch return;
         defer line.deinit();
+        var spacing_step: f32 = 0;
+        var eff_width = line.width;
+        if (target_width > 0 and line.width > 0 and line.data.cells.len > 1) {
+            const ratio = target_width / line.width;
+            if (ratio >= 0.72 and ratio <= 1.38) {
+                spacing_step = (target_width - line.width) / @as(f32, @floatFromInt(line.data.cells.len - 1));
+                eff_width = target_width;
+            }
+        }
         const origin_x: f32 = switch (anchor) {
             .start => x,
-            .middle => x - line.width * 0.5,
-            .end => x - line.width,
+            .middle => x - eff_width * 0.5,
+            .end => x - eff_width,
         };
         const iw: i32 = @intCast(dst_w);
         const ih: i32 = @intCast(dst_h);
-        for (line.data.cells) |cell| {
+        for (line.data.cells, 0..) |cell, ci| {
             const g = cell.g;
             const gw = g.rect[2];
             const gh = g.rect[3];
             if (gw == 0 or gh == 0) continue;
-            const gx0: i32 = @intFromFloat(@round(origin_x + cell.x + g.bearing[0]));
+            const extra_x = spacing_step * @as(f32, @floatFromInt(ci));
+            const gx0: i32 = @intFromFloat(@round(origin_x + cell.x + extra_x + g.bearing[0]));
             const gy0: i32 = @intFromFloat(@round(baseline_y - g.bearing[1]));
             if (g.is_color) continue;
             if (e.mask.pixels.len == 0) continue;

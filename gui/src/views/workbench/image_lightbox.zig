@@ -102,17 +102,18 @@ fn compositeSvgTexts(c: *b.C, pixels: []u8, w: u32, h: u32, runs: []const b.rich
         };
         c.text.compositeIntoRgba(pixels, w, h, run.text, .{
             .px = run.px,
-            .weight = if (run.bold) .bold else .medium,
-        }, run.x, run.y, anchor, run.color);
+            .weight = if (run.bold) .bold else .regular,
+        }, run.x, run.y, anchor, run.color, run.text_length);
     }
 }
 
 fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, size: ImageSize) !struct { pixels: []u8, svg_texts: []const b.rich.svg.TextRun = &.{}, width: u32, height: u32, original_width: u32, original_height: u32, is_svg: bool } {
     const header = std.mem.trimStart(u8, bytes[0..@min(256, bytes.len)], " \t\r\n");
     if (isSvgPath(path) or std.mem.startsWith(u8, header, "<svg") or (std.mem.startsWith(u8, header, "<?xml") and std.mem.indexOf(u8, header, "<svg") != null)) {
-        const px: u16 = if (size == .thumbnail) 256 else 1024;
         const natural = svgSize(bytes);
-        const factor = b.num(px) / b.num(@max(natural[0], natural[1]));
+        const max_nat = b.num(@max(natural[0], natural[1]));
+        const target_max: f32 = if (size == .thumbnail) std.math.clamp(max_nat * 3.0, 256.0, 768.0) else 1024.0;
+        const factor = target_max / max_nat;
         const width: u16 = @intFromFloat(@max(1, @round(b.num(natural[0]) * factor)));
         const height: u16 = @intFromFloat(@max(1, @round(b.num(natural[1]) * factor)));
         const rgba = try b.rich.svg.rasterizeRgba(a, bytes, width, height, .{ 255, 255, 255, 255 }, true);

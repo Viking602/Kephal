@@ -819,7 +819,8 @@ fn paintImageRow(
                 const sc = @min(@as(f32, 1), @min(area.w, 320) / ow);
                 w_dip = ow * sc;
                 h_dip = oh * sc;
-                radius = 4;
+                const url_path = img.url[0 .. std.mem.indexOfAny(u8, img.url, "?#") orelse img.url.len];
+                radius = if (std.ascii.endsWithIgnoreCase(url_path, ".svg")) 0 else 4;
             } else if (is_lockup) {
                 const sc = @min(@as(f32, 1), area.w / ow);
                 w_dip = ow * sc;
