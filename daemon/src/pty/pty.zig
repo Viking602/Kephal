@@ -1715,24 +1715,77 @@ fn buildPosixAgentCommandZ(a: Allocator, bin: []const u8, initial_prompt: []cons
     return try a.dupeSentinel(u8, buf.items, 0);
 }
 
+/// Quote an argument for a Windows `.cmd`/`.bat` shim invoked via `cmd.exe /d /v:on /c`
+/// from a delayed-expanded environment variable (`!KEPHAL_SHIM_ARG!`).
+///
+/// Inside `"..."`, `cmd.exe` keeps spaces and `& | < > ( )` literal, and because delayed
+/// expansion runs *after* `%VAR%` substitution, `%PATH%` stays literal too.
+/// Escaping embedded `"` as `""` (after doubling any preceding backslashes) keeps `cmd.exe`
+/// in quoted mode through both `cmd /c` and batch `%*` expansion while MSVC/UCRT
+/// `CommandLineToArgvW` decodes `""` back to a single literal `"`. Escaping `^` -> `^^`
+/// and `!` -> `^!` preserves literal carets and exclamation marks under `/v:on`.
+fn appendCmdDelayedQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(a, '"');
+    var backslashes: usize = 0;
+    for (s) |ch| {
+        if (ch == '\\') {
+            backslashes += 1;
+            try out.append(a, '\\');
+        } else if (ch == '"') {
+            for (0..backslashes) |_| try out.append(a, '\\');
+            backslashes = 0;
+            try out.appendSlice(a, "\"\"");
+        } else if (ch == '^') {
+            backslashes = 0;
+            try out.appendSlice(a, "^^");
+        } else if (ch == '!') {
+            backslashes = 0;
+            try out.appendSlice(a, "^!");
+        } else if (ch == '\r' or ch == '\n') {
+            backslashes = 0;
+            try out.append(a, ' ');
+        } else {
+            backslashes = 0;
+            try out.append(a, ch);
+        }
+    }
+    for (0..backslashes) |_| try out.append(a, '\\');
+    try out.append(a, '"');
+}
+
 /// On Windows, POSIX shells (Git Bash / MSYS2 / zsh / fish) cannot directly `exec` a
 /// `.cmd` or `.bat` batch shim. Prefer an extensionless sibling POSIX wrapper (standard
-/// for npm installs), otherwise launch the batch shim via `cmd.exe /c` with
-/// `MSYS_NO_PATHCONV=1` so MSYS2 does not rewrite `/c` into a drive path.
+/// for npm installs). Otherwise pass the shim path and optional prompt via environment
+/// variables into `cmd.exe /d /v:on /c '!KEPHAL_SHIM_BIN!' ['!KEPHAL_SHIM_ARG!']` with
+/// `MSYS_NO_PATHCONV=1` so neither MSYS2 nor `cmd.exe` reparses spaces, quotes, `%VAR%`,
+/// or shell metacharacters.
 fn buildWindowsPosixAgentCommandZ(a: Allocator, bin: []const u8, initial_prompt: []const u8) ![:0]u8 {
     if (!isWindowsBatchShim(bin)) return buildPosixAgentCommandZ(a, bin, initial_prompt);
     const stem_path = bin[0 .. bin.len - 4];
     if (stem_path.len > 0 and regularFileExists(stem_path)) {
         return buildPosixAgentCommandZ(a, stem_path, initial_prompt);
     }
+    var bin_val: std.ArrayList(u8) = .empty;
+    defer bin_val.deinit(a);
+    try bin_val.append(a, '"');
+    try bin_val.appendSlice(a, bin);
+    try bin_val.append(a, '"');
+
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
-    try buf.appendSlice(a, "exec env MSYS_NO_PATHCONV=1 cmd.exe /c ");
-    try appendShellSingleQuoted(a, &buf, bin);
+    try buf.appendSlice(a, "exec env MSYS_NO_PATHCONV=1 KEPHAL_SHIM_BIN=");
+    try appendShellSingleQuoted(a, &buf, bin_val.items);
+
     const trimmed = std.mem.trim(u8, initial_prompt, " \t\r\n");
     if (trimmed.len > 0) {
-        try buf.append(a, ' ');
-        try appendShellSingleQuoted(a, &buf, trimmed);
+        var arg_val: std.ArrayList(u8) = .empty;
+        defer arg_val.deinit(a);
+        try appendCmdDelayedQuoted(a, &arg_val, trimmed);
+        try buf.appendSlice(a, " KEPHAL_SHIM_ARG=");
+        try appendShellSingleQuoted(a, &buf, arg_val.items);
+        try buf.appendSlice(a, " cmd.exe /d /v:on /c '!KEPHAL_SHIM_BIN!' '!KEPHAL_SHIM_ARG!'");
+    } else {
+        try buf.appendSlice(a, " cmd.exe /d /v:on /c '!KEPHAL_SHIM_BIN!'");
     }
     return try a.dupeSentinel(u8, buf.items, 0);
 }
@@ -3558,11 +3611,26 @@ test "buildWindowsCommandLineForBinAlloc uses native flags for Nushell, PowerShe
     defer a.free(bash_cmd);
     try std.testing.expectEqualStrings("C:\\Git\\bin\\bash.exe -lc \"exec claude 'check'\"", bash_cmd);
 
-    // POSIX shells cannot directly exec `.cmd`/`.bat` shims; fall back to `cmd.exe /c` (with MSYS_NO_PATHCONV=1)
-    // unless an extensionless POSIX sibling wrapper exists beside the `.cmd` shim.
-    const bash_shim = try buildWindowsCommandLineForBinAlloc(a, "C:\\Git\\bin\\bash.exe", "C:\\NonExistent\\opencode.cmd", "hi", "");
-    defer a.free(bash_shim);
-    try std.testing.expectEqualStrings("C:\\Git\\bin\\bash.exe -lc \"exec env MSYS_NO_PATHCONV=1 cmd.exe /c 'C:\\NonExistent\\opencode.cmd' 'hi'\"", bash_shim);
+    // POSIX shells cannot directly exec `.cmd`/`.bat` shims; when no extensionless POSIX
+    // sibling exists, pass the shim path and prompt via delayed-expanded env vars into
+    // `cmd.exe /d /v:on /c` so spaces, quotes, pipes, `%VAR%`, and `!` are never reparsed.
+    const bash_shim_no_prompt = try buildWindowsPosixAgentCommandZ(a, "C:\\Program Files & (1)\\my agent.cmd", "");
+    defer a.free(bash_shim_no_prompt);
+    try std.testing.expectEqualStrings(
+        "exec env MSYS_NO_PATHCONV=1 KEPHAL_SHIM_BIN='\"C:\\Program Files & (1)\\my agent.cmd\"' cmd.exe /d /v:on /c '!KEPHAL_SHIM_BIN!'",
+        bash_shim_no_prompt,
+    );
+
+    const bash_shim_prompt = try buildWindowsPosixAgentCommandZ(
+        a,
+        "C:\\NonExistent\\opencode.cmd",
+        "say \"hi | bye & ok\" %PATH% ^ !x! \\\"q\\\" end\\",
+    );
+    defer a.free(bash_shim_prompt);
+    try std.testing.expectEqualStrings(
+        "exec env MSYS_NO_PATHCONV=1 KEPHAL_SHIM_BIN='\"C:\\NonExistent\\opencode.cmd\"' KEPHAL_SHIM_ARG='\"say \"\"hi | bye & ok\"\" %PATH% ^^ ^!x^! \\\\\"\"q\\\\\"\" end\\\\\"' cmd.exe /d /v:on /c '!KEPHAL_SHIM_BIN!' '!KEPHAL_SHIM_ARG!'",
+        bash_shim_prompt,
+    );
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

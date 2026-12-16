@@ -1752,18 +1752,25 @@ pub fn diffTurnAttributionAlloc(a: Allocator, before_status: []const u8, after_s
 
 // ── Path-Jailed File I/O with SHA-256 Optimistic Locking ─────────────────────
 
-fn isUnsafePathSegment(seg: []const u8) bool {
+fn isUnsafePathSegmentForOs(seg: []const u8, comptime os_tag: std.Target.Os.Tag) bool {
     if (seg.len == 0) return false;
-    if (std.mem.indexOfAny(u8, seg, "\x00:") != null) return true;
+    if (std.mem.indexOfScalar(u8, seg, 0) != null) return true;
+    // On Windows, ':' introduces drive prefixes (e.g. C:\...) or NTFS Alternate Data
+    // Streams (e.g. file.txt:stream). On macOS/Linux, ':' is an ordinary filename char.
+    if (os_tag == .windows and std.mem.indexOfScalar(u8, seg, ':') != null) return true;
     // Windows strips trailing spaces and dots from each path component before opening it
     // (turning ".. " into ".." and ".git." into ".git"). Reject any non-canonical segment
     // that reduces to empty / "." / ".." universally, and any trailing space/dot on Windows.
     if (!std.mem.eql(u8, seg, ".") and !std.mem.eql(u8, seg, "..")) {
         const trimmed = std.mem.trimEnd(u8, seg, " .");
         if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "..")) return true;
-        if (@import("builtin").os.tag == .windows and (seg[seg.len - 1] == ' ' or seg[seg.len - 1] == '.')) return true;
+        if (os_tag == .windows and (seg[seg.len - 1] == ' ' or seg[seg.len - 1] == '.')) return true;
     }
     return false;
+}
+
+fn isUnsafePathSegment(seg: []const u8) bool {
+    return isUnsafePathSegmentForOs(seg, @import("builtin").os.tag);
 }
 
 fn pathStartsWithBoundary(path: []const u8, root: []const u8) bool {
@@ -1954,6 +1961,12 @@ test "workspace path jail, SHA-256 optimistic lock, delete safety, and turn attr
     try std.testing.expectError(error.PathEscapesRoot, resolveJailedPath(a, "/tmp/proj", "../../etc/passwd"));
     try std.testing.expectError(error.PathEscapesRoot, resolveJailedPath(a, "/tmp/proj", ".. /outside.txt"));
     try std.testing.expectError(error.PathEscapesRoot, resolveJailedPath(a, "/tmp/proj", "sub/.. /outside.txt"));
+    // Colon is a normal filename character on POSIX, but blocked on Windows (drive/ADS).
+    try std.testing.expect(!isUnsafePathSegmentForOs("2026-12-16T12:00:00.log", .linux));
+    try std.testing.expect(!isUnsafePathSegmentForOs("foo:bar.txt", .macos));
+    try std.testing.expect(isUnsafePathSegmentForOs("foo:bar.txt", .windows));
+    try std.testing.expect(isUnsafePathSegmentForOs("C:escape.txt", .windows));
+    try std.testing.expect(isUnsafePathSegmentForOs("bad\x00name", .linux));
     const safe = try resolveJailedPath(a, "/tmp/proj", "src/main.zig");
     defer a.free(safe);
     const expected = try std.fs.path.resolveAlloc(a, &.{ "/tmp/proj", "src", "main.zig" });
