@@ -1,8 +1,4 @@
-//! Subagent data parsing and ChatGPT-style right-hand Side Chat panel.
-//! Renders the selected subagent using the exact same main-chat conversation
-//! primitives (user bubbles, turn headers, thinking/reasoning blocks, live tool
-//! rows with inline diff/read/shell inspection, Markdown prose, and follow-up
-//! messaging for live child threads).
+//! The subagent directory and the selected child's conversation.
 const std = @import("std");
 const b = @import("mod.zig");
 const t = @import("tool_classify.zig");
@@ -20,6 +16,7 @@ pub const ChildStep = struct {
 
 pub const SubagentData = struct {
     runtime: []const u8,
+    name: []const u8 = "",
     role: []const u8,
     model: []const u8,
     effort: []const u8,
@@ -35,9 +32,10 @@ pub const SubagentData = struct {
 };
 
 fn runtimeFrom(e: b.p.Entry, model: []const u8) []const u8 {
+    const operation = b.p.agent_events.operation(e.Title, e.Text);
     if (b.contains(model, "claude") or b.contains(model, "sonnet") or b.contains(model, "opus") or b.contains(model, "haiku")) return "claude";
-    if (b.contains(model, "gpt") or b.contains(model, "codex") or b.contains(e.Title, "collab:") or b.contains(e.Title, "spawn_agent")) return "codex";
-    if (b.contains(e.Title, "invoke_subagent")) return "agy";
+    if (b.contains(model, "gpt") or b.contains(model, "codex") or std.ascii.startsWithIgnoreCase(operation, "collab:") or t.nameIs(operation, "spawn_agent")) return "codex";
+    if (t.nameIs(operation, "invoke_subagent")) return "agy";
     if (b.contains(model, "gemini")) return "gemini";
     if (t.oneOf(e.Title, &.{ "agent", "task" })) return "claude";
     if (t.oneOf(e.Title, &.{ "codex", "agy", "dim", "pi", "opencode", "claude", "research" })) return e.Title;
@@ -123,13 +121,42 @@ fn childRecord(a: A, value: V) !V {
     return t.field(value, &.{"subagent"});
 }
 
+fn usableName(raw: []const u8) []const u8 {
+    const name = t.firstLine(raw);
+    if (t.oneOf(name, &.{ "agent", "task", "spawn_agent", "subagent", "invoke_subagent", "delegate_task", "call_mcp_tool", "子智能体" })) return "";
+    // When no explicit title was supplied Kephal prefixes the first line of
+    // the assignment. Keep the useful part visible in a narrow dock.
+    for ([_][]const u8{ "Subagent: ", "子智能体：" }) |prefix|
+        if (std.ascii.startsWithIgnoreCase(name, prefix)) return t.firstLine(name[prefix.len..]);
+    return name;
+}
+
+fn personalName(value: V) []const u8 {
+    return usableName(t.string(value, &.{ "agentNickname", "nickname", "agentName", "subagentName", "displayName", "workerName" }));
+}
+
+fn receiverInfo(root: V, id: []const u8) V {
+    const receivers = t.field(root, &.{ "receiverAgents", "receivers" });
+    if (receivers == .array) {
+        if (id.len == 0 and receivers.array.items.len == 1) return receivers.array.items[0];
+        for (receivers.array.items) |receiver| {
+            if (id.len > 0 and b.same(id, t.string(receiver, &.{ "threadId", "id" }))) return receiver;
+        }
+        return .null;
+    }
+    return t.field(root, &.{ "receiverAgent", "receiver", "agentInfo" });
+}
+
 /// The result borrows the entry and its parsing arena. live describes the enclosing run.
 pub fn parseSubagent(a: A, e: b.p.Entry, live: bool) !SubagentData {
     return parseAgent(a, e, live, true);
 }
 
 pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !SubagentData {
-    const doc = try t.payload(a, e.Text);
+    const doc = try t.payload(a, if (e.Text.len == 0 and std.mem.indexOf(u8, e.Title, " {") != null)
+        e.Title[std.mem.indexOf(u8, e.Title, " {").? + 1 ..]
+    else
+        e.Text);
     const args = doc.args;
     const target = t.field(args, &.{"target"});
     const raw_result = b.fallback(e.OutputTail, b.fallback(doc.trailing, e.OutputHead));
@@ -144,7 +171,20 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
     const effort = b.fallback(t.string(args, &.{ "effort", "reasoningEffort" }), b.fallback(t.string(t.field(target, &.{"options"}), &.{"effort"}), mention.effort));
     const prompt_fields: []const []const u8 = &.{ "prompt", "task", "brief", "message", "request" };
     const prompt = b.fallback(t.string(args, prompt_fields), b.fallback(t.string(doc.root, prompt_fields), if (doc.root == .null and b.same(e.Kind, "subagent")) e.Text else ""));
-    const role = b.fallback(t.string(args, &.{ "role", "title", "nickname", "description", "task_name", "name", "agentRole", "agent_type", "TypeName", "subagent_type" }), t.shortPath(t.string(args, &.{"agentPath"})));
+    const recipient = receiverInfo(doc.root, "");
+    // The receiver's nickname is distinct from the tool name, task or role.
+    // In particular, a wrapper's "name" can be "delegate_task".
+    const name = for ([_]V{ recipient, child, raw_root, args, doc.root, target }) |record| {
+        const nick = personalName(record);
+        if (nick.len > 0) break nick;
+    } else for ([_]V{ recipient, child, args, raw_root }) |record| {
+        const nick = usableName(t.string(record, &.{"name"}));
+        if (nick.len > 0) break nick;
+    } else "";
+    const role = b.fallback(t.string(args, &.{ "task_name", "title" }), b.fallback(
+        t.shortPath(t.string(args, &.{"agentPath"})),
+        t.string(args, &.{ "role", "description", "agentRole", "agent_type", "TypeName", "subagent_type" }),
+    ));
     var steps: std.ArrayList(ChildStep) = .empty;
     const step_fields: []const []const u8 = &.{ "_steps", "childSteps", "recent_steps", "steps" };
     var list = t.field(args, step_fields);
@@ -158,7 +198,7 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
     var summary = output(child, 0);
     if (summary.len == 0) summary = output(t.field(args, &.{ "final_summary", "summary", "output", "result", "response" }), 0);
     if (summary.len == 0) summary = output(t.field(doc.root, &.{ "result", "output", "error", "contentItems" }), 0);
-    if (summary.len == 0 and child == .null) summary = try t.outputText(a, raw_result);
+    if (summary.len == 0 and child == .null) summary = if (raw_root == .null) try t.outputText(a, raw_result) else output(raw_root, 0);
     if (summary.len == 0 and doc.root == .null and !b.same(e.Kind, "subagent")) summary = e.Text;
     const states = t.field(doc.root, &.{"agentsStates"});
     const receivers = t.field(doc.root, &.{"receiverThreadIds"});
@@ -167,14 +207,15 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
     else if (states == .object and states.object.count() == 1)
         states.object.keys()[0]
     else
-        "";
+        t.string(recipient, &.{ "threadId", "id" });
     const child_state = t.string(child, &.{ "state", "status" });
     const state = b.fallback(child_state, b.fallback(e.Status, t.string(args, &.{ "status", "state" })));
     const actual_model = b.fallback(t.string(child, &.{"model"}), b.fallback(model, t.string(doc.root, &.{"model"})));
-    const named = b.fallback(role, t.string(child, &.{ "role", "title", "nickname", "agentNickname" }));
+    const named = b.fallback(role, b.fallback(t.string(recipient, &.{ "agentRole", "role" }), t.string(child, &.{ "agentRole", "role", "title" })));
     const native_spawn = std.ascii.startsWithIgnoreCase(e.Title, "collab:");
     return .{
         .runtime = b.fallback(t.string(child, &.{ "agent", "runtime" }), b.fallback(runtime, runtimeFrom(e, actual_model))),
+        .name = name,
         .role = b.fallback(named, if (t.nameIs(e.Kind, "subagent") and !t.nameIs(e.Title, "subagent")) e.Title else t.preview(prompt)),
         .model = actual_model,
         .effort = b.fallback(t.string(child, &.{"effort"}), b.fallback(effort, t.string(doc.root, &.{"reasoningEffort"}))),
@@ -229,8 +270,9 @@ pub const Reports = struct {
         }
         var sig: u64 = 0;
         for (entries[start..], start..) |row, i| {
-            if (!b.same(row.Kind, "tool")) continue;
-            if (std.ascii.endsWithIgnoreCase(row.Title, "subagent_status") or std.ascii.endsWithIgnoreCase(row.Title, "subagent_wait")) {
+            const event = row.agentEvent();
+            if (event != .wait and event != .status) continue;
+            if (event == .status or t.nameIs(b.p.agent_events.operation(row.Title, row.Text), "subagent_wait")) {
                 for (try records(temp, row)) |child| {
                     const id = t.string(child, &.{"threadId"});
                     if (id.len > 0) try self.sources.put(a, key(row.RunID, id), i);
@@ -238,7 +280,6 @@ pub const Reports = struct {
                 sig = b.keyId(b.keyId(b.keyId(sig, row.Text), row.OutputHead), row.OutputTail);
                 continue;
             }
-            if (!isAgentWait(row.Title)) continue;
             const states = t.field((try t.payload(temp, row.Text)).root, &.{"agentsStates"});
             if (states != .object) continue;
             sig = b.keyId(sig, row.Text);
@@ -254,7 +295,8 @@ pub const Reports = struct {
         if (data.thread_id.len == 0 or data.status == .failed) return;
         const index = self.sources.get(key(run, data.thread_id)) orelse return;
         if (index >= entries.len) return;
-        const states = t.field((try t.payload(a, entries[index].Text)).root, &.{"agentsStates"});
+        const root = (try t.payload(a, entries[index].Text)).root;
+        const states = t.field(root, &.{"agentsStates"});
         const state = if (states == .object) states.object.get(data.thread_id) orelse return else blk: {
             for (try records(a, entries[index])) |record| {
                 if (b.same(t.string(record, &.{"threadId"}), data.thread_id)) break :blk record;
@@ -262,6 +304,8 @@ pub const Reports = struct {
             return;
         };
         data.status = statusOf(t.string(state, &.{ "status", "state" }), live);
+        const recipient = receiverInfo(root, data.thread_id);
+        data.name = b.fallback(personalName(state), b.fallback(personalName(recipient), data.name));
         data.summary = b.fallback(output(state, 0), data.summary);
         data.ended_at = b.fallback(t.string(state, &.{ "endedAt", "finishedAt" }), data.ended_at);
     }
@@ -270,6 +314,13 @@ pub const Reports = struct {
 pub fn conversation(f: *b.Frame, a: A, e: b.p.Entry, live: bool, detailed: bool) !SubagentData {
     var data = try parseAgent(a, e, live, detailed);
     try f.s.timeline.agent_reports.resolve(a, f.store.timeline, e.RunID, live, &data);
+    if (childThread(f, data.thread_id)) |th| {
+        data.name = b.fallback(data.name, usableName(th.Title));
+        data.runtime = b.fallback(th.Runtime, data.runtime);
+        data.model = b.fallback(data.model, th.Model);
+        data.effort = b.fallback(data.effort, th.Effort);
+        if (activeChildRun(f, th.ID) != null) data.status = .running;
+    }
     return data;
 }
 
@@ -293,7 +344,8 @@ fn workerData(f: *const b.Frame, task: b.p.Task) SubagentData {
     const worker = childThread(f, task.WorkerThreadID);
     var data = SubagentData{
         .runtime = if (worker) |th| th.Runtime else "",
-        .role = b.fallback(task.Title, if (worker) |th| th.Title else f.s.tr("Subagent", "子智能体")),
+        .name = if (worker) |th| usableName(th.Title) else "",
+        .role = task.Title,
         .model = if (worker) |th| th.Model else "",
         .effort = if (worker) |th| th.Effort else "",
         .status = if (activeTask(task)) .running else statusOf(task.State, t.oneOf(task.State, &.{ "queued", "ready", "blocked", "waiting", "pending", "human_wait" })),
@@ -344,24 +396,25 @@ pub fn paintSubagentAvatar(f: *b.Frame, slot: b.R, runtime: []const u8, moving: 
     const c = f.c;
     if (slot.intersect(c.layer.clip).isEmpty()) return;
     const center = b.live_shimmer.centered;
-    try c.box(center(slot, 14), 7, c.palette.panel_opaque);
-    try paintBrand(c, runtime, center(slot, 9.5));
+    const outer: f32 = if (slot.w >= 28) @min(16, slot.w / 2) else 8.7;
+    const radius = outer - 0.8;
+    try c.box(center(slot, 2 * radius), radius, c.palette.panel_opaque);
+    try paintBrand(c, runtime, center(slot, outer * 1.1));
     const ink = c.palette.run_accent;
-    try c.border(center(slot, 15.8), 7.9, @splat(0), b.ui.theme.withAlpha(ink, 0.20), 1.4);
-    const turn: f32 = if (moving and !c.paused() and !c.instant_transition) blk: {
-        if (!c.paused()) c.animateAmbient();
+    try c.border(center(slot, radius * 2), radius, @splat(0), b.ui.theme.withAlpha(ink, 0.20), 1.4);
+    const turn: f32 = if (moving and !c.paused() and !c.scheduler.reduce_motion and !c.instant_transition) blk: {
+        c.animateAmbient();
         break :blk @floatCast(@mod(c.workbench_time, 0.9) / 0.9);
     } else 0;
     const cx = slot.x + slot.w / 2;
     const cy = slot.y + slot.h / 2;
     const angle = turn * 2 * std.math.pi;
-    const outer: f32 = 8.7;
     try c.scene.conicBorder(c.pixels(center(slot, outer * 2)), outer * c.scale, 1.6 * c.scale, angle, &.{
         .{ .at = 0, .color = ink },           .{ .at = 0.275, .color = ink },
         .{ .at = 0.275, .color = @splat(0) }, .{ .at = 1, .color = @splat(0) },
     });
     for ([_]f32{ angle, angle + 0.55 * std.math.pi }) |a| {
-        try c.box(rect(cx + 7.9 * @sin(a) - 0.8, cy - 7.9 * @cos(a) - 0.8, 1.6, 1.6), 0.8, ink);
+        try c.box(rect(cx + radius * @sin(a) - 0.8, cy - radius * @cos(a) - 0.8, 1.6, 1.6), 0.8, ink);
     }
 }
 
@@ -372,32 +425,40 @@ pub const Identity = struct {
     status: Status,
 };
 
-pub fn identity(a: A, data: SubagentData) !Identity {
+pub fn identity(a: A, data: SubagentData, s: *const b.WorkbenchState) !Identity {
+    const effort = if (data.effort.len != 0) @import("model_catalog.zig").effortLabel(s, data.effort) else "";
     return .{
         .runtime = data.runtime,
-        .title = data.role,
+        .title = b.fallback(data.name, data.role),
         .model = if (data.model.len > 0 and data.effort.len > 0)
-            try std.fmt.allocPrint(a, "{s} · {s}", .{ data.model, data.effort })
+            try std.fmt.allocPrint(a, "{s} · {s}", .{ data.model, effort })
         else
-            b.fallback(data.model, data.effort),
+            b.fallback(data.model, effort),
         .status = data.status,
     };
 }
 
 pub const DrawerState = struct {
     open: bool = false,
+    /// Zero means the directory, including when only one child exists.
     selected_key: u64 = 0,
+    highlighted_key: u64 = 0,
+    reveal_row: bool = false,
+    list_scroll_y: f32 = 0,
+    list_drag_offset: f32 = 0,
     preferred_run_hash: u64 = 0,
     width: f32 = 432,
     scroll_y: f32 = 0,
     content_h: f32 = 0,
     following_bottom: bool = true,
     last_selected_key: u64 = 0,
-    last_content_h: f32 = 0,
-    tab_scroll_x: f32 = 0,
     slide_serial: ?u64 = null,
     slide: f32 = 0,
     followup_input: Editor,
+    draft_thread: u64 = 0,
+    drafts: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
+    stats_generation: ?u64 = null,
+    cached_stats: Stats = .{},
     /// Live child-thread timeline loaded by Desktop (`history` RPC) when viewing a real child thread.
     child_thread_id: []const u8 = "",
     child_entries: []const b.p.Entry = &.{},
@@ -422,7 +483,7 @@ pub const DrawerState = struct {
     }
 
     pub fn deinit(self: *DrawerState, a: A) void {
-        _ = a;
+        self.clearDrafts(a);
         self.followup_input.deinit();
         self.open = false;
         self.selected_key = 0;
@@ -431,49 +492,92 @@ pub const DrawerState = struct {
         self.wanted_child_thread_len = 0;
     }
 
-    pub fn resetForThreadSwitch(self: *DrawerState) void {
-        self.open = false;
+    fn clearDrafts(self: *DrawerState, a: A) void {
+        var it = self.drafts.valueIterator();
+        while (it.next()) |value| a.free(value.*);
+        self.drafts.deinit(a);
+        self.drafts = .empty;
+        self.draft_thread = 0;
+    }
+
+    fn bindDraft(self: *DrawerState, a: A, id: []const u8) !void {
+        const key = b.keyId(b.id("subagent.draft"), id);
+        if (key == self.draft_thread) return;
+        if (self.draft_thread != 0 and self.followup_input.text().len > 0) {
+            const text = try a.dupe(u8, self.followup_input.text());
+            errdefer a.free(text);
+            if (try self.drafts.fetchPut(a, self.draft_thread, text)) |old| a.free(old.value);
+        }
+        const text = self.drafts.get(key) orelse "";
+        try self.followup_input.setText(text);
+        self.followup_input.setSelection(text.len, text.len);
+        if (self.drafts.fetchRemove(key)) |old| a.free(old.value);
+        self.draft_thread = key;
+    }
+
+    fn showList(self: *DrawerState) void {
+        if (self.selected_key != 0) self.highlighted_key = self.selected_key;
         self.selected_key = 0;
-        self.preferred_run_hash = 0;
+        self.wanted_child_thread_len = 0;
+    }
+
+    pub fn setOpen(self: *DrawerState, open: bool) void {
+        if (!open) {
+            self.showList();
+            self.highlighted_key = 0;
+            self.preferred_run_hash = 0;
+            self.reveal_row = false;
+            self.list_scroll_y = 0;
+        }
+        self.open = open;
+    }
+
+    pub fn resetForThreadSwitch(self: *DrawerState) void {
+        self.setOpen(false);
+        self.stats_generation = null;
+        self.clearDrafts(self.followup_input.allocator);
         self.scroll_y = 0;
         self.content_h = 0;
-        self.last_content_h = 0;
         self.last_selected_key = 0;
         self.following_bottom = true;
-        self.tab_scroll_x = 0;
         self.child_thread_id = "";
         self.child_entries = &.{};
         self.wanted_child_thread_len = 0;
         self.followup_input.setText("") catch {};
+    }
+
+    // Both navigation bars and the workspace request this on animation frames.
+    // Cache only values, never slices borrowed from a replaceable snapshot.
+    pub fn stats(self: *DrawerState, store: *const b.Store) Stats {
+        if (self.stats_generation != store.generation) {
+            self.cached_stats = statsForStore(store);
+            self.stats_generation = store.generation;
+        }
+        return self.cached_stats;
     }
 };
 
 pub fn focusItem(f: *b.Frame, key: u64) void {
     const d = &f.s.subagent_drawer;
     d.open = true;
-    d.selected_key = key;
+    d.showList();
+    d.highlighted_key = key;
+    d.reveal_row = true;
     d.preferred_run_hash = 0;
-    d.following_bottom = true;
 }
 
 pub fn toggleForRun(f: *b.Frame, run_id: []const u8) void {
     const d = &f.s.subagent_drawer;
     const rh = if (run_id.len > 0) b.keyId(b.id("side.run"), run_id) else 0;
-    if (d.open and (rh == 0 or d.preferred_run_hash == rh or countForThread(f) <= 1)) {
-        d.open = false;
+    if (d.open and d.selected_key == 0 and (rh == 0 or d.preferred_run_hash == rh or countForThread(f) <= 1)) {
+        d.setOpen(false);
         return;
     }
     d.open = true;
+    d.showList();
     d.preferred_run_hash = rh;
-    d.selected_key = 0;
-    d.following_bottom = true;
-}
-
-pub const isSubagentEntry = b.p.Entry.isSubagentEntry;
-pub const isPeerMessage = b.p.Entry.isPeerMessage;
-
-pub fn isAgentWait(title: []const u8) bool {
-    return t.oneOf(title, &.{ "wait", "wait_agent", "collab:wait", "collab:waitAgent", "subagent_wait" });
+    d.highlighted_key = 0;
+    d.reveal_row = true;
 }
 
 pub fn activeTask(task: b.p.Task) bool {
@@ -481,20 +585,31 @@ pub fn activeTask(task: b.p.Task) bool {
 }
 
 pub fn taskInThread(task: b.p.Task, id: []const u8) bool {
-    return id.len != 0 and (b.same(task.SourceThreadID, id) or b.same(task.TargetThreadID, id) or b.same(task.WorkerThreadID, id));
+    return id.len != 0 and !b.same(task.WorkerThreadID, id) and (b.same(task.SourceThreadID, id) or b.same(task.TargetThreadID, id));
+}
+
+/// The same worker can arrive through the task board and a tool result.
+pub fn listedByDelegation(a: A, entries: []const b.p.Entry, worker: []const u8) bool {
+    if (worker.len == 0) return false;
+    for (entries) |e| {
+        if (std.mem.indexOf(u8, e.Text, worker) == null and std.mem.indexOf(u8, e.OutputHead, worker) == null and
+            std.mem.indexOf(u8, e.OutputTail, worker) == null and std.mem.indexOf(u8, e.Title, worker) == null) continue;
+        if (!e.isSubagentEntry()) continue;
+        const data = parseAgent(a, e, false, false) catch continue;
+        if (b.same(data.thread_id, worker)) return true;
+    }
+    return false;
 }
 
 pub fn hasRunningChild(f: *const b.Frame, run: b.p.Run, entries: []const b.p.Entry) bool {
     for (entries) |child| {
-        if (b.same(child.RunID, run.ID) and child.EndedAt.len == 0 and isSubagentEntry(child) and !isAgentControl(child) and statusOf(child.Status, true) == .running) return true;
+        if (b.same(child.RunID, run.ID) and child.EndedAt.len == 0 and child.isSubagentEntry() and statusOf(child.Status, true) == .running) return true;
     }
     for (f.snap.Tasks orelse &.{}) |task| {
         if (taskInThread(task, run.ThreadID) and activeTask(task)) return true;
     }
     return false;
 }
-
-pub const isAgentControl = b.p.Entry.isAgentControl;
 
 pub const Stats = struct {
     count: usize = 0,
@@ -504,27 +619,41 @@ pub const Stats = struct {
 pub fn statsForStore(store: *const b.Store) Stats {
     const snap: b.p.Snapshot = if (store.snapshot) |sn| sn.value else .{};
     const tid = store.active_thread;
-    var count = store.timeline_agent_count;
-    var running = false;
-    for (store.timeline) |e| {
-        if (e.EndedAt.len == 0 and isSubagentEntry(e) and !isAgentControl(e) and statusOf(e.Status, true) == .running) {
-            running = true;
-            break;
+    var result = Stats{};
+    var scratch = std.heap.ArenaAllocator.init(store.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    // The store indexes peer messages too. Those belong to the parent
+    // conversation and cannot be opened as a separate child.
+    if (store.timeline_agent_count != 0) {
+        var reports = Reports{};
+        reports.update(a, a, store.timeline, 0) catch {};
+        for (store.timeline) |e| {
+            if (!e.isSubagentEntry()) continue;
+            result.count += 1;
+            if (result.running) continue;
+            const live = for (store.active_runs) |run| {
+                if (b.same(run.ThreadID, tid) and (e.RunID.len == 0 or b.same(e.RunID, run.ID))) break true;
+            } else false;
+            var data = parseAgent(a, e, live, false) catch continue;
+            reports.resolve(a, store.timeline, e.RunID, live, &data) catch {};
+            if (data.status == .running) result.running = true;
+            if (data.thread_id.len > 0) for (store.active_runs) |run| {
+                if (b.same(data.thread_id, run.ThreadID)) result.running = true;
+            };
         }
     }
-    if (tid.len > 0) {
-        for (snap.Tasks orelse &.{}) |task| {
-            if (!taskInThread(task, tid)) continue;
-            if (task.WorkerThreadID.len > 0 and b.same(task.WorkerThreadID, tid)) continue;
-            count += 1;
-            if (activeTask(task)) running = true;
-        }
+    for (snap.Tasks orelse &.{}) |task| {
+        if (!taskInThread(task, tid)) continue;
+        if (activeTask(task)) result.running = true;
+        if (result.count != 0 and listedByDelegation(a, store.timeline, task.WorkerThreadID)) continue;
+        result.count += 1;
     }
-    return .{ .count = count, .running = running };
+    return result;
 }
 
 pub fn countForThread(f: *const b.Frame) usize {
-    return statsForStore(f.store).count;
+    return f.s.subagent_drawer.stats(f.store).count;
 }
 
 fn jumpToEntry(f: *b.Frame, entry_index: usize) void {
@@ -544,9 +673,10 @@ fn jumpToEntry(f: *b.Frame, entry_index: usize) void {
 const SideItem = struct {
     key: u64,
     data: SubagentData,
+    label: []const u8 = "",
+    suffix: []const u8 = "",
     entry_index: ?usize = null,
     parent_run_id: []const u8 = "",
-    is_peer: bool = false,
 };
 
 fn collectItems(f: *b.Frame, a: A) ![]const SideItem {
@@ -554,42 +684,17 @@ fn collectItems(f: *b.Frame, a: A) ![]const SideItem {
     var seen_threads: std.StringHashMapUnmanaged(void) = .empty;
     const tid = f.store.active_thread;
 
-    // 1. Subagent & peer entries from the active timeline (in chronological order).
+    // Only a delegation can own a conversation. A peer message, a list of
+    // runtimes or a wait result must never create a second child.
     for (f.store.timeline, 0..) |e, ei| {
-        if (isPeerMessage(e)) {
-            const doc = try t.payload(a, e.Text);
-            const recipient = b.fallback(t.string(doc.args, &.{ "Recipient", "recipient", "to", "target" }), e.Title);
-            const msg = b.fallback(t.string(doc.args, &.{ "Message", "message", "text", "content", "body" }), b.fallback(doc.trailing, e.Text));
-            const key = b.w.childId(b.id("subagent.drawer.peer"), b.chat.entryKey(tid, e));
-            try list.append(a, .{
-                .key = key,
-                .data = .{
-                    .runtime = b.fallback(b.p.canonicalRuntimeId(e.Runtime), f.thread.Runtime),
-                    .role = if (recipient.len > 0) recipient else f.s.tr("Peer message", "协作消息"),
-                    .model = "",
-                    .effort = "",
-                    .status = .completed,
-                    .step_count = 0,
-                    .steps = &.{},
-                    .prompt = "",
-                    .summary = msg,
-                    .started_at = e.StartedAt,
-                    .ended_at = e.EndedAt,
-                },
-                .entry_index = ei,
-                .parent_run_id = e.RunID,
-                .is_peer = true,
-            });
-            continue;
-        }
-        if (!isSubagentEntry(e) or isAgentControl(e)) continue;
+        if (!e.isSubagentEntry()) continue;
         const live_entry = b.chat.activeEntry(f, e, ei);
-        var data = try conversation(f, a, e, live_entry, true);
+        const key = b.w.childId(b.id("subagent.drawer.item"), b.chat.entryKey(tid, e));
+        var data = try conversation(f, a, e, live_entry, f.s.subagent_drawer.selected_key == key);
         if (data.thread_id.len > 0) {
             if (activeChildRun(f, data.thread_id) != null) data.status = .running;
             try seen_threads.put(a, data.thread_id, {});
         }
-        const key = b.w.childId(b.id("subagent.drawer.item"), b.chat.entryKey(tid, e));
         try list.append(a, .{
             .key = key,
             .data = data,
@@ -600,8 +705,8 @@ fn collectItems(f: *b.Frame, a: A) ![]const SideItem {
 
     // 2. Task workers linked to this thread (deduplicated against timeline subagents).
     for (f.snap.Tasks orelse &.{}) |task| {
-        if (tid.len > 0 and !taskInThread(task, tid)) continue;
-        if (task.WorkerThreadID.len > 0 and (b.same(task.WorkerThreadID, tid) or seen_threads.contains(task.WorkerThreadID))) continue;
+        if (!taskInThread(task, tid)) continue;
+        if (task.WorkerThreadID.len > 0 and seen_threads.contains(task.WorkerThreadID)) continue;
         var data = workerData(f, task);
         if (data.thread_id.len > 0 and activeChildRun(f, data.thread_id) != null) data.status = .running;
         const key = b.keyId(b.keyId(b.id("subagent.worker"), tid), b.fallback(task.ID, task.WorkerThreadID));
@@ -611,44 +716,242 @@ fn collectItems(f: *b.Frame, a: A) ![]const SideItem {
         });
     }
 
+    // Assign labels in timeline order so a live status change never renames
+    // a child. Only duplicate names and unnamed agents need an ordinal.
+    var counts: std.StringHashMapUnmanaged(usize) = .empty;
+    for (list.items) |*item| {
+        const data = item.data;
+        item.label = b.fallback(usableName(data.name), b.fallback(usableName(data.role), t.preview(data.prompt)));
+        if (item.label.len == 0)
+            item.label = b.chat.assistantName(b.p.canonicalRuntimeId(b.fallback(data.runtime, f.thread.Runtime))) orelse f.s.tr("Agent", "智能体");
+        const slot = try counts.getOrPut(a, item.label);
+        if (!slot.found_existing) slot.value_ptr.* = 0;
+        slot.value_ptr.* += 1;
+    }
+    var ordinal: std.StringHashMapUnmanaged(usize) = .empty;
+    for (list.items) |*item| {
+        if (counts.get(item.label).? < 2) continue;
+        const slot = try ordinal.getOrPut(a, item.label);
+        if (!slot.found_existing) slot.value_ptr.* = 0;
+        slot.value_ptr.* += 1;
+        item.suffix = try std.fmt.allocPrint(a, " · {d}", .{slot.value_ptr.*});
+    }
     return list.items;
 }
 
-fn selectActiveIndex(items: []const SideItem, d: *DrawerState) ?usize {
-    if (items.len == 0) return null;
-    if (d.selected_key != 0) {
-        for (items, 0..) |it, i| {
-            if (it.key == d.selected_key) return i;
+fn selectedIndex(items: []const SideItem, d: *DrawerState) ?usize {
+    if (d.selected_key == 0) return null;
+    for (items, 0..) |item, i| {
+        if (item.key == d.selected_key) return i;
+    }
+    // A removed child must never redirect a pending follow-up to another one.
+    d.showList();
+    return null;
+}
+
+fn inProgress(data: SubagentData) bool {
+    return data.status == .running or data.status == .waiting;
+}
+
+fn runtimeLabel(f: *b.Frame, data: SubagentData) ![]const u8 {
+    const runtime = b.fallback(data.runtime, f.thread.Runtime);
+    const label = b.chat.assistantName(b.p.canonicalRuntimeId(runtime)) orelse runtime;
+    if (data.model.len == 0) return label;
+    const model = try b.app.model_name.resolveDisplayName(f.c.temp(), "", data.model);
+    const detail = if (data.effort.len == 0) model else try std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ model, @import("model_catalog.zig").effortLabel(f.s, data.effort) });
+    if (label.len == 0 or b.same(label, model)) return detail;
+    return std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ label, detail });
+}
+
+fn paintName(c: *b.C, area: b.R, item: SideItem) !void {
+    if (area.isEmpty()) return;
+    const suffix_w = if (item.suffix.len > 0) try b.textWidth(c, item.suffix, 13.5, .semibold) else 0;
+    const name_w = @max(0, area.w - suffix_w);
+    try c.labelStyled(rect(area.x, area.y, name_w, area.h), item.label, .{ .px = 13.5, .weight = .semibold, .color = c.palette.text, .ellipsis = true });
+    if (item.suffix.len > 0) {
+        const offset = @min(name_w, try b.textWidth(c, item.label, 13.5, .semibold));
+        try c.labelWeight(rect(area.x + offset, area.y, area.w - offset, area.h), item.suffix, 13.5, .semibold, c.palette.text, false);
+    }
+}
+
+fn rowId(key: u64) u64 {
+    return b.w.childId(b.id("subagent.list.row"), key);
+}
+
+fn paintDirectoryRow(f: *b.Frame, item: SideItem, row: b.R, highlighted: bool) !void {
+    const c = f.c;
+    const p = c.palette;
+    const d = &f.s.subagent_drawer;
+    const data = item.data;
+    const hit = try c.control(rowId(item.key), row, true);
+    const hover = hit.hovered or (hit.focused and c.focus_visible);
+    if (highlighted or hover) {
+        try c.box(row, 10, if (highlighted) b.ui.theme.withAlpha(p.run_accent, if (p.dark) 0.13 else 0.075) else p.surface_hover);
+    }
+    const compact = row.w < 360;
+    const inset: f32 = if (compact) 9 else 14;
+    const side: f32 = if (compact) 29 else 34;
+    const icon = rect(row.x + inset, row.y + 11, side, side);
+    const runtime = b.fallback(data.runtime, f.thread.Runtime);
+    const show_icon = row.w >= 220;
+    if (show_icon and data.status == .running) {
+        try paintSubagentAvatar(f, icon, runtime, !c.paused());
+    } else if (show_icon) {
+        try c.border(icon, 10, b.ui.glass.glassControlBg(p, false), p.border_subtle, 1);
+        try paintBrand(c, runtime, b.live_shimmer.centered(icon, if (compact) 16 else 18));
+    }
+    const x = if (show_icon) icon.right() + (if (compact) @as(f32, 9) else 12) else row.x + inset;
+    const end = row.right() - inset;
+    const state = statusMeta(f, data.status);
+    const sw = 2 + try b.textWidth(c, state.label, 11.5, .medium);
+    const sx = end - sw;
+    const baseline = row.y + 19;
+    try c.box(rect(sx - 11, baseline - 3, 6, 6), 3, state.color);
+    try c.labelWeight(rect(sx, baseline - 9, sw, 18), state.label, 11.5, .medium, if (data.status == .completed) p.text_muted else state.color, false);
+    const title_w = @max(0, sx - x - 21);
+    try paintName(c, rect(x, baseline - 10, title_w, 20), item);
+    const summary = t.preview(b.fallback(data.prompt, b.fallback(data.summary, data.role)));
+    const meta = try runtimeLabel(f, data);
+    const show_summary = summary.len > 0 and !b.same(summary, item.label);
+    if (show_summary) try c.labelStyled(rect(x, row.y + 31, @max(0, end - x - 23), 18), summary, .{ .px = 12, .color = p.text_muted, .ellipsis = true });
+    const sub = if (!show_summary and data.role.len > 0 and !b.same(data.role, item.label))
+        try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ data.role, meta })
+    else
+        meta;
+    try c.labelStyled(rect(x, row.y + (if (show_summary) @as(f32, 52) else 34), @max(0, end - x - 23), 16), sub, .{ .px = 11, .color = p.text_subtle, .ellipsis = true });
+    try c.icon(.chevron_right, rect(end - 13, row.y + 35, 13, 13), if (hover) p.accent else p.icon_muted);
+    if (hit.clicked) {
+        d.selected_key = item.key;
+        d.highlighted_key = item.key;
+        d.last_selected_key = 0;
+        if (childThread(f, data.thread_id)) |th| d.setWantedChildThread(th.ID);
+        c.requestFrame();
+    }
+}
+
+fn paintDirectory(f: *b.Frame, pane: b.R, items: []const SideItem) !void {
+    const c = f.c;
+    const d = &f.s.subagent_drawer;
+    if (c.layout.focused == b.id("subagent.side.input")) c.layout.focused = null;
+    if (pane.isEmpty()) return;
+    const old_clip = c.layer.clip;
+    c.layer.clip = old_clip.intersect(pane);
+    defer c.layer.clip = old_clip;
+    try c.scene.pushClip(c.pixels(pane), 0);
+    defer c.scene.popClip() catch unreachable;
+    if (items.len == 0) {
+        _ = try b.w.emptyState(c, pane, .sparkles, if (f.store.timeline_pending) f.s.tr("Loading subagents…", "正在加载子智能体…") else f.s.tr("No subagents yet", "当前会话暂无子智能体"), if (f.store.timeline_pending) "" else f.s.tr("Delegated tasks will appear here.", "委派任务后，可以在这里查看子智能体的对话。"), "");
+        return;
+    }
+    const section_h: f32 = 34;
+    const stride: f32 = 80;
+    const id = b.id("subagent.list.scroll");
+    const prev_wheel = c.layer.wheel;
+    c.layer.wheel = id;
+    defer c.layer.wheel = prev_wheel;
+    try c.region(id, pane, false, .default);
+    var live: usize = 0;
+    for (items) |it| live += @intFromBool(inProgress(it.data));
+    // Stable partition, newest first within each section. No sorting of the
+    // timeline or mutation of selection when a child finishes.
+    const order = try c.temp().alloc(usize, items.len);
+    var write = [2]usize{ 0, live };
+    var reverse = items.len;
+    while (reverse > 0) {
+        reverse -= 1;
+        const group = @intFromBool(!inProgress(items[reverse].data));
+        order[write[group]] = reverse;
+        write[group] += 1;
+    }
+    const split = live > 0 and live < items.len;
+    const content_h = b.num(items.len) * stride + (if (split) 2 * section_h else section_h) + 14;
+    const limit = @max(0, content_h - pane.h);
+    // Off-screen rows have no hit region. Move focus in the full visual
+    // order and reveal the destination before registering this frame's rows.
+    for (c.events.items) |ev| {
+        if (ev.input != .key) continue;
+        const key = ev.input.key;
+        if (key.mods.alt or key.mods.ctrl or key.mods.super) continue;
+        for (order, 0..) |index, n| {
+            if (ev.target != rowId(items[index].key)) continue;
+            const page: usize = @intFromFloat(@max(1, @floor(pane.h / stride) - 1));
+            const dest = switch (key.code) {
+                .home => 0,
+                .end => order.len - 1,
+                .up => n -| 1,
+                .down => @min(n + 1, order.len - 1),
+                .page_up => n -| page,
+                .page_down => @min(n + page, order.len - 1),
+                else => break,
+            };
+            d.highlighted_key = items[order[dest]].key;
+            c.layout.focused = rowId(d.highlighted_key);
+            d.reveal_row = true;
+            break;
         }
     }
-    // Prefer running subagent of the requested turn, then latest of that turn.
-    if (d.preferred_run_hash != 0) {
-        var last_in_run: ?usize = null;
-        for (items, 0..) |it, i| {
-            if (it.parent_run_id.len > 0 and b.keyId(b.id("side.run"), it.parent_run_id) == d.preferred_run_hash) {
-                if (it.data.status == .running) {
-                    d.selected_key = it.key;
-                    return i;
-                }
-                last_in_run = i;
+    if (d.reveal_row) {
+        for (order, 0..) |index, n| {
+            const it = items[index];
+            if (d.highlighted_key != 0) {
+                if (d.highlighted_key != it.key) continue;
+            } else if (d.preferred_run_hash == 0 or b.keyId(b.id("side.run"), it.parent_run_id) != d.preferred_run_hash) continue;
+            d.highlighted_key = it.key;
+            const top = b.num(n) * stride + (if (split and n >= live) 2 * section_h else section_h) + 5;
+            if (top < d.list_scroll_y or top + stride > d.list_scroll_y + pane.h)
+                d.list_scroll_y = std.math.clamp(top - section_h, 0, limit);
+            break;
+        }
+        d.reveal_row = false;
+    }
+    const scroll = try c.smoothScroll(id, &d.list_scroll_y, limit, .{});
+    const width = @min(pane.w, 780);
+    const left = pane.x + (pane.w - width) / 2;
+    var y = pane.y + 5 - scroll.snapped;
+    for (order, 0..) |index, n| {
+        if (y >= pane.bottom()) break;
+        if (n == 0 or n == live) {
+            const active = n < live;
+            const text = if (active) f.s.tr("In progress", "进行中") else f.s.tr("Finished", "已结束");
+            if (y + section_h > pane.y) {
+                const title = try std.fmt.allocPrint(c.temp(), "{s}  {d}", .{ text, if (active) live else items.len - live });
+                try c.labelWeight(rect(left + 20, y + 1, width - 40, section_h), title, 12, .semibold, if (active) c.palette.run_accent else c.palette.text_muted, false);
             }
+            y += section_h;
         }
-        if (last_in_run) |idx| {
-            d.selected_key = items[idx].key;
-            return idx;
+        const row = rect(left + 8, y, width - 16, stride - 3);
+        if (!row.intersect(c.layer.clip).isEmpty()) {
+            const it = items[index];
+            try paintDirectoryRow(f, it, row, it.key == d.highlighted_key);
+            if (n + 1 < items.len and n + 1 != live)
+                try c.box(rect(left + 60, row.bottom() + 1, @max(0, width - 80), 0.5), 0, c.palette.border_subtle);
         }
+        y += stride;
     }
-    // Otherwise pick the latest running subagent, or the most recent subagent.
-    var i: usize = items.len;
-    while (i > 0) {
-        i -= 1;
-        if (items[i].data.status == .running) {
-            d.selected_key = items[i].key;
-            return i;
+    if (limit > 0 and pane.h > 40) {
+        const rail = pane.h - 12;
+        const thumb_h = std.math.clamp(rail * pane.h / content_h, @min(24, rail), rail);
+        const top = pane.y + 6;
+        const y_thumb = top + (rail - thumb_h) * d.list_scroll_y / limit;
+        const grip = b.id("subagent.list.thumb");
+        try c.region(grip, rect(pane.right() - 10, top, 10, rail), false, .default);
+        for (c.events.items) |ev| {
+            if (ev.target != grip) continue;
+            const mouse_y = switch (ev.input) {
+                .down => |pt| blk: {
+                    d.list_drag_offset = if (pt.y >= y_thumb and pt.y <= y_thumb + thumb_h) pt.y - y_thumb else thumb_h / 2;
+                    break :blk pt.y;
+                },
+                .move => |pt| if (ev.dragging) pt.y else continue,
+                else => continue,
+            };
+            d.list_scroll_y = std.math.clamp((mouse_y - top - d.list_drag_offset) / (rail - thumb_h), 0, 1) * limit;
+            c.requestFrame();
         }
+        const over = c.pressed == grip or c.hovered == grip;
+        const size: f32 = if (over) 6 else 3;
+        try c.box(rect(pane.right() - 5 - size / 2, y_thumb, size, thumb_h), size / 2, b.ui.theme.withAlpha(c.palette.text_subtle, if (over) 0.85 else 0.45));
     }
-    d.selected_key = items[items.len - 1].key;
-    return items.len - 1;
 }
 
 /// Converts a SubagentData record (or live child-thread timeline) into a clean
@@ -677,7 +980,11 @@ fn resolveSideEntries(f: *const b.Frame, a: A, item: SideItem) ![]const b.p.Entr
             .StartedAt = item.data.started_at,
         });
     }
-    for (item.data.steps) |step| {
+    const steps = if (item.data.steps.len == 0 and item.data.step_count > 0 and item.entry_index != null)
+        (try parseSubagent(a, f.store.timeline[item.entry_index.?], item.data.status == .running)).steps
+    else
+        item.data.steps;
+    for (steps) |step| {
         try out.append(a, step.entry);
     }
     if (item.data.summary.len > 0) {
@@ -762,6 +1069,14 @@ fn statusMeta(f: *const b.Frame, st: Status) struct { label: []const u8, color: 
     };
 }
 
+// textArea already applies 8 points of padding on each side. Measure and
+// paint the same inner width so CJK input doesn't wrap into a clipped line.
+const composer_editor = b.w.EditorOptions{ .borderless = true, .font = .{ .px = 13 }, .auto_grow_lines = 4 };
+
+fn composerTextRect(box: b.R) b.R {
+    return rect(box.x + 6, box.y + 4, @max(40, box.w - 42), @max(0, box.h - 8));
+}
+
 fn paintFollowupComposer(f: *b.Frame, box: b.R, child: b.p.Thread, active_run: ?b.p.Run) !void {
     const c = f.c;
     const d = &f.s.subagent_drawer;
@@ -798,20 +1113,16 @@ fn paintFollowupComposer(f: *b.Frame, box: b.R, child: b.p.Thread, active_run: ?
         c.events.items = filtered.items;
     }
 
-    const bg = if (p.dark) b.ui.theme.withAlpha(p.surface, 0.82) else b.ui.theme.withAlpha(b.ui.theme.hex(0xffffff), 0.88);
+    const bg = if (p.dark) b.ui.theme.mix(p.panel_opaque, p.text, 0.055) else b.ui.theme.withAlpha(b.ui.theme.hex(0xffffff), 0.88);
     const bd = if (focused) b.ui.theme.withAlpha(p.accent, 0.72) else b.ui.glass.glassCardBorder(p);
     try c.border(box, 14, bg, bd, if (focused) 1.25 else 1);
 
     const btn_size: f32 = 28;
     const btn_r = rect(box.right() - btn_size - 7, box.bottom() - btn_size - 7, btn_size, btn_size);
-    const text_r = rect(box.x + 12, box.y + 8, @max(40, btn_r.x - box.x - 18), @max(22, box.h - 16));
-
-    _ = try b.w.textArea(c, input_id, text_r, &d.followup_input, .{
-        .borderless = true,
-        .placeholder = f.s.tr("Message subagent…", "向子智能体继续提问…"),
-        .font = .{ .px = 13 },
-        .auto_grow_lines = 4,
-    });
+    const text_r = composerTextRect(box);
+    var options = composer_editor;
+    options.placeholder = if (text_r.w < 165) f.s.tr("Message…", "继续提问…") else f.s.tr("Message subagent…", "向子智能体继续提问…");
+    _ = try b.w.textArea(c, input_id, text_r, &d.followup_input, options);
 
     const trimmed = std.mem.trim(u8, d.followup_input.text(), " \t\r\n");
     const can_send = trimmed.len > 0;
@@ -932,20 +1243,20 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
     const d = &f.s.subagent_drawer;
     const p = c.palette;
     const items = try collectItems(f, c.temp());
-    const active_idx = selectActiveIndex(items, d);
-
-    if (active_idx == null and !show_close) {
-        _ = try b.w.emptyState(
-            c,
-            panel,
-            .sparkles,
-            f.s.tr("No subagents yet", "当前会话暂无子智能体"),
-            f.s.tr("Delegated subagent conversations, thinking, and tool calls appear here.", "委派的子智能体对话、思考过程与工具调用将显示在此处。"),
-            "",
-        );
+    const active_idx = selectedIndex(items, d);
+    if (active_idx == null) {
+        if (show_close) {
+            const close = rect(panel.right() - 39, panel.y + 8, 28, 28);
+            try c.labelWeight(rect(panel.x + 18, panel.y + 8, @max(0, panel.w - 64), 28), f.s.tr("Subagents", "子智能体"), 14, .semibold, p.text, false);
+            if ((try b.w.iconButton(c, b.id("subagent.drawer.close"), close, .x, .{ .tooltip = f.s.tr("Close", "关闭") })).clicked) {
+                d.setOpen(false);
+                try f.emit(.{ .set_subagents_pane = false });
+                c.requestFrame();
+            }
+        }
+        try paintDirectory(f, if (show_close) panel.inset(.{ .top = 42 }) else panel, items);
         return;
     }
-
     // ── Header Bar (52px) ────────────────────────────────────────────────────
     const hdr_h: f32 = 52;
     const head = rect(panel.x + 14, panel.y, @max(0, panel.w - 28), hdr_h);
@@ -955,15 +1266,28 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
     if (show_close) {
         const close_r = rect(actions_left - 26, head.y + (hdr_h - 26) / 2, 26, 26);
         if ((try b.w.iconButton(c, b.id("subagent.drawer.close"), close_r, .x, .{ .tooltip = f.s.tr("Close", "关闭") })).clicked) {
-            d.open = false;
+            d.setOpen(false);
             try f.emit(.{ .set_subagents_pane = false });
             c.requestFrame();
+            return;
         }
         actions_left = close_r.x - 4;
     }
 
     if (active_idx) |ai| {
         const active = items[ai];
+        // The header is not registered until the frame after activation.
+        if (d.last_selected_key != active.key and c.focus_visible) c.layout.focused = b.id("subagent.side.back");
+        const back = rect(head.x - 6, head.y + 10, 32, 32);
+        if ((try b.w.iconButton(c, b.id("subagent.side.back"), back, .arrow_left, .{ .tooltip = f.s.tr("Back to subagents", "返回子智能体列表") })).clicked) {
+            d.showList();
+            if (c.focus_visible) {
+                c.layout.focused = rowId(active.key);
+                d.reveal_row = true;
+            }
+            c.requestFrame();
+            return paintDirectory(f, if (show_close) panel.inset(.{ .top = 42 }) else panel, items);
+        }
         const child_th = childThread(f, active.data.thread_id);
         const child_run = if (child_th) |th| activeChildRun(f, th.ID) else null;
         if (d.open or !show_close) {
@@ -977,7 +1301,7 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
                 .tooltip = f.s.tr("Open in main view", "在主窗口打开完整会话"),
             })).clicked) {
                 try f.emit(.{ .select_thread = .{ .project = th.ProjectID, .thread = th.ID } });
-                d.open = false;
+                d.setOpen(false);
                 try f.emit(.{ .set_subagents_pane = false });
                 c.requestFrame();
             }
@@ -998,138 +1322,43 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
         // Left avatar + title + status/model subtitle
         const rt = b.fallback(active.data.runtime, f.thread.Runtime);
         const is_running = active.data.status == .running or child_run != null;
-        const avatar_r = rect(head.x, head.y + (hdr_h - 28) / 2, 28, 28);
-        if (is_running) {
+        const avatar_r = rect(back.right() + 6, head.y + (hdr_h - 28) / 2, 28, 28);
+        const show_avatar = panel.w >= 248;
+        if (show_avatar and is_running) {
             try paintSubagentAvatar(f, avatar_r, rt, !c.scheduler.reduce_motion);
-        } else {
+        } else if (show_avatar) {
             try c.border(avatar_r, 9, b.ui.glass.glassControlBg(p, false), p.border_subtle, 1);
             try paintBrand(c, rt, b.live_shimmer.centered(avatar_r, 15));
         }
 
-        const text_x = avatar_r.right() + 10;
+        const text_x = if (show_avatar) avatar_r.right() + 10 else back.right() + 2;
         const text_w = @max(0, actions_left - text_x - 6);
-        const title = b.fallback(active.data.role, f.s.tr("Subagent", "子智能体"));
-        try c.labelStyled(rect(text_x, head.y + 8, text_w, 19), title, .{
-            .px = 13.5,
-            .weight = .semibold,
-            .color = p.text,
-            .ellipsis = true,
-        });
+        try paintName(c, rect(text_x, head.y + 8, text_w, 19), active);
 
         const sm = statusMeta(f, if (is_running) .running else active.data.status);
         const dot_y = head.y + 34;
         try c.box(rect(text_x, dot_y, 6, 6), 3, sm.color);
-        const model_label = if (active.data.model.len > 0)
-            try b.app.model_name.resolveDisplayName(c.temp(), "", active.data.model)
-        else
-            "";
-        const sub = if (model_label.len > 0 and active.data.effort.len > 0)
-            try std.fmt.allocPrint(c.temp(), "{s} · {s} · {s}", .{ sm.label, model_label, active.data.effort })
-        else if (model_label.len > 0)
-            try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ sm.label, model_label })
-        else
-            sm.label;
+        const model_label = try runtimeLabel(f, active.data);
+        const sub = if (model_label.len == 0) sm.label else try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ sm.label, model_label });
         try c.labelStyled(rect(text_x + 11, head.y + 28, @max(0, text_w - 11), 17), sub, .{
             .px = 11.5,
             .color = p.text_muted,
             .ellipsis = true,
         });
 
-        // ── Optional Horizontal Subagent Switcher (only when >= 2 subagents) ─
         var y = head.bottom();
-        if (items.len >= 2) {
-            const strip = rect(panel.x + 12, y, @max(0, panel.w - 24), 34);
-            try c.scene.pushClip(c.pixels(strip), 0);
-            const old_clip = c.layer.clip;
-            c.layer.clip = old_clip.intersect(strip);
-            defer {
-                c.layer.clip = old_clip;
-                c.scene.popClip() catch unreachable;
-            }
-            const tab_wheel_id = b.id("subagent.side.tabs");
-            try c.region(tab_wheel_id, strip, false, .default);
-            for (c.events.items) |ev| {
-                if (ev.target == tab_wheel_id and ev.input == .scroll) {
-                    d.tab_scroll_x = @max(0, d.tab_scroll_x + ev.input.scroll.dy * 0.8);
-                    c.requestFrame();
-                }
-            }
-
-            const tab_rects = try c.temp().alloc(b.R, items.len);
-            const tab_hits = try c.temp().alloc(b.w.Interaction, items.len);
-            var tx = strip.x - d.tab_scroll_x;
-            var total_w: f32 = 0;
-            var active_tab_r: ?b.R = null;
-            for (items, 0..) |it, idx| {
-                const lbl = b.fallback(it.data.role, f.s.tr("Subagent", "子智能体"));
-                const lw = @min(@as(f32, 124), try b.textWidth(c, lbl, 11.5, .medium));
-                const pw = 28 + lw + 10;
-                const tr_r = rect(tx, strip.y + 4, pw, 26);
-                const hit = try c.control(b.w.childId(b.id("subagent.side.tab"), it.key), tr_r, true);
-                if (hit.clicked) {
-                    d.selected_key = it.key;
-                    d.following_bottom = true;
-                    d.setWantedChildThread(if (childThread(f, it.data.thread_id)) |th| th.ID else "");
-                    c.requestFrame();
-                }
-                tab_rects[idx] = tr_r;
-                tab_hits[idx] = hit;
-                if (idx == ai) active_tab_r = tr_r;
-                tx += pw + 6;
-                total_w += pw + 6;
-            }
-            const max_tab_scroll = @max(@as(f32, 0), total_w - strip.w);
-            if (d.tab_scroll_x > max_tab_scroll) d.tab_scroll_x = max_tab_scroll;
-
-            for (items, 0..) |_, idx| {
-                const tr_r = tab_rects[idx];
-                if (idx != ai) {
-                    try c.border(tr_r, 8, if (tab_hits[idx].hovered) p.surface_hover else b.ui.theme.withAlpha(p.surface, 0.55), p.border_subtle, 1);
-                }
-            }
-            if (active_tab_r) |sel| {
-                var pill = try c.elasticPillFor(b.id("subagent.side.tab.pill"), active.key, rect(sel.x - strip.x, sel.y - strip.y, sel.w, sel.h), true, 0.10, c.focus_visible);
-                pill.x += strip.x;
-                pill.y += strip.y;
-                try b.ui.glass.paintLiquidActivePill(c, pill, 8, 1);
-            }
-            for (items, 0..) |it, idx| {
-                const tr_r = tab_rects[idx];
-                const is_sel = idx == ai;
-                const it_running = it.data.status == .running or (it.data.thread_id.len > 0 and activeChildRun(f, it.data.thread_id) != null);
-                const icon_r = rect(tr_r.x + 8, tr_r.y + 6.5, 13, 13);
-                if (it_running) {
-                    try b.live_shimmer.paintActivity(f, rect(tr_r.x + 5, tr_r.y + 3, 20, 20), 11.5, .loader, !c.scheduler.reduce_motion);
-                } else {
-                    try paintBrand(c, b.fallback(it.data.runtime, f.thread.Runtime), icon_r);
-                }
-                const lbl = b.fallback(it.data.role, f.s.tr("Subagent", "子智能体"));
-                const ink = if (it.data.status == .failed) p.fail_accent else if (is_sel) p.accent else p.text_muted;
-                try c.labelStyled(rect(tr_r.x + 25, tr_r.y, @max(0, tr_r.w - 33), tr_r.h), lbl, .{
-                    .px = 11.5,
-                    .weight = if (is_sel) .semibold else .medium,
-                    .color = ink,
-                    .ellipsis = true,
-                });
-            }
-            y = strip.bottom() + 2;
-        }
-
         try c.box(rect(panel.x + 12, y, @max(0, panel.w - 24), 1), 0, p.border_subtle);
         y += 1;
 
         // Reserve space at the bottom for the follow-up composer when backed by a live child thread.
         const has_composer = child_th != null;
+        if (child_th) |th| try d.bindDraft(f.s.allocator, th.ID);
         const composer_h: f32 = if (has_composer) blk: {
-            const inner_w = @max(@as(f32, 40), panel.w - 24 - 28 - 25);
-            const mh = b.w.measureEditorHeight(c, &d.followup_input, .{
-                .borderless = true,
-                .font = .{ .px = 13 },
-                .auto_grow_lines = 4,
-            }, inner_w, 1, 4);
-            break :blk @max(@as(f32, 44), mh + 18);
+            const inner_w = composerTextRect(panel.inset(.{ .left = 12, .right = 12 })).w - 16;
+            const mh = b.w.measureEditorHeight(c, &d.followup_input, composer_editor, inner_w, 1, 4);
+            break :blk @max(@as(f32, 44), mh + 24);
         } else 0;
-        const composer_gap: f32 = if (has_composer) composer_h + 18 else 6;
+        const composer_gap: f32 = if (has_composer) composer_h + 18 else 36;
 
         const body = rect(panel.x, y, panel.w, @max(0, panel.bottom() - y - composer_gap));
 
@@ -1138,24 +1367,24 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
             d.last_selected_key = active.key;
             d.scroll_y = 0;
             d.content_h = 0;
-            d.last_content_h = 0;
+            if (c.smooth_scrolls.getPtr(b.id("subagent.drawer.scroll"))) |sc| sc.reset(0);
             d.following_bottom = true;
         }
 
         if (!body.isEmpty()) {
             const scroll_id = b.id("subagent.drawer.scroll");
+            const previous_wheel = c.layer.wheel;
             c.layer.wheel = scroll_id;
+            defer c.layer.wheel = previous_wheel;
+            try c.region(scroll_id, body, false, .default);
             const prev_max: f32 = @max(0, d.content_h - body.h);
-            // Detect manual upward scroll to pause live bottom-follow.
-            for (c.events.items) |ev| {
-                if (ev.target == scroll_id and ev.input == .scroll) {
-                    if (ev.input.scroll.dy < 0) d.following_bottom = false;
-                }
-            }
             const max_opt: ?f32 = if (d.content_h > 0) prev_max else null;
             const sres = try c.smoothScroll(scroll_id, &d.scroll_y, max_opt, .{});
             const painted_scroll = sres.snapped;
-            if (prev_max > 0 and d.scroll_y >= prev_max - 12) d.following_bottom = true;
+            if (sres.had_trackpad or sres.had_wheel or sres.active) {
+                const target = c.smooth_scrolls.get(scroll_id).?.target_y;
+                d.following_bottom = target >= prev_max - 0.5 and d.scroll_y >= prev_max - 0.5;
+            }
 
             try c.scene.pushClip(c.pixels(body), 0);
             defer c.scene.popClip() catch unreachable;
@@ -1165,7 +1394,7 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
             const first_item = c.scene.items.items.len;
             const first_clip = c.scene.clips.items.len;
 
-            const pad_x: f32 = 16;
+            const pad_x: f32 = @max(16, (body.w - 780) / 2);
             const content_w = @max(40, body.w - pad_x * 2);
             const start_y = body.y + 12 - painted_scroll;
 
@@ -1183,7 +1412,7 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
             const total_h = conv_h + 24;
             d.content_h = total_h;
             const max_scroll = @max(@as(f32, 0), total_h - body.h);
-            if (d.following_bottom and is_running and max_scroll > d.scroll_y + 1) {
+            if (d.following_bottom and max_scroll > d.scroll_y + 1) {
                 d.scroll_y = max_scroll;
                 c.requestFrame();
             } else if (d.scroll_y > max_scroll) {
@@ -1192,7 +1421,6 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
                 d.scroll_y = max_scroll;
                 c.requestFrame();
             }
-            d.last_content_h = total_h;
 
             // Floating jump-to-bottom pill when scrolled up.
             if (max_scroll - d.scroll_y > 48) {
@@ -1211,14 +1439,236 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
         if (child_th) |th| {
             const comp_r = rect(panel.x + 12, panel.bottom() - composer_h - 10, @max(40, panel.w - 24), composer_h);
             try paintFollowupComposer(f, comp_r, th, child_run);
+        } else {
+            const note = f.s.tr("Read-only · No linked chat", "只读记录 · 未关联独立会话");
+            try c.label(rect(panel.x + 12, panel.bottom() - 34, panel.w - 24, 26), note, 11.5, p.text_subtle, true);
         }
-    } else {
-        // Empty state header + clean notice
-        try c.icon(.users, rect(head.x, head.y + (hdr_h - 16) / 2, 16, 16), p.accent);
-        try c.labelWeight(rect(head.x + 24, head.y, @max(0, actions_left - head.x - 30), hdr_h), f.s.tr("Subagent chat", "子智能体对话"), 13.5, .semibold, p.text, false);
-        try c.box(rect(panel.x + 12, head.bottom(), @max(0, panel.w - 24), 1), 0, p.border_subtle);
-        const body = rect(panel.x + 16, head.bottom() + 16, @max(0, panel.w - 32), @max(0, panel.bottom() - head.bottom() - 32));
-        try c.label(body, f.s.tr("No subagents in this session yet", "当前会话暂无子智能体"), 12.5, p.text_subtle, true);
+    }
+}
+
+test "the chat count, workspace and agent list agree on wrapped tools, shell commands and child reports" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    try store.select("project", "parent");
+    store.connected = true;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 920, 660, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    const start =
+        \\{"CutoffSeq":4,"Threads":[{"ID":"parent","ProjectID":"project","Runtime":"agy"}],"Runs":[{"ID":"run","ThreadID":"parent","State":"running"}],"Timeline":[
+        \\{"ID":"q","RunID":"run","Seq":1,"Kind":"input","Text":"Review"},
+        \\{"ID":"t1","RunID":"run","Seq":2,"Kind":"tool","Title":"call_mcp_tool","Text":"{\"Arguments\":{},\"ServerName\":\"kephal\",\"ToolName\":\"list_agents\"}","Status":"completed"},
+        \\{"ID":"t2","RunID":"run","Seq":3,"Kind":"tool","Title":"Shell · /bin/zsh -lc 'cat subagent_card.zig'","OutputHead":"fn parseSubagent() {}","Status":"completed"},
+        \\{"ID":"t3","RunID":"run","Seq":4,"Kind":"tool","Title":"Shell · rg 'delegate_task|spawn_agent|send_message'","Text":"{\"name\":\"delegate_task\"}","Status":"completed"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start), "parent");
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    const View = struct {
+        fn draw(c: *b.C, area: b.R) !void {
+            const fr = b.Frame.get(c);
+            fr.snap = fr.store.snapshot.?.value;
+            try b.sidebar.prepare(fr);
+            try fr.s.compose.bind(fr);
+            const anchor = try b.chat.prepare(fr);
+            try b.chat.paint(fr, area, 8, false, anchor);
+        }
+    };
+    tester.setView(View.draw, &f);
+    try tester.frame();
+    try testing.expectEqual(0, work.timeline.live_agents.total);
+    try testing.expectEqual(0, countForThread(&f));
+    try testing.expectEqual(0, (try collectItems(&f, tester.ctx.temp())).len);
+    try testing.expectEqual(t.ToolCategory.mcp, (try t.classifyIn(tester.ctx.temp(), store.timeline[1])).category);
+    const delta =
+        \\{"CutoffSeq":5,"Threads":[{"ID":"parent","ProjectID":"project","Runtime":"agy"}],"Runs":[{"ID":"run","ThreadID":"parent","State":"running"}],"Tasks":[
+        \\{"ID":"also-a-task","SourceThreadID":"parent","WorkerThreadID":"child","State":"running"},{"ID":"self","SourceThreadID":"parent","WorkerThreadID":"parent","State":"running"}],"TimelineDelta":true,"Timeline":[
+        \\{"ID":"t4","RunID":"run","Seq":5,"Kind":"tool","Title":"call_mcp_tool","Text":"{\"Arguments\":{\"title\":\"Review\",\"prompt\":\"Inspect the UI\",\"agent\":\"codex\"},\"ServerName\":\"kephal\",\"ToolName\":\"delegate_task\"}","OutputHead":"{\"Subagents\":[{\"ThreadID\":\"child\",\"Agent\":\"codex\",\"State\":\"running\"}]}","Status":"completed"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, delta), "parent");
+    try tester.frame();
+    try testing.expectEqual(1, work.timeline.live_agents.total);
+    try testing.expectEqual(1, countForThread(&f));
+    const items = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqualStrings("child", items[0].data.thread_id);
+    try testing.expectEqualStrings("Inspect the UI", items[0].data.prompt);
+    try testing.expectEqual(Status.running, items[0].data.status);
+    try testing.expect(work.subagent_drawer.stats(&store).running);
+    const report =
+        \\{"CutoffSeq":6,"Threads":[{"ID":"parent","ProjectID":"project","Runtime":"agy"}],"Runs":[{"ID":"run","ThreadID":"parent","State":"running"}],"TimelineDelta":true,"Timeline":[
+        \\{"ID":"t5","RunID":"run","Seq":6,"Kind":"tool","Title":"call_mcp_tool","Text":"{\"arguments\":{\"ids\":[]},\"tool_name\":\"subagent_wait\"}","OutputHead":"{\"Subagents\":[{\"ThreadID\":\"child\",\"AgentNickname\":\"Kite\",\"State\":\"completed\",\"Output\":\"Reviewed\"}]}","Status":"completed"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, report), "parent");
+    try tester.frame();
+    try testing.expectEqual(1, work.timeline.live_agents.total);
+    try testing.expectEqual(0, work.timeline.live_agents.running);
+    const completed = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(1, completed.len);
+    try testing.expectEqual(Status.completed, completed[0].data.status);
+    try testing.expectEqualStrings("Reviewed", completed[0].data.summary);
+    try testing.expectEqualStrings("Kite", completed[0].label);
+    try testing.expect(!work.subagent_drawer.stats(&store).running);
+}
+
+test "agent names come from the right receiver, wrapped arguments, native result and late reports" {
+    const expect = std.testing.expectEqualStrings;
+    var work = try b.WorkbenchState.init(std.testing.allocator);
+    defer work.deinit();
+    work.language = .zh_CN;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { title: []const u8, args: []const u8, result: []const u8 = "", want: []const u8 }{
+        .{ .title = "collab:spawnAgent", .args =
+        \\{"receiverAgents":[{"agentNickname":"Ada","threadId":"peer"}],"name":"spawn_agent","prompt":"Review changes"}
+        , .want = "Ada" },
+        .{ .title = "call_mcp_tool", .args =
+        \\{"name":"delegate_task","Arguments":{"agent_name":"青岚","title":"Check changes"}}
+        , .want = "青岚" },
+        .{ .title = "spawn_agent", .args = "{\"task_name\":\"review\"}", .result =
+        \\{"agent_id":"123","nickname":"Lucy"}
+        , .want = "Lucy" },
+        .{ .title = "Agent", .args = "{\"name\":\"layout-reviewer\",\"description\":\"Window size\"}", .want = "layout-reviewer" },
+        .{ .title = "Agent", .args = "{\"agentPath\":\"/root/style-reviewer\"}", .want = "style-reviewer" },
+    };
+    for (cases) |case| {
+        const data = try parseAgent(a, .{ .Kind = "tool", .Title = case.title, .Text = case.args, .OutputHead = case.result }, true, false);
+        try expect(case.want, (try identity(a, data, &work)).title);
+    }
+    var child = try parseAgent(a, .{ .Kind = "subagent", .Text =
+        \\{"model":"gpt-6.3-astra","effort":"persistent","nickname":"Ada"}
+    }, true, false);
+    try expect("gpt-6.3-astra · 持续", (try identity(a, child, &work)).model);
+    child.effort = "";
+    try expect("gpt-6.3-astra", (try identity(a, child, &work)).model);
+    var info = try parseAgent(a, .{ .Kind = "tool", .Title = "collab:spawnAgent", .Text =
+        \\{"receiverThreadIds":["mine"],"prompt":"Follow the job"}
+    }, true, false);
+    const entries = [_]b.p.Entry{.{ .Kind = "tool", .Title = "collab:wait", .RunID = "run", .Text =
+        \\{"receiverAgents":[{"threadId":"other","agentNickname":"Lin"},{"threadId":"mine","agentNickname":"Noor"}],"agentsStates":{"other":{"status":"completed"},"mine":{"status":"completed","message":"Done"}}}
+    }};
+    var reports = Reports{};
+    try reports.update(a, a, &entries, 0);
+    try reports.resolve(a, &entries, "run", true, &info);
+    try expect("Noor", info.name);
+    try expect("Done", info.summary);
+}
+
+test "drafts belong to the child thread and removing a selection never opens another child" {
+    const a = std.testing.allocator;
+    var d = try DrawerState.init(a);
+    defer d.deinit(a);
+    d.setOpen(true);
+    d.selected_key = 11;
+    d.setWantedChildThread("first");
+    try d.bindDraft(a, "first");
+    try d.followup_input.setText("请补上回归测试");
+    try std.testing.expectEqual(null, selectedIndex(&.{}, &d));
+    try std.testing.expectEqualStrings("", d.wantedChildThread());
+    try d.bindDraft(a, "second");
+    try std.testing.expectEqualStrings("", d.followup_input.text());
+    try d.followup_input.setText("Check the build");
+    try d.bindDraft(a, "first");
+    try std.testing.expectEqualStrings("请补上回归测试", d.followup_input.text());
+    try d.followup_input.setText("");
+    try d.bindDraft(a, "second");
+    try std.testing.expectEqualStrings("Check the build", d.followup_input.text());
+    try d.bindDraft(a, "first");
+    try std.testing.expectEqualStrings("", d.followup_input.text());
+    d.resetForThreadSwitch();
+    try d.bindDraft(a, "second");
+    try std.testing.expectEqualStrings("", d.followup_input.text());
+}
+
+test "vertical directory keeps duplicate names distinct and navigates offscreen rows at narrow and wide widths" {
+    const testing = std.testing;
+    const View = struct {
+        fn draw(c: *b.C, area: b.R) !void {
+            const f = b.Frame.get(c);
+            try paintPanel(f, area);
+        }
+        fn hit(c: *b.C, id: u64) !b.R {
+            for (c.layout.hitRegions()) |region| {
+                if (region.id == id) return region.rect.intersect(region.clip);
+            }
+            return error.MissingRegion;
+        }
+    };
+    const a = testing.allocator;
+    var store = try b.Store.init(a, "directory");
+    defer store.deinit();
+    try store.select("p", "parent");
+    var rows: [12]b.p.Entry = undefined;
+    for (&rows, 0..) |*row, i| row.* = .{
+        .Seq = @intCast(i + 1),
+        .Kind = "tool",
+        .Title = "Agent",
+        .RunID = "run",
+        .Text = "{\"name\":\"Mira\",\"prompt\":\"Test narrow windows\",\"model\":\"gpt-5.4\"}",
+        .Status = if (i == 4) "running" else "completed",
+    };
+    store.timeline = &rows;
+    for ([_]u32{ 206, 340, 460, 1040 }) |width| {
+        var work = try b.WorkbenchState.init(a);
+        defer work.deinit();
+        work.subagent_drawer.setOpen(true);
+        const tester = try b.ui.tester.Tester.init(a, width, 380, true);
+        defer tester.deinit();
+        const c = tester.ctx;
+        c.scheduler.reduce_motion = true;
+        var frame = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{}, .run = .{ .ID = "run", .ThreadID = "parent", .State = "running" } };
+        tester.setView(View.draw, &frame);
+        try tester.frame();
+        const items = try collectItems(&frame, c.temp());
+        try testing.expectEqualStrings("Mira", items[4].label);
+        try testing.expectEqualStrings(" · 5", items[4].suffix);
+        try testing.expectEqualStrings(" · 12", items[11].suffix);
+        const first = rowId(items[4].key);
+        const second = rowId(items[11].key);
+        const last_key = items[0].key;
+        const last = rowId(last_key);
+        const top = try View.hit(c, first);
+        const next = try View.hit(c, second);
+        try testing.expect(top.x == next.x and top.bottom() <= next.y);
+        try testing.expect(top.x >= 0 and top.right() <= b.num(width) and top.w <= 780);
+        try testing.expectError(error.MissingRegion, View.hit(c, last));
+        const d = &work.subagent_drawer;
+        try tester.wheel(top.x + 30, top.y + 18, 100);
+        try tester.frame();
+        try testing.expect(d.list_scroll_y > 0);
+        try tester.trackpad(top.x + 30, top.y + 18, -200);
+        try tester.frame();
+        try testing.expectEqual(0, d.list_scroll_y);
+        c.layout.focused = first;
+        try tester.keyDown(.down, .{});
+        try tester.frame();
+        try testing.expectEqual(@as(?u64, second), c.layout.focused);
+        try tester.keyDown(.end, .{});
+        try tester.frame();
+        try testing.expectEqual(@as(?u64, last), c.layout.focused);
+        try testing.expect((try View.hit(c, last)).h > 70);
+        const offset = d.list_scroll_y;
+        try testing.expect(offset > 500);
+        try tester.keyDown(.enter, .{});
+        try tester.frame();
+        try tester.frame();
+        try testing.expectEqual(last_key, d.selected_key);
+        try testing.expectEqual(@as(?u64, b.id("subagent.side.back")), c.layout.focused);
+        try tester.keyDown(.enter, .{});
+        try tester.frame();
+        try tester.frame();
+        try testing.expectEqual(0, d.selected_key);
+        try testing.expectEqual(offset, d.list_scroll_y);
+        try testing.expectEqual(@as(?u64, last), c.layout.focused);
+        const grip = try View.hit(c, b.id("subagent.list.thumb"));
+        try tester.click(grip.x + grip.w / 2, grip.y + 1);
+        try tester.frame();
+        try tester.frame();
+        try testing.expectEqual(0, d.list_scroll_y);
     }
 }
 
@@ -1282,7 +1732,7 @@ test "subagent runtime detection and inline-to-chat entry normalization preserve
     try testing.expectEqualStrings("Auth flow verified.", normalized[3].Text);
 }
 
-test "subagent side chat switches tabs, syncs live child thread, renders thinking/tools, and sends follow-up" {
+test "agent list opens first, selects a child, sends a follow-up and returns to the list" {
     const testing = std.testing;
     const View = struct {
         fn draw(c: *b.C, area: b.R) !void {
@@ -1349,7 +1799,17 @@ test "subagent side chat switches tabs, syncs live child thread, renders thinkin
     };
     tester.setView(View.draw, &frame);
 
-    // Frame 1: defaults to latest subagent (Backend Fixer, backed by child-th-1).
+    try tester.frame();
+    const inline_key = b.w.childId(b.id("subagent.drawer.item"), b.chat.entryKey("parent-th", parent_entries[0]));
+    const child_key = b.w.childId(b.id("subagent.drawer.item"), b.chat.entryKey("parent-th", parent_entries[1]));
+    const first = try View.region(tester, b.w.childId(b.id("subagent.list.row"), child_key));
+    const second = try View.region(tester, b.w.childId(b.id("subagent.list.row"), inline_key));
+    try testing.expect(first.bottom() <= second.y);
+    try testing.expectEqual(0, work.subagent_drawer.selected_key);
+    try testing.expectEqualStrings("", work.subagent_drawer.wantedChildThread());
+    try testing.expectError(error.MissingRegion, View.region(tester, b.id("subagent.side.input")));
+    try tester.click(first.x + first.w / 2, first.y + first.h / 2);
+    try tester.frame();
     try tester.frame();
     try testing.expectEqualStrings("child-th-1", work.subagent_drawer.wantedChildThread());
     _ = try View.region(tester, b.id("subagent.side.open_main"));
@@ -1373,11 +1833,23 @@ test "subagent side chat switches tabs, syncs live child thread, renders thinkin
     }
     try testing.expect(sent_followup);
 
-    // Click the first tab (Explore Agent, inline-only) -> switches selection and clears wanted child thread.
-    const inline_key = b.w.childId(b.id("subagent.drawer.item"), b.chat.entryKey("parent-th", parent_entries[0]));
-    const first_tab = try View.region(tester, b.w.childId(b.id("subagent.side.tab"), inline_key));
-    try tester.click(first_tab.x + first_tab.w / 2, first_tab.y + first_tab.h / 2);
+    const back = try View.region(tester, b.id("subagent.side.back"));
+    try tester.click(back.x + back.w / 2, back.y + back.h / 2);
+    try tester.frame();
+    try tester.frame();
+    try testing.expectEqual(0, work.subagent_drawer.selected_key);
+    try testing.expectEqualStrings("", work.subagent_drawer.wantedChildThread());
+    const row = try View.region(tester, b.w.childId(b.id("subagent.list.row"), inline_key));
+    try tester.click(row.x + row.w / 2, row.y + row.h / 2);
+    try tester.frame();
     try tester.frame();
     try testing.expectEqual(inline_key, work.subagent_drawer.selected_key);
     try testing.expectEqualStrings("", work.subagent_drawer.wantedChildThread());
+    try testing.expectError(error.MissingRegion, View.region(tester, b.id("subagent.side.input")));
+    work.subagent_drawer.setOpen(false);
+    work.subagent_drawer.setOpen(true);
+    store.timeline = parent_entries[0..1];
+    try tester.frame();
+    _ = try View.region(tester, b.w.childId(b.id("subagent.list.row"), inline_key));
+    try testing.expectEqual(0, work.subagent_drawer.selected_key);
 }

@@ -343,7 +343,7 @@ fn waitPhase(f: *const b.Frame, run: b.p.Run) WaitPhase {
         if (!b.same(entry.RunID, run.ID)) continue;
         if (entry.EndedAt.len != 0 or !(b.same(entry.Kind, "tool") or b.same(entry.Kind, "subagent"))) continue;
         if (b.same(entry.Status, "human_wait") or b.same(entry.Status, "blocked")) return .tool;
-        const agent_wait = b.subagent_card.isAgentWait(entry.Title);
+        const agent_wait = entry.agentEvent() == .wait;
         if (b.same(entry.Status, "waiting") or entry.Status.len == 0 or b.same(entry.Status, "inProgress") or b.same(entry.Status, "running")) {
             if (agent_wait and b.subagent_card.hasRunningChild(f, run, entries)) return .none;
             return if (agent_wait or b.same(entry.Status, "waiting")) .tool else .none;
@@ -1872,7 +1872,7 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
             5 => try f.emit(.toggle_workspace_pane),
             else => {
                 const next = !s.subagent_drawer.open;
-                s.subagent_drawer.open = next;
+                s.subagent_drawer.setOpen(next);
                 try f.emit(.{ .set_subagents_pane = next });
                 c.requestFrame();
             },
@@ -2601,7 +2601,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
             1 => try f.emit(.toggle_workspace_pane),
             else => {
                 const next = !f.s.subagent_drawer.open;
-                f.s.subagent_drawer.open = next;
+                f.s.subagent_drawer.setOpen(next);
                 try f.emit(.{ .set_subagents_pane = next });
                 c.requestFrame();
             },

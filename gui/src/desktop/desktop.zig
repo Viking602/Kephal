@@ -1681,8 +1681,8 @@ pub const Desktop = struct {
         d.work.wallpaper_visible = d.wallpaper != 0 or std.mem.startsWith(u8, d.prefs.value.Wallpaper, "preset:");
         d.work.settings_open = d.modal.open;
         d.work.palette_open = d.modal.palette.open;
-        d.work.subagent_drawer.open = d.subagentPanelOpen();
-        const sa_stats = wb.subagentStats(&d.store);
+        d.work.subagent_drawer.setOpen(d.subagentPanelOpen());
+        const sa_stats = d.work.subagent_drawer.stats(&d.store);
         d.pane.subagent_count = sa_stats.count;
         d.pane.subagent_running = sa_stats.running;
         d.pane.paint_subagents = paintSubagentsInWorkspace;

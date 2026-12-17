@@ -382,7 +382,6 @@ const CachedToolMeta = struct {
     is_plan_update: bool,
     listing: bool,
     is_subagent: bool,
-    is_agent_control: bool,
     agent_runtime: []const u8,
     agent_model: []const u8,
     agent_status: agents.Status,
@@ -405,7 +404,7 @@ const CachedToolMeta = struct {
     }
 };
 
-fn toolEntrySig(e: b.p.Entry, live: bool) u64 {
+fn toolEntrySig(e: b.p.Entry, live: bool, delegation: bool) u64 {
     var h = std.hash.Wyhash.init(0x7001cafe);
     h.update(&.{@intFromBool(live)});
     h.update(e.Kind);
@@ -418,13 +417,13 @@ fn toolEntrySig(e: b.p.Entry, live: bool) u64 {
     h.update(std.mem.asBytes(&e.Text.len));
     h.update(std.mem.asBytes(&e.OutputHead.len));
     h.update(std.mem.asBytes(&e.OutputTail.len));
-    if (e.isSubagentEntry() and !e.isAgentControl()) {
+    if (delegation) {
         h.update(e.OutputHead);
         h.update(e.OutputTail);
     }
     const exit_v: i64 = e.ExitCode orelse std.math.minInt(i64);
     h.update(std.mem.asBytes(&exit_v));
-    if (e.Text.len <= 512 or live or e.EndedAt.len == 0) {
+    if (delegation or e.Text.len <= 512 or live or e.EndedAt.len == 0) {
         h.update(e.Text);
     } else {
         h.update(e.Text[0..256]);
@@ -436,14 +435,13 @@ fn toolEntrySig(e: b.p.Entry, live: bool) u64 {
 fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: bool) !*CachedToolMeta {
     const s = &f.s.timeline;
     const key = entryKey(f.store.active_thread, e);
-    const sig = toolEntrySig(e, live) ^ (if (s.agent_reports.signature != 0 and e.isSubagentEntry()) s.agent_reports.signature else 0);
+    const is_sub = e.isSubagentEntry();
+    const sig = toolEntrySig(e, live, is_sub) ^ (if (is_sub) s.agent_reports.signature else 0);
     if (s.tool_cache.getPtr(key)) |cached| {
         if (cached.sig == sig) return cached;
     }
     const info = try tools.classifyIn(scratch, e);
-    const is_sub = info.category == .subagent or agents.isSubagentEntry(e);
-    const is_ctrl = is_sub and agents.isAgentControl(e);
-    const agent = if (is_sub and !is_ctrl) try agents.identity(scratch, try agents.conversation(f, scratch, e, live, false)) else null;
+    const agent = if (is_sub) try agents.identity(scratch, try agents.conversation(f, scratch, e, live, false), f.s) else null;
     const target = if (agent) |ag| ag.title else info.target;
     const raw_read_path = if (info.category == .read)
         (if (info.read_paths.len > 0) info.read_paths[0] else read_card.stripRangeSuffix(target))
@@ -466,7 +464,6 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .is_plan_update = info.is_plan_update,
         .listing = info.listing,
         .is_subagent = is_sub,
-        .is_agent_control = is_ctrl,
         .agent_runtime = if (agent) |ag| try aa.dupe(u8, ag.runtime) else "",
         .agent_model = if (agent) |ag| try aa.dupe(u8, ag.model) else "",
         .agent_status = if (agent) |ag| ag.status else .completed,
@@ -1008,7 +1005,7 @@ fn emitBranch(f: *b.Frame, entry_id: []const u8, text: ?[]const u8, files: ?[]co
     try f.emit(.{ .branch_thread = .{ .thread_id = f.thread.ID, .entry_id = entry_id, .title = title, .text = text, .attachments = files } });
 }
 
-fn assistantName(id: []const u8) ?[]const u8 {
+pub fn assistantName(id: []const u8) ?[]const u8 {
     inline for (.{ .{ "agy", "AGY" }, .{ "codex", "Codex" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "Pi" }, .{ "opencode", "OpenCode" } }) |pair| {
         if (b.same(id, pair[0])) return pair[1];
     }
@@ -1437,6 +1434,7 @@ fn segments(f: *b.Frame) !usize {
     if (f.run != null) for (f.snap.Tasks orelse &.{}, 0..) |task, i| {
         const tid = f.store.active_thread;
         if (!agents.taskInThread(task, tid)) continue;
+        if (agents.listedByDelegation(f.c.temp(), entries, task.WorkerThreadID)) continue;
         if (!agents.activeTask(task) and !b.same(task.WorkerRunID, f.run.?.ID)) {
             const run_start = timestamp(b.fallback(f.run.?.StartedAt, f.run.?.CreatedAt)) orelse continue;
             if ((timestamp(task.CreatedAt) orelse continue) < run_start) continue;
@@ -1539,7 +1537,7 @@ fn segments(f: *b.Frame) !usize {
             g.calls += 1;
             if (tm.category == .edit) g.edits += 1;
             const status = Status.from(e, active);
-            if (tm.is_subagent and !tm.is_agent_control) {
+            if (tm.is_subagent) {
                 g.subagents.add(tm.agent_runtime, tm.agent_status);
                 if (active) {
                     s.live_agents.add(tm.agent_runtime, tm.agent_status);
@@ -1795,8 +1793,8 @@ fn tailActivity(f: *b.Frame) !Activity {
     if (s.live_agents.running > 0) {
         var detail: []const u8 = "";
         if (s.latest_subagent) |i| {
-            const agent = try agents.parseSubagent(f.c.temp(), f.store.timeline[i], true);
-            detail = b.fallback(agent.role, assistantName(b.p.canonicalRuntimeId(agent.runtime)) orelse f.s.tr("Subagent", "子智能体"));
+            const agent = try agents.conversation(f, f.c.temp(), f.store.timeline[i], true, false);
+            detail = b.fallback(agent.name, b.fallback(agent.role, assistantName(b.p.canonicalRuntimeId(agent.runtime)) orelse f.s.tr("Subagent", "子智能体")));
             if (agent.step_count > 0) detail = if (f.s.language == .en)
                 try std.fmt.allocPrint(f.c.temp(), "{s} · Step {d}", .{ detail, agent.step_count })
             else
@@ -2674,7 +2672,7 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         const active = activeEntry(f, e, index);
         const tm = try cachedToolMeta(f, c.temp(), e, active);
         const info = tm.asToolInfo();
-        const delegation = tm.is_subagent and !tm.is_agent_control;
+        const delegation = tm.is_subagent;
         const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
         const status = Status.from(e, step_active);
         const side_key = if (delegation) b.w.childId(b.id("subagent.drawer.item"), entryKey(f.store.active_thread, e)) else 0;
@@ -2695,13 +2693,8 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         y += reveal.heightWithSlide(c, tile.h, 6);
         if (delegation) {
             if (v.clicked) {
-                if (side_active) {
-                    f.s.subagent_drawer.open = false;
-                    try f.emit(.{ .set_subagents_pane = false });
-                } else {
-                    agents.focusItem(f, side_key);
-                    try f.emit(.{ .set_subagents_pane = true });
-                }
+                agents.focusItem(f, side_key);
+                try f.emit(.{ .set_subagents_pane = true });
                 c.requestFrame();
             }
         } else if (inspected or v.clicked) {
@@ -2812,11 +2805,7 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
     const c = f.c;
     const s = &f.s.timeline;
     const saved_run = f.run;
-    if (conv.child_run != null) {
-        f.run = conv.child_run;
-    } else if (conv.running and f.run == null) {
-        f.run = .{ .ID = "side-live", .State = "running", .StartedAt = conv.started_at };
-    }
+    f.run = conv.child_run orelse if (conv.running) .{ .ID = "side-live", .State = "running", .StartedAt = conv.started_at } else null;
     defer f.run = saved_run;
 
     const rt = b.fallback(conv.runtime, f.thread.Runtime);
