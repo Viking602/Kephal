@@ -449,7 +449,7 @@ pub fn closeAllMenus(s: *State) void {
 
 /// True when the workbench is showing the centered New Session Canvas (no active thread yet).
 pub fn isNewSessionCanvas(f: *const b.Frame) bool {
-    return f.thread.ID.len == 0 and f.store.timeline.len == 0 and !f.store.has_older and f.run == null;
+    return !f.store.timeline_pending and f.thread.ID.len == 0 and f.store.timeline.len == 0 and !f.store.has_older and f.run == null;
 }
 
 pub fn hasInstallCard(f: *const b.Frame) bool {
@@ -530,7 +530,10 @@ pub fn composerEffort(f: *b.Frame, row: models.Row) []const u8 {
     const configured = if (d.effort_pending) d.effort_bytes.items else blk: {
         if (d.model == null and f.thread.Effort.len != 0) break :blk f.thread.Effort;
         if (d.model == null and f.thread.ID.len == 0 and f.s.last_effort.len != 0) break :blk f.s.last_effort;
-        if (f.store.settings) |sets| if (sets.value.settings.runtimes) |rts| if (rts.map.get(row.choice.runtime)) |rt| break :blk rt.effort;
+        if (f.store.settings) |sets| if (sets.value.settings.runtimes) |rts| if (rts.map.get(row.choice.runtime)) |rt| {
+            if (b.same(rt.effort, "persistent") and (f.thread.ID.len > 0 or !row.matches(.{ .runtime = row.choice.runtime, .model = rt.model }))) break :blk "";
+            break :blk rt.effort;
+        };
         break :blk "";
     };
     for (row.levels) |level| if (!models.isDefault(level) and b.same(level, configured)) return level;
@@ -1280,7 +1283,7 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
     var remove_skill: ?usize = null;
     for (d.delegations.items, 0..) |m, i| {
         const lbl = if (m.model.len > 0 or m.effort.len > 0)
-            try std.fmt.allocPrint(c.temp(), "@{s} · {s}", .{ m.agent, b.fallback(m.model, m.effort) })
+            try std.fmt.allocPrint(c.temp(), "@{s} · {s}", .{ m.agent, b.fallback(m.model, models.effortLabel(f.s, m.effort)) })
         else
             try std.fmt.allocPrint(c.temp(), "@{s}", .{m.agent});
         const cw = @min(r.right() - x, 46 + try b.textWidth(c, lbl, 11.5, .medium));
@@ -1332,6 +1335,23 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
     }
 }
 
+fn chipModeModel(f: *b.Frame) ?b.p.ModelInfo {
+    const s = &f.s.compose;
+    const idx = s.chip_config_index orelse return null;
+    const mentions = s.draft().delegations.items;
+    if (idx >= mentions.len or !b.same(models.canonical(mentions[idx].agent), "codex")) return null;
+    const model = mentions[idx].model;
+    for (f.s.runtimes) |rt| {
+        if (!b.same(models.runtimeID(rt), "codex")) continue;
+        for (rt.Models orelse &.{}) |mi| {
+            const matches = if (model.len > 0) b.same(model, mi.id) else mi.is_default;
+            if (!matches or mi.custom_provider_id.len > 0) continue;
+            return if (b.ui.effort_slider.modeHeight(mi.efforts orelse &.{}) > 0) mi else null;
+        }
+    }
+    return null;
+}
+
 fn chipConfigContent(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
     const s = &f.s.compose;
@@ -1351,24 +1371,42 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
 
     try c.labelWeight(rect(r.x + 12, y, r.w - 24, 18), f.s.tr("Thinking effort", "思考深度"), 11, .medium, p.text_muted, false);
     y += 20;
-    const efforts = [_][]const u8{ "", "low", "medium", "high", "max" };
-    var ex = r.x + 12;
-    for (efforts, 0..) |ef, ei| {
-        const lbl = models.effortLabel(f.s, ef);
-        const ew = 14 + try b.textWidth(c, lbl, 11, .medium);
-        if (ex + ew > r.right() - 10) break;
-        const er = rect(ex, y, ew, 22);
-        const active = b.same(m.effort, ef);
-        const hit = try c.control(w.childId(b.id("chip.cfg.effort"), ei), er, true);
-        try c.border(er, 11, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-        try c.labelWeight(er, lbl, 11, .medium, if (active) p.accent else p.text, true);
-        if (hit.clicked) {
-            try m.setEffort(d.editor.allocator, ef);
+    if (chipModeModel(f)) |mi| {
+        const steps = try picker.Steps.init(f, .{ .choice = .{ .runtime = "codex", .model = mi.id }, .label = mi.name, .levels = mi.efforts.? }, true);
+        const height = b.ui.effort_slider.flowCapsuleHeight(true) + b.ui.effort_slider.modeHeight(steps.levels);
+        const result = try b.ui.effort_slider.flowCapsuleSlider(c, b.keyId(b.id("chip.cfg.depth"), m.id), rect(r.x + 12, y, r.w - 24, height), .{
+            .levels = steps.levels,
+            .labels = steps.labels,
+            .runtime = "codex",
+            .compact = true,
+            .current_index = steps.index(m.effort) orelse 0,
+            .mode_label = f.s.tr("Persistent mode", "持续模式"),
+        });
+        if (result.changed) {
+            try m.setEffort(d.editor.allocator, steps.levels[result.index]);
             c.requestFrame();
         }
-        ex += ew + 4;
+        y += height + 8;
+    } else {
+        const efforts = [_][]const u8{ "", "low", "medium", "high", "max" };
+        var ex = r.x + 12;
+        for (efforts, 0..) |ef, ei| {
+            const lbl = models.effortLabel(f.s, ef);
+            const ew = 14 + try b.textWidth(c, lbl, 11, .medium);
+            if (ex + ew > r.right() - 10) break;
+            const er = rect(ex, y, ew, 22);
+            const active = b.same(m.effort, ef);
+            const hit = try c.control(w.childId(b.id("chip.cfg.effort"), ei), er, true);
+            try c.border(er, 11, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
+            try c.labelWeight(er, lbl, 11, .medium, if (active) p.accent else p.text, true);
+            if (hit.clicked) {
+                try m.setEffort(d.editor.allocator, ef);
+                c.requestFrame();
+            }
+            ex += ew + 4;
+        }
+        y += 30;
     }
-    y += 30;
 
     try c.labelWeight(rect(r.x + 12, y, r.w - 24, 18), f.s.tr("Model override", "指定模型"), 11, .medium, p.text_muted, false);
     y += 20;
@@ -1386,6 +1424,7 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
             if (active) try c.icon(.check, rect(mr.right() - 18, mr.y + 5, 13, 13), p.accent);
             if (hit.clicked) {
                 try m.setModel(d.editor.allocator, if (active) "" else mi.id);
+                if (b.same(m.effort, "persistent")) try m.setEffort(d.editor.allocator, "");
                 c.requestFrame();
             }
             y += 26;
@@ -1538,7 +1577,8 @@ pub fn selectRow(f: *b.Frame, row: models.Row, explicit_effort: ?[]const u8) !vo
     const changing = !row.matches(selection(f));
     const inherited = (try savedEffort(f, row)) orelse b.fallback(s.draft().effort_bytes.items, f.thread.Effort);
     const level = explicit_effort orelse try rowEffort(f, row);
-    const set_level = explicit_effort != null or (changing and inherited.len != 0 and level.len != 0 and !b.same(inherited, level));
+    const switching_mode = b.same(level, "persistent") or b.same(inherited, "persistent") or b.same(s.draft().effort_bytes.items, "persistent") or b.same(f.s.last_effort, "persistent");
+    const set_level = explicit_effort != null or (changing and (switching_mode or (inherited.len != 0 and level.len != 0 and !b.same(inherited, level))));
     if (changing) {
         try s.draft().setModel(row.choice);
         s.draft().effort_bytes.clearRetainingCapacity();
@@ -1681,7 +1721,7 @@ fn effortGaugeRatio(f: *b.Frame, row: models.Row, active_level: []const u8) !str
     var active_idx: ?usize = null;
     const effective = if (active_level.len > 0) active_level else try rowEffort(f, row);
     for (row.levels) |lvl| {
-        if (models.isDefault(lvl)) continue;
+        if (models.isDefault(lvl) or b.same(lvl, "persistent")) continue;
         if (b.same(lvl, effective)) active_idx = count;
         count += 1;
     }
@@ -1800,7 +1840,11 @@ fn paintUnifiedCapsule(
         try c.runtimeBrand(selected.runtime, rect(zx, r_right.y + 7.25, 11.5, 11.5), null);
         zx += 16;
 
-        if (has_effort) {
+        if (has_effort and b.same(effort_level, "persistent")) {
+            try c.labelWeight(rect(zx - 2, r_right.y, 18, r_right.h), "∞", 14, .medium, p.accent, true);
+            zx += 19;
+            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, p.accent, false);
+        } else if (has_effort) {
             const gauge = try effortGaugeRatio(f, current.?, effort_level);
             const anim_ratio = try c.springWith(b.id("composer.effort.gauge"), 0.26, 0.0, 0.002, gauge.ratio);
             const track = rect(zx, r_right.y + (r_right.h - 4.5) * 0.5, 14, 4.5);
@@ -2397,7 +2441,10 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     _ = try w.popover(c, b.id("composer.orch.pop"), s.orch_rect, .{ .w = 340, .h = 204 }, &s.orch_open, orchPopoverContent);
     const chip_id = b.id("composer.chip.pop");
     if (s.chip_config_index == null) s.chip_config_open = false;
-    _ = try w.popover(c, chip_id, s.chip_config_anchor, .{ .w = 270, .h = 188 }, &s.chip_config_open, chipConfigContent);
+    const has_mode = chipModeModel(f) != null;
+    const chip_w: f32 = if (has_mode) 320 else 270;
+    const chip_h: f32 = if (has_mode) 248 else 188;
+    _ = try w.popover(c, chip_id, s.chip_config_anchor, .{ .w = chip_w, .h = chip_h }, &s.chip_config_open, chipConfigContent);
     if (!s.chip_config_open and !w.popoverMounted(c, chip_id)) s.chip_config_index = null;
 
     if (!s.ctx_rect.isEmpty()) try b.telemetry.contextPopover(f, tel);

@@ -20,6 +20,7 @@ const provider_catalog = @import("../providers/catalog.zig");
 const workspace = @import("../workspace/workspace.zig");
 const opencode = @import("opencode.zig");
 const preview = @import("preview.zig");
+const effort_levels = @import("effort.zig");
 const processes = @import("thread_lock.zig");
 const Allocator = std.mem.Allocator;
 
@@ -548,13 +549,10 @@ fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
 
 fn normalizeEffortToken(raw: []const u8) []const u8 {
     const t = std.mem.trim(u8, raw, " \t\r\n");
-    if (std.ascii.eqlIgnoreCase(t, "low")) return "low";
-    if (std.ascii.eqlIgnoreCase(t, "medium") or std.ascii.eqlIgnoreCase(t, "med")) return "medium";
-    if (std.ascii.eqlIgnoreCase(t, "high")) return "high";
-    if (std.ascii.eqlIgnoreCase(t, "xhigh") or std.ascii.eqlIgnoreCase(t, "extra_high") or std.ascii.eqlIgnoreCase(t, "extra-high")) return "xhigh";
-    if (std.ascii.eqlIgnoreCase(t, "max")) return "max";
-    if (std.ascii.eqlIgnoreCase(t, "ultra")) return "ultra";
-    return "";
+    if (std.ascii.eqlIgnoreCase(t, "med")) return "medium";
+    if (std.ascii.eqlIgnoreCase(t, "extra_high") or std.ascii.eqlIgnoreCase(t, "extra-high")) return "xhigh";
+    if (effort_levels.isPersistent(t)) return "";
+    return effort_levels.normalize(t) orelse "";
 }
 
 fn normalizeServiceTierToken(raw: []const u8) []const u8 {
@@ -1242,9 +1240,14 @@ pub fn parseCodexModelListResultAlloc(
             const def_eff = normalizeEffortToken(jsonStrField(item, "defaultReasoningEffort"));
 
             var efforts: std.ArrayList([]const u8) = .empty;
+            var persistent = false;
             if (item.get("supportedReasoningEfforts")) |ev| if (ev == .array) {
                 for (ev.array.items) |ef_v| {
                     const raw_ef = if (ef_v == .object) jsonStrField(ef_v.object, "reasoningEffort") else if (ef_v == .string) ef_v.string else "";
+                    if (effort_levels.isPersistent(raw_ef)) {
+                        persistent = true;
+                        continue;
+                    }
                     const norm = normalizeEffortToken(raw_ef);
                     if (norm.len == 0) continue;
                     const dup = for (efforts.items) |ex| {
@@ -1254,6 +1257,8 @@ pub fn parseCodexModelListResultAlloc(
                 }
             };
 
+            // Separate opt-in mode, after all ordinary reasoning levels.
+            if (persistent) try efforts.append(t, "persistent");
             const TierEntry = struct { tier: []const u8, name: []const u8, desc: []const u8 = "" };
             var tiers: std.ArrayList(TierEntry) = .empty;
             var has_extra_tier = false;
@@ -3280,6 +3285,7 @@ test "parseCodexModelListResultAlloc merges debug context windows and skips hidd
     const page_raw =
         \\{"data":[
         \\{"id":"gpt-6.2-sol","model":"gpt-6.2-sol","displayName":"GPT-6.2 Sol","hidden":false,"isDefault":true,"defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}],"serviceTiers":[{"id":"priority","name":"Fast"}],"defaultServiceTier":"standard","inputModalities":["text","image"]},
+        \\{"id":"gpt-6.3-astra","model":"gpt-6.3-astra","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low"},"medium","high","xhigh","max"," PERSISTENT ","ultra",{"reasoningEffort":"persistent"},"unknown"]},
         \\{"id":"secret-hidden","model":"secret-hidden","displayName":"Hidden","hidden":true}
         \\]}
     ;
@@ -3291,9 +3297,16 @@ test "parseCodexModelListResultAlloc merges debug context windows and skips hidd
 
     const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
-    try testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+    try testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
     const m = parsed.value.array.items[0].object;
     try testing.expectEqualStrings("gpt-6.2-sol", m.get("id").?.string);
+    try testing.expectEqual(@as(usize, 3), m.get("efforts").?.array.items.len);
+    const astra = parsed.value.array.items[1].object;
+    try testing.expectEqualStrings("medium", astra.get("default_effort").?.string);
+    const levels = astra.get("efforts").?.array.items;
+    try testing.expectEqual(@as(usize, 7), levels.len);
+    try testing.expectEqualStrings("ultra", levels[5].string);
+    try testing.expectEqualStrings("persistent", levels[6].string);
     try testing.expect(m.get("is_default").?.bool);
     try testing.expect(m.get("input_images").?.bool);
     try testing.expectEqual(@as(i64, 500_000), m.get("context_window").?.object.get("default").?.integer);

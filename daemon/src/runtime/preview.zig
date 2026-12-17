@@ -8,6 +8,7 @@
 //! of the preview, like in Go.
 const std = @import("std");
 const shared = @import("shared");
+const efforts = @import("effort.zig");
 const Allocator = std.mem.Allocator;
 
 /// Thread-level launch inputs. Empty fields fall back to the runtime config.
@@ -52,12 +53,8 @@ pub fn effectiveMode(thread_mode: []const u8, cfg_mode: []const u8) []const u8 {
     return normalizeMode(firstNonEmpty(thread_mode, cfg_mode));
 }
 
-/// Port of Go domain.NormalizeEffortLevel. Unknown values give "".
 pub fn normalizeEffort(raw: []const u8) []const u8 {
-    const e = trim(raw);
-    const known = [_][]const u8{ "low", "medium", "high", "xhigh", "max", "ultra" };
-    for (known) |k| if (std.ascii.eqlIgnoreCase(e, k)) return k;
-    return "";
+    return efforts.normalize(raw) orelse "";
 }
 
 /// Returns "fast", "ultrafast" or "" (standard).
@@ -167,7 +164,8 @@ pub fn previewJsonAlloc(a: Allocator, runtime_id: []const u8, t: Thread, cfg: Co
 
     const mode = effectiveMode(t.permission_mode, cfg.mode);
     const model = firstNonEmpty(t.model, cfg.model);
-    const effort = normalizeEffort(firstNonEmpty(t.effort, cfg.effort));
+    const raw_effort = firstNonEmpty(t.effort, efforts.inherited(cfg.model, model, cfg.effort));
+    const effort = efforts.forRuntime(runtime_id, normalizeEffort(raw_effort));
     const tier = normalizeTier(firstNonEmpty(t.service_tier, cfg.service_tier));
     const role = trim(t.role);
     const full = std.mem.eql(u8, mode, "full-access");
@@ -380,6 +378,24 @@ test "codex preview mirrors executor argv and turn params" {
     const rp = o.get("rpc_params").?.object;
     try std.testing.expectEqualStrings("gpt-5", rp.get("model").?.string);
     try std.testing.expectEqualStrings("fast", rp.get("serviceTier").?.string);
+}
+
+test "persistent is passed to Codex only and never inherited by another model" {
+    const a = std.testing.allocator;
+    const cfg: Config = .{ .model = "gpt-6.3-astra", .effort = " Persistent " };
+    const js = try previewJsonAlloc(a, "codex", .{}, cfg, "");
+    defer a.free(js);
+    const p = try std.json.parseFromSlice(std.json.Value, a, js, .{});
+    defer p.deinit();
+    const o = p.value.object;
+    try std.testing.expectEqualStrings("persistent", o.get("rpc_params").?.object.get("effort").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, o.get("command_line").?.string, "model_reasoning_effort=persistent") != null);
+    for ([_][]const u8{ "codex", "dim", "pi", "claude", "agy", "opencode" }) |rt| {
+        const thread: Thread = if (std.mem.eql(u8, rt, "codex")) .{ .model = "gpt-6.2-astra" } else .{ .effort = "persistent" };
+        const other = try previewJsonAlloc(a, rt, thread, cfg, "");
+        defer a.free(other);
+        try std.testing.expect(std.mem.indexOf(u8, other, "persistent") == null);
+    }
 }
 
 test "claude preview maps permission modes" {

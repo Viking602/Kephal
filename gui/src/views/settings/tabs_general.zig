@@ -1288,7 +1288,7 @@ fn agents(p: *Pane) !void {
         const track = m.keyed(id("runtime.effort"), key);
         const draft = try s.editor(m.keyed(track, cfg.model), cfg.effort, false);
         const advertised = active_meta.efforts;
-        const fallback_levels = [_]m.Str{ "low", "medium", "high", "xhigh", cfg.effort };
+        const fallback_levels = [_]m.Str{ "low", "medium", "high", "xhigh", if (m.equal(cfg.effort, "persistent")) "" else cfg.effort };
         const efforts = if (advertised.len == 0) &fallback_levels else advertised;
         if (advertised.len > 0 or models.len == 0) {
             if (try @import("thinking_level.zig").controlResolved(p, track, efforts, draft.text(), active_meta.default_effort)) |value| {
