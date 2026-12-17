@@ -1591,7 +1591,7 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     const pill_w = @max(0, controls - bar.x - 10);
     if (pill_w > 48) {
         const pill_r = w.rect(bar.x + 6, bar.y + 4, pill_w, bar.h - 8);
-        try c.border(pill_r, 8, ui.theme.withAlpha(p.surface, 0.72), p.border_subtle, 1);
+        try c.border(pill_r, 8, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
         try c.icon(.terminal, w.rect(pill_r.x + 7, pill_r.y + (pill_r.h - 15) / 2, 15, 15), p.icon_muted);
         const dot = if (s.connecting) p.warning else if (s.exited or s.terminal == null) p.text_subtle else p.success;
         try c.box(w.rect(pill_r.x + 26, pill_r.y + (pill_r.h - 6) / 2, 6, 6), 3, dot);
