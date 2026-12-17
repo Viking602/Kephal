@@ -195,7 +195,6 @@ let
     libdrm
     libGL
     libxkbcommon
-    mesa
     nspr
     nss
     pango
@@ -218,7 +217,7 @@ let
     xorg.libxcb
     xorg.libxshmfence
   ]
-  ++ lib.optional (libgbm != null) libgbm;
+  ++ [ (if libgbm != null then libgbm else mesa) ];
 
   runtimeBinPath = lib.makeBinPath [
     wl-clipboard

@@ -206,11 +206,10 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 STAGE_DIR="${WORK_DIR}/${ARCHIVE_PREFIX}"
 mkdir -p "${STAGE_DIR}/store"
 
-echo "Exporting Nix binary cache entry (compression=none before zstd archive)..."
+echo "Exporting self-contained Nix binary cache closure (compression=none before zstd archive)..."
 ENCODED_STAGE_STORE="$(url_encode_path "${STAGE_DIR}/store")"
 nix copy \
   --extra-experimental-features 'nix-command flakes' \
-  --no-recursive \
   --no-check-sigs \
   --to "file://${ENCODED_STAGE_STORE}?compression=none" \
   "$STORE_PATH"
@@ -246,19 +245,21 @@ if ! command -v nix >/dev/null 2>&1; then
 fi
 
 if ! nix --extra-experimental-features 'nix-command flakes' path-info "$STORE_PATH" >/dev/null 2>&1; then
-  echo "Importing prebuilt Kephal Nix store path into /nix/store..."
-  if ! nix-store --realise "$STORE_PATH" \
-    --option extra-substituters "$STORE_URI" \
-    --option require-sigs false; then
+  echo "Importing prebuilt Kephal Nix closure into /nix/store..."
+  if ! nix --extra-experimental-features 'nix-command flakes' copy \
+    --no-check-sigs \
+    --from "$STORE_URI" \
+    "$STORE_PATH"; then
     cat >&2 <<EOF
 
 Note: Importing an unsigned local Nix cache into a multi-user /nix/store requires
 a trusted Nix user or root privileges. Run:
 
-  sudo nix-store --realise "${STORE_PATH}" \\
-    --option extra-substituters "${STORE_URI}" \\
-    --option require-sigs false
-  nix profile install "${STORE_PATH}"
+  sudo nix --extra-experimental-features 'nix-command flakes' copy \\
+    --no-check-sigs \\
+    --from "${STORE_URI}" \\
+    "${STORE_PATH}"
+  nix --extra-experimental-features 'nix-command flakes' profile install "${STORE_PATH}"
 EOF
     exit 1
   fi
@@ -271,11 +272,10 @@ INSTALLSH
 chmod 0755 "${STAGE_DIR}/install-nix.sh"
 
 cat > "${STAGE_DIR}/README.txt" <<README
-Kephal ${APP_VERSION} — Prebuilt Nix Linux Package (${NIX_SYSTEM})
-===================================================================
+Kephal ${APP_VERSION} — Self-Contained Prebuilt Nix Linux Package (${NIX_SYSTEM})
+=================================================================================
 
-Quick install from this prebuilt archive (no compilation required;
-standard nixpkgs runtime libraries are fetched from cache.nixos.org):
+Quick offline install from this prebuilt Nix closure archive (no compilation required):
 
   ./install-nix.sh
 
