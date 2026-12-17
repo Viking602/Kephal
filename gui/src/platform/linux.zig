@@ -231,37 +231,159 @@ pub fn selectFiles(a: std.mem.Allocator, _: ?*Window) ![][]u8 {
     return &.{};
 }
 
-pub fn clipboardReadFiles(a: std.mem.Allocator, _: ?*Window) ![][]u8 {
-    var env = try clipboardEnvironment(a);
-    defer env.deinit();
-    const probes = [_][]const []const u8{
-        &.{ "wl-paste", "--no-newline", "--type", "text/uri-list" },
-        &.{ "wl-paste", "--no-newline", "--type", "x-special/gnome-copied-files" },
-        &.{ "xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o" },
-        &.{ "xclip", "-selection", "clipboard", "-t", "x-special/gnome-copied-files", "-o" },
-    };
-    for (probes) |argv| {
-        if (captureOutput(a, argv, &env)) |raw| {
+const WaylandSelection = struct {
+    /// Non-null when Wayland currently has an active clipboard selection
+    /// (`wl-paste --list-types` succeeded with at least one non-empty MIME type).
+    /// When active, clipboard readers must stay on Wayland and never fall back
+    /// to stale XWayland/X11 selection contents.
+    types: ?[]u8 = null,
+
+    fn deinit(self: *WaylandSelection, a: std.mem.Allocator) void {
+        if (self.types) |raw| a.free(raw);
+        self.types = null;
+    }
+
+    fn hasSelection(self: WaylandSelection) bool {
+        return self.types != null;
+    }
+
+    fn mimeEqualsNormalized(a_mime: []const u8, b_mime: []const u8) bool {
+        var i: usize = 0;
+        var j: usize = 0;
+        while (true) {
+            while (i < a_mime.len and std.ascii.isWhitespace(a_mime[i])) : (i += 1) {}
+            while (j < b_mime.len and std.ascii.isWhitespace(b_mime[j])) : (j += 1) {}
+            if (i == a_mime.len or j == b_mime.len) return i == a_mime.len and j == b_mime.len;
+            if (std.ascii.toLower(a_mime[i]) != std.ascii.toLower(b_mime[j])) return false;
+            i += 1;
+            j += 1;
+        }
+    }
+
+    fn findMime(self: WaylandSelection, wanted: []const u8) ?[]const u8 {
+        const raw = self.types orelse return null;
+        var it = std.mem.splitScalar(u8, raw, '\n');
+        while (it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            if (mimeEqualsNormalized(trimmed, wanted)) return trimmed;
+        }
+        return null;
+    }
+};
+
+fn probeWaylandSelectionWithEnviron(
+    a: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    search_environ: std.process.Environ,
+) WaylandSelection {
+    const wayland_display = env.get("WAYLAND_DISPLAY") orelse return .{};
+    if (wayland_display.len == 0) return .{};
+    const raw = captureOutputWithEnviron(a, &.{ "wl-paste", "--list-types" }, env, search_environ) catch return .{};
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (std.mem.trim(u8, line, " \t\r\n").len > 0) return .{ .types = raw };
+    }
+    a.free(raw);
+    return .{};
+}
+
+fn clipboardReadFilesWithEnviron(
+    a: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    search_environ: std.process.Environ,
+) ![][]u8 {
+    const file_mimes = [_][]const u8{ "text/uri-list", "x-special/gnome-copied-files" };
+    var wl = probeWaylandSelectionWithEnviron(a, env, search_environ);
+    defer wl.deinit(a);
+    if (wl.hasSelection()) {
+        for (file_mimes) |mime| {
+            const offered = wl.findMime(mime) orelse continue;
+            if (captureOutputWithEnviron(a, &.{ "wl-paste", "--no-newline", "--type", offered }, env, search_environ)) |raw| {
+                defer a.free(raw);
+                const files = try ui.parseUriListFilesAlloc(a, raw);
+                if (files.len > 0) return files;
+                ui.freeStringList(a, files);
+            } else |_| {}
+        }
+        return &.{};
+    }
+    for (file_mimes) |mime| {
+        if (captureOutputWithEnviron(a, &.{ "xclip", "-selection", "clipboard", "-t", mime, "-o" }, env, search_environ)) |raw| {
             defer a.free(raw);
             const files = try ui.parseUriListFilesAlloc(a, raw);
             if (files.len > 0) return files;
+            ui.freeStringList(a, files);
         } else |_| {}
     }
     return &.{};
 }
 
-pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
-    var env = try clipboardEnvironment(a);
-    defer env.deinit();
-    if (captureOutput(a, &.{ "wl-paste", "--no-newline", "--type", "image/png" }, &env)) |raw| {
-        if (raw.len >= 8 and std.mem.eql(u8, raw[0..4], "\x89PNG")) return raw;
-        a.free(raw);
-    } else |_| {}
-    if (captureOutput(a, &.{ "xclip", "-selection", "clipboard", "-t", "image/png", "-o" }, &env)) |raw| {
+fn clipboardReadImagePngWithEnviron(
+    a: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    search_environ: std.process.Environ,
+) !?[]u8 {
+    var wl = probeWaylandSelectionWithEnviron(a, env, search_environ);
+    defer wl.deinit(a);
+    if (wl.hasSelection()) {
+        if (wl.findMime("image/png")) |offered| {
+            if (captureOutputWithEnviron(a, &.{ "wl-paste", "--no-newline", "--type", offered }, env, search_environ)) |raw| {
+                if (raw.len >= 8 and std.mem.eql(u8, raw[0..4], "\x89PNG")) return raw;
+                a.free(raw);
+            } else |_| {}
+        }
+        return null;
+    }
+    if (captureOutputWithEnviron(a, &.{ "xclip", "-selection", "clipboard", "-t", "image/png", "-o" }, env, search_environ)) |raw| {
         if (raw.len >= 8 and std.mem.eql(u8, raw[0..4], "\x89PNG")) return raw;
         a.free(raw);
     } else |_| {}
     return null;
+}
+
+fn clipboardReadTextWithEnviron(
+    a: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    search_environ: std.process.Environ,
+) ![]u8 {
+    const text_mimes = [_][]const u8{
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "UTF8_STRING",
+    };
+    var wl = probeWaylandSelectionWithEnviron(a, env, search_environ);
+    defer wl.deinit(a);
+    if (wl.hasSelection()) {
+        for (text_mimes) |mime| {
+            const offered = wl.findMime(mime) orelse continue;
+            if (captureOutputWithEnviron(a, &.{ "wl-paste", "--no-newline", "--type", offered }, env, search_environ)) |raw| {
+                return raw;
+            } else |_| {}
+        }
+        return try a.dupe(u8, "");
+    }
+    for (text_mimes) |mime| {
+        if (captureOutputWithEnviron(a, &.{ "xclip", "-o", "-selection", "clipboard", "-t", mime }, env, search_environ)) |raw| {
+            return raw;
+        } else |_| {}
+    }
+    if (captureOutputWithEnviron(a, &.{ "xclip", "-o", "-selection", "clipboard" }, env, search_environ)) |raw| {
+        return raw;
+    } else |_| {}
+    return try a.dupe(u8, "");
+}
+
+pub fn clipboardReadFiles(a: std.mem.Allocator, _: ?*Window) ![][]u8 {
+    var env = try clipboardEnvironment(a);
+    defer env.deinit();
+    return clipboardReadFilesWithEnviron(a, &env, processEnviron());
+}
+
+pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
+    var env = try clipboardEnvironment(a);
+    defer env.deinit();
+    return clipboardReadImagePngWithEnviron(a, &env, processEnviron());
 }
 
 pub const LinuxSpinLock = struct {
@@ -2200,9 +2322,7 @@ pub const Window = struct {
     pub fn clipboardRead(_: *Window, allocator: std.mem.Allocator) ![]u8 {
         var env = try clipboardEnvironment(allocator);
         defer env.deinit();
-        return captureOutput(allocator, &.{ "wl-paste", "--no-newline" }, &env) catch
-            captureOutput(allocator, &.{ "xclip", "-o", "-selection", "clipboard" }, &env) catch
-            error.Clipboard;
+        return clipboardReadTextWithEnviron(allocator, &env, processEnviron());
     }
 
     // ── Internal helpers & Wayland protocol listeners ───────────────────────
@@ -2987,6 +3107,157 @@ test "Linux clipboard and desktop helper spawners resolve bare commands on non-F
     const copied = try tmp.dir.readFileAlloc(std.testing.io, "copied.txt", a, .limited(256));
     defer a.free(copied);
     try std.testing.expectEqualStrings("hello nix clipboard", copied);
+}
+
+test "Wayland active selection blocks stale XWayland fallback, preserves text MIME order, and empty clipboard never errors" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bin_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(bin_dir);
+
+    // Mock wl-paste: active Wayland text selection (no files, no image); supports MIME fallback test via env.
+    const wl_paste_script =
+        \\#!/bin/sh
+        \\if [ "$1" = "--list-types" ]; then
+        \\  if [ "$MOCK_WL_MODE" = "empty" ]; then
+        \\    exit 1
+        \\  elif [ "$MOCK_WL_MODE" = "utf8_only" ]; then
+        \\    printf 'UTF8_STRING\n'
+        \\    exit 0
+        \\  else
+        \\    printf 'text/plain;charset=utf-8\ntext/plain\nUTF8_STRING\n'
+        \\    exit 0
+        \\  fi
+        \\fi
+        \\if [ "$1" = "--no-newline" ] && [ "$2" = "--type" ]; then
+        \\  case "$3" in
+        \\    "text/plain;charset=utf-8") printf 'fresh-wayland-utf8'; exit 0 ;;
+        \\    "text/plain") printf 'fresh-wayland-plain'; exit 0 ;;
+        \\    "UTF8_STRING") printf 'fresh-wayland-utf8-string'; exit 0 ;;
+        \\  esac
+        \\fi
+        \\exit 1
+        \\
+    ;
+    // Mock xclip: holds STALE XWayland file list, PNG image, and text.
+    const xclip_script =
+        \\#!/bin/sh
+        \\target=""
+        \\prev=""
+        \\for arg in "$@"; do
+        \\  if [ "$prev" = "-t" ]; then target="$arg"; fi
+        \\  prev="$arg"
+        \\done
+        \\case "$target" in
+        \\  "text/uri-list") printf 'file:///tmp/stale-x11.txt\n'; exit 0 ;;
+        \\  "image/png") printf '\211PNG\r\n\032\nstale'; exit 0 ;;
+        \\  "UTF8_STRING") printf 'x11-utf8-text'; exit 0 ;;
+        \\esac
+        \\exit 1
+        \\
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "wl-paste", .data = wl_paste_script });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "xclip", .data = xclip_script });
+    for ([_][]const u8{ "wl-paste", "xclip" }) |name| {
+        const p = try std.fs.path.join(a, &.{ bin_dir, name });
+        defer a.free(p);
+        const pz = try a.dupeSentinel(u8, p, 0);
+        defer a.free(pz);
+        _ = std.c.chmod(pz.ptr, 0o755);
+    }
+
+    const custom_path = try std.fmt.allocPrint(a, "{s}:/bin:/usr/bin", .{bin_dir});
+    defer a.free(custom_path);
+    const path_kv = try std.fmt.allocPrintSentinel(a, "PATH={s}", .{custom_path}, 0);
+    defer a.free(path_kv);
+    const search_block = [_:null]?[*:0]const u8{path_kv.ptr};
+    const search_env = std.process.Environ{ .block = .{ .slice = &search_block } };
+
+    // 1. Wayland has active text selection while XWayland holds stale file list + image:
+    //    files and image must NOT fall back to X11; text reads the new Wayland UTF-8 text.
+    {
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("PATH", custom_path);
+        try env.put("WAYLAND_DISPLAY", "wayland-0");
+        try env.put("DISPLAY", ":0");
+
+        const files = try clipboardReadFilesWithEnviron(a, &env, search_env);
+        defer ui.freeStringList(a, files);
+        try std.testing.expectEqual(@as(usize, 0), files.len);
+
+        const png = try clipboardReadImagePngWithEnviron(a, &env, search_env);
+        defer if (png) |bytes| a.free(bytes);
+        try std.testing.expect(png == null);
+
+        const text = try clipboardReadTextWithEnviron(a, &env, search_env);
+        defer a.free(text);
+        try std.testing.expectEqualStrings("fresh-wayland-utf8", text);
+    }
+
+    // 2. Wayland selection offering only UTF8_STRING falls through text MIME order cleanly.
+    {
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("PATH", custom_path);
+        try env.put("WAYLAND_DISPLAY", "wayland-0");
+        try env.put("MOCK_WL_MODE", "utf8_only");
+
+        const text = try clipboardReadTextWithEnviron(a, &env, search_env);
+        defer a.free(text);
+        try std.testing.expectEqualStrings("fresh-wayland-utf8-string", text);
+    }
+
+    // 3. Pure X11 session (WAYLAND_DISPLAY unset) reads files, PNG, and UTF8_STRING text via xclip.
+    {
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("PATH", custom_path);
+        try env.put("DISPLAY", ":0");
+
+        const files = try clipboardReadFilesWithEnviron(a, &env, search_env);
+        defer ui.freeStringList(a, files);
+        try std.testing.expectEqual(@as(usize, 1), files.len);
+        try std.testing.expectEqualStrings("/tmp/stale-x11.txt", files[0]);
+
+        const png = (try clipboardReadImagePngWithEnviron(a, &env, search_env)) orelse return error.ExpectedX11Png;
+        defer a.free(png);
+        try std.testing.expect(std.mem.startsWith(u8, png, "\x89PNG"));
+
+        const text = try clipboardReadTextWithEnviron(a, &env, search_env);
+        defer a.free(text);
+        try std.testing.expectEqualStrings("x11-utf8-text", text);
+    }
+
+    // 4. No clipboard tools on PATH -> empty string/list/null, NEVER error.Clipboard.
+    {
+        const empty_dir = try std.fs.path.join(a, &.{ bin_dir, "empty-bin" });
+        defer a.free(empty_dir);
+        try tmp.dir.createDirPath(std.testing.io, "empty-bin");
+        const empty_path_kv = try std.fmt.allocPrintSentinel(a, "PATH={s}", .{empty_dir}, 0);
+        defer a.free(empty_path_kv);
+        const empty_block = [_:null]?[*:0]const u8{empty_path_kv.ptr};
+        const empty_search = std.process.Environ{ .block = .{ .slice = &empty_block } };
+
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("PATH", empty_dir);
+        try env.put("WAYLAND_DISPLAY", "wayland-0");
+        try env.put("DISPLAY", ":0");
+
+        const files = try clipboardReadFilesWithEnviron(a, &env, empty_search);
+        defer ui.freeStringList(a, files);
+        try std.testing.expectEqual(@as(usize, 0), files.len);
+
+        const png = try clipboardReadImagePngWithEnviron(a, &env, empty_search);
+        defer if (png) |bytes| a.free(bytes);
+        try std.testing.expect(png == null);
+
+        const text = try clipboardReadTextWithEnviron(a, &env, empty_search);
+        defer a.free(text);
+        try std.testing.expectEqualStrings("", text);
+    }
 }
 
 test "Wayland text input follows the entered surface and editor, scales the caret and rejects retired batches" {
