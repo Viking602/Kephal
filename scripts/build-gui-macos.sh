@@ -18,12 +18,6 @@ prefix=${KEPHAL_FREETYPE_PREFIX:-$(brew --prefix)}
 if [ -d "$prefix/lib/pkgconfig" ]; then
     export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 fi
-export ZUI_VULKAN_INCLUDE="${ZUI_VULKAN_INCLUDE:-${RYN_VULKAN_INCLUDE:-$(brew --prefix vulkan-headers)/include}}"
-molten=${KEPHAL_MOLTENVK_LIBRARY:-$(brew --prefix molten-vk)/lib/libMoltenVK.dylib}
-if [ ! -f "$molten" ]; then
-    echo "MoltenVK library missing at $molten" >&2
-    exit 1
-fi
 
 host_arch=$(uname -m)
 case "$host_arch" in
@@ -50,17 +44,10 @@ esac
     "${ZIG:-zig}" "$@"
     cp -f zig-out/bin/kephal-gui "$destination/kephal-gui"
 )
-cp -f "$molten" "$destination/libMoltenVK.dylib"
-chmod u+w "$destination/libMoltenVK.dylib" "$destination/kephal-gui"
-install_name_tool -id @executable_path/libMoltenVK.dylib "$destination/libMoltenVK.dylib"
-# Homebrew may provide an absolute install name. Resolve the linked loader
-# beside the executable in both the developer bin directory and the app bundle.
-linked_molten=$(otool -L "$destination/kephal-gui" | awk '$1 ~ /(^|\/)libMoltenVK\.dylib$/ {print $1; exit}')
-if [ -n "$linked_molten" ] && [ "$linked_molten" != @executable_path/libMoltenVK.dylib ]; then
-    install_name_tool -change "$linked_molten" @executable_path/libMoltenVK.dylib "$destination/kephal-gui"
-fi
-if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
-    codesign --force --sign - "$destination/libMoltenVK.dylib"
+chmod u+w "$destination/kephal-gui"
+if otool -L "$destination/kephal-gui" | grep -Eiq "lib(MoltenVK|vulkan)"; then
+    echo "Unexpected Vulkan dependency in the native Metal build" >&2
+    exit 1
 fi
 # Bundle non-system dynamic libraries (e.g., Homebrew freetype/harfbuzz and their
 # transitive deps) into libs/ with explicit @executable_path/libs/<name> install names

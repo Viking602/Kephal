@@ -2,7 +2,7 @@
 //! Destroy the cache before its renderer.
 const std = @import("std");
 const b = @import("mod.zig");
-const Renderer = b.ui.scene.vk.Renderer;
+const Renderer = b.ui.scene.gpu.Renderer;
 const decode = b.rich.image_decode;
 const rect = b.rect;
 const remote = @import("remote_image.zig");
@@ -526,7 +526,7 @@ pub const ImageCache = struct {
         return self.get(c, key, .thumbnail);
     }
 
-    /// Upload image bytes directly into the favicon cache slot (used by offline Vulkan tests).
+    /// Upload image bytes directly into the favicon cache slot (used by offscreen GPU tests).
     pub fn putFaviconBytes(self: *ImageCache, c: *b.C, host: []const u8, bytes: []const u8) !?Texture {
         const r = c.renderer orelse return null;
         if (host.len == 0 or host.len > 253) return null;

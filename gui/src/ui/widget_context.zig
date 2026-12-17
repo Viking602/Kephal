@@ -348,7 +348,7 @@ pub const UiContext = struct {
     icons: icons.IconAtlas,
     layout: core.layout.Engine,
     scheduler: core.motion.FrameScheduler,
-    renderer: ?*draw.vk.Renderer,
+    renderer: ?*draw.gpu.Renderer,
     cache: draw.Cache,
     state: std.AutoHashMapUnmanaged(u64, Memory) = .empty,
     smooth_scrolls: std.AutoHashMapUnmanaged(u64, SmoothScroll) = .empty,
@@ -399,7 +399,7 @@ pub const UiContext = struct {
     copy_request: ?[]const u8 = null,
     window: ?*platform.Window = null,
 
-    pub fn init(a: std.mem.Allocator, renderer: ?*draw.vk.Renderer) !*UiContext {
+    pub fn init(a: std.mem.Allocator, renderer: ?*draw.gpu.Renderer) !*UiContext {
         const c = try a.create(UiContext);
         errdefer a.destroy(c);
         c.* = .{ .a = a, .arena = .init(a), .input_arena = .init(a), .text = try fonts.Engine.init(a), .icons = undefined, .layout = .init(a), .scheduler = .init(a), .palette = theme.palette(.spring_missive, true), .renderer = renderer, .cache = .{ .allocator = a } };
@@ -1150,18 +1150,31 @@ pub const UiContext = struct {
         const start = regions.items.len;
         if (l.modal and l.interactive) c.has_modal = true;
         if (l != c.root) {
-            l.scene.applyPoseAndOpacity(
-                0,
-                0,
-                l.offset_x * c.scale,
-                l.offset_y * c.scale,
-                l.scale_x,
-                l.scale_y,
-                l.pivot_x * c.scale,
-                l.pivot_y * c.scale,
-                l.opacity,
-            );
-            try c.root.scene.appendScene(&l.scene);
+            if (!l.modal and l.children.items.len == 0) {
+                try c.root.scene.appendSceneWithPose(
+                    &l.scene,
+                    l.offset_x * c.scale,
+                    l.offset_y * c.scale,
+                    l.scale_x,
+                    l.scale_y,
+                    l.pivot_x * c.scale,
+                    l.pivot_y * c.scale,
+                    l.opacity,
+                );
+            } else {
+                l.scene.applyPoseAndOpacity(
+                    0,
+                    0,
+                    l.offset_x * c.scale,
+                    l.offset_y * c.scale,
+                    l.scale_x,
+                    l.scale_y,
+                    l.pivot_x * c.scale,
+                    l.pivot_y * c.scale,
+                    l.opacity,
+                );
+                try c.root.scene.appendScene(&l.scene);
+            }
         }
         if (l.interactive) {
             if (l.trap != null) c.foremost_trap = l;

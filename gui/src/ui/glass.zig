@@ -582,8 +582,9 @@ pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, materia
             const q = c.pixels(r);
             var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.68, clear);
             // Keep text behind the editor soft without losing the shapes of passing messages.
-            // Use >= 4.2 DIP so 2x Retina reaches the quarter-resolution (d=4) blur tier.
-            lens.blur = theme.glassBlur(if (elevated) 5.5 else 4.2, p.glass_level) * c.scale;
+            // Use >= 4.75 DIP so 2x Retina reaches the quarter-resolution (d=4) blur tier
+            // even at high glass_level (theme.glassBlur scales down to 0.85x at level=1.0).
+            lens.blur = theme.glassBlur(if (elevated) 5.5 else 4.75, p.glass_level) * c.scale;
             try c.scene.backdropGlassLens(q, radius * c.scale, lens);
             fill = clear;
         } else {
@@ -612,7 +613,7 @@ pub fn paintOverlayGlassMinOpacity(c: *C, r: Rect, radius: f32, kind: OverlayKin
     const p = c.palette;
     const sh_y: f32 = if (kind == .modal) 28 else 16;
     const sh_blur: f32 = if (kind == .modal) 84 else 40;
-    const fixed_sample = kind == .dropdown and p.glass_level > 0.005;
+    const fixed_sample = kind != .modal and p.glass_level > 0.005;
     if (!fixed_sample) try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
     const surface = if (kind == .modal) theme.settingsSheetBase(p) else p.panel_opaque;
     if (p.glass_level <= 0.005) return c.border(r, radius, alpha(surface, 1), liquidGlassBorder(p), 1);

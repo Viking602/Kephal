@@ -815,7 +815,7 @@ pub const Window = struct {
         self.monitor = w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST);
         self.refresh_hz = self.monitorRefreshRate();
         self.wheel_lines = systemWheelLines();
-        // Keep the HWND available to Vulkan without exposing an empty client area.
+        // Let DXGI create the swap chain before exposing the client area.
         if (initial.defer_show) {
             self.pending_show = if (initial.maximized) .maximized else .normal;
             return;
@@ -1638,8 +1638,8 @@ test "Win32 DIB-to-PNG conversion handles bottom-up all-zero-alpha, top-down RGB
         try t.expectEqual(@as(u32, 2), img.h);
         // All-zero alpha must be promoted to opaque 255, and rows flipped to top-down RGBA.
         try t.expectEqualSlices(u8, &.{
-            255, 0,   0,   255, 255, 255, 255, 255,
-            0,   0,   255, 255, 0,   255, 0,   255,
+            255, 0, 0,   255, 255, 255, 255, 255,
+            0,   0, 255, 255, 0,   255, 0,   255,
         }, img.rgba);
 
         // trimPngToIend strips trailing GlobalSize heap padding cleanly.

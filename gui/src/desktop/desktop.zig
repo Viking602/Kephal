@@ -153,7 +153,7 @@ pub const Desktop = struct {
     new_orchestrator: ?app.protocol.OrchestratorConfig = null,
     last_app_icon_key: ?u32 = null,
     last_notify_icon_key: ?u32 = null,
-    pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.vk.Renderer) !Desktop {
+    pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.gpu.Renderer) !Desktop {
         var prefs = if (config.persist)
             (app.prefs.load(a, io, config.dir) catch try app.protocol.parse(app.prefs.Prefs, a, "{}"))
         else

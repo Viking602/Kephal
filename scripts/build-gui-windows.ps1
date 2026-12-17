@@ -1,7 +1,6 @@
 param(
     [string]$FreeTypePrefix = $env:KEPHAL_FREETYPE_PREFIX,
     [string]$HarfBuzzPrefix = $(if ($env:KEPHAL_HARFBUZZ_PREFIX) { $env:KEPHAL_HARFBUZZ_PREFIX } elseif ($env:ZUI_WINDOWS_HARFBUZZ) { $env:ZUI_WINDOWS_HARFBUZZ } else { $env:ZUI_HARFBUZZ }),
-    [string]$VulkanInclude = $(if ($env:ZUI_VULKAN_INCLUDE) { $env:ZUI_VULKAN_INCLUDE } else { $env:RYN_VULKAN_INCLUDE }),
     [string]$OutputDirectory,
     [switch]$GuiOnly,
     [switch]$Dev
@@ -19,15 +18,12 @@ $prefix = (Resolve-Path -LiteralPath $FreeTypePrefix).Path
 $hbPrefix = if ($HarfBuzzPrefix) { (Resolve-Path -LiteralPath $HarfBuzzPrefix).Path } else { $null }
 $destination = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $zig = if ($env:ZIG) { $env:ZIG } else { 'zig' }
-if (-not $VulkanInclude -and $env:VULKAN_SDK) { $VulkanInclude = Join-Path $env:VULKAN_SDK 'Include' }
 $staticFreeType = if ($env:ZUI_FREETYPE) { $env:ZUI_FREETYPE } else { $env:RYN_FREETYPE }
 $guiStep = if ($Dev) { 'gui-dev' } else { 'gui' }
 $guiExe = if ($Dev) { 'kephal-gui-dev.exe' } else { 'kephal-gui.exe' }
 $launcherExe = if ($Dev) { 'kephal-dev.exe' } else { 'kephal.exe' }
-$previousInclude = $env:ZUI_VULKAN_INCLUDE
 Push-Location (Join-Path $root 'gui')
 try {
-    if ($VulkanInclude) { $env:ZUI_VULKAN_INCLUDE = (Resolve-Path -LiteralPath $VulkanInclude).Path }
     $argsForZig = @('build', $guiStep, '-Doptimize=ReleaseSafe', '-Dtarget=x86_64-windows-gnu', '--search-prefix', $prefix)
     if ($hbPrefix) { $argsForZig += "-Dharfbuzz-prefix=$hbPrefix" }
     if ($env:KEPHAL_VERSION) { $argsForZig += "-Dversion=$($env:KEPHAL_VERSION -replace '^[vV]', '')" }
@@ -54,7 +50,6 @@ try {
     Copy-Item -LiteralPath "zig-out/bin/$guiExe" -Destination $destination -Force
 } finally {
     Pop-Location
-    $env:ZUI_VULKAN_INCLUDE = $previousInclude
 }
 
 # Put ghostty-vt.dll beside kephal-gui.exe: the built-in terminal loads it from

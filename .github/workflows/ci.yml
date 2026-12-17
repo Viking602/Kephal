@@ -172,9 +172,9 @@ jobs:
       - name: Install macOS native GUI build dependencies
         if: runner.os == 'macOS'
         run: |
-          brew install freetype harfbuzz molten-vk vulkan-headers
+          brew install freetype harfbuzz
 
-      - name: Install Windows MSYS2 FreeType, HarfBuzz & Vulkan headers
+      - name: Install Windows MSYS2 FreeType and HarfBuzz
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
@@ -185,7 +185,6 @@ jobs:
           install: >-
             mingw-w64-x86_64-freetype
             mingw-w64-x86_64-harfbuzz
-            mingw-w64-x86_64-vulkan-headers
             mingw-w64-x86_64-binutils
 
       - name: Syntax check Zig sources (Linux / macOS)
@@ -207,16 +206,14 @@ jobs:
           flags=()
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             BREW_PREFIX="$(brew --prefix)"
-            ZUI_VULKAN_INCLUDE="$(brew --prefix vulkan-headers)/include"
             flags=(--search-prefix "$BREW_PREFIX")
           else
-            ZUI_VULKAN_INCLUDE=/usr/include
+            export ZUI_VULKAN_INCLUDE=/usr/include
           fi
-          export ZUI_VULKAN_INCLUDE
           # The rich tests load the pinned libghostty-vt build.
           KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
           {
-            echo "ZUI_VULKAN_INCLUDE=$ZUI_VULKAN_INCLUDE"
+            if [[ "$RUNNER_OS" == "Linux" ]]; then echo "ZUI_VULKAN_INCLUDE=$ZUI_VULKAN_INCLUDE"; fi
             echo "KEPHAL_GHOSTTY_VT_LIB=$KEPHAL_GHOSTTY_VT_LIB"
             echo "GUI_ZIG_FLAGS=${flags[*]}"
           } >> "$GITHUB_ENV"
@@ -263,7 +260,6 @@ jobs:
           & pwsh -File scripts/build-gui-windows.ps1 `
             -FreeTypePrefix $mingw `
             -HarfBuzzPrefix $mingw `
-            -VulkanInclude "$mingw\include" `
             -GuiOnly
           if ($LASTEXITCODE -ne 0) { throw "Windows GUI build failed" }
           if (-not (Test-Path -LiteralPath "bin\kephal-gui.exe" -PathType Leaf)) { throw "kephal-gui.exe is missing" }

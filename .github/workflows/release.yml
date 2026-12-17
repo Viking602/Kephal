@@ -102,7 +102,7 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Install MSYS2 FreeType, HarfBuzz & Vulkan headers
+      - name: Install MSYS2 FreeType and HarfBuzz
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -112,7 +112,6 @@ jobs:
           install: >-
             mingw-w64-x86_64-freetype
             mingw-w64-x86_64-harfbuzz
-            mingw-w64-x86_64-vulkan-headers
             mingw-w64-x86_64-binutils
 
       - name: Cache Spotify CEF 158 (Windows)
@@ -131,7 +130,6 @@ jobs:
           $env:PATH = "$mingw\bin;$env:PATH"
           $env:KEPHAL_FREETYPE_PREFIX = $mingw
           $env:KEPHAL_HARFBUZZ_PREFIX = $mingw
-          $env:ZUI_VULKAN_INCLUDE = "$mingw\include"
           if (-not (Test-Path "$mingw\bin\libfreetype.dll") -and (Test-Path "$mingw\bin\libfreetype-6.dll")) {
             Copy-Item "$mingw\bin\libfreetype-6.dll" "$mingw\bin\libfreetype.dll" -Force
           }
@@ -279,13 +277,13 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Cache macOS Vulkan & text dependencies (${{ matrix.arch }})
+      - name: Cache macOS text dependencies (${{ matrix.arch }})
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/kephal/macos-deps-${{ matrix.arch }}
-          key: macos-deps-mvk1.4.2-png1.6.59-ft2.14.1-hb15.2.0-${{ matrix.arch }}-v1
+          key: macos-deps-metal-png1.6.59-ft2.14.1-hb15.2.0-${{ matrix.arch }}-v1
 
-      - name: Build macOS Vulkan & text dependencies (${{ matrix.arch }})
+      - name: Build macOS text dependencies (${{ matrix.arch }})
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
@@ -297,8 +295,6 @@ jobs:
           bash packaging/macos/build-macos-deps.sh --arch "${{ matrix.arch }}" --prefix "$DEPS_DIR"
           {
             echo "KEPHAL_FREETYPE_PREFIX=${DEPS_DIR}"
-            echo "KEPHAL_MOLTENVK_LIBRARY=${DEPS_DIR}/lib/libMoltenVK.dylib"
-            echo "ZUI_VULKAN_INCLUDE=${DEPS_DIR}/include"
           } >> "$GITHUB_ENV"
 
       - name: Cache Spotify CEF 158 (macOS ${{ matrix.arch }})

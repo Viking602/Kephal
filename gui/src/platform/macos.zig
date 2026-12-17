@@ -369,6 +369,7 @@ pub const Window = struct {
         return .{
             .left = if (fullscreen) 0 else 78,
             .right = 0,
+            .top = if (fullscreen) 0 else @floatFromInt(self.title_height),
             .native_window_controls = true,
         };
     }

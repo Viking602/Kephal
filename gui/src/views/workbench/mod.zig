@@ -403,7 +403,7 @@ pub const WorkbenchState = struct {
             .cli_prompt = prompt,
         };
     }
-    pub fn deinitImages(s: *WorkbenchState, renderer: *ui.scene.vk.Renderer) void {
+    pub fn deinitImages(s: *WorkbenchState, renderer: *ui.scene.gpu.Renderer) void {
         if (s.images) |*cache| cache.deinit(renderer) catch |err| std.log.err("Attachment texture cleanup failed: {s}", .{@errorName(err)});
         s.images = null;
     }

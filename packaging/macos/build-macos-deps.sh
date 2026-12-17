@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build minimal self-contained macOS GUI dependencies (MoltenVK + Vulkan 1.4
-# headers, libpng, FreeType, HarfBuzz) for arm64 or amd64 without depending on
+# Build libpng, FreeType and HarfBuzz for arm64 or amd64 without depending on
 # Homebrew bottles (which are no longer published for x86_64 macOS 15+).
 
 TARGET_ARCH=""
@@ -45,24 +44,21 @@ case "$TARGET_ARCH" in
     ;;
 esac
 
-MOLTENVK_VER="1.4.2"
 LIBPNG_VER="1.6.59"
 FREETYPE_VER="2.14.1"
 FREETYPE_TAG="VER-2-14-1"
 HARFBUZZ_VER="15.2.0"
 DEPLOY_TARGET="13.0"
 
-STAMP="macos-${TARGET_ARCH}|mvk=${MOLTENVK_VER}|png=${LIBPNG_VER}|ft=${FREETYPE_VER}|hb=${HARFBUZZ_VER}|osx=${DEPLOY_TARGET}|v1"
+STAMP="macos-${TARGET_ARCH}|png=${LIBPNG_VER}|ft=${FREETYPE_VER}|hb=${HARFBUZZ_VER}|osx=${DEPLOY_TARGET}|v1"
 mkdir -p "$PREFIX"
 PREFIX="$(cd "$PREFIX" && pwd)"
 STAMP_FILE="${PREFIX}/.kephal-deps-stamp"
 
 if [[ -f "$STAMP_FILE" \
       && "$(cat "$STAMP_FILE" 2>/dev/null || true)" == "$STAMP" \
-      && -f "${PREFIX}/lib/libMoltenVK.dylib" \
       && -f "${PREFIX}/lib/libfreetype.dylib" \
-      && -f "${PREFIX}/lib/libharfbuzz.dylib" \
-      && -f "${PREFIX}/include/vulkan/vulkan_core.h" ]]; then
+      && -f "${PREFIX}/lib/libharfbuzz.dylib" ]]; then
   echo "Reusing cached macOS (${TARGET_ARCH}) deps at ${PREFIX}"
   exit 0
 fi
@@ -82,18 +78,6 @@ COMMON_CMAKE_FLAGS=(
   -DCMAKE_MACOSX_RPATH=OFF
   "-DCMAKE_INSTALL_NAME_DIR=${PREFIX}/lib"
 )
-
-echo "==> Fetching Khronos MoltenVK ${MOLTENVK_VER} (${MACOS_ARCH}) + Vulkan 1.4 headers..."
-curl -fsSL --retry 3 "https://github.com/KhronosGroup/MoltenVK/releases/download/v${MOLTENVK_VER}/MoltenVK-macos.tar" \
-  | tar -x -C "$WORK" MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib MoltenVK/MoltenVK/include/vulkan MoltenVK/MoltenVK/include/vk_video
-lipo -thin "$MACOS_ARCH" \
-  "$WORK/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" \
-  -output "${PREFIX}/lib/libMoltenVK.dylib"
-chmod 0755 "${PREFIX}/lib/libMoltenVK.dylib"
-rm -rf "${PREFIX}/include/vulkan" "${PREFIX}/include/vk_video"
-cp -R "$WORK/MoltenVK/MoltenVK/include/vulkan" "${PREFIX}/include/vulkan"
-cp -R "$WORK/MoltenVK/MoltenVK/include/vk_video" "${PREFIX}/include/vk_video"
-grep -q 'VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR' "${PREFIX}/include/vulkan/vulkan_core.h"
 
 echo "==> Building libpng ${LIBPNG_VER} (${MACOS_ARCH})..."
 curl -fsSL --retry 3 "https://github.com/pnggroup/libpng/archive/refs/tags/v${LIBPNG_VER}.tar.gz" \

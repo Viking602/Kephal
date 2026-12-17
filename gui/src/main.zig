@@ -480,7 +480,7 @@ const Host = struct {
         }
         d.flush() catch |err| logGuiError(d.io, d.config.dir, "exit.flush", err);
         d.flushBootstrapCache();
-        if (d.config.persist) if (d.c.renderer) |r| r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
+        if (builtin.os.tag == .linux and d.config.persist) if (d.c.renderer) |r| r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
         if (!h.smoke_mode and d.worker != null) d.shutdownDaemonIfIdle();
     }
     fn sampleFrame(h: *Host) !kit.scene.Mode {
@@ -510,7 +510,7 @@ const Host = struct {
         }
         const r = d.c.renderer.?;
         const ns = r.gpuTime(true);
-        std.debug.print("desktop {s} | {s} | {d}x{d} | {s} | GPU {d} ns | blur_passes {d}\n", .{ label, std.mem.sliceTo(&r.stats.adapter_name, 0), d.size.w, d.size.h, if (mode == .hit) "KEPHAL_VK_BACKDROP_HIT" else @tagName(mode), ns, r.stats.blur_passes });
+        std.debug.print("desktop {s} | {s} | {d}x{d} | {s} | GPU {d} ns | blur_passes {d}\n", .{ label, std.mem.sliceTo(&r.stats.adapter_name, 0), d.size.w, d.size.h, @tagName(mode), ns, r.stats.blur_passes });
         if (ns == 0 or (must_hit and (mode != .hit or r.stats.blur_passes != 0))) return error.SmokeTelemetryMismatch;
     }
     fn awaitAnimation(h: *Host) !void {
@@ -680,8 +680,13 @@ const Host = struct {
         d.store.connected = true;
         try d.store.select("p", "view");
         try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, d.a, bench_snapshot ++ "}"), "view");
+        // Both measured widgets need their expanded rails, including at Retina DPI.
+        const scale = kit.scene.number(h.window.dpi) / 96;
+        if (kit.scene.number(h.window.size().w) < 960 * scale) {
+            h.window.resize(@intFromFloat(960 * scale), @intFromFloat(600 * scale));
+            h.window.pump();
+        }
         try h.measure("workbench", false);
-        // The spinner sample is a thread row of the sidebar. TUI and terminal mode show sessions, not threads.
         if (d.work.surface.chrome().thread_list) try h.measureSpinner() else std.debug.print("desktop sidebar spinner | skipped: surface {s} has no thread list\n", .{d.work.surface.name()});
         try d.settingsTab(.appearance);
         try h.measure("settings", false);
@@ -825,7 +830,7 @@ pub fn main(init: std.process.Init) !void {
         if (app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = init.io, .data_dir = dir }, 0, Host.earlyWake, &host)) |w| {
             early_worker = w;
             // Pre-enqueue the home-screen bootstrap RPCs right now so they complete
-            // in parallel while the OS creates the window and Vulkan initializes.
+            // in parallel while the OS creates the window and GPU resources.
             const snap_body = std.json.Stringify.valueAlloc(a, app.protocol.ThreadParams{ .ThreadID = saved_thread }, .{ .emit_null_optional_fields = false }) catch "{\"ThreadID\":\"\"}";
             const launch = root.startSurface(opts.surface, if (saved_prefs) |sp| sp.value else .{});
             early_snapshot_ticket = submitEarly(w, launch, snap_body);
@@ -835,7 +840,7 @@ pub fn main(init: std.process.Init) !void {
     // Load persisted Vulkan pipeline cache (if present) so cold shader compilation is skipped.
     var pipeline_cache_bytes: ?[]u8 = null;
     defer if (pipeline_cache_bytes) |b| std.heap.c_allocator.free(b);
-    if (!opts.smoke) {
+    if (!opts.smoke and builtin.os.tag == .linux) {
         if (std.fs.path.join(a, &.{ dir, "vk-pipeline-cache.bin" })) |cache_path| {
             pipeline_cache_bytes = std.Io.Dir.cwd().readFileAlloc(init.io, cache_path, std.heap.c_allocator, .limited(32 << 20)) catch null;
         } else |_| {}
@@ -853,16 +858,17 @@ pub fn main(init: std.process.Init) !void {
     profile_freq = host.window.frequency;
     profMark(host.window.frequency, "window.openConfigured");
     const size = host.window.size();
-    const renderer = kit.vk_renderer.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes) catch |err| {
+    const renderer = kit.gpu.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes) catch |err| {
         logGuiError(init.io, dir, "startup.renderer_open", err);
         return err;
     };
     defer renderer.close();
-    // The Vulkan backends can retain individual swapchain images. Metal
-    // drawables are reacquired with an undefined layout on every frame.
-    renderer.direct_window = builtin.os.tag == .windows or builtin.os.tag == .linux;
+    renderer.direct_window = switch (builtin.os.tag) {
+        .windows, .linux, .macos => true,
+        else => false,
+    };
     profMark(host.window.frequency, "Renderer.open");
-    if (opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_PRESENT_MODE")) |value| {
+    if (builtin.os.tag == .linux and opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_PRESENT_MODE")) |value| {
         renderer.backend.target.mailbox = std.mem.eql(u8, value, "MAILBOX");
         renderer.backend.target.stale = true;
     };
@@ -988,8 +994,13 @@ test "terminal.first_output mark latches after the first call" {
     try std.testing.expect(first_terminal_output.load(.monotonic));
     markFirstTerminalOutput();
 }
-test "embedded theme wave SPIR-V and uniform buffer interface" {
-    try std.testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, kit.vk_renderer.theme_wave_shader[0..4], .little));
+test "native theme wave shader and uniform buffer interface" {
+    if (builtin.os.tag == .macos)
+        try std.testing.expect(std.mem.indexOf(u8, kit.gpu.theme_wave_shader, "fragment main0_out") != null)
+    else if (builtin.os.tag == .windows)
+        try std.testing.expectEqualStrings("DXBC", kit.gpu.theme_wave_shader[0..4])
+    else
+        try std.testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, kit.gpu.theme_wave_shader[0..4], .little));
     try std.testing.expectEqual(@as(usize, 272), @sizeOf(kit.scene.WaveUniforms));
     _ = root;
 }

@@ -1,5 +1,5 @@
 //! Browser chrome borrows daemon tab/library snapshots. The UI owner consumes
-//! each sidecar publication before acknowledging its slot. Vulkan textures live
+//! each sidecar publication before acknowledging its slot. GPU textures live
 //! until a tab is removed or the workspace is deinitialized (before its renderer).
 const std = @import("std");
 const ui = @import("ui");
@@ -12,7 +12,7 @@ const w = ui.widgets;
 const C = w.UiContext;
 const Rect = w.Rect;
 const rect = w.rect;
-const R = ui.vk_renderer.Renderer;
+const R = ui.gpu.Renderer;
 const Editor = core.editor_core.EditorCore;
 const shm = rich.browser_shm;
 const Record = shm.BrowserTabRecord;

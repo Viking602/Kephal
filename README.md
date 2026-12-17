@@ -33,7 +33,7 @@
 - **Pure-Zig Embedded Browser & Computer Use** — Includes a **pure-Zig CEF 158** out-of-process browser engine (`browser-engine/`) that loads the CEF C API at runtime (`dlopen` / `LoadLibraryExW`) and streams shared-memory zero-copy frames, Chrome-based web verification with DOM assertions and screenshots, and progressive-disclosure **Computer Use (CUA)** with automatic password and secure-input guards.
 - **Built-in MCP Servers, Custom Providers & Hooks** — Exposes session-scoped stdio MCP servers (`kephal`, `kephal_browser`, `kephal_computer`); routes custom OpenAI Responses, OpenAI Chat Completions, Anthropic Messages, Google Gemini, OpenCode Go (auto-merged into OpenCode when installed), and **Magpie** local gateway providers with unified model display names and local loopback protocol bridging; shares Codex OAuth across Codex, DimAgent, Pi, and OpenCode while keeping other OAuth logins strictly isolated; and supports lifecycle hooks (`hook-shim` — see [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)), Skills, MCP server discovery, and Pi marketplace extensions.
 - **End-to-End Encrypted Remote Relay** — Pair remote machines via QR code or SPAKE2 (`kephal relay`) to issue RPCs and proxy sessions over E2EE without opening inbound ports.
-- **Atelier Floating Island UI & Native Notifications** — Native desktop interface built on the project's own pure-Zig GPU renderer (`gui/src/gpu/`, `gui/src/ui/` — **Direct3D 11 + DXGI `Present1`** on Windows, **Vulkan 1.3** on macOS via MoltenVK and Linux Wayland) with calibrated Liquid Glass materials, 7 themes (**FireFly**, **Nebula Glass**, **Graphite**, **Velvet Eclipse**, **Glacier Violet**, **Wonder Horizon**, **Aurora Slate**), light/dark modes, bilingual UI (English / Chinese), Kubai layered animated emblems, **ProMotion 120 Hz VRR** smooth scrolling with zero-copy `scroll_blit`, animated bottom-docked `ask_user` and approval cards, native OS desktop notifications (WinRT Toast with AUMID registration on Windows, UserNotifications on macOS, freedesktop on Linux), and strict **0 FPS at rest** GPU efficiency.
+- **Atelier Floating Island UI & Native Notifications** — Native desktop interface built on the project's own pure-Zig GPU renderer (`gui/src/gpu/`, `gui/src/ui/` — **Direct3D 11 + DXGI `Present1`** on Windows, **Metal** on macOS, **Vulkan 1.3** on Linux Wayland) with calibrated Liquid Glass materials, 7 themes (**FireFly**, **Nebula Glass**, **Graphite**, **Velvet Eclipse**, **Glacier Violet**, **Wonder Horizon**, **Aurora Slate**), light/dark modes, bilingual UI (English / Chinese), Kubai layered animated emblems, **ProMotion 120 Hz VRR** smooth scrolling with zero-copy `scroll_blit`, animated bottom-docked `ask_user` and approval cards, native OS desktop notifications (WinRT Toast with AUMID registration on Windows, UserNotifications on macOS, freedesktop on Linux), and strict **0 FPS at rest** GPU efficiency.
 - **Local-First SQLite Storage & Compaction** — Persists sessions, turns, and artifacts in SQLite WAL with a six-domain segment cache, real `VACUUM` + idle auto-compaction, and seekable `.karc` session archives.
 
 ## Supported Agent Runtimes
@@ -63,7 +63,7 @@ Pre-release builds (e.g. `v1.0.0-alpha.1`, `beta`, `rc`) are published as GitHub
 ### Prerequisites
 
 - **Zig 0.17.1**
-- **GUI build dependencies** — FreeType, HarfBuzz, fontconfig, and Vulkan headers/loader on macOS/Linux; Windows uses native Direct3D 11 at runtime and MSYS2 FreeType, HarfBuzz & Vulkan headers at build time (on NixOS run build commands inside `nix develop`)
+- **GUI build dependencies** — FreeType and HarfBuzz on all platforms (MSYS2 for Windows). Linux also requires fontconfig, Vulkan headers and the Vulkan loader. Use `nix develop` on NixOS.
 - **Git**
 - At least one supported agent CLI installed and authenticated (Codex, Claude Code, AGY, Pi, DimAgent, or OpenCode)
 - *(Optional)* Chrome or Chromium for external web verification checks
@@ -265,8 +265,8 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
 │   ├── net/                 # Outbound HTTP/HTTP2/SSE client (libcurl / WinHTTP) & proxy detection
 │   ├── mcp/                 # MCP stdio <-> IPC bridges (`mcp`, `browser-mcp`, `computer-mcp`)
 │   └── updater/             # GitHub release check, SHA-256 verification & atomic self-replace
-├── gui/src/                 # Pure-Zig `kephal-gui` desktop app (Direct3D 11 on Windows, Vulkan 1.3 on macOS/Linux)
-│   ├── gpu/                 # Direct3D 11 & Vulkan 1.3 renderers, shaders, scroll-blit & GPU resource management
+├── gui/src/                 # Pure-Zig `kephal-gui` desktop app (Direct3D 11 on Windows, Metal on macOS, Vulkan 1.3 on Linux)
+│   ├── gpu/                 # Direct3D 11, Metal and Vulkan 1.3 renderers, shaders, scroll-blit & GPU resource management
 │   ├── ui/                  # Atelier Liquid Glass widgets, themes, Kubai motion icons, text shaping & scene compiler
 │   ├── views/               # workbench, workspace, studio (board & DAG canvas), and settings views
 │   ├── core/                # Layout engine, geometry, motion springs & virtual lists

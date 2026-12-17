@@ -27,6 +27,8 @@ pub const PathKind = enum { file, directory, new_directory };
 pub const TitlebarInsets = struct {
     left: f32 = 0,
     right: f32 = 0,
+    /// Bottom of the title bar with native controls, in logical points from the top.
+    top: f32 = 0,
     native_window_controls: bool = false,
 };
 pub const FontLookup = struct {
