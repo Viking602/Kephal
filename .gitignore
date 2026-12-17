@@ -1,4 +1,5 @@
 /bin/
+.DS_Store
 /dist/
 /.file/
 /docs/design-spec/
