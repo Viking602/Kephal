@@ -307,37 +307,50 @@ pub fn workspaceFileWithFolders(a: std.mem.Allocator, root: []const u8, folders:
     return error.FileOutsideWorkspace;
 }
 
-/// Validate an explicit absolute local path outside the active workspace.
-/// Relative traversals (`..`, `%2e%2e/...`) and UNC/network paths are rejected.
-pub fn externalAbsoluteFile(a: std.mem.Allocator, url: []const u8) ![]const u8 {
-    const decoded = try decodeLocalFileUrl(a, url);
-    if (!isAbsoluteNormalized(decoded) or hasParentSegment(decoded)) return error.FileOutsideWorkspace;
-    if (!std.fs.path.isAbsolute(decoded)) return error.FileOutsideWorkspace;
-    return try std.fs.path.resolveAlloc(a, &.{decoded});
+pub const ExternalFile = struct {
+    path: []const u8,
+    project_root_len: usize = 0,
+
+    // Check symlinks at open time, off the render thread for image previews.
+    pub fn checkedPath(file: ExternalFile, a: std.mem.Allocator, io: std.Io) ![]const u8 {
+        if (file.project_root_len == 0) return file.path;
+        const cwd = std.Io.Dir.cwd();
+        const root = try cwd.realPathFileAlloc(io, file.path[0..file.project_root_len], a);
+        const target = try cwd.realPathFileAlloc(io, file.path, a);
+        const sub = try std.fs.path.relativeAlloc(a, root, null, root, target);
+        if (sub.len == 0 or std.fs.path.isAbsolute(sub) or b.same(sub, "..") or
+            std.mem.startsWith(u8, sub, ".." ++ std.fs.path.sep_str)) return error.FileOutsideWorkspace;
+        return target;
+    }
+};
+
+fn underProject(a: std.mem.Allocator, root: []const u8, path: []const u8) !?ExternalFile {
+    if (!std.fs.path.isAbsolute(root)) return null;
+    const sub = try relativeInsideRoot(a, root, path) orelse return null;
+    const base = try std.fs.path.resolveAlloc(a, &.{root});
+    return .{ .path = try std.fs.path.resolveAlloc(a, &.{ base, sub }), .project_root_len = base.len };
 }
 
-/// Resolve an explicit absolute local file path if it lies inside any
-/// registered Kephal project (or one of its multi-folder Workspace folders).
-pub fn projectLocalFile(a: std.mem.Allocator, projects: []const b.p.Project, url: []const u8) !?[]const u8 {
-    const decoded = decodeLocalFileUrl(a, url) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return null,
+/// Resolve relative links from the active worktree only. Outside it, only
+/// registered destinations can be reached without an explicit absolute path.
+pub fn externalFile(a: std.mem.Allocator, root: []const u8, projects: []const b.p.Project, url: []const u8) !ExternalFile {
+    const decoded = try decodeLocalFileUrl(a, url);
+    const absolute = isAbsoluteNormalized(decoded);
+    const path = if (absolute) blk: {
+        if (!std.fs.path.isAbsolute(decoded) or hasParentSegment(decoded)) return error.FileOutsideWorkspace;
+        break :blk decoded;
+    } else blk: {
+        if (!std.fs.path.isAbsolute(root) or std.mem.indexOfScalar(u8, decoded, ':') != null) return error.FileOutsideWorkspace;
+        break :blk try std.fs.path.resolveAlloc(a, &.{ root, decoded });
     };
-    if (!isAbsoluteNormalized(decoded) or hasParentSegment(decoded)) return null;
     for (projects) |proj| {
-        if (proj.Path.len != 0) {
-            if (try relativeInsideRoot(a, proj.Path, decoded)) |sub| {
-                return try std.fs.path.resolveAlloc(a, &.{ proj.Path, sub });
-            }
-        }
+        if (try underProject(a, proj.Path, path)) |file| return file;
         for (proj.Folders orelse &.{}) |folder| {
-            if (folder.Path.len == 0) continue;
-            if (try relativeInsideRoot(a, folder.Path, decoded)) |sub| {
-                return try std.fs.path.resolveAlloc(a, &.{ folder.Path, sub });
-            }
+            if (try underProject(a, folder.Path, path)) |file| return file;
         }
     }
-    return null;
+    if (!absolute) return error.FileOutsideWorkspace;
+    return .{ .path = try std.fs.path.resolveAlloc(a, &.{path}) };
 }
 
 fn fileLabel(c: *b.C, path: []const u8, label: []const u8) ![]const u8 {
@@ -1349,6 +1362,7 @@ fn listMarker(c: *b.C, block: md.Block, x: f32, baseline: f32, size: f32) !void 
 
 const InlineImage = struct {
     path: []const u8,
+    project_root_len: usize = 0,
     url: []const u8,
     alt: []const u8,
     link: []const u8 = "",
@@ -1381,6 +1395,7 @@ fn inlineImage(f: *b.Frame, key: u64, doc: *const md.Document, span: md.InlineSp
     const remote = std.ascii.startsWithIgnoreCase(url, "https://");
     if (remote and span.kind != .image and link.len == 0) return null;
     if (!isSafeImageUrl(url)) return null;
+    var project_root_len: usize = 0;
     const path = if (remote) url else blk: {
         const root = b.fallback(f.thread.Worktree, f.project.Path);
         const folders = f.project.Folders orelse &.{};
@@ -1400,21 +1415,18 @@ fn inlineImage(f: *b.Frame, key: u64, doc: *const md.Document, span: md.InlineSp
         } else |err| switch (err) {
             error.OutOfMemory => return err,
             error.FileOutsideWorkspace, error.NoActiveProject => {
-                // Allow inline preview for clean absolute image links inside any
-                // registered Kephal project (e.g. sibling frontend/backend repo).
-                const projects = f.snap.Projects orelse &.{};
-                if (projectLocalFile(a, projects, url) catch |perr| switch (perr) {
+                const file = externalFile(a, root, f.snap.Projects orelse &.{}, url) catch |perr| switch (perr) {
                     error.OutOfMemory => return perr,
-                    else => null,
-                }) |abs| {
-                    break :blk abs;
-                }
-                return null;
+                    else => return null,
+                };
+                if (file.project_root_len == 0) return null;
+                project_root_len = file.project_root_len;
+                break :blk file.path;
             },
             else => return null,
         }
     };
-    return .{ .path = path, .url = url, .alt = b.fallback(alt, std.fs.path.basename(path)), .link = link, .local = !remote, .key = key };
+    return .{ .path = path, .project_root_len = project_root_len, .url = url, .alt = b.fallback(alt, std.fs.path.basename(path)), .link = link, .local = !remote, .key = key };
 }
 
 // A label with emphasis or inline code can have several spans for one URL.
@@ -1422,7 +1434,8 @@ fn inlineImage(f: *b.Frame, key: u64, doc: *const md.Document, span: md.InlineSp
 fn collectImages(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block) !BlockImages {
     var result: BlockImages = .{};
     var previous: ?md.Text = null;
-    for (block.spans.slice(doc.spans), 0..) |span, i| {
+    const items = block.spans.slice(doc.spans);
+    for (items, 0..) |span, i| {
         if (span.url) |ref| {
             if (previous != null and std.meta.eql(previous.?, ref)) continue;
             previous = ref;
@@ -1431,9 +1444,13 @@ fn collectImages(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block
                 continue;
             }
         } else {
+            const between_links = previous != null and i + 1 < items.len and items[i + 1].url != null;
             previous = null;
-            if (span.kind == .soft_break or span.kind == .hard_break or
-                (span.kind == .text and std.mem.trim(u8, doc.text(span.text), " \r\n\t").len == 0)) continue;
+            if (span.kind == .soft_break or span.kind == .hard_break) continue;
+            if (span.kind == .text) {
+                const text = std.mem.trim(u8, doc.text(span.text), " \r\n\t");
+                if (text.len == 0 or (between_links and b.same(text, "·"))) continue;
+            }
         }
         result.has_text = true;
     }
@@ -1449,10 +1466,10 @@ fn imageDimensions(w: f32, h: f32, area_w: f32, group: bool) ThumbnailSize {
     return .{ .w = w * scale, .h = h * scale, .radius = if (compact) 6 else 10 };
 }
 
-fn imageFooter(f: *b.Frame, img: InlineImage) !void {
+fn imageFooter(f: *b.Frame, img: InlineImage) !bool {
     const c = f.c;
     const r = img.footer;
-    if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
+    if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
     const caption = f.s.tr("Show in folder", "打开目录");
     const width = 30 + try b.textWidth(c, caption, 11.5, .medium);
     const compact = r.w < width + 66;
@@ -1466,7 +1483,12 @@ fn imageFooter(f: *b.Frame, img: InlineImage) !void {
     if (!compact) try c.labelWeight(rect(action.x + 23, r.y, action.w - 25, 24), caption, 11.5, .medium, ink, false);
     if (compact and hit.hovered) try b.w.tooltip(c, action, caption);
     const label = rect(r.x + 2, r.y, @max(0, action.x - r.x - 6), 24);
-    try c.label(label, std.fs.path.basename(img.path), 11.5, c.palette.text_subtle, false);
+    const file_id = b.keyId(img.key, "filename");
+    const file = try c.control(file_id, label, true);
+    if (c.contextClick(file_id) != null) f.context_link = img.url;
+    const active = file.hovered or (file.focused and c.focus_visible);
+    try c.label(label, std.fs.path.basename(img.path), 11.5, if (active) c.palette.accent else c.palette.text_subtle, false);
+    return file.clicked;
 }
 
 fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
@@ -1478,7 +1500,7 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
     var clicked: ?usize = null;
     var row_start: usize = 0;
     for (images, 0..) |*img, i| {
-        if (f.s.images) |*cache| img.texture = try cache.get(c, img.path, .inline_view);
+        if (f.s.images) |*cache| img.texture = try cache.getScoped(c, img.path, .inline_view, img.project_root_len);
         const dims: ThumbnailSize = if (img.texture) |tex| imageDimensions(b.num(tex.original_width), b.num(tex.original_height), area.w, images.len > 1) else .{ .w = @min(area.w, 38.5 + try b.textWidth(c, img.alt, 12, b.weight(560))), .h = 28, .radius = 8 };
         const footer = img.texture != null and img.local and img.link.len == 0 and area.w >= 28;
         const width = if (footer) @min(area.w, @max(dims.w, 180)) else dims.w;
@@ -1498,6 +1520,7 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
     alignImages(images[row_start..], line_h);
     if (draw) for (images) |img| {
         const hit = try c.control(img.key, img.box, true);
+        const filename_clicked = try imageFooter(f, img);
         if (c.contextClick(img.key) != null) f.context_link = b.fallback(img.link, img.url);
         if (img.texture) |tex| {
             if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) {
@@ -1506,7 +1529,7 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
                 f.s.lightbox.closing_origin_rect = img.box;
             }
             if (img.link.len == 0) {
-                if (hit.clicked) clicked = gallery.items.len;
+                if (hit.clicked or filename_clicked) clicked = gallery.items.len;
                 try gallery.append(c.temp(), .{ .path = img.path, .title = img.alt, .tile = img.box, .key = img.key, .size = 0, .radius = img.radius });
             }
             if (!f.s.lightbox.isOriginHidden(img.key, c.scheduler.reduce_motion)) {
@@ -1535,7 +1558,6 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
             try c.labelWeight(rect(img.box.x + 28.5, img.box.y, @max(0, img.box.w - 38.5), 28), img.alt, 12, b.weight(560), c.palette.text, false);
             if (hit.clicked and img.local and img.link.len == 0) try f.emit(.{ .open_link = img.url });
         }
-        try imageFooter(f, img);
         if (hit.clicked and img.link.len > 0) try f.emit(.{ .open_link = img.link });
     };
     if (clicked) |idx| try b.image_lightbox.openAttachmentGallery(f, gallery.items, idx);
@@ -1549,6 +1571,63 @@ fn alignImages(images: []InlineImage, height: f32) void {
         img.box.y += shift;
         img.footer.y += shift;
     }
+}
+
+test "image links can reach registered sibling projects and folders only from the active root" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = if (@import("builtin").os.tag == .windows) "C:/repos" else "/repos";
+    const root = base ++ "/api";
+    const projects = [_]b.p.Project{
+        .{ .Path = base ++ "/web" },
+        .{ .Folders = &.{.{ .Alias = "assets", .Path = base ++ "/design" }} },
+    };
+    const file = try externalFile(a, root, &projects, "../web/a%2520b.png#preview");
+    try t.expectEqualStrings(try std.fs.path.resolveAlloc(a, &.{base ++ "/web/a%20b.png"}), file.path);
+    try t.expectEqualStrings(try std.fs.path.resolveAlloc(a, &.{base ++ "/web"}), file.path[0..file.project_root_len]);
+    const folder = try externalFile(a, root, &projects, "..%5Cdesign%5Cicon.svg?raw");
+    try t.expectEqualStrings(try std.fs.path.resolveAlloc(a, &.{base ++ "/design/icon.svg"}), folder.path);
+    try t.expectError(error.FileOutsideWorkspace, externalFile(a, "", &projects, "../web/a.png"));
+    for ([_][]const u8{
+        "../web-backup/image.png", "%2e%2e/web/../private/a.png", base ++ "/api/../web/a.png",
+        "file://server/web/a.png", "%5C%5Cserver/web/a.png",
+    }) |url| try t.expectError(error.FileOutsideWorkspace, externalFile(a, root, &projects, url));
+    try t.expectEqual(0, (try externalFile(a, root, &projects, base ++ "/other/a.png")).project_root_len);
+    try t.expectEqualStrings("img/a.png", try workspaceFile(a, root, "./img/a.png#preview"));
+}
+
+test "image-only links separated by a middle dot render once, while mixed prose stays selectable" {
+    const a = std.testing.allocator;
+    const tester = try b.ui.tester.Tester.init(a, 600, 400, true);
+    defer tester.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    const root = if (@import("builtin").os.tag == .windows) "C:/repos" else "/repos";
+    var f = b.Frame{
+        .c = tester.ctx,
+        .s = &work,
+        .store = &store,
+        .thread = .{ .Worktree = root ++ "/api" },
+        .snap = .{ .Projects = &.{.{ .Path = root }} },
+    };
+    var doc = try md.parse(a,
+        \\[one](../web/one.png) · [two](../web/two.png)
+        \\
+        \\See [one](../web/one.png) · [two](../web/two.png)
+        \\
+        \\[one](../web/one.png) · [other](../../private.png)
+    );
+    defer doc.deinit();
+    const images = try collectImages(&f, 1, &doc, doc.blocks[0]);
+    try std.testing.expectEqual(2, images.gallery.items.len);
+    try std.testing.expect(!images.has_text);
+    try std.testing.expect((try collectImages(&f, 2, &doc, doc.blocks[1])).has_text);
+    const mixed = try collectImages(&f, 3, &doc, doc.blocks[2]);
+    try std.testing.expect(mixed.has_text and mixed.gallery.items.len == 1);
 }
 
 test "Markdown thumbnail bounds preserve aspect and badge radius" {

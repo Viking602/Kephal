@@ -562,7 +562,7 @@ pub const Flow = struct {
                 if (c.contextClick(link_id) != null) flow.f.context_link = url;
                 if (hit.clicked) {
                     if (s.preview_web and s.file != null) {
-                        try flow.f.emit(.{ .preview_local_web = s.file.? });
+                        try flow.f.emit(.{ .preview_local_web = url });
                     } else {
                         try flow.f.emit(.{ .open_link = url });
                     }

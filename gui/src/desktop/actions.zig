@@ -240,10 +240,17 @@ fn fileUrlFromPath(a: std.mem.Allocator, path: Str) !Str {
     for (norm) |*ch| if (ch.* == '\\') {
         ch.* = '/';
     };
-    if (norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':') {
-        return std.fmt.allocPrint(a, "file:///{s}", .{norm});
-    }
-    return std.fmt.allocPrint(a, "file://{s}", .{norm});
+    const drive = norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':';
+    const escaped = std.fmt.alt(std.Uri.Component{ .raw = norm }, .formatPath);
+    return std.fmt.allocPrint(a, "file://{s}{f}", .{ if (drive) "/" else "", escaped });
+}
+
+test "local preview URLs preserve literal path characters after a single decode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("file:///tmp/%252e%252e/a%20%23b.svg", try fileUrlFromPath(a, "/tmp/%2e%2e/a #b.svg"));
+    try std.testing.expectEqualStrings("file:///C:/repo/a%20b.html", try fileUrlFromPath(a, "C:\\repo\\a b.html"));
 }
 
 fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
@@ -266,6 +273,11 @@ fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
     d.citation = .{ .ticket = ticket, .first = first, .last = last };
 }
 
+fn externalChatFile(d: *D, root_dir: Str, url: Str) !wb.markdown_view.ExternalFile {
+    const projects: []const p.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
+    return wb.markdown_view.externalFile(d.c.temp(), root_dir, projects, url);
+}
+
 fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
     if (wb.markdown_view.fileTarget(url) == null) {
         if (mode == .reveal) return error.InvalidFilePath;
@@ -284,11 +296,9 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
             else => return err,
         }
     }
-    // Outside the active workspace: allow only clean absolute local paths
-    // (relative `..` traversals and UNC/network paths remain rejected).
-    const abs = try wb.markdown_view.externalAbsoluteFile(temp, url);
-    const projects: []const p.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
-    const in_registered_project = (try wb.markdown_view.projectLocalFile(temp, projects, url)) != null;
+    const file = try externalChatFile(d, root_dir, url);
+    const abs = try file.checkedPath(temp, d.io);
+    const in_registered_project = file.project_root_len != 0;
     const is_image = wb.markdown_view.isLocalImagePath(abs);
     switch (mode) {
         .reveal => {
@@ -313,6 +323,38 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
             }
             return error.FileOutsideWorkspace;
         },
+    }
+}
+
+test "chat image links resolve from the thread worktree inside a registered parent" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "repos/api");
+    try tmp.dir.createDirPath(t.io, "repos/web");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repos/web/screen 1.png", .data = "test" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "private.png", .data = "test" });
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.c.beginFrame(800, 600, 1, 0);
+    const a = d.c.temp();
+    const repos = try tmp.dir.realPathFileAlloc(t.io, "repos", a);
+    const worktree = try tmp.dir.realPathFileAlloc(t.io, "repos/api", a);
+    const snap = try std.json.Stringify.valueAlloc(a, p.Snapshot{
+        .Projects = &.{.{ .ID = "p", .Path = repos }},
+        .Threads = &.{.{ .ID = "t", .ProjectID = "p", .Worktree = worktree }},
+    }, .{});
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, t.allocator, snap), "t");
+    try openChatLink(&d, "../web/screen%201.png#preview", .normal);
+    const lightbox = &d.work.lightbox;
+    try t.expect(lightbox.open);
+    try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "repos/web/screen 1.png", a), lightbox.path_buf[0..lightbox.path_len]);
+    try t.expectError(error.FileNotFound, openChatLink(&d, "../web/missing.png", .normal));
+    try t.expectError(error.FileOutsideWorkspace, openChatLink(&d, "../../private.png", .normal));
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.symLink(t.io, "../../private.png", "repos/web/link.png", .{});
+        try t.expectError(error.FileOutsideWorkspace, openChatLink(&d, "../web/link.png", .normal));
     }
 }
 
@@ -696,15 +738,12 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             else blk: {
                 const root_dir = workspaceRoot(d) catch "";
                 const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
-                const full = if (root_dir.len != 0)
-                    if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, path)) |rel|
-                        try resolveWorkspaceDiskPath(temp, root_dir, folders, rel)
-                    else |err| switch (err) {
-                        error.FileOutsideWorkspace => try wb.markdown_view.externalAbsoluteFile(temp, path),
-                        else => return err,
-                    }
-                else
-                    try wb.markdown_view.externalAbsoluteFile(temp, path);
+                const full = if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, path)) |rel|
+                    try resolveWorkspaceDiskPath(temp, root_dir, folders, rel)
+                else |err| switch (err) {
+                    error.FileOutsideWorkspace, error.NoActiveProject => try (try externalChatFile(d, root_dir, path)).checkedPath(temp, d.io),
+                    else => return err,
+                };
                 break :blk try fileUrlFromPath(temp, full);
             };
             d.pane.tab = .browser;
