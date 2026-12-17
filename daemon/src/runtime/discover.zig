@@ -20,6 +20,7 @@ const provider_catalog = @import("../providers/catalog.zig");
 const workspace = @import("../workspace/workspace.zig");
 const opencode = @import("opencode.zig");
 const preview = @import("preview.zig");
+const processes = @import("thread_lock.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -574,18 +575,57 @@ fn serviceTierDisplayName(tier: []const u8) []const u8 {
 /// Essential on Windows where `std.posix.poll` is unavailable for child pipe handles.
 const ProbeWatchdog = struct {
     done: std.atomic.Value(bool) = .init(false),
-    child: *std.process.Child,
+    id: std.process.Child.Id,
     io: std.Io,
     timeout_ms: i64,
+    thread: std.Thread = undefined,
+
+    fn start(self: *ProbeWatchdog, child: *std.process.Child, io: std.Io, timeout_ms: i64) !void {
+        errdefer child.kill(io);
+        self.* = .{ .id = child.id.?, .io = io, .timeout_ms = timeout_ms };
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    // Only the probing thread owns the pipe handles and reaps the process.
+    // Join first so its PID/handle stays reserved through the timeout signal.
+    fn finish(self: *ProbeWatchdog, child: *std.process.Child) void {
+        self.done.store(true, .release);
+        self.thread.join();
+        child.kill(self.io);
+    }
 
     fn run(self: *ProbeWatchdog) void {
         var waited: i64 = 0;
         while (waited < self.timeout_ms and !self.done.load(.acquire)) : (waited += 50) {
             std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch break;
         }
-        if (!self.done.load(.acquire)) self.child.kill(self.io);
+        if (!self.done.load(.acquire)) processes.terminateChild(self.id, true);
     }
 };
+
+test "timed-out probe signals its child without closing the reader or reaping twice" {
+    if (is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 4 & wait" },
+        .pgid = processes.child_pgid,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var watch: ProbeWatchdog = undefined;
+    try watch.start(&child, io, 50);
+    defer watch.finish(&child);
+    var buf: [16]u8 = undefined;
+    const start = std.Io.Clock.awake.now(io).toMilliseconds();
+    const n = child.stdout.?.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => return err,
+    };
+    try std.testing.expectEqual(0, n);
+    try std.testing.expect(child.id != null and child.stdout != null and child.stdin != null);
+    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - start < 2500);
+}
 
 fn buildBatchOrDirectArgvAlloc(
     temp: Allocator,
@@ -1045,20 +1085,13 @@ fn probeAgyModelsJsonAlloc(
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
+            .pgid = processes.child_pgid,
             .create_no_window = true,
         })) |child_val| {
             var child = child_val;
-            var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
-            const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-            defer {
-                wd.done.store(true, .release);
-                if (child.stdin) |*in_f| {
-                    in_f.close(io);
-                    child.stdin = null;
-                }
-                child.kill(io);
-                if (wth) |th| th.join();
-            }
+            var wd: ProbeWatchdog = undefined;
+            try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+            defer wd.finish(&child);
 
             if (child.stdin) |*in_f| {
                 const init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"kephal\",\"title\":\"Kephal\"}}}\n";
@@ -1361,15 +1394,12 @@ fn probeCodexModelsJsonAlloc(
                 .stdin = .ignore,
                 .stdout = .pipe,
                 .stderr = .ignore,
+                .pgid = processes.child_pgid,
                 .create_no_window = true,
             }) catch return;
-            var d_wd = ProbeWatchdog{ .child = &d_child, .io = dio, .timeout_ms = self.timeout_ms };
-            const d_wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&d_wd}) catch null;
-            defer {
-                d_wd.done.store(true, .release);
-                d_child.kill(dio);
-                if (d_wth) |th| th.join();
-            }
+            var d_wd: ProbeWatchdog = undefined;
+            d_wd.start(&d_child, dio, self.timeout_ms) catch return;
+            defer d_wd.finish(&d_child);
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(self.a);
             if (d_child.stdout) |*out_f| {
@@ -1409,19 +1439,12 @@ fn probeCodexModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = processes.child_pgid,
         .create_no_window = true,
     });
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
-    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-    defer {
-        wd.done.store(true, .release);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        child.kill(io);
-        if (wth) |th| th.join();
-    }
+    var wd: ProbeWatchdog = undefined;
+    try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+    defer wd.finish(&child);
 
     const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
     var stdin_file = child.stdin orelse return error.MissingStdin;
@@ -1711,19 +1734,12 @@ fn probeClaudeModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = processes.child_pgid,
         .create_no_window = true,
     });
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
-    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-    defer {
-        wd.done.store(true, .release);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        child.kill(io);
-        if (wth) |th| th.join();
-    }
+    var wd: ProbeWatchdog = undefined;
+    try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+    defer wd.finish(&child);
 
     if (child.stdin) |*in_f| {
         in_f.writeStreamingAll(io, "{\"type\":\"control_request\",\"request_id\":\"init_1\",\"request\":{\"subtype\":\"initialize\"}}\n") catch {};
@@ -2024,20 +2040,13 @@ fn probePiModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = processes.child_pgid,
         .create_no_window = true,
     });
     const budget_ms: i64 = @max(timeout_ms, 2500);
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = budget_ms };
-    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-    defer {
-        wd.done.store(true, .release);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        child.kill(io);
-        if (wth) |th| th.join();
-    }
+    var wd: ProbeWatchdog = undefined;
+    try wd.start(&child, io, budget_ms);
+    defer wd.finish(&child);
 
     if (child.stdin) |*in_f| {
         var w = in_f.writerStreaming(io, &.{});
@@ -2114,20 +2123,13 @@ fn probeListModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = processes.child_pgid,
         .create_no_window = true,
     });
     const budget_ms: i64 = @min(@max(timeout_ms, 2500), 25_000);
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = budget_ms };
-    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-    defer {
-        wd.done.store(true, .release);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        child.kill(io);
-        if (wth) |th| th.join();
-    }
+    var wd: ProbeWatchdog = undefined;
+    try wd.start(&child, io, budget_ms);
+    defer wd.finish(&child);
     if (child.stdin) |*in_f| {
         in_f.close(io);
         child.stdin = null;
