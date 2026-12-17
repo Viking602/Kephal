@@ -1562,8 +1562,7 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
     var cursor_y = inner.y;
     if (in_wait) {
         const side = stream.waitFigureSide(chat_px);
-        const eff = cfg.resolveEffect(if (show_prose) .prose else .code);
-        try stream.paintWaitFigure(c, rect(inner.x, cursor_y, side, side), eff, true, 1.0);
+        try stream.paintWaitFigure(c, rect(inner.x, cursor_y, side, side), true);
         try c.label(rect(inner.x + side + 10, cursor_y, @max(0, inner.w - side - 10), side), s.local("Waiting for first token…", "等待首个字抵达…"), 12, pal.text_subtle, false);
     } else {
         if (show_prose) {
@@ -1712,7 +1711,7 @@ pub fn streamingTextSection(p: *l.Pane) !void {
     // 4. Waiting figure toggle
     const wait_r = try p.flatRow(
         s.local("Waiting figure", "等待图形"),
-        s.local("Show a living figure where the reply begins before the first token arrives.", "在首个字符抵达前，于回复起始位置展示呼吸式等待图形，替代通用旋转图标。"),
+        s.local("Show the Kephal mark where the reply will begin while waiting for the first token.", "等待首个字符时，在回复起始位置显示 Kephal 星环。"),
         44,
         24,
         true,

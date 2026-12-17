@@ -20,6 +20,7 @@ const ReplyWrap = struct {
     shown: usize,
     height: b.core.motion.Spring,
     extra: f32,
+    footer: f32 = 0,
 
     fn measure(s: *State, stamp: ReplyMeasure, prose: f32, extra: f32) void {
         if (s.reply_wrap) |*wrap| {
@@ -44,14 +45,23 @@ const ReplyWrap = struct {
     }
 
     fn visible(wrap: *const ReplyWrap, scale: f32) f32 {
-        // Move the baseline and the scroll origin by the same device pixels.
-        const hidden = @round((wrap.height.target - wrap.height.value) * scale) / scale;
+        // Match snapHeight at both endpoints. Rounding only their difference
+        // can make a growing paragraph shrink by a pixel on its first frame.
+        const hidden = (@ceil(wrap.height.target * scale) - @ceil(wrap.height.value * scale)) / scale;
         return @floatCast(wrap.height.target - hidden);
     }
 
     fn advance(wrap: *ReplyWrap, f: *b.Frame) f32 {
         const c = f.c;
         if (c.scheduler.reduce_motion or !motionAllowed(f)) wrap.height.snap();
+        // The last delta can introduce a new line. The previous frame interval
+        // elapsed before it arrived, often at the slower streaming cadence.
+        if (f.s.timeline.reply_finish) |finish| {
+            if (finish.key == wrap.key and finish.stopped == c.now and wrap.height.active) {
+                c.animate();
+                return wrap.extra + wrap.visible(c.scale);
+            }
+        }
         if (wrap.height.step(c.dt)) {
             if ((wrap.height.target - wrap.height.value) * c.scale < 0.5) {
                 wrap.height.snap();
@@ -80,7 +90,8 @@ const ReplyIntro = struct {
         for (@max(start, 1)..total) |i| {
             const g = s.segments.items[i];
             const thinking = g.kind == .reasoning and g.live;
-            if (!thinking and !g.activity_footer and !betweenSteps(s, g)) continue;
+            const footer = s.showingReplyFooter(g);
+            if (!thinking and !footer and !betweenSteps(s, g)) continue;
             const at = s.arrival_times.get(g.key) orelse continue;
             const e = f.store.timeline[g.start];
             if (!thinking and (!g.omit_avatar or !b.same(e.Kind, "assistant"))) continue;
@@ -98,16 +109,15 @@ const ReplyIntro = struct {
                 continue;
             }
             const full = s.row_heights.get(g.key) orelse continue;
-            const prose = full - semanticGap(f, s, i, total) - @as(f32, if (g.activity_footer) activity_height else 0);
-            // A standalone indicator (including a 1.5x line-height wait figure) already owns
-            // its slot. A previous tool heading stays behind, so the incoming footer needs its own slot.
-            const wait_slot = @max(activity_slot, s.prev_now_slot);
+            const prose = full - semanticGap(f, s, i, total) - @as(f32, if (footer) activity_height else 0);
+            // The standalone status already owns its slot. A previous tool
+            // heading stays behind, so the incoming footer needs its own slot.
             const growth = if (thinking)
-                (if (step) full else @max(0, full - wait_slot))
-            else if (step) prose + activity_slot else @max(0, prose - (wait_slot - activity_slot));
+                (if (step) full else @max(0, full - activity_slot))
+            else if (step) prose + activity_slot else @max(0, prose);
             hidden += @round(growth * (1 - u) * c.scale) / c.scale;
             if (step and source == null) source = prev.key;
-            if (g.activity_footer) opacity = u;
+            if (footer) opacity = u;
         }
         if (hidden <= 0) return null;
         c.animateAmbient();
@@ -148,6 +158,7 @@ const ReplyMeasure = struct {
     top_pad: f32,
     gap: f32,
     has_usage: bool,
+    finishing: bool = false,
     kind: Kind,
 };
 const Set = std.AutoHashMapUnmanaged(u64, void);
@@ -488,7 +499,6 @@ pub const State = struct {
     /// the turn completes, so a reopened turn shows the same fold state as the run.
     superseded_steps: Set = .empty,
     show_now: bool = false,
-    prev_now_slot: f32 = activity_slot,
     queued_runs: std.ArrayList(usize) = .empty,
     queued_revision: ?u64 = null,
     queue_collapsed: bool = false,
@@ -541,6 +551,7 @@ pub const State = struct {
     hooks_expanded: Set = .empty,
     revision: ?u64 = null,
     thread: ?u64 = null,
+    loading_since: ?f64 = null,
     first_seq: ?i64 = null,
     history_slot: bool = false,
     top_pad: f32 = 0,
@@ -548,12 +559,14 @@ pub const State = struct {
     measured_tail: [3]?ReplyMeasure = @splat(null),
     reply_wrap: ?ReplyWrap = null,
     reply_intro: ?ReplyIntro = null,
+    reply_finish: ?ReplyFinish = null,
     row_keys: std.ArrayList(u64) = .empty,
     segment_keys_dirty: bool = true,
     row_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     // Same-frame correction for rows after a newly wrapped or expanded entry.
     paint_offset: f32 = 0,
     painted_scroll_y: ?f64 = null,
+    scroll_cache_origin: f64 = 0,
     live_row_painted: bool = false,
     suppress_row_hover: bool = false,
     measurements: std.ArrayList(SizeChange) = .empty,
@@ -584,6 +597,12 @@ pub const State = struct {
     read_cards: read_card.Cache = .{},
     content_version: u64 = 0,
     turn_folds: std.AutoHashMapUnmanaged(u64, TurnFold) = .empty,
+    fn showingReplyFooter(s: *const State, g: Segment) bool {
+        if (g.activity_footer) return true;
+        const finish = s.reply_finish orelse return false;
+        return finish.key == g.key and finish.settled == null;
+    }
+
     fn turnFoldProgress(s: *const State, key: u64, want_open: bool) f32 {
         if (s.turn_folds.get(key)) |tf| return std.math.clamp(@as(f32, @floatCast(tf.tween.value)), 0, 1);
         return if (want_open) 1 else 0;
@@ -1555,7 +1574,9 @@ fn segments(f: *b.Frame) !usize {
         try appendTurn(f, raw.items[group_start..], group_run, group_live, durations.get(group_run) orelse 0);
         emitted_live = emitted_live or group_live;
     } else try s.segments.appendSlice(f.s.allocator, raw.items[group_start..]);
-    if (f.run != null and !emitted_live) try appendTurn(f, &.{}, f.run.?.ID, true, 0);
+    // Runs are global. A new selection can already have a live run and
+    // queued messages even though its conversation has not arrived yet.
+    if (f.run != null and !emitted_live and !f.store.timeline_pending) try appendTurn(f, &.{}, f.run.?.ID, true, 0);
     if (s.latest_plan == null) {
         s.dock_expanded = false;
         s.dock_drag = null;
@@ -1721,7 +1742,7 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
         if (display.len == 0 and tool_live and f.s.stream_config.wait_figure) {
             const box_h: f32 = 30;
             try c.border(rect(r.x, box_y, r.w, box_h), 10, out_bg, out_border, 1);
-            try stream.paintWaitFigure(c, rect(r.x + 10, box_y + 6, 18, 18), f.s.stream_config.resolveEffect(.code), motionAllowed(f), 1.0);
+            try stream.paintWaitFigure(c, rect(r.x + 10, box_y + 6, 18, 18), motionAllowed(f));
             height += box_h;
         } else {
             var layout = try c.text.layoutLines(c.temp(), display, spec, @max(1, (r.w - 22) * c.scale), .word, false);
@@ -1749,18 +1770,26 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
 }
 
 fn stop(f: *b.Frame, r: b.R) !void {
+    const hit = try f.c.control(b.id("trace.stop"), r, true);
+    try paintStop(f, r, hit);
+    if (hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
+}
+
+fn paintStop(f: *b.Frame, r: b.R, hit: w.Interaction) !void {
     const c = f.c;
-    const hit = try c.control(b.id("trace.stop"), r, true);
     if (hit.hovered or hit.focused) try c.box(r, 7, b.ui.theme.withAlpha(c.palette.fail_accent, 0.09));
     const cap = rect(r.x + 6, r.y + (r.h - 16) / 2, try escWidth(c), 16);
     const ink = if (hit.hovered) c.palette.fail_accent else c.palette.text_subtle;
     try c.border(cap, 4, b.ui.theme.withAlpha(c.palette.surface, 0.85), b.ui.theme.withAlpha(c.palette.border, 0.75), 1);
     try c.labelStyled(cap, "Esc", .{ .px = 9.5, .mono = true, .weight = b.weight(540), .color = ink, .align_x = .center });
     try c.labelWeight(rect(cap.right() + 4, r.y, r.right() - cap.right() - 10, r.h), f.s.tr("Interrupt", "中断"), 11.5, .medium, ink, false);
-    if (hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
 }
 
 const Activity = struct { phase: b.ui.kubai_motion.Phase, verb: []const u8, detail: []const u8 = "" };
+
+fn replying(f: *b.Frame) Activity {
+    return .{ .phase = .streaming, .verb = f.s.tr("Replying", "正在回复") };
+}
 
 fn toolActivity(f: *b.Frame, index: usize) !Activity {
     const e = f.store.timeline[index];
@@ -1809,7 +1838,7 @@ fn tailActivity(f: *b.Frame) !Activity {
     if (s.latest_tool) |i| return toolActivity(f, i);
     if (s.latest) |i| {
         const e = f.store.timeline[i];
-        if (b.same(e.Kind, "assistant")) return .{ .phase = .streaming, .verb = f.s.tr("Replying", "正在回复") };
+        if (b.same(e.Kind, "assistant")) return replying(f);
         if (b.same(e.Kind, "reasoning")) return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中"), .detail = try reasoningPreview(f, e) };
     }
     return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中") };
@@ -1944,50 +1973,89 @@ fn traceDetail(f: *b.Frame, key: u64, x: f32, head: b.R, item: Activity, size: f
 const activity_height = 26;
 const activity_slot = activity_height + 14;
 
-/// True when a run has started and no reasoning, tool, subagent, or answer text
-/// has appeared yet — the exact moment to show the 1.5x line-height wait figure
-/// where the reply will begin.
-fn isInitialWait(f: *const b.Frame) bool {
-    if (!f.s.stream_config.wait_figure or f.run == null) return false;
-    const s = &f.s.timeline;
-    if (s.latest != null or s.latest_tool != null or s.live_agents.running > 0) return false;
-    if (f.s.needs_reconcile or b.same(f.run.?.State, "needs_reconcile")) return false;
-    for (s.approvals.items) |i| {
-        const approval = f.snap.Approvals.?[i];
-        if (approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval) and (approval.RunID.len == 0 or b.same(approval.RunID, f.run.?.ID)))
-            return false;
+// Only a reply that was actually painted live can hand off to a receipt.
+// Keep identities and clocks, never pointers into the previous snapshot.
+const ReplyFinish = struct {
+    key: u64,
+    label: u64,
+    stopped: ?f64 = null,
+    settled: ?f64 = null,
+    receipt: ?f64 = null,
+
+    const duration = 0.22;
+    const travel = 17;
+    const Pose = struct {
+        outgoing: f32 = 0,
+        stop_opacity: f32 = 0,
+        incoming: f32 = 1,
+        receipt_from: f32 = 6,
+
+        fn height(p: Pose, target: f32) f32 {
+            return p.receipt_from + (target - p.receipt_from) * p.incoming;
+        }
+    };
+
+    fn progress(now: f64, start: f64, seconds: f64) f32 {
+        return @floatCast(b.core.motion.Easing.sample(.easeInOut, std.math.clamp((now - start) / seconds, 0, 1)));
     }
-    return b.isAnimatingRun(f, f.run);
-}
 
-fn nowRowHeight(f: *const b.Frame) f32 {
-    return if (isInitialWait(f)) @max(activity_height, stream.waitFigureSide(f.s.chat_font_size)) else activity_height;
-}
+    fn sample(f: *b.Frame, g: Segment, revealing: bool, has_usage: bool) Pose {
+        const s = &f.s.timeline;
+        if (g.live or g.activity_footer or s.reply_finish == null or s.reply_finish.?.key != g.key) return .{};
+        const m = &s.reply_finish.?;
+        const c = f.c;
+        if (m.stopped == null) m.stopped = c.now;
+        // The interrupt action is gone immediately. Keep only the visual
+        // status until the last paced glyph finishes revealing.
+        const interrupt = 1 - progress(c.now, m.stopped.?, 0.14);
+        // A short answer can complete while its first line is still unfolding.
+        const entering = if (s.arrival_times.get(g.key)) |at| c.now - at < 0.18 else false;
+        if (!revealing and !entering and m.settled == null) m.settled = c.now;
+        if (m.settled == null) {
+            if (interrupt > 0 or entering) c.animate();
+            return .{ .outgoing = 1, .stop_opacity = interrupt, .incoming = 0, .receipt_from = activity_height };
+        }
+        const start = m.settled.?;
+        const u = progress(c.now, start, duration);
+        // Usage can arrive in a later snapshot. Grow from the current height
+        // without replaying the spinner or resurrecting the interrupt button.
+        if (has_usage and m.receipt == null) m.receipt = c.now;
+        const receipt_at = m.receipt orelse start;
+        const incoming = progress(c.now, receipt_at, duration);
+        if (incoming < 1) c.animate();
+        if (incoming >= 1 and has_usage) s.reply_finish = null;
+        return .{
+            .outgoing = 1 - u,
+            .stop_opacity = interrupt,
+            .incoming = incoming,
+            .receipt_from = activity_height - (activity_height - 6) * progress(receipt_at, start, duration),
+        };
+    }
+};
 
-fn liveStatus(f: *b.Frame, head: b.R, standalone: bool) !void {
+fn liveStatus(f: *b.Frame, head: b.R, standalone: bool, reply_key: ?u64) !void {
     const c = f.c;
     const key = b.keyId(b.id("trace.now.label"), f.run.?.ID);
     if (standalone) try c.region(b.keyId(b.id("trace.now"), f.run.?.ID), head, false, .default);
     const item = try tailActivity(f);
     const waiting = item.phase == .approval or item.phase == .confirm or !b.isAnimatingRun(f, f.run);
-    const initial_wait = standalone and isInitialWait(f);
-    const leading: f32 = if (waiting) 10 else if (initial_wait) 0 else 4;
-    const action_strip = if (initial_wait and head.h > activity_height)
-        rect(head.x, head.bottom() - activity_height, head.w, activity_height)
-    else
-        head;
-    const action_area = try liveActions(f, action_strip.inset(.{ .left = leading }));
-    const area = rect(action_area.x, head.y, action_area.w, head.h);
-    if (waiting) try c.box(rect(head.x, head.y, 2, head.h), 0, c.palette.wait_accent);
-    var label_offset: f32 = 28;
-    if (initial_wait) {
-        const side = stream.waitFigureSide(f.s.chat_font_size);
-        try stream.paintWaitFigure(c, rect(area.x, area.y + (area.h - side) / 2, side, side), f.s.stream_config.resolveEffect(.prose), !waiting, 1.0);
-        label_offset = side + 10;
-    } else {
-        const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
-        try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
+    if (reply_key) |id| {
+        f.s.timeline.reply_finish = if (!waiting and item.phase == .streaming and !c.paused() and !c.instant_transition and !head.intersect(c.layer.clip).isEmpty())
+            .{ .key = id, .label = key }
+        else
+            null;
     }
+    const area = try liveActions(f, head.inset(.{ .left = if (waiting) 10 else 0 }));
+    if (waiting) try c.box(rect(head.x, head.y, 2, head.h), 0, c.palette.wait_accent);
+    try paintStatusLabel(f, key, area, item, waiting);
+}
+
+fn paintStatusLabel(f: *b.Frame, key: u64, area: b.R, item: Activity, waiting: bool) !void {
+    const c = f.c;
+    // Keep the emblem, baseline and action strip aligned with a live tool header.
+    const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
+    try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 13.5, glyph, !waiting);
+    const label_offset = 28;
     const weight: w.FontWeight = .medium;
     const width = @min(@max(0, area.w - label_offset), 2 + try b.tnumWidth(c, item.verb, 12.5, weight));
     const lead = rect(area.x + label_offset, area.y, width, area.h);
@@ -1995,6 +2063,25 @@ fn liveStatus(f: *b.Frame, head: b.R, standalone: bool) !void {
     var x = lead.right();
     try avatarStrip(f, &x, area, item, !waiting);
     try traceDetail(f, key, x, area, item, 12, !waiting);
+}
+
+fn paintOutgoingReply(f: *b.Frame, head: b.R, pose: ReplyFinish.Pose, has_usage: bool) !void {
+    const c = f.c;
+    const m = f.s.timeline.reply_finish orelse return;
+    const sw = try stopWidth(f);
+    const first = c.scene.items.items.len;
+    const clip = c.scene.clips.items.len;
+    try paintStatusLabel(f, m.label, rect(head.x, head.y, @max(0, head.w - sw - 10), head.h), replying(f), false);
+    // Keep the two baselines a line apart. Without usage, the shrinking
+    // row already moves the text, so fade in place.
+    const rise = if (has_usage) ReplyFinish.travel * pose.incoming else 0;
+    c.scene.applyPoseAndOpacity(first, clip, 0, -rise * c.scale, 1, 1, 0, 0, pose.outgoing);
+    if (pose.stop_opacity > 0) {
+        const action = c.scene.items.items.len;
+        const action_clip = c.scene.clips.items.len;
+        try paintStop(f, rect(head.right() - sw - 6, head.y + 2, sw, 22), .{});
+        c.scene.applyPoseAndOpacity(action, action_clip, 0, 0, 1, 1, 0, 0, pose.stop_opacity);
+    }
 }
 
 const ToolArrival = struct {
@@ -2047,7 +2134,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
         if (group) |g| _ = s.arrival_times.remove(g.key);
         return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
     }
-    const height = if (group) |g| toolHeight(f, g) else nowRowHeight(f) * u;
+    const height = if (group) |g| toolHeight(f, g) else activity_height * u;
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
     defer c.layer.clip = clip;
@@ -2064,8 +2151,8 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
 }
 
 fn nowLine(f: *b.Frame, r: b.R) !f32 {
-    const head = rect(r.x, r.y, r.w, nowRowHeight(f));
-    try liveStatus(f, head, true);
+    const head = rect(r.x, r.y, r.w, activity_height);
+    try liveStatus(f, head, true, null);
     return head.h;
 }
 
@@ -2815,7 +2902,7 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
     if (entries.len == 0) {
         const hint = if (conv.running) f.s.tr("Waiting for subagent output…", "等待子智能体输出…") else f.s.tr("No messages yet", "暂无对话内容");
         if (conv.running and f.s.stream_config.wait_figure) {
-            try stream.paintWaitFigure(c, rect(r.x + 2, r.y + height + 3, 18, 18), f.s.stream_config.resolveEffect(.prose), motionAllowed(f), 1.0);
+            try stream.paintWaitFigure(c, rect(r.x + 2, r.y + height + 3, 18, 18), motionAllowed(f));
             try c.label(rect(r.x + 26, r.y + height, @max(0, r.w - 26), 24), hint, 12.5, c.palette.text_subtle, false);
         } else {
             try c.label(rect(r.x + 2, r.y + height, r.w, 24), hint, 12.5, c.palette.text_subtle, false);
@@ -3202,6 +3289,178 @@ test "reasoning separates heading bodies while preserving inline prose, punctuat
     try std.testing.expectEqualStrings("**Heading**  \nBody\n**检查**  \n继续" ++ raw["**Heading**Body\n**检查**继续".len..], try normalizeReasoningMarkdown(a, raw));
 }
 
+const ChatTestView = struct {
+    fn draw(c: *b.C, area: b.R) !void {
+        const f = b.Frame.get(c);
+        f.snap = f.store.snapshot.?.value;
+        f.run = null;
+        try b.sidebar.prepare(f);
+        try f.s.compose.bind(f);
+        const anchor = try prepare(f);
+        try paint(f, area, 8, false, anchor);
+    }
+    fn visible(t: *b.ui.tester.Tester, key: u64) bool {
+        for (t.ctx.layout.hitRegions()) |hit| {
+            if (hit.id == key and !hit.rect.intersect(hit.clip).isEmpty()) return true;
+        }
+        return false;
+    }
+};
+
+test "reply completion keeps the footer until the last glyph and eases the list to its final height" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 200, true);
+    defer t.deinit();
+    var frame = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &frame);
+    const start =
+        \\{"CutoffSeq":1,"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","StartedAt":"2026-01-01T00:00:00Z",
+    ;
+    const text =
+        \\"Timeline":[{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Question"},
+        \\{"Seq":2,"ID":"answer","Kind":"assistant","RunID":"r","Text":"One\n\nTwo\n\nThree\n\nFour\n\nFive\n\nSix
+    ;
+    const live = start ++ "\"State\":\"running\"}]," ++ text ++ "\",\"Status\":\"running\"}]}";
+    const done = start ++ "\"State\":\"completed\",\"FinishedAt\":\"2026-01-01T00:00:05Z\"}]," ++ text;
+    const end = "\",\"Status\":\"completed\"}";
+    const usage =
+        \\,{"Seq":3,"ID":"usage","Kind":"usage","RunID":"r","Text":"{\"output_tokens\":42}"}]}
+    ;
+    const s = &work.timeline;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live), "a");
+    try t.frame();
+    try t.advance(500);
+    const key = entryKey("a", store.timeline[1]);
+    const copy_id = w.childId(key, b.id("message.copy"));
+    const before = s.row_heights.get(key).?;
+    try std.testing.expect(s.list.scroll_y > 0 and ChatTestView.visible(t, b.id("trace.stop")));
+    // Completing a text entry does not finish a run. Only the run ending
+    // should remove the live controls and begin the handoff.
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "\"State\":\"running\"}]," ++ text ++ end ++ usage), "a");
+    try t.advance(17);
+    try std.testing.expect(ChatTestView.visible(t, b.id("trace.stop")) and !ChatTestView.visible(t, copy_id));
+    try std.testing.expectEqual(before, s.row_heights.get(key).?);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, done ++ end ++ "]}"), "a");
+    try t.advance(8);
+    try std.testing.expect(t.frameRequested() and !ChatTestView.visible(t, b.id("trace.stop")) and !ChatTestView.visible(t, copy_id));
+    try std.testing.expectEqual(before, s.row_heights.get(key).?);
+    var previous = before;
+    var height_steps: usize = 0;
+    for (0..35) |_| {
+        try t.advance(1000.0 / 120.0);
+        const current = s.row_heights.get(key).?;
+        try std.testing.expect(current <= previous and previous - current <= 2);
+        try std.testing.expectEqual(s.list.maxScroll(), s.list.scroll_y);
+        if (current != previous) height_steps += 1;
+        previous = current;
+    }
+    try std.testing.expect(height_steps > 8);
+    try std.testing.expectEqual(before - 20, previous);
+    try std.testing.expect(ChatTestView.visible(t, copy_id) and !t.frameRequested());
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, done ++ end ++ usage), "a");
+    try t.advance(8);
+    try std.testing.expectEqual(previous, s.row_heights.get(key).?);
+    try t.advance(100);
+    try std.testing.expect(s.row_heights.get(key).? > previous and s.row_heights.get(key).? < before - 2);
+    try t.advance(300);
+    try std.testing.expectEqual(before - 2, s.row_heights.get(key).?);
+    // A last line appended by the completion snapshot must not advance by
+    // the whole interval since the previous streaming frame.
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live), "a");
+    try t.advance(16);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, done ++ "\\n\\nOne last line" ++ end ++ usage), "a");
+    try t.advance(42);
+    try std.testing.expect(s.streams.get(key).?.active(t.ctx.now));
+    try std.testing.expectEqual(before, s.row_heights.get(key).?);
+    previous = before;
+    for (0..160) |_| {
+        try t.advance(1000.0 / 120.0);
+        const current = s.row_heights.get(key).?;
+        try std.testing.expect(@abs(current - previous) <= 5 and s.measurements.items.len == 0);
+        try std.testing.expectEqual(s.list.maxScroll(), s.list.scroll_y);
+        previous = current;
+        if (!t.frameRequested()) break;
+    }
+    try std.testing.expect(previous > before and s.reply_finish == null);
+    try std.testing.expect(!t.frameRequested());
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live), "a");
+    try t.advance(16);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, done ++ end ++ usage), "a");
+    try t.advance(16);
+    try std.testing.expect(s.reply_finish != null);
+    try store.select("p", "b");
+    try t.advance(16);
+    try std.testing.expect(s.reply_finish == null and !ChatTestView.visible(t, b.id("trace.stop")));
+    try store.select("p", "a");
+    t.ctx.scheduler.reduce_motion = true;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live), "a");
+    try t.advance(8);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, done ++ end ++ "]}"), "a");
+    try t.advance(8);
+    try std.testing.expectEqual(before - 20, s.row_heights.get(key).?);
+}
+
+test "a session switch shows the live turn and its queued attachment together" {
+    const View = ChatTestView;
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 900, 650, true);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    const common =
+        \\{"CutoffSeq":17,"Threads":[{"ID":"a","ProjectID":"p"},{"ID":"b","ProjectID":"p"}],
+        \\"Runs":[{"ThreadID":"b","ID":"q","State":"queued","Input":"Next","Attachments":[{"id":"pic","name":"shot.png","mimeType":"image/png"}]},
+        \\{"ThreadID":"b","ID":"live","State":"running","Runtime":"codex"}],
+    ;
+    const other = common ++
+        \\"Timeline":[{"ID":"unrelated","Seq":1,"Kind":"input","Text":"Other"}]}
+    ;
+    const live = common ++
+        \\"Timeline":[{"ID":"input","Seq":1,"Kind":"input","RunID":"live","Text":"Start"},
+        \\{"ID":"answer","Seq":2,"Kind":"assistant","RunID":"live","Text":"Checking.","Status":"completed"},
+        \\{"ID":"call","Seq":3,"Kind":"tool","Title":"read","RunID":"live","Text":"{}","Status":"running"}]}
+    ;
+    try store.select("p", "a");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, other), "a");
+    var frame = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(View.draw, &frame);
+    try t.frame();
+    const s = &work.timeline;
+    const queue = b.keyId(b.id("queued.run"), "q");
+    try store.select("p", "b");
+    try t.advance(16);
+    try std.testing.expect(store.timeline_pending and !s.show_now);
+    try std.testing.expectEqual(0, s.segments.items.len);
+    try std.testing.expectEqual(0, s.queued_runs.items.len);
+    try std.testing.expect(!View.visible(t, b.keyId(queue, "promote")));
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live), "b");
+    for (0..2) |visit| {
+        if (visit == 1) {
+            try store.select("p", "a");
+            try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, other), "a");
+            try t.advance(16);
+            try std.testing.expectEqual(0, s.queued_runs.items.len);
+            try store.select("p", "b");
+        }
+        try t.advance(16);
+        try std.testing.expect(s.list.following_bottom and !s.show_now);
+        try std.testing.expectEqual(@as(?usize, 2), s.latest_tool);
+        try std.testing.expectEqualStrings("Checking.", store.timeline[1].Text);
+        try std.testing.expectEqual(1, s.queued_runs.items.len);
+        inline for (.{ "promote", "edit", "cancel" }) |action| try std.testing.expect(View.visible(t, b.keyId(queue, action)));
+    }
+}
+
 test "live and settled replies share turn branding and both subagent chips open the drawer" {
     const View = struct {
         fn draw(c: *b.C, area: b.R) !void {
@@ -3551,6 +3810,7 @@ const UsageLine = struct {
     area: b.R,
     x: f32,
     y: f32,
+    draw: bool,
 
     fn part(line: *UsageLine, c: *b.C, label: []const u8, px: f32, weight: w.FontWeight, ink: w.Color, background: ?w.Color, activity: bool) !void {
         var shaped = try c.text.shapeSingleLine(label, .{ .px = px * c.scale, .weight = weight, .tnum = true });
@@ -3562,6 +3822,10 @@ const UsageLine = struct {
             line.x = line.area.x;
             line.y += 22;
         }
+        if (!line.draw) {
+            line.x += width + 5;
+            return;
+        }
         if (background) |bg| try c.box(rect(line.x, line.y + 2, width, 18), 5, bg);
         if (activity) try b.live_shimmer.paintGlyph(c, .activity, rect(line.x, line.y + 5.25, 11.5, 11.5), c.palette.icon_muted);
         try shaped.emit(c.scene, (line.x + padding + icon_space) * c.scale, (line.y + 11) * c.scale + (shaped.ascent - shaped.descent) / 2, ink);
@@ -3569,7 +3833,7 @@ const UsageLine = struct {
     }
 };
 
-fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
+fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry, draw: bool) !f32 {
     const c = f.c;
     const a = c.temp();
     const p = c.palette;
@@ -3595,7 +3859,7 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const dur_ms = @max(tools.number(doc.args, &.{"duration_ms"}), tools.number(usage, &.{"duration_ms"}));
     const seconds = @as(f64, @floatFromInt(dur_ms)) / 1000;
     const rate = b.telemetry.captionRate(doc.args, entryRuntime(f, e));
-    var line = UsageLine{ .area = r, .x = r.x, .y = r.y };
+    var line = UsageLine{ .area = r, .x = r.x, .y = r.y, .draw = draw };
     if (rate > 0) {
         const tps = if (rate >= 100) try std.fmt.allocPrint(a, "{d:.0} tok/s", .{rate}) else try std.fmt.allocPrint(a, "{d:.1} tok/s", .{rate});
         try line.part(c, tps, 11, .medium, p.text_muted, null, true);
@@ -3619,6 +3883,15 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
         }
     }
     return if (line.x == r.x) 0 else line.y - r.y + 22;
+}
+
+fn receiptHeight(f: *b.Frame, g: Segment, area: b.R, draw: bool) !f32 {
+    const s = &f.s.timeline;
+    if (s.markdown.streaming_key != g.key) if (s.usage.get(g.start)) |i| {
+        const caption = try usageCaption(f, rect(area.x, area.y + 2, @max(0, area.w - 56), 22), f.store.timeline[i], draw);
+        if (caption > 0) return @max(caption, 24);
+    };
+    return if (betweenSteps(s, g) and b.same(f.store.timeline[g.start].Kind, "assistant")) 0 else 6;
 }
 
 fn attachments(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, right_align: bool, paint_tiles: bool) !f32 {
@@ -4493,7 +4766,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
 }
 
 fn failedRunFor(f: *const b.Frame) ?b.p.Run {
-    if (f.run != null or f.thread.ID.len == 0) return null;
+    if (f.store.timeline_pending or f.run != null or f.thread.ID.len == 0) return null;
     if (b.latestThreadRun(f.snap.Runs orelse &.{}, f.thread.ID)) |run| {
         if (b.same(run.State, "failed") or b.same(run.State, "interrupted") or b.contains(run.State, "cancel")) return run;
     }
@@ -4818,9 +5091,9 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const intro = if (i < total and s.reply_intro != null and i >= s.reply_intro.?.edge) s.reply_intro else null;
     if (intro) |opening| {
         if (i > opening.edge or r.h <= 0) return;
-        if (opening.source != null and (s.segments.items[i].activity_footer or s.segments.items[i].live)) return;
+        if (opening.source != null and (s.showingReplyFooter(s.segments.items[i]) or s.segments.items[i].live)) return;
     }
-    const partial = intro != null and !s.segments.items[i].activity_footer;
+    const partial = intro != null and !s.showingReplyFooter(s.segments.items[i]);
     const turn_fold_p: f32 = if (i < total and s.segments.items[i].parent_turn != 0)
         s.turnFoldProgress(s.segments.items[i].parent_turn, true)
     else
@@ -4914,13 +5187,13 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             const body = rect(r.x, r.y + h, r.w, 0);
             const reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
             const awaiting_prose = pstream != null and pstream.?.shown == 0 and segment.live and f.s.stream_config.wait_figure;
-            const clip_h = if (intro != null and segment.activity_footer)
+            const clip_h = if (intro != null and s.showingReplyFooter(segment))
                 intro.?.visible_prose
             else
                 ReplyWrap.clipHeight(s, key, c.scale);
             if (awaiting_prose) {
                 const side = stream.waitFigureSide(f.s.chat_font_size);
-                try stream.paintWaitFigure(c, rect(body.x, body.y, side, side), f.s.stream_config.resolveEffect(.prose), motionAllowed(f), 1.0);
+                try stream.paintWaitFigure(c, rect(body.x, body.y, side, side), motionAllowed(f));
                 h += side + 4;
             } else if (clip_h) |visible| {
                 // Clip text and controls to the space opened above the live status.
@@ -4934,35 +5207,51 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             } else {
                 h += try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
             }
-            if (segment.activity_footer) {
+            const has_usage = !revealing and s.markdown.streaming_key != key and s.usage.contains(segment.start);
+            const finish = ReplyFinish.sample(f, segment, revealing, has_usage);
+            if (segment.activity_footer or finish.outgoing > 0) {
                 // Only prose arrives. Never transform the status or move its
                 // pixels away from the interrupt control's hit rectangle.
                 arrival_key = null;
                 if (intro) |opening| {
                     c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, 0, 1, 1, 0, 0, opening.opacity);
                 } else _ = s.arrival_times.remove(key);
-                try liveStatus(f, rect(r.x, r.y + h, r.w, activity_height), !segment.live);
-                h += activity_height;
+                const head = rect(r.x, r.y + h, r.w, activity_height);
+                if (segment.activity_footer) {
+                    try liveStatus(f, head, !segment.live, key);
+                } else {
+                    try paintOutgoingReply(f, head, finish, has_usage);
+                }
+                if (segment.activity_footer or revealing) h += activity_height;
             }
+            if (finish.incoming < 1) s.live_row_painted = true;
             if (!segment.live and !segment.activity_footer and !revealing) {
                 const footer_y = r.y + h + 2;
-                var footer_h: f32 = 0;
-                if (s.markdown.streaming_key != key) if (s.usage.get(segment.start)) |i_usage| {
-                    footer_h = try usageCaption(f, rect(r.x, footer_y, @max(0, r.w - 56), 22), entries[i_usage]);
-                };
+                const first = c.scene.items.items.len;
+                const clip = c.scene.clips.items.len;
+                const footer_h = try receiptHeight(f, segment, rect(r.x, r.y + h, r.w, 0), true);
+                if (finish.incoming < 1)
+                    c.scene.applyPoseAndOpacity(first, clip, 0, ReplyFinish.travel * (1 - finish.incoming) * c.scale, 1, 1, 0, 0, finish.incoming);
+                h += finish.height(footer_h);
                 const copy_id = w.childId(key, b.id("message.copy"));
                 const copy_rect = rect(r.right() - 24, footer_y - 1, 24, 24);
-                const copy = try c.control(copy_id, copy_rect, true);
+                // Do not let a click intended for the fading stop action branch a thread.
+                const interactive = finish.stop_opacity == 0;
+                const copy: w.Interaction = if (interactive) try c.control(copy_id, copy_rect, true) else .{};
                 if (copy.clicked) try f.emit(.{ .copy_text = b.fallback(e.Text, e.Title) });
                 const branch_rect = rect(copy_rect.x - 26, copy_rect.y, 24, 24);
-                const branch: ?@TypeOf(copy) = if (e.ID.len > 0 and f.thread.ID.len > 0) try c.control(w.childId(key, b.id("message.branch")), branch_rect, true) else null;
+                const branch: ?w.Interaction = if (e.ID.len == 0 or f.thread.ID.len == 0)
+                    null
+                else if (interactive)
+                    try c.control(w.childId(key, b.id("message.branch")), branch_rect, true)
+                else
+                    .{};
                 if (branch) |bh| if (bh.clicked) try emitBranch(f, e.ID, null, null);
                 const copied = try render.copyFeedback(c, &s.markdown, copy_id, copy.clicked);
-                if (footer_h > 0) h += @max(footer_h, 24) else if (!assistant or !betweenSteps(s, segment)) h += 6;
                 const hover_bounds = rect(r.x, r.y, r.w, h + 24);
                 const branch_focused = if (branch) |bh| bh.focused else false;
                 const show_copy = copied or (!s.suppress_row_hover and c.layout.focus_trap == null and hover_bounds.contains(c.pointer)) or (c.focus_visible and (copy.focused or branch_focused));
-                const copy_op = try c.tween(b.keyId(copy_id, "fade"), if (show_copy) 1 else 0, 0.14, .easeOut);
+                const copy_op = (1 - finish.outgoing) * try c.tween(b.keyId(copy_id, "fade"), if (show_copy) 1 else 0, 0.14, .easeOut);
                 if ((show_copy and copy_op < 0.999) or (!show_copy and copy_op > 0.001)) s.live_row_painted = true;
                 if (copy_op > 0.01) {
                     if (copy.hovered or copy.focused) {
@@ -5473,11 +5762,13 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         try s.list.setItemCount(0);
         s.list.setStickToBottom(true);
         s.thread = key;
+        s.loading_since = null;
         s.reveal_start = null;
         s.history_arrivals.clearRetainingCapacity();
         s.tail_at = -10;
         s.reply_intro = null;
         s.reply_wrap = null;
+        s.reply_finish = null;
         s.clearStreams(f.s.allocator);
         s.known_seeded = false;
         s.known_entries.clearRetainingCapacity();
@@ -5540,6 +5831,9 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     }
     var history_anchor: ?Anchor = null;
     const active_key = if (f.run) |run| turnKey(f.store.active_thread, run.ID) else null;
+    // Re-arm only from a visible reply in this frame. Loading a conversation,
+    // background runs and a later tool step must not replay an old footer.
+    if (s.reply_finish != null and (active_key != null or !motionAllowed(f))) s.reply_finish = null;
     if (s.run_key != active_key) {
         // The run owns the status animation. Replacing its standalone line
         // with a tool header or reply footer must not replay the entrance.
@@ -5600,6 +5894,12 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         const slot: usize = @intFromBool(s.history_slot);
         const anchor_key: ?u64 = if (anchor - slot < old_len) s.segments.items[anchor - slot].key else null;
         const prepended = try segments(f);
+        if (s.reply_finish) |finish| {
+            const tail = s.segments.getLastOrNull();
+            if (tail == null or tail.?.key != finish.key or tail.?.kind != .entry or
+                failedRunFor(f) != null or isCancelledState(f.store.timeline[tail.?.start].Status))
+                s.reply_finish = null;
+        }
         try b.chat_navigator.extractMarkers(f);
         if (!s.list.following_bottom) {
             const next = if (prepended != 0) anchor + prepended else movedAnchor(s, anchor, anchor_key, old_len);
@@ -5618,7 +5918,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
             // history). Iterate in reverse so the inline chat queue displays in FIFO
             // execution order (`ordinal ASC`, oldest / promoted-to-front at top).
             const runs = f.snap.Runs orelse &.{};
-            var idx = runs.len;
+            var idx = if (f.store.timeline_pending) 0 else runs.len;
             while (idx > 0) {
                 idx -= 1;
                 const run = runs[idx];
@@ -5753,7 +6053,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
                 const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
                     activity_height + semanticGap(f, s, i, total)
                 else if (s.show_now and i >= recovery_end and i < now_end)
-                    nowRowHeight(f) + 14
+                    activity_slot
                 else
                     44;
                 s.list.updateItemHeight(idx, snapHeight(sc, est) + row_top);
@@ -5888,8 +6188,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
         const area = rect(0, 0, width, 0);
         var h: f32 = if (!g.omit_avatar) 28 else 0;
         h += try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
-        const has_usage = s.markdown.streaming_key != g.key and s.usage.contains(g.start);
-        if (has_usage) h += 24 else if (!b.same(entry.Kind, "assistant") or !betweenSteps(s, g)) h += 6;
+        h += try receiptHeight(f, g, area, false);
         if (entry.Attachments) |files| {
             h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
         }
@@ -5953,7 +6252,7 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
             if (try measureSegmentContentHeight(fr, w_dip, seg_idx, tot)) |content_h| {
                 const row_top: f32 = if (list_idx == 0) tp else 0;
                 try st.row_heights.put(fr.s.allocator, g.key, content_h);
-                st.list.updateItemHeight(list_idx, content_h + row_top);
+                measureHistoryRow(st, list_idx, content_h + row_top, fr.c.scale);
                 rem.* -= 1;
             }
         }
@@ -6114,6 +6413,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 const pacer = try paced(f, g, entry.Text);
                 const revealing = pacer.active(c.now);
                 const has_usage = !g.live and !g.activity_footer and !revealing and s.markdown.streaming_key != g.key and s.usage.contains(g.start);
+                const finish = ReplyFinish.sample(f, g, revealing, has_usage);
                 const stamp = ReplyMeasure{
                     .shown = pacer.shown,
                     .revision = f.store.dirty_chat,
@@ -6128,35 +6428,35 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     .top_pad = row_top,
                     .gap = gap,
                     .has_usage = has_usage,
+                    .finishing = finish.incoming < 1,
                     .kind = .entry,
                 };
                 const cached = if (s.measured_tail[slot_i]) |old| std.meta.eql(old, stamp) else false;
                 // A completed run may still have paced text waiting to appear.
-                const at_tail = seg_idx + 1 == total and (g.activity_footer or revealing);
+                const at_tail = seg_idx + 1 == total and (g.activity_footer or revealing or stamp.finishing);
                 if (cached and !at_tail) continue;
-                const measured = if (cached and s.reply_wrap != null) blk: {
+                const measured = if (cached and s.reply_wrap != null and s.reply_wrap.?.key == g.key) blk: {
                     // Advance on animation-only frames without laying out Markdown again.
-                    if (!s.reply_wrap.?.height.active) continue;
-                    break :blk s.reply_wrap.?.advance(f);
+                    const wrap = &s.reply_wrap.?;
+                    if (!wrap.height.active and !stamp.finishing) continue;
+                    break :blk wrap.advance(f) + finish.height(wrap.footer);
                 } else blk: {
                     const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
                     const area = rect(0, 0, width, 0);
                     const awaiting_prose = pacer.shown == 0 and g.live and f.s.stream_config.wait_figure;
                     const prose = if (awaiting_prose) stream.waitFigureSide(f.s.chat_font_size) + 4 else try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
                     var extra: f32 = if (!g.omit_avatar) 28 else 0;
-                    if (g.activity_footer) extra += activity_height;
-                    if (!g.live and !g.activity_footer and !revealing) {
-                        if (has_usage) extra += 24 else if (!betweenSteps(s, g)) extra += 6;
-                    }
+                    const footer: f32 = if (g.activity_footer) activity_height else if (!g.live and !revealing) try receiptHeight(f, g, area, false) else 0;
                     if (entry.Attachments) |files| {
                         extra += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
                     }
                     if (!at_tail) {
                         if (s.reply_wrap != null and s.reply_wrap.?.key == g.key) s.reply_wrap = null;
-                        break :blk extra + prose;
+                        break :blk extra + prose + finish.height(footer);
                     }
                     ReplyWrap.measure(s, stamp, prose, extra);
-                    break :blk s.reply_wrap.?.advance(f);
+                    s.reply_wrap.?.footer = footer;
+                    break :blk s.reply_wrap.?.advance(f) + finish.height(footer);
                 };
                 const content_h = snapHeight(c.scale, measured + gap);
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
@@ -6171,15 +6471,11 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
         const now_i = recovery_end;
         const now_idx = now_i + hist_off;
         const row_top: f32 = if (now_idx == 0) top_pad else 0;
-        const full_now = nowRowHeight(f);
-        s.prev_now_slot = full_now + 14;
-        const now_h = full_now * statusProgress(f, null);
+        const now_h = activity_height * statusProgress(f, null);
         const content_h = snapHeight(c.scale, now_h + 14);
         const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, async_end, recovery_end, now_end, queue_end);
         try s.row_heights.put(f.s.allocator, nk, content_h);
         s.list.updateItemHeight(now_idx, content_h + row_top);
-    } else if (f.run == null) {
-        s.prev_now_slot = activity_slot;
     }
 
     if (queue_end > now_end and !(s.queue_collapsed and s.queued_runs.items.len > 1)) {
@@ -6216,6 +6512,82 @@ fn paintArchivedBanner(f: *b.Frame, r: b.R) !void {
     try c.labelWeight(rect(bar.x + 31, bar.y, @max(0, btn_r.x - bar.x - 38), bar.h), f.s.tr("This session is archived.", "此会话已归档，可随时恢复。"), 12.5, .medium, p.text, false);
 }
 
+// The list accepts wheel events across the pane, but the messages occupy a
+// centered column. Keep the texture width stable across rows. Include any
+// painted overflow (shadows, wide attachments, etc.) before dropping a gutter.
+fn scrollColumn(scene: *const b.ui.scene.Scene, first: usize, end: usize, view: b.ui.scene.Box, pane: b.R, scale: f32) b.ui.scene.Box {
+    const gutter: i32 = @intFromFloat(@floor(@max(0, (pane.w - b.columnWidth(pane)) * 0.5 - 48) * scale));
+    if (gutter == 0) return view;
+    var column = view;
+    column.left += gutter;
+    column.right -= gutter;
+    for (scene.items.items[first..end]) |it| {
+        const area = it.area.intersect(view);
+        if (area.empty()) continue;
+        column.left = @min(column.left, area.left);
+        column.right = @max(column.right, area.right);
+    }
+    return column;
+}
+
+test "scroll texture skips wide gutters but includes overflowing row pixels" {
+    const Box = b.ui.scene.Box;
+    var scene = b.ui.scene.Scene.init(std.testing.allocator, 3200, 1500, @splat(0));
+    defer scene.deinit();
+    const pane = rect(0, 0, 1600, 750);
+    const view = Box.full(3200, 1500);
+    try scene.box(.{ 0, 0, 3200, 1500 }, 0, @splat(1)); // stationary background
+    try scene.box(.{ 820, 50, 1560, 50 }, 0, @splat(1));
+    const initial = scrollColumn(&scene, 1, 2, view, pane, 2);
+    try std.testing.expectEqual(@as(i32, 1752), initial.right - initial.left);
+    try scene.box(.{ 680, 90, 2120, 100 }, 0, @splat(1));
+    const overflow = scrollColumn(&scene, 1, 3, view, pane, 2);
+    try std.testing.expectEqual(scene.items.items[2].area.left, overflow.left);
+    try std.testing.expectEqual(scene.items.items[2].area.right, overflow.right);
+    const small = Box.full(800, 600);
+    try std.testing.expectEqual(small, scrollColumn(&scene, 1, 3, small, rect(0, 0, 640, 480), 1.25));
+}
+
+const chat_overscan = 26;
+
+// Replacing a height estimate above the last painted overscan shifts every
+// cached row and the scroll anchor together. Express the cache coordinates
+// relative to that shift, without changing the list's scroll physics.
+fn measureHistoryRow(s: *State, index: usize, height: f64, scale: f32) void {
+    if (@import("builtin").os.tag != .macos) return s.list.updateItemHeight(index, height);
+    const y = s.list.scroll_y;
+    const delta = height - s.list.rowHeight(index);
+    const pixels = delta * scale;
+    const outside = s.painted_scroll_y == y and delta != 0 and @round(pixels) == pixels and
+        s.list.rowOffset(index + 1) + chat_overscan < y;
+    s.list.updateItemHeight(index, height);
+    if (outside and s.list.scroll_y == y + delta) s.scroll_cache_origin += delta;
+}
+
+test "only whole pixel measurements above the painted rows preserve the scroll cache" {
+    if (@import("builtin").os.tag != .macos) return;
+    const a = std.testing.allocator;
+    var s = try State.init(a);
+    defer s.deinit(a);
+    s.list.setStickToBottom(false);
+    s.list.setViewportHeight(210);
+    try s.list.setItemCount(60);
+    s.list.scrollTo(450);
+    s.painted_scroll_y = s.list.scroll_y;
+    const height = s.list.totalHeight();
+    measureHistoryRow(&s, 2, 102.5, 2);
+    try std.testing.expectEqual(58.5, s.scroll_cache_origin);
+    try std.testing.expectEqual(height, s.list.totalHeight() - s.scroll_cache_origin);
+    try std.testing.expectEqual(450, s.list.scroll_y - s.scroll_cache_origin);
+    s.painted_scroll_y = s.list.scroll_y;
+    measureHistoryRow(&s, 9, 48, 2); // Ends inside overscan
+    s.painted_scroll_y = s.list.scroll_y;
+    measureHistoryRow(&s, 1, 63.25, 2); // Half a device pixel
+    s.painted_scroll_y = s.list.scroll_y;
+    measureHistoryRow(&s, 11, 46, 2); // Visible row
+    try std.testing.expectEqual(58.5, s.scroll_cache_origin);
+}
+
 pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, history_anchor: ?Anchor) !void {
     const c = f.c;
     const s = &f.s.timeline;
@@ -6250,7 +6622,18 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     if (count == 0 and !f.store.has_older) {
         try s.list.setItemCount(0);
         s.row_keys.clearRetainingCapacity();
-        if (!has_docked_asks and !f.store.timeline_pending) {
+        if (f.store.timeline_pending) {
+            // Give fast switches a frame to resolve without flashing a label.
+            // Wake only once for a slow read, then rely on the IPC completion.
+            const start = s.loading_since orelse c.now;
+            s.loading_since = start;
+            const delay = start + 0.12 - c.now;
+            if (delay > 0) {
+                c.scheduleWake(delay);
+            } else if (f.store.connected) {
+                try c.label(rect(r.x, r.y + (r.h - 22) / 2, r.w, 22), f.s.tr("Loading conversation…", "正在加载会话…"), 13, p.text_muted, true);
+            }
+        } else if (!has_docked_asks) {
             try welcome(f, r);
         }
         if (s.navigator.markers.items.len > 0) {
@@ -6299,14 +6682,14 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         defer s.suppress_row_hover = false;
         const saved_hovered = c.hovered;
         if (suppress_row_hover) c.hovered = null;
-        const regions_before = c.layout.regions.items.len;
+        const regions_before = c.layer.regions.items.len;
         {
             defer if (suppress_row_hover) {
                 c.hovered = saved_hovered;
             };
             try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
                 .paint_below = paint_below,
-                .paint_overscan = 26,
+                .paint_overscan = chat_overscan,
                 .out_rows_end = &rows_end,
                 .out_paint_rect = &paint_rect,
             });
@@ -6358,7 +6741,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 var row_pressed: u64 = 0;
                 var row_focused: u64 = 0;
                 const list_id = b.id("chat.list");
-                for (c.layout.regions.items[regions_before..]) |reg| {
+                // Layout holds the previous frame until endFrame.
+                for (c.layer.regions.items[regions_before..]) |region| {
+                    const reg = region.hit;
                     if (reg.id == list_id) continue;
                     if (eff_hovered != null and reg.id == eff_hovered.?) row_hovered = reg.id;
                     if (c.pressed != null and reg.id == c.pressed.?) row_pressed = reg.id;
@@ -6369,7 +6754,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 h.update(std.mem.asBytes(&s.revision));
                 h.update(std.mem.asBytes(&s.layout_sig));
                 const item_count = s.list.itemCount();
-                const total_h = s.list.totalHeight();
+                const total_h = s.list.totalHeight() - s.scroll_cache_origin;
                 h.update(std.mem.asBytes(&item_count));
                 h.update(std.mem.asBytes(&total_h));
                 h.update(std.mem.asBytes(&c.scale));
@@ -6388,12 +6773,14 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 c.scene.scroll_blit = .{
                     .first = list_first_item,
                     .end = rows_end,
-                    .rect = sb_box,
-                    .scroll_y_px = @intFromFloat(@round(s.list.scroll_y * scale_f64)),
+                    .rect = scrollColumn(c.scene, list_first_item, rows_end, sb_box, paint_rect, c.scale),
+                    .recompose_window = true,
+                    .scroll_y_px = @intFromFloat(@round((s.list.scroll_y - s.scroll_cache_origin) * scale_f64)),
                     .content_key = h.final(),
                 };
             }
         }
+        if (c.scene.scroll_blit == null) s.scroll_cache_origin = 0;
         s.painted_scroll_y = s.list.scroll_y;
         // Thread switch reveal: 260ms easeOutCubic, opacity 0->1 + Y:+14->0.
         if (s.reveal_start) |start| {
@@ -6650,4 +7037,3 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
         painted += 1;
     }
 }
-
