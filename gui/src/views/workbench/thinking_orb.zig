@@ -196,7 +196,7 @@ pub fn effortSpeed(effort: []const u8) f64 {
     if (b.same(effort, "low")) return 1.18;
     if (b.same(effort, "high")) return 0.96;
     if (b.same(effort, "xhigh") or b.same(effort, "extra-high")) return 0.90;
-    if (b.same(effort, "max") or b.same(effort, "ultra")) return 0.84;
+    if (b.same(effort, "max") or b.same(effort, "ultra") or b.same(effort, "persistent")) return 0.84;
     return 1.04;
 }
 

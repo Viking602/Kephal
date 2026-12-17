@@ -212,6 +212,7 @@ pub fn builtinCommands(a: Allocator, runtime_id: []const u8) ![]const AgentComma
     for (host_common) |c| {
         var h = c;
         h.source = rt;
+        if (eql(rt, "codex") and eql(c.name, "effort")) h.argument_hint = "<low|medium|high|xhigh|max|ultra|persistent>";
         try out.append(a, h);
     }
     return out.items;

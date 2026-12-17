@@ -26,7 +26,7 @@ pub fn isDefault(level: Str) bool {
 
 pub fn effortLabel(s: *const b.WorkbenchState, level: Str) Str {
     if (isDefault(level)) return s.tr("Default", "默认");
-    inline for (.{ .{ "low", "Low", "低" }, .{ "medium", "Medium", "中" }, .{ "high", "High", "高" }, .{ "xhigh", "Extra high", "极高" }, .{ "max", "Max", "最大" }, .{ "ultra", "Ultra", "Ultra" } }) |v| {
+    inline for (.{ .{ "low", "Low", "低" }, .{ "medium", "Medium", "中" }, .{ "high", "High", "高" }, .{ "xhigh", "Extra high", "极高" }, .{ "max", "Max", "最大" }, .{ "ultra", "Ultra", "极致" }, .{ "persistent", "Persistent", "持续" } }) |v| {
         if (std.ascii.eqlIgnoreCase(v[0], level)) return s.tr(v[1], v[2]);
     }
     return level;
@@ -40,6 +40,7 @@ pub fn effortDescription(s: *const b.WorkbenchState, level: Str) Str {
         .{ "xhigh", "Extended reasoning budget for tough debugging and design.", "更高思考预算，适合疑难排查与复杂方案推演。" },
         .{ "max", "Maximum thinking budget for the hardest tasks.", "最大思考深度，倾注全部推理预算攻克难题。" },
         .{ "ultra", "Maximum reasoning with automatic task delegation.", "极致思考深度，并支持自动拆解与委派复杂任务。" },
+        .{ "persistent", "Keep working on long tasks. May use your allowance faster.", "持续推进长任务，可能更快消耗额度。" },
     }) |v| if (std.ascii.eqlIgnoreCase(level, v[0])) return s.tr(v[1], v[2]);
     return s.tr("Use the CLI or model's built-in default thinking level.", "使用 CLI 或模型内置的默认思考深度。");
 }
@@ -91,7 +92,7 @@ pub const Row = struct {
         for ([_]Str{ row.default_effort, "high", "medium" }) |pref| {
             for (row.levels) |level| if (!isDefault(level) and b.same(pref, level)) return level;
         }
-        for (row.levels) |level| if (!isDefault(level)) return level;
+        for (row.levels) |level| if (!isDefault(level) and !b.same(level, "persistent")) return level;
         return "";
     }
 
@@ -286,9 +287,12 @@ pub const Catalog = struct {
                 // ONLY Codex OAuth may be shared with other agents (dim / pi / opencode) when enabled.
                 if (row.codex_oauth and codex_oauth_ready) {
                     const qualified = try std.fmt.allocPrint(cat.a, "openai-codex/{s}", .{m.id});
+                    const shared_levels = try m.sharedCodexEfforts(cat.a);
                     for (codex_oauth_shared_agents) |shared_rt| {
                         if (!full and !b.same(shared_rt, selected.runtime)) continue;
                         var srow = row;
+                        srow.levels = shared_levels;
+                        if (b.same(srow.default_effort, "persistent")) srow.default_effort = "";
                         srow.choice = .{ .runtime = shared_rt, .model = qualified, .provider = "" };
                         srow.resolved = m.id;
                         srow.is_default = false;

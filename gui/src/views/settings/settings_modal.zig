@@ -74,6 +74,32 @@ fn railBase(pal: ui.theme.Palette) w.Color {
     return pal.panel_opaque;
 }
 
+fn sheetRect(viewport: w.Rect, bar: ui.platform.TitlebarInsets) w.Rect {
+    const narrow = viewport.w < 840;
+    const side = if (narrow) 10 else std.math.clamp(viewport.w * 0.038, 24, 56);
+    const top = @max(bar.top + 10, if (narrow) 14 else std.math.clamp(viewport.h * 0.036, 28, 44));
+    const bottom = if (narrow) 14 else std.math.clamp(viewport.h * 0.032, 20, 40);
+    const width = @max(viewport.w - 2 * side, if (narrow) @as(f32, 320) else 720);
+    // Native buttons are composited above the sheet. On short windows let the
+    // settings page scroll instead of centering a minimum height over the buttons.
+    const available = viewport.h - top - bottom;
+    const height = if (bar.top > 0) @max(0, available) else @max(available, if (narrow) @as(f32, 420) else 500);
+    const y = if (bar.top > 0) top else top + (available - height) / 2;
+    return rect(viewport.x + (viewport.w - width) / 2, viewport.y + y, width, height);
+}
+
+test "settings sheet clears native traffic lights on both sides of the compact breakpoint" {
+    const bar = ui.platform.TitlebarInsets{ .left = 78, .top = 50, .native_window_controls = true };
+    for ([_]w.Rect{ rect(0, 0, 740, 560), rect(0, 0, 839, 560), rect(0, 0, 840, 560), rect(0, 0, 1024, 900), rect(3, 7, 1530, 930) }) |view| {
+        const sheet = sheetRect(view, bar);
+        try std.testing.expectEqual(view.y + 60, sheet.y);
+        try std.testing.expect(sheet.h >= 420 and sheet.bottom() <= view.bottom() - 14);
+    }
+    const compact = rect(0, 0, 740, 560);
+    try std.testing.expectEqual(@as(f32, 14), sheetRect(compact, .{ .native_window_controls = true }).y);
+    try std.testing.expectEqual(@as(f32, 28), sheetRect(rect(0, 0, 840, 560), .{}).y);
+}
+
 pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState) ![]const m.SettingsAction {
     const host_colors = c.palette;
     const host_zh = c.is_zh;
@@ -87,19 +113,12 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
     const old = c.user_data;
     c.user_data = &frame;
     defer c.user_data = old;
-    const narrow = viewport.w < 840;
     const bar = if (c.window) |window| window.titlebarInsets() else ui.platform.TitlebarInsets{};
-    const side = if (narrow) 10 else std.math.clamp(viewport.w * 0.038, 24, 56);
-    const bar_h: f32 = if (@hasField(@TypeOf(bar), "height")) bar.height else if (bar.left > 0) 40 else 0;
-    const top = if (narrow) @max(bar_h, 14) else @max(if (bar.left > 0) bar_h - 8 else 0, std.math.clamp(viewport.h * 0.036, 28, 44));
-    const bottom = if (narrow) 14 else std.math.clamp(viewport.h * 0.032, 20, 40);
-    const width = @max(viewport.w - 2 * side, if (narrow) @as(f32, 320) else 720);
-    const height = @max(viewport.h - top - bottom, if (narrow) @as(f32, 420) else 500);
-    const r = rect(viewport.x + (viewport.w - width) / 2, viewport.y + (viewport.h + top - bottom - height) / 2, width, height);
+    const r = sheetRect(viewport, bar);
     if (s.open) {
         for (c.events.items) |ev| {
             if (ev.input == .key and ev.input.key.mods.primary()) {
-                const code = @intFromEnum(ev.input.key.code);
+                const code = @backingInt(ev.input.key.code);
                 if (code == ',' or code == 0xBC) {
                     s.open = false;
                     c.requestFrame();

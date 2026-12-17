@@ -124,22 +124,17 @@ pub fn isInsideBuildCache(rel: []const u8) bool {
     var anc_it = std.mem.splitScalar(u8, trimmed[0..last_slash], '/');
     while (anc_it.next()) |seg| {
         if (seg.len == 0) continue;
-        inline for (.{
-            ".zig-cache",
-            "node_modules",
-            "__pycache__",
-            ".venv",
-            ".pytest_cache",
-            ".mypy_cache",
-            ".ruff_cache",
-            ".gradle",
-            ".next",
-            ".nuxt",
-            ".turbo",
-        }) |ignored| {
-            if (segEql(seg, ignored)) return true;
-        }
+        if (isBuildCacheName(seg)) return true;
     }
+    return false;
+}
+
+fn isBuildCacheName(name: []const u8) bool {
+    inline for (.{
+        ".zig-cache",  "node_modules", "__pycache__", ".venv", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache",  ".gradle",     ".next", ".nuxt",
+        ".turbo",
+    }) |ignored| if (segEql(name, ignored)) return true;
     return false;
 }
 
@@ -349,17 +344,13 @@ pub const Watcher = struct {
             .wake_ctx = self.wake_ctx,
         };
         if (builtin.os.tag == .windows) {
-            st.stop_event = Win.CreateEventW(null, 1, 0, null) orelse {
-                st.deinit();
-                return error.EventCreationFailed;
-            };
+            st.stop_event = Win.CreateEventW(null, 1, 0, null) orelse return error.EventCreationFailed;
         }
-        self.state = st;
-        self.thread = std.Thread.spawn(.{}, runThread, .{st}) catch |err| {
-            st.deinit();
-            self.state = null;
-            return err;
+        errdefer if (builtin.os.tag == .windows) {
+            _ = Win.CloseHandle(st.stop_event.?);
         };
+        self.thread = try std.Thread.spawn(.{}, runThread, .{st});
+        self.state = st;
         self.active = true;
         self.signature = sig;
     }
@@ -709,23 +700,39 @@ fn parseWinNotifyBuffer(a: Allocator, prefix: []const u8, bytes: []const u8, acc
     }
 }
 
-// ── POSIX fallback (lightweight root entry fingerprint poll while visible) ──
+// ── POSIX fallback (bounded workspace fingerprint while visible) ──
 
-fn fingerprintRoots(io: std.Io, targets: []const OwnedTarget) u64 {
+fn fingerprintRoots(st: *Shared) u64 {
+    const io = st.io;
     var h = std.hash.Wyhash.init(0x706f7378);
-    for (targets) |t| {
+    for (st.targets) |t| {
         h.update(t.prefix);
         h.update(&.{0});
         var dir = std.Io.Dir.cwd().openDir(io, t.path, .{ .iterate = true }) catch continue;
         defer dir.close(io);
-        var it = dir.iterate();
+        var it = dir.walkSelectively(st.allocator) catch continue;
+        defer {
+            while (it.stack.items.len > 0) it.leave(io);
+            it.deinit();
+        }
         var count: usize = 0;
         while (it.next(io) catch null) |ent| {
-            if (std.mem.eql(u8, ent.name, ".git")) continue;
-            h.update(ent.name);
-            h.update(&.{@intFromEnum(ent.kind)});
+            if (st.stopping.load(.acquire)) return 0;
+            if (std.mem.eql(u8, ent.basename, ".git")) continue;
+            h.update(ent.path);
+            h.update(&.{@backingInt(ent.kind)});
+            if (ent.kind == .directory and isBuildCacheName(ent.basename)) continue;
+            if (count < 4096 and (ent.kind == .file or ent.kind == .directory)) {
+                const info = ent.dir.statFile(io, ent.basename, .{ .follow_symlinks = false }) catch continue;
+                const mtime: i128 = info.mtime.nanoseconds;
+                h.update(std.mem.asBytes(&mtime));
+                h.update(std.mem.asBytes(&info.size));
+            }
             count += 1;
-            if (count >= 4096) break;
+            // shortcut: bound nested scans, use native events for larger workspaces.
+            if (count >= 4096) {
+                while (it.stack.items.len > 1) it.leave(io);
+            } else if (ent.kind == .directory) it.enter(io, ent) catch {};
         }
         h.update(std.mem.asBytes(&count));
     }
@@ -734,7 +741,7 @@ fn fingerprintRoots(io: std.Io, targets: []const OwnedTarget) u64 {
 
 fn runPosixFallback(st: *Shared) void {
     if (builtin.os.tag == .windows) return;
-    var last_fp = fingerprintRoots(st.io, st.targets);
+    var last_fp = fingerprintRoots(st);
     st.ready.store(true, .release);
     var local: PendingAcc = .{};
     defer local.deinit(st.allocator);
@@ -747,7 +754,7 @@ fn runPosixFallback(st: *Shared) void {
         }
         st.mu.unlock(st.io);
         if (st.stopping.load(.acquire)) break;
-        const fp = fingerprintRoots(st.io, st.targets);
+        const fp = fingerprintRoots(st);
         if (fp != last_fp) {
             last_fp = fp;
             local.tree_overflow = true;
@@ -840,6 +847,14 @@ test "Watcher detects real file creation, modification, deletion, and ignores bu
     try t.expect(got_sub);
     try t.expect(got_file);
     try t.expect(ws.count.load(.acquire) >= 1);
+
+    if (builtin.os.tag != .windows) {
+        const before = fingerprintRoots(watcher.state.?);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".zig-cache/tmp/temp.o", .data = "still ignored" });
+        try t.expectEqual(before, fingerprintRoots(watcher.state.?));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "sub/hello.txt", .data = "modified" });
+        try t.expect(before != fingerprintRoots(watcher.state.?));
+    }
 
     // Deleting the file must also emit a tree change for `sub`.
     try tmp.dir.deleteFile(t.io, "sub/hello.txt");

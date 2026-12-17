@@ -12,6 +12,7 @@ const shared = @import("shared");
 const http = @import("../net/http.zig");
 const discover = @import("../runtime/discover.zig");
 const version = @import("../runtime/version.zig");
+const runStreaming = @import("../runtime/install.zig").runStreaming;
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -132,7 +133,11 @@ const InstallState = struct {
     err_msg: FixedStr = .{},
     logs: [max_log_lines]FixedStr = @splat(.{}),
     log_count: usize = 0,
+    log_start: usize = 0,
+    partial: [2]FixedStr = @splat(.{}),
+    carriage_return: [2]bool = @splat(false),
     cancel_requested: bool = false,
+    activating: bool = false,
 
     fn statusSlice(self: *const InstallState) []const u8 {
         const s = self.status.slice();
@@ -142,12 +147,38 @@ const InstallState = struct {
     fn pushLog(self: *InstallState, raw: []const u8) void {
         const line = std.mem.trimEnd(u8, raw, " \t\r\n");
         if (std.mem.trim(u8, line, " \t").len == 0) return;
-        if (self.log_count < max_log_lines) {
-            self.logs[self.log_count].set(line);
-            self.log_count += 1;
-        } else {
-            for (0..max_log_lines - 1) |i| self.logs[i] = self.logs[i + 1];
-            self.logs[max_log_lines - 1].set(line);
+        self.logs[(self.log_start + self.log_count) % max_log_lines].set(line);
+        if (self.log_count < max_log_lines) self.log_count += 1 else self.log_start = (self.log_start + 1) % max_log_lines;
+    }
+
+    fn flushPending(self: *InstallState) void {
+        for (&self.partial) |*line| {
+            self.pushLog(line.slice());
+            line.clear();
+        }
+        self.carriage_return = @splat(false);
+    }
+
+    fn append(self: *InstallState, stream: usize, bytes: []const u8) void {
+        const line = &self.partial[stream];
+        for (bytes) |byte| {
+            // curl rewrites the same progress bar with CR. Show the pending
+            // line between writes without evicting real diagnostics. Treat
+            // CRLF as one newline even when split across pipe reads.
+            if (byte == '\r') {
+                self.carriage_return[stream] = true;
+                continue;
+            }
+            if (self.carriage_return[stream] and byte != '\n') line.clear();
+            self.carriage_return[stream] = false;
+            if (byte == '\n') {
+                self.pushLog(line.slice());
+                line.clear();
+            } else if (line.len < line.buf.len and (byte >= 32 or byte == '\t')) {
+                // Retain raw bytes across pipe reads, including split UTF-8.
+                line.buf[line.len] = byte;
+                line.len += 1;
+            }
         }
     }
 };
@@ -157,6 +188,7 @@ var update_cache: UpdateCache = .{};
 
 var install_mu: std.Io.Mutex = .init;
 var install_state: InstallState = .{};
+var install_cancel: std.atomic.Value(bool) = .init(false);
 
 pub const NotifyFn = *const fn (ctx: *anyopaque) void;
 var notify_cv: std.Io.Condition = .init;
@@ -192,10 +224,64 @@ pub fn invalidateUpdateCache() void {
     update_cache = .{};
 }
 
-// ── Tool Catalog ─────────────────────────────────────────────────────────────
+// ── Tool Catalog & Workflow Guidance ─────────────────────────────────────────
+
+/// Host workflow guidance returned by `computer.list_tools` (aligned with Cindy's computer MCP).
+pub const workflow_guidance =
+    "Start with status (and check_permissions on macOS). Reuse these schemas; CLI flags are not MCP arguments. " ++
+    "Find open windows with list_windows using query, process_name, workspace_root, pid, or on_screen_only; reuse known pid/window_id instead of guessing app names and read identity.hints. " ++
+    "To find or launch an app, use list_apps (optionally with query or running_only) and launch_app: on Windows prefer aumid for UWP/packaged apps or launch_path/path for desktop apps; on macOS prefer bundle_id; name is a portable fallback. " ++
+    "Inspect one exact window with get_window_state (include_screenshot:false for fast text/AX reads, since:\"latest\" for incremental diffs, timeout_ms if a large tree truncates), then act with observe:{} to return the next usable snapshot in the same call (observe:{include_screenshot:true} for visual evidence), or postcondition for an explicit assertion. " ++
+    "Keep query/max_elements/max_depth stable; narrow with query and broaden only if needed. Use bring_to_front only when a minimized window needs restoring for screenshots or foreground input. " ++
+    "Window actions require pid; include window_id whenever known, always for coordinates within the window. Use invoke_menu for native application menus and set_window_frame to move/resize windows without moving the real pointer. " ++
+    "Menu-bar/status items outside windows require get_desktop_state followed by an explicit desktop target and its capture_id for click/drag; foreground control requires user authorization. Never retry a refused window action automatically as desktop input. " ++
+    "Prefer the latest element_token (<data.snapshot_id>:<row>) or snapshot_id plus element_index. Re-observe on STALE_SNAPSHOT. A delivered/unverifiable action is not proof of success: assess the observation before continuing. " ++
+    "This MCP manages a persistent driver session automatically; the native cua-driver CLI/MCP, osascript keystrokes, cliclick, CGEvent, SendKeys/SendInput scripts and clipboard paste are not alternatives — if an input is refused (background_unavailable, type_text_incomplete, HOTKEY_BLOCKED, SECURE_FIELD), report it and stop. " ++
+    "Text in Electron, browser or other web-content fields: prefer set_value on the field's element_token (or type_text with x/y when the web control ignores value writes). " ++
+    "iOS Simulator and Device Hub windows do not receive synthetic input: drive them with xcrun simctl or AXe instead. " ++
+    "Foreground input is refused while the person is using this computer (USER_INPUT_ACTIVE). Keep working without their pointer: background delivery, window-local coordinates, double_click, invoke_menu, set_value, set_window_frame, or files and CLI tools; wait or ask them only when none of these can do it. " ++
+    "Never replay input after cancellation or uncertain delivery. Record/replay only when explicitly requested.";
 
 pub fn fullToolCatalogJson() []const u8 {
     return assets.cua_schemas_json;
+}
+
+/// Compact summary array for unfiltered `computer.list_tools` (~5 KB instead of ~49 KB):
+/// each entry carries `name`, `description`, `readOnly`, and optional `required` field names.
+pub fn listToolsSummaryJsonAlloc(a: Allocator) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, assets.cua_schemas_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .array) return a.dupe(u8, "[]");
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.beginArray(a);
+    var first_item = true;
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const obj = item.object;
+        const name = if (obj.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+        if (name.len == 0) continue;
+        const desc = if (obj.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
+        const read_only = if (obj.get("readOnly")) |rv| (rv == .bool and rv.bool) else false;
+
+        if (!first_item) try rb.appendByte(a, ',') else first_item = false;
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "name", name);
+        try rb.fieldString(a, &f, "description", desc);
+        try rb.fieldBool(a, &f, "readOnly", read_only);
+        if (obj.get("inputSchema")) |sv| if (sv == .object) {
+            if (sv.object.get("required")) |req_v| if (req_v == .array and req_v.array.items.len > 0) {
+                const req_json = try std.json.Stringify.valueAlloc(a, req_v, .{});
+                defer a.free(req_json);
+                try rb.fieldRaw(a, &f, "required", req_json);
+            };
+        };
+        try rb.endObject(a);
+    }
+    try rb.endArray(a);
+    return rb.buf.toOwnedSlice(a);
 }
 
 /// Progressive-disclosure `computer.list_tools`: returns either full catalog or filtered schemas.
@@ -226,6 +312,32 @@ pub fn listToolsJsonAlloc(a: Allocator, filter_names: []const []const u8) ![]u8 
         try rb.appendArrayRawItem(a, &first, enc);
     }
     try rb.endArray(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Build the full `computer.list_tools` response envelope with `ok`, `enabled`, `tools`,
+/// and `workflow` guidance. Unfiltered calls without `full=true` emit compact tool summaries
+/// (~5 KB instead of ~49 KB) with a hint to request specific schemas via `names`.
+pub fn listToolsResponseJsonAlloc(a: Allocator, filter_names: []const []const u8, full: bool, enabled: bool) ![]u8 {
+    const compact = filter_names.len == 0 and !full;
+    const raw_arr = if (compact)
+        try listToolsSummaryJsonAlloc(a)
+    else
+        try listToolsJsonAlloc(a, filter_names);
+    defer a.free(raw_arr);
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldBool(a, &f, "ok", true);
+    try rb.fieldBool(a, &f, "enabled", enabled);
+    try rb.fieldRaw(a, &f, "tools", raw_arr);
+    try rb.fieldString(a, &f, "workflow", workflow_guidance);
+    if (compact) {
+        try rb.fieldString(a, &f, "hint", "Compact tool index returned to save context. Pass names:[...] to list_tools to fetch full parameter inputSchemas for only the tools you need (e.g. [\"list_windows\",\"get_window_state\",\"click\",\"set_value\"]).");
+    }
+    try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
 }
 
@@ -715,75 +827,96 @@ fn checkUpdateInArena(a: Allocator, current_version: []const u8, force: bool, al
 const WorkerArgs = struct {
     seq: u64,
     target_version: FixedStr,
+    driver_path: []u8,
+
+    pub fn log(args: *const WorkerArgs, msg: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        if (install_state.seq == args.seq) install_state.pushLog(msg);
+    }
+
+    pub fn appendStream(args: *const WorkerArgs, stream: usize, bytes: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        if (install_state.seq == args.seq and !install_state.cancel_requested) install_state.append(stream, bytes);
+    }
+
+    // A cancellation either wins before the swap, or the swap and its
+    // verification run to completion. Never kill a worker mid-rollback.
+    pub fn beginActivation(args: *const WorkerArgs) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        if (install_state.seq != args.seq or install_state.cancel_requested) return error.Canceled;
+        install_state.activating = true;
+        install_state.flushPending();
+        install_state.pushLog("Activating and checking cua-driver...");
+    }
 };
 
 fn installWorkerMain(args: WorkerArgs) void {
-    const a = std.heap.page_allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-
-    var env = discover.Env.initProcess(a) catch {
-        finishInstallJob(args.seq, "failed", "Failed to initialize process environment");
+    defer std.heap.page_allocator.free(args.driver_path);
+    runInstaller(&args) catch |err| {
+        // Bundle validation errors only exist in the macOS installer.
+        const msg = switch (@as(anyerror, err)) {
+            error.CommandFailed => "Driver installer exited with an error. See the log below.",
+            error.Timeout => "Driver installation timed out.",
+            error.CustomDriver => "The selected driver is managed outside Kephal. Update it at its original location.",
+            error.VersionMismatch => "The driver did not report the requested version.",
+            error.RollbackFailed => "Driver recovery failed. The previous bundle was kept at the path in the log.",
+            else => @errorName(err),
+        };
+        finishInstallJob(args.seq, "failed", msg);
         return;
     };
-    defer env.deinit();
-    env.map.put("CUA_DRIVER_NO_MODIFY_PATH", "1") catch {};
-    env.map.put("CUA_DRIVER_RS_NO_MODIFY_PATH", "1") catch {};
-    env.map.put("CUA_DRIVER_NO_CONNECT", "1") catch {};
-    env.map.put("CUA_DRIVER_NO_TEST", "1") catch {};
-    const tv = args.target_version.slice();
-    if (tv.len > 0) env.map.put("CUA_DRIVER_RS_VERSION", tv) catch {};
+    invalidateUpdateCache();
+    finishInstallJob(args.seq, "succeeded", "");
+}
 
-    // On Windows, force UTF-8 console output (avoiding GBK/OEM bytes on localized Windows)
-    // and stub `Read-Host` to return 'n' so upstream `Repair-CuaDriverStaleDaemon` never
-    // crashes with PSInvalidOperationException under `-NonInteractive`.
-    const win_ps_cmd =
+fn runInstaller(args: *const WorkerArgs) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try discover.Env.initProcess(a);
+    defer env.deinit();
+    const tv = args.target_version.slice();
+    if (tv.len != 0) try env.map.put("CUA_DRIVER_RS_VERSION", tv);
+    if (is_macos) {
+        const mac = @import("mac_install.zig");
+        const home = env.get("HOME") orelse return error.MissingHome;
+        const dir = env.get("CUA_DRIVER_RS_INSTALL_DIR") orelse env.get("CUA_DRIVER_BIN_DIR") orelse env.get("CUA_DRIVER_RS_BIN_DIR") orelse try std.fs.path.join(a, &.{ home, ".local", "bin" });
+        const link = try std.fs.path.join(a, &.{ dir, "cua-driver" });
+        const selected = try resolveDriverWithEnvAlloc(a, args.driver_path, &env);
+        if (selected.binary_path) |path| {
+            if (!try mac.sameDriver(a, path, mac_app_binary_path)) return error.CustomDriver;
+        }
+        return mac.install(a, &env, args, &install_cancel, mac_app_bundle_path, link);
+    }
+
+    try env.map.put("CUA_DRIVER_NO_MODIFY_PATH", "1");
+    try env.map.put("CUA_DRIVER_RS_NO_MODIFY_PATH", "1");
+    try env.map.put("CUA_DRIVER_NO_CONNECT", "1");
+    try env.map.put("CUA_DRIVER_NO_TEST", "1");
+    const ps =
+        "$ErrorActionPreference='Stop';" ++
         "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" ++
         "$OutputEncoding=[System.Text.Encoding]::UTF8;" ++
         "function global:Read-Host { param([string]$Prompt) if ($Prompt) { Write-Host $Prompt }; return 'n' };" ++
         "irm " ++ cua_win_install_url ++ " | iex";
     const argv: []const []const u8 = if (is_windows)
-        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", win_ps_cmd }
+        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", ps }
     else
-        &.{ "bash", "-c", "curl -fsSL " ++ cua_unix_install_url ++ " | bash" };
-
-    const tio = @import("../workspace/workspace.zig").sharedProcIo();
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5 * 60 * 1000), .clock = .awake } };
-
-    const run = std.process.run(a, tio, .{
-        .argv = argv,
-        .environ_map = &env.map,
-        .stdout_limit = .limited(512 << 10),
-        .stderr_limit = .limited(512 << 10),
-        .timeout = timeout.toDeadline(tio),
-        .create_no_window = true,
-    }) catch |err| {
-        finishInstallJob(args.seq, "failed", @errorName(err));
-        return;
-    };
-    defer a.free(run.stdout);
-    defer a.free(run.stderr);
-
-    {
-        install_mu.lockUncancelable(io);
-        if (install_state.seq == args.seq) {
-            var it1 = std.mem.splitScalar(u8, run.stdout, '\n');
-            while (it1.next()) |line| install_state.pushLog(line);
-            var it2 = std.mem.splitScalar(u8, run.stderr, '\n');
-            while (it2.next()) |line| install_state.pushLog(line);
-        }
-        install_mu.unlock(io);
-    }
-
-    const code: u32 = switch (run.term) {
-        .exited => |c| c,
-        else => 255,
-    };
-    if (code == 0) {
-        invalidateUpdateCache();
-        finishInstallJob(args.seq, "succeeded", "");
-    } else {
-        finishInstallJob(args.seq, "failed", "Installer exited with non-zero status");
-    }
+        &.{ "bash", "-c", "set -eo pipefail; exec 2>&1; script=$(curl -fsSL " ++ cua_unix_install_url ++ "); exec bash -c \"$script\"" };
+    args.log("Downloading the cua-driver installer...");
+    try runStreaming(std.heap.page_allocator, argv, &env.map, &install_cancel, args, 5 * 60 * 1000);
+    try args.beginActivation();
+    const selected = try resolveDriverWithEnvAlloc(a, args.driver_path, &env);
+    const bin = selected.binary_path orelse return error.DriverNotFound;
+    const result = try runShortCmdAlloc(a, &env.map, 5000, &.{ bin, "--version" });
+    const parsed = version.extractSemver(result.out);
+    if (!result.ok or parsed.len == 0 or (tv.len > 0 and !std.mem.eql(u8, parsed, tv))) return error.VersionMismatch;
 }
 
 fn finishInstallJob(seq: u64, status: []const u8, err_msg: []const u8) void {
@@ -794,15 +927,18 @@ fn finishInstallJob(seq: u64, status: []const u8, err_msg: []const u8) void {
         install_mu.lockUncancelable(io);
         defer install_mu.unlock(io);
         if (install_state.seq != seq) return;
+        install_state.flushPending();
+        install_state.activating = false;
         if (install_state.cancel_requested) {
             install_state.status.set("cancelled");
-            install_state.err_msg.set("Cancelled by user");
+            install_state.cancel_requested = false;
+            install_state.pushLog("Cancelled by user.");
         } else {
             install_state.status.set(status);
             install_state.err_msg.set(err_msg);
             if (std.mem.eql(u8, status, "succeeded")) {
                 install_state.pushLog("cua-driver installation completed.");
-            }
+            } else install_state.pushLog(err_msg);
         }
         if (notify_fn != null and notify_ctx != null) {
             cb_ctx = notify_ctx;
@@ -829,13 +965,16 @@ pub fn installRunning() bool {
     return std.mem.eql(u8, install_state.statusSlice(), "running");
 }
 
-pub fn startInstallOrUpdate(action: []const u8, target_version: []const u8) void {
+pub fn startInstallOrUpdate(action: []const u8, target_version: []const u8, driver_path: []const u8) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
-    var wargs: WorkerArgs = .{ .seq = 0, .target_version = .{} };
+    const target = std.mem.trimStart(u8, std.mem.trim(u8, target_version, " \t\r\n"), "vV");
+    if (target.len > 128 or !std.mem.eql(u8, target, version.extractSemver(target))) return error.InvalidParams;
+    var wargs: WorkerArgs = .{ .seq = 0, .target_version = .{}, .driver_path = undefined };
     {
         install_mu.lockUncancelable(io);
         defer install_mu.unlock(io);
         if (std.mem.eql(u8, install_state.statusSlice(), "running")) return;
+        wargs.driver_path = try std.heap.page_allocator.dupe(u8, driver_path);
         install_state.seq += 1;
         wargs.seq = install_state.seq;
         const act = if (std.mem.eql(u8, action, "update")) "update" else "install";
@@ -844,10 +983,15 @@ pub fn startInstallOrUpdate(action: []const u8, target_version: []const u8) void
         install_state.id.set(id_s);
         install_state.action.set(act);
         install_state.status.set("running");
-        install_state.target_version.set(std.mem.trim(u8, target_version, " \t\r\n"));
+        install_state.target_version.set(target);
         install_state.err_msg.clear();
         install_state.log_count = 0;
+        install_state.log_start = 0;
+        install_state.partial = @splat(.{});
+        install_state.carriage_return = @splat(false);
         install_state.cancel_requested = false;
+        install_state.activating = false;
+        install_cancel.store(false, .release);
         var msg_buf: [96]u8 = undefined;
         const msg = std.fmt.bufPrint(&msg_buf, "Starting cua-driver {s}...", .{act}) catch "Starting...";
         install_state.pushLog(msg);
@@ -857,6 +1001,7 @@ pub fn startInstallOrUpdate(action: []const u8, target_version: []const u8) void
     if (std.Thread.spawn(.{}, installWorkerMain, .{wargs})) |th| {
         th.detach();
     } else |_| {
+        std.heap.page_allocator.free(wargs.driver_path);
         finishInstallJob(wargs.seq, "failed", "Failed to spawn installer thread");
     }
 }
@@ -865,10 +1010,11 @@ pub fn cancelInstall() void {
     const io = std.Io.Threaded.global_single_threaded.io();
     install_mu.lockUncancelable(io);
     defer install_mu.unlock(io);
-    if (std.mem.eql(u8, install_state.statusSlice(), "running")) {
+    if (std.mem.eql(u8, install_state.statusSlice(), "running") and !install_state.activating and !install_state.cancel_requested) {
         install_state.cancel_requested = true;
-        install_state.status.set("cancelled");
-        install_state.err_msg.set("Cancelled by user");
+        install_state.flushPending();
+        install_state.pushLog("Stopping the installer...");
+        install_cancel.store(true, .release);
     }
 }
 
@@ -935,8 +1081,24 @@ fn serializeStateJsonAlloc(
     if (upd.err_msg.len > 0) try rb.fieldString(out_alloc, &uf, "error", upd.err_msg);
     try rb.endObject(out_alloc);
 
-    // install
     try rb.fieldKey(out_alloc, &top_f, "install");
+    try appendJobJson(&rb, out_alloc);
+    try rb.endObject(out_alloc);
+    return rb.buf.toOwnedSlice(out_alloc);
+}
+
+pub fn progressJsonAlloc(a: Allocator) ![]u8 {
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var first = true;
+    try rb.beginObject(a);
+    try rb.fieldKey(a, &first, "install");
+    try appendJobJson(&rb, a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+fn appendJobJson(rb: *shared.json_raw.RawBuilder, out_alloc: Allocator) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     install_mu.lockUncancelable(io);
     defer install_mu.unlock(io);
@@ -945,21 +1107,31 @@ fn serializeStateJsonAlloc(
     if (install_state.id.len > 0) try rb.fieldString(out_alloc, &jf, "id", install_state.id.slice());
     if (install_state.action.len > 0) try rb.fieldString(out_alloc, &jf, "action", install_state.action.slice());
     try rb.fieldString(out_alloc, &jf, "status", install_state.statusSlice());
+    if (install_state.cancel_requested) try rb.fieldBool(out_alloc, &jf, "cancel_requested", true);
+    if (install_state.activating) try rb.fieldBool(out_alloc, &jf, "activating", true);
     if (install_state.target_version.len > 0) try rb.fieldString(out_alloc, &jf, "target_version", install_state.target_version.slice());
     if (install_state.err_msg.len > 0) try rb.fieldString(out_alloc, &jf, "error", install_state.err_msg.slice());
-    if (install_state.log_count > 0) {
+    const pending = @as(usize, @intFromBool(install_state.partial[0].len > 0)) + @intFromBool(install_state.partial[1].len > 0);
+    if (install_state.log_count + pending > 0) {
         try rb.fieldKey(out_alloc, &jf, "logs");
         try rb.beginArray(out_alloc);
-        for (install_state.logs[0..install_state.log_count], 0..) |*ln, idx| {
-            if (idx > 0) try rb.appendByte(out_alloc, ',');
-            try rb.appendQuoted(out_alloc, ln.slice());
+        var count: usize = 0;
+        for (install_state.log_count + pending -| max_log_lines..install_state.log_count) |idx| {
+            if (count > 0) try rb.appendByte(out_alloc, ',');
+            try rb.appendQuoted(out_alloc, install_state.logs[(install_state.log_start + idx) % max_log_lines].slice());
+            count += 1;
+        }
+        for (&install_state.partial) |*line| {
+            if (line.len == 0) continue;
+            var safe: FixedStr = .{};
+            safe.set(line.slice());
+            if (count > 0) try rb.appendByte(out_alloc, ',');
+            try rb.appendQuoted(out_alloc, safe.slice());
+            count += 1;
         }
         try rb.endArray(out_alloc);
     }
     try rb.endObject(out_alloc);
-
-    try rb.endObject(out_alloc);
-    return rb.buf.toOwnedSlice(out_alloc);
 }
 
 /// Returns full `ComputerState` JSON (probing local driver & daemon + cached update info).
@@ -1043,6 +1215,32 @@ test "CUA @embedFile catalog filtering and ComputerStatusState golden fixture sc
     try std.testing.expectEqualStrings("idle", parsed.value.install.status);
 }
 
+test "CUA listToolsResponseJsonAlloc returns compact index with workflow and full schemas when filtered" {
+    const a = std.testing.allocator;
+    const compact = try listToolsResponseJsonAlloc(a, &.{}, false, true);
+    defer a.free(compact);
+    try std.testing.expect(compact.len < 12_000);
+    const cp = try std.json.parseFromSlice(std.json.Value, a, compact, .{});
+    defer cp.deinit();
+    try std.testing.expect(cp.value.object.get("ok").?.bool);
+    try std.testing.expect(cp.value.object.get("enabled").?.bool);
+    try std.testing.expect(cp.value.object.get("workflow").?.string.len > 100);
+    try std.testing.expect(cp.value.object.get("hint") != null);
+    const summary_tools = cp.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 29), summary_tools.len);
+    try std.testing.expect(summary_tools[0].object.get("inputSchema") == null);
+
+    const filtered = try listToolsResponseJsonAlloc(a, &.{ "list_windows", "get_window_state" }, false, false);
+    defer a.free(filtered);
+    const fp = try std.json.parseFromSlice(std.json.Value, a, filtered, .{});
+    defer fp.deinit();
+    try std.testing.expect(!fp.value.object.get("enabled").?.bool);
+    try std.testing.expect(fp.value.object.get("hint") == null);
+    const ftools = fp.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), ftools.len);
+    try std.testing.expect(ftools[0].object.get("inputSchema") != null);
+}
+
 test "CUA version and daemon status parsers handle real cua-driver outputs" {
     try std.testing.expectEqualStrings("0.73.6", parseDriverVersion("cua-driver 0.73.6\n"));
     try std.testing.expectEqualStrings("0.73.7", parseDriverVersion("v0.73.7\r\n"));
@@ -1107,6 +1305,64 @@ test "CUA install logs sanitize Windows GBK/non-UTF-8 bytes and keep state JSON 
     }
 }
 
+test "live driver log coalesces progress, preserves split UTF-8 and bounds pending streams" {
+    const t = std.testing;
+    install_state = .{};
+    defer install_state = .{};
+    install_state.status.set("running");
+    for (0..max_log_lines) |_| install_state.pushLog("earlier");
+    install_state.append(0, "10%\r35%\r");
+    install_state.append(0, "70%\r");
+    install_state.append(0, "\n\xe4\xb8");
+    install_state.append(1, "warning\xff");
+    install_state.append(0, "\xad");
+    const json = try progressJsonAlloc(t.allocator);
+    defer t.allocator.free(json);
+    const val = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
+    defer val.deinit();
+    try t.expectEqual(1, val.value.object.count());
+    const logs = val.value.object.get("install").?.object.get("logs").?.array.items;
+    try t.expectEqual(max_log_lines, logs.len);
+    try t.expectEqualStrings("earlier", logs[logs.len - 4].string);
+    try t.expectEqualStrings("70%", logs[logs.len - 3].string);
+    try t.expectEqualStrings("中", logs[logs.len - 2].string);
+    try t.expectEqualStrings("warning�", logs[logs.len - 1].string);
+}
+
+test "driver cancellation holds the job until cleanup and cannot interrupt activation" {
+    const t = std.testing;
+    defer {
+        install_state = .{};
+        install_cancel.store(false, .release);
+    }
+    try t.expectError(error.InvalidParams, startInstallOrUpdate("update", "1.2.3/other", ""));
+    install_state = .{ .seq = 42 };
+    install_state.status.set("running");
+    var args: WorkerArgs = .{ .seq = 42, .target_version = .{}, .driver_path = &.{} };
+    args.appendStream(0, "13.0%");
+    cancelInstall();
+    args.appendStream(0, "14.0%");
+    try t.expectEqualStrings("13.0%", install_state.logs[0].slice());
+    try t.expectEqualStrings("Stopping the installer...", install_state.logs[1].slice());
+    try t.expectEqual(0, install_state.partial[0].len);
+    try t.expect(install_cancel.load(.acquire));
+    try t.expectError(error.Canceled, args.beginActivation());
+    try startInstallOrUpdate("update", "0.73.7", "");
+    try t.expectEqual(42, install_state.seq);
+    try t.expectEqualStrings("running", install_state.statusSlice());
+    finishInstallJob(42, "failed", "cancelled process");
+    try t.expectEqualStrings("cancelled", install_state.statusSlice());
+    install_state = .{ .seq = 43 };
+    install_state.status.set("running");
+    install_cancel.store(false, .release);
+    args.seq = 43;
+    try args.beginActivation();
+    cancelInstall();
+    finishInstallJob(42, "failed", "stale");
+    try t.expect(!install_cancel.load(.acquire) and install_state.activating);
+    try t.expectEqualStrings("running", install_state.statusSlice());
+}
+
 test "clearNotify waits for in-flight finishInstallJob callback before returning" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const State = struct {
@@ -1168,4 +1424,5 @@ test "clearNotify waits for in-flight finishInstallJob callback before returning
 
 test {
     _ = @import("driver_mcp.zig");
+    if (is_macos) _ = @import("mac_install.zig");
 }

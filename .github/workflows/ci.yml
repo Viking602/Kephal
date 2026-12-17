@@ -21,6 +21,7 @@ jobs:
       core: ${{ steps.filter.outputs.core }}
       gui: ${{ steps.filter.outputs.gui }}
       protocol: ${{ steps.filter.outputs.protocol }}
+      nix: ${{ steps.filter.outputs.nix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,6 +38,7 @@ jobs:
               echo "core=true"
               echo "gui=true"
               echo "protocol=true"
+              echo "nix=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -50,6 +52,7 @@ jobs:
                 echo "core=true"
                 echo "gui=true"
                 echo "protocol=true"
+                echo "nix=true"
               } >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -62,6 +65,7 @@ jobs:
           CORE="false"
           GUI="false"
           PROTOCOL="false"
+          NIX="false"
           # A short-circuiting grep -q can SIGPIPE the writer on large PRs.
           # With pipefail that turns a successful match into a skipped job.
           if grep -Eq '^(daemon/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
@@ -73,11 +77,15 @@ jobs:
           if grep -Eq '^(protocol/|shared/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             PROTOCOL="true"
           fi
+          if grep -Eq '^(flake\.nix$|flake\.lock$|packaging/nix/|packaging/linux/package-linux-nix\.sh$|packaging/linux/kephal\.desktop$|gui/build\.zig(\.zon)?$|daemon/build\.zig(\.zon)?$|browser-engine/build\.zig(\.zon)?$|scripts/ghostty-vt\.pin$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+            NIX="true"
+          fi
 
           {
             echo "core=${CORE}"
             echo "gui=${GUI}"
             echo "protocol=${PROTOCOL}"
+            echo "nix=${NIX}"
           } >> "$GITHUB_OUTPUT"
 
   core-zig-test:
@@ -172,9 +180,9 @@ jobs:
       - name: Install macOS native GUI build dependencies
         if: runner.os == 'macOS'
         run: |
-          brew install freetype harfbuzz molten-vk vulkan-headers
+          brew install freetype harfbuzz
 
-      - name: Install Windows MSYS2 FreeType, HarfBuzz & Vulkan headers
+      - name: Install Windows MSYS2 FreeType and HarfBuzz
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
@@ -185,7 +193,6 @@ jobs:
           install: >-
             mingw-w64-x86_64-freetype
             mingw-w64-x86_64-harfbuzz
-            mingw-w64-x86_64-vulkan-headers
             mingw-w64-x86_64-binutils
 
       - name: Syntax check Zig sources (Linux / macOS)
@@ -207,16 +214,14 @@ jobs:
           flags=()
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             BREW_PREFIX="$(brew --prefix)"
-            ZUI_VULKAN_INCLUDE="$(brew --prefix vulkan-headers)/include"
             flags=(--search-prefix "$BREW_PREFIX")
           else
-            ZUI_VULKAN_INCLUDE=/usr/include
+            export ZUI_VULKAN_INCLUDE=/usr/include
           fi
-          export ZUI_VULKAN_INCLUDE
           # The rich tests load the pinned libghostty-vt build.
           KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
           {
-            echo "ZUI_VULKAN_INCLUDE=$ZUI_VULKAN_INCLUDE"
+            if [[ "$RUNNER_OS" == "Linux" ]]; then echo "ZUI_VULKAN_INCLUDE=$ZUI_VULKAN_INCLUDE"; fi
             echo "KEPHAL_GHOSTTY_VT_LIB=$KEPHAL_GHOSTTY_VT_LIB"
             echo "GUI_ZIG_FLAGS=${flags[*]}"
           } >> "$GITHUB_ENV"
@@ -246,6 +251,8 @@ jobs:
         run: |
           set -euo pipefail
           bash -n packaging/linux/package-linux.sh
+          bash -n packaging/linux/package-linux-arch.sh
+          bash -n packaging/linux/package-linux-nix.sh
           bash -n scripts/build-gui-linux.sh
           bash -n scripts/fetch-ghostty-vt.sh
           desktop-file-validate packaging/linux/kephal.desktop
@@ -263,7 +270,6 @@ jobs:
           & pwsh -File scripts/build-gui-windows.ps1 `
             -FreeTypePrefix $mingw `
             -HarfBuzzPrefix $mingw `
-            -VulkanInclude "$mingw\include" `
             -GuiOnly
           if ($LASTEXITCODE -ne 0) { throw "Windows GUI build failed" }
           if (-not (Test-Path -LiteralPath "bin\kephal-gui.exe" -PathType Leaf)) { throw "kephal-gui.exe is missing" }
@@ -327,12 +333,62 @@ jobs:
               try std.testing.expect(comp.value.config.enabled);
               try std.testing.expect(comp.value.status.installed);
               try std.testing.expectEqualStrings("granted", comp.value.status.permission_state.accessibility);
+
+              const change = try protocol.parse(protocol.SettingsChange, a, @embedFile("settings_v2"));
+              defer change.deinit();
+              try std.testing.expect(change.value.probe and !change.value.quotas);
           }
           ZIGTEST
           zig test \
-            --dep protocol --dep connect_info --dep updater_status --dep computer_status \
+            --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
             -Mroot="$TMP_TEST" \
-            -Mprotocol=gui/src/app/protocol.zig \
+            --dep shared -Mprotocol=gui/src/app/protocol.zig \
+            -Mshared=shared/src/mod.zig \
             -Mconnect_info=protocol/rpc-fixtures/connect_info.json \
             -Mupdater_status=protocol/rpc-fixtures/updater_status.json \
-            -Mcomputer_status=protocol/rpc-fixtures/computer_status.json
+            -Mcomputer_status=protocol/rpc-fixtures/computer_status.json \
+            -Msettings_v2=protocol/rpc-fixtures/settings-v2.json
+
+  nix-linux-check:
+    name: Linux Nix Package Check (x86_64)
+    needs: changes
+    if: needs.changes.outputs.nix == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Install packaging verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd desktop-file-utils
+
+      - name: Validate Nix flake outputs
+        run: nix flake show --all-systems --no-write-lock-file
+
+      - name: Build and verify Nix Linux package
+        run: |
+          bash packaging/linux/package-linux-nix.sh \
+            --version "0.2.0-ci" \
+            --arch amd64
+
+      - name: Verify exported Nix binary cache archive
+        run: |
+          set -euo pipefail
+          OUT="dist/kephal-nix-linux-x86_64.tar.zst"
+          test -s "$OUT"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          tar --zstd -xf "$OUT" -C "$VERIFY_DIR"
+          STAGE="$VERIFY_DIR/kephal-nix-linux-x86_64"
+          test -x "$STAGE/install-nix.sh"
+          test -s "$STAGE/store-path.txt"
+          test -f "$STAGE/store/nix-cache-info"
+          STORE_PATH="$(tr -d '\r\n' < "$STAGE/store-path.txt")"
+          nix path-info --store "file://${STAGE}/store" "$STORE_PATH"

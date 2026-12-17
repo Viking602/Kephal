@@ -108,7 +108,7 @@ pub const IconAtlas = struct {
     }
 
     /// A null renderer records a quad for a batched Engine.prepare at frame end.
-    pub fn drawIcon(self: *IconAtlas, scene: *draw.Scene, renderer: ?*draw.vk.Renderer, id: IconId, rect: Rect, color: draw.Vec4, scale: f32) !void {
+    pub fn drawIcon(self: *IconAtlas, scene: *draw.Scene, renderer: ?*draw.gpu.Renderer, id: IconId, rect: Rect, color: draw.Vec4, scale: f32) !void {
         if (rect.isEmpty()) return;
         const px = try pixelSize(@min(rect.w, rect.h), scale);
         const key = Key{ .icon = .{ .id = id, .px = px } };

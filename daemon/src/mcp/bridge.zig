@@ -26,6 +26,29 @@ const workspace_instructions =
     \\- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] or bulleted option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
     \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel for cross-agent delegation.
     \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
+    \\- When desktop GUI inspection/control or embedded web browsing is needed, use the sibling `kephal_computer` or `kephal_browser` MCP servers proactively rather than asking the user to click manually or synthesizing desktop keystrokes from the shell.
+;
+
+const browser_instructions =
+    \\Kephal built-in isolated Chromium browser (`kephal_browser`):
+    \\- Use this server proactively for web pages, local dev servers, DOM inspection, clicking/typing, and screenshot verification inside isolated session tabs.
+    \\- Call `list_tools` (optionally passing `names`) to inspect parameter schemas, then `call_tool` with `browser_open` / `browser_navigate` / `browser_snapshot` / `browser_click` / `browser_type` / `browser_screenshot` / `browser_close`.
+;
+
+const computer_instructions =
+    \\Kephal host-managed desktop Computer Use (`kephal_computer`):
+    \\- This is the ONLY entry for inspecting and operating local desktop applications, windows, menus, UI elements, screenshots, keyboard, and mouse. Do NOT substitute `cua-driver` CLI/MCP, `osascript` System Events keystrokes/clicks, `cliclick`, `CGEvent`, `xdotool`, `SendKeys`, or clipboard paste.
+    \\- Use `kephal_computer` proactively whenever a task involves checking or verifying a native/desktop GUI app, locating running windows, reading accessibility trees or window screenshots, launching desktop apps, or performing UI steps—instead of asking the user to inspect or click manually.
+    \\- Workflow: call `list_tools` (pass `names` such as `["status","list_windows","get_window_state","click","set_value"]` for exact schemas, or omit `names` for the compact tool index and workflow guide), then invoke tools via `call_tool`.
+    \\- Start read-only (`status` / `check_permissions` → `list_windows` or `list_apps` → `get_window_state`), then act with `observe:{}` (or `observe:{include_screenshot:true}`) to get the post-action snapshot in the same call. Prefer background delivery, `element_token`, `set_value` (for text fields), and `invoke_menu` over stealing foreground focus.
+;
+
+const browser_tool_names_enum =
+    \\"browser_status","browser_open","browser_navigate","browser_snapshot","browser_click","browser_type","browser_screenshot","browser_close"
+;
+
+const computer_tool_names_enum =
+    \\"status","check_permissions","get_accessibility_tree","launch_app","list_apps","list_windows","get_window_state","bring_to_front","invoke_menu","set_window_frame","get_desktop_state","verify_state","click","double_click","right_click","drag","type_text","set_value","press_key","hotkey","scroll","zoom","get_screen_size","get_cursor_position","move_cursor","get_agent_cursor_state","start_recording","stop_recording","replay_trajectory"
 ;
 
 const ToolSpec = tool_files.ToolSpec;
@@ -34,15 +57,15 @@ const browser_tools = [_]ToolSpec{
     .{
         .name = "list_tools",
         .ipc_method = "browser.list_tools",
-        .description = "Discover local embedded browser tools and retrieve their JSON schemas.",
-        .input_schema = "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+        .description = "Get a compact index and workflow for the built-in Chromium browser. Pass names to retrieve full parameter schemas for specific tools.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"description\":\"Optional browser tool names to retrieve schemas for\",\"items\":{\"type\":\"string\",\"enum\":[" ++ browser_tool_names_enum ++ "]}}}}",
         .read_only = true,
     },
     .{
         .name = "call_tool",
         .ipc_method = "browser.call_tool",
-        .description = "Invoke a local embedded browser tool by name and arguments.",
-        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+        .description = "Execute a built-in Chromium browser tool from list_tools inside the current session's isolated browser tabs.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Browser tool name from list_tools\",\"enum\":[" ++ browser_tool_names_enum ++ "]},\"args\":{\"type\":\"object\",\"description\":\"Arguments object for the selected browser tool\"}},\"required\":[\"name\"]}",
     },
 };
 
@@ -50,15 +73,15 @@ const computer_tools = [_]ToolSpec{
     .{
         .name = "list_tools",
         .ipc_method = "computer.list_tools",
-        .description = "Discover local desktop computer-use tools and retrieve their JSON schemas.",
-        .input_schema = "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+        .description = "Discover local desktop computer-use tools (apps, windows, accessibility tree, screenshots, click, type_text, set_value, hotkey, invoke_menu, scroll, etc.). This is the only entry for desktop keyboard, mouse and window operations: do not use the cua-driver CLI/MCP, osascript keystrokes, cliclick, CGEvent scripts or clipboard paste as a substitute. Omit names for a compact index + workflow guide, or pass names to retrieve full schemas for specific tools; reuse them instead of guessing CLI flags. Use read-only status/list_windows/get_window_state before input.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"description\":\"Optional list of tool names to retrieve full parameter schemas for; omit for a compact tool index and workflow guide\",\"items\":{\"type\":\"string\",\"enum\":[" ++ computer_tool_names_enum ++ "]}}}}",
         .read_only = true,
     },
     .{
         .name = "call_tool",
         .ipc_method = "computer.call_tool",
-        .description = "Invoke a local desktop computer-use tool by name and arguments.",
-        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+        .description = "Invoke a local desktop computer-use tool (status, check_permissions, list_windows, list_apps, launch_app, get_window_state, click, set_value, type_text, press_key, hotkey, scroll, invoke_menu, etc.). After status/permission checks, include session_goal in the first call's args as a short English name for the overall objective (not the current step); omit it thereafter. Arguments are validated and adapted before dispatching to the host driver. A refused or undelivered input is a result to report, not to work around with shell-simulated keys.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Tool name from list_tools\",\"enum\":[" ++ computer_tool_names_enum ++ "]},\"args\":{\"type\":\"object\",\"description\":\"Arguments object for the selected computer-use tool\"}},\"required\":[\"name\"]}",
     },
 };
 
@@ -282,9 +305,12 @@ pub const Bridge = struct {
             try rb.fieldString(self.allocator, &sf, "name", self.mode.serverName());
             try rb.fieldString(self.allocator, &sf, "version", build_info.version);
             try rb.endObject(self.allocator);
-            if (self.mode == .workspace) {
-                try rb.fieldString(self.allocator, &rf, "instructions", workspace_instructions);
-            }
+            const mode_instructions: []const u8 = switch (self.mode) {
+                .workspace => workspace_instructions,
+                .browser => browser_instructions,
+                .computer => computer_instructions,
+            };
+            try rb.fieldString(self.allocator, &rf, "instructions", mode_instructions);
             try rb.endObject(self.allocator);
         } else if (std.mem.eql(u8, method, "ping")) {
             try rb.fieldRaw(self.allocator, &first, "result", "{}");
@@ -325,6 +351,8 @@ pub const Bridge = struct {
                 try pbuf.beginObject(self.allocator);
                 try pbuf.fieldString(self.allocator, &pf, "Token", self.token);
                 if (self.thread_id.len > 0) try pbuf.fieldString(self.allocator, &pf, "ThreadID", self.thread_id);
+                const browser_index = self.mode == .browser and std.mem.eql(u8, tool_name, "list_tools");
+                if (browser_index) try pbuf.fieldBool(self.allocator, &pf, "compact", true);
                 // ask_user gets an ID from the bridge, so a cancel can name it.
                 const is_ask = std.mem.eql(u8, spec.?.name, "ask_user");
                 // Without a random ID the daemon picks one; the call then
@@ -336,7 +364,9 @@ pub const Bridge = struct {
                         if (args_val == .object) {
                             var it = args_val.object.iterator();
                             while (it.next()) |kv| {
-                                // The bridge sets AskID itself.
+                                // Keep bridge-owned fields out of the caller's arguments.
+                                if (std.mem.eql(u8, kv.key_ptr.*, "Token") or std.mem.eql(u8, kv.key_ptr.*, "ThreadID")) continue;
+                                if (browser_index and std.mem.eql(u8, kv.key_ptr.*, "compact")) continue;
                                 if (is_ask and std.mem.eql(u8, kv.key_ptr.*, "AskID")) continue;
                                 try pbuf.fieldKey(self.allocator, &pf, kv.key_ptr.*);
                                 try writeJsonValue(self.allocator, &pbuf, kv.value_ptr.*);
@@ -358,6 +388,9 @@ pub const Bridge = struct {
                     try rb.fieldKey(self.allocator, &first, "result");
                     var rf = true;
                     try rb.beginObject(self.allocator);
+                    if ((self.mode == .computer or self.mode == .browser) and responseIsToolError(body)) {
+                        try rb.fieldBool(self.allocator, &rf, "isError", true);
+                    }
                     try rb.fieldKey(self.allocator, &rf, "content");
                     try rb.appendRaw(self.allocator, "[{\"type\":\"text\",\"text\":");
                     try rb.appendQuoted(self.allocator, body);
@@ -398,6 +431,12 @@ const DagContext = struct {
 
 /// Go addSubagentTools: the tools a DAG node gets only with allow_subagents.
 const subagent_tool_names = [_][]const u8{ "list_agents", "delegate_task", "subagent_wait", "subagent_status", "subagent_followup", "subagent_cancel" };
+
+fn responseIsToolError(body: []const u8) bool {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    return std.mem.startsWith(u8, trimmed, "{\"ok\":false,") or
+        std.mem.startsWith(u8, trimmed, "{\"ok\":false}");
+}
 
 fn findTool(mode: Mode, name: []const u8) ?ToolSpec {
     for (toolsForMode(mode)) |t| {
@@ -770,4 +809,55 @@ test "MCP ask_user schema defines items on questions and options and advertises 
         break;
     }
     try std.testing.expect(found);
+}
+
+test "MCP computer and browser bridges emit initialize instructions and enum tool schemas" {
+    const a = std.testing.allocator;
+    {
+        var comp: Bridge = .{
+            .allocator = a,
+            .mode = .computer,
+            .data_dir = "/nonexistent-kephal-comp-schema-test",
+            .token = "012345678901234567890123456789012345678901234",
+            .thread_id = "",
+        };
+        defer comp.deinit();
+
+        const init_resp = (try comp.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")).?;
+        defer a.free(init_resp);
+        try std.testing.expect(std.mem.indexOf(u8, init_resp, "\"instructions\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, init_resp, "kephal_computer") != null);
+        try std.testing.expect(std.mem.indexOf(u8, init_resp, "get_window_state") != null);
+
+        const list_resp = (try comp.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+        defer a.free(list_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, list_resp, .{});
+        defer parsed.deinit();
+        const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), tools.len);
+
+        const list_schema = tools[0].object.get("inputSchema").?.object;
+        const names_enum = list_schema.get("properties").?.object.get("names").?.object.get("items").?.object.get("enum").?.array.items;
+        try std.testing.expectEqual(@as(usize, 29), names_enum.len);
+
+        const call_schema = tools[1].object.get("inputSchema").?.object;
+        const name_enum = call_schema.get("properties").?.object.get("name").?.object.get("enum").?.array.items;
+        try std.testing.expectEqual(@as(usize, 29), name_enum.len);
+        try std.testing.expect(std.mem.indexOf(u8, tools[0].object.get("description").?.string, "osascript") != null);
+    }
+    {
+        var br: Bridge = .{
+            .allocator = a,
+            .mode = .browser,
+            .data_dir = "/nonexistent-kephal-browser-schema-test",
+            .token = "012345678901234567890123456789012345678901234",
+            .thread_id = "",
+        };
+        defer br.deinit();
+
+        const init_resp = (try br.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")).?;
+        defer a.free(init_resp);
+        try std.testing.expect(std.mem.indexOf(u8, init_resp, "\"instructions\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, init_resp, "kephal_browser") != null);
+    }
 }

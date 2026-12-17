@@ -155,10 +155,10 @@ pub const Policy = struct {
         try v.appendSlice(a, &.{ p.exe, "--user", "--quiet", "--collect", "--wait", "--same-dir" });
         try v.append(a, if (p.interactive) "--pty" else "--pipe");
         try v.appendSlice(a, &.{
-            "-p", "PrivateUsers=yes",          "-p", "NoNewPrivileges=yes",
-            "-p", "ProtectSystem=strict",      "-p", "ProtectHome=tmpfs",
-            "-p", "PrivateTmp=yes",            "-p", "ProtectKernelTunables=yes",
-            "-p", "ProtectControlGroups=yes",  "-p", "RestrictSUIDSGID=yes",
+            "-p", "PrivateUsers=yes",         "-p", "NoNewPrivileges=yes",
+            "-p", "ProtectSystem=strict",     "-p", "ProtectHome=tmpfs",
+            "-p", "PrivateTmp=yes",           "-p", "ProtectKernelTunables=yes",
+            "-p", "ProtectControlGroups=yes", "-p", "RestrictSUIDSGID=yes",
         });
         if (!p.network) try v.appendSlice(a, &.{ "-p", "PrivateNetwork=yes" });
         if (!p.gpu) try v.appendSlice(a, &.{ "-p", "PrivateDevices=yes" });
@@ -211,10 +211,10 @@ pub const Policy = struct {
     fn nsjailArgs(p: Policy, a: Allocator) ![]const []const u8 {
         var v: std.ArrayList([]const u8) = .empty;
         try v.appendSlice(a, &.{
-            p.exe,            "-Mo",           "--really_quiet", "--chroot",      "/",
-            "--time_limit",   "0",             "--rlimit_as",    "inf",           "--rlimit_cpu",
-            "inf",            "--rlimit_fsize", "inf",           "--rlimit_nofile", "max",
-            "--rlimit_nproc", "max",           "--rlimit_stack", "max",           "--keep_env",
+            p.exe,               "-Mo",            "--really_quiet", "--chroot",        "/",
+            "--time_limit",      "0",              "--rlimit_as",    "inf",             "--rlimit_cpu",
+            "inf",               "--rlimit_fsize", "inf",            "--rlimit_nofile", "max",
+            "--rlimit_nproc",    "max",            "--rlimit_stack", "max",             "--keep_env",
             "--forward_signals",
         });
         try v.appendSlice(a, &.{ "-u", try std.fmt.allocPrint(a, "{d}:{d}:1", .{ p.uid, p.uid }), "-g", try std.fmt.allocPrint(a, "{d}:{d}:1", .{ p.gid, p.gid }) });
@@ -753,7 +753,7 @@ pub const Config = struct {
     }
 
     /// The project override whose path contains `dir` (longest match).
-    fn override(c: Config, dir: []const u8) ?struct { backend: []const u8, project_read: bool } {
+    pub fn override(c: Config, dir: []const u8) ?struct { backend: []const u8, project_read: bool } {
         const raw = c.raw orelse return null;
         if (raw != .object) return null;
         const projects = raw.object.get("projects") orelse return null;

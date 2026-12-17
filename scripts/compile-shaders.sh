@@ -2,11 +2,13 @@
 set -euo pipefail
 
 # Compiles the project's GLSL shaders in gui/src/gpu/shaders/ into SPIR-V 1.3
-# (compatible with Vulkan 1.1/1.2/1.3 on Windows, Linux, and macOS MoltenVK).
+# Linux uses SPIR-V directly. Run compile-metal-shaders.sh after editing shared stages.
 GLSLANG="${GLSLANG:-$(command -v glslang || command -v glslangValidator)}"
 DIR="$(cd "$(dirname "$0")/../gui/src/gpu/shaders" && pwd)"
 
 "$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/blit.frag" -o "$DIR/blit.spv"
+"$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/scroll.vert" -o "$DIR/scroll.vert.spv"
+"$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/scroll.frag" -o "$DIR/scroll.frag.spv"
 "$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/down.frag" -o "$DIR/down.spv"
 "$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/blur.frag" -o "$DIR/blur.spv"
 "$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/down.comp" -o "$DIR/down.comp.spv"

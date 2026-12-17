@@ -1145,7 +1145,11 @@ pub fn projectOverrides(p: *Pane, project: pcol.Project) !void {
             _ = next.map.swapRemove(path);
         } else try next.map.put(c.temp(), path, ov);
         config.project_overrides = next;
-        try f.emit(.{ .extensions_save_settings = config });
+        try f.emit(.{ .project_extensions_save = .{
+            .project_id = project.ID,
+            .overrides = next.map.get(path),
+            .legacy = config,
+        } });
     }
     try p.endSection();
 }

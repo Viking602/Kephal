@@ -1,0 +1,121 @@
+//! Identify the operation that produced a timeline row. A command, its
+//! arguments and stdout can all contain agent names without invoking one.
+const std = @import("std");
+const Str = []const u8;
+
+pub const Event = enum { none, delegate, peer, control, wait, status };
+
+// Runtimes differ in case, underscore and hyphen spelling (filePath/File_Path).
+pub fn nameIs(s: Str, expected: Str) bool {
+    if (std.mem.startsWith(u8, s, "_") != std.mem.startsWith(u8, expected, "_")) return false;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        while (i < s.len and (s[i] == '_' or s[i] == '-')) i += 1;
+        while (j < expected.len and (expected[j] == '_' or expected[j] == '-')) j += 1;
+        if (i == s.len or j == expected.len) return i == s.len and j == expected.len;
+        if (std.ascii.toLower(s[i]) != std.ascii.toLower(expected[j])) return false;
+        i += 1;
+        j += 1;
+    }
+}
+
+pub fn oneOf(s: Str, names: []const Str) bool {
+    for (names) |name| if (nameIs(s, name)) return true;
+    return false;
+}
+
+pub fn leaf(raw: Str) Str {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.lastIndexOf(u8, s, " / ")) |i| {
+        if (std.mem.indexOfAny(u8, s[0..i], " \t\r\n/\\") != null) return s;
+        s = s[i + 3 ..];
+    }
+    if (std.mem.indexOfAny(u8, s, " \t\r\n/\\") != null) return s;
+    if (std.mem.lastIndexOfScalar(u8, s, '.')) |i| s = s[i + 1 ..];
+    if (std.mem.lastIndexOf(u8, s, "__")) |i| s = s[i + 2 ..];
+    if (std.ascii.startsWithIgnoreCase(s, "mcp_kephal_")) s = s["mcp_kephal_".len..];
+    return s;
+}
+
+pub fn isWrapper(name: Str) bool {
+    return oneOf(name, &.{ "call_mcp_tool", "call_tool", "tool", "mcp", "" });
+}
+
+// Count changes also run in the store, outside the view's frame arena.
+// Borrow just the top-level tool name and skip arguments without building a
+// JSON tree. A second JSON document after the call belongs to its result.
+fn wrappedName(text: Str) !Str {
+    var bytes: [512]u8 = undefined;
+    var stack = std.heap.FixedBufferAllocator.init(&bytes);
+    var scanner = std.json.Scanner.initCompleteInput(stack.allocator(), text);
+    defer scanner.deinit();
+    if (try scanner.next() != .object_begin) return "";
+    var name: Str = "";
+    var tool: Str = "";
+    while (true) {
+        const key = switch (try scanner.next()) {
+            .string => |key| key,
+            .object_end => return if (tool.len > 0) tool else name,
+            else => return "",
+        };
+        const kind = try scanner.peekNextTokenType();
+        switch (kind) {
+            .array_end, .object_end, .end_of_document => return "",
+            else => {},
+        }
+        if (kind == .string and oneOf(key, &.{ "toolName", "tool", "name" })) {
+            const value = switch (try scanner.next()) {
+                .string => |value| value,
+                else => return "",
+            };
+            if (value.len == 0) continue;
+            if (nameIs(key, "toolName")) return value;
+            if (nameIs(key, "tool")) tool = value else name = value;
+        } else try scanner.skipValue();
+    }
+}
+
+pub fn operation(title: Str, text: Str) Str {
+    var raw = std.mem.trim(u8, title, " \r\n\t");
+    if (std.mem.indexOf(u8, raw, " · ")) |i| raw = raw[0..i];
+    var args = std.mem.trim(u8, text, " \r\n\t");
+    if (std.mem.indexOf(u8, raw, " {")) |i| {
+        if (args.len == 0) args = raw[i + 1 ..];
+        raw = raw[0..i];
+    }
+    const name = leaf(raw);
+    if (!isWrapper(name)) return name;
+    if (std.ascii.startsWithIgnoreCase(args, "arguments:")) args = args["arguments:".len..];
+    return leaf(wrappedName(args) catch "");
+}
+
+pub fn classify(kind: Str, title: Str, text: Str) Event {
+    if (std.mem.eql(u8, kind, "subagent")) return .delegate;
+    if (std.mem.eql(u8, kind, "peer") or std.mem.eql(u8, kind, "handoff")) return .peer;
+    if (!std.mem.eql(u8, kind, "tool") and !std.mem.eql(u8, kind, "trace")) return .none;
+    const op = operation(title, text);
+    const collab = std.ascii.startsWithIgnoreCase(op, "collab:");
+    const name = if (collab) op["collab:".len..] else op;
+    if (oneOf(name, &.{ "agent", "task", "spawn_agent", "delegate_task", "subagent", "subagent_start", "invoke_subagent", "run_subagent", "spawn_subagent" })) return .delegate;
+    if (oneOf(name, &.{ "send_message", "message_send" })) return .peer;
+    if (oneOf(name, &.{ "wait", "wait_agent", "subagent_wait" })) return .wait;
+    if (nameIs(name, "subagent_status")) return .status;
+    if (collab or oneOf(name, &.{ "list_agents", "subagent_cancel", "subagent_followup", "close_agent", "send_input", "taskoutput" })) return .control;
+    return .none;
+}
+
+test "only tool identities can delegate, never command text, output, argument names or control calls" {
+    const expect = std.testing.expectEqual;
+    for ([_]Str{ "Agent", "Task", "collab:spawnAgent", "spawn_agent", "invoke_subagent", "mcp__kephal__delegate_task", "kephal / delegate_task", "kephal.delegate_task" }) |title|
+        try expect(Event.delegate, classify("tool", title, ""));
+    for ([_]Str{ "Shell · rg subagent", "Shell · ls /tmp/subagent.zig", "Shell · cat mcp__kephal__delegate_task", "File subagent_card.zig", "read_subagent_notes", "git grep send_message", "git show main / subagent" }) |title|
+        try expect(Event.none, classify("tool", title, "{\"ToolName\":\"delegate_task\"}"));
+    try expect(Event.none, classify("assistant", "spawn_agent", ""));
+    try expect(Event.control, classify("tool", "call_mcp_tool", "{\"Arguments\":{\"ToolName\":\"delegate_task\"},\"ToolName\":\"list_agents\"}"));
+    try expect(Event.none, classify("tool", "call_mcp_tool", "{\"Arguments\":{\"name\":\"delegate_task\"}}"));
+    try expect(Event.delegate, classify("tool", "call_tool", "{\"name\":\"kephal.delegate_task\"}\n{\"result\":true}"));
+    try expect(Event.wait, classify("tool", "tool", "{\"toolName\":\"subagent_wait\"}"));
+    try expect(Event.status, classify("tool", "mcp__kephal__subagent_status", ""));
+    try expect(Event.none, classify("tool", "call_mcp_tool", "{\"Arguments\":"));
+}

@@ -283,11 +283,18 @@ pub const tools = [_]Tool{
 
 fn listTools(ctx: *const rpc.Ctx) ![]u8 {
     const a = ctx.a;
-    const P = struct { names: []const []const u8 = &.{} };
+    const P = struct { names: []const []const u8 = &.{}, compact: bool = false };
     const p = try ctx.parse(P);
     defer p.deinit();
+    const compact = p.value.compact and p.value.names.len == 0;
     var rb: RawBuilder = .{};
     errdefer rb.deinit(a);
+    if (compact) {
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "workflow", "Pass names to list_tools for schemas. Use browser_status or browser_open, then browser_snapshot for current element refs. Refresh the snapshot after navigation or edits.");
+        try rb.fieldKey(a, &f, "tools");
+    }
     try rb.beginArray(a);
     var first = true;
     for (tools) |t| {
@@ -302,10 +309,11 @@ fn listTools(ctx: *const rpc.Ctx) ![]u8 {
         try rb.beginObject(a);
         try rb.fieldString(a, &f, "name", t.name);
         try rb.fieldString(a, &f, "description", t.description);
-        try rb.fieldRaw(a, &f, "inputSchema", t.input_schema);
+        if (!compact) try rb.fieldRaw(a, &f, "inputSchema", t.input_schema);
         try rb.endObject(a);
     }
     try rb.endArray(a);
+    if (compact) try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
 }
 

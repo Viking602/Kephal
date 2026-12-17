@@ -1,11 +1,11 @@
 const std = @import("std");
-pub const vk = @import("vk");
+pub const gpu = @import("gpu");
 const theme = @import("theme.zig");
 const A = std.mem.Allocator;
 pub const Vec4 = [4]f32;
 pub const Rect = Vec4;
-pub const Box = vk.VkScissor;
-const R = vk.Renderer;
+pub const Box = gpu.Scissor;
+const R = gpu.Renderer;
 pub const Mode = enum(u32) { whole, partial, miss, hit, unchanged };
 pub fn number(n: anytype) f32 {
     return @floatFromInt(n);
@@ -53,7 +53,7 @@ comptime {
 const Clip = struct { rect: Rect, radius: f32, parent: usize, key: u64, bounds: Box, mask: u64 = 0 };
 const none = std.math.maxInt(usize);
 const Item = struct {
-    i: vk.Instance,
+    i: gpu.Instance,
     classes: u32,
     flags: u32 = 0,
     image: u64 = 0,
@@ -91,7 +91,7 @@ const EffectRecord = struct {
     pose_key: u64,
     bk_sig: u64,
     area: Box,
-    bk: vk.VkBackdrop,
+    bk: gpu.Backdrop,
     sample: Box,
     sample_input_idx: ?usize,
 };
@@ -111,6 +111,63 @@ pub const ScrollBlit = struct {
     scroll_y_px: i32,
     content_key: u64,
     clip: usize = none,
+    // Only opt in when the rest of the foreground is cheap to replay.
+    // A sidebar, for example, can have an entire chat painted after it.
+    recompose_window: bool = false,
+};
+
+// Short replies can sit on opposite sides of an otherwise empty column.
+// Track a bounded number of bands so their bounding box doesn't make the
+// entire column dirty. Dense text keeps the single-rectangle fast path.
+const ScrollCoverage = struct {
+    const capacity = 4;
+    // The last slot is reserved for content under the composer. It must
+    // stay separate until the sample's dependencies have been computed.
+    boxes: [capacity + 1]Box = @splat(std.mem.zeroes(Box)),
+    count: usize = 1,
+    sample_top: i32 = std.math.maxInt(i32),
+
+    fn include(c: *ScrollCoverage, view: Box, area: Box) void {
+        var hit = view.intersect(area);
+        if (hit.bottom > c.sample_top and !hit.empty()) {
+            var under = hit;
+            under.top = @max(hit.top, c.sample_top);
+            const slot = &c.boxes[capacity];
+            slot.* = if (slot.empty()) under else combine(slot.*, under);
+            hit.bottom = c.sample_top;
+        }
+        if (hit.empty()) return;
+        const stride = @divTrunc(view.bottom - view.top + capacity - 1, capacity);
+        var band: usize = @intCast(@divTrunc(hit.top - view.top, stride));
+        var part = hit;
+        while (part.top < hit.bottom) : (band += 1) {
+            part.bottom = @min(hit.bottom, view.top + @as(i32, @intCast(band + 1)) * stride);
+            const box = &c.boxes[band];
+            box.* = if (box.empty()) part else combine(box.*, part);
+            part.top = part.bottom;
+        }
+    }
+
+    fn finish(c: *ScrollCoverage) void {
+        var whole = std.mem.zeroes(Box);
+        var pixels: i64 = 0;
+        var n: usize = 0;
+        for (c.boxes[0..capacity]) |box| {
+            if (box.empty()) continue;
+            whole = if (whole.empty()) box else combine(whole, box);
+            pixels += box.pixels();
+            c.boxes[n] = box;
+            n += 1;
+        }
+        if (whole.pixels() - pixels >= @max(65_536, @divTrunc(whole.pixels(), 3))) {
+            c.count = n;
+        } else c.boxes[0] = whole;
+        if (!c.boxes[capacity].empty()) {
+            if (n == 0) c.count = 0;
+            c.boxes[c.count] = c.boxes[capacity];
+            c.count += 1;
+        }
+    }
 };
 
 pub const Cache = struct {
@@ -123,6 +180,7 @@ pub const Cache = struct {
     prefix: ?u64 = null,
     prefix_content: ?u64 = null,
     overlay_underlay: ?u64 = null,
+    menu_base: bool = false,
     glass_count: usize = 0,
     lens_input: ?LensInput = null,
     prev_effects: [max_cached_effects]CachedEffect = undefined,
@@ -131,6 +189,7 @@ pub const Cache = struct {
     scroll_blit_rect: Box = std.mem.zeroes(Box),
     scroll_blit_y: i32 = 0,
     scroll_blit_ring_y: u32 = 0,
+    scroll_blit_ring_h: u32 = 0,
     scroll_blit_valid: bool = false,
     scratch: std.heap.ArenaAllocator.State = .{},
     base: ?u64 = null,
@@ -156,6 +215,23 @@ pub const Atlases = struct {
     color_identity: ?u64 = null,
     version: u64 = 0,
 };
+pub const OverlayPose = struct {
+    start_item: usize,
+    end_item: usize,
+    start_clip: usize,
+    end_clip: usize,
+    tx: f32 = 0,
+    ty: f32 = 0,
+    sx: f32 = 1,
+    sy: f32 = 1,
+    pivot_x: f32 = 0,
+    pivot_y: f32 = 0,
+    opacity: f32 = 1,
+
+    pub fn isIdentity(p: OverlayPose) bool {
+        return p.tx == 0 and p.ty == 0 and p.sx == 1 and p.sy == 1 and p.opacity >= 0.9999;
+    }
+};
 pub const Scene = struct {
     a: A,
     width: u32,
@@ -173,6 +249,7 @@ pub const Scene = struct {
     scroll_blit: ?ScrollBlit = null,
     sample_change: ?Box = null,
     moving_column: ?struct { first: usize, right: i32 } = null,
+    overlay_pose: ?OverlayPose = null,
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
         return .{ .a = a, .width = w, .height = h, .clear = clear };
     }
@@ -210,8 +287,59 @@ pub const Scene = struct {
             child.key = hash(hash(p_key, child.rect), child.radius);
         }
     }
+    /// Materialize a deferred overlay pose onto its recorded items and clips.
+    pub fn materializeOverlayPose(s: *Scene) void {
+        const op = s.overlay_pose orelse return;
+        s.overlay_pose = null;
+        if (op.start_item <= s.items.items.len and op.start_clip <= s.clips.items.len) {
+            s.applyPoseAndOpacity(op.start_item, op.start_clip, op.tx, op.ty, op.sx, op.sy, op.pivot_x, op.pivot_y, op.opacity);
+        }
+    }
     /// Append an independent overlay in paint order after the workbench.
     pub fn appendScene(s: *Scene, overlay: *const Scene) !void {
+        s.materializeOverlayPose();
+        try s.appendSceneRaw(overlay);
+    }
+    /// Append a non-modal overlay while deferring its uniform screen-space pose
+    /// so layered GPU compositors can animate scale/translate/opacity without re-rasterizing.
+    pub fn appendSceneWithPose(
+        s: *Scene,
+        overlay: *const Scene,
+        tx: f32,
+        ty: f32,
+        sx: f32,
+        sy: f32,
+        pivot_x: f32,
+        pivot_y: f32,
+        opacity: f32,
+    ) !void {
+        const can_defer = s.overlay_pose == null and s.items.items.len > 0 and overlay.items.items.len > 0;
+        if (!can_defer) {
+            s.materializeOverlayPose();
+            const first_item = s.items.items.len;
+            const first_clip = s.clips.items.len;
+            try s.appendSceneRaw(overlay);
+            s.applyPoseAndOpacity(first_item, first_clip, tx, ty, sx, sy, pivot_x, pivot_y, opacity);
+            return;
+        }
+        const start_item = s.items.items.len;
+        const start_clip = s.clips.items.len;
+        try s.appendSceneRaw(overlay);
+        s.overlay_pose = .{
+            .start_item = start_item,
+            .end_item = s.items.items.len,
+            .start_clip = start_clip,
+            .end_clip = s.clips.items.len,
+            .tx = tx,
+            .ty = ty,
+            .sx = sx,
+            .sy = sy,
+            .pivot_x = pivot_x,
+            .pivot_y = pivot_y,
+            .opacity = opacity,
+        };
+    }
+    fn appendSceneRaw(s: *Scene, overlay: *const Scene) !void {
         const item_base = s.items.items.len;
         const clip_base = s.clips.items.len;
         const stop_base = s.stops.items.len;
@@ -240,7 +368,7 @@ pub const Scene = struct {
         }
     }
     fn item(s: *Scene, q: Rect, radius: f32, color: Vec4, classes: u32) !*Item {
-        var i = std.mem.zeroes(vk.Instance);
+        var i = std.mem.zeroes(gpu.Instance);
         i.rect = q;
         i.radii = @splat(std.math.sign(radius) * @min(@abs(radius), @max(0, @min(q[2], q[3]) * 0.5)));
         i.color = color;
@@ -439,7 +567,7 @@ pub const Scene = struct {
             // pure axis-aligned scale (e.g. modal/menu enter transitions). Only rotation/shear
             // needs the fully general uber-shader pipeline.
             it.classes = if (nx1 == 0 and ny0 == 0)
-                vk.translatedClass(it.classes)
+                gpu.translatedClass(it.classes)
             else
                 1;
         }
@@ -578,7 +706,7 @@ pub const Scene = struct {
     fn key(s: *Scene, r: *R, it: *const Item) u64 {
         return s.keyWithSigs(r, it, s.computeAtlasSigs());
     }
-    fn keyWithSigs(s: *Scene, r: *R, it: *const Item, sigs: AtlasSigs) u64 {
+    fn keyWithSigs(s: *const Scene, r: *R, it: *const Item, sigs: AtlasSigs) u64 {
         const clip_key: u64 = if (it.clip != none) s.clips.items[it.clip].key else 0x9e3779b97f4a7c15;
         if (it.effect == 0 and it.flags == 0 and it.image == 0 and it.stops_len == 0) {
             if (it.classes == 16 and it.i.params[0] == 2 and it.i.transform0[3] == 0) {
@@ -737,16 +865,42 @@ pub const Scene = struct {
         s.items = out;
         return prefix[0..s.scroll_base.?];
     }
+    fn canLayerOverlay(s: *const Scene, op: OverlayPose) ?Box {
+        if (op.start_item == 0 or op.end_item != s.items.items.len or s.moving_column != null) return null;
+        const full_box = Box.full(s.width, s.height);
+        var bounds_box = std.mem.zeroes(Box);
+        for (s.items.items[op.start_item..op.end_item], op.start_item..) |it, idx| {
+            if ((it.flags & 2) != 0 or it.effect == 3) return null;
+            if (it.effect != 0 and (idx != op.start_item or it.effect != 1)) return null;
+            const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full_box);
+            if (!vis.empty()) bounds_box = if (bounds_box.empty()) vis else combine(bounds_box, vis);
+        }
+        if (bounds_box.empty() or bounds_box.pixels() > 6_000_000) return null;
+        return bounds_box;
+    }
+
     pub fn render(s: *Scene, r: *R, c: *Cache, present: bool) !Mode {
         var arena = c.scratch.promote(c.allocator);
         _ = arena.reset(.{ .retain_with_limit = 512 * 1024 });
         defer c.scratch = arena.state;
         const a = arena.allocator();
         var frame = s.*;
+        defer if (frame.overlay_pose == null) {
+            s.overlay_pose = null;
+        };
         return frame.renderCached(a, r, c, present);
     }
 
     fn renderCached(s: *Scene, a: A, r: *R, c: *Cache, present: bool) !Mode {
+        var ca_overlay_box: ?Box = null;
+        if (comptime @hasDecl(R, "supports_ca_layers")) {
+            if (present and r.canCompositeLayers()) {
+                if (s.overlay_pose) |op| {
+                    ca_overlay_box = s.canLayerOverlay(op);
+                }
+            }
+        }
+        if (ca_overlay_box == null) s.materializeOverlayPose();
         const base = hash(hash(hash(0, s.clear), s.width), s.height);
         var full = base;
         var regions: ?u64 = null;
@@ -770,6 +924,7 @@ pub const Scene = struct {
             first: usize,
             end: usize,
             view: Box,
+            coverage: ScrollCoverage,
             uniform: bool,
             layer_clear: Vec4,
             layer_key: u64,
@@ -805,9 +960,27 @@ pub const Scene = struct {
                     }
                 }
             }
+            // The timeline has a stable texture extent. Only the populated
+            // region moves pixels or invalidates a glass sample. Other lists
+            // can have fixed edge decorations spanning the full clip.
+            const trim_rows = sb.recompose_window and sb_clip == none;
+            var coverage = ScrollCoverage{};
+            if (gpu.tracks_drawables and trim_rows) {
+                // A wide row above the glass must not enlarge the blur region
+                // for a short reply beneath it. Include the filter's halo.
+                for (s.items.items[sb.end..]) |*lens| {
+                    if (lens.effect != 1 or lens.i.uv[2] > 0 or lens.blur <= 0) continue;
+                    const clip = s.clipBounds(lens.clip);
+                    if (lens.area.intersect(clip).intersect(view).empty()) continue;
+                    coverage.sample_top = backdrop(lens.i.rect, clip, lens.blur).down.origin[1];
+                    break;
+                }
+            }
             for (s.items.items[sb.first..sb.end]) |it| {
                 if (it.effect != 0 or it.overlay_start != null or (!uniform and (it.flags & 6) != 0)) break :blk null;
+                if (trim_rows) coverage.include(view, it.area);
             }
+            if (trim_rows) coverage.finish() else coverage.boxes[0] = view;
             const layer_clear: Vec4 = if (uniform) uniform_color else .{ 0, 0, 0, 0 };
             const layer_key = hash(hash(sb.content_key, uniform), layer_clear);
             const clip_key: u64 = if (sb_clip == none) 0 else s.clips.items[sb_clip].key;
@@ -815,6 +988,7 @@ pub const Scene = struct {
                 .first = sb.first,
                 .end = sb.end,
                 .view = view,
+                .coverage = coverage,
                 .uniform = uniform,
                 .layer_clear = layer_clear,
                 .layer_key = layer_key,
@@ -822,7 +996,7 @@ pub const Scene = struct {
                 .clip_key = clip_key,
             };
         };
-        const stamp_cap = if (collapse_blit) |cb| s.items.items.len - (cb.end - cb.first) + 1 else s.items.items.len;
+        const stamp_cap = if (collapse_blit) |cb| s.items.items.len - (cb.end - cb.first) + cb.coverage.count else s.items.items.len;
         const stamps_buf = try a.alloc(Stamp, stamp_cap);
         const stamp_items = try a.alloc(usize, stamp_cap);
         var stamp_len: usize = 0;
@@ -837,9 +1011,11 @@ pub const Scene = struct {
                 if (j == cb.first) {
                     const scroll_stamp_key = hash(hash(hash(cb.layer_key, cb.scroll_y_px), cb.view), cb.clip_key);
                     full = hash(full, scroll_stamp_key);
-                    stamps_buf[stamp_len] = .{ .key = scroll_stamp_key, .area = cb.view };
-                    stamp_items[stamp_len] = none;
-                    stamp_len += 1;
+                    for (cb.coverage.boxes[0..cb.coverage.count]) |region| {
+                        stamps_buf[stamp_len] = .{ .key = scroll_stamp_key, .area = region };
+                        stamp_items[stamp_len] = none;
+                        stamp_len += 1;
+                    }
                     j = cb.end - 1;
                     continue;
                 }
@@ -906,7 +1082,7 @@ pub const Scene = struct {
                         .stamp_index = stamp_len,
                         .sample_key = deps,
                         .pose_key = raw_key,
-                        .bk_sig = vk.backdropSig(&bk),
+                        .bk_sig = gpu.backdropSig(&bk),
                         .area = output,
                         .bk = bk,
                         .sample = sample,
@@ -929,6 +1105,19 @@ pub const Scene = struct {
             stamp_len += 1;
             if (split == j + 1) prefix_content = full;
         }
+        if (ca_overlay_box != null) {
+            if (s.overlay_pose) |op| {
+                // Fold deferred pose into full scene hash so pose animation ticks are never treated as .unchanged,
+                // while keeping prefix_content and overlay item stamps invariant.
+                full = hash(full, op);
+                if (overlay_underlay == null) {
+                    split = op.start_item;
+                    prefix_content = layer_underlay;
+                    overlay_underlay = layer_underlay;
+                    if (regions == null) regions = base;
+                }
+            }
+        }
         const stamps = stamps_buf[0..stamp_len];
         try r.reserveSamples(effects);
         for (0..effects) |ei| r.touchSample(ei);
@@ -942,6 +1131,13 @@ pub const Scene = struct {
         const orig_items_len = s.items.items.len;
         const columns = if (scrolling and s.moving_column != null) try s.partitionColumns(a, r, stamps) else null;
         const item_shift = s.items.items.len - orig_items_len;
+        // The menu already cached the stationary chat, including the composer.
+        // Keep that snapshot on dismissal. Switching back to the pre-list
+        // split would erase (and later rebuild) every message for each click.
+        const ca_overlay_dismiss_ok = (comptime @hasDecl(R, "supports_ca_layers")) and present and r.isOverlayLayerActive();
+        const keep_menu_base = gpu.tracks_drawables and retained_base and c.menu_base and
+            scrolling and s.scroll_blit == null and s.moving_column == null and overlay_start == null and
+            samples_match and (ca_overlay_dismiss_ok or (r.valid_backdrop and c.stale_prefix.items.len == 0));
         if (scrolling) {
             if (columns) |prefix| {
                 var signature = base;
@@ -952,10 +1148,22 @@ pub const Scene = struct {
             }
             split = s.scroll_base.?;
             prefix_content = scroll_content;
+            if (keep_menu_base) {
+                split = s.items.items.len;
+                prefix_content = full;
+                scroll_effects = effects;
+            }
             if (regions == null) regions = base;
         }
+        // A lens at the start of its own overlay can sample the repaired
+        // underlay directly. This also covers its first frame over the chat.
+        const ca_overlay_active = ca_overlay_box != null and s.overlay_pose != null and split == s.overlay_pose.?.start_item;
+        const anchored_overlay = overlay_underlay != null and split < s.items.items.len and
+            s.items.items[split].overlay_start == split and s.items.items[split].effect == 1 and s.items.items[split].i.uv[2] > 0;
+        const repair_overlay = gpu.tracks_drawables and (anchored_overlay or ca_overlay_active) and
+            (effects == c.glass_count or effects == c.glass_count + 1);
         const new_overlay = overlay_underlay != null and (c.overlay_underlay == null or effects > c.glass_count);
-        const capture = regions != null and (!retained_base or c.prefix == null or new_overlay or !r.hasBackdropImage());
+        const capture = regions != null and (!retained_base or c.prefix == null or (new_overlay and !repair_overlay) or !r.hasBackdropImage());
         const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match or scrolling);
         const repair = frozen and !r.valid_backdrop;
         // Allow stationary prefix blurs (e.g. wallpaper + island glass) and
@@ -967,7 +1175,7 @@ pub const Scene = struct {
             c.lens_input.?.stamp_index < c.previous.items.len and c.lens_input.?.key == lens_input.?.key;
         // Keep the snapshot current during an overlay transition or when the
         // chrome changes during a scroll. Only repair the changed rectangles.
-        const update_prefix = !capture and !frozen and (scrolling or (overlay_underlay != null and c.overlay_underlay == overlay_underlay));
+        const update_prefix = !capture and !frozen and (scrolling or repair_overlay or (overlay_underlay != null and c.overlay_underlay == overlay_underlay));
         const mode: Mode = if (regions != null)
             (if (!capture and (samples_match or (frozen and !scrolling))) Mode.hit else .miss)
         else if (retained_base and c.prefix == null) .partial else .whole;
@@ -980,7 +1188,15 @@ pub const Scene = struct {
             (samples_match or (timeline_lens and sample_inputs.items.len == 1 and scroll_inputs == 0));
         const direct_suffix = samples_match and !repair;
         const direct_partial = !capture and !frozen and !update_prefix and mode != .whole and sample_inputs.items.len == 0;
-        var direct = present and r.direct_window and ((frozen and (direct_overlay or direct_scroll or direct_suffix)) or direct_partial);
+        // A Metal drawable starts undefined. It needs a current background
+        // everywhere and the complete foreground, including stationary widgets.
+        const rebuild_drawable = gpu.tracks_drawables;
+        const current_prefix = frozen and !repair and c.stale_prefix.items.len == 0;
+        const complete_scroll = direct_scroll and collapse_blit != null and collapse_blit.?.first == split and s.scroll_blit.?.recompose_window;
+        var direct = present and r.direct_window and (if (rebuild_drawable)
+            ((repair_overlay or keep_menu_base) and update_prefix) or (current_prefix and (repair_overlay or keep_menu_base or direct_overlay or complete_scroll))
+        else
+            (frozen and (direct_overlay or direct_scroll or direct_suffix)) or direct_partial);
         var damage: std.ArrayList(Box) = .empty;
         if (!capture and mode != .whole) {
             if (same_lens) {
@@ -1002,7 +1218,7 @@ pub const Scene = struct {
                     if (lens_change) |change| {
                         const glass = &s.items.items[lens_item_idx];
                         const bk = backdrop(glass.i.rect, s.clipBounds(glass.clip), glass.blur);
-                        const changed = vk.SampleRegion.compute(&bk, change);
+                        const changed = gpu.SampleRegion.compute(&bk, change);
                         input.* = changed.input;
                         glass.sample_change = change;
                         s.sample_change = change;
@@ -1050,7 +1266,7 @@ pub const Scene = struct {
                     if (eff_change) |change| {
                         const glass_idx = if (columns != null and e.index >= orig_scroll_base.?) e.index + item_shift else e.index;
                         const glass = &s.items.items[glass_idx];
-                        const changed = vk.SampleRegion.compute(&e.bk, change);
+                        const changed = gpu.SampleRegion.compute(&e.bk, change);
                         sample_inputs.items[si] = changed.input;
                         glass.sample_change = change;
                         s.sample_change = change;
@@ -1095,10 +1311,14 @@ pub const Scene = struct {
                 } else {
                     var pending: i64 = 0;
                     for (r.pending_surface[0..r.pending_count]) |area| pending += areaSize(area);
-                    if (pending > 2 * pixels) direct = false;
+                    if (!rebuild_drawable and pending > 2 * pixels) direct = false;
                 }
             }
-            for (r.pending_surface[0..r.pending_count]) |area| try addArea(a, &damage, area);
+            // Metal tracks each drawable separately. Pending canvas repairs
+            // only belong to the next frame that actually uses that canvas.
+            if (!direct or !rebuild_drawable) {
+                for (r.pending_surface[0..r.pending_count]) |area| try addArea(a, &damage, area);
+            }
             for (sample_inputs.items) |area| try addArea(a, &damage, area);
             if (damage.items.len > 1) {
                 compactDamage(&damage, max_damage_rects);
@@ -1112,36 +1332,299 @@ pub const Scene = struct {
         try c.previous.ensureTotalCapacity(c.allocator, stamps.len);
         const changed_capture = capture or update_prefix or (repair and c.captured_content != prefix_content);
         if (changed_capture) try c.captured_prefix.ensureTotalCapacity(c.allocator, split);
-        if (r.cb == null) try r.begin();
         errdefer if (r.cb != null) r.abandon();
-        if (capture) {
-            const pre = try s.compile(r, a, s.items.items[0..split], true, null);
-            const post = try s.compile(r, a, s.items.items[split..], true, null);
-            try r.submitFrame(2, &pre, &post, &.{}, present);
-            c.stale_prefix.clearRetainingCapacity();
-        } else if (frozen or update_prefix) {
-            if (update_prefix or repair) {
-                if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
-                const needed = if (update_prefix) blk: {
-                    // A sample behind the list belongs to the saved image.
-                    // The composer's padded input is replayed only on the surface.
-                    const inputs = if (scrolling) sample_inputs.items[0..scroll_inputs] else sample_inputs.items;
-                    for (inputs) |area| try addArea(c.allocator, &c.stale_prefix, area);
-                    break :blk c.stale_prefix.items;
-                } else try takeStaleAreas(a, c, damage.items);
-                if (needed.len > 0) {
-                    const prefix = try s.compile(r, a, s.items.items[0..split], true, needed);
-                    try r.repairBackdrop(&prefix, needed);
+
+        var layered_submitted = false;
+        var prefix_repaired = false;
+        var repaired_needed: []const Box = &.{};
+        var prepared_scroll: ?PreparedScroll = null;
+
+        if (comptime @hasDecl(R, "supports_ca_layers")) {
+            // Fast path 1: Zero-GPU CoreAnimation popover dismiss when stationary full workbench is already on root layer.
+            if (!layered_submitted and present and r.isOverlayLayerActive() and keep_menu_base and !capture and split == s.items.items.len) {
+                if (update_prefix or repair or c.stale_prefix.items.len > 0) {
+                    if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
+                    repaired_needed = c.stale_prefix.items;
+                    if (repaired_needed.len > 0) {
+                        if (r.cb == null) try r.begin();
+                        const prefix = try s.compile(r, a, s.items.items[0..split], true, repaired_needed);
+                        try r.repairBackdrop(&prefix, repaired_needed);
+                        // Copy slice before clearing stale_prefix so dismissLayeredOverlay can blit those exact rects.
+                        const flushed = try a.dupe(Box, repaired_needed);
+                        repaired_needed = flushed;
+                    }
+                    c.stale_prefix.clearRetainingCapacity();
+                    prefix_repaired = true;
                 }
-                if (update_prefix) c.stale_prefix.clearRetainingCapacity();
+                if (try r.dismissLayeredOverlay(@backingInt(mode), repaired_needed, c.stale_prefix.items.len == 0)) {
+                    c.scroll_blit_valid = false;
+                    layered_submitted = true;
+                }
             }
-            const post_items = (try s.prepareScrollBlit(a, r, c, split, item_shift)) orelse s.items.items[split..];
-            const post = try s.compile(r, a, post_items, true, damage.items);
-            try r.submitFrozen(@backingInt(mode), &post, damage.items, c.stale_prefix.items.len == 0, present, direct);
-        } else {
-            c.scroll_blit_valid = false;
-            const list = try s.compile(r, a, s.items.items, true, if (mode == .whole) null else damage.items);
-            if (mode == .whole) try r.submitFrame(0, &list, null, &.{}, present) else try r.submitPartialDirect(@backingInt(mode), &list, damage.items, present, direct);
+
+            // Fast path 2: Non-modal popover / dropdown hosted on hardware IOSurface CALayer (0 GPU zoom/fade).
+            if (!layered_submitted and ca_overlay_active) {
+                const op = s.overlay_pose.?;
+                const ov_box = ca_overlay_box.?;
+                const ov_items = s.items.items[op.start_item..op.end_item];
+                const ov_keys = s.overlayLayerKeys(r, ov_items, ov_box, sigs);
+                const pose = R.LayerPose{
+                    .tx = op.tx,
+                    .ty = op.ty,
+                    .sx = op.sx,
+                    .sy = op.sy,
+                    .pivot_x = op.pivot_x,
+                    .pivot_y = op.pivot_y,
+                    .opacity = op.opacity,
+                };
+                const need_ov = r.needsOverlayRender(ov_box, pose, ov_keys.geom, ov_keys.sample);
+                var base_patch_list: gpu.DrawList = undefined;
+                var base_patch: ?R.LayerSlice = null;
+                var base_sprite_list: gpu.DrawList = undefined;
+                var base_sprite: ?R.LayerSlice = null;
+
+                if (capture) {
+                    if (r.cb == null) try r.begin();
+                    const pre = try s.compile(r, a, s.items.items[0..split], true, null);
+                    try r.captureBackdrop(&pre);
+                    c.stale_prefix.clearRetainingCapacity();
+                    prefix_repaired = true;
+                } else if (update_prefix or repair or c.stale_prefix.items.len > 0) {
+                    if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
+                    if (update_prefix) {
+                        const input_count = sample_inputs.items.len - @as(usize, @intFromBool(repair_overlay and
+                            cur_effect_count != 0 and cur_effects[cur_effect_count - 1].index == split and
+                            cur_effects[cur_effect_count - 1].sample_input_idx != null));
+                        const inputs = sample_inputs.items[0..if (scrolling) scroll_inputs else input_count];
+                        for (inputs) |area| try addArea(c.allocator, &c.stale_prefix, area);
+                    }
+                    // When the overlay is already active and animating (e.g. model_picker's 25x26 rotating chevron),
+                    // route tiny local workbench updates to chrome[0] (+ hardware-rotated chrome[1] sprite) instead of touching 4112x2450 frozen+drawable!
+                    // Keep frozen.tex untouched while !pose.isIdentity() even if overlay geometry changed on close click
+                    // (the overlay's blur sample stays frozen during the open/close transition).
+                    if (r.isOverlayLayerActive() and !pose.isIdentity() and c.stale_prefix.items.len > 0) {
+                        base_patch = try s.buildOverlayBasePatch(r, a, split, c.stale_prefix.items, sigs, &base_patch_list, &base_sprite, &base_sprite_list);
+                    }
+                    if (base_patch == null) {
+                        repaired_needed = if (update_prefix or !pose.isIdentity() or c.stale_prefix.items.len > 0) c.stale_prefix.items else try takeStaleAreas(a, c, damage.items);
+                        if (repaired_needed.len > 0) {
+                            if (r.cb == null) try r.begin();
+                            const prefix = try s.compile(r, a, s.items.items[0..split], true, repaired_needed);
+                            try r.repairBackdrop(&prefix, repaired_needed);
+                            const flushed = try a.dupe(Box, repaired_needed);
+                            repaired_needed = flushed;
+                        }
+                        c.stale_prefix.clearRetainingCapacity();
+                        prefix_repaired = true;
+                    }
+                }
+                var ov_list_val: gpu.DrawList = undefined;
+                var ov_list_ptr: ?*const gpu.DrawList = null;
+                var ov_lens: ?R.LensSpec = null;
+                if (need_ov) {
+                    if (r.cb == null) try r.begin();
+                    ov_list_val = try s.compileSubLayer(r, a, ov_items, ov_box, &ov_lens);
+                    // While animating an already-visible overlay (e.g. closing model menu when focus ring vanishes),
+                    // keep reusing the cached glass blur slot instead of re-blurring frozen.tex for a fading popover.
+                    if (r.isOverlayLayerActive() and !pose.isIdentity()) {
+                        if (ov_lens) |*ol| {
+                            if (ol.sample_slot < r.samples.items.len) {
+                                if (r.samples.items[ol.sample_slot].key) |cached_k| {
+                                    if (r.samples.items[ol.sample_slot].backdrop_sig == gpu.backdropSig(&ol.bk)) {
+                                        ol.sample_key = cached_k;
+                                        const batches: [*]gpu.DrawBatch = @ptrCast(@constCast(ov_list_val.batches.?));
+                                        for (batches[0..ov_list_val.batch_count]) |*b| {
+                                            if (b.backdrop_index != 0 and (b.flags & gpu.retained_sample) != 0 and b.shader_textures[0] == ol.sample_slot) {
+                                                b.shader_textures[1] = cached_k;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ov_list_ptr = &ov_list_val;
+                }
+                var base_dirty_for_layer = repaired_needed;
+                const base_already_on_screen = !capture and retained_base and !r.isScrollLayerActive() and (r.isOverlayLayerActive() or c.overlay_underlay == null);
+                if (base_already_on_screen and !r.isOverlayLayerActive() and c.overlay_underlay == null) {
+                    var screen_diff: std.ArrayList(Box) = .empty;
+                    try changedAreas(a, &screen_diff, c.previous.items, prefix_stamps);
+                    base_dirty_for_layer = screen_diff.items;
+                }
+                if (try r.submitLayeredOverlay(
+                    @backingInt(mode),
+                    prefix_content orelse base,
+                    base_already_on_screen,
+                    base_dirty_for_layer,
+                    base_patch,
+                    base_sprite,
+                    ov_box,
+                    pose,
+                    ov_keys.geom,
+                    ov_keys.sample,
+                    ov_list_ptr,
+                    ov_lens,
+                    c.stale_prefix.items.len == 0,
+                )) {
+                    c.scroll_blit_valid = false;
+                    layered_submitted = true;
+                } else {
+                    s.materializeOverlayPose();
+                    damage.clearRetainingCapacity();
+                    try damage.append(a, Box.full(s.width, s.height));
+                }
+            }
+
+            // Fast path 3: Hardware multi-layer scroll (Base on root, ScrollRing IOSurface, fused 1-pass glass dock).
+            if (!layered_submitted and present and r.canCompositeLayers() and complete_scroll and s.overlay_pose == null and !capture and (frozen or update_prefix)) {
+                if (update_prefix or repair) {
+                    if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
+                    repaired_needed = if (update_prefix) blk: {
+                        const inputs = sample_inputs.items[0..scroll_inputs];
+                        for (inputs) |area| try addArea(c.allocator, &c.stale_prefix, area);
+                        break :blk c.stale_prefix.items;
+                    } else try takeStaleAreas(a, c, damage.items);
+                    if (repaired_needed.len > 0) {
+                        if (r.cb == null) try r.begin();
+                        const prefix = try s.compile(r, a, s.items.items[0..split], true, repaired_needed);
+                        try r.repairBackdrop(&prefix, repaired_needed);
+                    }
+                    if (update_prefix) c.stale_prefix.clearRetainingCapacity();
+                    prefix_repaired = true;
+                }
+                prepared_scroll = try s.prepareScrollBlit(a, r, c, split, item_shift);
+                if (prepared_scroll) |ps| {
+                    if (try s.partitionScrollOverlay(r, a, ps.items[ps.after_scroll_start..], sigs)) |plan| {
+                        var chrome_lists: [R.max_chrome_layers]gpu.DrawList = undefined;
+                        var chrome_slices: [R.max_chrome_layers]R.LayerSlice = undefined;
+                        for (0..plan.chrome_count) |ci| {
+                            const cl = plan.chrome[ci];
+                            var slice_spec = R.LayerSlice{
+                                .box = cl.box,
+                                .pose = .{ .tx = cl.tx, .ty = cl.ty },
+                                .content_key = cl.content_key,
+                                .geom_key = cl.geom_key,
+                                .z_pos = 15.0 + @as(f64, @floatFromInt(ci)),
+                            };
+                            if (r.needsChromeLayer(ci, cl.box, cl.geom_key)) {
+                                if (r.cb == null) try r.begin();
+                                chrome_lists[ci] = try s.compileSubLayer(r, a, cl.items, cl.box, null);
+                                slice_spec.list = &chrome_lists[ci];
+                            }
+                            chrome_slices[ci] = slice_spec;
+                        }
+                        var shadow_list: gpu.DrawList = undefined;
+                        var shadow_slice: ?R.LayerSlice = null;
+                        if (plan.dock_shadow) |ds| {
+                            var spec = R.LayerSlice{ .box = ds.box, .content_key = ds.content_key, .geom_key = ds.geom_key, .z_pos = 19.0 };
+                            if (r.needsDockShadow(ds.box, ds.content_key)) {
+                                if (r.cb == null) try r.begin();
+                                shadow_list = try s.compileSubLayer(r, a, ds.items, ds.box, null);
+                                spec.list = &shadow_list;
+                            }
+                            shadow_slice = spec;
+                        }
+                        var lens_list: gpu.DrawList = undefined;
+                        var lens_spec: ?R.LensSpec = null;
+                        if (plan.dock_lens) |dl| {
+                            const lit = &dl.items[0];
+                            const slot_idx = lit.region_slot.?;
+                            if (r.needsDockLens(dl.box, dl.content_key, slot_idx, lit.sample_key)) {
+                                if (r.cb == null) try r.begin();
+                                lens_list = try s.compileSubLayer(r, a, dl.items, dl.box, &lens_spec);
+                                if (lens_spec) |*ls| {
+                                    ls.list = &lens_list;
+                                    ls.content_key = dl.content_key;
+                                }
+                            } else {
+                                lens_spec = .{
+                                    .list = null,
+                                    .box = dl.box,
+                                    .content_key = dl.content_key,
+                                    .sample_slot = slot_idx,
+                                    .sample_key = lit.sample_key,
+                                };
+                            }
+                        }
+                        var dock_chrome_list: gpu.DrawList = undefined;
+                        var dock_chrome_slice: ?R.LayerSlice = null;
+                        if (plan.dock_chrome) |dc| {
+                            var spec = R.LayerSlice{ .box = dc.box, .content_key = dc.content_key, .geom_key = dc.geom_key, .z_pos = 25.0 };
+                            if (r.needsDockChrome(dc.box, dc.content_key)) {
+                                if (r.cb == null) try r.begin();
+                                dock_chrome_list = try s.compileSubLayer(r, a, dc.items, dc.box, null);
+                                spec.list = &dock_chrome_list;
+                            }
+                            dock_chrome_slice = spec;
+                        }
+                        const scroll_info = R.ScrollSurfaceInfo{
+                            .view = ps.view,
+                            .ring_y = ps.ring_y,
+                            .ring_h = ps.ring_h,
+                            .uniform = ps.uniform,
+                            .dirty_pixels = ps.dirty_pixels,
+                        };
+                        if (try r.submitLayeredScroll(
+                            @backingInt(mode),
+                            prefix_content orelse base,
+                            repaired_needed,
+                            scroll_info,
+                            chrome_slices[0..plan.chrome_count],
+                            shadow_slice,
+                            lens_spec,
+                            dock_chrome_slice,
+                            c.stale_prefix.items.len == 0,
+                        )) {
+                            layered_submitted = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!layered_submitted) {
+            if (comptime @hasDecl(R, "isLayeredActive")) {
+                if (r.isLayeredActive()) {
+                    damage.clearRetainingCapacity();
+                    try damage.append(a, Box.full(s.width, s.height));
+                }
+            }
+            if (r.cb == null) try r.begin();
+            if (capture) {
+                const pre = try s.compile(r, a, s.items.items[0..split], true, null);
+                const post = try s.compile(r, a, s.items.items[split..], true, null);
+                try r.submitFrame(2, &pre, &post, &.{}, present);
+                c.stale_prefix.clearRetainingCapacity();
+            } else if (frozen or update_prefix) {
+                if (!prefix_repaired and (update_prefix or repair or c.stale_prefix.items.len > 0)) {
+                    if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
+                    const needed = if (update_prefix) blk: {
+                        // A sample behind the list belongs to the saved image.
+                        // The composer's padded input is replayed only on the surface.
+                        // A changed anchored menu takes its last sample directly
+                        // from the repaired prefix. Only prefix effects need replay.
+                        const input_count = sample_inputs.items.len - @as(usize, @intFromBool(repair_overlay and
+                            cur_effect_count != 0 and cur_effects[cur_effect_count - 1].index == split and
+                            cur_effects[cur_effect_count - 1].sample_input_idx != null));
+                        const inputs = sample_inputs.items[0..if (scrolling) scroll_inputs else input_count];
+                        for (inputs) |area| try addArea(c.allocator, &c.stale_prefix, area);
+                        break :blk c.stale_prefix.items;
+                    } else try takeStaleAreas(a, c, damage.items);
+                    if (needed.len > 0) {
+                        const prefix = try s.compile(r, a, s.items.items[0..split], true, needed);
+                        try r.repairBackdrop(&prefix, needed);
+                    }
+                    if (update_prefix) c.stale_prefix.clearRetainingCapacity();
+                }
+                const post_items = if (prepared_scroll) |ps| ps.items else if (try s.prepareScrollBlit(a, r, c, split, item_shift)) |ps| ps.items else s.items.items[split..];
+                const post = try s.compile(r, a, post_items, true, if (direct and rebuild_drawable) null else damage.items);
+                try r.submitFrozen(@backingInt(mode), &post, damage.items, c.stale_prefix.items.len == 0, present, direct);
+            } else {
+                c.scroll_blit_valid = false;
+                const list = try s.compile(r, a, s.items.items, true, if (mode == .whole) null else damage.items);
+                if (mode == .whole) try r.submitFrame(0, &list, null, &.{}, present) else try r.submitPartialDirect(@backingInt(mode), &list, damage.items, present, direct);
+            }
         }
         if (changed_capture) {
             c.captured_content = prefix_content;
@@ -1154,6 +1637,7 @@ pub const Scene = struct {
         c.prefix = regions;
         c.prefix_content = prefix_content;
         c.overlay_underlay = overlay_underlay;
+        c.menu_base = anchored_overlay or ca_overlay_active or keep_menu_base;
         c.glass_count = effects;
         c.lens_input = if (timeline_lens) lens_input else null;
         c.prev_effect_count = cur_effect_count;
@@ -1196,11 +1680,394 @@ pub const Scene = struct {
         }
     }
 
+    const PreparedScroll = struct {
+        items: []const Item,
+        view: Box,
+        ring_y: u32,
+        ring_h: u32,
+        uniform: bool,
+        dirty_pixels: bool,
+        after_scroll_start: usize,
+    };
+
+    const LayerCluster = struct {
+        items: []const Item = &.{},
+        box: Box = std.mem.zeroes(Box),
+        tx: f32 = 0,
+        ty: f32 = 0,
+        content_key: u64 = 0,
+        geom_key: u64 = 0,
+    };
+
+    const OverlayKeys = struct { geom: u64, sample: u64 };
+
+    fn overlayLayerKeys(s: *const Scene, r: *R, items: []const Item, rect_box: Box, sigs: AtlasSigs) OverlayKeys {
+        var geom = hash(0x6f7665726c617901, rect_box);
+        var sample_k: u64 = 0;
+        for (items) |*it| {
+            geom = hash(geom, s.keyWithSigs(r, it, sigs));
+            if (it.effect == 1 or it.effect == 2) sample_k = hash(sample_k, it.sample_key);
+        }
+        return .{ .geom = geom, .sample = sample_k };
+    }
+
+    fn clusterKeys(s: *const Scene, r: *R, items: []const Item, rect_box: Box, sigs: AtlasSigs) struct { content: u64, geom: u64 } {
+        var content = hash(0x636c757374657201, rect_box);
+        const w = rect_box.right - rect_box.left;
+        const h = rect_box.bottom - rect_box.top;
+        var geom = hash(hash(0x67656f6d6b657901, w), h);
+        for (items) |*it| {
+            const k = s.keyWithSigs(r, it, sigs);
+            content = hash(content, k);
+            const simple_box = it.effect == 0 and it.flags == 0 and it.image == 0 and it.stops_len == 0 and
+                it.classes == 2 and it.i.params[0] == 0 and it.i.params[1] == 0 and it.i.params[2] == 0 and
+                it.i.transform0[3] == 0 and
+                (it.clip == none or (std.meta.eql(s.clipBounds(it.clip).intersect(rect_box), rect_box) and s.opaqueClips(it.clip, rect_box)));
+            if (simple_box) {
+                const rel = extern struct {
+                    rect: [4]f32,
+                    radii: [4]f32,
+                    color: [4]f32,
+                    opacity: f32,
+                }{
+                    .rect = .{ it.i.rect[0] - number(rect_box.left), it.i.rect[1] - number(rect_box.top), it.i.rect[2], it.i.rect[3] },
+                    .radii = it.i.radii,
+                    .color = it.i.color,
+                    .opacity = it.i.params[3],
+                };
+                geom = hash(geom, rel);
+            } else {
+                geom = hash(hash(geom, k), rect_box);
+            }
+        }
+        return .{ .content = content, .geom = geom };
+    }
+
+    const ScrollLayerPlan = struct {
+        chrome: [3]LayerCluster = @splat(.{}),
+        chrome_count: usize = 0,
+        dock_shadow: ?LayerCluster = null,
+        dock_lens: ?LayerCluster = null,
+        dock_chrome: ?LayerCluster = null,
+    };
+
+    fn partitionScrollOverlay(s: *const Scene, r: *R, a: A, after: []const Item, sigs: AtlasSigs) !?ScrollLayerPlan {
+        const full_box = Box.full(s.width, s.height);
+        var lens_idx: ?usize = null;
+        var lens_box = std.mem.zeroes(Box);
+        for (after, 0..) |it, idx| {
+            if ((it.flags & 2) != 0 or it.effect == 3) return null;
+            if (it.effect != 0) {
+                if (lens_idx != null or it.effect != 1 or it.i.transform0[3] != 0 or it.region_slot == null) return null;
+                const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full_box);
+                if (vis.empty() or vis.pixels() > 3_000_000) return null;
+                lens_idx = idx;
+                lens_box = vis;
+            }
+        }
+        var plan = ScrollLayerPlan{};
+        const pre_end = lens_idx orelse after.len;
+        const pre = after[0..pre_end];
+        var shadow_items: std.ArrayList(Item) = .empty;
+        var shadow_box = std.mem.zeroes(Box);
+        var chrome_lists: [3]std.ArrayList(Item) = .{ .empty, .empty, .empty };
+        var chrome_boxes: [3]Box = @splat(std.mem.zeroes(Box));
+        var chrome_n: usize = 0;
+
+        for (pre) |it| {
+            const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full_box);
+            if (vis.empty()) continue;
+            if (lens_idx != null) {
+                const is_outer_shadow = it.classes == 8 and it.i.params[0] == 1 and it.i.params[1] == 0;
+                const cutout_hits_lens = is_outer_shadow and !bounds(it.i.uv, 0).intersect(lens_box).empty();
+                if (cutout_hits_lens) {
+                    try shadow_items.append(a, it);
+                    shadow_box = if (shadow_box.empty()) vis else combine(shadow_box, vis);
+                    continue;
+                }
+                // Allow a disjoint chrome widget's soft outer shadow tail (cutout disjoint from lens_box)
+                // to stay in chrome[k] below dock_lens; reject only solid/non-shadow overlap behind the lens.
+                if (!is_outer_shadow and !vis.intersect(lens_box).empty()) return null;
+            }
+            var target: ?usize = null;
+            for (0..chrome_n) |ci| {
+                const cb = chrome_boxes[ci];
+                const padded = Box{
+                    .left = cb.left -| 64,
+                    .top = cb.top -| 64,
+                    .right = cb.right +| 64,
+                    .bottom = cb.bottom +| 64,
+                };
+                if (!padded.intersect(vis).empty()) {
+                    target = ci;
+                    break;
+                }
+            }
+            if (target == null) {
+                if (chrome_n < 3) {
+                    target = chrome_n;
+                    chrome_n += 1;
+                } else {
+                    var best: usize = 0;
+                    var best_area: i64 = std.math.maxInt(i64);
+                    for (0..3) |ci| {
+                        const merged = combine(chrome_boxes[ci], vis);
+                        const cost = merged.pixels() - chrome_boxes[ci].pixels();
+                        if (cost < best_area) {
+                            best_area = cost;
+                            best = ci;
+                        }
+                    }
+                    if (combine(chrome_boxes[best], vis).pixels() > 500_000) return null;
+                    target = best;
+                }
+            }
+            const ci = target.?;
+            try chrome_lists[ci].append(a, it);
+            chrome_boxes[ci] = if (chrome_boxes[ci].empty()) vis else combine(chrome_boxes[ci], vis);
+        }
+
+        const max_chrome_px: i64 = if (lens_idx != null) 1_000_000 else 2_500_000;
+        for (0..chrome_n) |ci| {
+            if (chrome_boxes[ci].empty() or chrome_boxes[ci].pixels() > max_chrome_px) return null;
+            const cl_items = chrome_lists[ci].items;
+            const cbox = chrome_boxes[ci];
+            // Single simple rounded box (e.g. scrolling scrollbar thumb): extract subpixel offset into
+            // CALayer pose so fractional vertical motion reuses the cached IOSurface with 0 GPU work.
+            if (cl_items.len == 1) {
+                const it = cl_items[0];
+                const simple_box = it.effect == 0 and it.flags == 0 and it.image == 0 and it.stops_len == 0 and
+                    it.classes == 2 and it.i.params[0] == 0 and it.i.params[1] == 0 and it.i.params[2] == 0 and
+                    it.i.transform0[3] == 0 and s.rectInsideClips(it.clip, it.i.rect);
+                if (simple_box) {
+                    const ix: i32 = @intFromFloat(@floor(it.i.rect[0]));
+                    const iy: i32 = @intFromFloat(@floor(it.i.rect[1]));
+                    const fx = it.i.rect[0] - number(ix);
+                    const fy = it.i.rect[1] - number(iy);
+                    const cw: i32 = @intFromFloat(@ceil(it.i.rect[2]));
+                    const ch: i32 = @intFromFloat(@ceil(it.i.rect[3]));
+                    const can_box = Box{ .left = ix - 1, .top = iy - 1, .right = ix + cw + 1, .bottom = iy + ch + 1 };
+                    if (std.meta.eql(can_box.intersect(full_box), can_box)) {
+                        var canon = try a.alloc(Item, 1);
+                        canon[0] = it;
+                        canon[0].clip = none;
+                        canon[0].i.rect[0] = number(ix);
+                        canon[0].i.rect[1] = number(iy);
+                        canon[0].area = can_box;
+                        const gdata = extern struct { w: f32, h: f32, radii: [4]f32, color: [4]f32, op: f32 }{
+                            .w = it.i.rect[2],
+                            .h = it.i.rect[3],
+                            .radii = it.i.radii,
+                            .color = it.i.color,
+                            .op = it.i.params[3],
+                        };
+                        const gkey = hash(0x736270697801, gdata);
+                        plan.chrome[ci] = .{
+                            .items = canon,
+                            .box = can_box,
+                            .tx = fx,
+                            .ty = fy,
+                            .content_key = hash(hash(gkey, can_box), .{ fx, fy }),
+                            .geom_key = gkey,
+                        };
+                        continue;
+                    }
+                }
+            }
+            const keys = s.clusterKeys(r, cl_items, cbox, sigs);
+            plan.chrome[ci] = .{
+                .items = cl_items,
+                .box = cbox,
+                .content_key = keys.content,
+                .geom_key = keys.geom,
+            };
+        }
+        plan.chrome_count = chrome_n;
+
+        if (shadow_items.items.len > 0) {
+            if (shadow_box.pixels() > 3_500_000) return null;
+            const keys = s.clusterKeys(r, shadow_items.items, shadow_box, sigs);
+            plan.dock_shadow = .{ .items = shadow_items.items, .box = shadow_box, .content_key = keys.content, .geom_key = keys.geom };
+        }
+        if (lens_idx) |li| {
+            const lit = &after[li];
+            const lens_k = hash(hash(s.keyWithSigs(r, lit, sigs), lit.sample_key), lens_box);
+            plan.dock_lens = .{ .items = after[li .. li + 1], .box = lens_box, .content_key = lens_k };
+            const post = after[li + 1 ..];
+            if (post.len > 0) {
+                var dc_box = std.mem.zeroes(Box);
+                for (post) |it| {
+                    const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full_box);
+                    if (!vis.empty()) dc_box = if (dc_box.empty()) vis else combine(dc_box, vis);
+                }
+                if (!dc_box.empty()) {
+                    if (dc_box.pixels() > 3_000_000) return null;
+                    const keys = s.clusterKeys(r, post, dc_box, sigs);
+                    plan.dock_chrome = .{ .items = post, .box = dc_box, .content_key = keys.content, .geom_key = keys.geom };
+                }
+            }
+        }
+        return plan;
+    }
+
+    fn buildOverlayBasePatch(
+        s: *const Scene,
+        r: *R,
+        a: A,
+        split: usize,
+        stale_items: []const Box,
+        sigs: AtlasSigs,
+        list_out: *gpu.DrawList,
+        sprite_out: *?R.LayerSlice,
+        sprite_list_out: *gpu.DrawList,
+    ) !?R.LayerSlice {
+        if (stale_items.len == 0) return null;
+        const full_box = Box.full(s.width, s.height);
+        var patch_box = Box.enclosing(stale_items, full_box);
+        if (patch_box.empty() or patch_box.pixels() > 65_536) return null;
+        var patch_items: std.ArrayList(Item) = .empty;
+        var eff_count: usize = 0;
+        for (s.items.items[0..split]) |it| {
+            const vis = it.area.intersect(s.clipBounds(it.clip));
+            if (vis.intersect(patch_box).empty()) continue;
+            if ((it.flags & 2) != 0 or it.effect == 3) return null;
+            if (it.effect == 1 or it.effect == 2) {
+                eff_count += 1;
+                if (eff_count > 1) return null;
+                const slot_idx = it.region_slot orelse return null;
+                if (slot_idx >= r.samples.items.len or r.samples.items[slot_idx].key != it.sample_key) return null;
+            }
+            try patch_items.append(a, it);
+        }
+        // If the topmost item in the tiny patch is a 2D affine-transformed sprite (e.g. rotating trigger chevron),
+        // split it onto hardware-transformed chrome[1] (z=26) over a rotation-invariant static chrome[0] (z=25)
+        // so subsequent rotation frames require 0 Metal command buffers!
+        if (patch_items.items.len > 0) {
+            const last = patch_items.items[patch_items.items.len - 1];
+            const is_affine_sprite = last.effect == 0 and last.flags == 0 and
+                last.i.transform0[3] != 0 and
+                last.i.transform2[0] == 0 and last.i.transform2[1] == 0 and last.i.transform2[2] == 0 and
+                (last.clip == none or (std.meta.eql(s.clipBounds(last.clip).intersect(patch_box), patch_box) and s.opaqueClips(last.clip, patch_box)));
+            if (is_affine_sprite) {
+                const q = last.i.rect;
+                const raw_box = bounds(q, 2).intersect(full_box);
+                // Pad static background patch to the rotation-invariant diagonal envelope so chrome[0]
+                // never resizes as the icon rotates through 45 degrees.
+                const cx = q[0] + q[2] * 0.5;
+                const cy = q[1] + q[3] * 0.5;
+                const diag = @ceil(@sqrt(q[2] * q[2] + q[3] * q[3]) * 0.5) + 4;
+                const rot_env = bounds(.{ cx - diag, cy - diag, diag * 2, diag * 2 }, 0).intersect(full_box);
+                const padded_patch = combine(patch_box, rot_env).intersect(full_box);
+                if (!raw_box.empty() and padded_patch.pixels() <= 65_536) {
+                    // Re-collect static items under padded_patch if it grew.
+                    if (!std.meta.eql(padded_patch, patch_box)) {
+                        patch_box = padded_patch;
+                        patch_items.clearRetainingCapacity();
+                        eff_count = 0;
+                        for (s.items.items[0..split]) |it| {
+                            const vis = it.area.intersect(s.clipBounds(it.clip));
+                            if (vis.intersect(patch_box).empty()) continue;
+                            if ((it.flags & 2) != 0 or it.effect == 3) return null;
+                            if (it.effect == 1 or it.effect == 2) {
+                                eff_count += 1;
+                                if (eff_count > 1) return null;
+                                const slot_idx = it.region_slot orelse return null;
+                                if (slot_idx >= r.samples.items.len or r.samples.items[slot_idx].key != it.sample_key) return null;
+                            }
+                            try patch_items.append(a, it);
+                        }
+                    }
+                    // Pop the rotating sprite from static patch items.
+                    const spr = patch_items.pop().?;
+                    var raw = spr;
+                    raw.clip = none;
+                    raw.i.transform0 = .{ 1, 0, 0, 0 };
+                    raw.i.transform1 = .{ 0, 1, 0, 3 };
+                    raw.area = raw_box;
+                    if (raw.i.params[0] == 2) {
+                        raw.classes = 16;
+                    } else if (raw.i.params[0] == 3 or raw.i.params[0] == 4) {
+                        raw.classes = 64;
+                    }
+                    const raw_slice = try a.alloc(Item, 1);
+                    raw_slice[0] = raw;
+                    const s_gkey = hash(hash(0x73707269746501, s.keyWithSigs(r, &raw, sigs)), raw_box);
+                    const aff = [6]f32{
+                        spr.i.transform0[0], spr.i.transform0[1], spr.i.transform0[2],
+                        spr.i.transform1[0], spr.i.transform1[1], spr.i.transform1[2],
+                    };
+                    var sp_spec = R.LayerSlice{
+                        .box = raw_box,
+                        .pose = .{ .affine = aff, .opacity = 1.0 },
+                        .content_key = hash(s_gkey, aff),
+                        .geom_key = s_gkey,
+                        .z_pos = 26.0,
+                    };
+                    if (r.needsChromeLayer(1, raw_box, s_gkey)) {
+                        if (r.cb == null) try r.begin();
+                        sprite_list_out.* = try s.compileSubLayerClear(r, a, raw_slice, raw_box, .{ 0, 0, 0, 0 }, null);
+                        sp_spec.list = sprite_list_out;
+                    }
+                    sprite_out.* = sp_spec;
+                }
+            }
+        }
+        const keys = s.clusterKeys(r, patch_items.items, patch_box, sigs);
+        var slice_spec = R.LayerSlice{
+            .box = patch_box,
+            .content_key = keys.content,
+            .geom_key = keys.geom,
+            .z_pos = 25.0,
+        };
+        if (r.needsChromeLayer(0, patch_box, keys.geom)) {
+            if (r.cb == null) try r.begin();
+            list_out.* = try s.compileSubLayerClear(r, a, patch_items.items, patch_box, s.clear, null);
+            slice_spec.list = list_out;
+        }
+        return slice_spec;
+    }
+
+    const ScreenBackdrop = struct { shift: [2]i32, bk: gpu.Backdrop };
+
+    fn compileSubLayer(s: *const Scene, r: *R, a: A, sub_items: []const Item, rect_box: Box, lens_out: ?*?R.LensSpec) !gpu.DrawList {
+        return s.compileSubLayerClear(r, a, sub_items, rect_box, .{ 0, 0, 0, 0 }, lens_out);
+    }
+
+    fn compileSubLayerClear(s: *const Scene, r: *R, a: A, sub_items: []const Item, rect_box: Box, clear_col: Vec4, lens_out: ?*?R.LensSpec) !gpu.DrawList {
+        const bw: u32 = @intCast(rect_box.right - rect_box.left);
+        const bh: u32 = @intCast(rect_box.bottom - rect_box.top);
+        var screen_bk: ?ScreenBackdrop = null;
+        for (sub_items) |*it| {
+            if (it.effect == 1 or it.effect == 2) {
+                const bk = backdrop(sampleRect(it), s.clipBounds(it.clip), it.blur);
+                screen_bk = .{ .shift = .{ rect_box.left, rect_box.top }, .bk = bk };
+                if (lens_out) |out| {
+                    out.* = .{
+                        .box = rect_box,
+                        .sample_slot = it.region_slot orelse 0,
+                        .sample_key = it.sample_key,
+                        .bk = bk,
+                        .sample_uniform = it.sample_color,
+                        .sample_change = it.sample_change,
+                    };
+                }
+                break;
+            }
+        }
+        var local = Scene.init(a, bw, bh, clear_col);
+        local.atlases = s.atlases;
+        local.stops = s.stops;
+        try local.clips.appendSlice(a, s.clips.items);
+        try local.items.appendSlice(a, sub_items);
+        local.translateInt(-rect_box.left, -rect_box.top);
+        return local.compileInternal(r, a, local.items.items, true, null, screen_bk);
+    }
+
     /// Maintain a single-texture ring-buffered offscreen scroll layer (`scroll_handles[0]`)
     /// and replace the scrollable item range with 1 or 2 batched textured quads. On incremental
     /// scroll, zero texture copy (`vkCmdCopyImage` / `scroll_copy`) is needed: only the newly
     /// exposed `|dy|` strip is rasterized into the wrapped band of the ring texture.
-    fn prepareScrollBlit(s: *const Scene, a: A, r: *R, c: *Cache, split: usize, item_shift: usize) !?[]const Item {
+    fn prepareScrollBlit(s: *const Scene, a: A, r: *R, c: *Cache, split: usize, item_shift: usize) !?PreparedScroll {
         const sb = s.scroll_blit orelse {
             c.scroll_blit_valid = false;
             return null;
@@ -1253,15 +2120,17 @@ pub const Scene = struct {
         const layer_key = hash(hash(sb.content_key, uniform), layer_clear);
         const bw: u32 = @intCast(view.right - view.left);
         const bh: u32 = @intCast(view.bottom - view.top);
-        const same_cache = c.scroll_blit_valid and c.last_renderer == r and r.hasScrollLayer() and c.scroll_blit_key == layer_key and std.meta.eql(c.scroll_blit_rect, view);
+        const ring_h: u32 = if (comptime @hasDecl(R, "scrollRingHeight")) r.scrollRingHeight(bh) else bh;
+        const same_cache = c.scroll_blit_valid and c.last_renderer == r and r.hasScrollLayer() and c.scroll_blit_key == layer_key and std.meta.eql(c.scroll_blit_rect, view) and c.scroll_blit_ring_h == ring_h;
         const dy_px: i32 = if (same_cache) c.scroll_blit_y - sb.scroll_y_px else 0;
         const full_seed = !same_cache or @abs(dy_px) >= bh;
 
         var ring_y: u32 = 0;
         var ref: R.ScrollLayerRef = undefined;
         if (full_seed) {
+            if (r.cb == null) try r.begin();
             ring_y = 0;
-            var local = Scene.init(a, bw, bh, layer_clear);
+            var local = Scene.init(a, bw, ring_h, layer_clear);
             local.atlases = s.atlases;
             local.stops = s.stops;
             try local.clips.appendSlice(a, s.clips.items);
@@ -1272,14 +2141,15 @@ pub const Scene = struct {
             stripScrollAncestorClips(&local, s.clips.items, sb_clip);
             local.translateInt(-view.left, -view.top);
             const full_list = try local.compile(r, a, local.items.items, false, null);
-            ref = try r.updateScrollLayerRing(bw, bh, &full_list, &.{}, true);
+            ref = try r.updateScrollLayerRing(bw, ring_h, &full_list, &.{}, true);
         } else if (dy_px != 0) {
-            const bh_i64: i64 = @intCast(bh);
-            ring_y = @intCast(@mod(@as(i64, c.scroll_blit_ring_y) - @as(i64, dy_px), bh_i64));
+            if (r.cb == null) try r.begin();
+            const ring_h_i64: i64 = @intCast(ring_h);
+            ring_y = @intCast(@mod(@as(i64, c.scroll_blit_ring_y) - @as(i64, dy_px), ring_h_i64));
             const shift: u32 = @intCast(@abs(dy_px));
             const strip_top: u32 = if (dy_px > 0) 0 else bh - shift;
-            const tex_top: u32 = (ring_y + strip_top) % bh;
-            const h1: u32 = @min(shift, bh - tex_top);
+            const tex_top: u32 = (ring_y + strip_top) % ring_h;
+            const h1: u32 = @min(shift, ring_h - tex_top);
             const h2: u32 = shift - h1;
 
             const renderStrip = struct {
@@ -1319,30 +2189,33 @@ pub const Scene = struct {
                 }
             }.run;
 
-            ref = try renderStrip(s, a, r, s.items.items[blit_first..blit_end], view, bw, bh, layer_clear, sb_clip, strip_top, tex_top, h1);
+            ref = try renderStrip(s, a, r, s.items.items[blit_first..blit_end], view, bw, ring_h, layer_clear, sb_clip, strip_top, tex_top, h1);
             if (h2 > 0) {
-                ref = try renderStrip(s, a, r, s.items.items[blit_first..blit_end], view, bw, bh, layer_clear, sb_clip, strip_top + h1, 0, h2);
+                ref = try renderStrip(s, a, r, s.items.items[blit_first..blit_end], view, bw, ring_h, layer_clear, sb_clip, strip_top + h1, 0, h2);
             }
         } else {
             ring_y = c.scroll_blit_ring_y;
-            ref = try r.updateScrollLayerRing(bw, bh, null, &.{}, false);
+            ref = try r.updateScrollLayerRing(bw, ring_h, null, &.{}, false);
         }
         c.scroll_blit_valid = true;
         c.scroll_blit_key = layer_key;
         c.scroll_blit_rect = view;
         c.scroll_blit_y = sb.scroll_y_px;
         c.scroll_blit_ring_y = ring_y;
+        c.scroll_blit_ring_h = ring_h;
 
-        const quad_count: usize = if (ring_y == 0) 1 else 2;
+        const top_h: u32 = @min(bh, ring_h - ring_y);
+        const bot_h: u32 = bh - top_h;
+        const quad_count: usize = if (bot_h == 0) 1 else 2;
         const before_len = blit_first - split;
         const after_len = s.items.items.len - blit_end;
         const out = try a.alloc(Item, before_len + quad_count + after_len);
         @memcpy(out[0..before_len], s.items.items[split..blit_first]);
 
-        const top_h = bh - ring_y;
-        const split_v = number(ring_y) / number(bh);
+        const v0 = number(ring_y) / number(ring_h);
+        const v1 = number(ring_y + top_h) / number(ring_h);
         var q1 = Item{
-            .i = std.mem.zeroes(vk.Instance),
+            .i = std.mem.zeroes(gpu.Instance),
             .classes = 64,
             // Opaque uniform layer skips destination blend readback (BlendMode.none);
             // transparent layer composites premultiplied rows over the stationary backdrop.
@@ -1355,31 +2228,41 @@ pub const Scene = struct {
         q1.i.rect = .{ number(view.left), number(view.top), number(bw), number(top_h) };
         q1.i.color = @splat(1);
         q1.i.params = .{ 4, 0, 0, 1 };
-        q1.i.uv = .{ 0, split_v, 1, 1 };
+        q1.i.uv = .{ 0, v0, 1, v1 };
         q1.i.transform0[0] = 1;
         q1.i.transform1 = .{ 0, 1, 0, 3 };
         out[before_len] = q1;
 
-        if (ring_y > 0) {
+        if (bot_h > 0) {
             var q2 = q1;
             const y2 = view.top + @as(i32, @intCast(top_h));
             q2.area = .{ .left = view.left, .top = y2, .right = view.right, .bottom = view.bottom };
-            q2.i.rect = .{ number(view.left), number(y2), number(bw), number(ring_y) };
-            q2.i.uv = .{ 0, 0, 1, split_v };
+            q2.i.rect = .{ number(view.left), number(y2), number(bw), number(bot_h) };
+            q2.i.uv = .{ 0, 0, 1, number(bot_h) / number(ring_h) };
             out[before_len + 1] = q2;
         }
         @memcpy(out[before_len + quad_count ..], s.items.items[blit_end..]);
-        return out;
+        return .{
+            .items = out,
+            .view = view,
+            .ring_y = ring_y,
+            .ring_h = ring_h,
+            .uniform = uniform,
+            .dirty_pixels = full_seed or dy_px != 0,
+            .after_scroll_start = before_len + quad_count,
+        };
     }
 
     /// Record an uncached reference frame into an already open renderer frame.
     pub fn renderWhole(s: *Scene, r: *R, present: bool) !void {
+        s.materializeOverlayPose();
         var arena = std.heap.ArenaAllocator.init(s.a);
         defer arena.deinit();
         try r.submitFrame(0, &try s.compile(r, arena.allocator(), s.items.items, false, null), null, &.{}, present);
     }
     /// Record a retained canvas in the current frame. The high ID bit is reserved for clip masks.
     pub fn captureCanvas(s: *Scene, r: *R, id: u64) !u64 {
+        s.materializeOverlayPose();
         var arena = std.heap.ArenaAllocator.init(s.a);
         defer arena.deinit();
         if (id >> 63 != 0) return error.ReservedCanvasId;
@@ -1388,6 +2271,23 @@ pub const Scene = struct {
     fn clipBounds(s: *const Scene, idx: usize) Box {
         return if (idx == none) Box.full(s.width, s.height) else s.clips.items[idx].bounds;
     }
+    /// Returns true if `q` lies strictly inside the opaque region of `first` and every ancestor clip
+    /// (allowing placement near straight edges as long as it clears rounded corners).
+    fn rectInsideClips(s: *const Scene, first: usize, q: Rect) bool {
+        var idx = first;
+        while (idx != none and idx < s.clips.items.len) {
+            const clip = s.clips.items[idx];
+            idx = clip.parent;
+            if (clip.radius < 0) return false;
+            const c = clip.rect;
+            const x = @min(q[0] - c[0], (c[0] + c[2]) - (q[0] + q[2]));
+            const y = @min(q[1] - c[1], (c[1] + c[3]) - (q[1] + q[3]));
+            if (x < 0 or y < 0) return false;
+            if (clip.radius > 0 and x < clip.radius and y < clip.radius) return false;
+        }
+        return true;
+    }
+
     // Rectangular clips are enforced by the scissor. Stay clear of the
     // antialiasing fringe and the entire rounded corner of every ancestor.
     fn opaqueClips(s: *const Scene, first: usize, area: Box) bool {
@@ -1404,7 +2304,7 @@ pub const Scene = struct {
         }
         return true;
     }
-    fn clipped(s: *Scene, r: *R, idx: usize, i: *vk.Instance, b: *vk.VkBatch, cached: bool) anyerror!void {
+    fn clipped(s: *Scene, r: *R, idx: usize, i: *gpu.Instance, b: *gpu.DrawBatch, cached: bool) anyerror!void {
         if (idx == none) return;
         const clip = &s.clips.items[idx];
         b.scissor = b.scissor.intersect(bounds(clip.rect, 0));
@@ -1473,20 +2373,20 @@ pub const Scene = struct {
                 id = slot;
             }
         }
-        var mask = std.mem.zeroes(vk.Instance);
+        var mask = std.mem.zeroes(gpu.Instance);
         mask.rect = q;
         mask.radii = @splat(clip.radius);
         mask.color = @splat(1);
         mask.params[3] = 1;
         mask.transform0[0] = 1;
         mask.transform1 = .{ 0, 1, 0, 3 };
-        var batch = std.mem.zeroes(vk.VkBatch);
+        var batch = std.mem.zeroes(gpu.DrawBatch);
         batch.scissor = Box.full(s.width, s.height);
         batch.count = 1;
         batch.classes = 2;
         batch.flags = @intFromBool(clip.radius < 0);
         if (!local) try s.clipped(r, clip.parent, &mask, &batch, cached);
-        var list = std.mem.zeroes(vk.VkDrawList);
+        var list = std.mem.zeroes(gpu.DrawList);
         mask.clip[0] -= number(area.left);
         mask.clip[1] -= number(area.top);
         list.width = @intCast(area.right - area.left);
@@ -1527,7 +2427,7 @@ pub const Scene = struct {
         return if (areaSize(clipped_core) >= 20_000) clipped_core else null;
     }
 
-    fn isOpaqueBlendNone(s: *const Scene, it: *const Item, i: *const vk.Instance, b: *const vk.VkBatch) bool {
+    fn isOpaqueBlendNone(s: *const Scene, it: *const Item, i: *const gpu.Instance, b: *const gpu.DrawBatch) bool {
         if (b.effect_id != 0 or (b.flags & 3) != 0 or b.clip_mask != 0) return false;
         if (i.transform0[3] != 0 or i.transform1[3] != 3 or i.params[3] < 0.9999) return false;
         if (i.radii[0] != 0 or i.radii[1] != 0 or i.radii[2] != 0 or i.radii[3] != 0) return false;
@@ -1544,15 +2444,19 @@ pub const Scene = struct {
         return false;
     }
 
-    fn compile(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box) !vk.VkDrawList {
+    fn compile(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box) !gpu.DrawList {
+        return s.compileInternal(r, a, items, cached, damage, null);
+    }
+
+    fn compileInternal(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box, screen_backdrop: ?ScreenBackdrop) !gpu.DrawList {
         // A capture between frames can reuse a scratch canvas ID. Only reuse
         // its mask inside this compilation, while the recorded contents are known.
         for (s.clips.items) |*clip| clip.mask = 0;
-        var batches: std.ArrayList(vk.VkBatch) = .empty;
-        var backs: std.ArrayList(vk.VkBackdrop) = .empty;
+        var batches: std.ArrayList(gpu.DrawBatch) = .empty;
+        var backs: std.ArrayList(gpu.Backdrop) = .empty;
         var stops: std.ArrayList(Stop) = .empty;
         var uniforms: std.ArrayList(WaveUniforms) = .empty;
-        const instances = try a.alloc(vk.Instance, items.len);
+        const instances = try a.alloc(gpu.Instance, items.len);
         const full_box = Box.full(s.width, s.height);
         const enclosing = if (damage) |areas| Box.enclosing(areas, full_box) else full_box;
         // Exact reverse-order opaque occlusion culling: drop items completely
@@ -1600,7 +2504,7 @@ pub const Scene = struct {
             }
             const i = &instances[used];
             i.* = it.i;
-            var b = std.mem.zeroes(vk.VkBatch);
+            var b = std.mem.zeroes(gpu.DrawBatch);
             b.start = @intCast(used);
             b.count = 1;
             b.bounds = it.area;
@@ -1677,7 +2581,7 @@ pub const Scene = struct {
                 for (&i.uv, 0..) |*v, k| v.* /= number(dim[k % 2]);
             }
             if (it.effect != 0) {
-                try r.shaders.register(it.effect, if (it.effect == 3) 0 else @intCast(it.effect), if (it.effect == 3) vk.theme_wave_shader else &.{});
+                try r.shaders.register(it.effect, if (it.effect == 3) 0 else @intCast(it.effect), if (it.effect == 3) gpu.theme_wave_shader else &.{});
                 if (it.effect == 3) {
                     b.flags |= 8;
                     b.uniform_offset = @intCast(uniforms.items.len * @sizeOf(WaveUniforms));
@@ -1685,23 +2589,25 @@ pub const Scene = struct {
                     try uniforms.append(a, s.waves.items[it.wave]);
                     b.shader_textures = .{ it.textures[0], it.textures[1], 0, 0 };
                 } else {
-                    const bk = backdrop(sampleRect(&it), b.scissor, it.blur);
+                    const bk = if (screen_backdrop) |sbk| sbk.bk else backdrop(sampleRect(&it), b.scissor, it.blur);
                     if (cached) if (it.region_slot) |slot| {
-                        b.flags |= vk.retained_sample;
+                        b.flags |= gpu.retained_sample;
                         b.shader_textures[0] = slot;
                         b.shader_textures[1] = it.sample_key;
                         if (it.sample_color) |solid| {
-                            b.flags |= vk.uniform_sample;
+                            b.flags |= gpu.uniform_sample;
                             b.shader_textures[2..4].* = @bitCast(solid);
                         } else if (it.sample_change) |change| {
-                            b.flags |= vk.partial_sample;
+                            b.flags |= gpu.partial_sample;
                             b.shader_textures[2..4].* = @bitCast([4]i32{ change.left, change.top, change.right, change.bottom });
                         }
                     };
                     try backs.append(a, bk);
                     b.backdrop_index = @intCast(backs.items.len);
                     i.params[2] = number(bk.down.down);
-                    i.uv = .{ number(bk.down.origin[0]), number(bk.down.origin[1]), number(bk.width), number(bk.height) };
+                    const ox = if (screen_backdrop) |sbk| bk.down.origin[0] - sbk.shift[0] else bk.down.origin[0];
+                    const oy = if (screen_backdrop) |sbk| bk.down.origin[1] - sbk.shift[1] else bk.down.origin[1];
+                    i.uv = .{ number(ox), number(oy), number(bk.width), number(bk.height) };
                 }
             }
             const cur_hollow = blk: {
@@ -1771,7 +2677,7 @@ pub const Scene = struct {
                 }
             }
             if (ok) {
-                b.flags |= vk.fast_ui_batch;
+                b.flags |= gpu.fast_ui_batch;
                 continue;
             }
             // Promote finalized pure linear/radial sRGB gradient batches (e.g. theme
@@ -1796,7 +2702,7 @@ pub const Scene = struct {
                         break;
                     }
                 }
-                if (grad_ok) b.flags |= vk.fast_grad_batch;
+                if (grad_ok) b.flags |= gpu.fast_grad_batch;
             }
         }
         // Promote finalized non-transformed, non-continuous, unmasked analytical
@@ -1823,9 +2729,9 @@ pub const Scene = struct {
                     break;
                 }
             }
-            if (sh_ok) b.flags |= vk.fast_shadow_batch;
+            if (sh_ok) b.flags |= gpu.fast_shadow_batch;
         }
-        var l = std.mem.zeroes(vk.VkDrawList);
+        var l = std.mem.zeroes(gpu.DrawList);
         l.width = s.width;
         l.height = s.height;
         l.clear_rgba = theme.premul(s.clear);
@@ -2012,8 +2918,8 @@ fn sampleRect(it: *const Item) Rect {
     return q;
 }
 
-fn backdrop(q: Rect, clip: Box, blur: f32) vk.VkBackdrop {
-    var b = std.mem.zeroes(vk.VkBackdrop);
+fn backdrop(q: Rect, clip: Box, blur: f32) gpu.Backdrop {
+    var b = std.mem.zeroes(gpu.Backdrop);
     var d: u32 = 1;
     // Sigma is in display pixels. At 8 and 16 pixels the Gaussian runs
     // at quarter and eighth resolution, with padding in display pixels.
@@ -2115,7 +3021,7 @@ fn compareWholePixels(s: *Scene, r: *R, reference: *R, comptime lens: ?[4]usize)
     try std.testing.expectEqualSlices(u8, expected, pixels);
 }
 
-/// MoltenVK and D3D11 can round a filtered glass sample one level apart
+/// Metal and D3D11 can round a filtered glass sample one level apart
 /// between cached and whole draws. Require exact alpha and exact pixels
 /// outside the lens, and limit rounding to 0.1% of all frame channels.
 pub fn expectGlassPixels(expected: []const u8, pixels: []const u8, stride: usize, lens: [4]usize) !void {
@@ -2243,7 +3149,7 @@ test "translated hairlines move their fill and gradient together while strokes k
     s.transformLast(.{ 1, 0, 8 }, .{ 0, 1, 42 });
     const list = try s.compile(r, arena.allocator(), s.items.items, true, null);
     try std.testing.expectEqual(4, list.instance_count);
-    const inst: [*]align(1) const vk.Instance = @ptrCast(list.instances.?);
+    const inst: [*]align(1) const gpu.Instance = @ptrCast(list.instances.?);
     try std.testing.expectEqual(Rect{ 4.25, 9.5, 1, 35 }, inst[0].rect);
     try std.testing.expectEqual(Rect{ 8.25, 15.5, 90, 0.75 }, inst[1].rect);
     try std.testing.expectEqual(Vec4{ 8.25, 15.5, 98.25, 15.5 }, inst[1].grad);
@@ -2385,6 +3291,61 @@ test "a moving menu blurs its underlay once, refreshing only when pixels behind 
     }
 }
 
+test "a dismissed menu keeps stationary rows and gives the scroll layer back on movement" {
+    if (!gpu.tracks_drawables) return;
+    const a = std.testing.allocator;
+    const r = try R.open(null, 720, 480, 1);
+    defer r.close();
+    const reference = try R.open(null, 720, 480, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    const menu = Rect{ 230, 90, 360, 280 };
+    const glass = theme.regularGlass(theme.palette(.spring_missive, false), menu[3], 1, .{ 0.7, 0.75, 0.82, 0.2 }, 0.44, @splat(0));
+    for (0..9) |frame| {
+        var s = Scene.init(a, 720, 480, .{ 0.9, 0.9, 0.85, 1 });
+        defer s.deinit();
+        try s.box(.{ 20, 16, 28, 20 }, 4, .{ if (frame < 4) 0.1 else 0.9, 0.1, 0.6, 1 });
+        s.scroll_base = s.items.items.len;
+        const offset = if (frame < 7) 0 else (frame - 6) * 5;
+        for (0..12) |row| {
+            try s.box(.{ 112, 52 + number(row * 30) - number(offset), 482, 16 }, 6, .{ 0.1, 0.4, 0.8, 0.6 });
+        }
+        if (frame >= 7) s.scroll_blit = .{
+            .first = s.scroll_base.?,
+            .end = s.items.items.len,
+            .rect = .{ .left = 90, .top = 40, .right = 620, .bottom = 434 },
+            .content_key = 23,
+            .scroll_y_px = @intCast(offset),
+            .recompose_window = true,
+        };
+        try s.backdropGlassLens(.{ 124, 354, 472, 92 }, 16, glass);
+        const open = frame == 1 or frame == 2 or frame == 5;
+        if (open) {
+            var layer = Scene.init(a, 720, 480, s.clear);
+            defer layer.deinit();
+            try layer.menuGlass(menu, 14, glass, 6);
+            try layer.shadow(.{ 230, 106, 360, 280 }, 14, .{ 0, 0, 0, 0.14 }, 20, menu, false);
+            try layer.border(menu, 14, @splat(0), .{ 1, 1, 1, 0.86 }, @splat(1), false);
+            try layer.opticalSheen(menu, 14, .{ 1, 1, 1, 0.2 }, .{ 1, 1, 1, 0.6 }, 1);
+            const scale: f32 = if (frame == 2) 0.995 else 0.958;
+            layer.applyPoseAndOpacity(0, 0, 0, -2, scale, scale, menu[0], menu[1], 0.75);
+            try s.appendScene(&layer);
+        }
+        _ = try s.render(r, &c, false);
+        if (frame == 3 or frame == 4 or frame == 6) {
+            try std.testing.expect(c.menu_base);
+            try std.testing.expectEqual(s.items.items.len, c.captured_prefix.items.len);
+            try std.testing.expectEqual(@as(u32, 0), r.stats.blur_passes);
+        }
+        if (frame >= 7) {
+            try std.testing.expect(!c.menu_base);
+            try std.testing.expect(c.scroll_blit_valid);
+        }
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
 test "scrolling short runs under a stationary lens redraws only affected samples and preserves full BGRA" {
     const a = std.testing.allocator;
     const r = try R.open(null, 867, 269, 1);
@@ -2416,7 +3377,7 @@ test "scrolling short runs under a stationary lens redraws only affected samples
         _ = try s.renderCached(arena.allocator(), r, &cache, false);
         if (s.sample_change) |change| {
             const bk = backdrop(q, Box.full(867, 269), glass.blur);
-            const clipped = vk.SampleRegion.compute(&bk, change);
+            const clipped = gpu.SampleRegion.compute(&bk, change);
             if (clipped.output.pixels() < bk.width * bk.height / 2) partial += 1;
         }
         try expectWholePixels(&s, r, reference);
@@ -2503,7 +3464,7 @@ fn checkComposerFrame(w: u32, h: u32) !void {
         const value = number((i + 1) % 2);
         s.items.items[0].i.color[1] = value;
         s.items.items[4].i.color[0] = value;
-        const timer = vk.FrameTimer.start();
+        const timer = gpu.FrameTimer.start();
         try std.testing.expectEqual(Mode.hit, try s.render(r, &c, false));
         try std.testing.expectEqual(0, r.stats.blur_passes);
         const elapsed = try timer.finish(r);
@@ -2512,7 +3473,7 @@ fn checkComposerFrame(w: u32, h: u32) !void {
     std.mem.sort(u64, &times, {}, std.sort.asc(u64));
     try expectWholePixels(&s, r, reference);
     std.debug.print("{s} | {d}x{d} cached Composer, two disjoint animations | {s} median of {d}: {d} ns | {d}/{d} BGRA bytes\n", .{
-        std.mem.sliceTo(&r.stats.adapter_name, 0), w, h, vk.FrameTimer.source, times.len, times[times.len / 2], w * h * 4, w * h * 4,
+        std.mem.sliceTo(&r.stats.adapter_name, 0), w, h, gpu.FrameTimer.source, times.len, times[times.len / 2], w * h * 4, w * h * 4,
     });
     try std.testing.expectEqual(0, r.copy_regions.items.len);
     try std.testing.expectEqual(2, r.damage.items.len);
@@ -2731,7 +3692,7 @@ test "static prefix blurs (wallpaper + islands) preserve partial-sample scrollin
         if (frame >= 2) {
             try std.testing.expect(s.sample_change != null);
             const bk = backdrop(lens_rect, Box.full(w, h), glass.blur);
-            const clipped = vk.SampleRegion.compute(&bk, s.sample_change);
+            const clipped = gpu.SampleRegion.compute(&bk, s.sample_change);
             if (clipped.output.pixels() < bk.width * bk.height / 2) partial_hits += 1;
             // Only the 1 composer lens blurs; all 3 prefix wallpaper/island blurs remain cached!
             try std.testing.expect(r.stats.blur_passes > 0 and r.stats.blur_passes <= 2);
@@ -2789,7 +3750,7 @@ test "GPU scroll-blit translates preserved rows under live glass and matches who
     var c = Cache{ .allocator = a };
     defer c.deinit();
     const view_box = Box{ .left = 40, .top = 20, .right = 440, .bottom = 340 };
-    const offsets = [_]i32{ 0, 18, 42, 66, 30, 12 };
+    const offsets = [_]i32{ 0, 18, 42, 66, 30, 12, 13, 328, 335, 4, 21 };
     for (offsets, 0..) |scroll_y, frame| {
         var s = Scene.init(a, w, h, .{ 0.96, 0.96, 0.97, 1 });
         defer s.deinit();
@@ -2819,6 +3780,73 @@ test "GPU scroll-blit translates preserved rows under live glass and matches who
         try s.backdropGlass(.{ 70, 250, 340, 72 }, 14, theme.palette(.spring_missive, false), 1);
         _ = try s.render(r, &c, false);
         if (frame > 0) try std.testing.expect(c.scroll_blit_valid);
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
+test "scroll coverage skips empty bands and coalesces dense text across odd boundaries" {
+    const view = Box{ .left = 40, .top = 13, .right = 840, .bottom = 1014 };
+    var sparse = ScrollCoverage{};
+    sparse.include(view, .{ .left = 20, .top = 12, .right = 140, .bottom = 70 });
+    sparse.include(view, .{ .left = 640, .top = 900, .right = 992, .bottom = 1080 });
+    sparse.finish();
+    try std.testing.expectEqual(2, sparse.count);
+    try std.testing.expectEqual(Box{ .left = 40, .top = 13, .right = 140, .bottom = 70 }, sparse.boxes[0]);
+    try std.testing.expectEqual(Box{ .left = 640, .top = 900, .right = 840, .bottom = 1014 }, sparse.boxes[1]);
+    var dense = ScrollCoverage{};
+    dense.include(view, view);
+    dense.finish();
+    try std.testing.expectEqual(1, dense.count);
+    try std.testing.expectEqual(view, dense.boxes[0]);
+
+    var glass = ScrollCoverage{ .sample_top = 800 };
+    glass.include(view, .{ .left = 30, .top = 0, .right = 860, .bottom = 786 });
+    glass.include(view, .{ .left = 100, .top = 760, .right = 150, .bottom = 846 });
+    glass.finish();
+    try std.testing.expectEqual(2, glass.count);
+    try std.testing.expectEqual(@as(i32, 800), glass.boxes[0].bottom);
+    try std.testing.expectEqual(Box{ .left = 100, .top = 800, .right = 150, .bottom = 846 }, glass.boxes[1]);
+
+    var under = ScrollCoverage{ .sample_top = 800 };
+    under.include(view, .{ .left = 600, .top = 923, .right = 900, .bottom = 1080 });
+    under.finish();
+    try std.testing.expectEqual(1, under.count);
+    try std.testing.expectEqual(Box{ .left = 600, .top = 923, .right = 840, .bottom = 1014 }, under.boxes[0]);
+}
+
+test "scroll damage follows populated rows and leaves a distant glass sample intact" {
+    const a = std.testing.allocator;
+    const w = 480;
+    const h = 360;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const reference = try R.open(null, w, h, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    for ([_]i32{ 0, 3, 14, 19, 17, 2 }, 0..) |scroll_y, frame| {
+        var s = Scene.init(a, w, h, .{ 0.96, 0.96, 0.97, 1 });
+        defer s.deinit();
+        try s.box(.{ 90, 208, 120, 130 }, 6, .{ 0.2, 0.5, 0.8, 1 });
+        s.scroll_base = s.items.items.len;
+        try s.box(.{ 132, 76 - number(scroll_y), 86, 24 }, 0, .{ 0.2, 0.6, 0.8, 1 });
+        s.scroll_blit = .{
+            .first = s.scroll_base.?,
+            .end = s.items.items.len,
+            .rect = .{ .left = 38, .top = 20, .right = 439, .bottom = 339 },
+            .scroll_y_px = scroll_y,
+            .content_key = 42,
+            .recompose_window = true,
+        };
+        try s.backdropGlass(.{ 70, 250, 340, 62 }, 14, theme.palette(.spring_missive, false), 1);
+        _ = try s.render(r, &c, false);
+        if (frame > 1) {
+            try std.testing.expect(c.scroll_blit_valid);
+            try std.testing.expectEqual(0, r.stats.blur_passes);
+            var pixels: i64 = 0;
+            for (r.damage.items) |area| pixels += area.pixels();
+            try std.testing.expect(pixels > 0 and pixels < 5000);
+        }
         try expectWholePixels(&s, r, reference);
     }
 }
@@ -2862,7 +3890,7 @@ test "stationary glass overlay over a small live indicator uses partial blur and
             try std.testing.expect(s.sample_change != null);
             const sample_rect = Rect{ pop_rect[0], pop_rect[1] - 8, pop_rect[2], pop_rect[3] + 16 };
             const bk = backdrop(sample_rect, Box.full(w, h), glass.blur);
-            const clipped = vk.SampleRegion.compute(&bk, s.sample_change);
+            const clipped = gpu.SampleRegion.compute(&bk, s.sample_change);
             if (clipped.output.pixels() < bk.width * bk.height / 2) partial_hits += 1;
             var dmg_px: i64 = 0;
             for (r.damage.items) |d| dmg_px += d.pixels();

@@ -94,6 +94,14 @@ const WsPeer = struct {
 const Agent = struct {
     ws: *WsPeer,
     clients: std.StringHashMapUnmanaged(*WsPeer) = .empty,
+
+    fn destroy(self: *Agent, a: Allocator) void {
+        // A disconnected agent can disappear before serveClient removes its ID.
+        var ids = self.clients.keyIterator();
+        while (ids.next()) |key| a.free(key.*);
+        self.clients.deinit(a);
+        a.destroy(self);
+    }
 };
 
 const Slot = struct {
@@ -152,8 +160,7 @@ pub const FakeRelay = struct {
         var kit = self.agents.iterator();
         while (kit.next()) |e| {
             self.a.free(e.key_ptr.*);
-            e.value_ptr.*.clients.deinit(self.a);
-            self.a.destroy(e.value_ptr.*);
+            e.value_ptr.*.destroy(self.a);
         }
         self.agents.deinit(self.a);
         var skit = self.slots.iterator();
@@ -266,8 +273,7 @@ pub const FakeRelay = struct {
             if (self.agents.fetchRemove(th)) |kv| {
                 var cit = kv.value.clients.valueIterator();
                 while (cit.next()) |c| c.*.close(1001);
-                kv.value.clients.deinit(a);
-                a.destroy(kv.value);
+                kv.value.destroy(a);
                 a.free(kv.key);
             }
             self.mu.unlock(io());
@@ -294,8 +300,7 @@ pub const FakeRelay = struct {
                 self.mu.lockUncancelable(io());
                 const key = a.dupe(u8, th) catch unreachable;
                 if (self.agents.fetchRemove(th)) |old| {
-                    old.value.clients.deinit(a);
-                    a.destroy(old.value);
+                    old.value.destroy(a);
                     a.free(old.key);
                 }
                 self.agents.put(a, key, ag) catch {};
@@ -337,7 +342,11 @@ pub const FakeRelay = struct {
             self.mu.unlock(io());
             return;
         };
-        ag.clients.put(a, key, ws) catch {};
+        ag.clients.put(a, key, ws) catch {
+            a.free(key);
+            self.mu.unlock(io());
+            return;
+        };
         self.mu.unlock(io());
         const open = std.json.Stringify.valueAlloc(a, .{ .t = "wopen", .id = cid, .path = sub }, .{}) catch return;
         defer a.free(open);

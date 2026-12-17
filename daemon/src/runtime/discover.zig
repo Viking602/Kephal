@@ -20,6 +20,8 @@ const provider_catalog = @import("../providers/catalog.zig");
 const workspace = @import("../workspace/workspace.zig");
 const opencode = @import("opencode.zig");
 const preview = @import("preview.zig");
+const effort_levels = @import("effort.zig");
+const processes = @import("thread_lock.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -547,13 +549,10 @@ fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
 
 fn normalizeEffortToken(raw: []const u8) []const u8 {
     const t = std.mem.trim(u8, raw, " \t\r\n");
-    if (std.ascii.eqlIgnoreCase(t, "low")) return "low";
-    if (std.ascii.eqlIgnoreCase(t, "medium") or std.ascii.eqlIgnoreCase(t, "med")) return "medium";
-    if (std.ascii.eqlIgnoreCase(t, "high")) return "high";
-    if (std.ascii.eqlIgnoreCase(t, "xhigh") or std.ascii.eqlIgnoreCase(t, "extra_high") or std.ascii.eqlIgnoreCase(t, "extra-high")) return "xhigh";
-    if (std.ascii.eqlIgnoreCase(t, "max")) return "max";
-    if (std.ascii.eqlIgnoreCase(t, "ultra")) return "ultra";
-    return "";
+    if (std.ascii.eqlIgnoreCase(t, "med")) return "medium";
+    if (std.ascii.eqlIgnoreCase(t, "extra_high") or std.ascii.eqlIgnoreCase(t, "extra-high")) return "xhigh";
+    if (effort_levels.isPersistent(t)) return "";
+    return effort_levels.normalize(t) orelse "";
 }
 
 fn normalizeServiceTierToken(raw: []const u8) []const u8 {
@@ -574,18 +573,57 @@ fn serviceTierDisplayName(tier: []const u8) []const u8 {
 /// Essential on Windows where `std.posix.poll` is unavailable for child pipe handles.
 const ProbeWatchdog = struct {
     done: std.atomic.Value(bool) = .init(false),
-    child: *std.process.Child,
+    id: std.process.Child.Id,
     io: std.Io,
     timeout_ms: i64,
+    thread: std.Thread = undefined,
+
+    fn start(self: *ProbeWatchdog, child: *std.process.Child, io: std.Io, timeout_ms: i64) !void {
+        errdefer child.kill(io);
+        self.* = .{ .id = child.id.?, .io = io, .timeout_ms = timeout_ms };
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    // Only the probing thread owns the pipe handles and reaps the process.
+    // Join first so its PID/handle stays reserved through the timeout signal.
+    fn finish(self: *ProbeWatchdog, child: *std.process.Child) void {
+        self.done.store(true, .release);
+        self.thread.join();
+        child.kill(self.io);
+    }
 
     fn run(self: *ProbeWatchdog) void {
         var waited: i64 = 0;
         while (waited < self.timeout_ms and !self.done.load(.acquire)) : (waited += 50) {
             std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch break;
         }
-        if (!self.done.load(.acquire)) self.child.kill(self.io);
+        if (!self.done.load(.acquire)) processes.terminateChild(self.id, true);
     }
 };
+
+test "timed-out probe signals its child without closing the reader or reaping twice" {
+    if (is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 4 & wait" },
+        .pgid = processes.child_pgid,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var watch: ProbeWatchdog = undefined;
+    try watch.start(&child, io, 50);
+    defer watch.finish(&child);
+    var buf: [16]u8 = undefined;
+    const start = std.Io.Clock.awake.now(io).toMilliseconds();
+    const n = child.stdout.?.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => return err,
+    };
+    try std.testing.expectEqual(0, n);
+    try std.testing.expect(child.id != null and child.stdout != null and child.stdin != null);
+    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - start < 2500);
+}
 
 fn buildBatchOrDirectArgvAlloc(
     temp: Allocator,
@@ -1045,20 +1083,13 @@ fn probeAgyModelsJsonAlloc(
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
+            .pgid = processes.child_pgid,
             .create_no_window = true,
         })) |child_val| {
             var child = child_val;
-            var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
-            const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-            defer {
-                wd.done.store(true, .release);
-                if (child.stdin) |*in_f| {
-                    in_f.close(io);
-                    child.stdin = null;
-                }
-                child.kill(io);
-                if (wth) |th| th.join();
-            }
+            var wd: ProbeWatchdog = undefined;
+            try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+            defer wd.finish(&child);
 
             if (child.stdin) |*in_f| {
                 const init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"kephal\",\"title\":\"Kephal\"}}}\n";
@@ -1209,9 +1240,14 @@ pub fn parseCodexModelListResultAlloc(
             const def_eff = normalizeEffortToken(jsonStrField(item, "defaultReasoningEffort"));
 
             var efforts: std.ArrayList([]const u8) = .empty;
+            var persistent = false;
             if (item.get("supportedReasoningEfforts")) |ev| if (ev == .array) {
                 for (ev.array.items) |ef_v| {
                     const raw_ef = if (ef_v == .object) jsonStrField(ef_v.object, "reasoningEffort") else if (ef_v == .string) ef_v.string else "";
+                    if (effort_levels.isPersistent(raw_ef)) {
+                        persistent = true;
+                        continue;
+                    }
                     const norm = normalizeEffortToken(raw_ef);
                     if (norm.len == 0) continue;
                     const dup = for (efforts.items) |ex| {
@@ -1221,6 +1257,8 @@ pub fn parseCodexModelListResultAlloc(
                 }
             };
 
+            // Separate opt-in mode, after all ordinary reasoning levels.
+            if (persistent) try efforts.append(t, "persistent");
             const TierEntry = struct { tier: []const u8, name: []const u8, desc: []const u8 = "" };
             var tiers: std.ArrayList(TierEntry) = .empty;
             var has_extra_tier = false;
@@ -1361,15 +1399,12 @@ fn probeCodexModelsJsonAlloc(
                 .stdin = .ignore,
                 .stdout = .pipe,
                 .stderr = .ignore,
+                .pgid = processes.child_pgid,
                 .create_no_window = true,
             }) catch return;
-            var d_wd = ProbeWatchdog{ .child = &d_child, .io = dio, .timeout_ms = self.timeout_ms };
-            const d_wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&d_wd}) catch null;
-            defer {
-                d_wd.done.store(true, .release);
-                d_child.kill(dio);
-                if (d_wth) |th| th.join();
-            }
+            var d_wd: ProbeWatchdog = undefined;
+            d_wd.start(&d_child, dio, self.timeout_ms) catch return;
+            defer d_wd.finish(&d_child);
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(self.a);
             if (d_child.stdout) |*out_f| {
@@ -1409,19 +1444,12 @@ fn probeCodexModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = processes.child_pgid,
         .create_no_window = true,
     });
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
-    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-    defer {
-        wd.done.store(true, .release);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        child.kill(io);
-        if (wth) |th| th.join();
-    }
+    var wd: ProbeWatchdog = undefined;
+    try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+    defer wd.finish(&child);
 
     const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
     var stdin_file = child.stdin orelse return error.MissingStdin;
@@ -1711,19 +1739,12 @@ fn probeClaudeModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = processes.child_pgid,
         .create_no_window = true,
     });
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 25_000) };
-    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-    defer {
-        wd.done.store(true, .release);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        child.kill(io);
-        if (wth) |th| th.join();
-    }
+    var wd: ProbeWatchdog = undefined;
+    try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+    defer wd.finish(&child);
 
     if (child.stdin) |*in_f| {
         in_f.writeStreamingAll(io, "{\"type\":\"control_request\",\"request_id\":\"init_1\",\"request\":{\"subtype\":\"initialize\"}}\n") catch {};
@@ -2024,20 +2045,13 @@ fn probePiModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = processes.child_pgid,
         .create_no_window = true,
     });
     const budget_ms: i64 = @max(timeout_ms, 2500);
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = budget_ms };
-    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-    defer {
-        wd.done.store(true, .release);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        child.kill(io);
-        if (wth) |th| th.join();
-    }
+    var wd: ProbeWatchdog = undefined;
+    try wd.start(&child, io, budget_ms);
+    defer wd.finish(&child);
 
     if (child.stdin) |*in_f| {
         var w = in_f.writerStreaming(io, &.{});
@@ -2114,20 +2128,13 @@ fn probeListModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = processes.child_pgid,
         .create_no_window = true,
     });
     const budget_ms: i64 = @min(@max(timeout_ms, 2500), 25_000);
-    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = budget_ms };
-    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
-    defer {
-        wd.done.store(true, .release);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        child.kill(io);
-        if (wth) |th| th.join();
-    }
+    var wd: ProbeWatchdog = undefined;
+    try wd.start(&child, io, budget_ms);
+    defer wd.finish(&child);
     if (child.stdin) |*in_f| {
         in_f.close(io);
         child.stdin = null;
@@ -3278,6 +3285,7 @@ test "parseCodexModelListResultAlloc merges debug context windows and skips hidd
     const page_raw =
         \\{"data":[
         \\{"id":"gpt-6.2-sol","model":"gpt-6.2-sol","displayName":"GPT-6.2 Sol","hidden":false,"isDefault":true,"defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}],"serviceTiers":[{"id":"priority","name":"Fast"}],"defaultServiceTier":"standard","inputModalities":["text","image"]},
+        \\{"id":"gpt-6.3-astra","model":"gpt-6.3-astra","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low"},"medium","high","xhigh","max"," PERSISTENT ","ultra",{"reasoningEffort":"persistent"},"unknown"]},
         \\{"id":"secret-hidden","model":"secret-hidden","displayName":"Hidden","hidden":true}
         \\]}
     ;
@@ -3289,9 +3297,16 @@ test "parseCodexModelListResultAlloc merges debug context windows and skips hidd
 
     const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
-    try testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+    try testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
     const m = parsed.value.array.items[0].object;
     try testing.expectEqualStrings("gpt-6.2-sol", m.get("id").?.string);
+    try testing.expectEqual(@as(usize, 3), m.get("efforts").?.array.items.len);
+    const astra = parsed.value.array.items[1].object;
+    try testing.expectEqualStrings("medium", astra.get("default_effort").?.string);
+    const levels = astra.get("efforts").?.array.items;
+    try testing.expectEqual(@as(usize, 7), levels.len);
+    try testing.expectEqualStrings("ultra", levels[5].string);
+    try testing.expectEqualStrings("persistent", levels[6].string);
     try testing.expect(m.get("is_default").?.bool);
     try testing.expect(m.get("input_images").?.bool);
     try testing.expectEqual(@as(i64, 500_000), m.get("context_window").?.object.get("default").?.integer);

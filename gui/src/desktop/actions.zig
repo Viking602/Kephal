@@ -240,10 +240,17 @@ fn fileUrlFromPath(a: std.mem.Allocator, path: Str) !Str {
     for (norm) |*ch| if (ch.* == '\\') {
         ch.* = '/';
     };
-    if (norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':') {
-        return std.fmt.allocPrint(a, "file:///{s}", .{norm});
-    }
-    return std.fmt.allocPrint(a, "file://{s}", .{norm});
+    const drive = norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':';
+    const escaped = std.fmt.alt(std.Uri.Component{ .raw = norm }, .formatPath);
+    return std.fmt.allocPrint(a, "file://{s}{f}", .{ if (drive) "/" else "", escaped });
+}
+
+test "local preview URLs preserve literal path characters after a single decode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("file:///tmp/%252e%252e/a%20%23b.svg", try fileUrlFromPath(a, "/tmp/%2e%2e/a #b.svg"));
+    try std.testing.expectEqualStrings("file:///C:/repo/a%20b.html", try fileUrlFromPath(a, "C:\\repo\\a b.html"));
 }
 
 fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
@@ -266,6 +273,11 @@ fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
     d.citation = .{ .ticket = ticket, .first = first, .last = last };
 }
 
+fn externalChatFile(d: *D, root_dir: Str, url: Str) !wb.markdown_view.ExternalFile {
+    const projects: []const p.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
+    return wb.markdown_view.externalFile(d.c.temp(), root_dir, projects, url);
+}
+
 fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
     if (wb.markdown_view.fileTarget(url) == null) {
         if (mode == .reveal) return error.InvalidFilePath;
@@ -284,11 +296,9 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
             else => return err,
         }
     }
-    // Outside the active workspace: allow only clean absolute local paths
-    // (relative `..` traversals and UNC/network paths remain rejected).
-    const abs = try wb.markdown_view.externalAbsoluteFile(temp, url);
-    const projects: []const p.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
-    const in_registered_project = (try wb.markdown_view.projectLocalFile(temp, projects, url)) != null;
+    const file = try externalChatFile(d, root_dir, url);
+    const abs = try file.checkedPath(temp, d.io);
+    const in_registered_project = file.project_root_len != 0;
     const is_image = wb.markdown_view.isLocalImagePath(abs);
     switch (mode) {
         .reveal => {
@@ -313,6 +323,38 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
             }
             return error.FileOutsideWorkspace;
         },
+    }
+}
+
+test "chat image links resolve from the thread worktree inside a registered parent" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "repos/api");
+    try tmp.dir.createDirPath(t.io, "repos/web");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repos/web/screen 1.png", .data = "test" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "private.png", .data = "test" });
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.c.beginFrame(800, 600, 1, 0);
+    const a = d.c.temp();
+    const repos = try tmp.dir.realPathFileAlloc(t.io, "repos", a);
+    const worktree = try tmp.dir.realPathFileAlloc(t.io, "repos/api", a);
+    const snap = try std.json.Stringify.valueAlloc(a, p.Snapshot{
+        .Projects = &.{.{ .ID = "p", .Path = repos }},
+        .Threads = &.{.{ .ID = "t", .ProjectID = "p", .Worktree = worktree }},
+    }, .{});
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, t.allocator, snap), "t");
+    try openChatLink(&d, "../web/screen%201.png#preview", .normal);
+    const lightbox = &d.work.lightbox;
+    try t.expect(lightbox.open);
+    try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "repos/web/screen 1.png", a), lightbox.path_buf[0..lightbox.path_len]);
+    try t.expectError(error.FileNotFound, openChatLink(&d, "../web/missing.png", .normal));
+    try t.expectError(error.FileOutsideWorkspace, openChatLink(&d, "../../private.png", .normal));
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.symLink(t.io, "../../private.png", "repos/web/link.png", .{});
+        try t.expectError(error.FileOutsideWorkspace, openChatLink(&d, "../web/link.png", .normal));
     }
 }
 
@@ -696,15 +738,12 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             else blk: {
                 const root_dir = workspaceRoot(d) catch "";
                 const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
-                const full = if (root_dir.len != 0)
-                    if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, path)) |rel|
-                        try resolveWorkspaceDiskPath(temp, root_dir, folders, rel)
-                    else |err| switch (err) {
-                        error.FileOutsideWorkspace => try wb.markdown_view.externalAbsoluteFile(temp, path),
-                        else => return err,
-                    }
-                else
-                    try wb.markdown_view.externalAbsoluteFile(temp, path);
+                const full = if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, path)) |rel|
+                    try resolveWorkspaceDiskPath(temp, root_dir, folders, rel)
+                else |err| switch (err) {
+                    error.FileOutsideWorkspace, error.NoActiveProject => try (try externalChatFile(d, root_dir, path)).checkedPath(temp, d.io),
+                    else => return err,
+                };
                 break :blk try fileUrlFromPath(temp, full);
             };
             d.pane.tab = .browser;
@@ -736,6 +775,15 @@ fn editableSettings(d: *D) !std.json.Value {
     if (response.settings != .object) return error.InvalidSettings;
     return response.settings;
 }
+fn supportsPatches(d: *D) bool {
+    return if (d.store.settings) |s| s.value.settings_api >= 2 else false;
+}
+
+fn submitPatch(d: *D, method: Str, params: anytype) !void {
+    d.catalog.settings_ticket = try d.submit(method, params);
+}
+
+// Full snapshot fallback for a GUI still attached to a v1 daemon.
 fn saveSettings(d: *D, settings: std.json.Value) !void {
     // Keep consecutive edits together while earlier saves are still on the worker.
     const copy = try std.json.Stringify.valueAlloc(d.a, .{ .settings = settings }, .{});
@@ -789,6 +837,10 @@ fn runtimeForDefault(d: *D, choice: st.ModelChoice) !st.RuntimeDefault {
 
 pub fn saveRuntime(d: *D, v: st.RuntimeDefault) !void {
     const rt = try runtimeId(v.runtime);
+    if (supportsPatches(d)) return submitPatch(d, "runtimes.save", .{
+        .id = rt,
+        .config = .{ .model = v.model, .effort = v.effort },
+    });
     var snapshot = try editableSettings(d);
     const a = d.c.temp();
     var runtimes = snapshot.object.get("runtimes") orelse .null;
@@ -823,6 +875,11 @@ fn mergeFields(a: std.mem.Allocator, entry: *std.json.Value, patch: std.json.Val
 
 fn saveSettingsSection(d: *D, key: Str, value: anytype) !void {
     const a = d.c.temp();
+    if (supportsPatches(d)) {
+        var patch: std.json.Value = .{ .object = .empty };
+        try patch.object.put(a, key, try jsonValue(a, value));
+        return submitPatch(d, "settings.patch", patch);
+    }
     var settings = try editableSettings(d);
     var section = settings.object.get(key) orelse .null;
     if (section == .null) section = .{ .object = .empty };
@@ -893,6 +950,11 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
         }
         try patch.object.put(a, "models", .{ .array = merged });
     }
+    if (supportsPatches(d)) {
+        try submitPatch(d, "providers.save", patch);
+        d.catalog.clearProviderDraft(v.id);
+        return;
+    }
     try mergeFields(a, &entry, patch);
     if (entry == .object) try stripAgyAgents(a, &entry.object);
     if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
@@ -902,6 +964,11 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
 }
 
 pub fn deleteProvider(d: *D, id: Str) !void {
+    if (supportsPatches(d)) {
+        try submitPatch(d, "providers.delete", .{ .id = id });
+        d.catalog.clearProviderDraft(id);
+        return;
+    }
     var snapshot = try editableSettings(d);
     var providers = try providerList(d.c.temp(), snapshot);
     const i = entryIndex(providers.array.items, id) orelse return error.ProviderNotFound;
@@ -1015,9 +1082,7 @@ fn command(d: *D, name: Str) !void {
         return;
     }
     if (same(name, "new_session")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(name, "open_project")) try d.modal.showProjectPicker() else if (same(name, "open_settings")) try d.settingsTab(.appearance) else if (same(name, "toggle_sidebar")) {
-        d.work.side.mode = if (d.work.side.mode == .expanded) .rail else .expanded;
-        d.work.side.expand_in_compact = d.work.side.mode == .expanded;
-        d.work.side.rail_flyout_project = null;
+        d.work.side.toggle();
     } else if (same(name, "workspace_dock")) {
         d.work.workspace_bottom = !d.work.workspace_bottom;
         d.prefs.value.WorkspaceBottom = d.work.workspace_bottom;
@@ -1135,6 +1200,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .runtime_browse_executable => |rt| {
             if (try platform.selectPath(d.a, d.window, .file)) |exe_path| {
                 defer d.a.free(exe_path);
+                if (supportsPatches(d)) return submitPatch(d, "runtimes.save", .{ .id = rt, .config = .{ .executable = exe_path } });
                 var snapshot = try editableSettings(d);
                 const a = d.c.temp();
                 var runtimes = snapshot.object.get("runtimes") orelse .null;
@@ -1149,6 +1215,13 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         },
         .runtime_save_config => |v| {
             const rt = try runtimeId(v.runtime);
+            if (supportsPatches(d)) {
+                // Null entries clear optional values (including environment overrides).
+                const a = d.c.temp();
+                const raw = try std.json.Stringify.valueAlloc(a, v.config, .{});
+                const cfg = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, p.parse_options);
+                return submitPatch(d, "runtimes.save", .{ .id = rt, .config = cfg });
+            }
             var snapshot = try editableSettings(d);
             const a = d.c.temp();
             var runtimes = snapshot.object.get("runtimes") orelse .null;
@@ -1278,6 +1351,11 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .project_remove => |id| return d.rpc("project.remove", .{ .ProjectID = id }),
         .extension_reload => return d.rpc("extensions.get", data.extensionsQuery(d)),
         .extensions_save_settings => |v| return d.rpc("extensions.save", .{ .settings = v }),
+        .project_extensions_save => |v| {
+            if (!supportsPatches(d)) return d.rpc("extensions.save", .{ .settings = v.legacy });
+            if (v.overrides) |overrides| return d.rpc("project.settings.save", .{ .project_id = v.project_id, .extensions = overrides });
+            return d.rpc("project.settings.reset", .{ .project_id = v.project_id, .extensions = true });
+        },
         .extension_create_skill => |v| return d.rpc("extensions.skill.create", .{ .name = v.name, .description = v.description, .content = v.content }),
         .extension_read_skill => |key| return d.rpc("extensions.skill.read", .{ .key = key }),
         .extension_save_skill => |v| return d.rpc("extensions.skill.save_content", .{ .key = v.key, .content = v.content }),
@@ -1359,9 +1437,9 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .computer_set_enabled => |en| return d.rpc("computer.set_enabled", .{ .enabled = en }),
         .computer_set_config => |cfg| return d.rpc("computer.set_config", cfg),
         .computer_check_update => return d.rpc("computer.check_update", .{ .force = true }),
-        .computer_install => return d.rpc("computer.install", .{}),
-        .computer_update => return d.rpc("computer.update", .{ .target_version = if (d.catalog.computer) |comp| comp.update.latest_version else "" }),
-        .computer_install_cancel => return d.rpc("computer.install.cancel", null),
+        .computer_install => return d.rpc("computer.install", .{ .progress_only = true }),
+        .computer_update => return d.rpc("computer.update", .{ .progress_only = true, .target_version = if (d.catalog.computer) |comp| comp.update.latest_version else "" }),
+        .computer_install_cancel => return d.rpc("computer.install.cancel", .{ .progress_only = true }),
         .computer_grant_permissions => return d.rpc("computer.grant_permissions", .{}),
         .computer_list_tools => return d.rpc("computer.list_tools", null),
         .automation_set_enabled => |v| {
@@ -1382,6 +1460,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .relay_client_pair => |v| return d.rpc("relay.client.pair", v),
         .provider_detect_magpie => return d.rpc("providers.detect_magpie", .{}),
         .set_provider_global_flags => |v| {
+            if (supportsPatches(d)) return submitPatch(d, "settings.patch", v);
             var snapshot = try editableSettings(d);
             const a = d.c.temp();
             try snapshot.object.put(a, "auto_sync_local_magpie", .{ .bool = v.auto_sync_local_magpie });

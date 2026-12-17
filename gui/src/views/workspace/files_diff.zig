@@ -114,7 +114,11 @@ const DigitFont = struct {
                 i += 3;
             } else {
                 // Unexpected character: fall back cleanly to shaped label.
-                return c.labelStyled(r, text, .{ .px = px_dip, .mono = mono, .align_x = switch (align_x) { .left => .left, .center => .center, .right => .right }, .color = color });
+                return c.labelStyled(r, text, .{ .px = px_dip, .mono = mono, .align_x = switch (align_x) {
+                    .left => .left,
+                    .center => .center,
+                    .right => .right,
+                }, .color = color });
             }
         }
         const q = c.pixels(r);
@@ -358,7 +362,7 @@ pub const State = struct {
     image_tex_w: u32 = 0,
     image_tex_h: u32 = 0,
     image_hash: u64 = 0,
-    renderer: ?*ui.vk_renderer.Renderer = null,
+    renderer: ?*ui.gpu.Renderer = null,
 
     pub fn init(a: Allocator) !State {
         var filter = try Editor.init(a, .{ .multiline = false });
@@ -1498,7 +1502,7 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
         const x = (code.x - s.horizontal) * c.scale;
         const spec: ui.text.FontSpec = .{ .mono = true, .px = 13 * c.scale };
         const scale_q: i32 = @intFromFloat(@round(c.scale * 16));
-        const theme_flags: u32 = (@as(u32, @intFromBool(p.dark)) << 0) | (@as(u32, @intFromEnum(p.preset)) << 1);
+        const theme_flags: u32 = (@as(u32, @intFromBool(p.dark)) << 0) | (@as(u32, @backingInt(p.preset)) << 1);
         const sel_range = e.selectionRange();
         const has_sel = e.hasSelection();
         const caret_line: ?usize = if (editor_focused) e.offsetToLine(e.caret) else null;
@@ -2008,8 +2012,8 @@ fn diffLine(c: *C, r: Rect, view: *DiffView, row_idx: usize, row: rich.diff.Unif
     if (row.changes.len == 0 or std.mem.indexOfScalar(u8, row.text, '\t') == null) {
         const spec: ui.text.FontSpec = .{ .mono = true, .px = 13 * c.scale };
         const scale_q: i32 = @intFromFloat(@round(c.scale * 16));
-        const theme_flags: u32 = (@as(u32, @intFromBool(p.dark)) << 0) | (@as(u32, @intFromEnum(p.preset)) << 1);
-        const cache_key: u64 = (@as(u64, row_idx) << 2) | @intFromEnum(mode);
+        const theme_flags: u32 = (@as(u32, @intFromBool(p.dark)) << 0) | (@as(u32, @backingInt(p.preset)) << 1);
+        const cache_key: u64 = (@as(u64, row_idx) << 2) | @backingInt(mode);
         const sig_data = extern struct { scale_q: i32, theme: u32 }{ .scale_q = scale_q, .theme = theme_flags };
         const sig = std.hash.Wyhash.hash(0x64696666, std.mem.asBytes(&sig_data));
         const cached = try getCachedDiffLine(c, view, cache_key, sig, row, tokens, spec);

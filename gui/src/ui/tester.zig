@@ -5,7 +5,7 @@ const std = @import("std");
 const core = @import("core");
 const w = @import("widgets.zig");
 const draw = @import("scene.zig");
-pub const FrameStats = draw.vk.FrameStats;
+pub const FrameStats = draw.gpu.FrameStats;
 pub const Tester = struct {
     a: std.mem.Allocator,
     ctx: *w.UiContext,
@@ -19,11 +19,11 @@ pub const Tester = struct {
     // Keep the test clock separate from the renderer's raw GPU statistics.
     frame_ns: u64 = 0,
     clipboard: std.ArrayList(u8) = .empty,
-    pub fn init(a: std.mem.Allocator, width: u32, height: u32, use_vulkan_gpu: bool) !*Tester {
+    pub fn init(a: std.mem.Allocator, width: u32, height: u32, use_gpu: bool) !*Tester {
         if (width == 0 or height == 0) return error.InvalidViewport;
         const t = try a.create(Tester);
         errdefer a.destroy(t);
-        const gpu = if (use_vulkan_gpu) try draw.vk.Renderer.open(null, width, height, 1) else null;
+        const gpu = if (use_gpu) try draw.gpu.Renderer.open(null, width, height, 1) else null;
         errdefer if (gpu) |r| r.close();
         t.* = .{ .a = a, .ctx = try w.UiContext.init(a, gpu), .width = width, .height = height };
         t.ctx.clipboard = .{ .context = t, .read = readClipboard, .write = writeClipboard };
@@ -54,7 +54,7 @@ pub const Tester = struct {
     }
     pub fn frame(t: *Tester) !void {
         const view = t.view orelse return error.MissingView;
-        const timer = draw.vk.FrameTimer.start();
+        const timer = draw.gpu.FrameTimer.start();
         t.mode = try t.ctx.paintFrame(t.width, t.height, t.scale, t.clock.now(), view, false);
         t.frame_ns = 0;
         t.stats = std.mem.zeroes(FrameStats);

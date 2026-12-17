@@ -237,8 +237,22 @@ pub const CornerTransition = struct {
         const upward = r.y + r.h / 2 < anchor.y + anchor.h / 2;
         const right = anchor.x + anchor.w / 2 > r.x + r.w / 2;
         const sc: f32 = if (c.scheduler.reduce_motion) 1 else 0.95 + 0.05 * p;
-        const dy = if (c.scheduler.reduce_motion) 0 else (1 - p) * (if (upward) @as(f32, 6) else -6) * c.scale;
-        c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, sc, sc, (if (right) r.right() else r.x) * c.scale, (if (upward) r.bottom() else r.y) * c.scale, p);
+        const dy_dip: f32 = if (c.scheduler.reduce_motion) 0 else (1 - p) * (if (upward) @as(f32, 6) else -6);
+        const px_dip = if (right) r.right() else r.x;
+        const py_dip = if (upward) r.bottom() else r.y;
+        if (c.layer != c.root and first_item == 0 and first_clip == 0 and
+            c.layer.offset_x == 0 and c.layer.offset_y == 0 and
+            c.layer.scale_x == 1 and c.layer.scale_y == 1 and c.layer.opacity >= 0.9999)
+        {
+            c.layer.offset_y = dy_dip;
+            c.layer.scale_x = sc;
+            c.layer.scale_y = sc;
+            c.layer.pivot_x = px_dip;
+            c.layer.pivot_y = py_dip;
+            c.layer.opacity = p;
+            return;
+        }
+        c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy_dip * c.scale, sc, sc, px_dip * c.scale, py_dip * c.scale, p);
     }
 };
 
@@ -272,13 +286,17 @@ pub fn popover(c: *C, id: u64, anchor: Rect, size: anytype, open: *bool, content
     const overlay_kind: glass.OverlayKind = if (@hasField(@TypeOf(size), "kind")) size.kind else .popover;
     try glass.paintOverlayGlass(c, r, radius, overlay_kind);
     if (@hasField(@TypeOf(size), "shadow_y") and @hasField(@TypeOf(size), "shadow_blur") and !r.isEmpty()) {
-        // The material paints its outer shadow first. Replace that draw with
-        // the caller's elevation, including the enlarged damage bounds.
+        // Glass may take its backdrop sample before drawing the outer shadow.
         var q = c.pixels(r);
         q[1] += size.shadow_y * c.scale;
         try c.scene.shadow(q, radius * c.scale, glass.liquidGlassShadow(c.palette), size.shadow_blur * c.scale / 2, c.pixels(r), false);
         const elevated = c.scene.items.pop().?;
-        c.scene.items.items[first_item] = elevated;
+        for (c.scene.items.items[first_item..]) |*item| {
+            if (item.i.params[0] == 1) {
+                item.* = elevated;
+                break;
+            }
+        }
     }
     try content(c, r);
     if (!open.*) {

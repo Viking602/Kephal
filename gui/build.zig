@@ -53,8 +53,11 @@ pub fn build(b: *std.Build) void {
     const os_tag = target.result.os.tag;
 
     const dep = b.dependency("zui", .{ .target = target, .optimize = hot_opt });
-    const zui = dep.module("zui");
-    const vulkan = zui.import_table.get("vulkan").?;
+    // Only the Vulkan backend needs Vulkan headers and translate-C step.
+    const zui = if (os_tag == .macos or os_tag == .windows)
+        b.createModule(.{ .root_source_file = dep.path("src/root.zig"), .target = target, .optimize = hot_opt })
+    else
+        dep.module("zui");
 
     const unicode = b.createModule(.{
         .root_source_file = b.path("third_party/zui_kit/unicode/unicode.zig"),
@@ -152,9 +155,6 @@ pub fn build(b: *std.Build) void {
             else
                 repo_bin;
             if (ghostty_vt_dir) |dir| path = b.fmt("{s}:{s}", .{ dir, path });
-            for (b.graph.search_prefixes.items) |prefix| {
-                path = b.fmt("{s}:{s}", .{ path, b.pathJoin(&.{ prefix, "opt", "molten-vk", "lib" }) });
-            }
             break :blk path;
         },
         .linux => blk: {
@@ -173,32 +173,31 @@ pub fn build(b: *std.Build) void {
     all.dependOn(verify);
 
     // ── GPU renderer module ─────────────────────────────────────────────────
-    const vk = b.createModule(.{
-        .root_source_file = b.path("src/gpu/vk_renderer.zig"),
+    const gpu_mod = b.createModule(.{
+        .root_source_file = b.path(switch (os_tag) {
+            .macos => "src/gpu/metal_renderer.zig",
+            .windows => "src/gpu/d3d11_renderer.zig",
+            .linux => "src/gpu/vk_renderer.zig",
+            else => @panic("Kephal GUI requires Linux, macOS or Windows"),
+        }),
         .target = target,
         .optimize = hot_opt,
         .link_libc = true,
     });
-    vk.addImport("zui", zui);
-    vk.addImport("vulkan", vulkan);
-    if (dynamic_ft) {
-        vk.addObjectFile(.{ .cwd_relative = import_lib });
-    } else if (os_tag != .windows) {
-        vk.linkSystemLibrary("freetype", .{});
+    gpu_mod.addImport("zui", zui);
+    if (os_tag == .macos) {
+        gpu_mod.linkSystemLibrary("objc", .{});
+        gpu_mod.linkFramework("CoreFoundation", .{});
+        gpu_mod.linkFramework("Foundation", .{});
+        gpu_mod.linkFramework("IOSurface", .{});
+        gpu_mod.linkFramework("Metal", .{});
+        gpu_mod.linkFramework("QuartzCore", .{});
+    } else if (os_tag == .linux) {
+        gpu_mod.addImport("vulkan", zui.import_table.get("vulkan").?);
+        gpu_mod.linkSystemLibrary("freetype", .{});
     }
-    _ = moduleTestStep(b, "test-vk", vk, lib_path, daemon_exe_opt);
-
-    // Native Direct3D 11 + DXGI Present1(DirtyRects) backend on Windows; Vulkan 1.3 on Linux/macOS.
-    const gpu_mod = if (os_tag == .windows) blk: {
-        const d3d11 = b.createModule(.{
-            .root_source_file = b.path("src/gpu/d3d11_renderer.zig"),
-            .target = target,
-            .optimize = hot_opt,
-            .link_libc = true,
-        });
-        d3d11.addImport("zui", zui);
-        break :blk d3d11;
-    } else vk;
+    const gpu_tests = moduleTestStep(b, "test-gpu", gpu_mod, lib_path, daemon_exe_opt);
+    b.step("test-vk", "Compatibility alias for test-gpu").dependOn(&gpu_tests.step);
 
     // ── Core, Rich, App foundation modules ──────────────────────────────────
     const app_mod = b.createModule(.{
@@ -266,11 +265,22 @@ pub fn build(b: *std.Build) void {
             .file = b.path("src/platform/macos.m"),
             .flags = &.{"-fobjc-arc"},
         });
+        // Opt-in: this test opens a real AppKit window and needs a GUI session.
+        const window_test = b.createModule(.{ .target = target, .optimize = view_opt, .link_libc = true });
+        window_test.addCSourceFile(.{
+            .file = b.path("src/platform/macos_window_test.m"),
+            .flags = &.{"-fobjc-arc"},
+        });
         for ([_][]const u8{
             "Cocoa", "QuartzCore", "Metal", "Foundation", "CoreGraphics", "CoreText", "CoreFoundation", "UserNotifications", "IOKit",
         }) |fw| {
             platform.linkFramework(fw, .{});
+            window_test.linkFramework(fw, .{});
         }
+        const window_exe = b.addExecutable(.{ .name = "macos-window-test", .root_module = window_test });
+        const run_window = b.addRunArtifact(window_exe);
+        run_window.stdio = .inherit;
+        b.step("test-macos-window", "Exercise macOS display recovery and window zoom").dependOn(&run_window.step);
     }
 
     // ── UI toolkit module ───────────────────────────────────────────────────
@@ -281,7 +291,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     ui.addImport("platform", platform);
-    ui.addImport("vk", gpu_mod);
+    ui.addImport("gpu", gpu_mod);
     ui.addImport("zui", zui);
     ui.addImport("core", core_mod);
     ui.addImport("rich", rich_mod);
@@ -339,7 +349,6 @@ pub fn build(b: *std.Build) void {
 
     app_mod.addImport("platform", platform);
     app_mod.addImport("zui", zui);
-    app_mod.addImport("vulkan", vulkan);
     app_mod.addImport("ui", ui);
     app_mod.addImport("unicode", unicode);
     app_mod.addImport("kit_selection", kit_selection);
@@ -376,7 +385,7 @@ pub fn build(b: *std.Build) void {
             });
             var imports = app_mod.import_table.iterator();
             while (imports.next()) |entry| view.addImport(entry.key_ptr.*, entry.value_ptr.*);
-            view.addImport("vk", gpu_mod);
+            view.addImport("gpu", gpu_mod);
             view_test.dependOn(&liveTests(b, view, "run live view test", lib_path, daemon_exe_opt).step);
         }
     } else {

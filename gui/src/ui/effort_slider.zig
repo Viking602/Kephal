@@ -73,6 +73,7 @@ pub const EffortControlOptions = struct {
     disabled: bool = false,
     state: ?*EffortSliderState = null,
     title: []const u8 = "Thinking level",
+    mode_label: []const u8 = "Persistent mode",
     description: []const u8 = "",
     descriptions: []const []const u8 = &.{},
     show_desc: bool = true,
@@ -387,14 +388,59 @@ fn slider(c: *C, id: u64, r: Rect, o: EffortSliderOptions, ticks: []const Rect) 
 pub fn effortControlHeight(show_desc: bool) f32 {
     return if (show_desc) 108 else 84;
 }
+
+// Persistent is an opt-in mode, not a detent beyond Ultra. Keep the original
+// track geometry and keyboard range, and restore the last regular stop on exit.
+pub fn modeHeight(levels: []const []const u8) f32 {
+    return if (levels.len > 1 and std.mem.eql(u8, levels[levels.len - 1], "persistent")) 34 else 0;
+}
+
+const Mode = struct {
+    count: usize,
+    index: usize,
+    active: bool = false,
+    toggled: bool = false,
+
+    fn finish(self: Mode, regular: EffortSliderResult) EffortSliderResult {
+        if (self.active) return .{ .index = self.count, .changed = self.toggled };
+        return .{ .index = regular.index, .changed = self.toggled or regular.changed };
+    }
+};
+
+fn modeControl(c: *C, id: u64, area: Rect, o: anytype, fallback: usize) !Mode {
+    if (modeHeight(o.levels) == 0) return .{ .count = o.levels.len, .index = o.current_index };
+    const n = o.levels.len - 1;
+    const s = try stateFor(c, id, o.state);
+    const selected = o.current_index == n;
+    const prior = if (s.initialized and s.index < n) s.index else @min(fallback, n - 1);
+    const p = c.palette;
+    const key = ui.childId(id, 0x70657273);
+    const hit = try c.control(key, area, !o.disabled);
+    const active = selected != hit.clicked;
+    const t = std.math.clamp(try c.springWith(key, 0.2, 0.12, 0.0005, flag(active)), 0, 1);
+    const ink = if (active) p.accent else p.text_muted;
+    try c.box(rect(area.x, area.y, area.w, 1), 0, p.border_subtle);
+    if (hit.hovered) try c.box(area.inset(.symmetric(0, 2)), 7, p.surface_hover);
+    try c.labelWeight(rect(area.x, area.y, 20, area.h), "∞", 18, .medium, ink, true);
+    try c.labelWeight(rect(area.x + 25, area.y, @max(0, area.w - 65), area.h), o.mode_label, 12, .medium, ink, false);
+    const track = rect(area.right() - 33, area.y + area.h / 2 - 9, 32, 18);
+    try c.box(track, 9, mix(alpha(p.text_muted, 0.28), p.accent, t));
+    try c.box(rect(track.x + 2.5 + 14 * t, track.y + 2.5, 13, 13), 6.5, white);
+    if (hit.focused and c.focus_visible) try c.border(area, 7, @splat(0), p.focus, 1);
+    return .{ .count = n, .index = if (selected) prior else o.current_index, .active = active, .toggled = hit.clicked };
+}
+
 fn label(o: EffortControlOptions, i: usize) []const u8 {
     return stepLabel(o.levels, o.labels, i);
 }
 pub fn effortSliderControl(c: *C, id: u64, r: Rect, o: EffortControlOptions) !EffortSliderResult {
     const track = rect(r.x, r.y + 28, r.w, if (o.compact) 26 else 28);
     const row = rect(r.x, track.bottom() + 8, r.w, 20);
-    const ticks = if (o.levels.len >= 2) try naturalTicks(c, row, o.levels, o.labels) else &.{};
-    const result = try slider(c, id, track, .{ .levels = o.levels, .labels = o.labels, .runtime = o.runtime, .current_index = o.current_index, .state = o.state, .disabled = o.disabled, .compact = o.compact }, ticks);
+    const toggle = rect(r.x, row.bottom() + 4, r.w, modeHeight(o.levels));
+    const mode = try modeControl(c, id, toggle, o, 0);
+    const levels = o.levels[0..mode.count];
+    const ticks = if (levels.len >= 2) try naturalTicks(c, row, levels, o.labels) else &.{};
+    const result = mode.finish(try slider(c, id, track, .{ .levels = levels, .labels = o.labels, .runtime = o.runtime, .current_index = mode.index, .state = o.state, .disabled = o.disabled or mode.active, .compact = o.compact }, ticks));
     const i = result.index;
     const level = if (i < o.levels.len) o.levels[i] else "";
     const p = c.palette;
@@ -411,12 +457,12 @@ pub fn effortSliderControl(c: *C, id: u64, r: Rect, o: EffortControlOptions) !Ef
     }
     for (ticks, 0..) |tile, j| {
         const tick = tickId(id, j);
-        if (c.hovered == tick and !o.disabled) try c.box(tile, 5, p.surface_hover);
+        if (c.hovered == tick and !o.disabled and !mode.active) try c.box(tile, 5, p.surface_hover);
         if (c.layout.focused == tick and c.focus_visible) try c.border(tile, 5, @splat(0), p.focus, 1);
         try c.labelWeight(tile.inset(.symmetric(@min(4, tile.w / 2), 2)), label(o, j), 11, numericWeight(480), if (j == i) ink else p.text_subtle, true);
     }
     if (o.show_desc) {
-        const top = row.bottom() + 8;
+        const top = toggle.bottom() + 4;
         try drawEffortDescription(c, rect(r.x, top, r.w, r.bottom() - top), if (i < o.descriptions.len) o.descriptions[i] else o.description);
     }
     return result;
@@ -437,6 +483,7 @@ pub const FlowCapsuleOptions = struct {
     current_index: usize = 0,
     default_index: ?usize = null,
     default_label: []const u8 = "Effort default",
+    mode_label: []const u8 = "Persistent mode",
     compact: bool = false,
     disabled: bool = false,
     state: ?*EffortSliderState = null,
@@ -469,6 +516,21 @@ fn flowPulse(c: *C, state: *EffortSliderState, active: bool) !f32 {
 }
 
 pub fn flowCapsuleSlider(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !EffortSliderResult {
+    const h = modeHeight(opts.levels);
+    if (h == 0) return flowTrack(c, id, r, opts);
+    const mode = try modeControl(c, id, rect(r.x, r.bottom() - h, r.w, h), opts, opts.default_index orelse 0);
+    var regular = opts;
+    regular.levels = opts.levels[0..mode.count];
+    regular.current_index = mode.index;
+    regular.disabled = opts.disabled or mode.active;
+    const first = c.scene.items.items.len;
+    const clip = c.scene.clips.items.len;
+    const result = try flowTrack(c, id, rect(r.x, r.y, r.w, @max(0, r.h - h)), regular);
+    if (mode.active) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, 0.55);
+    return mode.finish(result);
+}
+
+fn flowTrack(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !EffortSliderResult {
     const p = c.palette;
     const spec = @import("rich").ai_logo.agentSpec(opts.runtime, p.dark);
     const agent = theme.hex(spec.accent);
@@ -540,10 +602,9 @@ pub fn flowCapsuleSlider(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !Eff
     if (!opts.disabled and (ultra > 0.3 or dragging))
         try shadow(c, fill, 0, 6, if (ultra > 0.3) alpha(p.ultra_grad[1], 0.30 + 0.10 * pulse) else alpha(accent, 0.22));
     try gradient(c, fill, rad, .{ mix(from, p.ultra_grad[0], ultra), mix(mix(from, to, 0.5), p.ultra_grad[1], ultra), mix(to, p.ultra_grad[2], ultra) }, 0.52, 1, true);
-    {
-        try c.scene.pushClip(c.pixels(fill), rad * c.scale);
-        defer c.scene.popClip() catch unreachable;
-        try c.box(rect(fill.x + 1, fill.y + 0.5, fill.w - 2, 1.2), 0.6, alpha(white, 0.24));
+    const hi_inset = @min(fill.w * 0.5, @max(@as(f32, 1), rad * 0.65));
+    if (fill.w > hi_inset * 2 + 0.5) {
+        try c.box(rect(fill.x + hi_inset, fill.y + 0.5, fill.w - hi_inset * 2, 1.2), 0.6, alpha(white, 0.24));
     }
     for (0..count) |i| {
         const tx = if (count == 1) cx else min_x + span * num(i) / num(count - 1);
@@ -588,13 +649,50 @@ pub fn flowCapsuleSlider(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !Eff
         const tick = tickId(id, i);
         const ink = if (is_ultra) p.accent2 else agent;
         const over = !opts.disabled and c.hovered == tick;
-        if (index == i) {
+        const selected = index == i and !opts.disabled;
+        if (selected) {
             try c.border(tile, chip_h / 2, alpha(ink, 0.11), alpha(ink, 0.28), 1);
         } else if (over) try c.box(tile, chip_h / 2, p.surface_hover);
         if (c.focus_visible and c.layout.focused == tick) try c.border(tile, chip_h / 2, @splat(0), p.focus, 1);
-        try c.labelWeight(tile, stepLabel(opts.levels, opts.labels, i), font, numericWeight(480), if (index == i) ink else if (over) p.text else p.text_muted, true);
+        try c.labelWeight(tile, stepLabel(opts.levels, opts.labels, i), font, numericWeight(480), if (selected) ink else if (over) p.text else p.text_muted, true);
     }
     return .{ .index = index, .changed = index != initial };
+}
+
+test "persistent requires a separate click, restores the previous stop and settles" {
+    const Fixture = struct {
+        index: usize = 1,
+        capsule: bool,
+        fn view(c: *C, _: Rect) !void {
+            const f: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const levels = &.{ "low", "medium", "high", "xhigh", "max", "ultra", "persistent" };
+            const labels = &.{ "低", "中", "高", "极高", "最大", "极致", "持续" };
+            const result = if (f.capsule)
+                try flowCapsuleSlider(c, 42, rect(10, 10, 270, flowCapsuleHeight(false) + modeHeight(levels)), .{ .runtime = "codex", .levels = levels, .labels = labels, .current_index = f.index })
+            else
+                try effortSliderControl(c, 42, rect(10, 10, 270, effortControlHeight(true) + modeHeight(levels)), .{ .runtime = "codex", .levels = levels, .labels = labels, .current_index = f.index });
+            if (result.changed) f.index = result.index;
+        }
+    };
+    for ([_]bool{ false, true }) |capsule| {
+        const t = try @import("tester.zig").Tester.init(std.testing.allocator, 320, 180, false);
+        defer t.deinit();
+        var f = Fixture{ .capsule = capsule };
+        t.setView(Fixture.view, &f);
+        try t.frame();
+        try t.click(275, if (capsule) 25 else 50);
+        try t.advance(16);
+        try std.testing.expectEqual(@as(usize, 5), f.index);
+        const y: f32 = if (capsule) 87 else 115;
+        try t.click(265, y);
+        try t.advance(16);
+        try std.testing.expectEqual(@as(usize, 6), f.index);
+        for (0..75) |_| try t.advance(16);
+        try std.testing.expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+        try t.click(45, y);
+        try t.advance(16);
+        try std.testing.expectEqual(@as(usize, 5), f.index);
+    }
 }
 
 test "stationary hovered and pressed effort controls settle with no pending frames or timers" {

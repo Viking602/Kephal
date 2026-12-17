@@ -1562,8 +1562,7 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
     var cursor_y = inner.y;
     if (in_wait) {
         const side = stream.waitFigureSide(chat_px);
-        const eff = cfg.resolveEffect(if (show_prose) .prose else .code);
-        try stream.paintWaitFigure(c, rect(inner.x, cursor_y, side, side), eff, true, 1.0);
+        try stream.paintWaitFigure(c, rect(inner.x, cursor_y, side, side), true);
         try c.label(rect(inner.x + side + 10, cursor_y, @max(0, inner.w - side - 10), side), s.local("Waiting for first token…", "等待首个字抵达…"), 12, pal.text_subtle, false);
     } else {
         if (show_prose) {
@@ -1626,7 +1625,8 @@ pub fn streamingTextSection(p: *l.Pane) !void {
 
     // 1. Five transition effects as tactile liquid-glass chips (matching Theme picker).
     const active_eff = stream.Effect.parse(sp.effect);
-    var chip_row = p.spacedRow(34, 4);
+    p.pad(14);
+    var chip_row = p.row(34);
     var x = chip_row.x;
     var chips: [stream.Effect.all.len]?w.Rect = @splat(null);
     var inputs: [stream.Effect.all.len]w.Interaction = @splat(.{});
@@ -1635,7 +1635,7 @@ pub fn streamingTextSection(p: *l.Pane) !void {
         const sz = try c.text.measure(lbl, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
         const width = @min(chip_row.w, @ceil(sz.width / c.scale) + 28);
         if (i != 0 and x + width > chip_row.right()) {
-            chip_row = p.spacedRow(34, 4);
+            chip_row = p.row(34);
             x = chip_row.x;
         }
         const chip = rect(x, chip_row.y, width, chip_row.h);
@@ -1672,10 +1672,9 @@ pub fn streamingTextSection(p: *l.Pane) !void {
     }
 
     // Short caption describing the selected transition effect.
-    const desc_row = p.spacedRow(18, 8);
-    if (!desc_row.intersect(p.view).isEmpty()) {
-        try c.label(desc_row, stream.Effect.parse(sp.effect).description(is_zh), 11.5, c.palette.text_muted, false);
-    }
+    try l.wrapNote(p, stream.Effect.parse(sp.effect).description(is_zh), c.palette.text_muted);
+    p.pad(4);
+    try p.cardDivider();
 
     // 2. Unit segmented control: Auto | Letter | Word | Phrase
     const unit_labels = [_]m.Str{
@@ -1712,7 +1711,7 @@ pub fn streamingTextSection(p: *l.Pane) !void {
     // 4. Waiting figure toggle
     const wait_r = try p.flatRow(
         s.local("Waiting figure", "等待图形"),
-        s.local("Show a living figure where the reply begins before the first token arrives.", "在首个字符抵达前，于回复起始位置展示呼吸式等待图形，替代通用旋转图标。"),
+        s.local("Show the Kephal mark where the reply will begin while waiting for the first token.", "等待首个字符时，在回复起始位置显示 Kephal 星环。"),
         44,
         24,
         true,
@@ -1781,4 +1780,37 @@ pub fn streamingTextSection(p: *l.Pane) !void {
 
     // 6. Interactive Live Preview card driven by the exact same StreamPacer & GPU reveal engine!
     try streamPreviewCard(p, sp, streamConfigOf(sp));
+}
+
+test "streaming effect buttons stay inside the card and wrap before the caption" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const s: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            var f = m.Frame{ .s = s, .c = c };
+            var scroll: m.Scroll = .{};
+            var pane = try l.Pane.begin(&f, view, view.w, m.id("stream.test"), &scroll);
+            defer pane.restore();
+            try pane.beginSection();
+            try streamingTextSection(&pane);
+            try pane.finish();
+        }
+    };
+    for ([_]m.Str{ "zh-Hans", "en" }) |language| {
+        const tester = try ui.tester.Tester.init(t.allocator, 360, 600, true);
+        defer tester.deinit();
+        var state = m.SettingsState.init(t.allocator);
+        defer state.deinit();
+        state.prefs.Language = language;
+        tester.setView(Fixture.draw, &state);
+        try tester.frame();
+        var chips: [stream.Effect.all.len]w.Rect = undefined;
+        for (&chips, 0..) |*chip, i| {
+            chip.* = for (tester.ctx.layout.regions.items) |region| {
+                if (region.id == w.childId(m.id("stream.effect"), i)) break region.rect;
+            } else return error.MissingEffectButton;
+            try t.expect(chip.y >= 12 and chip.right() <= 360 - 16);
+        }
+        try t.expect(chips[chips.len - 1].y >= chips[0].bottom() + 8);
+    }
 }

@@ -410,8 +410,8 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
                             .resolved = mi.id,
                             .label = try m.model_name.resolveDisplayName(a, mi.name, mi.id),
                             .aliases = mi.aliases orelse &.{},
-                            .levels = mi.efforts orelse &.{},
-                            .default_effort = mi.default_effort,
+                            .levels = try mi.sharedCodexEfforts(a),
+                            .default_effort = if (m.equal(mi.default_effort, "persistent")) "" else mi.default_effort,
                             .service_tiers = mi.service_tiers orelse &.{},
                             .codex_oauth = true,
                         });
@@ -634,8 +634,8 @@ pub fn resolveRuntimeModelMeta(s: *const m.SettingsState, a: std.mem.Allocator, 
                         .display_name = disp,
                         .provider_id = "codex",
                         .brand_slug = rich.ai_logo.catalogModelBrandSlug("codex", mi.id, disp),
-                        .efforts = mi.efforts orelse &.{},
-                        .default_effort = mi.default_effort,
+                        .efforts = try mi.sharedCodexEfforts(a),
+                        .default_effort = if (m.equal(mi.default_effort, "persistent")) "" else mi.default_effort,
                         .service_tiers = mi.service_tiers orelse &.{},
                         .default_model_name = out.default_model_name,
                     };
@@ -1084,7 +1084,8 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
         }
     }
     const has_effort = ctx.opts.allow_effort and levels.len > 0;
-    const footer_h: f32 = if (has_effort) 58 else 6;
+    const mode_h = ui.effort_slider.modeHeight(levels);
+    const footer_h: f32 = if (has_effort) 58 + mode_h else 6;
     const area = rect(right_x + 6, r.y + 46, @max(0, right_w - 8), @max(0, r.h - 46 - footer_h));
 
     try ps.list.setItemCount(items.items.len);
@@ -1179,9 +1180,13 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
 
     if (has_effort) {
         try c.box(rect(right_x, area.bottom() + 2, right_w, 1), 0, c.palette.border_subtle);
-        const eff_r = rect(right_x + 8, area.bottom() + 6, @max(0, right_w - 16), 48);
+        const eff_r = rect(right_x + 8, area.bottom() + 6, @max(0, right_w - 16), 48 + mode_h);
+        const labels = try c.temp().alloc(Str, levels.len);
+        for (levels, labels) |level, *name| name.* = thinking.label(s, level);
         const eff_res = try ui.effort_slider.flowCapsuleSlider(c, w.childId(ctx.key, m.id("model.effort")), eff_r, .{
             .levels = levels,
+            .labels = labels,
+            .mode_label = s.local("Persistent mode", "持续模式"),
             .current_index = l.selected(levels, ctx.selected.effort),
             .runtime = ctx.selected.provider,
             .compact = true,
@@ -1358,7 +1363,7 @@ test "settings standard model picker follows Codex OAuth sharing, OpenCode Go me
     defer s.deinit();
 
     const codex_models = [_]m.protocol.ModelInfo{
-        .{ .id = "gpt-6.3-astra", .name = "GPT-6.3-Astra", .is_default = true, .efforts = &.{ "low", "medium", "high" } },
+        .{ .id = "gpt-6.3-astra", .name = "GPT-6.3-Astra", .is_default = true, .efforts = &.{ "low", "medium", "high", "persistent" } },
     };
     const oc_free_models = [_]m.protocol.ModelInfo{
         .{ .id = "opencode/big-pickle", .name = "" },
@@ -1416,6 +1421,11 @@ test "settings standard model picker follows Codex OAuth sharing, OpenCode Go me
     // Shared Codex OAuth group
     try t.expectEqualStrings("codex", oc_cat.groups.items[1].provider_id);
     try t.expectEqualStrings("openai-codex/gpt-6.3-astra", oc_cat.groups.items[1].rows.items[0].model);
+    try t.expectEqual(@as(usize, 3), oc_cat.groups.items[1].rows.items[0].levels.len);
+    const native = try resolveRuntimeModelMeta(&s, a, "codex", "gpt-6.3-astra");
+    try t.expectEqualStrings("persistent", native.efforts[3]);
+    const shared = try resolveRuntimeModelMeta(&s, a, "opencode", "openai-codex/gpt-6.3-astra");
+    try t.expectEqual(@as(usize, 3), shared.efforts.len);
 
     // 3. AGY default model picker: strictly isolated (no custom providers, no OpenCode Go, no Codex OAuth).
     const agy_cat = try buildCatalog(&s, a, .{ .scoped_runtime = "agy", .allow_cli_default = true }, .{ .provider = "agy", .model = "" });

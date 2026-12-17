@@ -69,6 +69,7 @@ pub const State = struct {
     drag_raw_w: f32 = 264,
     last_grip_click: f64 = -10,
     expand_in_compact: bool = false,
+    compact: bool = false,
     search_open: bool = false,
     focus_search: bool = false,
     presets_open: bool = false,
@@ -127,12 +128,23 @@ pub const State = struct {
     cli_glide_last_h: f32 = 42,
     cli_glide_tracked: bool = false,
     painted_scroll_y: ?f64 = null,
+    suppress_row_hover: bool = false,
     painted_cli_scroll_y: ?f64 = null,
 
     pub fn showSearch(s: *State) void {
         s.mode = .expanded;
         s.search_open = true;
         s.focus_search = true;
+    }
+
+    fn railVisible(s: *const State) bool {
+        return s.mode == .rail or (s.compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
+    }
+
+    pub fn toggle(s: *State) void {
+        s.mode = if (s.mode == .hidden or s.railVisible()) .expanded else .rail;
+        s.expand_in_compact = s.mode == .expanded;
+        s.rail_flyout_project = null;
     }
 
     pub fn canGoBack(s: *const State) bool {
@@ -331,7 +343,7 @@ fn waitPhase(f: *const b.Frame, run: b.p.Run) WaitPhase {
         if (!b.same(entry.RunID, run.ID)) continue;
         if (entry.EndedAt.len != 0 or !(b.same(entry.Kind, "tool") or b.same(entry.Kind, "subagent"))) continue;
         if (b.same(entry.Status, "human_wait") or b.same(entry.Status, "blocked")) return .tool;
-        const agent_wait = b.subagent_card.isAgentWait(entry.Title);
+        const agent_wait = entry.agentEvent() == .wait;
         if (b.same(entry.Status, "waiting") or entry.Status.len == 0 or b.same(entry.Status, "inProgress") or b.same(entry.Status, "running")) {
             if (agent_wait and b.subagent_card.hasRunningChild(f, run, entries)) return .none;
             return if (agent_wait or b.same(entry.Status, "waiting")) .tool else .none;
@@ -979,7 +991,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             const key = b.keyId(b.id("side.project"), project.ID);
             if (rail) {
                 const v = try c.control(key, tile, true);
-                const hover = tile.contains(c.pointer) and c.layout.focus_trap == null;
+                const hover = !s.suppress_row_hover and tile.contains(c.pointer) and c.layout.focus_trap == null;
                 if (hover or v.clicked) {
                     s.rail_flyout_project = project_key;
                     s.rail_flyout_anchor = tile;
@@ -1139,7 +1151,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
                 if (runtime.len > 0) try c.runtimeBrand(runtime, mark, null) else try c.icon(.message_square, mark, c.palette.icon_muted);
             }
 
-            const row_hover = tile.contains(c.pointer) and c.layout.focus_trap == null;
+            const row_hover = !s.suppress_row_hover and tile.contains(c.pointer) and c.layout.focus_trap == null;
             const duration = if (running) try elapsedLabel(f, run.?) else "";
             const rel_time = if (duration.len == 0 and !waiting) try formatRelativeTime(f, t.LastActiveAt) else "";
             const trail_text = b.fallback(badge, b.fallback(duration, rel_time));
@@ -1634,7 +1646,7 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             const saved_hover = c.hovered;
             if (suppress_hover) c.hovered = null;
             const list_first = c.scene.items.items.len;
-            const regions_before = c.layout.regions.items.len;
+            const regions_before = c.layer.regions.items.len;
             var rows_end: usize = list_first;
             var paint_rect = r;
             {
@@ -1657,7 +1669,8 @@ fn threadList(f: *b.Frame, r: b.R) !void {
                 var row_hovered: u64 = 0;
                 var row_pressed: u64 = 0;
                 var row_focused: u64 = 0;
-                for (c.layout.regions.items[regions_before..]) |reg| {
+                for (c.layer.regions.items[regions_before..]) |region| {
+                    const reg = region.hit;
                     if (reg.id == list_id) continue;
                     if (eff_hovered != null and reg.id == eff_hovered.?) row_hovered = reg.id;
                     if (c.pressed != null and reg.id == c.pressed.?) row_pressed = reg.id;
@@ -1712,13 +1725,17 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         const saved_hover = c.hovered;
         if (suppress_hover) c.hovered = null;
         const list_first = c.scene.items.items.len;
-        const regions_before = c.layout.regions.items.len;
+        const regions_before = c.layer.regions.items.len;
         var rows_end: usize = list_first;
         var paint_rect = r;
         {
             defer if (suppress_hover) {
                 c.hovered = saved_hover;
             };
+            // Direct pointer checks bypass c.hovered. Keep hover actions out
+            // of the moving texture until the row under the cursor settles.
+            s.suppress_row_hover = suppress_hover;
+            defer s.suppress_row_hover = false;
             prepareThreadGlide(f, r);
             try w.virtualListViewWithOptions(c, list_id, r, &s.list, s.rows.items.len, row, .{
                 .out_rows_end = &rows_end,
@@ -1729,15 +1746,11 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         const scrolling = s.list.isActivelyScrolling();
         const pill_y_active = if ((try c.memory(b.id("sidebar.sel.y"))).spring) |sp| sp.active else false;
         const pill_a_active = if ((try c.memory(b.id("sidebar.sel.alpha"))).tween) |tw| tw.active else false;
-        if ((scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and c.scene.moving_column == null and !folding and !s.renaming and s.wait_phases.count() == 0 and !pill_y_active and !pill_a_active) {
-            const eff_hovered: ?u64 = if (suppress_hover) null else c.hovered;
-            var row_hovered: u64 = 0;
-            var row_pressed: u64 = 0;
+        if (suppress_hover and (scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and c.scene.moving_column == null and !folding and !s.renaming and s.wait_phases.count() == 0 and !pill_y_active and !pill_a_active) {
             var row_focused: u64 = 0;
-            for (c.layout.regions.items[regions_before..]) |reg| {
+            for (c.layer.regions.items[regions_before..]) |region| {
+                const reg = region.hit;
                 if (reg.id == list_id) continue;
-                if (eff_hovered != null and reg.id == eff_hovered.?) row_hovered = reg.id;
-                if (c.pressed != null and reg.id == c.pressed.?) row_pressed = reg.id;
                 if (c.layout.focused != null and reg.id == c.layout.focused.?) row_focused = reg.id;
             }
             var kh = std.hash.Wyhash.init(0x73696465);
@@ -1761,8 +1774,6 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             kh.update(std.mem.asBytes(&c.palette.dark));
             kh.update(std.mem.asBytes(&c.palette.preset));
             kh.update(std.mem.asBytes(&c.palette.glass_level));
-            kh.update(std.mem.asBytes(&row_hovered));
-            kh.update(std.mem.asBytes(&row_pressed));
             kh.update(std.mem.asBytes(&row_focused));
             const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
             const scroll_px: i32 = @intFromFloat(@round(s.list.scroll_y * scale_f64));
@@ -1861,7 +1872,7 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
             5 => try f.emit(.toggle_workspace_pane),
             else => {
                 const next = !s.subagent_drawer.open;
-                s.subagent_drawer.open = next;
+                s.subagent_drawer.setOpen(next);
                 try f.emit(.{ .set_subagents_pane = next });
                 c.requestFrame();
             },
@@ -2079,13 +2090,18 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const rail_w: f32 = 48;
     const min_side_w: f32 = 216;
     const default_side_w: f32 = 264;
-    const max_side_w: f32 = @max(min_side_w, @min(@as(f32, 380), r.w - 220));
+    const chat = f.s.surface == .desktop and f.s.mode == .chat;
+    const split = f.s.workspace_open and !f.s.workspace_bottom;
+    const dock_limit = r.w - 10 - (if (split) b.min_split_width else b.min_conversation_width);
+    const compact = if (chat) dock_limit < min_side_w else r.w < 590 or (split and r.w - s.width < 490);
+    const limit = if (!chat) r.w - 220 else if (compact) @min(300, r.w - 100) else dock_limit;
+    const max_side_w: f32 = @max(min_side_w, @min(380, limit));
     const snap_threshold: f32 = 148;
     const expand_drag_min: f32 = 108;
 
-    const compact = r.w < 590 or (f.s.workspace_open and !f.s.workspace_bottom and r.w - s.width < 490);
+    s.compact = compact;
     if (!compact) s.expand_in_compact = false;
-    const was_rail = s.mode == .rail or (compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
+    const was_rail = s.railVisible();
 
     const grip = b.id("side.resize");
     var grip_released = false;
@@ -2202,7 +2218,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
         c.requestFrame();
     }
 
-    const rail = s.mode == .rail or (compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
+    const rail = s.railVisible();
     const expanded_w = @min(@max(min_side_w, s.width), max_side_w);
     const expanded = !rail and s.mode != .hidden;
     const live_drag_w: f32 = if (!s.drag_start_collapsed)
@@ -2212,15 +2228,28 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const target_w: f32 = if (s.mode == .hidden) 0 else if (s.drag_active) live_drag_w else if (rail) rail_w else expanded_w;
     const width_id = b.id("sidebar.w");
     if (s.drag_active or direct_resize or (c.pressed == grip and expanded)) (try c.memory(width_id)).tween = b.core.motion.Tween.init(target_w, target_w, 0, .softEase);
-    const width = @max(0, try c.tween(
+    const width = std.math.clamp(try c.tween(
         width_id,
         target_w,
         if (expanded) 0.260 else 0.175,
         if (expanded) .workspaceOpen else .softEase,
-    ));
+    ), 0, max_side_w);
     if (width < 1) return 0;
     const area = rect(r.x, r.y, width, r.h);
-    try b.ui.glass.paintIslandGlass(c, area, 14, .sidebar);
+    const floating = chat and compact and width > rail_w;
+    if (floating) try c.pushOverlay(null, false);
+    defer if (floating) c.popOverlay();
+    if (floating) {
+        const escape = for (c.events.items) |e| {
+            if (e.input == .key and e.input.key.code == .escape and c.layout.focus_trap == null) break true;
+        } else false;
+        if (try b.paintDrawer(c, b.id("side.scrim"), r, area) or escape) {
+            s.expand_in_compact = false;
+            s.search_open = false;
+            try s.search.setText("");
+            c.requestFrame();
+        }
+    } else try b.ui.glass.paintIslandGlass(c, area, 14, .sidebar);
 
     // Keep the 10px resize splitter interactive in BOTH expanded and collapsed rail modes
     // so dragging right (>= 108px) or clicking/double-clicking always restores the sidebar,
@@ -2363,7 +2392,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
         s.archive_confirm_open = false;
         s.delete_confirm_open = false;
     }
-    return width;
+    return if (floating) rail_w else width;
 }
 
 fn paintShelf(f: *b.Frame, area: b.R) !void {
@@ -2572,13 +2601,40 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
             1 => try f.emit(.toggle_workspace_pane),
             else => {
                 const next = !f.s.subagent_drawer.open;
-                f.s.subagent_drawer.open = next;
+                f.s.subagent_drawer.setOpen(next);
                 try f.emit(.{ .set_subagents_pane = next });
                 c.requestFrame();
             },
         };
     };
     try themeButton(f, rect(util_start_x + @as(f32, if (utility) 34 * 3 else 0), dock_y + 6, 32, 32));
+}
+
+test "sidebar hover actions stay out of scrolling rows and return at rest" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var store = try b.Store.init(a, "sidebar-test");
+    defer store.deinit();
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{
+        .Threads = &.{.{ .ID = "t", .Title = "Thread", .ProjectID = "p" }},
+    } };
+    try c.beginFrame(320, 200, 1, 10);
+    c.pointer = .{ .x = 24, .y = 24 };
+    for ([_]bool{ true, false }) |scrolling| {
+        state.side.suppress_row_hover = scrolling;
+        const first = c.layer.regions.items.len;
+        try paintRowContent(c, &f, .{ .thread = 0 }, rect(0, 0, 300, 42));
+        for ([_][]const u8{ "archive_btn", "more_btn" }) |action| {
+            const id = b.keyId(hash("t"), action);
+            const visible = for (c.layer.regions.items[first..]) |reg| {
+                if (reg.hit.id == id) break true;
+            } else false;
+            try std.testing.expectEqual(!scrolling, visible);
+        }
+    }
 }
 
 test "sidebar activity phases gate wakes and report live duration" {

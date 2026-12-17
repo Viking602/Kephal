@@ -42,6 +42,10 @@ const Result = struct {
         @memcpy(r.output[keep..][0..n], bytes[bytes.len - n ..]);
         r.output_len = keep + n;
     }
+
+    pub fn appendStream(r: *Result, _: usize, bytes: Str) void {
+        r.append(bytes);
+    }
 };
 
 const Job = struct {
@@ -409,7 +413,9 @@ const Watch = struct {
                 if (windows) if (w.group) |group| {
                     if (WinJob.TerminateJobObject(group, 1) != 0) return;
                 };
-                processes.terminateChild(w.id, true);
+                // A POSIX wait can complete while the watchdog wakes up.
+                // Target the installer's process group only, never a recycled PID.
+                if (windows) processes.terminateChild(w.id, true) else processes.killCancelledGroup(w.id);
                 return;
             }
             io.sleep(.fromMilliseconds(50), .awake) catch break;
@@ -418,6 +424,12 @@ const Watch = struct {
 };
 
 fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.Map, cancel: *const std.atomic.Value(bool), result: *Result, timeout_ms: i64) !void {
+    return runStreaming(a, argv, env, cancel, result, timeout_ms);
+}
+
+/// Drain both pipes as the installer writes them. A log sink can retain
+/// partial lines independently for stdout (0) and stderr (1).
+pub fn runStreaming(a: Allocator, argv: []const Str, env: *const std.process.Environ.Map, cancel: *const std.atomic.Value(bool), sink: anytype, timeout_ms: i64) !void {
     if (cancel.load(.acquire)) return error.Canceled;
     const io = @import("../workspace/workspace.zig").sharedProcIo();
     var child = try std.process.spawn(io, .{
@@ -439,6 +451,7 @@ fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.M
     streams.init(a, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer streams.deinit();
     var watch: Watch = .{ .id = child.id.?, .group = group, .cancel = cancel, .timeout_ms = timeout_ms };
+    var term: std.process.Child.Term = undefined;
     {
         const monitor = try std.Thread.spawn(.{}, Watch.run, .{&watch});
         defer {
@@ -449,19 +462,37 @@ fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.M
             for (0..2) |i| {
                 const reader = streams.reader(i);
                 const bytes = reader.buffered();
-                result.append(bytes);
+                if (bytes.len != 0) sink.appendStream(i, bytes);
                 reader.toss(bytes.len);
             }
         } else |err| if (err != error.EndOfStream) return err;
         // Installers may close both output streams before finishing. Keep the
         // watchdog alive until the process exits, without releasing its handle.
         if (windows and WinJob.WaitForSingleObject(watch.id, 0xffffffff) != 0) return error.WaitFailed;
+        if (!windows) term = try child.wait(io);
     }
     if (watch.expired) return error.Timeout;
     if (cancel.load(.acquire)) return error.Canceled;
     try streams.checkAnyError();
-    const term = try child.wait(io);
+    if (windows) term = try child.wait(io);
     if (term != .exited or term.exited != 0) return error.CommandFailed;
+}
+
+test "live installer can be cancelled on first output even after both pipes close" {
+    if (windows) return error.SkipZigTest;
+    const Sink = struct {
+        cancel: std.atomic.Value(bool) = .init(false),
+        pub fn appendStream(s: *@This(), _: usize, bytes: Str) void {
+            if (bytes.len > 0) s.cancel.store(true, .release);
+        }
+    };
+    var sink: Sink = .{};
+    var env = discover.Env.initEmpty(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectError(error.Canceled, runStreaming(std.testing.allocator, &.{
+        "/bin/sh", "-c", "printf downloading; exec 1>&- 2>&-; exec /bin/sleep 5",
+    }, &env.map, &sink.cancel, &sink, 2000));
+    try std.testing.expect(sink.cancel.load(.acquire));
 }
 
 test "installer rejects unrecognized methods and runtimes before starting a process" {

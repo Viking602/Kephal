@@ -4,12 +4,9 @@ UNAME_S := $(shell uname -s)
 
 ifeq ($(UNAME_S),Darwin)
   BREW_PREFIX := $(shell brew --prefix)
-  VULKAN_INC := $(shell brew --prefix vulkan-headers)/include
   ZIG_FLAGS := --search-prefix "$(BREW_PREFIX)"
-  ZIG_ENV := ZUI_VULKAN_INCLUDE="$(VULKAN_INC)"
 else
   ZIG_FLAGS :=
-  ZIG_ENV :=
 endif
 
 .PHONY: build build-release build-daemon build-browser-engine build-installer build-gui dev-macos shared-macos test test-shared test-daemon test-browser-engine test-installer test-gui smoke-gui clean
@@ -101,7 +98,7 @@ test-installer:
 # KEPHAL_GHOSTTY_VT_LIB, else the pinned build that scripts/fetch-ghostty-vt.sh
 # downloads. The app IPC and desktop tests start the daemon that build-daemon
 # stages in bin/.
-GUI_TEST_MODULES := vk core rich app platform workbench settings workspace studio ui desktop
+GUI_TEST_MODULES := gpu core rich app platform workbench settings workspace studio ui desktop
 
 test-gui: build-daemon
 	@set -uo pipefail; \
@@ -109,13 +106,13 @@ test-gui: build-daemon
 	failed=""; \
 	for m in $(GUI_TEST_MODULES); do \
 		echo "==> gui test-$$m"; \
-		(cd gui && $(ZIG_ENV) zig build test-$$m -Ddaemon-exe="$(CURDIR)/bin/kephal" $(ZIG_FLAGS) --test-timeout $(TEST_TIMEOUT)) || failed="$$failed $$m"; \
+		(cd gui && zig build test-$$m -Ddaemon-exe="$(CURDIR)/bin/kephal" $(ZIG_FLAGS) --test-timeout $(TEST_TIMEOUT)) || failed="$$failed $$m"; \
 	done; \
 	if [ -n "$$failed" ]; then echo "GUI test modules failed:$$failed"; exit 1; fi; \
 	echo "GUI test modules passed: $(GUI_TEST_MODULES)"
 
 smoke-gui:
-	cd gui && $(ZIG_ENV) zig build smoke-test $(ZIG_FLAGS)
+	cd gui && zig build smoke-test $(ZIG_FLAGS)
 
 clean:
 	rm -rf bin dist \

@@ -298,6 +298,11 @@ pub const SettingsAction = union(enum) {
     project_remove: Str,
     extension_reload,
     extensions_save_settings: protocol.ExtensionSettings,
+    project_extensions_save: struct {
+        project_id: Str,
+        overrides: ?protocol.ProjectExtensionOverride,
+        legacy: protocol.ExtensionSettings,
+    },
     extension_create_skill: SkillWriteParams,
     extension_read_skill: Str,
     extension_save_skill: SkillWriteParams,
@@ -620,6 +625,7 @@ pub const SettingsState = struct {
     usage_group_page: [8]usize = @splat(0),
     archived_expanded: std.AutoHashMapUnmanaged(u64, void) = .empty,
     computer_logs_scroll: Scroll = .{},
+    computer_log_job: u64 = 0,
     updater_notes_scroll: Scroll = .{},
     release_document: ?@import("rich").markdown.Document = null,
     relay_enabled_override: ?bool = null,
@@ -879,6 +885,7 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = @import("settings_modal.zig");
     _ = model_studio;
     _ = model_picker;
 }

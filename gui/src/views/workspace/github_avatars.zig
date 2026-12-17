@@ -62,7 +62,7 @@ const Entry = struct {
     done: std.atomic.Value(bool) = .init(false),
     bitmap: ?decode.DecodedImage = null,
     photo: ?Photo = null,
-    fn release(e: *Entry, renderer: *ui.vk_renderer.Renderer) void {
+    fn release(e: *Entry, renderer: *ui.gpu.Renderer) void {
         if (e.bitmap) |*img| img.deinit(allocator);
         if (e.photo) |p| renderer.resources.drop(p.texture) catch {};
         e.* = .{};
@@ -90,8 +90,8 @@ pub const Cache = struct {
     group: Io.Group = .init,
     entries: [128]Entry = @splat(.{}),
     upload_version: u64 = 0,
-    renderer: *ui.vk_renderer.Renderer,
-    pub fn create(a: std.mem.Allocator, r: *ui.vk_renderer.Renderer) !*Cache {
+    renderer: *ui.gpu.Renderer,
+    pub fn create(a: std.mem.Allocator, r: *ui.gpu.Renderer) !*Cache {
         const self = try a.create(Cache);
         self.* = .{ .threads = Io.Threaded.init(allocator, .{ .concurrent_limit = .limited(16) }), .renderer = r };
         return self;

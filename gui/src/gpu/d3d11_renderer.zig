@@ -1,8 +1,7 @@
 //! 100% pure-Zig native Direct3D 11 + DXGI `Present1(DirtyRects)` rendering backend for Windows.
-//! Implements the exact public ABI of `vk_renderer.zig` so `scene.zig`, `ui`, `workbench`,
-//! `workspace`, `settings`, `studio`, and `desktop` run natively on D3D11 with zero Vulkan overhead.
 const std = @import("std");
 pub const FrameTimer = @import("frame_timer.zig");
+pub const tracks_drawables = false;
 const builtin = @import("builtin");
 const zui = @import("zui");
 const d3d = @import("d3d11_com.zig");
@@ -10,8 +9,25 @@ const ComObj = d3d.ComObj;
 
 const alloc = std.heap.c_allocator;
 
-pub const UploadRect = extern struct { x: u32, y: u32, w: u32, h: u32 };
-pub const theme_wave_shader = @embedFile("shaders/theme_wave.spv");
+const draw = @import("draw_types.zig");
+pub const UploadRect = draw.UploadRect;
+pub const Scissor = draw.Scissor;
+pub const FilterPass = draw.FilterPass;
+pub const Backdrop = draw.Backdrop;
+pub const DrawBatch = draw.DrawBatch;
+pub const DrawList = draw.DrawList;
+pub const FrameStats = draw.FrameStats;
+pub const SampleRegion = draw.SampleRegion;
+pub const backdropSig = draw.backdropSig;
+pub const slice = draw.slice;
+pub const retained_sample = draw.retained_sample;
+pub const uniform_sample = draw.uniform_sample;
+pub const partial_sample = draw.partial_sample;
+pub const fast_ui_batch = draw.fast_ui_batch;
+pub const fast_grad_batch = draw.fast_grad_batch;
+pub const fast_shadow_batch = draw.fast_shadow_batch;
+pub const Instance = draw.Instance;
+pub const theme_wave_shader = @embedFile("shaders/dxbc/theme_wave.dxbc");
 
 pub fn translatedClass(classes: u32) u32 {
     return classes | 1;
@@ -19,100 +35,9 @@ pub fn translatedClass(classes: u32) u32 {
 
 pub const BlendMode = enum { over, hole, none };
 
-pub const Instance = extern struct {
-    rect: [4]f32,
-    radii: [4]f32,
-    inner: [4]f32,
-    color: [4]f32,
-    color2: [4]f32,
-    border: [4]f32,
-    grad: [4]f32,
-    uv: [4]f32,
-    clip: [4]f32,
-    clip_radii: [4]f32,
-    params: [4]f32,
-    transform0: [4]f32,
-    transform1: [4]f32,
-    transform2: [4]f32,
-};
-
-pub const VkScissor = extern struct {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-
-    pub fn full(w: u32, h: u32) VkScissor {
-        return .{ .left = 0, .top = 0, .right = @intCast(w), .bottom = @intCast(h) };
-    }
-    pub fn intersect(a: VkScissor, b: VkScissor) VkScissor {
-        const l = @max(a.left, b.left);
-        const t = @max(a.top, b.top);
-        const r = @min(a.right, b.right);
-        const bo = @min(a.bottom, b.bottom);
-        return if (r <= l or bo <= t) .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } else .{ .left = l, .top = t, .right = r, .bottom = bo };
-    }
-    pub fn empty(a: VkScissor) bool {
-        return a.right <= a.left or a.bottom <= a.top;
-    }
-    pub fn pixels(a: VkScissor) i64 {
-        if (a.empty()) return 0;
-        return @as(i64, a.right - a.left) * @as(i64, a.bottom - a.top);
-    }
-    pub fn mergeWaste(a: VkScissor, b: VkScissor, both: VkScissor) i64 {
-        const overlap = a.intersect(b).pixels();
-        return both.pixels() - (a.pixels() + b.pixels() - overlap);
-    }
-    pub fn enclosing(boxes: []const VkScissor, limit: VkScissor) VkScissor {
-        var r = VkScissor{ .left = limit.right, .top = limit.bottom, .right = limit.left, .bottom = limit.top };
-        for (boxes) |b| {
-            const c = b.intersect(limit);
-            if (c.empty()) continue;
-            r = .{ .left = @min(r.left, c.left), .top = @min(r.top, c.top), .right = @max(r.right, c.right), .bottom = @max(r.bottom, c.bottom) };
-        }
-        return if (r.empty()) .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } else r;
-    }
-    pub fn outside(a: VkScissor, hit: VkScissor) [4]VkScissor {
-        return .{
-            .{ .left = a.left, .top = a.top, .right = a.right, .bottom = hit.top },
-            .{ .left = a.left, .top = hit.bottom, .right = a.right, .bottom = a.bottom },
-            .{ .left = a.left, .top = hit.top, .right = hit.left, .bottom = hit.bottom },
-            .{ .left = hit.right, .top = hit.top, .right = a.right, .bottom = hit.bottom },
-        };
-    }
-    fn large(a: VkScissor) bool {
-        return a.pixels() >= 20_000;
-    }
-    fn d3dRect(a: VkScissor) d3d.RECT {
-        return .{ .left = a.left, .top = a.top, .right = a.right, .bottom = a.bottom };
-    }
-};
-
-pub const VkPass = extern struct { origin: [2]i32, limit: [2]i32, shift: [2]i32, dir: [2]i32, down: i32, radius: i32, sigma: f32, mode: i32 };
-pub const VkBackdrop = extern struct { down: VkPass, blur_h: VkPass, blur_v: VkPass, width: u32, height: u32, has_blur: u32 };
-pub fn backdropSig(bk: *const VkBackdrop) u64 {
-    const key = struct {
-        width: u32,
-        height: u32,
-        has_blur: u32,
-        origin: [2]i32,
-        limit: [2]i32,
-        down: i32,
-        radius: i32,
-        sigma_bits: u32,
-    }{
-        .width = bk.width,
-        .height = bk.height,
-        .has_blur = bk.has_blur,
-        .origin = bk.down.origin,
-        .limit = bk.down.limit,
-        .down = bk.down.down,
-        .radius = bk.blur_h.radius,
-        .sigma_bits = @bitCast(bk.blur_h.sigma),
-    };
-    return std.hash.Wyhash.hash(0xb4c4d209, std.mem.asBytes(&key));
+fn d3dRect(a: Scissor) d3d.RECT {
+    return .{ .left = a.left, .top = a.top, .right = a.right, .bottom = a.bottom };
 }
-
 const FusedBlurPush = extern struct {
     origin: [2]i32,
     src_limit: [2]i32,
@@ -124,89 +49,6 @@ const FusedBlurPush = extern struct {
     sigma: f32,
     _pad: u32 = 0,
 };
-
-pub const SampleRegion = struct {
-    input: VkScissor,
-    down: VkScissor,
-    horiz: VkScissor,
-    output: VkScissor,
-
-    pub fn compute(bk: *const VkBackdrop, changed: ?VkScissor) SampleRegion {
-        const full = VkScissor.full(bk.width, bk.height);
-        const src = VkScissor{ .left = bk.down.origin[0], .top = bk.down.origin[1], .right = bk.down.limit[0] + 1, .bottom = bk.down.limit[1] + 1 };
-        const whole = SampleRegion{ .input = src, .down = full, .horiz = full, .output = full };
-        const box = (changed orelse return whole).intersect(src);
-        const d = bk.down.down;
-        if (box.empty() or d <= 0) return whole;
-        const radius = bk.blur_h.radius + 1;
-        const output = full.intersect(.{
-            .left = @divFloor(box.left - src.left, d) - radius - 1,
-            .top = @divFloor(box.top - src.top, d) - radius - 1,
-            .right = @divFloor(box.right - src.left + d - 1, d) + radius + 1,
-            .bottom = @divFloor(box.bottom - src.top + d - 1, d) + radius + 1,
-        });
-        const horiz = full.intersect(.{ .left = output.left, .top = output.top - radius, .right = output.right, .bottom = output.bottom + radius });
-        const down = full.intersect(.{ .left = horiz.left - radius, .top = horiz.top, .right = horiz.right + radius, .bottom = horiz.bottom });
-        const input = src.intersect(.{ .left = src.left + (down.left - 1) * d, .top = src.top + (down.top - 1) * d, .right = src.left + (down.right + 1) * d, .bottom = src.top + (down.bottom + 1) * d });
-        return .{ .input = input, .down = down, .horiz = horiz, .output = output };
-    }
-};
-
-pub const VkBatch = extern struct {
-    start: u32,
-    count: u32,
-    scissor: VkScissor,
-    bounds: VkScissor,
-    image: u64,
-    chroma: u64,
-    clip_mask: u64,
-    effect_id: u64,
-    backdrop_index: u32,
-    classes: u32,
-    flags: u32,
-    uniform_offset: u32,
-    uniform_len: u32,
-    shader_textures: [4]u64,
-};
-
-pub const VkDrawList = extern struct {
-    width: u32,
-    height: u32,
-    clear_rgba: [4]f32,
-    mask_atlas: u64,
-    color_atlas: u64,
-    instances: ?[*]const u8,
-    instance_count: u32,
-    stops: ?[*]const f32,
-    stop_float_count: u32,
-    batches: ?[*]const VkBatch,
-    batch_count: u32,
-    backdrops: ?[*]const VkBackdrop,
-    backdrop_count: u32,
-    uniform_data: ?[*]const u8,
-    uniform_data_len: u32,
-};
-
-pub const FrameStats = extern struct {
-    gpu_ns: u64,
-    draw_calls: u32,
-    instances: u32,
-    blur_passes: u32,
-    mode: u32,
-    adapter_name: [128]u8,
-};
-
-pub fn slice(comptime T: type, ptr: ?[*]const T, n: usize) ![]const T {
-    if (n == 0) return &.{};
-    return (ptr orelse return error.NullSlice)[0..n];
-}
-
-pub const retained_sample: u32 = 16;
-pub const uniform_sample: u32 = 32;
-pub const partial_sample: u32 = 64;
-pub const fast_ui_batch: u32 = 128;
-pub const fast_grad_batch: u32 = 256;
-pub const fast_shadow_batch: u32 = 512;
 
 const formats = [_]u32{
     d3d.DXGI_FORMAT_R8_UNORM,
@@ -668,7 +510,7 @@ pub const Shaders = struct {
         return p;
     }
 
-    fn fragment(s: *Shaders, b: *const VkBatch) !*ComObj {
+    fn fragment(s: *Shaders, b: *const DrawBatch) !*ComObj {
         // Only specialize known untransformed classes with standard corners.
         // Mixed UI batches may contain any combination of fills, borders and glyphs.
         if (b.flags & 1 == 0) {
@@ -773,11 +615,11 @@ pub const Renderer = struct {
     cb: ?*anyopaque = null,
     stats: FrameStats,
     current: FrameStats,
-    damage: std.ArrayList(VkScissor) = .empty,
-    fragments: std.ArrayList(VkScissor) = .empty,
-    copy_regions: std.ArrayList(VkScissor) = .empty,
+    damage: std.ArrayList(Scissor) = .empty,
+    fragments: std.ArrayList(Scissor) = .empty,
+    copy_regions: std.ArrayList(Scissor) = .empty,
     samples: std.ArrayList(Sample) = .empty,
-    pending_surface: [8]VkScissor = @splat(.{ .left = 0, .top = 0, .right = 0, .bottom = 0 }),
+    pending_surface: [8]Scissor = @splat(.{ .left = 0, .top = 0, .right = 0, .bottom = 0 }),
     pending_count: usize = 0,
     valid_surface: bool = false,
     valid_backdrop: bool = false,
@@ -1093,15 +935,15 @@ pub const Renderer = struct {
         d3d.psSetSRVs(r.ctx, 0, &nulls);
     }
 
-    fn canUseFusedBlur(bk: *const VkBackdrop) bool {
+    fn canUseFusedBlur(bk: *const Backdrop) bool {
         return bk.has_blur != 0 and bk.blur_h.radius > 0 and bk.blur_h.radius <= 16 and bk.blur_h.radius == bk.blur_v.radius;
     }
 
-    fn canUseFusedDirect(bk: *const VkBackdrop) bool {
+    fn canUseFusedDirect(bk: *const Backdrop) bool {
         return bk.down.down <= 2 and bk.blur_h.radius <= 8 and canUseFusedBlur(bk);
     }
 
-    fn runCompute(r: *Renderer, cs: *ComObj, from: *Image, to: *Image, push: *const FusedBlurPush, out_area: VkScissor) !void {
+    fn runCompute(r: *Renderer, cs: *ComObj, from: *Image, to: *Image, push: *const FusedBlurPush, out_area: Scissor) !void {
         if (out_area.empty()) return;
         d3d.omSetRenderTargets(r.ctx, &.{});
         r.unbindPixelSRVs();
@@ -1118,13 +960,13 @@ pub const Renderer = struct {
         r.current.blur_passes += 1;
     }
 
-    fn runPass(r: *Renderer, from: *Image, to: *Image, area: VkScissor, p: *const VkPass, ps: *ComObj) !void {
+    fn runPass(r: *Renderer, from: *Image, to: *Image, area: Scissor, p: *const FilterPass, ps: *ComObj) !void {
         if (area.empty()) return;
         r.unbindPixelSRVs();
         d3d.omSetRenderTargets(r.ctx, &.{to.rtv});
         d3d.rsSetState(r.ctx, r.shaders.rasterizer);
         d3d.rsSetViewports(r.ctx, &.{.{ .TopLeftX = 0, .TopLeftY = 0, .Width = @floatFromInt(to.width), .Height = @floatFromInt(to.height) }});
-        d3d.rsSetScissorRects(r.ctx, &.{area.d3dRect()});
+        d3d.rsSetScissorRects(r.ctx, &.{d3dRect(area)});
         d3d.omSetBlendState(r.ctx, r.shaders.blend_none);
         d3d.iaSetTopology(r.ctx, d3d.D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         d3d.vsSetShader(r.ctx, r.shaders.pass_vs);
@@ -1138,7 +980,7 @@ pub const Renderer = struct {
         r.current.blur_passes += 1;
     }
 
-    fn readBackdropRegion(r: *Renderer, from: *Image, to: *Image, down_cache: ?*Image, bk: *const VkBackdrop, reg: SampleRegion) !void {
+    fn readBackdropRegion(r: *Renderer, from: *Image, to: *Image, down_cache: ?*Image, bk: *const Backdrop, reg: SampleRegion) !void {
         if (reg.output.empty()) return;
         const bind = d3d.D3D11_BIND_SHADER_RESOURCE | d3d.D3D11_BIND_RENDER_TARGET | d3d.D3D11_BIND_UNORDERED_ACCESS;
         const tmp = if (down_cache) |dc| blk: {
@@ -1180,7 +1022,7 @@ pub const Renderer = struct {
             r.resources.blur_tmp_frame = r.resources.frame;
             try r.resources.fitPair(&r.resources.blur_tmp, bk.width, bk.height);
             try r.runPass(from, tmp, reg.down, &bk.down, try r.shaders.pixel(.down));
-            try r.runPass(tmp, &r.resources.blur_tmp[1], reg.horiz, &bk.blur_h, try r.shaders.pixel(.blur));
+            try r.runPass(tmp, &r.resources.blur_tmp[1], reg.horizontal, &bk.blur_h, try r.shaders.pixel(.blur));
             try r.runPass(&r.resources.blur_tmp[1], to, reg.output, &bk.blur_v, try r.shaders.pixel(.blur));
         }
     }
@@ -1190,7 +1032,7 @@ pub const Renderer = struct {
         return r.resources.uploadImage(old, width, height, format, rect, bytes, stride);
     }
 
-    pub fn blurImage(r: *Renderer, input: u64, bk: *const VkBackdrop) !u64 {
+    pub fn blurImage(r: *Renderer, input: u64, bk: *const Backdrop) !u64 {
         if (r.cb == null or bk.width == 0 or bk.height == 0) return error.InvalidBlur;
         const handle = try r.resources.blurOutput(bk.width, bk.height);
         if (input == handle) return error.FeedbackLoop;
@@ -1200,7 +1042,7 @@ pub const Renderer = struct {
         return handle;
     }
 
-    fn copyBoxes(r: *Renderer, from: *Image, to: *Image, boxes: []const VkScissor) !void {
+    fn copyBoxes(r: *Renderer, from: *Image, to: *Image, boxes: []const Scissor) !void {
         if (boxes.len == 0) return;
         r.copy_regions.clearRetainingCapacity();
         try r.copy_regions.appendSlice(alloc, boxes);
@@ -1226,14 +1068,14 @@ pub const Renderer = struct {
         return r.shaders.blend_over;
     }
 
-    fn retainedSample(r: *Renderer, b: *const VkBatch) ?*Sample {
+    fn retainedSample(r: *Renderer, b: *const DrawBatch) ?*Sample {
         if (b.flags & retained_sample == 0 or b.shader_textures[0] >= r.samples.items.len) return null;
         return &r.samples.items[b.shader_textures[0]];
     }
 
-    fn sampleRegion(bk: *const VkBackdrop, b: *const VkBatch) SampleRegion {
+    fn sampleRegion(bk: *const Backdrop, b: *const DrawBatch) SampleRegion {
         if (b.flags & partial_sample == 0) return SampleRegion.compute(bk, null);
-        const changed = VkScissor{
+        const changed = Scissor{
             .left = @bitCast(@as(u32, @truncate(b.shader_textures[2]))),
             .top = @bitCast(@as(u32, @truncate(b.shader_textures[2] >> 32))),
             .right = @bitCast(@as(u32, @truncate(b.shader_textures[3]))),
@@ -1242,16 +1084,16 @@ pub const Renderer = struct {
         return SampleRegion.compute(bk, changed);
     }
 
-    fn drawBuilt(r: *Renderer, im: *Image, list: *const VkDrawList, areas: []const VkScissor, clear_whole: bool, clear_areas: bool, foreground: bool) !void {
+    fn drawBuilt(r: *Renderer, im: *Image, list: *const DrawList, areas: []const Scissor, clear_whole: bool, clear_areas: bool, foreground: bool) !void {
         if (im.width != list.width or im.height != list.height) return error.ExtentMismatch;
-        const full = VkScissor.full(list.width, list.height);
-        const render_area = if (clear_whole) full else VkScissor.enclosing(areas, full);
+        const full = Scissor.full(list.width, list.height);
+        const render_area = if (clear_whole) full else Scissor.enclosing(areas, full);
         if (render_area.empty()) return;
 
         const instances = try slice(u8, list.instances, @as(usize, list.instance_count) * @sizeOf(Instance));
         const stops = try slice(f32, list.stops, list.stop_float_count);
-        const batches = try slice(VkBatch, list.batches, list.batch_count);
-        const backdrops = try slice(VkBackdrop, list.backdrops, list.backdrop_count);
+        const batches = try slice(DrawBatch, list.batches, list.batch_count);
+        const backdrops = try slice(Backdrop, list.backdrops, list.backdrop_count);
         const uniforms = try slice(u8, list.uniform_data, list.uniform_data_len);
 
         const inst_srv = try r.inst_buf.upload(r.dev, r.ctx, instances);
@@ -1281,7 +1123,7 @@ pub const Renderer = struct {
                 for (areas) |a| {
                     const c = a.intersect(full);
                     if (c.empty()) continue;
-                    d3d.rsSetScissorRects(r.ctx, &.{c.d3dRect()});
+                    d3d.rsSetScissorRects(r.ctx, &.{d3dRect(c)});
                     d3d.draw(r.ctx, 4, 0);
                 }
                 r.unbindPixelSRVs();
@@ -1309,14 +1151,14 @@ pub const Renderer = struct {
                 for (areas) |a| {
                     const c = a.intersect(full);
                     if (c.empty()) continue;
-                    d3d.rsSetScissorRects(r.ctx, &.{c.d3dRect()});
+                    d3d.rsSetScissorRects(r.ctx, &.{d3dRect(c)});
                     d3d.draw(r.ctx, 4, 0);
                 }
             }
         }
 
         const bindTarget = struct {
-            fn call(self: *Renderer, target: *Image, l: *const VkDrawList, i_srv: *ComObj, s_srv: *ComObj, m_img: *Image, c_img: *Image, bk_srv: ?*ComObj) !void {
+            fn call(self: *Renderer, target: *Image, l: *const DrawList, i_srv: *ComObj, s_srv: *ComObj, m_img: *Image, c_img: *Image, bk_srv: ?*ComObj) !void {
                 d3d.omSetRenderTargets(self.ctx, &.{target.rtv});
                 d3d.rsSetState(self.ctx, self.shaders.rasterizer);
                 d3d.rsSetViewports(self.ctx, &.{.{ .TopLeftX = 0, .TopLeftY = 0, .Width = @floatFromInt(target.width), .Height = @floatFromInt(target.height) }});
@@ -1417,7 +1259,7 @@ pub const Renderer = struct {
             if (!partial) {
                 const hit = b.scissor.intersect(full);
                 if (!hit.empty()) {
-                    d3d.rsSetScissorRects(r.ctx, &.{hit.d3dRect()});
+                    d3d.rsSetScissorRects(r.ctx, &.{d3dRect(hit)});
                     d3d.drawInstanced(r.ctx, 4, b.count, 0, 0);
                     r.current.draw_calls += 1;
                     r.current.instances += b.count;
@@ -1426,7 +1268,7 @@ pub const Renderer = struct {
                 for (areas) |a| {
                     const hit = b.scissor.intersect(a);
                     if (hit.empty()) continue;
-                    d3d.rsSetScissorRects(r.ctx, &.{hit.d3dRect()});
+                    d3d.rsSetScissorRects(r.ctx, &.{d3dRect(hit)});
                     d3d.drawInstanced(r.ctx, 4, b.count, 0, 0);
                     r.current.draw_calls += 1;
                     r.current.instances += b.count;
@@ -1436,20 +1278,20 @@ pub const Renderer = struct {
         r.unbindPixelSRVs();
     }
 
-    pub fn drawCanvas(r: *Renderer, id: u64, list: *const VkDrawList) !u64 {
+    pub fn drawCanvas(r: *Renderer, id: u64, list: *const DrawList) !u64 {
         if (r.cb == null or list.width == 0 or list.height == 0) return error.InvalidCanvas;
         const handle = try r.resources.canvas(id, list.width, list.height);
         const im = try r.resources.resolve(handle);
-        try r.drawBuilt(im, list, &.{VkScissor.full(im.width, im.height)}, true, false, false);
+        try r.drawBuilt(im, list, &.{Scissor.full(im.width, im.height)}, true, false, false);
         const entry = r.resources.textures.getPtr(handle).?;
         entry.revision +%= 1;
         entry.clip_key = null;
         return handle;
     }
 
-    pub fn drawMaskCanvas(r: *Renderer, id: u64, list: *const VkDrawList) !u64 {
+    pub fn drawMaskCanvas(r: *Renderer, id: u64, list: *const DrawList) !u64 {
         if (r.cb == null or list.width == 0 or list.height == 0) return error.InvalidCanvas;
-        const batches = try slice(VkBatch, list.batches, list.batch_count);
+        const batches = try slice(DrawBatch, list.batches, list.batch_count);
         if (batches.len != 1 or batches[0].effect_id != 0 or batches[0].classes != 2) return r.drawCanvas(id, list);
         const handle = try r.resources.maskCanvas(id, list.width, list.height);
         const entry = r.resources.textures.getPtr(handle).?;
@@ -1457,12 +1299,12 @@ pub const Renderer = struct {
         const instances = try slice(u8, list.instances, @as(usize, list.instance_count) * @sizeOf(Instance));
         const inst_srv = try r.inst_buf.upload(r.dev, r.ctx, instances);
         const b = &batches[0];
-        const full = VkScissor.full(im.width, im.height);
+        const full = Scissor.full(im.width, im.height);
         d3d.clearRTV(r.ctx, im.rtv.?, .{ 0, 0, 0, 0 });
         d3d.omSetRenderTargets(r.ctx, &.{im.rtv});
         d3d.rsSetState(r.ctx, r.shaders.rasterizer);
         d3d.rsSetViewports(r.ctx, &.{.{ .TopLeftX = 0, .TopLeftY = 0, .Width = @floatFromInt(im.width), .Height = @floatFromInt(im.height) }});
-        d3d.rsSetScissorRects(r.ctx, &.{full.d3dRect()});
+        d3d.rsSetScissorRects(r.ctx, &.{d3dRect(full)});
         d3d.omSetBlendState(r.ctx, r.shaders.blend_over);
         d3d.iaSetTopology(r.ctx, d3d.D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         d3d.vsSetShader(r.ctx, r.shaders.vs);
@@ -1487,8 +1329,8 @@ pub const Renderer = struct {
         width: u32,
         height: u32,
         dy_px: i32,
-        list: ?*const VkDrawList,
-        strip_areas: []const VkScissor,
+        list: ?*const DrawList,
+        strip_areas: []const Scissor,
         full_seed: bool,
     ) !ScrollLayerRef {
         if (r.cb == null or width == 0 or height == 0) return error.InvalidCanvas;
@@ -1505,7 +1347,7 @@ pub const Renderer = struct {
         if (full_seed or dy_px == 0 or shift >= height or r.resources.scroll_handles[r.resources.scroll_idx] == 0) {
             const handle = try r.resources.scrollSlot(r.resources.scroll_idx, width, height);
             const im = try r.resources.resolve(handle);
-            try r.drawBuilt(im, list orelse return error.MissingList, &.{VkScissor.full(im.width, im.height)}, true, false, false);
+            try r.drawBuilt(im, list orelse return error.MissingList, &.{Scissor.full(im.width, im.height)}, true, false, false);
             const entry = r.resources.textures.getPtr(handle).?;
             entry.revision +%= 1;
             return .{ .handle = handle, .revision = entry.revision };
@@ -1516,7 +1358,7 @@ pub const Renderer = struct {
         const prev_im = try r.resources.resolve(prev_handle);
         const cur_im = try r.resources.resolve(cur_handle);
         if (prev_im.width != width or prev_im.height != height) {
-            try r.drawBuilt(cur_im, list orelse return error.MissingList, &.{VkScissor.full(cur_im.width, cur_im.height)}, true, false, false);
+            try r.drawBuilt(cur_im, list orelse return error.MissingList, &.{Scissor.full(cur_im.width, cur_im.height)}, true, false, false);
             const entry = r.resources.textures.getPtr(cur_handle).?;
             entry.revision +%= 1;
             return .{ .handle = cur_handle, .revision = entry.revision };
@@ -1542,8 +1384,8 @@ pub const Renderer = struct {
         r: *Renderer,
         width: u32,
         height: u32,
-        list: ?*const VkDrawList,
-        strip_areas: []const VkScissor,
+        list: ?*const DrawList,
+        strip_areas: []const Scissor,
         full_seed: bool,
     ) !ScrollLayerRef {
         if (r.cb == null or width == 0 or height == 0) return error.InvalidCanvas;
@@ -1560,7 +1402,7 @@ pub const Renderer = struct {
         const handle = try r.resources.scrollSlot(0, width, height);
         const im = try r.resources.resolve(handle);
         if (full_seed) {
-            try r.drawBuilt(im, list orelse return error.MissingList, &.{VkScissor.full(im.width, im.height)}, true, false, false);
+            try r.drawBuilt(im, list orelse return error.MissingList, &.{Scissor.full(im.width, im.height)}, true, false, false);
         } else if (strip_areas.len > 0) {
             try r.drawBuilt(im, list orelse return error.MissingList, strip_areas, false, true, false);
         }
@@ -1569,7 +1411,7 @@ pub const Renderer = struct {
         return .{ .handle = handle, .revision = entry.revision };
     }
 
-    fn dirty(r: *Renderer, boxes: []const VkScissor, full: VkScissor) ![]const VkScissor {
+    fn dirty(r: *Renderer, boxes: []const Scissor, full: Scissor) ![]const Scissor {
         r.damage.clearRetainingCapacity();
         for (boxes) |box| {
             const clipped = box.intersect(full);
@@ -1592,32 +1434,32 @@ pub const Renderer = struct {
         return r.damage.items;
     }
 
-    pub fn repairBackdrop(r: *Renderer, prefix: *const VkDrawList, boxes: []const VkScissor) !void {
+    pub fn repairBackdrop(r: *Renderer, prefix: *const DrawList, boxes: []const Scissor) !void {
         if (r.cb == null) return error.NoFrame;
-        const areas = try r.dirty(boxes, VkScissor.full(prefix.width, prefix.height));
+        const areas = try r.dirty(boxes, Scissor.full(prefix.width, prefix.height));
         try r.drawBuilt(&r.resources.backdrop_image, prefix, areas, false, true, false);
     }
 
-    pub fn submitFrame(r: *Renderer, mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool) !void {
+    pub fn submitFrame(r: *Renderer, mode: u32, prefix: ?*const DrawList, suffix: ?*const DrawList, boxes: []const Scissor, present: bool) !void {
         return r.submit(mode, mode, prefix, suffix, boxes, present);
     }
 
-    pub fn submitPartial(r: *Renderer, reported_mode: u32, scene: *const VkDrawList, boxes: []const VkScissor, present: bool) !void {
+    pub fn submitPartial(r: *Renderer, reported_mode: u32, scene: *const DrawList, boxes: []const Scissor, present: bool) !void {
         return r.submit(1, reported_mode, scene, null, boxes, present);
     }
 
-    pub fn submitPartialDirect(r: *Renderer, reported_mode: u32, scene: *const VkDrawList, boxes: []const VkScissor, present: bool, _: bool) !void {
+    pub fn submitPartialDirect(r: *Renderer, reported_mode: u32, scene: *const DrawList, boxes: []const Scissor, present: bool, _: bool) !void {
         return r.submit(1, reported_mode, scene, null, boxes, present);
     }
 
-    pub fn submitFrozen(r: *Renderer, reported_mode: u32, suffix: *const VkDrawList, areas: []const VkScissor, entirely_valid: bool, present: bool, _: bool) !void {
+    pub fn submitFrozen(r: *Renderer, reported_mode: u32, suffix: *const DrawList, areas: []const Scissor, entirely_valid: bool, present: bool, _: bool) !void {
         if (r.cb == null) return error.NoFrame;
         r.valid_backdrop = true;
         try r.submit(3, reported_mode, null, suffix, areas, present);
         r.valid_backdrop = entirely_valid;
     }
 
-    fn presentDxgi(r: *Renderer, sc: *ComObj, areas: []const VkScissor) !void {
+    fn presentDxgi(r: *Renderer, sc: *ComObj, areas: []const Scissor) !void {
         const backbuf = try d3d.swapchainGetBuffer(sc, 0, &d3d.IID_ID3D11Texture2D);
         defer d3d.release(backbuf);
         const surf = r.resources.surfaceImage();
@@ -1632,13 +1474,13 @@ pub const Renderer = struct {
         var full = r.first_present or r.present_whole or areas.len == 0 or areas.len > clamped.len;
         if (!full) {
             for (areas) |a| {
-                const c = a.intersect(VkScissor.full(w, h));
+                const c = a.intersect(Scissor.full(w, h));
                 if (c.empty()) continue;
                 if (c.left == 0 and c.top == 0 and c.right == @as(i32, @intCast(w)) and c.bottom == @as(i32, @intCast(h))) {
                     full = true;
                     break;
                 }
-                clamped[count] = c.d3dRect();
+                clamped[count] = d3dRect(c);
                 count += 1;
             }
             if (count == 0) full = true;
@@ -1689,15 +1531,15 @@ pub const Renderer = struct {
         r.present_whole = false;
     }
 
-    fn submit(r: *Renderer, mode: u32, reported_mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool) !void {
+    fn submit(r: *Renderer, mode: u32, reported_mode: u32, prefix: ?*const DrawList, suffix: ?*const DrawList, boxes: []const Scissor, present: bool) !void {
         r.present_deferred = false;
         if (r.cb == null) return error.NoFrame;
         errdefer if (r.cb != null) r.abandon();
         if (present and r.swapchain == null) return error.NoWindow;
         const w = r.target_storage.width;
         const h = r.target_storage.height;
-        const full = [1]VkScissor{VkScissor.full(w, h)};
-        const areas: []const VkScissor = if (mode == 1 or mode == 3) try r.dirty(boxes, full[0]) else &full;
+        const full = [1]Scissor{Scissor.full(w, h)};
+        const areas: []const Scissor = if (mode == 1 or mode == 3) try r.dirty(boxes, full[0]) else &full;
         const surface_image = r.resources.surfaceImage();
         const backdrop_image = &r.resources.backdrop_image;
 

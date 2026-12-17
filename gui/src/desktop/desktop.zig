@@ -153,7 +153,7 @@ pub const Desktop = struct {
     new_orchestrator: ?app.protocol.OrchestratorConfig = null,
     last_app_icon_key: ?u32 = null,
     last_notify_icon_key: ?u32 = null,
-    pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.vk.Renderer) !Desktop {
+    pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.gpu.Renderer) !Desktop {
         var prefs = if (config.persist)
             (app.prefs.load(a, io, config.dir) catch try app.protocol.parse(app.prefs.Prefs, a, "{}"))
         else
@@ -765,7 +765,7 @@ pub const Desktop = struct {
         return a.dupe(u8, fallback);
     }
 
-    fn resolvedNewThreadTarget(d: *Desktop) struct { runtime: Str, model: Str, provider: Str, effort: Str } {
+    fn resolvedNewThreadTarget(d: *Desktop, project: Str) data.ThreadTarget {
         if (d.work.compose.has_resolved) {
             return .{
                 .runtime = d.work.compose.resolvedRuntime(),
@@ -774,17 +774,16 @@ pub const Desktop = struct {
                 .effort = d.work.compose.resolvedEffort(),
             };
         }
-        const pref = d.prefs.value;
-        return .{
-            .runtime = app.protocol.canonicalRuntimeId(pref.LastRuntime),
-            .model = pref.LastModel,
-            .provider = pref.LastProvider,
-            .effort = pref.LastEffort,
-        };
+        return data.newThreadDefaults(d, project);
     }
 
-    fn syncNewThreadPrefs(d: *Desktop, target: anytype) !void {
+    fn syncNewThreadPrefs(d: *Desktop, project: Str, target: data.ThreadTarget) !void {
         if (!d.work.compose.has_resolved) return;
+        // An inherited choice is local to this project. Explicit picker actions
+        // already update the user's last selection.
+        if (d.store.snapshot) |snap| for (snap.value.Projects orelse &.{}) |pr| {
+            if (wb.same(pr.ID, project) and (pr.DefaultRuntime.len > 0 or pr.DefaultModel.len > 0 or pr.DefaultEffort.len > 0)) return;
+        };
         const pref = &d.prefs.value;
         if (!wb.same(pref.LastRuntime, target.runtime) or
             !wb.same(pref.LastModel, target.model) or
@@ -800,8 +799,8 @@ pub const Desktop = struct {
     }
 
     pub fn createThread(d: *Desktop, project: Str) !void {
-        const target = d.resolvedNewThreadTarget();
-        try d.syncNewThreadPrefs(target);
+        const target = d.resolvedNewThreadTarget(project);
+        try d.syncNewThreadPrefs(project, target);
         try d.rpc("thread.create", app.protocol.CreateParams{
             .ProjectID = project,
             .Runtime = target.runtime,
@@ -829,8 +828,8 @@ pub const Desktop = struct {
         }
         const title = try deriveSessionTitleAlloc(d.a, text, title_fallback);
         defer d.a.free(title);
-        const target = d.resolvedNewThreadTarget();
-        try d.syncNewThreadPrefs(target);
+        const target = d.resolvedNewThreadTarget(project);
+        try d.syncNewThreadPrefs(project, target);
         try d.rpc("thread.create", app.protocol.CreateParams{
             .ProjectID = project,
             .Title = title,
@@ -1338,11 +1337,7 @@ pub const Desktop = struct {
             switch (key.code) {
                 'K' => try d.modal.showPalette(),
                 0xbc => try d.settingsTab(.appearance),
-                'B' => {
-                    d.work.side.mode = if (d.work.side.mode == .expanded) .rail else .expanded;
-                    d.work.side.expand_in_compact = d.work.side.mode == .expanded;
-                    d.work.side.rail_flyout_project = null;
-                },
+                'B' => d.work.side.toggle(),
                 // Terminal mode has no drawer and no workspace pane.
                 'J' => if (!pty_keys) try d.toggleDrawer(),
                 0xdc => if (!pty_keys) try d.togglePane(),
@@ -1668,6 +1663,7 @@ pub const Desktop = struct {
         data.refreshBranchesIfNeeded(d) catch |err| d.notice(@errorName(err));
         data.syncFileWatcher(d);
         data.project(d);
+        data.pollComputerInstall(d) catch |err| d.noticeError(err);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {
             d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));
             d.refresh_change_summary = false;
@@ -1685,8 +1681,8 @@ pub const Desktop = struct {
         d.work.wallpaper_visible = d.wallpaper != 0 or std.mem.startsWith(u8, d.prefs.value.Wallpaper, "preset:");
         d.work.settings_open = d.modal.open;
         d.work.palette_open = d.modal.palette.open;
-        d.work.subagent_drawer.open = d.subagentPanelOpen();
-        const sa_stats = wb.subagentStats(&d.store);
+        d.work.subagent_drawer.setOpen(d.subagentPanelOpen());
+        const sa_stats = d.work.subagent_drawer.stats(&d.store);
         d.pane.subagent_count = sa_stats.count;
         d.pane.subagent_running = sa_stats.running;
         d.pane.paint_subagents = paintSubagentsInWorkspace;
@@ -1718,8 +1714,11 @@ pub const Desktop = struct {
         if (!d.work.drawer_rect.isEmpty()) try d.paintSurface(d.work.drawer_rect, d.work.stage_rect, .git_log);
         const old_tab = d.pane.tab;
         if (!d.work.workspace_rect.isEmpty()) {
+            if (d.work.workspace_overlay and try wb.paintDrawer(c, wb.id("workspace.scrim"), d.work.stage_rect, d.work.workspace_rect)) {
+                if (d.work.workspace_open) try d.togglePane();
+            }
             try d.paintSurface(d.work.workspace_rect.inset(.all(1)), d.work.workspace_rect, .workspace);
-            try d.splitter();
+            if (!d.work.workspace_overlay) try d.splitter();
         }
         const workspace_navigation = old_tab != d.pane.tab;
         const modal_jobs = try settings.paintSettingsModal(c, c.viewport, &d.modal);

@@ -59,6 +59,7 @@ pub const Shaders = struct {
     blur_pipe: vk.VkPipeline = null,
     blit_pipe: vk.VkPipeline = null,
     scroll_copy_pipe: vk.VkPipeline = null,
+    scroll_pipe: [3]vk.VkPipeline = @splat(null),
     down_comp_pipe: vk.VkPipeline = null,
     blur_fused_pipe: vk.VkPipeline = null,
     mask_pipe: [2]vk.VkPipeline = @splat(null),
@@ -263,6 +264,18 @@ pub const Shaders = struct {
         return effect.fast;
     }
 
+    pub fn getScroll(s: *Shaders, mode: enum { over, copy, compose }) !vk.VkPipeline {
+        const slot = &s.scroll_pipe[@backingInt(mode)];
+        if (slot.*) |p| return p;
+        const vs = try s.module(embedded("scroll.vert"));
+        defer s.device.d.vkDestroyShaderModule(s.device.handle, vs, null);
+        const fs = try s.module(embedded("scroll.frag"));
+        defer s.device.d.vkDestroyShaderModule(s.device.handle, fs, null);
+        const spec = [8]u32{ @intFromBool(mode == .compose), 0, 0, 0, 0, 0, 0, 0 };
+        slot.* = try s.pipeline(vs, fs, s.main_layout, if (mode == .over) .over else .none, &spec);
+        return slot.*;
+    }
+
     pub fn getFastUi(s: *Shaders, mode: BlendMode) !vk.VkPipeline {
         const idx: usize = @backingInt(mode);
         if (s.fast_ui_pipe[idx]) |p| return p;
@@ -419,9 +432,9 @@ pub const Shaders = struct {
         }
         s.effect_modules.deinit(alloc);
         for ([_]vk.VkPipeline{
-            s.down_pipe,         s.blur_pipe,         s.blit_pipe,         s.scroll_copy_pipe, s.down_comp_pipe,   s.blur_fused_pipe,
-            s.mask_pipe[0],      s.mask_pipe[1],      s.fast_ui_pipe[0],   s.fast_ui_pipe[1],  s.fast_ui_pipe[2],
-            s.fast_grad_pipe[0], s.fast_grad_pipe[1], s.fast_grad_pipe[2], s.fast_shadow_pipe,
+            s.down_pipe,         s.blur_pipe,         s.blit_pipe,        s.scroll_copy_pipe, s.down_comp_pipe,  s.blur_fused_pipe,
+            s.mask_pipe[0],      s.mask_pipe[1],      s.fast_ui_pipe[0],  s.fast_ui_pipe[1],  s.fast_ui_pipe[2], s.fast_grad_pipe[0],
+            s.fast_grad_pipe[1], s.fast_grad_pipe[2], s.fast_shadow_pipe, s.scroll_pipe[0],   s.scroll_pipe[1],  s.scroll_pipe[2],
         }) |p| {
             if (p != null) d.d.vkDestroyPipeline(d.handle, p, null);
         }

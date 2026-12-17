@@ -77,25 +77,8 @@ fn boundedLine(line: []const u8) []const u8 {
     return line[0..end];
 }
 
-// Runtimes differ in case, underscore and hyphen spelling (filePath/File_Path).
-pub fn nameIs(s: []const u8, expected: []const u8) bool {
-    if (std.mem.startsWith(u8, s, "_") != std.mem.startsWith(u8, expected, "_")) return false;
-    var i: usize = 0;
-    var j: usize = 0;
-    while (true) {
-        while (i < s.len and (s[i] == '_' or s[i] == '-')) i += 1;
-        while (j < expected.len and (expected[j] == '_' or expected[j] == '-')) j += 1;
-        if (i == s.len or j == expected.len) return i == s.len and j == expected.len;
-        if (std.ascii.toLower(s[i]) != std.ascii.toLower(expected[j])) return false;
-        i += 1;
-        j += 1;
-    }
-}
-
-pub fn oneOf(s: []const u8, names: []const []const u8) bool {
-    for (names) |name| if (nameIs(s, name)) return true;
-    return false;
-}
+pub const nameIs = b.p.agent_events.nameIs;
+pub const oneOf = b.p.agent_events.oneOf;
 
 pub fn field(v: V, names: []const []const u8) V {
     if (v != .object) return .null;
@@ -491,7 +474,7 @@ fn categoryFor(e: b.p.Entry, raw_tool: []const u8, title: []const u8, doc: Paylo
     if (oneOf(title, &.{ "bash", "shell", "execute", "terminal", "powershell", "pwsh", "exec_command", "run_command", "shell_command", "execute_command", "commandExecution" })) return .shell;
     if (nameIs(e.Kind, "plan") or oneOf(title, &.{ "update_steps", "update_plan", "todo_write", "write_todos" })) return .plan;
     if (oneOf(e.Kind, &.{ "reasoning", "thinking" })) return .reasoning;
-    if (nameIs(e.Kind, "subagent") or b.contains(title, "subagent") or b.contains(title, "collab:") or oneOf(title, &.{ "agent", "task", "delegate_task", "spawn_agent", "wait_agent", "send_input", "close_agent", "taskoutput", "list_agents" })) return .subagent;
+    if (e.isSubagentEntry()) return .subagent;
     if (isToolScope(title, "browser") or isToolScope(raw_tool, "browser")) return .browser;
     if (isToolScope(title, "computer") or isToolScope(raw_tool, "computer") or b.contains(string(doc.root, &.{ "server", "serverName" }), "computer") or b.contains(title, "cua") or isToolScope(raw_tool, "cua")) return .computer;
     if (b.contains(title, "web") or oneOf(title, &.{ "fetch", "fetch_url", "open_url", "read_url_content" })) return .web;
@@ -781,9 +764,8 @@ fn bareCommand(title: []const u8) bool {
     if (std.fs.path.isAbsoluteWindows(word) and std.ascii.endsWithIgnoreCase(word, ".exe")) return true;
     const exe = executableName(word);
     return shellOperation(exe) != .shell or oneOf(exe, &.{
-        "powershell",      "pwsh",        "cmd",      "bash",        "sh",         "zsh",          "fish",     "git",     "zig", "python", "python3", "node", "npm", "tar",
-        "umask",           "set",         "export",   "cd",          "uv",
-        "get-ciminstance", "get-process", "get-item", "get-command", "write-host", "write-output", "add-type", "foreach",
+        "powershell", "pwsh", "cmd",    "bash", "sh", "zsh",             "fish",        "git",      "zig",         "python",     "python3",      "node",     "npm",     "tar",
+        "umask",      "set",  "export", "cd",   "uv", "get-ciminstance", "get-process", "get-item", "get-command", "write-host", "write-output", "add-type", "foreach",
     });
 }
 
@@ -1076,17 +1058,12 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
     // ACP encodes a read as "File <path>". Codex uses "File changes" for edits.
     const acp_file_title = sep == null and !isFileChange(title) and !isFileChange(e.Kind) and std.ascii.startsWithIgnoreCase(title, "File ") and trim(title["File ".len..]).len > 0;
     const raw_tool = if (acp_file_title) "read" else if (sep) |s| title[0..s] else b.fallback(title, e.Kind);
-    var tool = raw_tool;
-    if (std.mem.lastIndexOf(u8, tool, " / ")) |i| tool = tool[i + 3 ..];
-    if (std.mem.lastIndexOf(u8, tool, ".")) |i| {
-        if (std.mem.indexOfAny(u8, tool[0..i], " \t\r\n/\\") == null) tool = tool[i + 1 ..];
-    }
-    if (std.mem.lastIndexOf(u8, tool, "__")) |i| tool = tool[i + 2 ..];
+    var tool = b.p.agent_events.leaf(raw_tool);
     const inner = string(doc.root, &.{ "toolName", "tool", "name" });
-    if (oneOf(tool, &.{ "call_mcp_tool", "call_tool", "tool", "" })) {
+    if (b.p.agent_events.isWrapper(tool)) {
         const event_type = string(doc.root, &.{"type"});
         if (inner.len > 0) {
-            tool = inner;
+            tool = b.p.agent_events.leaf(inner);
         } else if (isFileChange(event_type) or nameIs(event_type, "commandExecution")) {
             tool = event_type;
         } else if (std.mem.startsWith(u8, trim(text), "*** Begin Patch")) {

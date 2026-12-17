@@ -2,7 +2,7 @@ const std = @import("std");
 const ft = @import("freetype");
 const builtin = @import("builtin");
 const scene = @import("scene.zig");
-const R = scene.vk.Renderer;
+const R = scene.gpu.Renderer;
 const A = std.mem.Allocator;
 const num = scene.number;
 const catalog = @import("font_catalog.zig");
@@ -30,12 +30,12 @@ const Atlas = struct {
     y: u32 = 1,
     shelf: u32 = 0,
     strip_x: u32 = 1,
-    dirty_rects: [4]scene.vk.UploadRect = undefined,
+    dirty_rects: [4]scene.gpu.UploadRect = undefined,
     dirty_count: u8 = 0,
     handle: u64 = 0,
     identity: ?u64 = null,
     replace: bool = false,
-    fn addDirty(at: *Atlas, box: scene.vk.UploadRect) void {
+    fn addDirty(at: *Atlas, box: scene.gpu.UploadRect) void {
         if (at.replace) {
             at.dirty_rects[0] = .{ .x = 0, .y = 0, .w = at.width, .h = at.height };
             at.dirty_count = 1;

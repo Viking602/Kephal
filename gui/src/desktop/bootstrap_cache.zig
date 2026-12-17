@@ -85,16 +85,17 @@ pub const Cache = struct {
                 pos += part.len;
             }
         }
-        const tmp_path = std.fs.path.join(a, &.{ dir, "ui-bootstrap-cache.bin.tmp" }) catch return;
-        defer a.free(tmp_path);
         const dst_path = std.fs.path.join(a, &.{ dir, "ui-bootstrap-cache.bin" }) catch return;
         defer a.free(dst_path);
-        std.Io.Dir.cwd().createDirPath(io, dir) catch return;
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = buf }) catch return;
-        std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), dst_path, io) catch {
-            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-            return;
-        };
+        // The bootstrap snapshot includes runtime environment and provider settings.
+        var tmp = std.Io.Dir.cwd().createFileAtomic(io, dst_path, .{
+            .make_path = true,
+            .replace = true,
+            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+        }) catch return;
+        defer tmp.deinit(io);
+        tmp.file.writeStreamingAll(io, buf) catch return;
+        tmp.replace(io) catch return;
         self.dirty = false;
     }
 };

@@ -180,7 +180,7 @@ fn startupSyncMain(d: *Daemon) void {
     _ = syncLocalMagpie(d, false);
 }
 
-/// Merges the detection result into settings and saves them through settings.save.
+/// Keep the merge and the targeted provider update under the same actor lock.
 fn syncMagpieSettings(d: *Daemon, ar: Allocator, st: magpie.Status) bool {
     if (!st.running or st.models.len == 0) return false;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -189,9 +189,9 @@ fn syncMagpieSettings(d: *Daemon, ar: Allocator, st: magpie.Status) bool {
     var root = std.json.parseFromSliceLeaky(std.json.Value, ar, d.settings_json, .{}) catch return false;
     if (root != .object) return false;
     const inner: *std.json.ObjectMap = if (root.object.getPtr("settings")) |v| (if (v.* == .object) &v.object else &root.object) else &root.object;
-    if (!(magpie_sync.apply(ar, inner, st) catch false)) return false;
-    const next = std.json.Stringify.valueAlloc(ar, std.json.Value{ .object = inner.* }, .{}) catch return false;
-    const res = d.handleCoreLocked("settings.save", "", next, false) catch return false;
+    const changed = (magpie_sync.applyProvider(ar, inner, st) catch return false) orelse return false;
+    const next = std.json.Stringify.valueAlloc(ar, changed, .{}) catch return false;
+    const res = d.handleCoreLocked("providers.save", "", next, false) catch return false;
     res.deinit(d.allocator);
     return true;
 }

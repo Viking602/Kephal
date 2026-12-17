@@ -358,7 +358,7 @@ fn connect(a: Allocator, opts: Options, detail: *[]u8) !Client {
 
 /// Go mapEffortValue.
 fn mapEffort(raw: []const u8) []const u8 {
-    const e = preview.normalizeEffort(raw);
+    const e = @import("effort.zig").forRuntime("dim", preview.normalizeEffort(raw));
     if (std.mem.eql(u8, e, "ultra")) return "max";
     return e;
 }

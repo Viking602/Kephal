@@ -10,7 +10,7 @@ pub const stream_text = @import("stream_text.zig");
 pub const effort_slider = @import("effort_slider.zig");
 pub const widgets = @import("widgets.zig");
 pub const tester = @import("tester.zig");
-pub const vk_renderer = @import("vk");
+pub const gpu = @import("gpu");
 
 test {
     _ = platform;

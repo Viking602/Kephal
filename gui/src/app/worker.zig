@@ -15,6 +15,7 @@ pub const Completion = struct {
     params_json: []const u8 = "",
     timeout_ms: u32 = 0,
     streaming: bool = false,
+    selection_read: bool = false,
     /// Periodic recovery signal. A successful ping here requests a snapshot
     /// while event polling is degraded; a failed ping requests a launcher probe.
     recovery_poll: bool = false,
@@ -57,7 +58,41 @@ const Queue = struct {
         q.len -= 1;
         return node;
     }
+
+    // Only AppStore's selection reads can supersede a queued request. Leave
+    // intervening writes in order and append the new read after them.
+    fn removeSelectionRead(q: *Queue, method: []const u8) ?*Completion {
+        var prev: ?*Completion = null;
+        var it = q.head;
+        while (it) |node| : (it = node.next) {
+            if (node.selection_read and std.mem.eql(u8, node.method, method)) {
+                if (prev) |pnode| pnode.next = node.next else q.head = node.next;
+                if (q.tail == node) q.tail = prev;
+                node.next = null;
+                q.len -= 1;
+                return node;
+            }
+            prev = node;
+        }
+        return null;
+    }
 };
+
+test "superseding a selection read preserves writes and unrelated reads" {
+    var q = Queue{};
+    var send = Completion{ .allocator = std.testing.allocator, .method = "run.send" };
+    var other = Completion{ .allocator = std.testing.allocator, .method = "snapshot" };
+    var snap = Completion{ .allocator = std.testing.allocator, .method = "snapshot", .selection_read = true };
+    var edit = Completion{ .allocator = std.testing.allocator, .method = "run.edit_queued" };
+    var markers = Completion{ .allocator = std.testing.allocator, .method = "thread.markers", .selection_read = true };
+    for ([_]*Completion{ &other, &send, &snap, &edit, &markers }) |node| q.push(node);
+    try std.testing.expect(q.removeSelectionRead("snapshot") == &snap and snap.next == null);
+    try std.testing.expect(q.removeSelectionRead("thread.markers") == &markers and q.tail == &edit);
+    q.push(&snap);
+    try std.testing.expect(q.pop() == &other and q.pop() == &send and q.pop() == &edit);
+    try std.testing.expect(q.removeSelectionRead("snapshot") == &snap);
+    try std.testing.expect(q.head == null and q.tail == null and q.len == 0);
+}
 
 fn isTerminalInputMethod(method: []const u8) bool {
     return std.mem.eql(u8, method, "cli.pty.input") or
@@ -79,6 +114,7 @@ fn isFastQueryMethod(method: []const u8) bool {
         "providers.oauth.status",
         "runtime.auth.status",
         "runtime.install.status",
+        "computer.install.status",
         "extensions.get",
         "board.list",
         "dag.studio.get",
@@ -273,15 +309,19 @@ pub const AsyncWorker = struct {
     }
 
     pub fn submit(self: *AsyncWorker, method: []const u8, command_id: []const u8, params_json: []const u8, timeout_ms: u32) !u64 {
-        return self.enqueue(method, command_id, params_json, timeout_ms, false);
+        return self.enqueue(method, command_id, params_json, timeout_ms, .normal);
     }
     pub fn subscribe(self: *AsyncWorker, method: []const u8, params: []const u8) !u64 {
-        return self.enqueue(method, "", params, 5000, true);
+        return self.enqueue(method, "", params, 5000, .stream);
     }
-    fn enqueue(self: *AsyncWorker, method: []const u8, command_id: []const u8, params_json: []const u8, timeout_ms: u32, streaming: bool) !u64 {
+    pub fn submitSelection(self: *AsyncWorker, read: enum { snapshot, @"thread.markers" }, params: []const u8) !u64 {
+        return self.enqueue(@tagName(read), "", params, if (read == .snapshot) 10000 else 5000, .selection);
+    }
+    fn enqueue(self: *AsyncWorker, method: []const u8, command_id: []const u8, params_json: []const u8, timeout_ms: u32, mode: enum { normal, stream, selection }) !u64 {
+        const streaming = mode == .stream;
         const a = self.allocator;
         const node = try a.create(Completion);
-        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming };
+        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection };
         errdefer node.deinit();
         node.method = try a.dupe(u8, method);
         node.command_id = try a.dupe(u8, command_id);
@@ -292,7 +332,11 @@ pub const AsyncWorker = struct {
         if (self.stopping.isSet()) return error.Stopped;
         node.ticket = self.next_ticket;
         self.next_ticket += 1;
-        if (self.input_thread != null and !streaming and isTerminalInputMethod(method)) {
+        if (mode == .selection) {
+            const lane = if (self.query_thread != null and isFastQueryMethod(method)) &self.query_pending else &self.pending;
+            if (lane.removeSelectionRead(method)) |old| old.deinit();
+            lane.push(node);
+        } else if (self.input_thread != null and !streaming and isTerminalInputMethod(method)) {
             self.input_pending.push(node);
         } else if (self.query_thread != null and !streaming and isFastQuery(method, params_json)) {
             self.query_pending.push(node);

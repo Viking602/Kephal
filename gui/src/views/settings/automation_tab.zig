@@ -56,6 +56,56 @@ fn platformPermsTitle(s: *const m.SettingsState, platform: m.Str) m.Str {
     return s.local("macOS permissions", "macOS 系统权限");
 }
 
+// Only show a percentage when curl actually reports a total. Redirects
+// and chunked transfers can produce indeterminate progress bars instead.
+fn downloadPercent(job: pcol.ComputerInstallJob) ?m.Str {
+    const logs = job.logs orelse return null;
+    if (logs.len == 0) return null;
+    const field = std.mem.trimEnd(u8, std.mem.trimStart(u8, logs[logs.len - 1], "# \t"), " \t");
+    if (field.len < 2 or field.len > 7 or field[field.len - 1] != '%') return null;
+    const number = field[0 .. field.len - 1];
+    for (number) |ch| if (ch != '.' and !std.ascii.isDigit(ch)) return null;
+    const value = std.fmt.parseFloat(f32, number) catch return null;
+    return if (value <= 100) field else null;
+}
+
+fn driverLog(p: *Pane, job: pcol.ComputerInstallJob) !void {
+    const logs = job.logs orelse return;
+    if (logs.len == 0) return;
+    const c = p.f.c;
+    const s = p.f.s;
+    const text = try std.mem.join(c.temp(), "\n", logs);
+    const line_h = 18;
+    var layout = try c.text.layoutLines(c.temp(), text, .{ .px = 11.5 * c.scale, .mono = true }, @max(1, p.body.w - 32) * c.scale, .word, false);
+    defer layout.deinit();
+    layout.line_height = line_h * c.scale;
+    const content_h = l.num(layout.lines.items.len) * line_h;
+    // Keep the controls below a running job still as new output arrives.
+    const view_h = if (m.equal(job.status, "running")) 6 * line_h else @min(content_h, 6 * line_h);
+    const box = p.spacedRow(view_h + 20, 12);
+    if (box.intersect(p.view).isEmpty()) return;
+    try c.border(box, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
+    const inner = box.inset(.symmetric(6, 10));
+    const scroll = &s.computer_logs_scroll;
+    const key = id(job.id);
+    const at_tail = s.computer_log_job != key or scroll.offset + inner.h + 1 >= scroll.height;
+    s.computer_log_job = key;
+    scroll.height = content_h;
+    if (at_tail or content_h <= inner.h) scroll.offset = @max(0, content_h - inner.h);
+    if (content_h <= inner.h) {
+        try layout.emitGlyphs(c.scene, (box.x + 14) * c.scale, inner.y * c.scale, c.palette.text_muted);
+        return;
+    }
+    var pane = try Pane.begin(p.f, inner, inner.w, id("cua.log.pane"), scroll);
+    defer pane.restore();
+    const first = @min(layout.lines.items.len, @as(usize, @intFromFloat(@max(0, @floor((inner.y - pane.start) / line_h)))));
+    var visible = layout;
+    visible.lines.items = layout.lines.items[first..@min(layout.lines.items.len, first + 7)];
+    try visible.emitGlyphs(c.scene, pane.body.x * c.scale, (pane.start + l.num(first) * line_h) * c.scale, c.palette.text_muted);
+    pane.y = pane.start + content_h - 8; // Pane.finish adds an 8-point footer.
+    try pane.finish();
+}
+
 pub fn paint(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
@@ -66,7 +116,9 @@ pub fn paint(p: *Pane) !void {
     const upd = comp.update;
     const job = comp.install;
     const installing = m.equal(job.status, "running");
-    const logs = job.logs orelse &.{};
+    const cancelling = installing and job.cancel_requested;
+    const updating = m.equal(job.action, "update");
+    const has_logs = if (job.logs) |logs| logs.len > 0 else false;
 
     const path_key = id("cua.driver_path");
     const path_ed = try s.editor(path_key, comp.config.driver_path, false);
@@ -75,7 +127,11 @@ pub fn paint(p: *Pane) !void {
     try p.section(s.local("Computer automation", "桌面自动化"));
 
     // Row 1: Master toggle + soft status pill
-    const status_lbl = if (installing)
+    const status_lbl = if (cancelling)
+        s.local("Cancelling…", "正在取消…")
+    else if (installing and updating)
+        s.local("Updating…", "更新中…")
+    else if (installing)
         s.local("Installing…", "安装中…")
     else if (!drv.installed)
         s.local("Not installed", "未安装")
@@ -110,14 +166,30 @@ pub fn paint(p: *Pane) !void {
     }
 
     // Row 2: Desktop automation driver status & primary accent CTA + Check updates
-    const ver_str = if (installing)
-        s.local("Installing or updating desktop driver…", "正在安装或更新桌面控制驱动…")
+    const progress = if (installing) downloadPercent(job) else null;
+    const ver_str = if (cancelling)
+        s.local("Stopping the installer…", "正在停止安装程序…")
+    else if (installing and job.activating)
+        s.local("Verifying the installed driver…", "正在验证已安装的驱动…")
+    else if (progress) |percent|
+        if (job.target_version.len > 0)
+            try f.fmt("{s} v{s} · {s}", .{ s.local("Downloading", "正在下载"), std.mem.trimStart(u8, job.target_version, "vV"), percent })
+        else
+            try f.fmt("{s} · {s}", .{ s.local("Downloading driver", "正在下载驱动"), percent })
+    else if (installing and updating and job.target_version.len > 0)
+        try f.fmt("{s} v{s}…", .{ s.local("Updating to", "正在更新至"), std.mem.trimStart(u8, job.target_version, "vV") })
+    else if (installing)
+        s.local("Installing the desktop driver…", "正在安装桌面控制驱动…")
     else if (drv.installed) blk: {
         const v = if (drv.version.len > 0) try f.fmt("v{s}", .{std.mem.trimStart(u8, drv.version, "vV")}) else s.local("Installed", "已安装");
-        const daemon_s = if (drv.daemon_running) s.local("Running", "运行中") else s.local("Not running", "未运行");
+        const daemon_s = if (drv.daemon_running) s.local("Driver service running", "驱动服务运行中") else s.local("Driver service stopped", "驱动服务未运行");
         if (upd.update_available and upd.latest_version.len > 0) {
             const latest = std.mem.trimStart(u8, upd.latest_version, "vV");
             break :blk try f.fmt("{s} · {s} · {s} v{s}", .{ v, daemon_s, s.local("New version", "发现新版本"), latest });
+        }
+        if (m.equal(job.status, "succeeded")) {
+            const done = if (updating) s.local("Update complete", "更新完成") else s.local("Installation complete", "安装完成");
+            break :blk try f.fmt("{s} · {s} · {s}", .{ v, done, daemon_s });
         }
         break :blk try f.fmt("{s} · {s}", .{ v, daemon_s });
     } else s.local("Not installed yet. Install the driver to enable OS permissions and background control.", "尚未安装。安装桌面控制驱动后即可启用系统权限与后台控制。");
@@ -143,7 +215,7 @@ pub fn paint(p: *Pane) !void {
     const drv_row = try p.flatRow(s.local("Desktop automation driver", "桌面控制驱动"), ver_str, drv_ctrl_w, 28, true);
     if (!drv_row.intersect(p.view).isEmpty()) {
         if (installing) {
-            if (try l.glassButton(c, id("cua.install.cancel"), rect(drv_row.right() - prim_w, drv_row.y, prim_w, 28), cancel_lbl, .x, true))
+            if (try l.glassButton(c, id("cua.install.cancel"), rect(drv_row.right() - prim_w, drv_row.y, prim_w, 28), cancel_lbl, .x, !cancelling and !job.activating))
                 try f.emit(.computer_install_cancel);
         } else if (!drv.installed) {
             if (try l.accentButton(c, id("cua.install"), drv_row, inst_lbl, .download, true)) try f.emit(.computer_install);
@@ -159,17 +231,26 @@ pub fn paint(p: *Pane) !void {
                 try f.emit(.computer_check_update);
         }
     }
-    if (job.@"error".len > 0) try l.banner(p, job.@"error", .danger);
-    if (logs.len > 0) {
-        const recent = logs[logs.len -| 8..];
-        const box = p.row(20 + 16.5 * l.num(recent.len));
-        if (!box.intersect(p.view).isEmpty()) {
-            try c.border(box, 8, c.palette.code_bg, c.palette.border_subtle, 1);
-            for (recent, 0..) |line, i| try c.labelStyled(rect(box.x + 12, box.y + 10 + l.num(i) * 16.5, box.w - 24, 16.5), line, .{ .px = 11, .mono = true, .color = c.palette.text_muted });
+    if (has_logs or job.@"error".len > 0 or drv.@"error".len > 0 or upd.@"error".len > 0) {
+        p.y += 12;
+        if (m.equal(job.status, "cancelled")) {
+            try l.banner(p, s.local("Driver installation cancelled.", "已取消驱动安装或更新。"), .neutral);
+        } else if (job.@"error".len > 0) {
+            const failure = if (m.equal(job.@"error", "Driver installer exited with an error. See the log below."))
+                s.local("Driver installation failed. See the log below.", "驱动安装或更新失败，请查看下方日志。")
+            else if (m.equal(job.@"error", "Driver installation timed out."))
+                s.local(job.@"error", "驱动安装超时，请检查网络后重试。")
+            else if (m.equal(job.@"error", "The selected driver is managed outside Kephal. Update it at its original location."))
+                s.local(job.@"error", "驱动路径与默认安装位置不一致。请检查路径，或通过原安装方式更新。")
+            else
+                job.@"error";
+            try l.banner(p, failure, .danger);
         }
+        try driverLog(p, job);
+        if (drv.@"error".len > 0) try l.banner(p, drv.@"error", .danger);
+        if (upd.@"error".len > 0) try l.banner(p, upd.@"error", .warning);
+        try p.cardDivider();
     }
-    if (drv.@"error".len > 0) try l.banner(p, drv.@"error", .danger);
-    if (upd.@"error".len > 0) try l.banner(p, upd.@"error", .warning);
 
     // Row 3: Auto-check driver updates toggle
     const auto_r = try p.flatRow(
@@ -181,7 +262,6 @@ pub fn paint(p: *Pane) !void {
     );
     if (try p.toggleAt(id("cua.auto_check"), auto_r, !comp.config.disable_auto_check)) |v| {
         var next_cfg = comp.config;
-        next_cfg.driver_path = std.mem.trim(u8, path_ed.text(), " \t");
         next_cfg.disable_auto_check = !v;
         try f.emit(.{ .computer_set_config = next_cfg });
     }
@@ -260,7 +340,7 @@ pub fn paint(p: *Pane) !void {
     }
 
     // Row 5: Collapsible Technical Details footer row (inside the same card)
-    const auto_open_details = installing or (m.equal(job.status, "failed") and logs.len > 0);
+    const auto_open_details = installing or (m.equal(job.status, "failed") and has_logs);
     const details_open = s.cua_details_open or auto_open_details;
     p.y += 4;
     const det_r = p.spacedRow(32, if (details_open) 4 else 6);
@@ -335,7 +415,7 @@ pub fn paint(p: *Pane) !void {
             try c.labelWeight(rect(cfg_r.x, cfg_r.y, @max(1, lbl_w - 8), 30), s.local("Custom driver path", "自定义驱动路径"), 12, .medium, c.palette.text_muted, false);
             const inp_w = @max(60, cfg_r.w - lbl_w - save_w - 8);
             _ = try w.textInput(c, path_key, rect(cfg_r.x + lbl_w, cfg_r.y, inp_w, 30), path_ed, .{ .placeholder = "/usr/local/bin/cua-driver", .font = .{ .px = 12, .mono = true } });
-            if (try l.accentButton(c, id("cua.save_config"), rect(cfg_r.right() - save_w, cfg_r.y, save_w, 30), save_lbl, .save, true)) {
+            if (try l.accentButton(c, id("cua.save_config"), rect(cfg_r.right() - save_w, cfg_r.y, save_w, 30), save_lbl, .save, !installing)) {
                 var next_cfg = comp.config;
                 next_cfg.driver_path = std.mem.trim(u8, path_ed.text(), " \t");
                 try f.emit(.{ .computer_set_config = next_cfg });
@@ -400,4 +480,68 @@ pub fn paint(p: *Pane) !void {
             try statusPill(c, gr, active_lbl, .success, 10.5);
         }
     }
+}
+
+test "desktop driver progress follows only the current percentage in the download output" {
+    const t = std.testing;
+    try t.expectEqualStrings("22.3%", downloadPercent(.{ .logs = &.{"#############                       22.3% "} }).?);
+    try t.expectEqualStrings("0.0%", downloadPercent(.{ .logs = &.{"               0.0%"} }).?);
+    try t.expect(downloadPercent(.{ .logs = &.{ "100.0%", "Verifying download..." } }) == null);
+    try t.expect(downloadPercent(.{ .logs = &.{"##O#-#"} }) == null);
+    try t.expect(downloadPercent(.{ .logs = &.{"warning 40%"} }) == null);
+}
+
+test "desktop driver log keeps its gap, follows new output and respects manual scrolling" {
+    const t = std.testing;
+    const Tester = ui.tester.Tester;
+    const Fixture = struct {
+        fn draw(c: *w.UiContext, r: w.Rect) !void {
+            const s: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            _ = try m.paintSettingsModal(c, r, s);
+        }
+        fn bounds(a: *Tester, key: u64) !w.Rect {
+            for (a.ctx.layout.regions.items) |region| {
+                if (region.id != key) continue;
+                const r = region.rect.intersect(region.clip);
+                if (!r.isEmpty()) return r;
+            }
+            return error.MissingDriverControl;
+        }
+    };
+    const a = try Tester.init(t.allocator, 1600, 1000, true);
+    defer a.deinit();
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    const lines = [_]m.Str{ "starting", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13" };
+    state.prefs.Language = "zh-CN";
+    state.data.computer = .{
+        .status = .{ .installed = true, .version = "0.73.6" },
+        .install = .{ .id = "a", .status = "running", .action = "update", .target_version = "0.73.7", .logs = lines[0..1] },
+    };
+    state.show(.automation);
+    a.setView(Fixture.draw, &state);
+    try a.frame();
+    for (0..25) |_| try a.advance(16);
+    const auto_y = (try Fixture.bounds(a, id("cua.auto_check"))).y;
+    const job = &state.data.computer.?.install;
+    job.logs = lines[0..12];
+    try a.advance(200);
+    const view = try Fixture.bounds(a, id("cua.log.pane"));
+    const cancel = try Fixture.bounds(a, id("cua.install.cancel"));
+    try t.expect(view.y - cancel.bottom() >= 32);
+    try t.expectEqual(auto_y, (try Fixture.bounds(a, id("cua.auto_check"))).y);
+    const scroll = &state.computer_logs_scroll;
+    try t.expectEqual(scroll.height - view.h, scroll.offset);
+    try a.trackpad(view.x + 20, view.y + 20, -54);
+    try a.advance(16);
+    try a.endTrackpad(false);
+    try a.advance(16);
+    const offset = scroll.offset;
+    try t.expect(offset < scroll.height - view.h);
+    job.logs = &lines;
+    try a.advance(200);
+    try t.expectEqual(offset, scroll.offset);
+    job.id = "b";
+    try a.advance(200);
+    try t.expectEqual(scroll.height - view.h, scroll.offset);
 }

@@ -50,11 +50,18 @@ typedef struct KephalMacCallbacks {
 @class KephalWindowDelegate;
 @class KephalDisplayLinkTarget;
 
+@interface KephalMetalLayer : CAMetalLayer
+@property (nonatomic, weak) KephalContentView *hostView;
+@property (nonatomic) unsigned recoveryAttempts;
+@end
+
 typedef struct KephalMacWindow {
     KephalNSWindow *window;
     KephalContentView *view;
     KephalWindowDelegate *delegate;
-    CAMetalLayer *metal_layer;
+    KephalMetalLayer *metal_layer;
+    CGSize content_pixels;
+    NSSize resize_extent;
     KephalMacCallbacks cb;
     NSRect ime_caret_px;
     bool has_ime_caret;
@@ -73,14 +80,13 @@ typedef struct KephalMacWindow {
     int8_t bg_dark;
     bool timer_fired;
     bool appearance_changed;
-    _Atomic(bool) screen_locked;
-    _Atomic(bool) session_inactive;
-    _Atomic(bool) screens_asleep;
-    _Atomic(bool) system_asleep;
+    // Workspace notifications are hints. The main thread reconciles them with
+    // the current console session and displays after draining AppKit events.
+    bool suspended;
+    bool screen_change_pending;
     _Atomic(bool) surface_invalidated;
     _Atomic(bool) low_power_mode;
-    int64_t last_lock_poll_ns;
-    int64_t locked_at_ns;
+    int64_t next_display_check_ns;
     int64_t timer_deadline_ns;
     dispatch_source_t wake_timer;
     NSInteger window_id;
@@ -232,6 +238,7 @@ static void pauseDisplayLink(KephalMacWindow *w) {
     w->last_vsync_ns = 0;
     w->vsync_fired = false;
     w->waiting_for_vsync = false;
+    w->vsync_confirmed = false;
 }
 
 static void invalidateDisplayLink(KephalMacWindow *w) {
@@ -308,9 +315,11 @@ static bool syncDisplayLink(KephalMacWindow *w, uint32_t min_hz, uint32_t max_hz
 }
 #endif
 
-static bool isCgSessionScreenLocked(void) {
+static bool sessionAllowsDrawing(void) {
     CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
     if (!dict) return false;
+    CFTypeRef console = CFDictionaryGetValue(dict, kCGSessionOnConsoleKey);
+    bool active = console && [(__bridge NSNumber *)console boolValue];
     bool locked = false;
     CFTypeRef val = CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
     if (val) {
@@ -322,15 +331,11 @@ static bool isCgSessionScreenLocked(void) {
         }
     }
     CFRelease(dict);
-    return locked;
+    return active && !locked;
 }
 
 static bool isWindowSuspended(const KephalMacWindow *w) {
-    if (!w || w->closed) return true;
-    return atomic_load(&w->screen_locked) ||
-           atomic_load(&w->session_inactive) ||
-           atomic_load(&w->screens_asleep) ||
-           atomic_load(&w->system_asleep);
+    return !w || w->closed || w->suspended;
 }
 
 static void syncVisibilityActivity(KephalMacWindow *w) {
@@ -339,6 +344,10 @@ static void syncVisibilityActivity(KephalMacWindow *w) {
                    w->window.isVisible && !w->window.isMiniaturized &&
                    (w->window.occlusionState & NSWindowOcclusionStateVisible) != 0;
     if (visible && !w->visible_activity) {
+        // The bootstrap frame can be submitted before AppKit reports the
+        // window visible. It cannot serve as a retained frame on first show.
+        if (w->ready) atomic_store(&w->surface_invalidated, true);
+        w->metal_layer.recoveryAttempts = 3;
         w->visible_activity = [[NSProcessInfo processInfo]
             beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                               reason:@"Render live streaming updates while window is visible"];
@@ -349,26 +358,33 @@ static void syncVisibilityActivity(KephalMacWindow *w) {
     if (!visible) pauseDisplayLink(w);
 }
 
-static void setScreenLocked(KephalMacWindow *w, bool locked) {
+static void setSuspended(KephalMacWindow *w, bool suspended) {
+    if (w->suspended == suspended) return;
+    w->suspended = suspended;
+    invalidateDisplayLink(w);
+    atomic_store(&w->surface_invalidated, true);
+    syncVisibilityActivity(w);
+}
+
+static void suspendForSleep(KephalMacWindow *w) {
     if (!w || w->closed) return;
-    int64_t ts = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    w->last_lock_poll_ns = ts;
-    if (locked) w->locked_at_ns = ts;
-    atomic_store(&w->screen_locked, locked);
+    // A will-sleep/lock notification can precede the corresponding CG state.
+    w->next_display_check_ns = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 750000000LL;
+    setSuspended(w, true);
+    kephal_macos_window_post_wake(w);
+}
+
+static void requestDisplayCheck(KephalMacWindow *w) {
+    if (!w || w->closed) return;
+    w->next_display_check_ns = 0;
+    w->screen_change_pending = true;
+    atomic_store(&w->surface_invalidated, true);
+    invalidateDisplayLink(w);
+    kephal_macos_window_post_wake(w);
 }
 
 static void resumeIfUnlockedOnInteraction(KephalMacWindow *w) {
-    if (!w || w->closed) return;
-    if (!isWindowSuspended(w)) return;
-    if (isCgSessionScreenLocked()) return;
-    atomic_store(&w->screen_locked, false);
-    atomic_store(&w->session_inactive, false);
-    atomic_store(&w->screens_asleep, false);
-    atomic_store(&w->system_asleep, false);
-    atomic_store(&w->surface_invalidated, true);
-    syncMetalLayer(w);
-    syncVisibilityActivity(w);
-    kephal_macos_window_post_wake(w);
+    if (w && !w->closed && w->suspended && !w->screen_change_pending) requestDisplayCheck(w);
 }
 
 static uint32_t macKeyCodeToVk(unsigned short keyCode, bool *extended_out) {
@@ -477,6 +493,14 @@ static uint32_t screenRefreshHz(NSScreen *screen) {
     return 60;
 }
 
+static void setWindowMinimum(NSWindow *win) {
+    // AppKit adds the visible unified toolbar to minSize, even with full-size content.
+    const NSSize target = NSMakeSize(740.0, 560.0);
+    win.minSize = target;
+    CGFloat extra = win.minSize.height - target.height;
+    if (extra > 0) win.minSize = NSMakeSize(target.width, target.height - extra);
+}
+
 static void positionTrafficLights(KephalMacWindow *w) {
     if (!w || !w->window || !w->view) return;
     NSWindow *win = w->window;
@@ -532,6 +556,14 @@ static void syncMetalLayer(KephalMacWindow *w) {
     CGFloat ph = round(bounds.size.height * scale);
     if (pw < 0) pw = 0;
     if (ph < 0) ph = 0;
+    w->content_pixels = CGSizeMake(pw, ph);
+    // Resizing the Metal swapchain discards frames that are still waiting to
+    // appear. Keep one backing extent for the animation and lay out the UI at
+    // the actual view size. Only its top-left content rectangle is visible.
+    if (w->in_live_resize && pw > 0 && ph > 0) {
+        pw = fmax(pw, round(w->resize_extent.width * scale));
+        ph = fmax(ph, round(w->resize_extent.height * scale));
+    }
     // Anchor layer contents to visual top-left so CoreAnimation never stretches
     // a previous drawable with kCAGravityResize during live resize or zoom.
     CALayerContentsGravity wantGravity = w->metal_layer.geometryFlipped ? kCAGravityBottomLeft : kCAGravityTopLeft;
@@ -562,56 +594,67 @@ static bool notifyDpiIfChanged(KephalMacWindow *w) {
     return true;
 }
 
-static bool isCurrentDisplayAsleep(KephalMacWindow *w) {
-    NSScreen *scr = (w && w->window && w->window.screen) ? w->window.screen : NSScreen.mainScreen;
-    if (!scr) return false;
-    NSNumber *display = scr.deviceDescription[@"NSScreenNumber"];
-    if (!display) return false;
-    return CGDisplayIsAsleep((CGDirectDisplayID)display.unsignedIntValue) != 0;
+static bool screenIsLive(NSScreen *screen) {
+    CGDirectDisplayID did = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    return did && CGDisplayIsOnline(did) && CGDisplayIsActive(did) && !CGDisplayIsAsleep(did);
 }
 
-static void ensureWindowOnLiveScreen(KephalMacWindow *w) {
-    if (!w || w->closed || !w->window || !w->ready) return;
+static bool ensureWindowOnLiveScreen(KephalMacWindow *w) {
     NSWindow *win = w->window;
-    if (win.isMiniaturized || (win.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
-    NSArray<NSScreen *> *screens = NSScreen.screens;
-    if (screens.count == 0) return;
     NSRect frame = win.frame;
-    bool visible_on_any = false;
-    for (NSScreen *scr in screens) {
-        NSRect inter = NSIntersectionRect(frame, scr.visibleFrame);
-        if (NSIsEmptyRect(inter)) inter = NSIntersectionRect(frame, scr.frame);
-        if (!NSIsEmptyRect(inter) && inter.size.width >= 48.0 && inter.size.height >= 48.0) {
-            visible_on_any = true;
+    NSScreen *current = win.screen;
+    if (screenIsLive(current) && (!w->screen_change_pending || rectIntersectsScreen(frame, current))) return true;
+    // AppKit may keep the sleeping screen in NSScreen.screens and win.screen.
+    // Leave Spaces, minimized windows and live resize under AppKit's control.
+    if (win.isMiniaturized || win.inLiveResize || w->in_fullscreen_transition ||
+        (win.styleMask & NSWindowStyleMaskFullScreen) != 0) return false;
+    NSScreen *target = nil;
+    for (NSScreen *screen in NSScreen.screens) {
+        if (!screenIsLive(screen)) continue;
+        if (!target) target = screen;
+        if (rectIntersectsScreen(frame, screen)) {
+            target = screen;
             break;
         }
     }
-    if (visible_on_any && win.screen != nil) return;
-    NSScreen *target = win.screen ? win.screen : (NSScreen.mainScreen ? NSScreen.mainScreen : screens.firstObject);
-    if (!target) return;
+    if (!target) return false;
     NSRect vis = target.visibleFrame;
     if (vis.size.width <= 0.0 || vis.size.height <= 0.0) vis = target.frame;
-    if (vis.size.width <= 0.0 || vis.size.height <= 0.0) return;
+    if (vis.size.width <= 0.0 || vis.size.height <= 0.0) return false;
     CGFloat nw = fmin(frame.size.width, vis.size.width);
     CGFloat nh = fmin(frame.size.height, vis.size.height);
     if (nw < 320.0) nw = fmin(740.0, vis.size.width);
     if (nh < 240.0) nh = fmin(560.0, vis.size.height);
     CGFloat nx = floor(vis.origin.x + (vis.size.width - nw) * 0.5);
     CGFloat ny = floor(vis.origin.y + (vis.size.height - nh) * 0.5);
+    // setFrame can synchronously emit resize and DPI callbacks for the old layer.
+    atomic_store(&w->surface_invalidated, true);
     [win setFrame:NSMakeRect(nx, ny, nw, nh) display:YES animate:NO];
     positionTrafficLights(w);
-    syncMetalLayer(w);
+    return screenIsLive(win.screen);
+}
+
+static void reconcileDisplayState(KephalMacWindow *w) {
+    int64_t now = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now < w->next_display_check_ns) return;
+    w->next_display_check_ns = now + 250000000LL;
+    // Never query the session or relocate a window inside a SkyLight callback.
+    // Polling also recovers when a wake notification was lost or out of order.
+    bool available = sessionAllowsDrawing() && ensureWindowOnLiveScreen(w);
+    if (available && (w->suspended || w->screen_change_pending)) {
+        syncMetalLayer(w);
+        notifyDpiIfChanged(w);
+        w->metal_layer.recoveryAttempts = 3;
+    }
+    w->screen_change_pending = false;
+    setSuspended(w, !available);
 }
 
 static void presentSynchronouslyForResize(KephalMacWindow *w) {
     if (!w || w->closed || !w->view || !w->metal_layer) return;
     syncMetalLayer(w);
-    uint32_t pw = (uint32_t)llround(fmax(0.0, w->metal_layer.drawableSize.width));
-    uint32_t ph = (uint32_t)llround(fmax(0.0, w->metal_layer.drawableSize.height));
-    if (isCgSessionScreenLocked()) {
-        setScreenLocked(w, true);
-        syncVisibilityActivity(w);
-    }
+    uint32_t pw = (uint32_t)w->content_pixels.width;
+    uint32_t ph = (uint32_t)w->content_pixels.height;
     bool live_drag = w->in_live_resize || (w->window && w->window.inLiveResize);
     if (!w->ready || w->in_resize_paint || pw == 0 || ph == 0 || !kephal_macos_window_drawable(w)) {
         atomic_store(&w->surface_invalidated, true);
@@ -619,25 +662,14 @@ static void presentSynchronouslyForResize(KephalMacWindow *w) {
         if (!w->in_pump) kephal_macos_window_post_wake(w);
         return;
     }
-    // Only engage presentsWithTransaction during active user live-drag resize.
-    // Enabling synchronous CATransaction Metal presentation during display hot-unplug
-    // or backing-property reconfiguration can deadlock with WindowServer.
-    if (!live_drag || atomic_load(&w->surface_invalidated)) {
-        w->in_resize_paint = true;
-        w->cb.on_resize(w->cb.ctx, pw, ph);
-        w->in_resize_paint = false;
-        if (!w->in_pump) kephal_macos_window_post_wake(w);
-        return;
-    }
+    // Keep repainting at each native zoom/drag step. The Zig renderer schedules
+    // presentDrawable: on its command buffer. Tying that asynchronous present
+    // to AppKit's resize transaction can exhaust both drawables, blocking the
+    // next resize callback inside nextDrawable for a full second.
     w->in_resize_paint = true;
-    BOOL prevTxn = w->metal_layer.presentsWithTransaction;
-    w->metal_layer.presentsWithTransaction = YES;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
     w->cb.on_resize(w->cb.ctx, pw, ph);
-    [CATransaction commit];
-    w->metal_layer.presentsWithTransaction = prevTxn;
     w->in_resize_paint = false;
+    if (!live_drag && !w->in_pump) kephal_macos_window_post_wake(w);
 }
 
 static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
@@ -652,6 +684,38 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 @property (nonatomic, strong) NSMutableString *markedText;
 @property (nonatomic, assign) NSRange markedSelectedRange;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
+@end
+
+@implementation KephalMetalLayer {
+    uint64_t _acquisition;
+}
+
+- (id<CAMetalDrawable>)nextDrawable {
+    id<CAMetalDrawable> drawable = [super nextDrawable];
+    if (!drawable) return nil;
+    // The first drawable after a display change can be skipped by WindowServer.
+    // A static window may never draw again. Retry only that recovery frame,
+    // bounded and only if no later frame has already superseded it.
+    uint64_t serial = ++_acquisition;
+    unsigned attempts = _recoveryAttempts;
+    if (!attempts) return drawable;
+    _recoveryAttempts = 0;
+    __weak KephalMetalLayer *weakLayer = self;
+    [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
+        if (frame.presentedTime > 0) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25000000LL), dispatch_get_main_queue(), ^{
+            KephalMetalLayer *layer = weakLayer;
+            if (!layer || layer->_acquisition != serial) return;
+            KephalMacWindow *w = layer.hostView.owner;
+            if (!kephal_macos_window_drawable(w)) return;
+            layer.recoveryAttempts = attempts - 1;
+            atomic_store(&w->surface_invalidated, true);
+            kephal_macos_window_post_wake(w);
+        });
+    }];
+    return drawable;
+}
+
 @end
 
 @implementation KephalContentView
@@ -671,7 +735,8 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 }
 
 - (CALayer *)makeBackingLayer {
-    CAMetalLayer *layer = [CAMetalLayer layer];
+    KephalMetalLayer *layer = [KephalMetalLayer layer];
+    layer.hostView = self;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.opaque = YES;
     // Double-buffered swapchain (2 drawables instead of 3) saves one full-resolution
@@ -1021,6 +1086,9 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
             w->has_normal_frame = true;
         }
     }
+    NSSize screen = w->window.screen.visibleFrame.size;
+    NSSize initial = w->view.bounds.size;
+    w->resize_extent = NSMakeSize(fmax(screen.width, initial.width), fmax(screen.height, initial.height));
     w->in_live_resize = true;
 }
 
@@ -1038,6 +1106,13 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
     w->in_live_resize = false;
+    // A restore can end at the same logical size as its last intermediate
+    // frame, but replacing the oversized drawable still needs a fresh present.
+    CGSize previous = w->metal_layer.drawableSize;
+    syncMetalLayer(w);
+    if (!CGSizeEqualToSize(previous, w->metal_layer.drawableSize)) {
+        atomic_store(&w->surface_invalidated, true);
+    }
     positionTrafficLights(w);
     recordNormalFrameIfStable(w);
     presentSynchronouslyForResize(w);
@@ -1107,8 +1182,8 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     recordNormalFrameIfStable(w);
     syncVisibilityActivity(w);
     notifyDpiIfChanged(w);
-    uint32_t pw = (uint32_t)llround(fmax(0.0, w->metal_layer.drawableSize.width));
-    uint32_t ph = (uint32_t)llround(fmax(0.0, w->metal_layer.drawableSize.height));
+    uint32_t pw = (uint32_t)w->content_pixels.width;
+    uint32_t ph = (uint32_t)w->content_pixels.height;
     if (w->ready && w->cb.on_resize) w->cb.on_resize(w->cb.ctx, pw, ph);
     if (!w->in_pump) kephal_macos_window_post_wake(w);
 }
@@ -1117,9 +1192,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
-    // Rebuild CADisplayLink on the new display so ProMotion LTPO cadence re-locks cleanly.
-    invalidateDisplayLink(w);
-    atomic_store(&w->surface_invalidated, true);
+    requestDisplayCheck(w);
     syncMetalLayer(w);
     positionTrafficLights(w);
     syncVisibilityActivity(w);
@@ -1127,7 +1200,6 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
         recordNormalFrameIfStable(w);
         notifyDpiIfChanged(w);
         if (w->cb.on_move) w->cb.on_move(w->cb.ctx);
-        if (!w->in_pump) kephal_macos_window_post_wake(w);
     }
 }
 
@@ -1154,10 +1226,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
-        if (isCgSessionScreenLocked()) {
-            setScreenLocked(w, true);
-            syncVisibilityActivity(w);
-        }
+        if (!w->suspended) w->next_display_check_ns = 0;
         positionTrafficLights(w);
         w->cb.on_focus_change(w->cb.ctx, false);
     }
@@ -1177,8 +1246,8 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     if (w && !w->closed) {
         // Avoid calling CGSessionCopyCurrentDictionary() synchronously inside
         // SkyLight's datagram dispatch callback; force a fresh poll on the next
-        // main-loop drawable() check instead.
-        w->last_lock_poll_ns = 0;
+        // main-loop pump instead.
+        if (!w->suspended) w->next_display_check_ns = 0;
         syncVisibilityActivity(w);
         kephal_macos_window_post_wake(w);
     }
@@ -1194,19 +1263,6 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 }
 
 - (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
-    KephalMacWindow *w = self.owner;
-    if (w && !w->closed) {
-        atomic_store(&w->surface_invalidated, true);
-        // Unplugging or switching a display can leave screens_asleep/session_inactive
-        // latched even though the surviving display is awake and unlocked.
-        if (!isCgSessionScreenLocked() && NSScreen.screens.count > 0 && !isCurrentDisplayAsleep(w)) {
-            atomic_store(&w->screens_asleep, false);
-            atomic_store(&w->system_asleep, false);
-            atomic_store(&w->session_inactive, false);
-        }
-        ensureWindowOnLiveScreen(w);
-        syncVisibilityActivity(w);
-    }
     [self windowDidChangeScreen:notification];
 }
 
@@ -1315,7 +1371,9 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
         w->window_id = g_next_window_id++;
 
         NSScreen *primaryScreen = NSScreen.screens.count > 0 ? NSScreen.screens.firstObject : NSScreen.mainScreen;
-        NSScreen *targetScreen = NSScreen.mainScreen ? NSScreen.mainScreen : primaryScreen;
+        // The smoke window has no saved location. NSScreen.mainScreen can
+        // follow the focused app onto a secondary, lower-refresh display.
+        NSScreen *targetScreen = smoke ? primaryScreen : (NSScreen.mainScreen ?: primaryScreen);
         CGFloat scale = (targetScreen && targetScreen.backingScaleFactor > 0.0) ? targetScreen.backingScaleFactor : 2.0;
         CGFloat savedScale = saved_dpi >= 48 ? ((CGFloat)saved_dpi / 96.0) : 0.0;
         bool validPos = false;
@@ -1449,7 +1507,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
             positioned = true;
         } else {
             frame = normalFrame;
-            positioned = validPos;
+            positioned = validPos || (smoke && targetScreen != nil);
         }
         NSWindowStyleMask style = NSWindowStyleMaskTitled |
                                   NSWindowStyleMaskClosable |
@@ -1483,7 +1541,6 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
         win.titleVisibility = NSWindowTitleHidden;
         win.releasedWhenClosed = NO;
         win.acceptsMouseMovedEvents = YES;
-        if (!smoke) win.minSize = NSMakeSize(740.0, 560.0);
         win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
 
         // Attach an empty unified toolbar so AppKit gives NSTitlebarContainerView
@@ -1507,7 +1564,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
         w->window = win;
         w->view = view;
         w->delegate = delegate;
-        w->metal_layer = (CAMetalLayer *)view.layer;
+        w->metal_layer = (KephalMetalLayer *)view.layer;
         w->refresh_hz = screenRefreshHz(win.screen ? win.screen : targetScreen);
         applyWindowBackground(w, bg_dark);
         positionTrafficLights(w);
@@ -1536,9 +1593,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
-                            setScreenLocked(del.owner, true);
-                            syncVisibilityActivity(del.owner);
-                            kephal_macos_window_post_wake(del.owner);
+                            suspendForSleep(del.owner);
                         }
                     }];
         w->unlock_observer = [distCenter
@@ -1549,14 +1604,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
-                            atomic_store(&del.owner->screen_locked, false);
-                            atomic_store(&del.owner->session_inactive, false);
-                            atomic_store(&del.owner->screens_asleep, false);
-                            atomic_store(&del.owner->system_asleep, false);
-                            atomic_store(&del.owner->surface_invalidated, true);
-                            syncMetalLayer(del.owner);
-                            syncVisibilityActivity(del.owner);
-                            kephal_macos_window_post_wake(del.owner);
+                            requestDisplayCheck(del.owner);
                         }
                     }];
         w->ws_session_resign_observer = [wsCenter
@@ -1567,9 +1615,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
-                            atomic_store(&del.owner->session_inactive, true);
-                            syncVisibilityActivity(del.owner);
-                            kephal_macos_window_post_wake(del.owner);
+                            suspendForSleep(del.owner);
                         }
                     }];
         w->ws_session_active_observer = [wsCenter
@@ -1580,14 +1626,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
-                            atomic_store(&del.owner->session_inactive, false);
-                            atomic_store(&del.owner->screen_locked, isCgSessionScreenLocked());
-                            atomic_store(&del.owner->screens_asleep, false);
-                            atomic_store(&del.owner->system_asleep, false);
-                            atomic_store(&del.owner->surface_invalidated, true);
-                            syncMetalLayer(del.owner);
-                            syncVisibilityActivity(del.owner);
-                            kephal_macos_window_post_wake(del.owner);
+                            requestDisplayCheck(del.owner);
                         }
                     }];
         w->ws_screens_sleep_observer = [wsCenter
@@ -1598,9 +1637,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
-                            atomic_store(&del.owner->screens_asleep, true);
-                            syncVisibilityActivity(del.owner);
-                            kephal_macos_window_post_wake(del.owner);
+                            suspendForSleep(del.owner);
                         }
                     }];
         w->ws_screens_wake_observer = [wsCenter
@@ -1611,13 +1648,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
-                            atomic_store(&del.owner->screens_asleep, false);
-                            atomic_store(&del.owner->screen_locked, isCgSessionScreenLocked());
-                            atomic_store(&del.owner->surface_invalidated, true);
-                            invalidateDisplayLink(del.owner);
-                            syncMetalLayer(del.owner);
-                            syncVisibilityActivity(del.owner);
-                            kephal_macos_window_post_wake(del.owner);
+                            requestDisplayCheck(del.owner);
                         }
                     }];
         w->ws_will_sleep_observer = [wsCenter
@@ -1628,9 +1659,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
-                            atomic_store(&del.owner->system_asleep, true);
-                            syncVisibilityActivity(del.owner);
-                            kephal_macos_window_post_wake(del.owner);
+                            suspendForSleep(del.owner);
                         }
                     }];
         w->ws_did_wake_observer = [wsCenter
@@ -1641,14 +1670,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         (void)note;
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
-                            atomic_store(&del.owner->system_asleep, false);
-                            atomic_store(&del.owner->screens_asleep, false);
-                            atomic_store(&del.owner->screen_locked, isCgSessionScreenLocked());
-                            atomic_store(&del.owner->surface_invalidated, true);
-                            invalidateDisplayLink(del.owner);
-                            syncMetalLayer(del.owner);
-                            syncVisibilityActivity(del.owner);
-                            kephal_macos_window_post_wake(del.owner);
+                            requestDisplayCheck(del.owner);
                         }
                     }];
         if (@available(macOS 12.0, *)) {
@@ -1673,7 +1695,9 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
             [win center];
         }
         if (smoke) {
-            [win orderFront:nil];
+            // Keep the test drawable visible without taking input or focus.
+            win.ignoresMouseEvents = YES;
+            [win orderFrontRegardless];
         } else {
             [win makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
@@ -1692,6 +1716,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                 win.hasRestoreFrame = YES;
             }
         }
+        if (!smoke) setWindowMinimum(win);
         w->normal_frame = (maximized && hasRestoredNormal) ? normalFrame : win.frame;
         w->has_normal_frame = (w->normal_frame.size.width >= 200.0 && w->normal_frame.size.height >= 200.0);
         [win makeFirstResponder:view];
@@ -1797,9 +1822,8 @@ void kephal_macos_window_size(const KephalMacWindow *w, uint32_t *out_w, uint32_
     }
     syncMetalLayer((KephalMacWindow *)w);
     if (w->metal_layer) {
-        CGSize ds = w->metal_layer.drawableSize;
-        if (out_w) *out_w = (uint32_t)llround(fmax(0.0, ds.width));
-        if (out_h) *out_h = (uint32_t)llround(fmax(0.0, ds.height));
+        if (out_w) *out_w = (uint32_t)w->content_pixels.width;
+        if (out_h) *out_h = (uint32_t)w->content_pixels.height;
         return;
     }
     CGFloat scale = windowScale((KephalMacWindow *)w);
@@ -1887,25 +1911,7 @@ void kephal_macos_window_bring_to_front(KephalMacWindow *w) {
 }
 
 bool kephal_macos_window_drawable(const KephalMacWindow *w) {
-    if (!w || w->closed || !w->window) return false;
-    KephalMacWindow *mw = (KephalMacWindow *)w;
-    int64_t now_ns = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (now_ns - mw->last_lock_poll_ns >= 250000000LL) {
-        mw->last_lock_poll_ns = now_ns;
-        bool cg_locked = isCgSessionScreenLocked();
-        bool prev_locked = atomic_load(&mw->screen_locked);
-        if (cg_locked) {
-            if (!prev_locked) {
-                mw->locked_at_ns = now_ns;
-                atomic_store(&mw->screen_locked, true);
-            }
-        } else if (prev_locked && (now_ns - mw->locked_at_ns >= 1000000000LL)) {
-            atomic_store(&mw->screen_locked, false);
-            atomic_store(&mw->session_inactive, false);
-            atomic_store(&mw->surface_invalidated, true);
-        }
-    }
-    if (isWindowSuspended(w)) return false;
+    if (isWindowSuspended(w) || !w->window || w->screen_change_pending) return false;
     return w->window.isVisible && !w->window.isMiniaturized &&
            (w->window.occlusionState & NSWindowOcclusionStateVisible) != 0;
 }
@@ -2093,6 +2099,7 @@ void kephal_macos_window_pump(KephalMacWindow *w) {
             }
         }
         [NSApp updateWindows];
+        if (!w->closed && !w->close_requested) reconcileDisplayState(w);
     }
     w->in_pump = false;
 }
@@ -2174,6 +2181,11 @@ bool kephal_macos_window_wait(KephalMacWindow *w, int64_t frame_due) {
             armTimer(w, deadline - clock);
             if (!w->wake_timer) until = [NSDate dateWithTimeIntervalSinceNow:(deadline - clock) / 1e9];
         }
+        // An idle, suspended desktop has no frame or application timers. Bound
+        // only this wait so a missing wake event cannot strand the event loop.
+        if (w->suspended) {
+            until = [until earlierDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+        }
         [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:NO];
         if (deadline && w->wake_timer)
             dispatch_source_set_timer(w->wake_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
@@ -2222,20 +2234,21 @@ bool kephal_macos_window_wait_range(KephalMacWindow *w, int64_t frame_due,
                 }
                 w->vsync_fired = false;
                 if (!w->vsync_confirmed && target_due <= clock) return true;
-                if (w->timer_deadline_ns && w->timer_deadline_ns <= clock) return false;
-
-                // Before the first hardware VSync is confirmed (e.g. headless CI VM without
-                // display link callbacks), fall back shortly after `target_due`; once confirmed
-                // on real display hardware, allow slack so pure hardware VSync drives wakeups.
+                // A confirmed link can stop forever after its display goes away.
+                // Anchor the timeout to the frame, never to the latest input event.
                 int64_t slack_ns = w->vsync_confirmed ? 40000000LL : 2000000LL;
-                int64_t base_due = (target_due > clock) ? target_due : (clock + native_ns);
-                int64_t fallback = base_due + slack_ns;
+                int64_t fallback = target_due + slack_ns;
+                if (clock >= fallback) {
+                    invalidateDisplayLink(w);
+                    w->next_display_check_ns = 0;
+                    return true;
+                }
                 int64_t timer_target = fallback;
                 if (w->timer_deadline_ns && w->timer_deadline_ns < timer_target) {
                     timer_target = w->timer_deadline_ns;
                 }
                 int64_t wait_ns = timer_target - clock;
-                if (wait_ns <= 0) return w->vsync_fired || (!w->vsync_confirmed && clock >= target_due);
+                if (wait_ns <= 0) return false;
 
                 w->waiting_for_vsync = true;
                 NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)wait_ns / 1e9];
@@ -2253,7 +2266,13 @@ bool kephal_macos_window_wait_range(KephalMacWindow *w, int64_t frame_due,
                     w->vsync_fired = false;
                     return true;
                 }
-                return !w->vsync_confirmed && (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= target_due;
+                clock = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (w->vsync_confirmed && clock >= fallback) {
+                    invalidateDisplayLink(w);
+                    w->next_display_check_ns = 0;
+                    return true;
+                }
+                return !w->vsync_confirmed && clock >= target_due;
             }
         }
     }

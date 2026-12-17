@@ -12,6 +12,7 @@ const levels = [_]Level{
     .{ .key = "xhigh", .en = "Extra high", .zh = "极高", .description = "Extended reasoning for tough debugging and design.", .description_zh = "延长推理时间，适合复杂调试与设计。" },
     .{ .key = "max", .en = "Max", .zh = "最大", .description = "Maximum thinking budget for the hardest problems.", .description_zh = "投入最大的思考预算，解决最棘手的问题。" },
     .{ .key = "ultra", .en = "Ultra", .zh = "极致", .description = "Maximum reasoning with automatic task delegation.", .description_zh = "以最大推理深度自动分派任务。" },
+    .{ .key = "persistent", .en = "Persistent", .zh = "持续", .description = "Keep working on long tasks. May use your allowance faster.", .description_zh = "持续推进长任务，可能更快消耗额度。" },
 };
 
 fn info(raw: m.Str) ?Level {

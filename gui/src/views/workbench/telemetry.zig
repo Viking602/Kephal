@@ -1671,7 +1671,7 @@ test "model window resolution honors capacity, reserved headroom, provider famil
     try std.testing.expectEqualStrings("1.0M", try formatCompactContext(arena.allocator(), 1048576));
 }
 
-test "Vulkan context and session popovers anchor to their pills and dismiss on Escape and outside click" {
+test "context and session popovers anchor to their pills and dismiss on Escape and outside click" {
     const a = std.testing.allocator;
     const tester = try b.ui.tester.Tester.init(a, 1200, 800, true);
     defer tester.deinit();

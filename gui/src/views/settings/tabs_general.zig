@@ -1288,7 +1288,7 @@ fn agents(p: *Pane) !void {
         const track = m.keyed(id("runtime.effort"), key);
         const draft = try s.editor(m.keyed(track, cfg.model), cfg.effort, false);
         const advertised = active_meta.efforts;
-        const fallback_levels = [_]m.Str{ "low", "medium", "high", "xhigh", cfg.effort };
+        const fallback_levels = [_]m.Str{ "low", "medium", "high", "xhigh", if (m.equal(cfg.effort, "persistent")) "" else cfg.effort };
         const efforts = if (advertised.len == 0) &fallback_levels else advertised;
         if (advertised.len > 0 or models.len == 0) {
             if (try @import("thinking_level.zig").controlResolved(p, track, efforts, draft.text(), active_meta.default_effort)) |value| {
@@ -1588,7 +1588,7 @@ fn storage(p: *Pane) !void {
     }
 
     const settings_file = if (dir_has_path) try std.fs.path.join(c.temp(), &.{ dir_display, "settings.json" }) else "—";
-    const file_row = try p.flatRow(s.local("Runtime settings file", "运行时设置文件"), s.local("JSON file storing provider, runtime, and daemon configuration.", "保存供应商、运行时与后端配置的 JSON 文件。"), @min(p.body.w, 280 + 8 + copy_w), 28, false);
+    const file_row = try p.flatRow(s.local("Main settings file", "主配置文件"), s.local("Global settings and references to provider, runtime and sandbox files in config/.", "保存全局设置，关联 config/ 下的供应商、运行时和沙箱配置。"), @min(p.body.w, 280 + 8 + copy_w), 28, false);
     if (!file_row.intersect(p.view).isEmpty()) {
         try c.labelStyled(file_row.inset(.{ .right = copy_w + 8 }), settings_file, .{ .px = 12, .mono = true, .align_x = .right, .color = c.palette.text_muted });
         if (try l.glassButton(c, id("storage.copy.settings"), rect(file_row.right() - copy_w, file_row.y, copy_w, 28), copy_lbl, .copy, dir_has_path)) try l.copyText(f, settings_file);

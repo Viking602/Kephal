@@ -1,5 +1,6 @@
 //! JSON field names mirror the daemon. A Go nil slice or map may arrive as null.
 const std = @import("std");
+const wire = @import("shared").protocol;
 pub const String = []const u8;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;
@@ -57,6 +58,7 @@ pub const ProbeParams = struct {
 pub const ConnectInfo = struct {
     Version: String = "",
     Backend: String = "",
+    PID: i64 = 0,
     BuildID: String = "",
     ExePath: String = "",
     ActiveJobs: i64 = 0,
@@ -178,12 +180,7 @@ pub const AgentMention = struct {
     end: i64 = 0,
 };
 
-pub const OrchestratorConfig = struct {
-    planner_model: String = "",
-    planner_effort: String = "",
-    executor_model: String = "",
-    executor_effort: String = "",
-};
+pub const OrchestratorConfig = wire.OrchestratorConfig;
 
 pub const Run = struct {
     ID: String = "",
@@ -220,6 +217,8 @@ pub const SkillInvocation = struct {
     path: String = "",
 };
 
+pub const agent_events = @import("agent_events.zig");
+
 pub const Entry = struct {
     Seq: i64 = 0,
     ID: String = "",
@@ -240,38 +239,23 @@ pub const Entry = struct {
     OutputLines: i64 = 0,
     OutputBytes: i64 = 0,
 
+    pub fn agentEvent(e: Entry) agent_events.Event {
+        return agent_events.classify(e.Kind, e.Title, e.Text);
+    }
+
     pub fn isSubagentEntry(e: Entry) bool {
-        if (std.mem.eql(u8, e.Kind, "subagent")) return true;
-        if (!std.mem.eql(u8, e.Kind, "tool")) return false;
-        return std.ascii.eqlIgnoreCase(e.Title, "agent") or std.ascii.eqlIgnoreCase(e.Title, "task") or
-            std.ascii.eqlIgnoreCase(e.Title, "spawnAgent") or
-            std.ascii.findIgnoreCase(e.Title, "subagent") != null or
-            std.ascii.findIgnoreCase(e.Title, "spawn_agent") != null or
-            std.ascii.findIgnoreCase(e.Title, "delegate_task") != null or
-            std.ascii.findIgnoreCase(e.Title, "collab:") != null;
+        return e.agentEvent() == .delegate;
     }
 
     pub fn isPeerMessage(e: Entry) bool {
-        return std.mem.eql(u8, e.Kind, "peer") or std.mem.eql(u8, e.Kind, "handoff") or
-            (std.mem.eql(u8, e.Kind, "tool") and (std.ascii.findIgnoreCase(e.Title, "send_message") != null or
-                std.ascii.findIgnoreCase(e.Title, "message_send") != null));
-    }
-
-    pub fn isAgentControl(e: Entry) bool {
-        if (!std.mem.eql(u8, e.Kind, "tool")) return false;
-        if (std.ascii.startsWithIgnoreCase(e.Title, "collab:"))
-            return !std.ascii.eqlIgnoreCase(e.Title, "collab:spawnAgent") and !std.ascii.eqlIgnoreCase(e.Title, "collab:spawn_agent");
-        for ([_][]const u8{ "subagent_wait", "subagent_status", "subagent_cancel", "subagent_followup" }) |suffix| {
-            if (std.ascii.endsWithIgnoreCase(e.Title, suffix)) return true;
-        }
-        for ([_][]const u8{ "wait", "wait_agent", "waitAgent", "subagent_wait", "list_agents", "close_agent", "send_input", "taskoutput" }) |name| {
-            if (std.ascii.eqlIgnoreCase(e.Title, name)) return true;
-        }
-        return e.isPeerMessage();
+        return e.agentEvent() == .peer;
     }
 
     pub fn agentCount(e: Entry) usize {
-        return @intFromBool(e.isPeerMessage() or (e.isSubagentEntry() and !e.isAgentControl()));
+        return switch (e.agentEvent()) {
+            .delegate, .peer => 1,
+            else => 0,
+        };
     }
 };
 
@@ -444,13 +428,29 @@ pub const ModelInfo = struct {
     input_images: ?bool = null,
     tool_calling: ?bool = null,
     orchestrator: ?OrchestratorRoleOptions = null,
+
+    /// A shared login supplies models to other CLIs, not Codex's persistent mode.
+    /// Usually this is just a borrowed prefix of the advertised levels.
+    pub fn sharedCodexEfforts(self: ModelInfo, arena: std.mem.Allocator) ![]const String {
+        const levels = self.efforts orelse return &.{};
+        for (levels, 0..) |level, i| {
+            if (!std.mem.eql(u8, level, "persistent")) continue;
+            if (i + 1 == levels.len) return levels[0..i];
+            const filtered = try arena.alloc(String, levels.len - 1);
+            @memcpy(filtered[0..i], levels[0..i]);
+            var count = i;
+            for (levels[i + 1 ..]) |other| {
+                if (std.mem.eql(u8, other, "persistent")) continue;
+                filtered[count] = other;
+                count += 1;
+            }
+            return filtered[0..count];
+        }
+        return levels;
+    }
 };
 
-pub const ServiceTierOption = struct {
-    tier: String = "",
-    name: String = "",
-    description: String = "",
-};
+pub const ServiceTierOption = wire.ServiceTierOption;
 
 pub const ContextWindowInfo = struct {
     default: i64 = 0,
@@ -543,12 +543,29 @@ pub const EventsParams = struct {
 
 pub const SettingsState = struct {
     settings: Settings = .{},
+    settings_api: u32 = 1,
     previews: ?Map(LaunchPreview) = null,
     data_dir: String = "",
     codex_auth: ?AccountInfo = null,
     /// The proxy the daemon uses now. Set by the daemon, never saved.
     proxy_status: ?ProxyStatus = null,
 };
+
+pub const SettingsChange = wire.SettingsChange;
+
+test "settings protocol defaults to legacy saves and decodes v2 change receipts" {
+    const a = std.testing.allocator;
+    const legacy = try parse(SettingsState, a, "{\"settings\":{}}");
+    defer legacy.deinit();
+    try std.testing.expectEqual(1, legacy.value.settings_api);
+    const current = try parse(SettingsState, a, "{\"settings_api\":2,\"settings\":{\"runtimes\":{\"pi\":{\"model\":\"x\"}}}}");
+    defer current.deinit();
+    try std.testing.expectEqual(2, current.value.settings_api);
+    try std.testing.expectEqualStrings("x", current.value.settings.runtimes.?.map.get("pi").?.model);
+    const ack = try parse(SettingsChange, a, "{\"probe\":true,\"quotas\":false}");
+    defer ack.deinit();
+    try std.testing.expect(ack.value.probe and !ack.value.quotas);
+}
 
 pub const Settings = struct {
     runtimes: ?Map(RuntimeConfig) = null,
@@ -566,69 +583,17 @@ pub const Settings = struct {
     sandbox: SandboxConfig = .{},
 };
 
-pub const RuntimeConfig = struct {
-    executable: String = "",
-    mode: String = "",
-    model: String = "",
-    effort: String = "",
-    service_tier: String = "",
-    orchestrator: ?OrchestratorConfig = null,
-    extra_args: String = "",
-    env: ?[]const EnvVar = null,
-};
+pub const RuntimeConfig = wire.RuntimeConfig;
 
-pub const EnvVar = struct {
-    key: String = "",
-    value: String = "",
-};
+pub const EnvVar = wire.EnvVar;
 
-pub const ProviderConfig = struct {
-    id: String = "",
-    name: String = "",
-    api: String = "",
-    base_url: String = "",
-    protocol_urls: ?Map(String) = null,
-    auth_mode: String = "",
-    api_key: String = "",
-    headers: ?Map(String) = null,
-    /// Codex image tool output handling for Responses gateways: "" (auto), "user_message" or "native".
-    codex_tool_image_compat: String = "",
-    enabled: bool = false,
-    agents: ?[]const String = null,
-    models: ?[]const CustomModelEntry = null,
-};
+pub const ProviderConfig = wire.ProviderConfig;
 
-pub const CustomModelEntry = struct {
-    id: String = "",
-    name: String = "",
-    enabled: bool = false,
-    reasoning: bool = false,
-    efforts: ?[]const String = null,
-    service_tiers: ?[]const ServiceTierOption = null,
-    default_service_tier: String = "",
-    context_window: i64 = 0,
-    max_tokens: i64 = 0,
-    input_images: bool = false,
-    tool_calling: ?bool = null,
-    owned_by: String = "",
-    is_group: bool = false,
-    native_endpoints: ?[]const String = null,
-    agents: ?[]const String = null,
-};
+pub const CustomModelEntry = wire.CustomModelEntry;
 
-pub const TitleGeneratorConfig = struct {
-    disabled: bool = false,
-    runtime: String = "",
-    model: String = "",
-};
+pub const TitleGeneratorConfig = wire.TitleGeneratorConfig;
 
-pub const NotificationConfig = struct {
-    disable_all: bool = false,
-    disable_completed: bool = false,
-    disable_waiting_input: bool = false,
-    disable_error: bool = false,
-    mute_sound: bool = false,
-};
+pub const NotificationConfig = wire.NotificationConfig;
 
 pub const ComputerUseConfig = struct {
     enabled: bool = false,
@@ -636,18 +601,10 @@ pub const ComputerUseConfig = struct {
     disable_auto_check: bool = false,
 };
 
-pub const UpdaterConfig = struct {
-    disable_auto_check: bool = false,
-    include_prerelease: bool = false,
-};
+pub const UpdaterConfig = wire.UpdaterConfig;
 
 /// settings.proxy. mode is "inherit" (empty), "manual" or "direct".
-pub const ProxyConfig = struct {
-    mode: String = "",
-    url: String = "",
-    no_proxy: String = "",
-    pac_url: String = "",
-};
+pub const ProxyConfig = wire.ProxyConfig;
 /// settings.get proxy_status: the proxy the daemon resolved from ProxyConfig
 /// and the environment.
 pub const ProxyStatus = struct {
@@ -667,14 +624,7 @@ pub const RelayConfig = struct {
     registration_key: String = "",
 };
 
-pub const StorageConfig = struct {
-    auto_archive_days: i64 = 0,
-    archive_mode: String = "",
-    native_cache_max_mb: i64 = 0,
-    native_cache_max_sessions: i64 = 0,
-    disable_auto_archive: bool = false,
-    disable_native_cache_gc: bool = false,
-};
+pub const StorageConfig = wire.StorageConfig;
 
 pub const SandboxConfig = struct {
     backend: String = "",
@@ -1765,6 +1715,8 @@ pub const ComputerUpdateInfo = struct {
 
 pub const ComputerInstallJob = struct {
     id: String = "",
+    cancel_requested: bool = false,
+    activating: bool = false,
     action: String = "",
     status: String = "",
     target_version: String = "",

@@ -276,7 +276,7 @@ pub const Steps = struct {
         return .{ .levels = levels.items, .labels = labels };
     }
 
-    fn index(steps: Steps, level: Str) ?usize {
+    pub fn index(steps: Steps, level: Str) ?usize {
         for (steps.levels, 0..) |item, i| if (b.same(item, level)) return i;
         return null;
     }
@@ -294,7 +294,7 @@ pub fn effortMenu(f: *b.Frame, row: models.Row, anchor: b.R) !void {
     const inner_width = @min(296, c.viewport.w - 8) - 24;
     var desc_h: f32 = 16;
     for (descriptions) |desc| desc_h = @max(desc_h, try descriptionHeight(c, desc, inner_width));
-    const popup = popupBounds(c.viewport, anchor, 296, 24 + effort.effortControlHeight(true) + desc_h - 16, .top_start);
+    const popup = popupBounds(c.viewport, anchor, 296, 24 + effort.effortControlHeight(true) + effort.modeHeight(steps.levels) + desc_h - 16, .top_start);
     if (!try beginPopup(c, b.keyId(key, "popover"), popup, anchor, key, &.{
         .{ .id = b.id("model.open"), .bounds = s.model_rect },
         .{ .id = b.id("composer.effort"), .bounds = anchor },
@@ -305,6 +305,7 @@ pub fn effortMenu(f: *b.Frame, row: models.Row, anchor: b.R) !void {
     defer c.popOverlay();
     const result = try effort.effortSliderControl(c, key, popup.inset(.all(12)), .{
         .title = f.s.tr("Thinking level", "思考深度"),
+        .mode_label = f.s.tr("Persistent mode", "持续模式"),
         .levels = steps.levels,
         .labels = steps.labels,
         .descriptions = descriptions,
@@ -413,7 +414,7 @@ const ConfigCard = struct {
         try c.label(rect(tx, inner.y + 15, close.x - tx - 5, 13), provider, 10, p.text_subtle, false);
         if ((try w.iconButton(c, b.keyId(card.key, "close"), close, .x, .{ .icon_size = 11 })).clicked) card.open = false;
         try c.box(rect(inner.x, inner.y + 33, inner.w, 1), 0, p.border_subtle);
-        try c.labelWeight(rect(inner.x, inner.y + 39, inner.w, 15), f.s.tr("Execution agent", "执行 Agent"), 10.5, .medium, p.text_subtle, false);
+        try c.labelWeight(rect(inner.x, inner.y + 39, inner.w, 15), f.s.tr("Execution agent", "执行智能体"), 10.5, .medium, p.text_subtle, false);
         if (card.chips.len > 1) {
             const count_lbl = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ card.chips.len, f.s.tr("agents", "个可用") });
             try c.labelStyled(rect(inner.x, inner.y + 39, inner.w, 15), count_lbl, .{ .px = 10, .weight = .medium, .align_x = .right, .color = p.text_subtle });
@@ -497,7 +498,7 @@ const ConfigCard = struct {
             try c.label(rect(orch_r.x + 31, orch_r.y + 21, orch_r.w - 40, 15), f.s.tr("Configure Planner & Executor from the capsule bar.", "请在输入框胶囊右侧配置 Planner 与 Executor 模型。"), 10.5, p.text_subtle, false);
             line_y = orch_r.bottom() + 8;
         } else {
-            const slider = rect(inner.x, y + 19, inner.w, effort.flowCapsuleHeight(false));
+            const slider = rect(inner.x, y + 19, inner.w, effort.flowCapsuleHeight(false) + effort.modeHeight(steps.levels));
             const result = try effort.flowCapsuleSlider(c, card.key, slider, .{
                 .levels = steps.levels,
                 .labels = steps.labels,
@@ -505,6 +506,7 @@ const ConfigCard = struct {
                 .current_index = index,
                 .default_index = steps.index(card.row.builtinEffort()),
                 .default_label = f.s.tr("Effort default", "默认深度"),
+                .mode_label = f.s.tr("Persistent mode", "持续模式"),
             });
             level = if (steps.levels.len == 0) "" else steps.levels[result.index];
             if (result.changed) {
@@ -645,7 +647,7 @@ fn renderQuickConfig(
     const agents_bottom = agent_tray_top + tray_h;
     var desc_h = try descriptionHeight(c, models.effortDescription(f.s, ""), inner_w);
     for (row.levels) |level| desc_h = @max(desc_h, try descriptionHeight(c, models.effortDescription(f.s, level), inner_w));
-    const height = 20 + agents_bottom + 8 + 19 + effort.flowCapsuleHeight(false) + 8 + desc_h + 32;
+    const height = 20 + agents_bottom + 8 + 19 + effort.flowCapsuleHeight(false) + effort.modeHeight(row.levels) + 8 + desc_h + 32;
     const popup = popupBounds(c.viewport, anchor, width, height, side);
     if (!try beginPopup(c, b.keyId(key, "popover"), popup, anchor, if (row.levels.len > 1) key else b.keyId(key, "close"), anchors)) {
         return false;
@@ -1289,6 +1291,47 @@ test "rowEffortText shows Default label for default-only models instead of blank
     try std.testing.expectEqualStrings("Default", try rowEffortText(&frame, default_only, false));
     try std.testing.expectEqualStrings("High", try rowEffortText(&frame, multi_level, false));
     try std.testing.expectEqualStrings("Dual", try rowEffortText(&frame, orch, false));
+}
+
+test "persistent follows native model capabilities, labels and changes of runtime" {
+    const t = std.testing;
+    var store = try b.Store.init(t.allocator, "persistent-mode");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(t.allocator, 620, 460, false);
+    defer tester.deinit();
+    work.language = .zh_CN;
+    work.runtimes = &.{.{ .ID = "codex", .Available = true, .Models = &.{
+        .{ .id = "gpt-6.3-astra", .is_default = true, .default_effort = "medium", .efforts = &.{ "low", "medium", "high", "xhigh", "max", "ultra", "persistent" } },
+        .{ .id = "gpt-6.2-astra", .default_effort = "low", .efforts = &.{ "low", "high", "ultra" } },
+        .{ .id = "future-model", .efforts = &.{ "low", "medium", "persistent" } },
+        .{ .id = "no-efforts" },
+    } }};
+    var frame = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    try work.compose.bind(&frame);
+    const catalog = try models.Catalog.init(&frame, composer.selection(&frame), true);
+    const astra = catalog.find(composer.selection(&frame)).?;
+    const steps = try Steps.init(&frame, astra, false);
+    try t.expectEqualStrings("medium", astra.builtinEffort());
+    try t.expectEqualStrings("极致", steps.labels[5]);
+    try t.expectEqualStrings("持续", steps.labels[6]);
+    try t.expect(b.contains(models.effortDescription(&work, "persistent"), "额度"));
+    try t.expectEqualStrings("persistent", catalog.find(.{ .runtime = "codex", .model = "future-model" }).?.effort("persistent"));
+    try t.expectEqualStrings("low", catalog.find(.{ .runtime = "codex", .model = "gpt-6.2-astra" }).?.effort("persistent"));
+    for ([_]Str{ "dim", "pi", "opencode" }) |rt| {
+        const shared = catalog.find(.{ .runtime = rt, .model = "openai-codex/gpt-6.3-astra" }).?;
+        try t.expectEqualStrings("medium", shared.effort("persistent"));
+        try t.expectEqual(@as(usize, 6), shared.levels.len);
+    }
+    try composer.chooseEffort(&frame, "persistent");
+    try t.expectEqualStrings("persistent", composer.composerEffort(&frame, astra));
+    const other = catalog.find(.{ .runtime = "codex", .model = "no-efforts" }).?;
+    try composer.selectRow(&frame, other, null);
+    try t.expectEqualStrings("", frame.actions.items[frame.actions.items.len - 1].select_effort);
+    try t.expectEqualStrings("", composer.composerEffort(&frame, other));
+    work.language = .en;
+    try t.expectEqualStrings("Persistent", models.effortLabel(&work, "persistent"));
 }
 
 test "connectedGroup exposes installed OpenCode free models without OAuth login and merges OpenCode Go" {

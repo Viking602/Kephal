@@ -2,7 +2,7 @@
 //! Destroy the cache before its renderer.
 const std = @import("std");
 const b = @import("mod.zig");
-const Renderer = b.ui.scene.vk.Renderer;
+const Renderer = b.ui.scene.gpu.Renderer;
 const decode = b.rich.image_decode;
 const rect = b.rect;
 const remote = @import("remote_image.zig");
@@ -19,6 +19,7 @@ pub const Texture = struct {
     svg_scale: f32 = 0,
 };
 const Entry = struct {
+    project_root_len: usize = 0,
     textures: [3]?Texture = .{ null, null, null },
     last_used: [3]u64 = .{ 0, 0, 0 },
     last_serial: [3]u64 = .{ 0, 0, 0 },
@@ -29,9 +30,18 @@ const Entry = struct {
 
 const DecodeJob = struct {
     path: []u8,
+    project_root_len: usize = 0,
     size: ImageSize,
     dpi_scale: f32 = 1.0,
 };
+
+fn readLocalImage(a: std.mem.Allocator, io: std.Io, path: []const u8, project_root_len: usize) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const file = b.markdown_view.ExternalFile{ .path = path, .project_root_len = project_root_len };
+    const target = try file.checkedPath(arena.allocator(), io);
+    return std.Io.Dir.cwd().readFileAlloc(io, target, a, .limited(128 << 20));
+}
 
 const DecodedResult = struct {
     path: []u8,
@@ -216,13 +226,13 @@ const AsyncDecoder = struct {
         self.allocator.destroy(self);
     }
 
-    fn enqueue(self: *AsyncDecoder, path: []const u8, size: ImageSize, dpi_scale: f32) !void {
+    fn enqueue(self: *AsyncDecoder, path: []const u8, size: ImageSize, dpi_scale: f32, project_root_len: usize) !void {
         const duped = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(duped);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) return error.DecoderStopped;
-        try self.pending.append(self.allocator, .{ .path = duped, .size = size, .dpi_scale = dpi_scale });
+        try self.pending.append(self.allocator, .{ .path = duped, .size = size, .dpi_scale = dpi_scale, .project_root_len = project_root_len });
         self.cv.broadcast(self.io);
     }
 
@@ -254,7 +264,7 @@ const AsyncDecoder = struct {
                 else if (std.ascii.startsWithIgnoreCase(job.path, "https://"))
                     remote.fetch(a, self.io, job.path)
                 else
-                    std.Io.Dir.cwd().readFileAlloc(self.io, job.path, a, .limited(128 << 20))) catch break :blk;
+                    readLocalImage(a, self.io, job.path, job.project_root_len)) catch break :blk;
                 defer a.free(bytes);
                 const img = decodeFileBytes(a, job.path, bytes, job.size, job.dpi_scale) catch break :blk;
                 res.ok = true;
@@ -422,6 +432,10 @@ pub const ImageCache = struct {
     }
 
     pub fn get(self: *ImageCache, c: *b.C, path: []const u8, size: ImageSize) !?Texture {
+        return self.getScoped(c, path, size, 0);
+    }
+
+    pub fn getScoped(self: *ImageCache, c: *b.C, path: []const u8, size: ImageSize, root_len: usize) !?Texture {
         const r = c.renderer orelse return null;
         if (path.len == 0) return null;
         try self.drainDecoded(c, r);
@@ -432,6 +446,9 @@ pub const ImageCache = struct {
             kv.value_ptr.* = .{};
             break :fresh kv.value_ptr;
         };
+        // Keep the same boundary if the lightbox needs a fresh full-size decode.
+        if (root_len != 0) entry.project_root_len = root_len;
+        const project_root_len = entry.project_root_len;
         const idx = @backingInt(size);
         const dpi = quantizedDpiScale(c.scale);
         const slot = &entry.textures[idx];
@@ -443,7 +460,7 @@ pub const ImageCache = struct {
                 if (c.window != null or std.ascii.startsWithIgnoreCase(path, "https://")) {
                     if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
                     entry.in_flight[idx] = true;
-                    self.decoder.?.enqueue(path, size, dpi) catch {
+                    self.decoder.?.enqueue(path, size, dpi, project_root_len) catch {
                         entry.in_flight[idx] = false;
                     };
                 }
@@ -464,28 +481,18 @@ pub const ImageCache = struct {
             }
         }
         if (c.now < entry.retry_after) return null;
-        const is_favicon = std.mem.startsWith(u8, path, "favicon://");
-        if (is_favicon) {
-            if (c.window != null and !entry.in_flight[idx]) {
-                if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
-                entry.in_flight[idx] = true;
-                self.decoder.?.enqueue(path, size, dpi) catch {
-                    entry.in_flight[idx] = false;
-                };
-            }
-            return null;
-        }
+        if (c.window == null and std.mem.startsWith(u8, path, "favicon://")) return null;
         if (c.window != null or std.ascii.startsWithIgnoreCase(path, "https://")) {
             if (!entry.in_flight[idx]) {
                 if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
                 entry.in_flight[idx] = true;
-                self.decoder.?.enqueue(path, size, dpi) catch {
+                self.decoder.?.enqueue(path, size, dpi, project_root_len) catch {
                     entry.in_flight[idx] = false;
                 };
             }
             return null;
         }
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(128 << 20)) catch |err| switch (err) {
+        const bytes = readLocalImage(self.allocator, self.io, path, project_root_len) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 entry.retry_after = c.now + 2;
@@ -526,7 +533,7 @@ pub const ImageCache = struct {
         return self.get(c, key, .thumbnail);
     }
 
-    /// Upload image bytes directly into the favicon cache slot (used by offline Vulkan tests).
+    /// Upload image bytes directly into the favicon cache slot (used by offscreen GPU tests).
     pub fn putFaviconBytes(self: *ImageCache, c: *b.C, host: []const u8, bytes: []const u8) !?Texture {
         const r = c.renderer orelse return null;
         if (host.len == 0 or host.len > 253) return null;

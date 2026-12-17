@@ -334,6 +334,13 @@ pub fn release(entry: *WarmEntry) void {
 /// Kill the parked processes of one thread: an entry that holds session_id, or whose
 /// key has thread_id as a NUL-separated part. Used when a native session is evicted.
 pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
+    _ = evictRuntimeThread("", thread_id, session_id);
+}
+
+/// Kill parked processes belonging to `runtime` (or any runtime when `runtime` is empty)
+/// that match either `session_id` or a NUL-separated `thread_id` segment in their pool key.
+/// Returns the number of evicted warm entries.
+pub fn evictRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id: []const u8) usize {
     const io = std.Io.Threaded.global_single_threaded.io();
     var doomed: [max_pooled_entries + 4]*WarmEntry = undefined;
     var n: usize = 0;
@@ -341,6 +348,8 @@ pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
     var i: usize = 0;
     while (i < pool_entries.items.len) {
         const e = pool_entries.items[i];
+        const by_runtime = runtime.len == 0 or
+            (e.key.len > runtime.len and std.mem.startsWith(u8, e.key, runtime) and e.key[runtime.len] == 0);
         const by_sid = session_id.len > 0 and std.mem.eql(u8, e.session_id, session_id);
         var by_key = false;
         if (thread_id.len > 0) {
@@ -350,7 +359,7 @@ pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
                 break;
             };
         }
-        if ((by_sid or by_key) and n < doomed.len) {
+        if (by_runtime and (by_sid or by_key) and n < doomed.len) {
             doomed[n] = pool_entries.swapRemove(i);
             n += 1;
             continue;
@@ -359,6 +368,7 @@ pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
     }
     pool_mu.unlock(io);
     for (doomed[0..n]) |e| e.killAndDestroy();
+    return n;
 }
 
 /// Kill and destroy all parked warm processes (called on daemon shutdown).
@@ -417,6 +427,37 @@ test "idle reaper expires a parked process without more requests and leaves a ch
         try io.sleep(.fromMilliseconds(5), .awake);
     }
     try std.testing.expectEqualStrings("keep", active.key);
+}
+
+test "evictRuntimeThread removes matching runtime warm entries by thread or session without disturbing others" {
+    const exited: std.process.Child = .{
+        .id = null,
+        .thread_handle = undefined,
+        .stdin = null,
+        .stdout = null,
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+    };
+    defer shutdownAll();
+
+    const codex_by_thr = try createEntry("codex\x00/bin/codex\x00/ws\x00thr-44\x00full-access", exited, null);
+    WarmEntry.setStr(&codex_by_thr.session_id, "codex-sid-old");
+    release(codex_by_thr);
+
+    const codex_by_sid = try createEntry("codex\x00/bin/codex\x00/ws\x00thr-other\x00full-access", exited, null);
+    WarmEntry.setStr(&codex_by_sid.session_id, "codex-sid-44");
+    release(codex_by_sid);
+
+    const claude_same_thr = try createEntry("claude\x00/bin/claude\x00/ws\x00thr-44", exited, null);
+    WarmEntry.setStr(&claude_same_thr.session_id, "claude-sid-44");
+    release(claude_same_thr);
+
+    try std.testing.expectEqual(@as(usize, 2), evictRuntimeThread("codex", "thr-44", "codex-sid-44"));
+    try std.testing.expect(acquire("codex\x00/bin/codex\x00/ws\x00thr-44\x00full-access") == null);
+    try std.testing.expect(acquire("codex\x00/bin/codex\x00/ws\x00thr-other\x00full-access") == null);
+
+    const kept_claude = acquire("claude\x00/bin/claude\x00/ws\x00thr-44") orelse return error.ExpectedWarmEntry;
+    kept_claude.killAndDestroy();
 }
 
 /// Apply universal fast-startup environment flags to suppress non-essential
@@ -538,11 +579,15 @@ pub fn putCachedExe(probe_json: []const u8, runtime_id: []const u8, path: []cons
     }
 }
 
-// ── Per-thread one-time interactive ask_user guidance tracking ───────────────
+// ── Per-thread one-time interactive ask_user & computer_use guidance tracking ─
 
 var ask_hint_mu: std.Io.Mutex = .init;
 var ask_hint_ring: [512]u64 = @splat(0);
 var ask_hint_cursor: usize = 0;
+
+var cua_hint_mu: std.Io.Mutex = .init;
+var cua_hint_ring: [512]u64 = @splat(0);
+var cua_hint_cursor: usize = 0;
 
 /// Returns true if the one-time interactive ask guidance has already been sent
 /// for `(thread_id, runtime)` in this daemon process; otherwise records it and
@@ -563,6 +608,37 @@ pub fn markAskHintSent(thread_id: []const u8, runtime: []const u8) bool {
     ask_hint_ring[ask_hint_cursor] = sig;
     ask_hint_cursor = (ask_hint_cursor + 1) % ask_hint_ring.len;
     return false;
+}
+
+/// Returns true if the one-time Computer Use readiness guidance has already been
+/// sent for `(thread_id, runtime)` in this daemon process; otherwise records it
+/// and returns false.
+pub fn markComputerUseHintSent(thread_id: []const u8, runtime: []const u8) bool {
+    if (thread_id.len == 0 or runtime.len == 0) return true;
+    var h = std.hash.Wyhash.init(0x6375_615f_6869_6e74);
+    h.update(thread_id);
+    h.update(":");
+    h.update(runtime);
+    const sig = h.final() | 1; // never 0
+    const io = std.Io.Threaded.global_single_threaded.io();
+    cua_hint_mu.lockUncancelable(io);
+    defer cua_hint_mu.unlock(io);
+    for (cua_hint_ring) |slot| {
+        if (slot == sig) return true;
+    }
+    cua_hint_ring[cua_hint_cursor] = sig;
+    cua_hint_cursor = (cua_hint_cursor + 1) % cua_hint_ring.len;
+    return false;
+}
+
+/// Clear recorded one-time Computer Use hints when the user toggles Computer Use
+/// on in Settings so existing threads immediately learn that `kephal_computer` is ready.
+pub fn resetComputerUseHints() void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    cua_hint_mu.lockUncancelable(io);
+    defer cua_hint_mu.unlock(io);
+    cua_hint_ring = @splat(0);
+    cua_hint_cursor = 0;
 }
 
 test "exe cache round-trip and probe hash invalidation" {

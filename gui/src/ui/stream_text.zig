@@ -11,7 +11,6 @@ const ui = @import("widget_context.zig");
 const UiContext = ui.UiContext;
 const Rect = ui.Rect;
 const Color = ui.Color;
-const rect = ui.rect;
 
 pub const Effect = enum(u8) {
     blur_in = 0,
@@ -1427,97 +1426,43 @@ pub fn waitFigureSide(font_px: f32) f32 {
     return std.math.clamp(@round(line_h * 1.5), 28.0, 56.0);
 }
 
-/// Paints a bespoke geometric waiting figure inside `square` (sized 1.5x line height
-/// when waiting where the answer starts, or compact inside inline wait slots).
-/// Adapts subtly to the active streaming effect, dark/light theme, and reduced motion.
-pub fn paintWaitFigure(c: *UiContext, square: Rect, effect: Effect, active: bool, opacity: f32) !void {
-    if (opacity <= 0.01 or square.w < 4 or square.h < 4 or square.intersect(c.layer.clip).isEmpty()) return;
-    const moving = active and !c.paused() and !c.scheduler.reduce_motion and !c.instant_transition;
-    if (moving) c.animateAmbient();
-    const t: f64 = if (!moving) 0.0 else if (c.layer.motion_layer == .overlay) c.now else c.workbench_time;
-
-    const side = @min(square.w, square.h);
-    const ox = square.x + (square.w - side) * 0.5;
-    const oy = square.y + (square.h - side) * 0.5;
-    const pal = c.palette;
-    const primary = theme.mix(pal.text, pal.accent, if (pal.dark) 0.62 else 0.58);
-    const secondary = theme.mix(pal.text_muted, pal.accent2, 0.45);
-
-    const pad = side * 0.16;
-    const inner = @max(4.0, side - pad * 2.0);
-    const step = inner / 3.0;
-    const base_dot = @max(1.8, step * 0.46);
-
-    for (0..3) |ry| {
-        for (0..3) |rx| {
-            const fx: f32 = @floatFromInt(rx);
-            const fy: f32 = @floatFromInt(ry);
-            const cx = ox + pad + (fx + 0.5) * step;
-            const cy = oy + pad + (fy + 0.5) * step;
-
-            if (!moving) {
-                const dist = @abs(fx - 1.0) + @abs(fy - 1.0);
-                const base_a: f32 = if (dist == 0) 0.82 else if (dist == 1) 0.44 else 0.22;
-                const static_a = base_a * opacity;
-                const d = base_dot * (if (dist == 0) @as(f32, 1.05) else 0.86);
-                const r = if (effect == .pixel_trail) @as(f32, 0) else d * 0.5;
-                try c.box(rect(cx - d * 0.5, cy - d * 0.5, d, d), r, theme.withAlpha(primary, static_a));
-                continue;
-            }
-
-            switch (effect) {
-                .pixel_trail => {
-                    // Crisp 0-radius pixel matrix with stepped diagonal ripple.
-                    const phase: f32 = @floatCast(@mod(t * 2.6 - (fx * 0.24 + fy * 0.30), 1.0));
-                    const quant = @floor(phase * 4.0) / 4.0;
-                    const energy = 0.5 + 0.5 * @cos(quant * 2.0 * std.math.pi);
-                    const d = base_dot * (0.72 + 0.44 * energy);
-                    const col = theme.mix(secondary, primary, energy);
-                    try c.box(rect(@round(cx - d * 0.5), @round(cy - d * 0.5), @max(2.0, @round(d)), @max(2.0, @round(d))), 0, theme.withAlpha(col, (0.20 + 0.78 * energy) * opacity));
-                },
-                .decode => {
-                    // Clean horizontal carrier bars modulating gently in length & luminance.
-                    const wave: f32 = @floatCast(0.5 + 0.5 * @sin(t * 3.8 + fx * 1.15 + fy * 1.85));
-                    const quant = @floor(wave * 3.5) / 3.5;
-                    const bw = base_dot * (0.68 + 0.78 * quant);
-                    const bh = @max(1.8, base_dot * 0.62);
-                    const col = theme.mix(secondary, primary, quant);
-                    try c.box(rect(cx - bw * 0.5, cy - bh * 0.5, bw, bh), 1.0, theme.withAlpha(col, (0.22 + 0.74 * quant) * opacity));
-                },
-                .soft_edge => {
-                    // Smooth left-to-right feathered opacity sweep across columns.
-                    const wave: f32 = @floatCast(0.5 + 0.5 * @cos(t * 2.8 - fx * 0.95 - fy * 0.22));
-                    const smooth = wave * wave * (3.0 - 2.0 * wave);
-                    const bw = base_dot * 1.02;
-                    const bh = base_dot * 0.88;
-                    const col = theme.mix(pal.text_muted, primary, smooth);
-                    try c.box(rect(cx - bw * 0.5, cy - bh * 0.5, bw, bh), bh * 0.5, theme.withAlpha(col, (0.14 + 0.82 * smooth) * opacity));
-                },
-                .rise => {
-                    // Delicate rising ink droplets floating along a staggered harmonic wave.
-                    const phase: f32 = @floatCast(t * 3.0 - fx * 0.65 - fy * 0.45);
-                    const wave = 0.5 + 0.5 * @sin(phase);
-                    const lift = (wave - 0.5) * step * 0.42;
-                    const d = base_dot * (0.76 + 0.28 * wave);
-                    const col = theme.mix(secondary, primary, wave);
-                    try c.box(rect(cx - d * 0.5, cy - d * 0.5 - lift, d, d), d * 0.5, theme.withAlpha(col, (0.22 + 0.74 * wave) * opacity));
-                },
-                .blur_in => {
-                    // Soft optical ink droplets with subtle breathing halo bloom.
-                    const wave: f32 = @floatCast(0.5 + 0.5 * @sin(t * 2.7 - (fx * 0.72 + fy * 0.88)));
-                    const soft = wave * wave * (3.0 - 2.0 * wave);
-                    const halo = base_dot * (1.28 + 0.46 * (1.0 - soft));
-                    const core = base_dot * (0.72 + 0.38 * soft);
-                    const col = theme.mix(secondary, primary, soft);
-                    try c.box(rect(cx - halo * 0.5, cy - halo * 0.5, halo, halo), halo * 0.5, theme.withAlpha(col, (0.08 + 0.14 * soft) * opacity));
-                    try c.box(rect(cx - core * 0.5, cy - core * 0.5, core, core), core * 0.5, theme.withAlpha(col, (0.26 + 0.70 * soft) * opacity));
-                },
-            }
-        }
-    }
+/// Text reveal effects apply only once there is text. Use the same mark as
+/// running tools and live reasoning while waiting for the first token.
+pub fn paintWaitFigure(c: *UiContext, square: Rect, active: bool) !void {
+    const motion = @import("kubai_motion.zig");
+    const clock = if (c.layer.motion_layer == .overlay) c.now else c.workbench_time;
+    const moving = active and !c.scheduler.reduce_motion and !c.instant_transition;
+    try motion.paintIcon(c, .kephal_spin, square, clock, motion.resolveKephalSpinColors(c.palette), 1, moving);
 }
 
 // ── Unit Tests ──────────────────────────────────────────────────────────────
+
+test "first-token waits use the Kephal ring masks in motion and at rest" {
+    const View = struct {
+        fn draw(c: *UiContext, _: Rect) !void {
+            const motion = @import("kubai_motion.zig");
+            const square = ui.rect(8, 8, 18, 18);
+            const start = c.scene.items.items.len;
+            try paintWaitFigure(c, square, true);
+            const middle = c.scene.items.items.len;
+            try motion.paintIcon(c, .kephal_spin, square, c.workbench_time, motion.resolveKephalSpinColors(c.palette), 1, true);
+            const items = c.scene.items.items;
+            try std.testing.expect(middle > start);
+            try std.testing.expectEqual(items.len - middle, middle - start);
+            for (items[start..middle], items[middle..]) |actual, expected| {
+                try std.testing.expectEqual(expected.i.uv, actual.i.uv);
+                try std.testing.expectEqual(expected.i.transform0, actual.i.transform0);
+            }
+        }
+    };
+    const host = try @import("tester.zig").Tester.init(std.testing.allocator, 100, 60, false);
+    defer host.deinit();
+    host.setView(View.draw, null);
+    try host.frame();
+    host.ctx.scheduler.reduce_motion = true;
+    host.ctx.requestFrame();
+    try host.frame();
+}
 
 test "stream boundaries hold partial syntax, stream open code fences live, and guard numbers/URLs in phrase mode" {
     const prefix = "前文\n\n";

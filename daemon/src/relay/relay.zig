@@ -24,11 +24,13 @@ const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 // RFC 9382 official SPAKE2 P-256 generator points M and N (compressed SEC1)
 const spake2_m_sec1 = [33]u8{
     0x02, 0x88, 0x6e, 0x2f, 0x97, 0xac, 0xe4, 0x6e, 0x55, 0xba, 0x9d, 0xd7, 0x24, 0x25, 0x79, 0xf2,
-    0x99, 0x3b, 0x64, 0xe1, 0x6e, 0xf3, 0xdc, 0xab, 0x95, 0xaf, 0xd4, 0x97, 0x33, 0x3d, 0x8f, 0xa1, 0x2f,
+    0x99, 0x3b, 0x64, 0xe1, 0x6e, 0xf3, 0xdc, 0xab, 0x95, 0xaf, 0xd4, 0x97, 0x33, 0x3d, 0x8f, 0xa1,
+    0x2f,
 };
 const spake2_n_sec1 = [33]u8{
     0x03, 0xd8, 0xbb, 0xd6, 0xc6, 0x39, 0xc6, 0x29, 0x37, 0xb0, 0x4d, 0x99, 0x7f, 0x38, 0xc3, 0x77,
-    0x07, 0x19, 0xc6, 0x29, 0xd7, 0x01, 0x4d, 0x49, 0xa2, 0x4b, 0x4f, 0x98, 0xba, 0xa1, 0x29, 0x2b, 0x49,
+    0x07, 0x19, 0xc6, 0x29, 0xd7, 0x01, 0x4d, 0x49, 0xa2, 0x4b, 0x4f, 0x98, 0xba, 0xa1, 0x29, 0x2b,
+    0x49,
 };
 
 pub const Spake2Side = enum { client, host };
@@ -275,7 +277,7 @@ pub fn encodeWsFrameAlloc(a: Allocator, opcode: WsOpcode, payload: []const u8, m
     const ext_len: usize = if (payload.len < 126) 0 else if (payload.len <= 65535) 2 else 8;
     const mask_len: usize = if (mask_key != null) 4 else 0;
     const out = try a.alloc(u8, 2 + ext_len + mask_len + payload.len);
-    out[0] = 0x80 | @as(u8, @intFromEnum(opcode));
+    out[0] = 0x80 | @as(u8, @backingInt(opcode));
     const mbit: u8 = if (mask_key != null) 0x80 else 0;
     var pos: usize = 2;
     if (payload.len < 126) {
@@ -1335,6 +1337,10 @@ pub const RelayManager = struct {
     };
 
     pub fn updateConfigAlloc(self: *RelayManager, a: Allocator, params_json: []const u8) !ConfigUpdateResult {
+        return self.updateConfigPersistAlloc(a, params_json, self, null);
+    }
+
+    pub fn updateConfigPersistAlloc(self: *RelayManager, a: Allocator, params_json: []const u8, ctx: *anyopaque, persist: ?*const fn (*anyopaque, []const u8) anyerror!void) !ConfigUpdateResult {
         const io = std.Io.Threaded.global_single_threaded.io();
         const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
         const parsed = try std.json.parseFromSlice(std.json.Value, a, if (trimmed.len > 0 and trimmed[0] == '{') trimmed else "{}", .{});
@@ -1343,43 +1349,31 @@ pub const RelayManager = struct {
         const obj = parsed.value.object;
 
         self.mu.lockUncancelable(io);
+        var locked = true;
+        errdefer if (locked) self.mu.unlock(io);
         var next = try self.cfg.clone(self.allocator);
         errdefer next.deinit(self.allocator);
-
         if (obj.get("enabled")) |ev| if (ev == .bool) {
             next.enabled = ev.bool;
         };
-        if (obj.get("relay_url")) |uv| if (uv == .string) {
-            if (next.relay_url.len > 0) self.allocator.free(next.relay_url);
-            const cleaned = std.mem.trimEnd(u8, std.mem.trim(u8, uv.string, " \t\r\n"), "/");
-            next.relay_url = try dupeOrEmpty(self.allocator, cleaned);
-        };
-        if (obj.get("host_name")) |hv| if (hv == .string) {
-            if (next.host_name.len > 0) self.allocator.free(next.host_name);
-            next.host_name = try dupeOrEmpty(self.allocator, std.mem.trim(u8, hv.string, " \t\r\n"));
-        };
-        if (obj.get("registration_key")) |kv| if (kv == .string) {
-            if (next.registration_key.len > 0) self.allocator.free(next.registration_key);
-            next.registration_key = try dupeOrEmpty(self.allocator, std.mem.trim(u8, kv.string, " \t\r\n"));
-        };
-
-        if (next.relay_url.len > 0) {
-            const validated = normalizeRelayHttpUrlAlloc(a, next.relay_url) catch {
-                self.mu.unlock(io);
-                return error.InvalidRelayUrl;
+        inline for (.{ "relay_url", "host_name", "registration_key" }) |name| {
+            if (obj.get(name)) |v| if (v == .string) {
+                const trimmed_value = std.mem.trim(u8, v.string, " \t\r\n");
+                const replacement = try dupeOrEmpty(self.allocator, if (comptime std.mem.eql(u8, name, "relay_url")) std.mem.trimEnd(u8, trimmed_value, "/") else trimmed_value);
+                if (@field(next, name).len > 0) self.allocator.free(@field(next, name));
+                @field(next, name) = replacement;
             };
-            a.free(validated);
         }
-        if (next.enabled and next.relay_url.len == 0) {
-            self.mu.unlock(io);
-            return error.RelayUrlRequired;
-        }
+        if (next.relay_url.len > 0) {
+            a.free(normalizeRelayHttpUrlAlloc(a, next.relay_url) catch return error.InvalidRelayUrl);
+        } else if (next.enabled) return error.RelayUrlRequired;
 
         const clean_json = try serializeConfigJsonAlloc(a, next);
         errdefer a.free(clean_json);
-
+        if (persist) |write| try write(ctx, clean_json);
         self.cfg.deinit(self.allocator);
         self.cfg = next;
+        next = .{};
         self.host_gen +%= 1;
         const my_gen = self.host_gen;
         if (self.active_ws) |ws| ws.signalClose();
@@ -1410,7 +1404,7 @@ pub const RelayManager = struct {
             self.worker_cv.broadcast(io);
         }
         self.mu.unlock(io);
-
+        locked = false;
         const st = try self.statusJsonAlloc(a);
         return .{ .clean_config_json = clean_json, .status_json = st };
     }

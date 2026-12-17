@@ -935,233 +935,233 @@ pub const PtySession = struct {
         return self;
     }
 
-/// Minimal ECMA-48 / VT500 stream scanner that answers stateless terminal
-/// capability queries (DA1, DA2, DSR-5, XTVERSION) directly on the PTY.
-/// Answering in `PtySession.readLoop` guarantees sub-millisecond, strictly
-/// in-order responses even before a GUI attaches (e.g. `fish` startup DA1 probe).
-pub const VtQueryResponder = struct {
-    state: State = .ground,
-    prefix: u8 = 0,
-    params: [24]u8 = undefined,
-    param_len: usize = 0,
-    has_inter: bool = false,
-    overflow: bool = false,
+    /// Minimal ECMA-48 / VT500 stream scanner that answers stateless terminal
+    /// capability queries (DA1, DA2, DSR-5, XTVERSION) directly on the PTY.
+    /// Answering in `PtySession.readLoop` guarantees sub-millisecond, strictly
+    /// in-order responses even before a GUI attaches (e.g. `fish` startup DA1 probe).
+    pub const VtQueryResponder = struct {
+        state: State = .ground,
+        prefix: u8 = 0,
+        params: [24]u8 = undefined,
+        param_len: usize = 0,
+        has_inter: bool = false,
+        overflow: bool = false,
 
-    const State = enum { ground, esc, esc_inter, csi, str_body, str_esc };
+        const State = enum { ground, esc, esc_inter, csi, str_body, str_esc };
 
-    fn resetCsi(self: *VtQueryResponder) void {
-        self.prefix = 0;
-        self.param_len = 0;
-        self.has_inter = false;
-        self.overflow = false;
-    }
+        fn resetCsi(self: *VtQueryResponder) void {
+            self.prefix = 0;
+            self.param_len = 0;
+            self.has_inter = false;
+            self.overflow = false;
+        }
 
-    pub fn feed(self: *VtQueryResponder, bytes: []const u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), []const u8) void) void {
-        for (bytes) |b| {
-            if (b == 0x18 or b == 0x1a) {
-                self.state = .ground;
-                continue;
-            }
-            if (b == 0x1b) {
-                if (self.state == .str_body) {
-                    self.state = .str_esc;
-                } else {
-                    self.resetCsi();
-                    self.state = .esc;
+        pub fn feed(self: *VtQueryResponder, bytes: []const u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), []const u8) void) void {
+            for (bytes) |b| {
+                if (b == 0x18 or b == 0x1a) {
+                    self.state = .ground;
+                    continue;
                 }
-                continue;
-            }
-            switch (self.state) {
-                .ground => {},
-                .esc => switch (b) {
-                    '[' => {
+                if (b == 0x1b) {
+                    if (self.state == .str_body) {
+                        self.state = .str_esc;
+                    } else {
                         self.resetCsi();
-                        self.state = .csi;
-                    },
-                    ']', 'P', 'X', '^', '_' => self.state = .str_body,
-                    0x20...0x2f => self.state = .esc_inter,
-                    else => self.state = .ground,
-                },
-                .esc_inter => switch (b) {
-                    0x20...0x2f => {},
-                    else => self.state = .ground,
-                },
-                .str_body => {
-                    if (b == 0x07) self.state = .ground;
-                },
-                .str_esc => switch (b) {
-                    '\\' => self.state = .ground,
-                    0x07 => self.state = .ground,
-                    else => self.state = .str_body,
-                },
-                .csi => {
-                    if (b < 0x20) continue; // C0 controls execute within CSI without aborting it.
-                    if (b >= 0x40 and b <= 0x7e) {
-                        const params = self.params[0..self.param_len];
-                        const reply: ?[]const u8 = if (!self.overflow and !self.has_inter) blk: {
-                            if (b == 'c' and self.prefix == 0 and (params.len == 0 or std.mem.eql(u8, params, "0")))
-                                break :blk "\x1b[?62;22c";
-                            if (b == 'c' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
-                                break :blk "\x1b[>1;0;0c";
-                            if (b == 'n' and self.prefix == 0 and std.mem.eql(u8, params, "5"))
-                                break :blk "\x1b[0n";
-                            if (b == 'q' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
-                                break :blk "\x1bP>|Kephal\x1b\\";
-                            break :blk null;
-                        } else null;
-                        self.state = .ground;
-                        if (reply) |r| emit(ctx, r);
-                    } else if (b >= 0x20 and b <= 0x2f) {
-                        self.has_inter = true;
-                    } else if (b >= 0x3c and b <= 0x3f and self.param_len == 0 and !self.has_inter and self.prefix == 0) {
-                        self.prefix = b;
-                    } else if ((b >= '0' and b <= '9') or b == ';' or b == ':') {
-                        if (self.has_inter) {
-                            self.overflow = true;
-                        } else if (self.param_len < self.params.len) {
-                            self.params[self.param_len] = b;
-                            self.param_len += 1;
-                        } else {
-                            self.overflow = true;
-                        }
-                    } else {
-                        self.state = .ground;
+                        self.state = .esc;
                     }
-                },
+                    continue;
+                }
+                switch (self.state) {
+                    .ground => {},
+                    .esc => switch (b) {
+                        '[' => {
+                            self.resetCsi();
+                            self.state = .csi;
+                        },
+                        ']', 'P', 'X', '^', '_' => self.state = .str_body,
+                        0x20...0x2f => self.state = .esc_inter,
+                        else => self.state = .ground,
+                    },
+                    .esc_inter => switch (b) {
+                        0x20...0x2f => {},
+                        else => self.state = .ground,
+                    },
+                    .str_body => {
+                        if (b == 0x07) self.state = .ground;
+                    },
+                    .str_esc => switch (b) {
+                        '\\' => self.state = .ground,
+                        0x07 => self.state = .ground,
+                        else => self.state = .str_body,
+                    },
+                    .csi => {
+                        if (b < 0x20) continue; // C0 controls execute within CSI without aborting it.
+                        if (b >= 0x40 and b <= 0x7e) {
+                            const params = self.params[0..self.param_len];
+                            const reply: ?[]const u8 = if (!self.overflow and !self.has_inter) blk: {
+                                if (b == 'c' and self.prefix == 0 and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                    break :blk "\x1b[?62;22c";
+                                if (b == 'c' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                    break :blk "\x1b[>1;0;0c";
+                                if (b == 'n' and self.prefix == 0 and std.mem.eql(u8, params, "5"))
+                                    break :blk "\x1b[0n";
+                                if (b == 'q' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                    break :blk "\x1bP>|Kephal\x1b\\";
+                                break :blk null;
+                            } else null;
+                            self.state = .ground;
+                            if (reply) |r| emit(ctx, r);
+                        } else if (b >= 0x20 and b <= 0x2f) {
+                            self.has_inter = true;
+                        } else if (b >= 0x3c and b <= 0x3f and self.param_len == 0 and !self.has_inter and self.prefix == 0) {
+                            self.prefix = b;
+                        } else if ((b >= '0' and b <= '9') or b == ';' or b == ':') {
+                            if (self.has_inter) {
+                                self.overflow = true;
+                            } else if (self.param_len < self.params.len) {
+                                self.params[self.param_len] = b;
+                                self.param_len += 1;
+                            } else {
+                                self.overflow = true;
+                            }
+                        } else {
+                            self.state = .ground;
+                        }
+                    },
+                }
             }
         }
-    }
-};
+    };
 
-/// Streaming zero-allocation filter that strips `OSC 133;A` (`\x1b]133;A[;...](BEL|ST)`)
-/// from Windows ConPTY output.
-///
-/// Windows ConPTY (`OpenConsole.exe`) does not model FinalTerm `OSC 133;A` `fresh-line`
-/// cursor movement: during Reedline/Nushell prompt redraws it positions the cursor at
-/// column `cols - 1` on the bottom row (`CSI <cols>C` / `CUP <rows>;<2*cols+1>`) and
-/// flushes `OSC 133;A` right before repositioning back to the prompt row. Strict VT
-/// emulators such as `libghostty-vt` execute `fresh-line` (`\r\n`) on `OSC 133;A` when
-/// `cursor.x > 0`, scrolling the entire screen up by one line on every keystroke.
-/// Other `OSC 133` marks (`P`/`B`/`C`/`D`) and all other OSC sequences pass untouched.
-pub const ConPtyOsc133AFilter = struct {
-    state: State = .ground,
-    pending: [target.len]u8 = undefined,
-    pending_len: usize = 0,
+    /// Streaming zero-allocation filter that strips `OSC 133;A` (`\x1b]133;A[;...](BEL|ST)`)
+    /// from Windows ConPTY output.
+    ///
+    /// Windows ConPTY (`OpenConsole.exe`) does not model FinalTerm `OSC 133;A` `fresh-line`
+    /// cursor movement: during Reedline/Nushell prompt redraws it positions the cursor at
+    /// column `cols - 1` on the bottom row (`CSI <cols>C` / `CUP <rows>;<2*cols+1>`) and
+    /// flushes `OSC 133;A` right before repositioning back to the prompt row. Strict VT
+    /// emulators such as `libghostty-vt` execute `fresh-line` (`\r\n`) on `OSC 133;A` when
+    /// `cursor.x > 0`, scrolling the entire screen up by one line on every keystroke.
+    /// Other `OSC 133` marks (`P`/`B`/`C`/`D`) and all other OSC sequences pass untouched.
+    pub const ConPtyOsc133AFilter = struct {
+        state: State = .ground,
+        pending: [target.len]u8 = undefined,
+        pending_len: usize = 0,
 
-    const target = "\x1b]133;A";
-    const State = enum { ground, match_prefix, after_a, after_a_esc, drop_osc, drop_osc_esc };
+        const target = "\x1b]133;A";
+        const State = enum { ground, match_prefix, after_a, after_a_esc, drop_osc, drop_osc_esc };
 
-    fn emitByte(out: []u8, n: *usize, b: u8) void {
-        out[n.*] = b;
-        n.* += 1;
-    }
-
-    fn flushPending(self: *ConPtyOsc133AFilter, out: []u8, n: *usize) void {
-        if (self.pending_len > 0) {
-            @memcpy(out[n.* .. n.* + self.pending_len], self.pending[0..self.pending_len]);
-            n.* += self.pending_len;
-            self.pending_len = 0;
+        fn emitByte(out: []u8, n: *usize, b: u8) void {
+            out[n.*] = b;
+            n.* += 1;
         }
-    }
 
-    /// Filter `in` into `out` (`out.len` must be at least `in.len + target.len + 1`).
-    pub fn filterBuf(self: *ConPtyOsc133AFilter, in: []const u8, out: []u8) []const u8 {
-        var n: usize = 0;
-        for (in) |b| {
-            switch (self.state) {
-                .ground => {
-                    if (b == 0x1b) {
-                        self.pending[0] = 0x1b;
-                        self.pending_len = 1;
-                        self.state = .match_prefix;
-                    } else {
-                        emitByte(out, &n, b);
-                    }
-                },
-                .match_prefix => {
-                    if (b == target[self.pending_len]) {
-                        self.pending[self.pending_len] = b;
-                        self.pending_len += 1;
-                        if (self.pending_len == target.len) self.state = .after_a;
-                    } else if (b == 0x1b) {
-                        self.flushPending(out, &n);
-                        self.pending[0] = 0x1b;
-                        self.pending_len = 1;
-                    } else {
-                        self.flushPending(out, &n);
-                        emitByte(out, &n, b);
-                        self.state = .ground;
-                    }
-                },
-                .after_a => {
-                    if (b == 0x07) {
-                        self.pending_len = 0;
-                        self.state = .ground;
-                    } else if (b == ';') {
-                        self.pending_len = 0;
-                        self.state = .drop_osc;
-                    } else if (b == 0x1b) {
-                        self.state = .after_a_esc;
-                    } else {
-                        self.flushPending(out, &n);
-                        emitByte(out, &n, b);
-                        self.state = .ground;
-                    }
-                },
-                .after_a_esc => {
-                    if (b == '\\') {
-                        self.pending_len = 0;
-                        self.state = .ground;
-                    } else {
-                        self.flushPending(out, &n);
-                        if (b == ']') {
-                            self.pending[0] = 0x1b;
-                            self.pending[1] = ']';
-                            self.pending_len = 2;
-                            self.state = .match_prefix;
-                        } else if (b == 0x1b) {
-                            emitByte(out, &n, 0x1b);
+        fn flushPending(self: *ConPtyOsc133AFilter, out: []u8, n: *usize) void {
+            if (self.pending_len > 0) {
+                @memcpy(out[n.* .. n.* + self.pending_len], self.pending[0..self.pending_len]);
+                n.* += self.pending_len;
+                self.pending_len = 0;
+            }
+        }
+
+        /// Filter `in` into `out` (`out.len` must be at least `in.len + target.len + 1`).
+        pub fn filterBuf(self: *ConPtyOsc133AFilter, in: []const u8, out: []u8) []const u8 {
+            var n: usize = 0;
+            for (in) |b| {
+                switch (self.state) {
+                    .ground => {
+                        if (b == 0x1b) {
                             self.pending[0] = 0x1b;
                             self.pending_len = 1;
                             self.state = .match_prefix;
                         } else {
+                            emitByte(out, &n, b);
+                        }
+                    },
+                    .match_prefix => {
+                        if (b == target[self.pending_len]) {
+                            self.pending[self.pending_len] = b;
+                            self.pending_len += 1;
+                            if (self.pending_len == target.len) self.state = .after_a;
+                        } else if (b == 0x1b) {
+                            self.flushPending(out, &n);
+                            self.pending[0] = 0x1b;
+                            self.pending_len = 1;
+                        } else {
+                            self.flushPending(out, &n);
+                            emitByte(out, &n, b);
+                            self.state = .ground;
+                        }
+                    },
+                    .after_a => {
+                        if (b == 0x07) {
+                            self.pending_len = 0;
+                            self.state = .ground;
+                        } else if (b == ';') {
+                            self.pending_len = 0;
+                            self.state = .drop_osc;
+                        } else if (b == 0x1b) {
+                            self.state = .after_a_esc;
+                        } else {
+                            self.flushPending(out, &n);
+                            emitByte(out, &n, b);
+                            self.state = .ground;
+                        }
+                    },
+                    .after_a_esc => {
+                        if (b == '\\') {
+                            self.pending_len = 0;
+                            self.state = .ground;
+                        } else {
+                            self.flushPending(out, &n);
+                            if (b == ']') {
+                                self.pending[0] = 0x1b;
+                                self.pending[1] = ']';
+                                self.pending_len = 2;
+                                self.state = .match_prefix;
+                            } else if (b == 0x1b) {
+                                emitByte(out, &n, 0x1b);
+                                self.pending[0] = 0x1b;
+                                self.pending_len = 1;
+                                self.state = .match_prefix;
+                            } else {
+                                emitByte(out, &n, 0x1b);
+                                emitByte(out, &n, b);
+                                self.state = .ground;
+                            }
+                        }
+                    },
+                    .drop_osc => {
+                        if (b == 0x07) {
+                            self.state = .ground;
+                        } else if (b == 0x1b) {
+                            self.state = .drop_osc_esc;
+                        }
+                    },
+                    .drop_osc_esc => {
+                        if (b == '\\' or b == 0x07) {
+                            self.state = .ground;
+                        } else if (b == 0x1b) {
+                            // stay in drop_osc_esc
+                        } else if (b == ']') {
+                            self.pending[0] = 0x1b;
+                            self.pending[1] = ']';
+                            self.pending_len = 2;
+                            self.state = .match_prefix;
+                        } else {
+                            // ECMA-48: unexpected ESC aborts the OSC string and starts a new sequence.
                             emitByte(out, &n, 0x1b);
                             emitByte(out, &n, b);
                             self.state = .ground;
                         }
-                    }
-                },
-                .drop_osc => {
-                    if (b == 0x07) {
-                        self.state = .ground;
-                    } else if (b == 0x1b) {
-                        self.state = .drop_osc_esc;
-                    }
-                },
-                .drop_osc_esc => {
-                    if (b == '\\' or b == 0x07) {
-                        self.state = .ground;
-                    } else if (b == 0x1b) {
-                        // stay in drop_osc_esc
-                    } else if (b == ']') {
-                        self.pending[0] = 0x1b;
-                        self.pending[1] = ']';
-                        self.pending_len = 2;
-                        self.state = .match_prefix;
-                    } else {
-                        // ECMA-48: unexpected ESC aborts the OSC string and starts a new sequence.
-                        emitByte(out, &n, 0x1b);
-                        emitByte(out, &n, b);
-                        self.state = .ground;
-                    }
-                },
+                    },
+                }
             }
+            return out[0..n];
         }
-        return out[0..n];
-    }
-};
+    };
 
-fn readLoop(self: *PtySession) void {
+    fn readLoop(self: *PtySession) void {
         const live_threads = self.owner_live_threads;
         defer if (live_threads) |c| {
             _ = c.fetchSub(1, .acq_rel);
@@ -3036,7 +3036,6 @@ pub const PtyManager = struct {
         return s;
     }
 
-
     /// retainPane for input and resize: an unknown terminal is NotFound, an
     /// unknown pane of a known terminal is PaneNotFound.
     pub fn retainPaneChecked(self: *PtyManager, kind: TerminalKind, key: []const u8, pane: u32) error{ NotFound, PaneNotFound }!*PtySession {
@@ -3194,22 +3193,42 @@ pub const PtyManager = struct {
         a.free(try self.saveConfigJsonAlloc(a, raw));
     }
 
+    const ConfigInput = struct {
+        host: []const u8 = "",
+        shell: []const u8 = "",
+        custom_host_path: ?[]const u8 = null,
+        custom_host_args: ?[]const u8 = null,
+        custom_shell_path: ?[]const u8 = null,
+        custom_shell_args: ?[]const u8 = null,
+        program_resume: ?bool = null,
+    };
+
+    /// Resolve omitted settings before publishing anything to the live PTY.
+    pub fn previewConfigJsonAlloc(self: *PtyManager, a: Allocator, params_json: []const u8) ![]u8 {
+        if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) return self.configObjectJsonAlloc(a);
+        const parsed = try shared.protocol.parse(ConfigInput, a, params_json);
+        defer parsed.deinit();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const cfg = try self.ensureConfigLocked();
+        var next = parsed.value;
+        if (next.host.len == 0) next.host = cfg.host;
+        if (next.shell.len == 0) next.shell = cfg.shell;
+        inline for (.{ "custom_host_path", "custom_host_args", "custom_shell_path", "custom_shell_args" }) |name| {
+            if (@field(next, name) == null) @field(next, name) = @field(cfg, name);
+        }
+        if (next.program_resume == null) next.program_resume = cfg.program_resume;
+        return std.json.Stringify.valueAlloc(a, next, .{ .emit_null_optional_fields = false });
+    }
+
     pub fn saveConfigJsonAlloc(self: *PtyManager, a: Allocator, params_json: []const u8) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        const P = struct {
-            host: []const u8 = "",
-            shell: []const u8 = "",
-            custom_host_path: []const u8 = "",
-            custom_host_args: []const u8 = "",
-            custom_shell_path: []const u8 = "",
-            custom_shell_args: []const u8 = "",
-            program_resume: ?bool = null,
-        };
         if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) {
-            const parsed = try shared.protocol.parse(P, a, params_json);
+            const parsed = try shared.protocol.parse(ConfigInput, a, params_json);
             defer parsed.deinit();
             const cfg = try self.ensureConfigLocked();
             if (parsed.value.host.len > 0) {
@@ -3223,9 +3242,11 @@ pub const PtyManager = struct {
                 cfg.shell = v;
             }
             inline for (.{ "custom_host_path", "custom_host_args", "custom_shell_path", "custom_shell_args" }) |fname| {
-                const v = try self.allocator.dupe(u8, @field(parsed.value, fname));
-                self.allocator.free(@field(cfg, fname));
-                @field(cfg, fname) = v;
+                if (@field(parsed.value, fname)) |value| {
+                    const v = try self.allocator.dupe(u8, value);
+                    self.allocator.free(@field(cfg, fname));
+                    @field(cfg, fname) = v;
+                }
             }
             if (parsed.value.program_resume) |v| cfg.program_resume = v;
         }

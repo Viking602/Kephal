@@ -745,11 +745,11 @@ pub fn paintReadCode(
         .start_line = info.start_line,
         .width_q = width_q,
         .scale_q = scale_q,
-        .lang = @intFromEnum(lang),
+        .lang = @backingInt(lang),
         .flags = (@as(u32, @intFromBool(truncated_in)) << 0) |
             (@as(u32, @intFromBool(light_spring)) << 1) |
             (@as(u32, @intFromBool(c.palette.dark)) << 2) |
-            (@as(u32, @intFromEnum(c.palette.preset)) << 3),
+            (@as(u32, @backingInt(c.palette.preset)) << 3),
     };
     sig_h.update(std.mem.asBytes(&meta_sig));
     const card_sig = sig_h.final();
@@ -911,7 +911,7 @@ pub fn paintReadCode(
         defer c.scene.popClip() catch unreachable;
         const body_y = frame.y + 1 + header_h + 1;
         if (info.live and f.s.stream_config.wait_figure) {
-            try stream.paintWaitFigure(c, rect(frame.x + 12, body_y + 8, 18, 18), f.s.stream_config.resolveEffect(.code), !c.scheduler.reduce_motion, 1.0);
+            try stream.paintWaitFigure(c, rect(frame.x + 12, body_y + 8, 18, 18), true);
         } else {
             const msg = if (info.live) f.s.tr("Reading…", "正在读取…") else f.s.tr("No output", "无输出");
             try c.labelStyled(rect(frame.x + 12, body_y, @max(0, frame.w - 24), card.body_h), msg, .{ .px = 12, .color = c.palette.text_subtle });
