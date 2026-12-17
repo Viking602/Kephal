@@ -121,10 +121,24 @@ OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 [[ "$OUT_DIR" == /* ]] || OUT_DIR="$PWD/$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
+url_encode_path() {
+  local LC_ALL=C
+  local input="$1" out="" i ch
+  for ((i = 0; i < ${#input}; i++)); do
+    ch="${input:i:1}"
+    case "$ch" in
+      [a-zA-Z0-9.~_/-]) out+="$ch" ;;
+      *) printf -v ch '%%%02X' "'$ch"; out+="$ch" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+ENCODED_ROOT="$(url_encode_path "${ROOT}")"
 if [[ -d "$ROOT/.git" ]]; then
-  FLAKE_URI="git+file://${ROOT}"
+  FLAKE_URI="git+file://${ENCODED_ROOT}?shallow=1"
 else
-  FLAKE_URI="path:${ROOT}"
+  FLAKE_URI="path:${ENCODED_ROOT}"
 fi
 
 echo "Building Nix package ${NIX_ATTR} (${APP_VERSION}, ${NIX_SYSTEM})..."
@@ -193,11 +207,12 @@ STAGE_DIR="${WORK_DIR}/${ARCHIVE_PREFIX}"
 mkdir -p "${STAGE_DIR}/store"
 
 echo "Exporting Nix binary cache entry (compression=none before zstd archive)..."
+ENCODED_STAGE_STORE="$(url_encode_path "${STAGE_DIR}/store")"
 nix copy \
   --extra-experimental-features 'nix-command flakes' \
   --no-recursive \
   --no-check-sigs \
-  --to "file://${STAGE_DIR}/store?compression=none" \
+  --to "file://${ENCODED_STAGE_STORE}?compression=none" \
   "$STORE_PATH"
 
 printf '%s\n' "$STORE_PATH" > "${STAGE_DIR}/store-path.txt"
@@ -210,6 +225,21 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 STORE_PATH="$(tr -d '\r\n' < "$HERE/store-path.txt")"
 
+url_encode_path() {
+  local LC_ALL=C
+  local input="$1" out="" i ch
+  for ((i = 0; i < ${#input}; i++)); do
+    ch="${input:i:1}"
+    case "$ch" in
+      [a-zA-Z0-9.~_/-]) out+="$ch" ;;
+      *) printf -v ch '%%%02X' "'$ch"; out+="$ch" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+STORE_URI="file://$(url_encode_path "${HERE}/store")"
+
 if ! command -v nix >/dev/null 2>&1; then
   echo "error: nix is not installed or not on PATH" >&2
   exit 1
@@ -218,7 +248,7 @@ fi
 if ! nix --extra-experimental-features 'nix-command flakes' path-info "$STORE_PATH" >/dev/null 2>&1; then
   echo "Importing prebuilt Kephal Nix store path into /nix/store..."
   if ! nix-store --realise "$STORE_PATH" \
-    --option extra-substituters "file://${HERE}/store" \
+    --option extra-substituters "$STORE_URI" \
     --option require-sigs false; then
     cat >&2 <<EOF
 
@@ -226,7 +256,7 @@ Note: Importing an unsigned local Nix cache into a multi-user /nix/store require
 a trusted Nix user or root privileges. Run:
 
   sudo nix-store --realise "${STORE_PATH}" \\
-    --option extra-substituters "file://${HERE}/store" \\
+    --option extra-substituters "${STORE_URI}" \\
     --option require-sigs false
   nix profile install "${STORE_PATH}"
 EOF
