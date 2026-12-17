@@ -279,6 +279,35 @@ const commands = [_]root.settings.Command{
     .{ .id = "hud", .label = "Telemetry dashboard" },
     .{ .id = "chat", .label = "Chat workbench" },
 };
+pub const ThreadTarget = struct { runtime: Str, model: Str, provider: Str, effort: Str };
+
+fn withProjectDefaults(last: ThreadTarget, pr: p.Project) ThreadTarget {
+    const rt = p.canonicalRuntimeId(pr.DefaultRuntime);
+    if (rt.len == 0 and pr.DefaultModel.len == 0) {
+        var next = last;
+        next.effort = fallback(pr.DefaultEffort, last.effort);
+        return next;
+    }
+    // A provider remembered for a different project must not qualify this model.
+    return .{ .runtime = fallback(rt, last.runtime), .model = pr.DefaultModel, .provider = "", .effort = pr.DefaultEffort };
+}
+
+pub fn newThreadDefaults(d: *D, id: Str) ThreadTarget {
+    const pref = d.prefs.value;
+    const last: ThreadTarget = .{ .runtime = p.canonicalRuntimeId(pref.LastRuntime), .model = pref.LastModel, .provider = pref.LastProvider, .effort = pref.LastEffort };
+    if (id.len > 0) if (d.store.snapshot) |snap| {
+        for (snap.value.Projects orelse &.{}) |pr| if (same(pr.ID, id)) return withProjectDefaults(last, pr);
+    };
+    return last;
+}
+
+test "new thread project defaults take precedence without leaking the last provider" {
+    const last: ThreadTarget = .{ .runtime = "pi", .model = "one", .provider = "custom", .effort = "low" };
+    try std.testing.expectEqualDeep(last, withProjectDefaults(last, .{}));
+    const project_target = withProjectDefaults(last, .{ .DefaultRuntime = "codex", .DefaultModel = "two", .DefaultEffort = "high" });
+    try std.testing.expectEqualDeep(ThreadTarget{ .runtime = "codex", .model = "two", .provider = "", .effort = "high" }, project_target);
+}
+
 pub fn project(d: *D) void {
     const m = &d.catalog;
     const store_changed = m.store_projection_revision != d.store.dirty_any;
@@ -440,10 +469,11 @@ pub fn project(d: *D) void {
     }
     view.favorites = m.favorites;
     d.modal.data = view;
-    d.work.last_runtime = d.prefs.value.LastRuntime;
-    d.work.last_model = d.prefs.value.LastModel;
-    d.work.last_provider = d.prefs.value.LastProvider;
-    d.work.last_effort = d.prefs.value.LastEffort;
+    const target = newThreadDefaults(d, if (d.store.active_thread.len == 0) d.store.active_project else "");
+    d.work.last_runtime = target.runtime;
+    d.work.last_model = target.model;
+    d.work.last_provider = target.provider;
+    d.work.last_effort = target.effort;
     d.work.runtimes = m.runtimes;
     d.work.quotas = m.quotas;
     d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
@@ -1353,131 +1383,131 @@ fn matchesCurrentTerminalReply(
 }
 
 pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
-        const update = try result.decode(struct {
-            frame: ?TerminalFrame = null,
-            raw: ?Str = null,
-            seq: i64 = 0,
-            reset: bool = false,
-            replay: bool = false,
-            cols: u16 = 0,
-            rows: u16 = 0,
-            ended: bool = false,
-            active: i32 = 0,
-            pane: i32 = 0,
-            layout_rev: i64 = 0,
-            cwd: Str = "",
-            title: Str = "",
-            location: Str = "",
-            remote_target: Str = "",
-            agent: Str = "",
-        }, d.a);
-        defer update.deinit();
-        if (update.value.frame) |f| {
-            if (f.Sequence > 0 and f.Sequence <= d.terminal_seq) return false;
-            const pane_changed = d.terminal_pane != f.Active;
-            d.terminal_seq = f.Sequence;
-            d.terminal_pane = f.Active;
-            if (try paintTerminal(d, f) or pane_changed) d.c.requestFrame();
-        } else if (update.value.raw != null or update.value.seq > 0 or update.value.ended) {
-            if (update.value.seq > 0 and update.value.seq <= d.terminal_seq) return false;
-            const pane_changed = d.terminal_pane != update.value.active;
-            if (update.value.seq > 0) d.terminal_seq = update.value.seq;
-            d.terminal_pane = update.value.active;
-            if (update.value.active > 0 and d.pane.terminal.hasLayout()) d.pane.terminal.active_pane = update.value.active;
-            if (update.value.pane > 0 and d.pane.terminal.root_pane == 0) {
-                d.pane.terminal.root_pane = update.value.pane;
-                try syncPaneStreams(d);
-            }
-            if (update.value.layout_rev > d.pane.terminal.layout_rev) try requestTerminalLayout(d, update.value.layout_rev);
-            // A split terminal ends only when every pane in the layout has ended
-            // (docs/terminal-panes.md, Amendment 1). An ended pane keeps its screen.
-            if (update.value.ended and d.pane.terminal.hasLayout()) {
-                const id = if (update.value.pane > 0) update.value.pane else d.pane.terminal.root_pane;
-                try d.pane.terminal.markPaneEnded(id);
-                if (!d.pane.terminal.allPanesEnded()) {
-                    try requestTerminalLayout(d, null);
-                    d.c.requestFrame();
-                    return true;
-                }
-                try endTerminal(d);
+    const update = try result.decode(struct {
+        frame: ?TerminalFrame = null,
+        raw: ?Str = null,
+        seq: i64 = 0,
+        reset: bool = false,
+        replay: bool = false,
+        cols: u16 = 0,
+        rows: u16 = 0,
+        ended: bool = false,
+        active: i32 = 0,
+        pane: i32 = 0,
+        layout_rev: i64 = 0,
+        cwd: Str = "",
+        title: Str = "",
+        location: Str = "",
+        remote_target: Str = "",
+        agent: Str = "",
+    }, d.a);
+    defer update.deinit();
+    if (update.value.frame) |f| {
+        if (f.Sequence > 0 and f.Sequence <= d.terminal_seq) return false;
+        const pane_changed = d.terminal_pane != f.Active;
+        d.terminal_seq = f.Sequence;
+        d.terminal_pane = f.Active;
+        if (try paintTerminal(d, f) or pane_changed) d.c.requestFrame();
+    } else if (update.value.raw != null or update.value.seq > 0 or update.value.ended) {
+        if (update.value.seq > 0 and update.value.seq <= d.terminal_seq) return false;
+        const pane_changed = d.terminal_pane != update.value.active;
+        if (update.value.seq > 0) d.terminal_seq = update.value.seq;
+        d.terminal_pane = update.value.active;
+        if (update.value.active > 0 and d.pane.terminal.hasLayout()) d.pane.terminal.active_pane = update.value.active;
+        if (update.value.pane > 0 and d.pane.terminal.root_pane == 0) {
+            d.pane.terminal.root_pane = update.value.pane;
+            try syncPaneStreams(d);
+        }
+        if (update.value.layout_rev > d.pane.terminal.layout_rev) try requestTerminalLayout(d, update.value.layout_rev);
+        // A split terminal ends only when every pane in the layout has ended
+        // (docs/terminal-panes.md, Amendment 1). An ended pane keeps its screen.
+        if (update.value.ended and d.pane.terminal.hasLayout()) {
+            const id = if (update.value.pane > 0) update.value.pane else d.pane.terminal.root_pane;
+            try d.pane.terminal.markPaneEnded(id);
+            if (!d.pane.terminal.allPanesEnded()) {
+                try requestTerminalLayout(d, null);
+                d.c.requestFrame();
                 return true;
             }
-            const was_ended = d.terminal_ended;
-            var meta_changed = d.terminal_ended != update.value.ended or d.pane.terminal.exited != update.value.ended;
-            d.terminal_ended = update.value.ended;
-            d.pane.terminal.exited = update.value.ended;
-            if (update.value.ended and !was_ended) {
-                try endTerminal(d);
-                return true;
-            }
-            var grid_changed = false;
-            if ((update.value.reset or update.value.replay) and update.value.cols > 0 and update.value.rows > 0) {
-                d.pane.terminal.resizeVtForReplay(update.value.cols, update.value.rows) catch {};
-            }
-            if (update.value.reset) {
-                try d.pane.terminal.feed("\x1b[0m\x1b[3J\x1b[2J\x1b[H");
-                grid_changed = true;
-            }
-            if (update.value.raw) |b64| if (b64.len > 0) {
-                const dec = std.base64.standard.Decoder;
-                if (dec.calcSizeForSlice(b64)) |sz| {
-                    const decoded = try d.a.alloc(u8, sz);
-                    defer d.a.free(decoded);
-                    if (dec.decode(decoded, b64)) |_| {
-                        if (decoded.len > 0) {
-                            // Coalesce all chunks arriving in a single UI turn directly into
-                            // libghostty-vt; paintTerminal's refreshGrid snapshots once in-place
-                            // instead of allocating & diffing the full grid on every chunk.
-                            try d.pane.terminal.feed(decoded);
-                            if (d.work.surface == .terminal) if (d.config.on_first_terminal_output) |f| {
-                                d.config.on_first_terminal_output = null;
-                                f();
-                            };
-                            grid_changed = true;
-                        }
-                    } else |_| {}
+            try endTerminal(d);
+            return true;
+        }
+        const was_ended = d.terminal_ended;
+        var meta_changed = d.terminal_ended != update.value.ended or d.pane.terminal.exited != update.value.ended;
+        d.terminal_ended = update.value.ended;
+        d.pane.terminal.exited = update.value.ended;
+        if (update.value.ended and !was_ended) {
+            try endTerminal(d);
+            return true;
+        }
+        var grid_changed = false;
+        if ((update.value.reset or update.value.replay) and update.value.cols > 0 and update.value.rows > 0) {
+            d.pane.terminal.resizeVtForReplay(update.value.cols, update.value.rows) catch {};
+        }
+        if (update.value.reset) {
+            try d.pane.terminal.feed("\x1b[0m\x1b[3J\x1b[2J\x1b[H");
+            grid_changed = true;
+        }
+        if (update.value.raw) |b64| if (b64.len > 0) {
+            const dec = std.base64.standard.Decoder;
+            if (dec.calcSizeForSlice(b64)) |sz| {
+                const decoded = try d.a.alloc(u8, sz);
+                defer d.a.free(decoded);
+                if (dec.decode(decoded, b64)) |_| {
+                    if (decoded.len > 0) {
+                        // Coalesce all chunks arriving in a single UI turn directly into
+                        // libghostty-vt; paintTerminal's refreshGrid snapshots once in-place
+                        // instead of allocating & diffing the full grid on every chunk.
+                        try d.pane.terminal.feed(decoded);
+                        if (d.work.surface == .terminal) if (d.config.on_first_terminal_output) |f| {
+                            d.config.on_first_terminal_output = null;
+                            f();
+                        };
+                        grid_changed = true;
+                    }
                 } else |_| {}
-            };
-            const vt_title = if (d.pane.terminal.grid) |g| meaningfulTerminalTitle(g.title) else "";
-            const live_title = fallback(update.value.title, fallback(vt_title, update.value.location));
-            const live_sub = if (update.value.remote_target.len > 0 and !same(update.value.remote_target, live_title))
+            } else |_| {}
+        };
+        const vt_title = if (d.pane.terminal.grid) |g| meaningfulTerminalTitle(g.title) else "";
+        const live_title = fallback(update.value.title, fallback(vt_title, update.value.location));
+        const live_sub = if (update.value.remote_target.len > 0 and !same(update.value.remote_target, live_title))
+            update.value.remote_target
+        else
+            fallback(update.value.location, update.value.cwd);
+        if (live_sub.len > 0 and (d.pane.terminal.cwd_hint.len == 0 or !same(d.pane.terminal.cwd_hint, live_sub))) {
+            d.pane.terminal.cwd_hint = try d.own(live_sub);
+            meta_changed = true;
+        }
+        if (update.value.remote_target.len > 0 and (d.pane.terminal.host_label.len == 0 or !same(d.pane.terminal.host_label, update.value.remote_target))) {
+            d.pane.terminal.host_label = try d.own(update.value.remote_target);
+            meta_changed = true;
+        }
+        // Immediately reflect live title / SSH host / CWD changes in the active CLI sidebar tab & top header.
+        if (d.terminal_is_cli and d.terminal_target.len > 0) {
+            const live_cwd = if (update.value.remote_target.len > 0 and !same(update.value.remote_target, live_title))
                 update.value.remote_target
             else
-                fallback(update.value.location, update.value.cwd);
-            if (live_sub.len > 0 and (d.pane.terminal.cwd_hint.len == 0 or !same(d.pane.terminal.cwd_hint, live_sub))) {
-                d.pane.terminal.cwd_hint = try d.own(live_sub);
-                meta_changed = true;
-            }
-            if (update.value.remote_target.len > 0 and (d.pane.terminal.host_label.len == 0 or !same(d.pane.terminal.host_label, update.value.remote_target))) {
-                d.pane.terminal.host_label = try d.own(update.value.remote_target);
-                meta_changed = true;
-            }
-            // Immediately reflect live title / SSH host / CWD changes in the active CLI sidebar tab & top header.
-            if (d.terminal_is_cli and d.terminal_target.len > 0) {
-                const live_cwd = if (update.value.remote_target.len > 0 and !same(update.value.remote_target, live_title))
-                    update.value.remote_target
-                else
-                    update.value.cwd;
-                for (@constCast(d.work.cli_tabs)) |*tab| {
-                    if (!same(tab.block_id, d.terminal_target)) continue;
-                    if (live_title.len > 0 and !same(tab.title, live_title)) {
-                        tab.title = try d.own(live_title);
-                        meta_changed = true;
-                    }
-                    if (live_cwd.len > 0 and !same(tab.cwd, live_cwd)) {
-                        tab.cwd = try d.own(live_cwd);
-                        meta_changed = true;
-                    }
-                    if (!same(tab.live_agent, update.value.agent)) {
-                        tab.live_agent = try d.own(update.value.agent);
-                        meta_changed = true;
-                    }
-                    break;
+                update.value.cwd;
+            for (@constCast(d.work.cli_tabs)) |*tab| {
+                if (!same(tab.block_id, d.terminal_target)) continue;
+                if (live_title.len > 0 and !same(tab.title, live_title)) {
+                    tab.title = try d.own(live_title);
+                    meta_changed = true;
                 }
+                if (live_cwd.len > 0 and !same(tab.cwd, live_cwd)) {
+                    tab.cwd = try d.own(live_cwd);
+                    meta_changed = true;
+                }
+                if (!same(tab.live_agent, update.value.agent)) {
+                    tab.live_agent = try d.own(update.value.agent);
+                    meta_changed = true;
+                }
+                break;
             }
-            if (meta_changed or grid_changed or pane_changed) d.c.requestFrame();
         }
-        return false;
+        if (meta_changed or grid_changed or pane_changed) d.c.requestFrame();
+    }
+    return false;
 }
 const Style = struct { fg: u32 = 0, bg: u32 = 0, a: u8 = 0 };
 const TermRun = struct { x: usize = 0, t: Str = "", s: Style = .{} };
@@ -2172,6 +2202,9 @@ fn consume(d: *D, node: *const Item) !void {
     }
     const method = node.method;
     const m = &d.catalog;
+    const settings_patch = same(method, "settings.patch") or same(method, "runtimes.save") or
+        same(method, "providers.save") or same(method, "providers.delete");
+    const project_patch = same(method, "project.settings.save") or same(method, "project.settings.reset");
     if (m.computer_poll == node.ticket) m.computer_poll = null;
     const github_load = gitHubLoad(d, method);
     if (github_load) |load| {
@@ -2249,7 +2282,7 @@ fn consume(d: *D, node: *const Item) !void {
             setStorageMaintainResult(d, false, msg);
             return;
         }
-        if (same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
+        if (settings_patch or project_patch or same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) {
             if (d.restarting and isTransientDaemonError(err)) {
                 d.ensure(.restart) catch |e| {
@@ -2339,7 +2372,7 @@ fn consume(d: *D, node: *const Item) !void {
             setStorageMaintainResult(d, false, detail);
             return;
         }
-        if (same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
+        if (settings_patch or project_patch or same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) {
             d.restarting = false;
             d.restart_notice_pending = false;
@@ -2366,6 +2399,21 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     const bytes = result.response.value.result.bytes;
+    if (settings_patch) {
+        // A compact acknowledgement avoids putting a full, potentially
+        // credential-bearing SettingsState in the command receipt table.
+        d.store.refresh_settings = true;
+        const receipt = try p.parse(p.SettingsChange, d.a, bytes);
+        defer receipt.deinit();
+        if (receipt.value.probe) try d.rpc("probe", .{});
+        if (receipt.value.quotas) try d.rpc("providers.quotas", .{});
+        return;
+    }
+    if (project_patch) {
+        d.store.refresh_settings = true;
+        try d.rpc("extensions.get", extensionsQuery(d));
+        return;
+    }
     if (same(method, "settings.get") or same(method, "settings.save")) {
         if (node.ticket < m.settings_ticket) return;
         if (m.cli_save_ticket) |cli_ticket| {

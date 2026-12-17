@@ -3,7 +3,7 @@
 `protocol/` defines the shared IPC wire contract and golden RPC fixtures verified across the pure-Zig workspace:
 
 - **Pure-Zig Daemon (`daemon/`)**: persistent background daemon, SQLite WAL store, agent runtimes (Codex `app-server`, Claude Code `stream-json`, AGY ACP, OpenCode `opencode serve`, Pi RPC, DimAgent `dim-app-server`), MCP bridges, DAG workflow engine, Git/GitHub, PTY host, and browser sidecar coordinator (`daemon/src/core/`, `shared/src/`).
-- **Pure-Zig Desktop GUI (`gui/`)**: native GPU-accelerated frontend (Direct3D 11 on Windows, Vulkan 1.3 on macOS via MoltenVK and Linux Wayland; `gui/src/app/protocol.zig`, `gui/src/app/ipc_client.zig`).
+- **Pure-Zig Desktop GUI (`gui/`)**: native GPU-accelerated frontend (Direct3D 11 on Windows, Metal on macOS, Vulkan 1.3 on Linux Wayland; `gui/src/app/protocol.zig`, `gui/src/app/ipc_client.zig`).
 - **Pure-Zig Browser Engine (`browser-engine/`)**: out-of-process Chromium Embedded Framework (CEF 158) headless/SHM frame producer (`shared/src/`, `gui/src/rich/browser_shm.zig`).
 
 ## Transport

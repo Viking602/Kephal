@@ -323,12 +323,18 @@ jobs:
               try std.testing.expect(comp.value.config.enabled);
               try std.testing.expect(comp.value.status.installed);
               try std.testing.expectEqualStrings("granted", comp.value.status.permission_state.accessibility);
+
+              const change = try protocol.parse(protocol.SettingsChange, a, @embedFile("settings_v2"));
+              defer change.deinit();
+              try std.testing.expect(change.value.probe and !change.value.quotas);
           }
           ZIGTEST
           zig test \
-            --dep protocol --dep connect_info --dep updater_status --dep computer_status \
+            --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
             -Mroot="$TMP_TEST" \
-            -Mprotocol=gui/src/app/protocol.zig \
+            --dep shared -Mprotocol=gui/src/app/protocol.zig \
+            -Mshared=shared/src/mod.zig \
             -Mconnect_info=protocol/rpc-fixtures/connect_info.json \
             -Mupdater_status=protocol/rpc-fixtures/updater_status.json \
-            -Mcomputer_status=protocol/rpc-fixtures/computer_status.json
+            -Mcomputer_status=protocol/rpc-fixtures/computer_status.json \
+            -Msettings_v2=protocol/rpc-fixtures/settings-v2.json

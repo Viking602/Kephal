@@ -428,7 +428,11 @@ test "providers.detect_magpie syncs the local gateway models into settings" {
         try std.testing.expect(std.mem.indexOf(u8, d.settings_json, "Magpie (Local Gateway)") != null);
         try std.testing.expect(std.mem.indexOf(u8, d.settings_json, "group/coding") != null);
     }
-    const disk = try tmp.dir.readFileAlloc(io, "settings.json", a, .limited(1 << 20));
+    const index = try tmp.dir.readFileAlloc(io, "settings.json", a, .limited(1 << 20));
+    defer a.free(index);
+    try std.testing.expect(std.mem.indexOf(u8, index, "\"providers\":[\"magpie\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, index, "zz-model") == null);
+    const disk = try tmp.dir.readFileAlloc(io, "config/providers/magpie.json", a, .limited(1 << 20));
     defer a.free(disk);
     try std.testing.expect(std.mem.indexOf(u8, disk, "\"id\":\"magpie\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, disk, "\"api\":\"multi\"") != null);

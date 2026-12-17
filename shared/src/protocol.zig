@@ -8,6 +8,104 @@ pub const String = []const u8;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;
 
+// Shared with the desktop to validate partial settings updates before saving.
+pub const ServiceTierOption = struct {
+    tier: String = "",
+    name: String = "",
+    description: String = "",
+};
+
+pub const RuntimeConfig = struct {
+    executable: String = "",
+    mode: String = "",
+    model: String = "",
+    effort: String = "",
+    service_tier: String = "",
+    orchestrator: ?OrchestratorConfig = null,
+    extra_args: String = "",
+    env: ?[]const EnvVar = null,
+};
+
+pub const EnvVar = struct {
+    key: String = "",
+    value: String = "",
+};
+
+pub const ProviderConfig = struct {
+    id: String = "",
+    name: String = "",
+    api: String = "",
+    base_url: String = "",
+    protocol_urls: ?Map(String) = null,
+    auth_mode: String = "",
+    api_key: String = "",
+    headers: ?Map(String) = null,
+    /// Codex image tool output handling for Responses gateways: "" (auto), "user_message" or "native".
+    codex_tool_image_compat: String = "",
+    enabled: bool = false,
+    agents: ?[]const String = null,
+    models: ?[]const CustomModelEntry = null,
+};
+
+pub const CustomModelEntry = struct {
+    id: String = "",
+    name: String = "",
+    enabled: bool = false,
+    reasoning: bool = false,
+    efforts: ?[]const String = null,
+    service_tiers: ?[]const ServiceTierOption = null,
+    default_service_tier: String = "",
+    context_window: i64 = 0,
+    max_tokens: i64 = 0,
+    input_images: bool = false,
+    tool_calling: ?bool = null,
+    owned_by: String = "",
+    is_group: bool = false,
+    native_endpoints: ?[]const String = null,
+    agents: ?[]const String = null,
+};
+
+pub const TitleGeneratorConfig = struct {
+    disabled: bool = false,
+    runtime: String = "",
+    model: String = "",
+};
+
+pub const NotificationConfig = struct {
+    disable_all: bool = false,
+    disable_completed: bool = false,
+    disable_waiting_input: bool = false,
+    disable_error: bool = false,
+    mute_sound: bool = false,
+};
+
+pub const UpdaterConfig = struct {
+    disable_auto_check: bool = false,
+    include_prerelease: bool = false,
+};
+
+pub const ProxyConfig = struct {
+    mode: String = "",
+    url: String = "",
+    no_proxy: String = "",
+    pac_url: String = "",
+};
+
+pub const StorageConfig = struct {
+    auto_archive_days: i64 = 0,
+    archive_mode: String = "",
+    native_cache_max_mb: i64 = 0,
+    native_cache_max_sessions: i64 = 0,
+    disable_auto_archive: bool = false,
+    disable_native_cache_gc: bool = false,
+};
+
+/// Small receipt for settings.patch, runtimes.save and providers.save/delete.
+pub const SettingsChange = struct {
+    probe: bool = false,
+    quotas: bool = false,
+};
+
 /// OpenCode 2 integration.list IDs and OAuth method IDs, never plugin labels.
 pub const opencode_oauth = [_]struct { id: String, name: String, method: String, answer: String = "" }{
     .{ .id = "opencode", .name = "OpenCode", .method = "device" },
@@ -453,6 +551,11 @@ pub const UpdaterStatusState = struct {
 
 test "golden RPC fixtures parse cleanly into shared protocol structs" {
     const a = std.testing.allocator;
+    const change = try parse(SettingsChange, a,
+        \\{"probe":true,"quotas":false}
+    );
+    defer change.deinit();
+    try std.testing.expect(change.value.probe and !change.value.quotas);
     const ci = try parse(ConnectInfo, a,
         \\{"Backend":"kephal","Version":"0.2.0-dev","BuildID":"dev:123456:1700000000","ExePath":"/app/kephal","DataDir":"/tmp/d","ActiveRuns":0,"ActiveDAGRuns":0}
     );

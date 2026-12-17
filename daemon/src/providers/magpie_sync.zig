@@ -140,27 +140,32 @@ fn nextUniqueId(ar: Allocator, providers: []const std.json.Value) ![]const u8 {
 /// Applies the detection result to the settings object (the bare settings, not the
 /// {"settings":...} wrapper). Returns true when model_providers changed.
 pub fn apply(ar: Allocator, settings: *std.json.ObjectMap, st: magpie.Status) !bool {
-    if (!st.running or st.@"error".len > 0 or st.models.len == 0) return false;
+    return try applyProvider(ar, settings, st) != null;
+}
+
+/// Return just the changed provider for a scoped write under the actor lock.
+pub fn applyProvider(ar: Allocator, settings: *std.json.ObjectMap, st: magpie.Status) !?std.json.Value {
+    if (!st.running or st.@"error".len > 0 or st.models.len == 0) return null;
     const root = catalog.magpieRoot(st.base_url);
-    if (root.len == 0) return false;
+    if (root.len == 0) return null;
 
     var providers: std.json.Array = if (settings.get("model_providers")) |v| (if (v == .array) v.array else .init(ar)) else .init(ar);
     for (providers.items) |*p| {
         if (p.* != .object) continue;
         if (!catalog.isMagpieProvider(str(p.object, "id"), str(p.object, "api"))) continue;
         if (!std.ascii.eqlIgnoreCase(catalog.magpieRoot(str(p.object, "base_url")), root)) continue;
-        if (!boolOr(p.object, "enabled", false)) return false;
+        if (!boolOr(p.object, "enabled", false)) return null;
         const merged = try mergeModels(ar, p.object.get("models"), st.models);
         const next = try toValue(ar, merged);
         const before = try canonicalAlloc(ar, p.object.get("models"));
         const after = try canonicalAlloc(ar, next);
-        if (std.mem.eql(u8, before, after)) return false;
+        if (std.mem.eql(u8, before, after)) return null;
         try p.object.put(ar, "models", next);
         try settings.put(ar, "model_providers", .{ .array = providers });
-        return true;
+        return p.*;
     }
 
-    if (!boolOr(settings.*, "auto_sync_local_magpie", true)) return false;
+    if (!boolOr(settings.*, "auto_sync_local_magpie", true)) return null;
     const models = try mergeModels(ar, null, st.models);
     const prov = try toValue(ar, .{
         .id = try nextUniqueId(ar, providers.items),
@@ -173,7 +178,7 @@ pub fn apply(ar: Allocator, settings: *std.json.ObjectMap, st: magpie.Status) !b
     });
     try providers.append(prov);
     try settings.put(ar, "model_providers", .{ .array = providers });
-    return true;
+    return prov;
 }
 
 test "magpie sync merges models without overwriting user choices" {

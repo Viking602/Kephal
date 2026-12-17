@@ -2,6 +2,7 @@
 //! Pure-Zig implementation (zero JS/moejs script runtime). Strictly read-only against private
 //! host CLI directories (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`, `~/.dimcode`).
 const std = @import("std");
+const config_store = @import("../config/mod.zig");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const workspace = @import("../workspace/workspace.zig");
@@ -996,21 +997,9 @@ pub fn loadSettings(a: Allocator, data_dir: []const u8, mem_override: ?[]const u
         }
     }
     if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return .{};
-    const path = try std.fs.path.join(a, &.{ data_dir, "extensions.json" });
-    const raw = readFileOpt(a, path, max_config_bytes) orelse return .{};
-    const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return .{};
-    return parseSettingsFromJsonValue(a, parsed.value);
+    const doc = try config_store.loadExtensions(a, data_dir) orelse return .{};
+    return parseSettingsFromJsonValue(a, doc);
 }
-
-pub fn saveSettingsDisk(a: Allocator, data_dir: []const u8, settings_json: []const u8) void {
-    if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return;
-    const io = getIo();
-    std.Io.Dir.cwd().createDirPath(io, data_dir) catch return;
-    const dst = std.fs.path.join(a, &.{ data_dir, "extensions.json" }) catch return;
-    defer a.free(dst);
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = settings_json }) catch {};
-}
-
 // ── Shared / Project Roots & Skills Scanner ──────────────────────────────────
 
 fn existingAgentsRoots(a: Allocator, base: []const u8) ![]const []const u8 {
@@ -3337,6 +3326,16 @@ pub fn saveSettingsAlloc(
     home_override: ?[]const u8,
     params_json: []const u8,
 ) !MutateResult {
+    return saveSettingsForProjectsAlloc(out_alloc, data_dir, home_override, params_json, "[]");
+}
+
+pub fn saveSettingsForProjectsAlloc(
+    out_alloc: Allocator,
+    data_dir: []const u8,
+    home_override: ?[]const u8,
+    params_json: []const u8,
+    project_list: []const u8,
+) !MutateResult {
     var arena = std.heap.ArenaAllocator.init(out_alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3354,7 +3353,7 @@ pub fn saveSettingsAlloc(
     const settings = try parseSettingsFromJsonValue(a, parsed.value);
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
-    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    try config_store.saveExtensions(out_alloc, data_dir, settings_json, project_list);
 
     const home = if (home_override) |h| h else defaultHomeDirAlloc(a);
     const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, include_host);
@@ -3454,7 +3453,7 @@ pub fn createSkillAlloc(
     }
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
-    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    try config_store.saveExtensions(out_alloc, data_dir, settings_json, "[]");
     const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, true);
     return .{ .settings_json = settings_json, .state_json = state_json };
 }
@@ -3572,7 +3571,7 @@ pub fn deleteSkillAlloc(
 
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
-    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    try config_store.saveExtensions(out_alloc, data_dir, settings_json, "[]");
     const home = if (home_override) |h| h else defaultHomeDirAlloc(a);
     const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, true);
     return .{ .settings_json = settings_json, .state_json = state_json };
@@ -3657,7 +3656,7 @@ pub fn importSkillAlloc(
     }
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
-    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    try config_store.saveExtensions(out_alloc, data_dir, settings_json, "[]");
     const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, true);
     return .{ .settings_json = settings_json, .state_json = state_json };
 }
@@ -3698,7 +3697,7 @@ pub fn importMcpJsonAlloc(
 
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
-    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    try config_store.saveExtensions(out_alloc, data_dir, settings_json, "[]");
     const home = if (home_override) |h| h else defaultHomeDirAlloc(a);
     const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, true);
     return .{ .settings_json = settings_json, .state_json = state_json };
@@ -3777,7 +3776,7 @@ pub fn importPluginAlloc(
 
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
-    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    try config_store.saveExtensions(out_alloc, data_dir, settings_json, "[]");
     const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, true);
     return .{ .settings_json = settings_json, .state_json = state_json };
 }
@@ -3815,7 +3814,7 @@ pub fn deletePluginAlloc(
 
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
-    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    try config_store.saveExtensions(out_alloc, data_dir, settings_json, "[]");
     const home = if (home_override) |h| h else defaultHomeDirAlloc(a);
     const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, true);
     return .{ .settings_json = settings_json, .state_json = state_json };
@@ -3860,7 +3859,7 @@ pub fn upsertManagedPluginAlloc(
 
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
-    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    try config_store.saveExtensions(out_alloc, data_dir, settings_json, "[]");
     const home = if (home_override) |h| h else defaultHomeDirAlloc(a);
     const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, true);
     return .{ .settings_json = settings_json, .state_json = state_json };

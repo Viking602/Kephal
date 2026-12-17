@@ -298,6 +298,11 @@ pub const SettingsAction = union(enum) {
     project_remove: Str,
     extension_reload,
     extensions_save_settings: protocol.ExtensionSettings,
+    project_extensions_save: struct {
+        project_id: Str,
+        overrides: ?protocol.ProjectExtensionOverride,
+        legacy: protocol.ExtensionSettings,
+    },
     extension_create_skill: SkillWriteParams,
     extension_read_skill: Str,
     extension_save_skill: SkillWriteParams,

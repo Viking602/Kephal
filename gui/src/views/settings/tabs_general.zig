@@ -1588,7 +1588,7 @@ fn storage(p: *Pane) !void {
     }
 
     const settings_file = if (dir_has_path) try std.fs.path.join(c.temp(), &.{ dir_display, "settings.json" }) else "—";
-    const file_row = try p.flatRow(s.local("Runtime settings file", "运行时设置文件"), s.local("JSON file storing provider, runtime, and daemon configuration.", "保存供应商、运行时与后端配置的 JSON 文件。"), @min(p.body.w, 280 + 8 + copy_w), 28, false);
+    const file_row = try p.flatRow(s.local("Main settings file", "主配置文件"), s.local("Global settings and references to provider, runtime and sandbox files in config/.", "保存全局设置，关联 config/ 下的供应商、运行时和沙箱配置。"), @min(p.body.w, 280 + 8 + copy_w), 28, false);
     if (!file_row.intersect(p.view).isEmpty()) {
         try c.labelStyled(file_row.inset(.{ .right = copy_w + 8 }), settings_file, .{ .px = 12, .mono = true, .align_x = .right, .color = c.palette.text_muted });
         if (try l.glassButton(c, id("storage.copy.settings"), rect(file_row.right() - copy_w, file_row.y, copy_w, 28), copy_lbl, .copy, dir_has_path)) try l.copyText(f, settings_file);

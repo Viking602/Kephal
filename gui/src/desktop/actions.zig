@@ -736,6 +736,15 @@ fn editableSettings(d: *D) !std.json.Value {
     if (response.settings != .object) return error.InvalidSettings;
     return response.settings;
 }
+fn supportsPatches(d: *D) bool {
+    return if (d.store.settings) |s| s.value.settings_api >= 2 else false;
+}
+
+fn submitPatch(d: *D, method: Str, params: anytype) !void {
+    d.catalog.settings_ticket = try d.submit(method, params);
+}
+
+// Full snapshot fallback for a GUI still attached to a v1 daemon.
 fn saveSettings(d: *D, settings: std.json.Value) !void {
     // Keep consecutive edits together while earlier saves are still on the worker.
     const copy = try std.json.Stringify.valueAlloc(d.a, .{ .settings = settings }, .{});
@@ -789,6 +798,10 @@ fn runtimeForDefault(d: *D, choice: st.ModelChoice) !st.RuntimeDefault {
 
 pub fn saveRuntime(d: *D, v: st.RuntimeDefault) !void {
     const rt = try runtimeId(v.runtime);
+    if (supportsPatches(d)) return submitPatch(d, "runtimes.save", .{
+        .id = rt,
+        .config = .{ .model = v.model, .effort = v.effort },
+    });
     var snapshot = try editableSettings(d);
     const a = d.c.temp();
     var runtimes = snapshot.object.get("runtimes") orelse .null;
@@ -823,6 +836,11 @@ fn mergeFields(a: std.mem.Allocator, entry: *std.json.Value, patch: std.json.Val
 
 fn saveSettingsSection(d: *D, key: Str, value: anytype) !void {
     const a = d.c.temp();
+    if (supportsPatches(d)) {
+        var patch: std.json.Value = .{ .object = .empty };
+        try patch.object.put(a, key, try jsonValue(a, value));
+        return submitPatch(d, "settings.patch", patch);
+    }
     var settings = try editableSettings(d);
     var section = settings.object.get(key) orelse .null;
     if (section == .null) section = .{ .object = .empty };
@@ -893,6 +911,11 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
         }
         try patch.object.put(a, "models", .{ .array = merged });
     }
+    if (supportsPatches(d)) {
+        try submitPatch(d, "providers.save", patch);
+        d.catalog.clearProviderDraft(v.id);
+        return;
+    }
     try mergeFields(a, &entry, patch);
     if (entry == .object) try stripAgyAgents(a, &entry.object);
     if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
@@ -902,6 +925,11 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
 }
 
 pub fn deleteProvider(d: *D, id: Str) !void {
+    if (supportsPatches(d)) {
+        try submitPatch(d, "providers.delete", .{ .id = id });
+        d.catalog.clearProviderDraft(id);
+        return;
+    }
     var snapshot = try editableSettings(d);
     var providers = try providerList(d.c.temp(), snapshot);
     const i = entryIndex(providers.array.items, id) orelse return error.ProviderNotFound;
@@ -1135,6 +1163,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .runtime_browse_executable => |rt| {
             if (try platform.selectPath(d.a, d.window, .file)) |exe_path| {
                 defer d.a.free(exe_path);
+                if (supportsPatches(d)) return submitPatch(d, "runtimes.save", .{ .id = rt, .config = .{ .executable = exe_path } });
                 var snapshot = try editableSettings(d);
                 const a = d.c.temp();
                 var runtimes = snapshot.object.get("runtimes") orelse .null;
@@ -1149,6 +1178,13 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         },
         .runtime_save_config => |v| {
             const rt = try runtimeId(v.runtime);
+            if (supportsPatches(d)) {
+                // Null entries clear optional values (including environment overrides).
+                const a = d.c.temp();
+                const raw = try std.json.Stringify.valueAlloc(a, v.config, .{});
+                const cfg = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, p.parse_options);
+                return submitPatch(d, "runtimes.save", .{ .id = rt, .config = cfg });
+            }
             var snapshot = try editableSettings(d);
             const a = d.c.temp();
             var runtimes = snapshot.object.get("runtimes") orelse .null;
@@ -1278,6 +1314,11 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .project_remove => |id| return d.rpc("project.remove", .{ .ProjectID = id }),
         .extension_reload => return d.rpc("extensions.get", data.extensionsQuery(d)),
         .extensions_save_settings => |v| return d.rpc("extensions.save", .{ .settings = v }),
+        .project_extensions_save => |v| {
+            if (!supportsPatches(d)) return d.rpc("extensions.save", .{ .settings = v.legacy });
+            if (v.overrides) |overrides| return d.rpc("project.settings.save", .{ .project_id = v.project_id, .extensions = overrides });
+            return d.rpc("project.settings.reset", .{ .project_id = v.project_id, .extensions = true });
+        },
         .extension_create_skill => |v| return d.rpc("extensions.skill.create", .{ .name = v.name, .description = v.description, .content = v.content }),
         .extension_read_skill => |key| return d.rpc("extensions.skill.read", .{ .key = key }),
         .extension_save_skill => |v| return d.rpc("extensions.skill.save_content", .{ .key = v.key, .content = v.content }),
@@ -1382,6 +1423,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .relay_client_pair => |v| return d.rpc("relay.client.pair", v),
         .provider_detect_magpie => return d.rpc("providers.detect_magpie", .{}),
         .set_provider_global_flags => |v| {
+            if (supportsPatches(d)) return submitPatch(d, "settings.patch", v);
             var snapshot = try editableSettings(d);
             const a = d.c.temp();
             try snapshot.object.put(a, "auto_sync_local_magpie", .{ .bool = v.auto_sync_local_magpie });

@@ -765,7 +765,7 @@ pub const Desktop = struct {
         return a.dupe(u8, fallback);
     }
 
-    fn resolvedNewThreadTarget(d: *Desktop) struct { runtime: Str, model: Str, provider: Str, effort: Str } {
+    fn resolvedNewThreadTarget(d: *Desktop, project: Str) data.ThreadTarget {
         if (d.work.compose.has_resolved) {
             return .{
                 .runtime = d.work.compose.resolvedRuntime(),
@@ -774,17 +774,16 @@ pub const Desktop = struct {
                 .effort = d.work.compose.resolvedEffort(),
             };
         }
-        const pref = d.prefs.value;
-        return .{
-            .runtime = app.protocol.canonicalRuntimeId(pref.LastRuntime),
-            .model = pref.LastModel,
-            .provider = pref.LastProvider,
-            .effort = pref.LastEffort,
-        };
+        return data.newThreadDefaults(d, project);
     }
 
-    fn syncNewThreadPrefs(d: *Desktop, target: anytype) !void {
+    fn syncNewThreadPrefs(d: *Desktop, project: Str, target: data.ThreadTarget) !void {
         if (!d.work.compose.has_resolved) return;
+        // An inherited choice is local to this project. Explicit picker actions
+        // already update the user's last selection.
+        if (d.store.snapshot) |snap| for (snap.value.Projects orelse &.{}) |pr| {
+            if (wb.same(pr.ID, project) and (pr.DefaultRuntime.len > 0 or pr.DefaultModel.len > 0 or pr.DefaultEffort.len > 0)) return;
+        };
         const pref = &d.prefs.value;
         if (!wb.same(pref.LastRuntime, target.runtime) or
             !wb.same(pref.LastModel, target.model) or
@@ -800,8 +799,8 @@ pub const Desktop = struct {
     }
 
     pub fn createThread(d: *Desktop, project: Str) !void {
-        const target = d.resolvedNewThreadTarget();
-        try d.syncNewThreadPrefs(target);
+        const target = d.resolvedNewThreadTarget(project);
+        try d.syncNewThreadPrefs(project, target);
         try d.rpc("thread.create", app.protocol.CreateParams{
             .ProjectID = project,
             .Runtime = target.runtime,
@@ -829,8 +828,8 @@ pub const Desktop = struct {
         }
         const title = try deriveSessionTitleAlloc(d.a, text, title_fallback);
         defer d.a.free(title);
-        const target = d.resolvedNewThreadTarget();
-        try d.syncNewThreadPrefs(target);
+        const target = d.resolvedNewThreadTarget(project);
+        try d.syncNewThreadPrefs(project, target);
         try d.rpc("thread.create", app.protocol.CreateParams{
             .ProjectID = project,
             .Title = title,

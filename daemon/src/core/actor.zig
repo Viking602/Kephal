@@ -2,6 +2,8 @@
 //! Eliminates Go's 130+ Mutexes: all Store writes, 6-domain SegmentCache invalidations,
 //! PUSH_DELTA subscriber broadcasts, and Hot-Restart Drain transitions execute deterministically.
 const std = @import("std");
+const config_store = @import("../config/mod.zig");
+const effort_levels = @import("../runtime/effort.zig");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const Store = @import("../store/db.zig").Store;
@@ -166,16 +168,7 @@ pub const Daemon = struct {
         var st = try Store.open(a, data_dir);
         errdefer st.close();
         st.reconcileOrphanedRunsOnStartup();
-        const def_settings = loadSettingsStateJsonAlloc(a, data_dir) catch blk: {
-            var rb: shared.json_raw.RawBuilder = .{};
-            errdefer rb.deinit(a);
-            var f = true;
-            try rb.beginObject(a);
-            try rb.fieldRaw(a, &f, "settings", "{}");
-            try rb.fieldString(a, &f, "data_dir", data_dir);
-            try rb.endObject(a);
-            break :blk try rb.buf.toOwnedSlice(a);
-        };
+        const def_settings = try config_store.load(a, data_dir, try st.cachedProjects());
         errdefer a.free(def_settings);
         // The disk catalog can supply models and account metadata. Availability is
         // verified against this process's environment on the first probe.
@@ -290,26 +283,8 @@ pub const Daemon = struct {
     }
 
     pub fn loadSettingsStateJsonAlloc(a: Allocator, dir: []const u8) ![]u8 {
-        if (std.mem.eql(u8, dir, ":memory:")) return error.NotOnDisk;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const p = try std.fs.path.join(a, &.{ dir, "settings.json" });
-        defer a.free(p);
-        const raw = try std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(2 << 20));
-        defer a.free(raw);
-        const migrated = providers_mod.migrateSettingsOpenCodeAgentsAlloc(a, raw) catch null;
-        defer if (migrated) |m| a.free(m);
-        if (migrated) |m| saveSettingsJsonToDisk(a, dir, m);
-        const effective = migrated orelse raw;
-        var rb: shared.json_raw.RawBuilder = .{};
-        errdefer rb.deinit(a);
-        var f = true;
-        try rb.beginObject(a);
-        try rb.fieldRaw(a, &f, "settings", std.mem.trim(u8, effective, " \t\r\n"));
-        try rb.fieldString(a, &f, "data_dir", dir);
-        try rb.endObject(a);
-        return rb.buf.toOwnedSlice(a);
+        return config_store.load(a, dir, null);
     }
-
     fn loadProbeMapJsonAlloc(a: Allocator, dir: []const u8) ![]u8 {
         if (std.mem.eql(u8, dir, ":memory:")) return error.NotOnDisk;
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -373,72 +348,10 @@ pub const Daemon = struct {
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = rb.buf.items }) catch {};
     }
 
-    fn saveSettingsJsonToDisk(a: Allocator, dir: []const u8, settings_obj_json: []const u8) void {
-        if (dir.len == 0 or std.mem.eql(u8, dir, ":memory:")) return;
-        const trimmed = std.mem.trim(u8, settings_obj_json, " \t\r\n");
-        if (trimmed.len < 2 or trimmed[0] != '{') return;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const dst = std.fs.path.join(a, &.{ dir, "settings.json" }) catch return;
-        defer a.free(dst);
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = trimmed }) catch {};
+    fn persistRelay(ctx: *anyopaque, raw: []const u8) anyerror!void {
+        const self: *Daemon = @ptrCast(@alignCast(ctx));
+        try config_store.edits.replaceSection(self, "relay", raw);
     }
-
-    const MergedSettings = struct { settings_obj: []u8, wrapper: []u8 };
-
-    fn mergeSettingsFieldAlloc(
-        a: Allocator,
-        wrapper_json: []const u8,
-        data_dir: []const u8,
-        field_name: []const u8,
-        clean_field_json: []const u8,
-    ) !MergedSettings {
-        var obj_rb: shared.json_raw.RawBuilder = .{};
-        errdefer obj_rb.deinit(a);
-        var of = true;
-        try obj_rb.beginObject(a);
-        if (std.json.parseFromSlice(std.json.Value, a, wrapper_json, .{})) |parsed| {
-            defer parsed.deinit();
-            if (parsed.value == .object) {
-                const root = if (parsed.value.object.get("settings")) |sv|
-                    (if (sv == .object) sv.object else parsed.value.object)
-                else
-                    parsed.value.object;
-                var it = root.iterator();
-                while (it.next()) |kv| {
-                    if (std.mem.eql(u8, kv.key_ptr.*, field_name)) continue;
-                    const v_raw = try std.json.Stringify.valueAlloc(a, kv.value_ptr.*, .{});
-                    defer a.free(v_raw);
-                    try obj_rb.fieldRaw(a, &of, kv.key_ptr.*, v_raw);
-                }
-            }
-        } else |_| {}
-        try obj_rb.fieldRaw(a, &of, field_name, clean_field_json);
-        try obj_rb.endObject(a);
-        const settings_obj = try obj_rb.buf.toOwnedSlice(a);
-        errdefer a.free(settings_obj);
-
-        var wrap_rb: shared.json_raw.RawBuilder = .{};
-        errdefer wrap_rb.deinit(a);
-        var wf = true;
-        try wrap_rb.beginObject(a);
-        try wrap_rb.fieldRaw(a, &wf, "settings", settings_obj);
-        try wrap_rb.fieldString(a, &wf, "data_dir", data_dir);
-        try wrap_rb.endObject(a);
-        return .{
-            .settings_obj = settings_obj,
-            .wrapper = try wrap_rb.buf.toOwnedSlice(a),
-        };
-    }
-
-    fn mergeSandboxIntoSettingsAlloc(
-        a: Allocator,
-        wrapper_json: []const u8,
-        data_dir: []const u8,
-        clean_sandbox_json: []const u8,
-    ) !MergedSettings {
-        return mergeSettingsFieldAlloc(a, wrapper_json, data_dir, "sandbox", clean_sandbox_json);
-    }
-
     fn settingsStateWithAuthJsonAlloc(self: *Daemon) ![]u8 {
         const a = self.allocator;
         const trimmed = std.mem.trim(u8, self.settings_json, " \t\r\n");
@@ -1184,7 +1097,7 @@ pub const Daemon = struct {
         const worktree_str = jsonGetStr(t_obj, "Worktree");
         const rt = jsonGetStr(t_obj, "Runtime");
         const model = jsonGetStr(t_obj, "Model");
-        const effort = jsonGetStr(t_obj, "Effort");
+        const effort = try effort_levels.resolve(a, self.probe_json, rt, model, jsonGetStr(t_obj, "Effort"));
         const perm = jsonGetStr(t_obj, "PermissionMode");
         const tier = jsonGetStr(t_obj, "ServiceTier");
         const prov_id = jsonGetStr(t_obj, "ProviderID");
@@ -1443,66 +1356,9 @@ pub const Daemon = struct {
         return null;
     }
 
-    fn normalizeEffortLevel(effort: []const u8) ?[]const u8 {
-        const s = std.mem.trim(u8, effort, " \t\r\n");
-        if (s.len == 0) return "";
-        inline for (.{ "low", "medium", "high", "xhigh", "max", "ultra" }) |lvl| {
-            if (std.ascii.eqlIgnoreCase(s, lvl)) return lvl;
-        }
-        return null;
-    }
-
-    fn normalizeServiceTier(tier: []const u8) ?[]const u8 {
-        const s = std.mem.trim(u8, tier, " \t\r\n");
-        if (s.len == 0) return "";
-        if (std.ascii.eqlIgnoreCase(s, "default") or std.ascii.eqlIgnoreCase(s, "standard")) return "default";
-        if (std.ascii.eqlIgnoreCase(s, "fast") or std.ascii.eqlIgnoreCase(s, "priority")) return "fast";
-        if (std.ascii.eqlIgnoreCase(s, "ultrafast")) return "ultrafast";
-        return null;
-    }
-
-    fn normalizeWorkspaceMode(mode: []const u8) ?[]const u8 {
-        const s = std.mem.trim(u8, mode, " \t\r\n");
-        if (s.len == 0) return "";
-        if (std.ascii.eqlIgnoreCase(s, "local")) return "local";
-        if (std.ascii.eqlIgnoreCase(s, "worktree")) return "worktree";
-        return null;
-    }
-
-    fn lookupRuntimeSettingStrAlloc(a: Allocator, settings_state_json: []const u8, rt: []const u8, field: []const u8) ![]u8 {
-        if (settings_state_json.len < 2 or rt.len == 0) return a.dupe(u8, "");
-        const parsed = std.json.parseFromSlice(std.json.Value, a, settings_state_json, .{}) catch return a.dupe(u8, "");
-        defer parsed.deinit();
-        if (parsed.value != .object) return a.dupe(u8, "");
-        const root_obj = if (parsed.value.object.get("settings")) |sv|
-            (if (sv == .object) sv.object else parsed.value.object)
-        else
-            parsed.value.object;
-        const rts = root_obj.get("runtimes") orelse return a.dupe(u8, "");
-        if (rts != .object) return a.dupe(u8, "");
-        const cfg_v = rts.object.get(rt) orelse return a.dupe(u8, "");
-        if (cfg_v != .object) return a.dupe(u8, "");
-        const fv = cfg_v.object.get(field) orelse return a.dupe(u8, "");
-        return if (fv == .string) a.dupe(u8, std.mem.trim(u8, fv.string, " \t\r\n")) else a.dupe(u8, "");
-    }
-
-    fn lookupRuntimeOrchestratorJsonAlloc(a: Allocator, settings_state_json: []const u8, rt: []const u8) !?[]u8 {
-        if (settings_state_json.len < 2 or rt.len == 0) return null;
-        const parsed = std.json.parseFromSlice(std.json.Value, a, settings_state_json, .{}) catch return null;
-        defer parsed.deinit();
-        if (parsed.value != .object) return null;
-        const root_obj = if (parsed.value.object.get("settings")) |sv|
-            (if (sv == .object) sv.object else parsed.value.object)
-        else
-            parsed.value.object;
-        const rts = root_obj.get("runtimes") orelse return null;
-        if (rts != .object) return null;
-        const cfg_v = rts.object.get(rt) orelse return null;
-        if (cfg_v != .object) return null;
-        const ov = cfg_v.object.get("orchestrator") orelse return null;
-        if (ov != .object) return null;
-        return try std.json.Stringify.valueAlloc(a, ov, .{});
-    }
+    const normalizeEffortLevel = config_store.runtimes.normalizeEffortLevel;
+    const normalizeServiceTier = config_store.runtimes.normalizeServiceTier;
+    const normalizeWorkspaceMode = config_store.runtimes.normalizeWorkspaceMode;
 
     /// CAS-guarded title persistence matching Go `store.Command.SetThreadTitle` (`commands.go:443-463`).
     fn setThreadTitleCasLocked(self: *Daemon, thread_id: []const u8, raw_title: []const u8, expected_title: []const u8) ![]u8 {
@@ -1846,6 +1702,7 @@ pub const Daemon = struct {
             "events",
             "history",
             "settings.get",
+            "project.settings.get",
             "storage.stats",
             "usage.stats",
             "board.list",
@@ -3014,15 +2871,6 @@ pub const Daemon = struct {
             // Go rejects non-empty ProviderID on thread.create (must resume existing session instead)
             if (raw_prov.len > 0) return error.InvalidParams;
 
-            var rt_buf: [32]u8 = undefined;
-            const rt: []const u8 = if (raw_rt.len == 0) "codex" else blk: {
-                if (raw_rt.len > rt_buf.len) return error.InvalidParams;
-                for (raw_rt, 0..) |ch, i| rt_buf[i] = std.ascii.toLower(ch);
-                const lower = rt_buf[0..raw_rt.len];
-                if (!title_gen.isKnownRuntime(lower)) return error.InvalidParams;
-                break :blk lower;
-            };
-
             const norm_perm_in = normalizePermissionMode(raw_perm) orelse return error.InvalidParams;
             const norm_eff_in = normalizeEffortLevel(raw_effort) orelse return error.InvalidParams;
             const norm_tier_in = normalizeServiceTier(raw_tier) orelse return error.InvalidParams;
@@ -3040,56 +2888,17 @@ pub const Daemon = struct {
             const proj_git_root = jsonGetStr(proj_obj, "GitRoot");
             const proj_branch = jsonGetStr(proj_obj, "Branch");
             const proj_commit = jsonGetStr(proj_obj, "BaseCommit");
-            const proj_def_rt = jsonGetStr(proj_obj, "DefaultRuntime");
-            const proj_def_model = jsonGetStr(proj_obj, "DefaultModel");
-            const proj_def_effort = jsonGetStr(proj_obj, "DefaultEffort");
-            const proj_def_tier = jsonGetStr(proj_obj, "DefaultServiceTier");
-            const proj_ws_mode = jsonGetStr(proj_obj, "WorkspaceMode");
-            const proj_matches_rt = proj_def_rt.len == 0 or std.ascii.eqlIgnoreCase(proj_def_rt, rt);
-
-            const rt_cfg_mode = try lookupRuntimeSettingStrAlloc(a, self.settings_json, rt, "mode");
-            defer a.free(rt_cfg_mode);
-            const rt_cfg_effort = try lookupRuntimeSettingStrAlloc(a, self.settings_json, rt, "effort");
-            defer a.free(rt_cfg_effort);
-            const rt_cfg_tier = try lookupRuntimeSettingStrAlloc(a, self.settings_json, rt, "service_tier");
-            defer a.free(rt_cfg_tier);
-
+            const cfg = try config_store.runtimes.resolve(pp.arena.allocator(), self.settings_json, pp.value, raw_rt);
+            const rt = cfg.runtime;
             const final_title = if (raw_title.len > 0) raw_title else if (proj_name.len > 0) proj_name else "New thread";
-            const final_model = if (raw_model.len > 0)
-                raw_model
-            else if (proj_matches_rt and proj_def_model.len > 0)
-                proj_def_model
-            else
-                "";
-
-            const final_perm: []const u8 = if (norm_perm_in.len > 0)
-                norm_perm_in
-            else blk: {
-                const cfg_m = normalizePermissionMode(rt_cfg_mode) orelse "";
+            const final_model = if (raw_model.len > 0) raw_model else cfg.model;
+            const final_perm: []const u8 = if (norm_perm_in.len > 0) norm_perm_in else blk: {
+                const cfg_m = normalizePermissionMode(cfg.mode) orelse "";
                 break :blk if (cfg_m.len > 0) cfg_m else "full-access";
             };
-
-            const eff_candidate: []const u8 = if (norm_eff_in.len > 0)
-                norm_eff_in
-            else if (proj_matches_rt and proj_def_effort.len > 0)
-                (normalizeEffortLevel(proj_def_effort) orelse "")
-            else
-                "";
-            const final_effort: []const u8 = if (eff_candidate.len > 0)
-                eff_candidate
-            else
-                (normalizeEffortLevel(rt_cfg_effort) orelse "");
-
-            var final_tier: []const u8 = "";
-            if (title_gen.runtimeSupportsSpeed(rt)) {
-                const tier_cand: []const u8 = if (norm_tier_in.len > 0)
-                    norm_tier_in
-                else if (proj_matches_rt and proj_def_tier.len > 0)
-                    (normalizeServiceTier(proj_def_tier) orelse "")
-                else
-                    (normalizeServiceTier(rt_cfg_tier) orelse "");
-                final_tier = if (tier_cand.len > 0) tier_cand else "default";
-            }
+            const requested_effort = if (norm_eff_in.len > 0) norm_eff_in else effort_levels.inherited(cfg.model, final_model, cfg.effort);
+            const final_effort = try effort_levels.resolve(a, self.probe_json, rt, final_model, requested_effort);
+            const final_tier = if (norm_tier_in.len > 0 and title_gen.runtimeSupportsSpeed(rt)) norm_tier_in else cfg.service_tier;
 
             // Build normalized ModelEfforts map (matching mutations.go:866-884)
             var model_efforts_obj: std.json.ObjectMap = .empty;
@@ -3110,7 +2919,7 @@ pub const Daemon = struct {
                                 for (rpart, 0..) |c, i| key_buf[i] = std.ascii.toLower(c);
                                 key_buf[rpart.len] = '/';
                                 for (mpart, 0..) |c, i| key_buf[rpart.len + 1 + i] = std.ascii.toLower(c);
-                                try model_efforts_obj.put(ma, key_buf, .{ .string = norm_v });
+                                try model_efforts_obj.put(ma, key_buf, .{ .string = effort_levels.forRuntime(rpart, norm_v) });
                             }
                         }
                     }
@@ -3133,16 +2942,11 @@ pub const Daemon = struct {
                     }
                 }
                 if (orch_json == null) {
-                    orch_json = try lookupRuntimeOrchestratorJsonAlloc(a, self.settings_json, "agy");
+                    if (cfg.orchestrator) |ov| orch_json = try std.json.Stringify.valueAlloc(a, ov, .{});
                 }
             }
 
-            const eff_ws_mode: []const u8 = if (norm_ws_in.len > 0)
-                norm_ws_in
-            else if (normalizeWorkspaceMode(proj_ws_mode)) |pm|
-                (if (pm.len > 0) pm else "local")
-            else
-                "local";
+            const eff_ws_mode = if (norm_ws_in.len > 0) norm_ws_in else cfg.workspace_mode;
 
             // Deterministic thread ID from command_id (`sha256("worktree/" + commandID)[:24]`), matching mutations.go:896
             var tid_buf: [24]u8 = undefined;
@@ -3251,6 +3055,8 @@ pub const Daemon = struct {
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidState;
             const arena = parsed.arena.allocator();
+            const prev_model = jsonGetStr(parsed.value.object, "Model");
+            const prev_effort = jsonGetStr(parsed.value.object, "Effort");
             if (p.value.Runtime) |next_rt| {
                 const prev_rt = jsonGetStr(parsed.value.object, "Runtime");
                 if (next_rt.len > 0 and !std.mem.eql(u8, prev_rt, next_rt)) {
@@ -3266,7 +3072,19 @@ pub const Daemon = struct {
                 }
             }
             if (p.value.Model) |v| try parsed.value.object.put(arena, "Model", .{ .string = try arena.dupe(u8, v) });
-            if (p.value.Effort) |v| try parsed.value.object.put(arena, "Effort", .{ .string = try arena.dupe(u8, v) });
+            const model = jsonGetStr(parsed.value.object, "Model");
+            const rt = jsonGetStr(parsed.value.object, "Runtime");
+            if (p.value.Effort != null or (effort_levels.isPersistent(prev_effort) and (p.value.Model != null or p.value.Runtime != null))) {
+                const level = p.value.Effort orelse effort_levels.inherited(prev_model, model, prev_effort);
+                const resolved = try effort_levels.resolve(a, self.probe_json, rt, model, level);
+                try parsed.value.object.put(arena, "Effort", .{ .string = try arena.dupe(u8, resolved) });
+                if (model.len > 0 and rt.len > 0) {
+                    var saved: std.json.ObjectMap = if (parsed.value.object.get("ModelEfforts")) |v| (if (v == .object) v.object else .empty) else .empty;
+                    const key = try std.fmt.allocPrint(arena, "{s}/{s}", .{ rt, model });
+                    try saved.put(arena, std.ascii.lowerString(key, key), .{ .string = resolved });
+                    try parsed.value.object.put(arena, "ModelEfforts", .{ .object = saved });
+                }
+            }
             if (p.value.PermissionMode) |v| try parsed.value.object.put(arena, "PermissionMode", .{ .string = try arena.dupe(u8, v) });
             if (p.value.ServiceTier) |v| try parsed.value.object.put(arena, "ServiceTier", .{ .string = try arena.dupe(u8, v) });
             const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
@@ -3780,44 +3598,23 @@ pub const Daemon = struct {
         }
 
         if (std.mem.eql(u8, method, "settings.save")) {
-            const raw_in = if (params_json.len > 0) params_json else "{}";
-            const sanitized_opt = providers_mod.sanitizeModelProvidersSettingsAlloc(a, raw_in) catch null;
-            defer if (sanitized_opt) |s| a.free(s);
-            const raw_settings = sanitized_opt orelse raw_in;
-            var rb: shared.json_raw.RawBuilder = .{};
-            errdefer rb.deinit(a);
-            var f = true;
-            try rb.beginObject(a);
-            try rb.fieldRaw(a, &f, "settings", raw_settings);
-            try rb.fieldString(a, &f, "data_dir", self.data_dir);
-            try rb.endObject(a);
-            const next = try rb.buf.toOwnedSlice(a);
-            a.free(self.settings_json);
-            self.settings_json = next;
-            saveSettingsJsonToDisk(a, self.data_dir, raw_settings);
-            app_proxy.installFromSettings(next) catch {};
-            self.pty.applySettingsJson(a, raw_settings) catch {};
-            self.last_full_probe_ms = null;
-            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
-            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            a.free(try config_store.edits.save(self, method, params_json));
             return .{ .codec = .json, .body = try self.settingsStateWithAuthJsonAlloc() };
         }
-
+        if (config_store.edits.isMutation(method)) {
+            return .{ .codec = .json, .body = try config_store.edits.save(self, method, params_json) };
+        }
+        if (std.mem.eql(u8, method, "project.settings.get") or std.mem.eql(u8, method, "project.settings.save") or std.mem.eql(u8, method, "project.settings.reset")) {
+            return .{ .codec = .json, .body = try config_store.edits.project(self, method, params_json) };
+        }
         if (std.mem.eql(u8, method, "sandbox.config.save")) {
             const clean_cfg = try sandbox.validateConfigForSaveAlloc(a, params_json, true);
             defer a.free(clean_cfg);
-            const merged = try mergeSandboxIntoSettingsAlloc(a, self.settings_json, self.data_dir, clean_cfg);
-            defer a.free(merged.settings_obj);
-            a.free(self.settings_json);
-            self.settings_json = merged.wrapper;
-            saveSettingsJsonToDisk(a, self.data_dir, merged.settings_obj);
-            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
-            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            try config_store.edits.replaceSection(self, "sandbox", clean_cfg);
             return .{ .codec = .json, .body = try sandbox.capabilitiesJsonAlloc(a, clean_cfg, true) };
         }
-
         if (std.mem.eql(u8, method, "extensions.save")) {
-            const res = try ext.saveSettingsAlloc(a, self.data_dir, null, params_json);
+            const res = try ext.saveSettingsForProjectsAlloc(a, self.data_dir, null, params_json, try self.store.cachedProjects());
             if (self.extensions_settings_json) |old| a.free(old);
             self.extensions_settings_json = res.settings_json;
             return .{ .codec = .json, .body = res.state_json };
@@ -3891,28 +3688,20 @@ pub const Daemon = struct {
             }
             const clean_cfg_json = try cua.configToJsonAlloc(a, next_cfg);
             defer a.free(clean_cfg_json);
-            const merged = try mergeSettingsFieldAlloc(a, self.settings_json, self.data_dir, "computer_use", clean_cfg_json);
-            defer a.free(merged.settings_obj);
-            a.free(self.settings_json);
-            self.settings_json = merged.wrapper;
-            saveSettingsJsonToDisk(a, self.data_dir, merged.settings_obj);
-            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
-            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            try config_store.edits.replaceSection(self, "computer_use", clean_cfg_json);
+            if (!next_cfg.enabled or !std.mem.eql(u8, ex.cfg.driver_path, next_cfg.driver_path)) {
+                @import("../cua/driver_mcp.zig").closeAll();
+            }
+            if (next_cfg.enabled and !ex.cfg.enabled) {
+                @import("../runtime/warm_pool.zig").resetComputerUseHints();
+            }
             return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, next_cfg) };
         }
 
         // E2EE Remote Access (Kephal Relay mutations; relay.status/ping run unlocked above)
         if (std.mem.eql(u8, method, "relay.config")) {
-            const res = try self.relay_mgr.updateConfigAlloc(a, params_json);
+            const res = try self.relay_mgr.updateConfigPersistAlloc(a, params_json, self, persistRelay);
             defer a.free(res.clean_config_json);
-            errdefer a.free(res.status_json);
-            const merged = try mergeSettingsFieldAlloc(a, self.settings_json, self.data_dir, "relay", res.clean_config_json);
-            defer a.free(merged.settings_obj);
-            a.free(self.settings_json);
-            self.settings_json = merged.wrapper;
-            saveSettingsJsonToDisk(a, self.data_dir, merged.settings_obj);
-            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
-            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             return .{ .codec = .json, .body = res.status_json };
         }
         if (std.mem.eql(u8, method, "relay.pair.start")) {
@@ -3995,18 +3784,10 @@ pub const Daemon = struct {
 
         // ── CLI Terminal (`cli.*` / `terminal.*` lifecycle mutations; hot I/O runs lock-free above) ──
         if (std.mem.eql(u8, method, "cli.config.save")) {
-            const caps = try self.pty.saveConfigJsonAlloc(a, params_json);
-            errdefer a.free(caps);
-            // settings.cli_terminal is the durable copy: a restart and settings.get read it.
-            const cfg_json = try self.pty.configObjectJsonAlloc(a);
+            const cfg_json = try self.pty.previewConfigJsonAlloc(a, params_json);
             defer a.free(cfg_json);
-            const merged = try mergeSettingsFieldAlloc(a, self.settings_json, self.data_dir, "cli_terminal", cfg_json);
-            defer a.free(merged.settings_obj);
-            a.free(self.settings_json);
-            self.settings_json = merged.wrapper;
-            saveSettingsJsonToDisk(a, self.data_dir, merged.settings_obj);
-            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
-            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            try config_store.edits.replaceSection(self, "cli_terminal", cfg_json);
+            const caps = try self.pty.saveConfigJsonAlloc(a, cfg_json);
             return .{ .codec = .json, .body = caps };
         }
         if (std.mem.eql(u8, method, "cli.spawn")) {
@@ -4182,31 +3963,31 @@ pub const Daemon = struct {
         std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
     }
 
-/// Go terminal size bounds for resize: columns 1..500, rows 1..200.
-fn resizeInBounds(cols: u16, rows: u16) bool {
-    return cols >= 1 and cols <= 500 and rows >= 1 and rows <= 200;
-}
+    /// Go terminal size bounds for resize: columns 1..500, rows 1..200.
+    fn resizeInBounds(cols: u16, rows: u16) bool {
+        return cols >= 1 and cols <= 500 and rows >= 1 and rows <= 200;
+    }
 
-const PaneOp = enum { layout, split, close_pane, focus, ratio };
-const PaneMethod = struct { kind: PtyManager.TerminalKind, op: PaneOp };
+    const PaneOp = enum { layout, split, close_pane, focus, ratio };
+    const PaneMethod = struct { kind: PtyManager.TerminalKind, op: PaneOp };
 
-/// Pane RPC methods: `terminal.<name>` (ThreadID) and `cli.pty.<name>` (block_id).
-/// Each name is a literal so the parity scripts list it.
-fn paneMethod(method: []const u8) ?PaneMethod {
-    if (std.mem.eql(u8, method, "terminal.layout")) return .{ .kind = .thread, .op = .layout };
-    if (std.mem.eql(u8, method, "terminal.split")) return .{ .kind = .thread, .op = .split };
-    if (std.mem.eql(u8, method, "terminal.closePane")) return .{ .kind = .thread, .op = .close_pane };
-    if (std.mem.eql(u8, method, "terminal.focus")) return .{ .kind = .thread, .op = .focus };
-    if (std.mem.eql(u8, method, "terminal.ratio")) return .{ .kind = .thread, .op = .ratio };
-    if (std.mem.eql(u8, method, "cli.pty.layout")) return .{ .kind = .cli, .op = .layout };
-    if (std.mem.eql(u8, method, "cli.pty.split")) return .{ .kind = .cli, .op = .split };
-    if (std.mem.eql(u8, method, "cli.pty.closePane")) return .{ .kind = .cli, .op = .close_pane };
-    if (std.mem.eql(u8, method, "cli.pty.focus")) return .{ .kind = .cli, .op = .focus };
-    if (std.mem.eql(u8, method, "cli.pty.ratio")) return .{ .kind = .cli, .op = .ratio };
-    return null;
-}
+    /// Pane RPC methods: `terminal.<name>` (ThreadID) and `cli.pty.<name>` (block_id).
+    /// Each name is a literal so the parity scripts list it.
+    fn paneMethod(method: []const u8) ?PaneMethod {
+        if (std.mem.eql(u8, method, "terminal.layout")) return .{ .kind = .thread, .op = .layout };
+        if (std.mem.eql(u8, method, "terminal.split")) return .{ .kind = .thread, .op = .split };
+        if (std.mem.eql(u8, method, "terminal.closePane")) return .{ .kind = .thread, .op = .close_pane };
+        if (std.mem.eql(u8, method, "terminal.focus")) return .{ .kind = .thread, .op = .focus };
+        if (std.mem.eql(u8, method, "terminal.ratio")) return .{ .kind = .thread, .op = .ratio };
+        if (std.mem.eql(u8, method, "cli.pty.layout")) return .{ .kind = .cli, .op = .layout };
+        if (std.mem.eql(u8, method, "cli.pty.split")) return .{ .kind = .cli, .op = .split };
+        if (std.mem.eql(u8, method, "cli.pty.closePane")) return .{ .kind = .cli, .op = .close_pane };
+        if (std.mem.eql(u8, method, "cli.pty.focus")) return .{ .kind = .cli, .op = .focus };
+        if (std.mem.eql(u8, method, "cli.pty.ratio")) return .{ .kind = .cli, .op = .ratio };
+        return null;
+    }
 
-fn rpcErrorCode(err: anyerror) []const u8 {
+    fn rpcErrorCode(err: anyerror) []const u8 {
         return switch (err) {
             error.Conflict, error.ThreadRunning => "conflict",
             error.InvalidParams => "invalid_params",
@@ -4411,6 +4192,48 @@ fn rpcErrorCode(err: anyerror) []const u8 {
         dummy.close(a);
     }
 };
+
+test "Codex persistent effort survives thread creation, resets on model change and respects the catalog" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:123:456", "/tmp/kephal-zig");
+    defer d.deinit();
+    const probe = try a.dupe(u8,
+        \\{"codex":{"Models":[{"id":"gpt-6.3-astra","efforts":["medium","persistent"]},{"id":"gpt-6.2-sol","efforts":["high","ultra"]}]}}
+    );
+    a.free(d.probe_json);
+    d.probe_json = probe;
+    const project = try d.dispatchRpc("project.open", "astra-project", "{\"Path\":\"/tmp/demo\",\"Name\":\"Demo\"}", false);
+    defer project.deinit(a);
+    const pr = try shared.protocol.parse(shared.protocol.Project, a, project.body);
+    defer pr.deinit();
+    const params = try std.json.Stringify.valueAlloc(a, .{ .ProjectID = pr.value.ID, .Runtime = "codex", .Model = "gpt-6.3-astra", .Effort = " Persistent " }, .{});
+    defer a.free(params);
+    const created = try d.dispatchRpc("thread.create", "astra-thread", params, false);
+    defer created.deinit(a);
+    const th = try shared.protocol.parse(shared.protocol.Thread, a, created.body);
+    defer th.deinit();
+    try std.testing.expectEqualStrings("persistent", th.value.Effort);
+    try std.testing.expectEqualStrings("persistent", th.value.ModelEfforts.?.map.get("codex/gpt-6.3-astra").?);
+    const Case = struct { model: ?[]const u8 = null, effort: ?[]const u8 = null, want: []const u8 = "" };
+    for ([_]Case{
+        .{ .model = "gpt-6.2-sol" },
+        .{ .effort = "persistent" },
+        .{ .model = "gpt-6.3-astra", .effort = "persistent", .want = "persistent" },
+        .{ .effort = "high", .want = "high" },
+        .{ .effort = "" },
+    }) |case| {
+        const req = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = th.value.ID, .Model = case.model, .Effort = case.effort }, .{});
+        defer a.free(req);
+        const res = try d.dispatchRpc("thread.config", "", req, false);
+        defer res.deinit(a);
+        const changed = try shared.protocol.parse(shared.protocol.Thread, a, res.body);
+        defer changed.deinit();
+        try std.testing.expectEqualStrings(case.want, changed.value.Effort);
+        const key = try std.fmt.allocPrint(a, "codex/{s}", .{changed.value.Model});
+        defer a.free(key);
+        try std.testing.expectEqualStrings(case.want, changed.value.ModelEfforts.?.map.get(key).?);
+    }
+}
 
 test "Daemon Core Actor handles v1 ping + project.open + thread.create + v2 SegmentCache skip" {
     const a = std.testing.allocator;
@@ -4930,7 +4753,9 @@ test "cli.config.save persists settings.cli_terminal and a restarted daemon appl
     {
         const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
         defer d.deinit();
-        const saved = try d.dispatchRpc("cli.config.save", "cli-save", "{\"host\":\"builtin\",\"shell\":\"auto\",\"program_resume\":false}", false);
+        const custom = try d.dispatchRpc("cli.config.save", "", "{\"custom_shell_path\":\"shell-path\",\"custom_shell_args\":\"old-arg\"}", false);
+        defer custom.deinit(a);
+        const saved = try d.dispatchRpc("cli.config.save", "cli-save", "{\"host\":\"builtin\",\"shell\":\"auto\",\"program_resume\":false,\"custom_shell_args\":\"\"}", false);
         defer saved.deinit(a);
         try std.testing.expect(std.mem.indexOf(u8, saved.body, "\"program_resume\":false") != null);
         const state = try d.dispatchRpc("settings.get", "", "null", false);
@@ -4943,6 +4768,8 @@ test "cli.config.save persists settings.cli_terminal and a restarted daemon appl
     const caps = try d.dispatchRpc("cli.config.get", "", "null", false);
     defer caps.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, caps.body, "\"program_resume\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, caps.body, "\"custom_shell_path\":\"shell-path\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, caps.body, "old-arg") == null);
 }
 
 test "PTY input/resize and health RPCs bypass actor_mu and skip SQLite command receipt fsync" {
