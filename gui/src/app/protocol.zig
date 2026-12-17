@@ -57,6 +57,7 @@ pub const ProbeParams = struct {
 pub const ConnectInfo = struct {
     Version: String = "",
     Backend: String = "",
+    PID: i64 = 0,
     BuildID: String = "",
     ExePath: String = "",
     ActiveJobs: i64 = 0,

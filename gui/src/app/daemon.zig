@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ipc = @import("ipc_client.zig");
+const unix = @import("shared").transport_unix;
 const p = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 const Env = std.process.Environ;
@@ -79,6 +80,29 @@ pub fn ensureDaemon(a: Allocator, exe_path: []const u8, data_dir: []const u8) !v
     return ensureDaemonWithBuild(a, exe_path, data_dir, "");
 }
 
+const StartAction = enum { launch, reuse };
+
+// Closing IPC and releasing the instance lock are separate steps. A daemon
+// starting up can also own the lock before it is ready to answer its first ping.
+fn waitForOwner(a: Allocator, client: ipc.Client, replacing_pid: ?i64, timeout_ms: i64) !StartAction {
+    const io = client.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+    while (true) {
+        if (queryInfo(client, a, 250)) |reply| {
+            defer reply.deinit();
+            if (replacing_pid == null or reply.value.PID != replacing_pid.?) return .reuse;
+        } else |err| switch (err) {
+            error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {
+                if (unix.instanceLockReleased(a, client.data_dir)) return .launch;
+            },
+            error.Timeout, error.EndOfStream, error.ConnectionResetByPeer, error.BrokenPipe, error.PipeClosed => {},
+            else => return err,
+        }
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.DaemonStartTimeout;
+        try io.sleep(.fromMilliseconds(25), .awake);
+    }
+}
+
 /// Like `ensureDaemon`, except when `expected_build_id` is newer than a running daemon that
 /// currently has no active runs/DAG runs/terminals, it automatically restarts the idle daemon
 /// onto `exe_path` so the user never sees a stale-backend alert on startup.
@@ -93,6 +117,7 @@ pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []con
     defer a.free(dir);
     const client: ipc.Client = .{ .io = io, .data_dir = dir };
     if (queryInfo(client, a, 600)) |pong| {
+        const old_pid = pong.value.PID;
         const should_replace = expected_build_id.len > 0 and
             @import("store.zig").isOlderBuild(pong.value.BuildID, expected_build_id) and
             isIdle(pong.value) and
@@ -103,24 +128,18 @@ pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []con
         // Gracefully shut down the idle outdated daemon before launching the newer binary.
         // prepare_restart checks for work and stops in one locked step; it refuses a busy daemon.
         if (client.typed(bool, a, "daemon.prepare_restart", "", null, 1500)) |stopped| {
-            stopped.deinit();
-            const wait_end = std.Io.Clock.awake.now(io).toMilliseconds() + 4000;
-            var exited = false;
-            while (std.Io.Clock.awake.now(io).toMilliseconds() < wait_end) {
-                if (queryInfo(client, a, 250)) |still| {
-                    still.deinit();
-                } else |_| {
-                    exited = true;
-                    break;
-                }
-                io.sleep(.fromMilliseconds(25), .awake) catch break;
-            }
-            if (!exited) return; // Fall back to keeping the live daemon rather than failing startup.
+            defer stopped.deinit();
+            if (!stopped.value or try waitForOwner(a, client, old_pid, 8000) == .reuse) return;
         } else |_| {
             return;
         }
     } else |err| switch (err) {
-        error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {},
+        error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {
+            if (!unix.instanceLockReleased(a, dir) and try waitForOwner(a, client, null, 8000) == .reuse) return;
+        },
+        error.Timeout, error.EndOfStream, error.ConnectionResetByPeer, error.BrokenPipe, error.PipeClosed => {
+            if (try waitForOwner(a, client, null, 8000) == .reuse) return;
+        },
         else => return err,
     }
     var env = try environment(a, io);
@@ -145,6 +164,25 @@ pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []con
         try io.sleep(.fromMilliseconds(25), .awake);
     }
     return error.DaemonStartTimeout;
+}
+
+test "GUI waits through the gap between IPC closing and daemon ownership release" {
+    if (!unix.is_supported) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir);
+    const client: ipc.Client = .{ .io = std.testing.io, .data_dir = dir };
+    {
+        var listener = try unix.Listener.bind(a, dir);
+        defer listener.close();
+        unix.closeFd(listener.fd);
+        listener.fd = -1;
+        try std.testing.expectError(error.DaemonStartTimeout, waitForOwner(a, client, null, 30));
+        try std.testing.expectError(error.DaemonStartTimeout, waitForOwner(a, client, 1, 30));
+    }
+    try std.testing.expectEqual(.launch, try waitForOwner(a, client, null, 100));
 }
 
 /// Called on GUI exit after closing this GUI's own event/terminal connections.
