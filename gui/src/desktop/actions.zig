@@ -1359,9 +1359,9 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .computer_set_enabled => |en| return d.rpc("computer.set_enabled", .{ .enabled = en }),
         .computer_set_config => |cfg| return d.rpc("computer.set_config", cfg),
         .computer_check_update => return d.rpc("computer.check_update", .{ .force = true }),
-        .computer_install => return d.rpc("computer.install", .{}),
-        .computer_update => return d.rpc("computer.update", .{ .target_version = if (d.catalog.computer) |comp| comp.update.latest_version else "" }),
-        .computer_install_cancel => return d.rpc("computer.install.cancel", null),
+        .computer_install => return d.rpc("computer.install", .{ .progress_only = true }),
+        .computer_update => return d.rpc("computer.update", .{ .progress_only = true, .target_version = if (d.catalog.computer) |comp| comp.update.latest_version else "" }),
+        .computer_install_cancel => return d.rpc("computer.install.cancel", .{ .progress_only = true }),
         .computer_grant_permissions => return d.rpc("computer.grant_permissions", .{}),
         .computer_list_tools => return d.rpc("computer.list_tools", null),
         .automation_set_enabled => |v| {

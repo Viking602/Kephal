@@ -79,6 +79,7 @@ fn isFastQueryMethod(method: []const u8) bool {
         "providers.oauth.status",
         "runtime.auth.status",
         "runtime.install.status",
+        "computer.install.status",
         "extensions.get",
         "board.list",
         "dag.studio.get",

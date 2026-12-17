@@ -15,6 +15,7 @@ const thread_lock = @import("thread_lock.zig");
 const dim_live = @import("dim_live.zig");
 const dim_steer = @import("dim_steer.zig");
 const providers = @import("../providers/providers.zig");
+const cua = @import("../cua/cua.zig");
 const core = reg.core;
 const opencode = reg.opencode;
 const Daemon = @import("../core/actor.zig").Daemon;
@@ -1180,6 +1181,176 @@ pub fn appendInteractiveAskContextAlloc(
     return try std.mem.concat(a, u8, &.{ note, prompt });
 }
 
+/// Prepend a concise one-time `<kephal_computer_use>` capability note on interactive turns
+/// when local Computer Automation (`kephal_computer`) is enabled and `cua-driver` is installed.
+/// Solves cold-start blindness (especially under lazy MCP loading in AGY/Claude) so coding
+/// agents proactively inspect/verify/operate desktop GUI apps instead of delegating UI steps
+/// to the user or resorting to shell keystroke hacks (`osascript`, `cliclick`, `CGEvent`, CLI).
+pub fn appendComputerUseContextAlloc(
+    a: Allocator,
+    runtime: []const u8,
+    role: []const u8,
+    permission_mode: []const u8,
+    thread_id: []const u8,
+    has_computer_mcp: bool,
+    computer_use_enabled: bool,
+    driver_installed: bool,
+    prompt: []const u8,
+) !?[]u8 {
+    if (!has_computer_mcp or !computer_use_enabled or !driver_installed) return null;
+    if (!isInteractiveRole(role)) return null;
+    if (std.mem.eql(u8, permission_mode, "plan")) return null;
+    if (std.ascii.eqlIgnoreCase(runtime, "pi")) return null;
+    if (warm_pool.markComputerUseHintSent(thread_id, runtime)) return null;
+
+    const note = if (std.ascii.eqlIgnoreCase(runtime, "agy"))
+        "<kephal_computer_use>\nLocal desktop Computer Use is enabled and ready via the `kephal_computer` MCP server (`list_tools`, `call_tool`). Whenever a task involves inspecting or verifying a native/desktop GUI app, listing running windows, reading accessibility trees or window screenshots, launching desktop apps, or interacting with desktop UI controls, proactively use `kephal_computer` instead of asking the user to click/inspect manually or using shell keystroke scripts (`osascript`, `cliclick`, `CGEvent`, `cua-driver` CLI). Start with `call_mcp_tool(ServerName=\"kephal_computer\", ToolName=\"list_tools\", Arguments={\"names\":[\"list_windows\",\"get_window_state\",\"click\",\"set_value\"]})` (or omit `names` for the compact index + workflow guide), then invoke tools via `call_tool` (read-only `list_windows`/`get_window_state` first; prefer `element_token`, `set_value`, `invoke_menu`, and `observe:{}` over stealing focus).\n</kephal_computer_use>\n\n"
+    else if (std.ascii.eqlIgnoreCase(runtime, "claude"))
+        "<kephal_computer_use>\nLocal desktop Computer Use is enabled and ready via `mcp__kephal_computer__list_tools` and `mcp__kephal_computer__call_tool`. Whenever a task involves inspecting or verifying a native/desktop GUI app, listing running windows, reading accessibility trees or window screenshots, launching desktop apps, or interacting with desktop UI controls, proactively use `kephal_computer` instead of asking the user to click/inspect manually or running shell keystroke scripts (`osascript`, `cliclick`, `CGEvent`, `cua-driver` CLI). Start with `list_tools` (pass `names` like `[\"list_windows\",\"get_window_state\",\"click\",\"set_value\"]`, or omit `names` for the compact index + workflow guide), then `call_tool` (read-only `list_windows`/`get_window_state` first; prefer `element_token`, `set_value`, `invoke_menu`, and `observe:{}`).\n</kephal_computer_use>\n\n"
+    else
+        "<kephal_computer_use>\nLocal desktop Computer Use is enabled and ready via the `kephal_computer` MCP server (`list_tools`, `call_tool`). Whenever a task involves inspecting or verifying a native/desktop GUI app, listing running windows, reading accessibility trees or window screenshots, launching desktop apps, or interacting with desktop UI controls, proactively use `kephal_computer` instead of asking the user to click/inspect manually or running shell keystroke scripts (`osascript`, `cliclick`, `CGEvent`, `cua-driver` CLI). Start with `list_tools` (pass `names` like `[\"list_windows\",\"get_window_state\",\"click\",\"set_value\"]`, or omit `names` for the compact index + workflow guide), then `call_tool` (read-only `list_windows`/`get_window_state` first; prefer `element_token`, `set_value`, `invoke_menu`, and `observe:{}`).\n</kephal_computer_use>\n\n";
+    return try std.mem.concat(a, u8, &.{ note, prompt });
+}
+
+fn computerUseEnabledFromSettings(a: Allocator, settings_json: []const u8) bool {
+    const ex = cua.extractConfigAlloc(a, settings_json) catch return false;
+    defer ex.deinit(a);
+    return ex.cfg.enabled;
+}
+
+pub fn claudeAllowedMcpTools(permission_mode: []const u8, computer_use_enabled: bool) []const u8 {
+    const is_plan = std.mem.eql(u8, permission_mode, "plan") or std.mem.eql(u8, permission_mode, "approval-required");
+    if (computer_use_enabled and !is_plan) {
+        return "mcp__kephal__*,mcp__kephal_browser__*,mcp__kephal_computer__*";
+    }
+    return "mcp__kephal__*,mcp__kephal_browser__*,mcp__kephal_computer__list_tools";
+}
+
+fn shellQuoteGuardExeAlloc(a: Allocator, exe: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    if (builtin.os.tag == .windows) {
+        try out.append(a, '"');
+        for (exe) |c| {
+            if (c == '"') try out.appendSlice(a, "\\\"") else try out.append(a, c);
+        }
+        try out.append(a, '"');
+    } else {
+        try out.append(a, '\'');
+        for (exe) |c| {
+            if (c == '\'') try out.appendSlice(a, "'\\''") else try out.append(a, c);
+        }
+        try out.append(a, '\'');
+    }
+    return out.toOwnedSlice(a);
+}
+
+pub fn buildDesktopGuardCommandAlloc(a: Allocator, self_exe: []const u8, runtime: []const u8, computer_use_enabled: bool) ![]u8 {
+    const quoted = try shellQuoteGuardExeAlloc(a, self_exe);
+    defer a.free(quoted);
+    return std.fmt.allocPrint(a, "{s} guard-desktop-input --runtime {s} --enabled={s}", .{
+        quoted,
+        runtime,
+        if (computer_use_enabled) "true" else "false",
+    });
+}
+
+/// Build inline `--settings` JSON for Claude Code containing the PreToolUse
+/// desktop-input guard hook (`kephal guard-desktop-input`).
+pub fn buildClaudeDesktopGuardSettingsJsonAlloc(a: Allocator, self_exe: []const u8, computer_use_enabled: bool) ![]u8 {
+    const cmd = try buildDesktopGuardCommandAlloc(a, self_exe, "claude", computer_use_enabled);
+    defer a.free(cmd);
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.appendRaw(a, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":");
+    try rb.appendQuoted(a, cmd);
+    try rb.appendRaw(a, ",\"timeout\":5}]}]}}");
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Build or merge the `kephal-desktop-input-guard` entry inside AGY's `config/hooks.json`,
+/// preserving any other user-configured hooks in the file.
+pub fn mergeAgyDesktopGuardHooksJsonAlloc(
+    a: Allocator,
+    existing_json: ?[]const u8,
+    self_exe: []const u8,
+    computer_use_enabled: bool,
+) ![]u8 {
+    const cmd = try buildDesktopGuardCommandAlloc(a, self_exe, "agy", computer_use_enabled);
+    defer a.free(cmd);
+    var entry_rb: shared.json_raw.RawBuilder = .{};
+    defer entry_rb.deinit(a);
+    try entry_rb.appendRaw(a, "{\"enabled\":true,\"PreToolUse\":[{\"matcher\":\"run_command|Bash|shell\",\"hooks\":[{\"type\":\"command\",\"command\":");
+    try entry_rb.appendQuoted(a, cmd);
+    try entry_rb.appendRaw(a, ",\"timeout\":5}]}]}");
+
+    var out: shared.json_raw.RawBuilder = .{};
+    errdefer out.deinit(a);
+    var f = true;
+    try out.beginObject(a);
+    if (existing_json) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidHooksFile;
+        var it = parsed.value.object.iterator();
+        while (it.next()) |kv| {
+            if (std.mem.eql(u8, kv.key_ptr.*, "kephal-desktop-input-guard")) continue;
+            const val_json = try std.json.Stringify.valueAlloc(a, kv.value_ptr.*, .{});
+            defer a.free(val_json);
+            try out.fieldRaw(a, &f, kv.key_ptr.*, val_json);
+        }
+    }
+    try out.fieldRaw(a, &f, "kephal-desktop-input-guard", entry_rb.bytes());
+    try out.endObject(a);
+    return out.buf.toOwnedSlice(a);
+}
+
+fn syncAgyDesktopGuardHooksFile(a: Allocator, io: std.Io, config_dir: []const u8, self_exe: []const u8, computer_use_enabled: bool) void {
+    if (self_exe.len == 0 or config_dir.len == 0) return;
+    const hooks_path = std.fs.path.join(a, &.{ config_dir, "hooks.json" }) catch return;
+    defer a.free(hooks_path);
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(io, hooks_path, .{ .follow_symlinks = false })) |info| {
+        if (info.kind != .file) return;
+    } else |err| if (err != error.FileNotFound) return;
+    const existing: ?[]u8 = cwd.readFileAlloc(io, hooks_path, a, .limited(256 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return,
+    };
+    defer if (existing) |e| a.free(e);
+    const merged = mergeAgyDesktopGuardHooksJsonAlloc(a, existing, self_exe, computer_use_enabled) catch return;
+    defer a.free(merged);
+    if (existing) |e| {
+        if (std.mem.eql(u8, std.mem.trim(u8, e, " \t\r\n"), merged)) return;
+    }
+    var file = cwd.createFileAtomic(io, hooks_path, .{
+        .replace = true,
+        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    }) catch return;
+    defer file.deinit(io);
+    file.file.writeStreamingAll(io, merged) catch return;
+    file.replace(io) catch return;
+}
+
+test "AGY guard sync never replaces an unreadable or malformed hooks file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    const large = try t.allocator.alloc(u8, (256 << 10) + 1);
+    defer t.allocator.free(large);
+    @memset(large, ' ');
+    for ([_][]const u8{ "{\"unfinished\":", "[]", large }) |raw| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "hooks.json", .data = raw });
+        syncAgyDesktopGuardHooksFile(t.allocator, t.io, dir, "/opt/kephal", true);
+        const after = try tmp.dir.readFileAlloc(t.io, "hooks.json", t.allocator, .limited(512 << 10));
+        defer t.allocator.free(after);
+        try t.expectEqualStrings(raw, after);
+    }
+}
+
 /// Drive a live Codex `app-server --listen stdio://` turn via native JSON-RPC 2.0 handshake.
 fn runCodexLive(
     a: Allocator,
@@ -1201,8 +1372,9 @@ fn runCodexLive(
     const effective_model = if (route) |r| (r.upstream_model orelse spec.model) else spec.model;
     const route_fp: u64 = if (route) |r| r.fingerprint else 0;
 
-    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}", .{
-        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp,
+    const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
+    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}", .{
+        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp, @intFromBool(cua_enabled),
     });
     defer a.free(pool_key);
 
@@ -2522,8 +2694,14 @@ pub fn buildSessionHandoffPromptAlloc(
 /// Drive a live AGY ACP (`agy acp`) turn via standalone fallback ACP JSON-RPC 2.0 handshake.
 fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
+    const cua_enabled = blk: {
+        if (daemon.snapshotSettingsJsonAlloc()) |settings_snap| {
+            defer daemon.allocator.free(settings_snap);
+            break :blk computerUseEnabledFromSettings(a, settings_snap);
+        } else |_| break :blk false;
+    };
 
-    const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode });
+    const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, @intFromBool(cua_enabled) });
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -2549,6 +2727,10 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         defer if (profile) |*p| p.deinit(a);
         if (profile) |p| {
             try env.put("KEPHAL_AGY_BRAIN_DIR", p.brain_dir);
+            if (std.fs.path.join(a, &.{ p.gemini_dir, "config" })) |cfg_dir| {
+                defer a.free(cfg_dir);
+                syncAgyDesktopGuardHooksFile(a, io, cfg_dir, daemon.self_exe, cua_enabled);
+            } else |_| {}
         }
 
         var argv: std.ArrayList([]const u8) = .empty;
@@ -3137,7 +3319,8 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     defer if (oc_route) |r| r.deinit(a);
     const route_fp: u64 = if (oc_route) |r| r.fingerprint else 0;
 
-    const pool_key = try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}\x00{x}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, route_fp });
+    const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
+    const pool_key = try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, route_fp, @intFromBool(cua_enabled) });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
@@ -4000,7 +4183,8 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     const route_fp: u64 = if (claude_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (claude_route) |r| r.upstream_model else spec.model;
 
-    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp });
+    const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
+    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp, @intFromBool(cua_enabled) });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
@@ -4033,6 +4217,8 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         if (spec.effort.len > 0) try argv.appendSlice(a, &.{ "--effort", spec.effort });
         var claude_mcp_cfg: ?[]u8 = null;
         defer if (claude_mcp_cfg) |cfg| a.free(cfg);
+        var claude_guard_cfg: ?[]u8 = null;
+        defer if (claude_guard_cfg) |cfg| a.free(cfg);
         if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
             var grant_raw: [32]u8 = undefined;
             io.randomSecure(&grant_raw) catch {};
@@ -4070,7 +4256,11 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             try rb.appendRaw(a, "}}");
             claude_mcp_cfg = try a.dupe(u8, rb.bytes());
             try argv.appendSlice(a, &.{ "--mcp-config", claude_mcp_cfg.? });
-            if (!claude_full) try argv.appendSlice(a, &.{ "--allowedTools", "mcp__kephal__*" });
+            if (!claude_full) try argv.appendSlice(a, &.{ "--allowedTools", claudeAllowedMcpTools(spec.permission_mode, cua_enabled) });
+            claude_guard_cfg = buildClaudeDesktopGuardSettingsJsonAlloc(a, daemon.self_exe, cua_enabled) catch null;
+            if (claude_guard_cfg) |guard_json| {
+                try argv.appendSlice(a, &.{ "--settings", guard_json });
+            }
         }
 
         var child = try std.process.spawn(io, .{
@@ -4670,6 +4860,33 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             if (expanded) |prompt| a.free(prompt);
             expanded = with_ask;
             spec.prompt = with_ask;
+        }
+        if (has_workspace_mcp) {
+            if (daemon.snapshotSettingsJsonAlloc()) |settings_snap| {
+                defer daemon.allocator.free(settings_snap);
+                if (cua.extractConfigAlloc(a, settings_snap)) |cua_ex| {
+                    defer cua_ex.deinit(a);
+                    if (cua_ex.cfg.enabled) {
+                        const drv_opt = cua.resolveDriverBinaryAlloc(a, cua_ex.cfg.driver_path) catch null;
+                        defer if (drv_opt) |dp| a.free(dp);
+                        if (appendComputerUseContextAlloc(
+                            a,
+                            rt,
+                            spec.role,
+                            spec.permission_mode,
+                            spec.thread_id,
+                            has_workspace_mcp,
+                            cua_ex.cfg.enabled,
+                            drv_opt != null,
+                            spec.prompt,
+                        ) catch null) |with_cua| {
+                            if (expanded) |prompt| a.free(prompt);
+                            expanded = with_cua;
+                            spec.prompt = with_cua;
+                        }
+                    }
+                } else |_| {}
+            } else |_| {}
         }
         defer if (expanded) |prompt| {
             spec.prompt = original;
@@ -6026,4 +6243,57 @@ test "runAgyLive handles session/ask_question server request and replies with ne
     defer a.free(reply_txt);
     try std.testing.expect(std.mem.indexOf(u8, reply_txt, "\"id\":88") != null);
     try std.testing.expect(std.mem.indexOf(u8, reply_txt, "\"answers\":{\"q1\":{\"answers\":[\"A\"]}}") != null);
+}
+
+test "CUA proactive guidance, Claude allowlists, and desktop-input guard hooks" {
+    const a = std.testing.allocator;
+    warm_pool.resetComputerUseHints();
+    defer warm_pool.resetComputerUseHints();
+
+    // 1. One-time <kephal_computer_use> guidance fires once per (thread, runtime) when enabled + installed.
+    const agy_first = (try appendComputerUseContextAlloc(a, "agy", "", "full-access", "cua-hint-t1", true, true, true, "check the app")).?;
+    defer a.free(agy_first);
+    try std.testing.expect(std.mem.indexOf(u8, agy_first, "<kephal_computer_use>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agy_first, "kephal_computer") != null);
+    try std.testing.expect(std.mem.endsWith(u8, agy_first, "check the app"));
+
+    // Second call on same (thread, runtime) returns null until resetComputerUseHints().
+    try std.testing.expectEqual(@as(?[]u8, null), try appendComputerUseContextAlloc(a, "agy", "", "full-access", "cua-hint-t1", true, true, true, "next turn"));
+    warm_pool.resetComputerUseHints();
+    const agy_after_reset = (try appendComputerUseContextAlloc(a, "agy", "", "full-access", "cua-hint-t1", true, true, true, "after enable")).?;
+    defer a.free(agy_after_reset);
+    try std.testing.expect(std.mem.indexOf(u8, agy_after_reset, "<kephal_computer_use>") != null);
+
+    // Skipped when disabled, driver missing, subagent, plan mode, or pi runtime.
+    try std.testing.expectEqual(@as(?[]u8, null), try appendComputerUseContextAlloc(a, "codex", "", "full-access", "cua-hint-t2", true, false, true, "hi"));
+    try std.testing.expectEqual(@as(?[]u8, null), try appendComputerUseContextAlloc(a, "codex", "", "full-access", "cua-hint-t3", true, true, false, "hi"));
+    try std.testing.expectEqual(@as(?[]u8, null), try appendComputerUseContextAlloc(a, "claude", "subagent", "full-access", "cua-hint-t4", true, true, true, "hi"));
+    try std.testing.expectEqual(@as(?[]u8, null), try appendComputerUseContextAlloc(a, "claude", "", "plan", "cua-hint-t5", true, true, true, "hi"));
+    try std.testing.expectEqual(@as(?[]u8, null), try appendComputerUseContextAlloc(a, "pi", "", "full-access", "cua-hint-t6", true, true, true, "hi"));
+
+    // 2. Claude non-full-access allowlist includes kephal_computer when enabled & not plan.
+    try std.testing.expectEqualStrings("mcp__kephal__*,mcp__kephal_browser__*,mcp__kephal_computer__*", claudeAllowedMcpTools("accept-edits", true));
+    try std.testing.expectEqualStrings("mcp__kephal__*,mcp__kephal_browser__*,mcp__kephal_computer__list_tools", claudeAllowedMcpTools("plan", true));
+    try std.testing.expectEqualStrings("mcp__kephal__*,mcp__kephal_browser__*,mcp__kephal_computer__list_tools", claudeAllowedMcpTools("accept-edits", false));
+
+    // 3. Claude inline --settings guard hook JSON is valid and calls guard-desktop-input.
+    const claude_cfg = try buildClaudeDesktopGuardSettingsJsonAlloc(a, "/opt/kephal", true);
+    defer a.free(claude_cfg);
+    const cp = try std.json.parseFromSlice(std.json.Value, a, claude_cfg, .{});
+    defer cp.deinit();
+    const pre_arr = cp.value.object.get("hooks").?.object.get("PreToolUse").?.array.items;
+    try std.testing.expectEqualStrings("Bash", pre_arr[0].object.get("matcher").?.string);
+    const c_cmd = pre_arr[0].object.get("hooks").?.array.items[0].object.get("command").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, c_cmd, "guard-desktop-input --runtime claude --enabled=true") != null);
+
+    // 4. AGY hooks.json merge preserves existing user hooks while updating kephal-desktop-input-guard.
+    const merged_agy = try mergeAgyDesktopGuardHooksJsonAlloc(a, "{\"user-hook\":{\"enabled\":true}}", "/opt/kephal", false);
+    defer a.free(merged_agy);
+    const ap = try std.json.parseFromSlice(std.json.Value, a, merged_agy, .{});
+    defer ap.deinit();
+    try std.testing.expect(ap.value.object.get("user-hook") != null);
+    const guard_entry = ap.value.object.get("kephal-desktop-input-guard").?.object;
+    try std.testing.expect(guard_entry.get("enabled").?.bool);
+    const a_cmd = guard_entry.get("PreToolUse").?.array.items[0].object.get("hooks").?.array.items[0].object.get("command").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, a_cmd, "guard-desktop-input --runtime agy --enabled=false") != null);
 }

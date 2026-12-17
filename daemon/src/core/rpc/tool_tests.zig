@@ -800,10 +800,12 @@ test "bridge browser list_tools returns the agent browser tools with filter" {
     defer all.deinit(a);
     try std.testing.expect(!all.is_error);
     try std.testing.expect(all.has("\"browser_open\""));
-    try std.testing.expect(all.has("\"inputSchema\""));
+    try std.testing.expect(all.has("\"workflow\""));
+    try std.testing.expect(!all.has("\"inputSchema\""));
     const one = try callTool(&b, "list_tools", "{\"names\":[\"browser_snapshot\"]}");
     defer one.deinit(a);
     try std.testing.expect(one.has("\"browser_snapshot\""));
+    try std.testing.expect(one.has("\"inputSchema\""));
     try std.testing.expect(!one.has("\"browser_open\""));
 }
 
@@ -826,8 +828,9 @@ test "bridge browser call_tool opens, lists and closes a tab of the calling sess
 
     var other = env.bridge(.browser, "t-other");
     defer other.deinit();
-    const foreign = try callTool(&other, "call_tool", "{\"name\":\"browser_close\",\"args\":{\"tab_id\":1}}");
+    const foreign = try callTool(&other, "call_tool", "{\"name\":\"browser_close\",\"ThreadID\":\"t-browser\",\"Token\":\"override\",\"args\":{\"tab_id\":1}}");
     defer foreign.deinit(a);
+    try std.testing.expect(foreign.is_error);
     try std.testing.expect(foreign.has("TAB_NOT_FOUND"));
 
     const closed = try callTool(&b, "call_tool", "{\"name\":\"browser_close\",\"args\":{\"tab_id\":1}}");
@@ -898,6 +901,121 @@ test "bridge computer call_tool runs one tool on the driver" {
     const unknown = try callTool(&b, "call_tool", "{\"name\":\"fly_drone\",\"args\":{}}");
     defer unknown.deinit(a);
     try std.testing.expect(unknown.has("UNKNOWN_TOOL"));
+    try std.testing.expect(unknown.is_error);
+}
+
+const stateful_strict_driver =
+    \\#!/bin/sh
+    \\[ "$1" = "mcp" ] || exit 2
+    \\calls=0
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"initialize"'*)
+    \\      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"tools\":{}}}}"
+    \\      ;;
+    \\    *'"method":"tools/list"'*)
+    \\      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"list_windows\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"on_screen_only\":{\"type\":\"boolean\"}},\"additionalProperties\":false}},{\"name\":\"click\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pid\":{\"type\":\"integer\"},\"window_id\":{\"type\":\"integer\"},\"element_token\":{\"type\":\"string\"}},\"additionalProperties\":false}},{\"name\":\"get_window_state\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pid\":{\"type\":\"integer\"},\"window_id\":{\"type\":\"integer\"},\"include_screenshot\":{\"type\":\"boolean\"},\"max_elements\":{\"type\":\"integer\"},\"max_depth\":{\"type\":\"integer\"},\"tree_format\":{\"type\":\"string\"}},\"additionalProperties\":false}}]}}"
+    \\      ;;
+    \\    *'"name":"list_windows"'*)
+    \\      calls=$((calls + 1))
+    \\      case "$line" in
+    \\        *session_goal*|*process_name*|*query*|*workspace_root*)
+    \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"unexpected host-only arg\"}]}}"
+    \\          ;;
+    \\        *)
+    \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"calls\\\":$calls,\\\"windows\\\":[{\\\"pid\\\":10,\\\"window_id\\\":101,\\\"app_name\\\":\\\"Kephal\\\",\\\"title\\\":\\\"Kephal Workbench\\\"},{\\\"pid\\\":20,\\\"window_id\\\":202,\\\"app_name\\\":\\\"Notes\\\",\\\"title\\\":\\\"Scratchpad\\\"}]}\"}]}}"
+    \\          ;;
+    \\      esac
+    \\      ;;
+    \\    *'"name":"click"'*)
+    \\      calls=$((calls + 1))
+    \\      case "$line" in
+    \\        *observe*|*delivery_mode*|*element_index*)
+    \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"unexpected facade arg\"}]}}"
+    \\          ;;
+    \\        *'"element_token":"snap1:3"'*)
+    \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"clicked call=$calls\"}]}}"
+    \\          ;;
+    \\        *)
+    \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"missing synthesized token\"}]}}"
+    \\          ;;
+    \\      esac
+    \\      ;;
+    \\    *'"name":"verify_state"'*)
+    \\      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"state unavailable\"}]}}"
+    \\      ;;
+    \\    *'"name":"get_window_state"'*)
+    \\      calls=$((calls + 1))
+    \\      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"obs-snapshot call=$calls\"}]}}"
+    \\      ;;
+    \\  esac
+    \\done
+    \\
+;
+
+test "bridge computer facade adapts args, filters windows host-side, blocks lock hotkeys, and attaches observe readback" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const env = try Env.create(a, test_tmp.path("b1-computer-facade"));
+    defer env.destroy();
+    var b = env.bridge(.computer, "t-cua-facade");
+    defer b.deinit();
+
+    const drv = test_tmp.path("b1-strict-cua-driver");
+    {
+        var f = try std.Io.Dir.cwd().createFile(io(), drv, .{});
+        defer f.close(io());
+        try f.writeStreamingAll(io(), stateful_strict_driver);
+        try f.setPermissions(io(), .executable_file);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io(), drv) catch {};
+    const drv_settings = try std.fmt.allocPrint(a, "{{\"settings\":{{\"computer_use\":{{\"enabled\":true,\"driver_path\":\"{s}\"}}}}}}", .{drv});
+    defer a.free(drv_settings);
+    try setSettings(env, drv_settings);
+
+    // 1. Hotkey blocklist blocks session lock shortcuts before calling driver.
+    const lock = try callTool(&b, "call_tool", "{\"name\":\"hotkey\",\"args\":{\"pid\":10,\"keys\":[\"Command\",\"Control\",\"Q\"]}}");
+    defer lock.deinit(a);
+    try std.testing.expect(lock.is_error);
+    try std.testing.expect(lock.has("HOTKEY_BLOCKED"));
+
+    // 2. list_windows strips session_goal + app/query before driver and filters host-side.
+    const lw = try callTool(&b, "call_tool", "{\"name\":\"list_windows\",\"args\":{\"session_goal\":\"Verify UI\",\"app\":\"Kephal\",\"query\":\"Workbench\"}}");
+    defer lw.deinit(a);
+    try std.testing.expect(!lw.is_error);
+    try std.testing.expect(lw.has("Kephal Workbench"));
+    try std.testing.expect(!lw.has("Scratchpad"));
+    try std.testing.expect(lw.has("\\\"calls\\\":1"));
+
+    // 3. click adapts element_index+snapshot_id -> element_token, drops delivery_mode/observe,
+    //    reuses the SAME live driver process (call=2), and auto-observes get_window_state (call=3).
+    const ck = try callTool(&b, "call_tool", "{\"name\":\"click\",\"args\":{\"pid\":10,\"window_id\":101,\"snapshot_id\":\"snap1\",\"element_index\":3,\"delivery_mode\":\"background\",\"observe\":{}}}");
+    defer ck.deinit(a);
+    try std.testing.expect(!ck.is_error);
+    try std.testing.expect(ck.has("clicked call=2"));
+    try std.testing.expect(ck.has("\"observation\":"));
+    try std.testing.expect(ck.has("obs-snapshot call=3"));
+
+    const refused = try callTool(&b, "call_tool", "{\"name\":\"click\",\"args\":{\"pid\":10,\"window_id\":101,\"observe\":{}}}");
+    defer refused.deinit(a);
+    try std.testing.expect(refused.is_error);
+    try std.testing.expect(refused.has("missing synthesized token"));
+    try std.testing.expect(!refused.has("observation"));
+
+    const unverified = try callTool(&b, "call_tool", "{\"name\":\"click\",\"args\":{\"pid\":10,\"window_id\":101,\"element_token\":\"snap1:3\",\"postcondition\":[{\"kind\":\"window_exists\"}]}}");
+    defer unverified.deinit(a);
+    try std.testing.expect(unverified.is_error);
+    try std.testing.expect(unverified.has("READBACK_FAILED"));
+    try std.testing.expect(unverified.has("clicked call=5"));
+    try std.testing.expect(unverified.has("state unavailable"));
+
+    // 4. list_tools returns compact index + workflow guidance.
+    const lt = try callTool(&b, "list_tools", "{}");
+    defer lt.deinit(a);
+    try std.testing.expect(!lt.is_error);
+    try std.testing.expect(lt.has("\"workflow\":"));
+    try std.testing.expect(lt.has("\"enabled\":true"));
 }
 
 // -- seams with the restart guard and thread delete ----------------------------

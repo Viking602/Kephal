@@ -620,6 +620,7 @@ pub const SettingsState = struct {
     usage_group_page: [8]usize = @splat(0),
     archived_expanded: std.AutoHashMapUnmanaged(u64, void) = .empty,
     computer_logs_scroll: Scroll = .{},
+    computer_log_job: u64 = 0,
     updater_notes_scroll: Scroll = .{},
     release_document: ?@import("rich").markdown.Document = null,
     relay_enabled_override: ?bool = null,

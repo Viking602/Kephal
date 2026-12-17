@@ -1766,6 +1766,8 @@ pub const ComputerUpdateInfo = struct {
 
 pub const ComputerInstallJob = struct {
     id: String = "",
+    cancel_requested: bool = false,
+    activating: bool = false,
     action: String = "",
     status: String = "",
     target_version: String = "",

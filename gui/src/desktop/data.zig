@@ -46,6 +46,7 @@ const Slot = enum {
     fetched_models,
     updater,
     computer,
+    computer_install,
     computer_tools,
     auth_jobs,
     install_status,
@@ -151,6 +152,11 @@ pub const Models = struct {
     sandbox_test_result: ?p.SandboxTestResult = null,
     updater: ?p.AppUpdateState = null,
     computer: ?p.ComputerState = null,
+    computer_ticket: u64 = 0,
+    computer_install: ?p.ComputerInstallJob = null,
+    computer_install_ticket: u64 = 0,
+    computer_poll: ?u64 = null,
+    computer_poll_at: f64 = 0,
     computer_tools: []const Str = &.{},
     auth_jobs: []const p.AuthJob = &.{},
     auth_ticket: u64 = 0,
@@ -306,6 +312,10 @@ pub fn project(d: *D) void {
     view.provider_status = m.provider_status;
     view.updater = m.updater;
     view.computer = m.computer;
+    if (m.computer_install) |job| {
+        if (view.computer == null) view.computer = .{ .config = view.settings.computer_use };
+        view.computer.?.install = job;
+    }
     view.computer_tools = m.computer_tools;
     view.computer_tools_count = m.computer_tools.len;
     view.auth_jobs = m.auth_jobs;
@@ -684,6 +694,23 @@ pub fn extensionsQuery(d: *D) struct { worktree: Str = "", project_path: Str = "
     }
     return .{ .worktree = wt, .project_path = pp, .include_host = true };
 }
+/// Only the visible log needs progress. Run at most one in-memory request
+/// at a time, with no frame timer left behind after completion or tab exit.
+pub fn pollComputerInstall(d: *D) !void {
+    if (!d.modal.open or d.modal.tab != .automation or d.worker == null or !d.c.scheduler.window_visible) return;
+    const comp = d.modal.data.computer orelse return;
+    if (!same(comp.install.status, "running")) return;
+    const m = &d.catalog;
+    if (m.computer_poll == null and d.c.now >= m.computer_poll_at) {
+        m.computer_poll = try d.submit("computer.install.status", .{ .progress_only = true });
+        m.computer_poll_at = d.c.now + 0.2;
+    }
+    // This is a data deadline. Motion is paused behind the settings modal
+    // and under Reduce Motion, but a visible installer must still refresh.
+    const due = if (m.computer_poll_at > d.c.now) m.computer_poll_at else d.c.now + 0.2;
+    if (d.c.next_wake_at == 0 or due < d.c.next_wake_at) d.c.next_wake_at = due;
+}
+
 pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
     if (d.worker == null) return;
     switch (tab) {
@@ -2145,6 +2172,7 @@ fn consume(d: *D, node: *const Item) !void {
     }
     const method = node.method;
     const m = &d.catalog;
+    if (m.computer_poll == node.ticket) m.computer_poll = null;
     const github_load = gitHubLoad(d, method);
     if (github_load) |load| {
         if (node.ticket < d.scope_start or (load.ticket != 0 and load.ticket != node.ticket)) return;
@@ -2191,7 +2219,7 @@ fn consume(d: *D, node: *const Item) !void {
             showUpdateHint(d);
             return;
         }
-        if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
+        if (same(method, "computer.list_tools") or same(method, "computer.install.status") or same(method, "thread.markers")) return;
         if (same(method, "history")) {
             const hp: p.HistoryParams = parse(p.HistoryParams, d.c.temp(), node.params_json) catch .{};
             if (m.subagent_timeline_thread.len > 0 and same(hp.ThreadID, m.subagent_timeline_thread)) {
@@ -2435,7 +2463,7 @@ fn consume(d: *D, node: *const Item) !void {
     const passive: ?Slot = inline for (.{
         .{ "updater.status", Slot.updater },                .{ "computer.status", Slot.computer },
         .{ "computer.list_tools", Slot.computer_tools },    .{ "runtime.auth.status", Slot.auth_jobs },
-        .{ "runtime.install.status", Slot.install_status },
+        .{ "runtime.install.status", Slot.install_status }, .{ "computer.install.status", Slot.computer_install },
     }) |entry| {
         if (same(method, entry[0])) break entry[1];
     } else null;
@@ -2445,6 +2473,12 @@ fn consume(d: *D, node: *const Item) !void {
         if (node.ticket < m.auth_ticket) return;
         m.auth_ticket = node.ticket;
     }
+    const job_reply = same(method, "computer.install") or same(method, "computer.update") or same(method, "computer.install.cancel") or same(method, "computer.install.status");
+    const driver_reply = same(method, "computer.status") or same(method, "computer.check_update") or same(method, "computer.set_enabled") or same(method, "computer.set_config") or same(method, "computer.grant_permissions");
+    if (job_reply and node.ticket < @max(m.computer_install_ticket, m.computer_ticket)) return;
+    if (driver_reply and node.ticket < m.computer_ticket) return;
+    if (job_reply) m.computer_install_ticket = node.ticket;
+    if (driver_reply) m.computer_ticket = node.ticket;
     const status_bytes = if (passive) |which| bytes_copy: {
         if (m.status_bytes[@backingInt(which)]) |old| if (same(old, bytes)) return;
         break :bytes_copy try a.dupe(u8, bytes);
@@ -2468,8 +2502,24 @@ fn consume(d: *D, node: *const Item) !void {
             if (same(method, "updater.check")) reportUpdateCheck(d, node);
             break :out .updater;
         }
-        if (same(method, "computer.status") or same(method, "computer.check_update") or same(method, "computer.install") or same(method, "computer.update") or same(method, "computer.install.cancel") or same(method, "computer.install.status") or same(method, "computer.set_enabled") or same(method, "computer.set_config") or same(method, "computer.grant_permissions")) {
+        if (job_reply) {
+            const state = try parse(struct { install: p.ComputerInstallJob }, a, bytes);
+            m.computer_install = state.install;
+            // Even an identical full status must clear this progress override.
+            m.status_bytes[@backingInt(Slot.computer)] = null;
+            // A finished event may be lost during reconnect. Re-probe once
+            // if the progress reply is the first indication of completion.
+            if (!same(state.install.status, "running") and same(method, "computer.install.status") and m.computer_ticket < node.ticket)
+                d.rpc("computer.status", null) catch {};
+            break :out .computer_install;
+        }
+        if (driver_reply) {
             m.computer = try parse(p.ComputerState, a, bytes);
+            if (node.ticket >= m.computer_install_ticket) {
+                m.computer_install_ticket = node.ticket;
+                m.computer_install = null;
+                m.status_bytes[@backingInt(Slot.computer_install)] = null;
+            }
             break :out .computer;
         }
         if (same(method, "computer.list_tools")) {
@@ -3611,6 +3661,25 @@ pub fn drainFileWatcher(d: *D) !void {
         d.last_watch_changes_at = d.c.now;
         d.refresh_change_summary = true;
     }
+}
+
+test "an unchanged driver status supersedes older installation progress" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    const full = try root.app.ipc_client.framing.decodeResponse(t.allocator, "{\"version\":1,\"request_id\":\"f\",\"result\":{}}", "f");
+    defer full.deinit();
+    const job = try root.app.ipc_client.framing.decodeResponse(t.allocator, "{\"version\":1,\"request_id\":\"j\",\"result\":{\"install\":{\"status\":\"running\"}}}", "j");
+    defer job.deinit();
+    var status = Item{ .allocator = t.allocator, .ticket = 1, .method = "computer.status", .outcome = .{ .rpc = full } };
+    const progress = Item{ .allocator = t.allocator, .ticket = 2, .method = "computer.install.status", .outcome = .{ .rpc = job } };
+    try consume(&d, &status);
+    try consume(&d, &progress);
+    try t.expect(d.catalog.computer_install != null);
+    status.ticket = 3;
+    try consume(&d, &status);
+    try consume(&d, &progress);
+    try t.expect(d.catalog.computer_install == null);
 }
 
 test "reconcileFileNodes preserves expanded subtrees on root refresh and removes deleted items in subdirectories" {

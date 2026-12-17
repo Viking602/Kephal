@@ -464,6 +464,7 @@ pub const Daemon = struct {
     pub fn deinit(self: *Daemon) void {
         self.stopping.store(true, .release);
         cua.clearNotify(self);
+        @import("../cua/driver_mcp.zig").closeAll();
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         @import("../runtime/warm_pool.zig").shutdownAll();
         self.install_mgr.deinit();
@@ -1858,6 +1859,7 @@ pub const Daemon = struct {
             "browser.downloads",
             "runtime.auth.status",
             "runtime.install.status",
+            "computer.install.status",
             "providers.presets",
             "providers.oauth.status",
             "providers.fetch_models",
@@ -1897,13 +1899,14 @@ pub const Daemon = struct {
     /// RPCs that start long-lived work. A draining daemon refuses them.
     fn admitsWork(method: []const u8) bool {
         const work = [_][]const u8{
-            "run.send",            "run.steer",              "run.promote",
-            "run.check",           "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
-            "dag.run.start",       "dag.run.resolve",        "dag.run.resume",
-            "cli.spawn",          "cli.reopen",            "cli.relaunch",
-            "cli.pty.attach",     "terminal.attach",        "runtime.install",
-            "runtime.auth.login",  "runtime.auth.logout",    "providers.oauth.start",
-            "updater.download",    "computer.install",       "computer.update",
+            "run.send",              "run.steer",           "run.promote",
+            "run.check",             "tool.subagent_start", "tool.subagent_followup",
+            "tool.ask_user",         "dag.run.start",       "dag.run.resolve",
+            "dag.run.resume",        "cli.spawn",           "cli.reopen",
+            "cli.relaunch",          "cli.pty.attach",      "terminal.attach",
+            "runtime.install",       "runtime.auth.login",  "runtime.auth.logout",
+            "providers.oauth.start", "updater.download",    "computer.install",
+            "computer.update",
         };
         for (work) |m| if (std.mem.eql(u8, method, m)) return true;
         return false;
@@ -2260,7 +2263,36 @@ pub const Daemon = struct {
             defer a.free(catalog);
             return .{ .codec = .json, .body = try discover.availableAgentsJsonAlloc(a, catalog) };
         }
-        if (std.mem.eql(u8, method, "computer.status") or std.mem.eql(u8, method, "computer.install.status")) {
+        if (std.mem.eql(u8, method, "computer.install.status") or std.mem.eql(u8, method, "computer.install") or
+            std.mem.eql(u8, method, "computer.update") or std.mem.eql(u8, method, "computer.install.cancel"))
+        {
+            const Params = struct { target_version: []const u8 = "", progress_only: bool = false };
+            const raw = std.mem.trim(u8, params_json, " \t\r\n");
+            const params = try shared.protocol.parse(Params, a, if (raw.len == 0 or std.mem.eql(u8, raw, "null")) "{}" else raw);
+            defer params.deinit();
+            const poll = std.mem.eql(u8, method, "computer.install.status");
+            const cancel = std.mem.eql(u8, method, "computer.install.cancel");
+            if (cancel) cua.cancelInstall();
+            // Log refreshes never spawn a driver, probe permissions, or wait for
+            // a network check. Older clients still receive the full state.
+            if ((poll or cancel) and params.value.progress_only)
+                return .{ .codec = .json, .body = try cua.progressJsonAlloc(a) };
+            const settings_snap = try self.snapshotSettingsJsonAlloc();
+            defer a.free(settings_snap);
+            const ex = try cua.extractConfigAlloc(a, settings_snap);
+            defer ex.deinit(a);
+            if (!poll and !cancel) {
+                const action = if (std.mem.eql(u8, method, "computer.update")) "update" else "install";
+                // Publish the running job under the same lock as the idle
+                // check in prepare_restart. All driver I/O stays on the worker.
+                self.actor_mu.lockUncancelable(io);
+                defer self.actor_mu.unlock(io);
+                if (self.draining.load(.acquire) or self.stopping.load(.acquire)) return error.DaemonRestarting;
+                try cua.startInstallOrUpdate(action, params.value.target_version, ex.cfg.driver_path);
+            }
+            return .{ .codec = .json, .body = if (params.value.progress_only) try cua.progressJsonAlloc(a) else try cua.stateJsonAlloc(a, ex.cfg) };
+        }
+        if (std.mem.eql(u8, method, "computer.status")) {
             const settings_snap = try self.snapshotSettingsJsonAlloc();
             defer a.free(settings_snap);
             const ex = try cua.extractConfigAlloc(a, settings_snap);
@@ -2288,36 +2320,6 @@ pub const Daemon = struct {
             }
             return .{ .codec = .json, .body = try cua.checkUpdateStateJsonAlloc(a, ex.cfg, force) };
         }
-        if (std.mem.eql(u8, method, "computer.install") or std.mem.eql(u8, method, "computer.update")) {
-            const settings_snap = try self.snapshotSettingsJsonAlloc();
-            defer a.free(settings_snap);
-            const ex = try cua.extractConfigAlloc(a, settings_snap);
-            defer ex.deinit(a);
-            var target_ver: ?[]u8 = null;
-            defer if (target_ver) |tv| a.free(tv);
-            const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
-            if (trimmed.len > 0 and trimmed[0] == '{') {
-                if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
-                    defer parsed.deinit();
-                    if (parsed.value == .object) {
-                        if (parsed.value.object.get("target_version")) |v| if (v == .string) {
-                            target_ver = try a.dupe(u8, std.mem.trim(u8, v.string, " \t\r\n"));
-                        };
-                    }
-                } else |_| {}
-            }
-            const action = if (std.mem.eql(u8, method, "computer.update")) "update" else "install";
-            cua.startInstallOrUpdate(action, target_ver orelse "");
-            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
-        }
-        if (std.mem.eql(u8, method, "computer.install.cancel")) {
-            const settings_snap = try self.snapshotSettingsJsonAlloc();
-            defer a.free(settings_snap);
-            const ex = try cua.extractConfigAlloc(a, settings_snap);
-            defer ex.deinit(a);
-            cua.cancelInstall();
-            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
-        }
         if (std.mem.eql(u8, method, "computer.grant_permissions")) {
             const settings_snap = try self.snapshotSettingsJsonAlloc();
             defer a.free(settings_snap);
@@ -2327,8 +2329,13 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
         }
         if (std.mem.eql(u8, method, "computer.list_tools")) {
+            const settings_snap = try self.snapshotSettingsJsonAlloc();
+            defer a.free(settings_snap);
+            const ex = try cua.extractConfigAlloc(a, settings_snap);
+            defer ex.deinit(a);
             var filter_names: std.ArrayList([]const u8) = .empty;
             defer filter_names.deinit(a);
+            var full = false;
             var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
             defer if (parsed_opt) |*p| p.deinit();
             const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
@@ -2338,11 +2345,12 @@ pub const Daemon = struct {
                     if (p.value.object.get("names")) |nv| if (nv == .array) {
                         for (nv.array.items) |it| if (it == .string) try filter_names.append(a, it.string);
                     };
+                    if (p.value.object.get("full")) |fv| if (fv == .bool) {
+                        full = fv.bool;
+                    };
                 };
             }
-            const raw_arr = try cua.listToolsJsonAlloc(a, filter_names.items);
-            defer a.free(raw_arr);
-            return .{ .codec = .json, .body = try std.fmt.allocPrint(a, "{{\"tools\":{s}}}", .{raw_arr}) };
+            return .{ .codec = .json, .body = try cua.listToolsResponseJsonAlloc(a, filter_names.items, full, ex.cfg.enabled) };
         }
         if (std.mem.eql(u8, method, "providers.quotas")) {
             const settings_snap = try self.snapshotSettingsJsonAlloc();
@@ -3208,6 +3216,7 @@ pub const Daemon = struct {
             // A live writer lease also counts: the run of another client's turn may not be in SQLite yet.
             if (self.thread_leases.contains(p.value.ThreadID)) return error.ThreadRunning;
             try self.store.deleteThread(p.value.ThreadID);
+            @import("../cua/driver_mcp.zig").closeSession(p.value.ThreadID);
             _ = self.pty.closeSession(p.value.ThreadID);
             deleteThreadLockFile(a, self.data_dir, p.value.ThreadID);
             const seq = try self.store.emitEvent("ThreadDeleted", "host", p.value.ThreadID, "", 0, null);

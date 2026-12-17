@@ -1668,6 +1668,7 @@ pub const Desktop = struct {
         data.refreshBranchesIfNeeded(d) catch |err| d.notice(@errorName(err));
         data.syncFileWatcher(d);
         data.project(d);
+        data.pollComputerInstall(d) catch |err| d.noticeError(err);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {
             d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));
             d.refresh_change_summary = false;

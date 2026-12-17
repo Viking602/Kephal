@@ -538,11 +538,15 @@ pub fn putCachedExe(probe_json: []const u8, runtime_id: []const u8, path: []cons
     }
 }
 
-// ── Per-thread one-time interactive ask_user guidance tracking ───────────────
+// ── Per-thread one-time interactive ask_user & computer_use guidance tracking ─
 
 var ask_hint_mu: std.Io.Mutex = .init;
 var ask_hint_ring: [512]u64 = @splat(0);
 var ask_hint_cursor: usize = 0;
+
+var cua_hint_mu: std.Io.Mutex = .init;
+var cua_hint_ring: [512]u64 = @splat(0);
+var cua_hint_cursor: usize = 0;
 
 /// Returns true if the one-time interactive ask guidance has already been sent
 /// for `(thread_id, runtime)` in this daemon process; otherwise records it and
@@ -563,6 +567,37 @@ pub fn markAskHintSent(thread_id: []const u8, runtime: []const u8) bool {
     ask_hint_ring[ask_hint_cursor] = sig;
     ask_hint_cursor = (ask_hint_cursor + 1) % ask_hint_ring.len;
     return false;
+}
+
+/// Returns true if the one-time Computer Use readiness guidance has already been
+/// sent for `(thread_id, runtime)` in this daemon process; otherwise records it
+/// and returns false.
+pub fn markComputerUseHintSent(thread_id: []const u8, runtime: []const u8) bool {
+    if (thread_id.len == 0 or runtime.len == 0) return true;
+    var h = std.hash.Wyhash.init(0x6375_615f_6869_6e74);
+    h.update(thread_id);
+    h.update(":");
+    h.update(runtime);
+    const sig = h.final() | 1; // never 0
+    const io = std.Io.Threaded.global_single_threaded.io();
+    cua_hint_mu.lockUncancelable(io);
+    defer cua_hint_mu.unlock(io);
+    for (cua_hint_ring) |slot| {
+        if (slot == sig) return true;
+    }
+    cua_hint_ring[cua_hint_cursor] = sig;
+    cua_hint_cursor = (cua_hint_cursor + 1) % cua_hint_ring.len;
+    return false;
+}
+
+/// Clear recorded one-time Computer Use hints when the user toggles Computer Use
+/// on in Settings so existing threads immediately learn that `kephal_computer` is ready.
+pub fn resetComputerUseHints() void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    cua_hint_mu.lockUncancelable(io);
+    defer cua_hint_mu.unlock(io);
+    cua_hint_ring = @splat(0);
+    cua_hint_cursor = 0;
 }
 
 test "exe cache round-trip and probe hash invalidation" {
