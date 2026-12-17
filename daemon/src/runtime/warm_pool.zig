@@ -334,6 +334,13 @@ pub fn release(entry: *WarmEntry) void {
 /// Kill the parked processes of one thread: an entry that holds session_id, or whose
 /// key has thread_id as a NUL-separated part. Used when a native session is evicted.
 pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
+    _ = evictRuntimeThread("", thread_id, session_id);
+}
+
+/// Kill parked processes belonging to `runtime` (or any runtime when `runtime` is empty)
+/// that match either `session_id` or a NUL-separated `thread_id` segment in their pool key.
+/// Returns the number of evicted warm entries.
+pub fn evictRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id: []const u8) usize {
     const io = std.Io.Threaded.global_single_threaded.io();
     var doomed: [max_pooled_entries + 4]*WarmEntry = undefined;
     var n: usize = 0;
@@ -341,6 +348,8 @@ pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
     var i: usize = 0;
     while (i < pool_entries.items.len) {
         const e = pool_entries.items[i];
+        const by_runtime = runtime.len == 0 or
+            (e.key.len > runtime.len and std.mem.startsWith(u8, e.key, runtime) and e.key[runtime.len] == 0);
         const by_sid = session_id.len > 0 and std.mem.eql(u8, e.session_id, session_id);
         var by_key = false;
         if (thread_id.len > 0) {
@@ -350,7 +359,7 @@ pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
                 break;
             };
         }
-        if ((by_sid or by_key) and n < doomed.len) {
+        if (by_runtime and (by_sid or by_key) and n < doomed.len) {
             doomed[n] = pool_entries.swapRemove(i);
             n += 1;
             continue;
@@ -359,6 +368,7 @@ pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
     }
     pool_mu.unlock(io);
     for (doomed[0..n]) |e| e.killAndDestroy();
+    return n;
 }
 
 /// Kill and destroy all parked warm processes (called on daemon shutdown).
@@ -417,6 +427,37 @@ test "idle reaper expires a parked process without more requests and leaves a ch
         try io.sleep(.fromMilliseconds(5), .awake);
     }
     try std.testing.expectEqualStrings("keep", active.key);
+}
+
+test "evictRuntimeThread removes matching runtime warm entries by thread or session without disturbing others" {
+    const exited: std.process.Child = .{
+        .id = null,
+        .thread_handle = undefined,
+        .stdin = null,
+        .stdout = null,
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+    };
+    defer shutdownAll();
+
+    const codex_by_thr = try createEntry("codex\x00/bin/codex\x00/ws\x00thr-44\x00full-access", exited, null);
+    WarmEntry.setStr(&codex_by_thr.session_id, "codex-sid-old");
+    release(codex_by_thr);
+
+    const codex_by_sid = try createEntry("codex\x00/bin/codex\x00/ws\x00thr-other\x00full-access", exited, null);
+    WarmEntry.setStr(&codex_by_sid.session_id, "codex-sid-44");
+    release(codex_by_sid);
+
+    const claude_same_thr = try createEntry("claude\x00/bin/claude\x00/ws\x00thr-44", exited, null);
+    WarmEntry.setStr(&claude_same_thr.session_id, "claude-sid-44");
+    release(claude_same_thr);
+
+    try std.testing.expectEqual(@as(usize, 2), evictRuntimeThread("codex", "thr-44", "codex-sid-44"));
+    try std.testing.expect(acquire("codex\x00/bin/codex\x00/ws\x00thr-44\x00full-access") == null);
+    try std.testing.expect(acquire("codex\x00/bin/codex\x00/ws\x00thr-other\x00full-access") == null);
+
+    const kept_claude = acquire("claude\x00/bin/claude\x00/ws\x00thr-44") orelse return error.ExpectedWarmEntry;
+    kept_claude.killAndDestroy();
 }
 
 /// Apply universal fast-startup environment flags to suppress non-essential

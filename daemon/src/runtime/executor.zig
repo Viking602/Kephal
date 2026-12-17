@@ -1382,7 +1382,7 @@ fn runCodexLive(
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
             if (warm_pool.acquire(pool_key)) |warm| {
-                if (warm.session_id.len > 0) {
+                if (warm.session_id.len > 0 and (spec.provider_id.len == 0 or std.mem.eql(u8, warm.session_id, spec.provider_id))) {
                     reused_warm = true;
                     break :blk warm;
                 }
@@ -1560,7 +1560,9 @@ fn runCodexLive(
         sink: *LiveSink,
         full_access: bool,
         phase: enum { wait_init, wait_thread, wait_turn, done } = .wait_init,
+        retried_resume: bool = false,
         tried_fresh_thread: bool = false,
+        use_handoff: bool = false,
         bound_thread_id: []u8 = &.{},
         turn_rpc_id: i64 = 3,
         pending_asks: std.ArrayList(*PendingCodexAsk) = .empty,
@@ -1822,8 +1824,14 @@ fn runCodexLive(
             if (std.mem.eql(u8, st.spec.service_tier, "fast") or std.mem.eql(u8, st.spec.service_tier, "ultrafast")) {
                 rb.fieldString(st.a, &pf, "serviceTier", st.spec.service_tier) catch return;
             }
+            var handoff_owned: ?[]u8 = null;
+            defer if (handoff_owned) |h| st.a.free(h);
+            const turn_prompt: []const u8 = if (st.use_handoff and std.mem.indexOf(u8, st.spec.prompt, "<session_handoff") == null) blk: {
+                handoff_owned = buildSessionHandoffPromptAlloc(st.a, st.daemon, st.spec, st.spec.prompt) catch null;
+                break :blk handoff_owned orelse st.spec.prompt;
+            } else st.spec.prompt;
             rb.fieldKey(st.a, &pf, "input") catch return;
-            reg.codex.CodexAdapter.appendTurnInputArray(st.a, &rb, st.spec.prompt, st.spec.attachments) catch return;
+            reg.codex.CodexAdapter.appendTurnInputArray(st.a, &rb, turn_prompt, st.spec.attachments) catch return;
             rb.endObject(st.a) catch return;
             rb.endObject(st.a) catch return;
             st.writeLine(rb.bytes());
@@ -1984,11 +1992,20 @@ fn runCodexLive(
                 }
                 return;
             }
-            if (st.phase == .wait_thread and (jsonIdEquals(id_val, 2) or jsonIdEquals(id_val, 20))) {
+            if (st.phase == .wait_thread and (jsonIdEquals(id_val, 2) or jsonIdEquals(id_val, 21) or jsonIdEquals(id_val, 20))) {
                 if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
                     if (!st.tried_fresh_thread) {
                         st.a.free(emsg);
+                        if (!st.retried_resume and st.spec.provider_id.len > 0) {
+                            st.retried_resume = true;
+                            // Evict any parked Codex warm process holding the native thread writer lock,
+                            // then retry `thread/resume` once before falling back to a fresh thread.
+                            _ = warm_pool.evictRuntimeThread("codex", st.spec.thread_id, st.spec.provider_id);
+                            st.sendThreadOpen("thread/resume", 21, true);
+                            return;
+                        }
                         st.tried_fresh_thread = true;
+                        st.use_handoff = true;
                         st.usage = .{};
                         st.sendThreadOpen("thread/start", 20, false);
                         return;
@@ -2708,7 +2725,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
             if (warm_pool.acquire(pool_key)) |warm| {
-                if (warm.session_id.len > 0) {
+                if (warm.session_id.len > 0 and (spec.provider_id.len == 0 or std.mem.eql(u8, warm.session_id, spec.provider_id))) {
                     reused_warm = true;
                     break :blk warm;
                 }
@@ -5479,6 +5496,224 @@ test "runAgyLive recovers historical messages via session/load replay suppressio
     try std.testing.expect(std.mem.indexOf(u8, tl, "Recovered history alpha-42!") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "STALE_REPLAY_MUST_NOT_DUPLICATE") == null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "thought_signature mismatch") == null);
+}
+
+test "runCodexLive evicts warm session and retries thread/resume, falling back to handoff history only if retry still fails" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
+    defer warm_pool.shutdownAll();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", cwd);
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/codex-resume-test\",\"Name\":\"CodexResume\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+
+    const tc_params = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Codex Resume\",\"Runtime\":\"codex\"}}", .{parsed_p.value.ID});
+    defer a.free(tc_params);
+    const t = try d.dispatchRpc("thread.create", "", tc_params, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+
+    // Seed prior conversation history in SQLite so handoff fallback has context to carry.
+    try d.store.upsertTimelineEntry("c1", parsed_t.value.ID, "r0", 1, "{\"ID\":\"c1\",\"RunID\":\"r0\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"Prior secret context: codex-beta-99\"}");
+    try d.store.upsertTimelineEntry("c2", parsed_t.value.ID, "r0", 2, "{\"ID\":\"c2\",\"RunID\":\"r0\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"Acknowledged codex-beta-99.\"}");
+
+    // Case 1: Parked warm Codex process holds the writer lock -> first thread/resume (id=2) fails,
+    // runCodexLive evicts the parked warm entry, retry thread/resume (id=21) recovers the original thread
+    // and sends the normal user prompt without handoff.
+    {
+        const holder = try std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const holder_pid = holder.id orelse return error.MissingPid;
+        const stale_key = try std.fmt.allocPrint(a, "codex\x00/old-codex\x00{s}\x00{s}\x00old-mode", .{ cwd, parsed_t.value.ID });
+        defer a.free(stale_key);
+        const warm = try warm_pool.createEntry(stale_key, holder, null);
+        warm_pool.WarmEntry.setStr(&warm.session_id, "codex-orig-44");
+        warm_pool.release(warm);
+
+        const script1 = try std.fmt.allocPrint(a,
+            \\#!/bin/sh
+            \\while IFS= read -r line; do
+            \\  case "$line" in
+            \\    *'"method":"initialize"'*)
+            \\      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+            \\      ;;
+            \\    *'"method":"thread/resume"'*)
+            \\      case "$line" in
+            \\        *'"id":2,'*)
+            \\          if kill -0 {d} 2>/dev/null; then
+            \\            printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"writer lock held by warm process"}}}}'
+            \\          else
+            \\            printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"codex-orig-44"}}}}}}'
+            \\          fi
+            \\          ;;
+            \\        *'"id":21,'*)
+            \\          if kill -0 {d} 2>/dev/null; then
+            \\            printf '%s\n' '{{"jsonrpc":"2.0","id":21,"error":{{"code":-32000,"message":"warm holder still alive"}}}}'
+            \\          else
+            \\            printf '%s\n' '{{"jsonrpc":"2.0","id":21,"result":{{"thread":{{"id":"codex-orig-44"}}}}}}'
+            \\          fi
+            \\          ;;
+            \\      esac
+            \\      ;;
+            \\    *'"method":"turn/start"'*)
+            \\      case "$line" in
+            \\        *'<session_handoff'*)
+            \\          printf '%s\n' '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32603,"message":"unexpected handoff on recovered resume"}}}}'
+            \\          ;;
+            \\        *)
+            \\          printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
+            \\          printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"itemId":"m1","delta":"Resumed original codex thread!"}}}}'
+            \\          printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
+            \\          ;;
+            \\      esac
+            \\      ;;
+            \\  esac
+            \\done
+            \\
+        , .{ holder_pid, holder_pid });
+        defer a.free(script1);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "mock-codex-retry", .data = script1 });
+        const mock_exe1 = try std.fs.path.join(a, &.{ cwd, "mock-codex-retry" });
+        defer a.free(mock_exe1);
+        const mock_z1 = try a.dupeSentinel(u8, mock_exe1, 0);
+        defer a.free(mock_z1);
+        _ = std.c.chmod(mock_z1.ptr, 0o755);
+
+        const spec1: LiveTurnSpec = .{
+            .thread_id = @constCast(parsed_t.value.ID),
+            .run_id = @constCast("run-codex-retry"),
+            .writer_id = @constCast("w-c1"),
+            .epoch = 1,
+            .runtime = @constCast("codex"),
+            .model = @constCast(""),
+            .effort = @constCast(""),
+            .permission_mode = @constCast("full-access"),
+            .service_tier = @constCast(""),
+            .provider_id = @constCast("codex-orig-44"),
+            .cwd = @constCast(cwd),
+            .prompt = @constCast("Continue original thread"),
+            .created_at = @constCast(""),
+            .started_at = @constCast(""),
+        };
+        var guard1 = try thread_lock.TurnLockGuard.tryAcquire(a, d.data_dir, spec1.thread_id, "codex", spec1.provider_id, spec1.writer_id, spec1.run_id, spec1.epoch);
+        defer guard1.release();
+        var sink1: LiveSink = .{
+            .a = a,
+            .daemon = d,
+            .thread_id = spec1.thread_id,
+            .run_id = spec1.run_id,
+            .runtime_id = "codex",
+            .epoch = 0,
+        };
+        defer {
+            sink1.outcome.deinit(a);
+            sink1.deinit();
+        }
+        try runCodexLive(a, d, &spec1, mock_exe1, &sink1, &guard1);
+        try std.testing.expect(sink1.outcome.completed);
+        try std.testing.expect(!sink1.outcome.failed);
+        try std.testing.expectEqualStrings("codex-orig-44", sink1.outcome.bound_session_id);
+        warm_pool.shutdownAll();
+    }
+
+    // Case 2: Both thread/resume attempts (id=2 and id=21) fail -> falls back to thread/start (id=20)
+    // and carries prior SQLite history in `<session_handoff>` on the first turn.
+    {
+        const script2 =
+            \\#!/bin/sh
+            \\while IFS= read -r line; do
+            \\  case "$line" in
+            \\    *'"method":"initialize"'*)
+            \\      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+            \\      ;;
+            \\    *'"method":"thread/resume"'*)
+            \\      case "$line" in
+            \\        *'"id":2,'*)
+            \\          printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"thread not found"}}'
+            \\          ;;
+            \\        *'"id":21,'*)
+            \\          printf '%s\n' '{"jsonrpc":"2.0","id":21,"error":{"code":-32002,"message":"thread still not found"}}'
+            \\          ;;
+            \\      esac
+            \\      ;;
+            \\    *'"method":"thread/start"'*)
+            \\      printf '%s\n' '{"jsonrpc":"2.0","id":20,"result":{"thread":{"id":"codex-fresh-44"}}}'
+            \\      ;;
+            \\    *'"method":"turn/start"'*)
+            \\      case "$line" in
+            \\        *'<session_handoff'*'codex-beta-99'*'What was the secret?'*)
+            \\          printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-2"}}}'
+            \\          printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"m2","delta":"Carried codex-beta-99 via handoff!"}}'
+            \\          printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-2","status":"completed"}}}'
+            \\          ;;
+            \\        *)
+            \\          printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"missing handoff context"}}'
+            \\          ;;
+            \\      esac
+            \\      ;;
+            \\  esac
+            \\done
+            \\
+        ;
+        try tmp.dir.writeFile(io, .{ .sub_path = "mock-codex-handoff", .data = script2 });
+        const mock_exe2 = try std.fs.path.join(a, &.{ cwd, "mock-codex-handoff" });
+        defer a.free(mock_exe2);
+        const mock_z2 = try a.dupeSentinel(u8, mock_exe2, 0);
+        defer a.free(mock_z2);
+        _ = std.c.chmod(mock_z2.ptr, 0o755);
+
+        const spec2: LiveTurnSpec = .{
+            .thread_id = @constCast(parsed_t.value.ID),
+            .run_id = @constCast("run-codex-handoff"),
+            .writer_id = @constCast("w-c2"),
+            .epoch = 2,
+            .runtime = @constCast("codex"),
+            .model = @constCast(""),
+            .effort = @constCast(""),
+            .permission_mode = @constCast("full-access"),
+            .service_tier = @constCast(""),
+            .provider_id = @constCast("codex-missing-44"),
+            .cwd = @constCast(cwd),
+            .prompt = @constCast("What was the secret?"),
+            .created_at = @constCast(""),
+            .started_at = @constCast(""),
+        };
+        var guard2 = try thread_lock.TurnLockGuard.tryAcquire(a, d.data_dir, spec2.thread_id, "codex", spec2.provider_id, spec2.writer_id, spec2.run_id, spec2.epoch);
+        defer guard2.release();
+        var sink2: LiveSink = .{
+            .a = a,
+            .daemon = d,
+            .thread_id = spec2.thread_id,
+            .run_id = spec2.run_id,
+            .runtime_id = "codex",
+            .epoch = 0,
+        };
+        defer {
+            sink2.outcome.deinit(a);
+            sink2.deinit();
+        }
+        try runCodexLive(a, d, &spec2, mock_exe2, &sink2, &guard2);
+        try std.testing.expect(sink2.outcome.completed);
+        try std.testing.expect(!sink2.outcome.failed);
+        try std.testing.expectEqualStrings("codex-fresh-44", sink2.outcome.bound_session_id);
+        warm_pool.shutdownAll();
+    }
 }
 
 test "run cancel terminates the runtime process group, including grandchildren" {
