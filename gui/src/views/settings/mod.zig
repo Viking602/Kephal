@@ -885,6 +885,7 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = @import("settings_modal.zig");
     _ = model_studio;
     _ = model_picker;
 }

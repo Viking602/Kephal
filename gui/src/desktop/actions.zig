@@ -1043,9 +1043,7 @@ fn command(d: *D, name: Str) !void {
         return;
     }
     if (same(name, "new_session")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(name, "open_project")) try d.modal.showProjectPicker() else if (same(name, "open_settings")) try d.settingsTab(.appearance) else if (same(name, "toggle_sidebar")) {
-        d.work.side.mode = if (d.work.side.mode == .expanded) .rail else .expanded;
-        d.work.side.expand_in_compact = d.work.side.mode == .expanded;
-        d.work.side.rail_flyout_project = null;
+        d.work.side.toggle();
     } else if (same(name, "workspace_dock")) {
         d.work.workspace_bottom = !d.work.workspace_bottom;
         d.prefs.value.WorkspaceBottom = d.work.workspace_bottom;

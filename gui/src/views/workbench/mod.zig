@@ -11,6 +11,9 @@ pub const Store = app.store.AppStore;
 pub const C = w.UiContext;
 pub const R = core.geometry.Rect;
 pub const rect = w.rect;
+pub const min_conversation_width: f32 = 652;
+const min_workspace_width: f32 = 252;
+pub const min_split_width = min_conversation_width + 10 + min_workspace_width;
 pub const Point = core.geometry.Vec2;
 pub const quota_popover = @import("quota_popover.zig");
 pub const titlebar = @import("titlebar.zig");
@@ -335,6 +338,7 @@ pub const WorkbenchState = struct {
     workspace_fraction: f32 = 0.38,
     workspace_bottom: bool = false,
     workspace_rect: R = .{},
+    workspace_overlay: bool = false,
     /// Runtime catalog supplied by the host's runtime discovery response.
     runtimes: []const p.RuntimeInfo = &.{},
     /// runtime.commands catalog (plugins, skills, project commands) for
@@ -746,6 +750,16 @@ pub fn paintSubagentPanel(c: *C, s: *WorkbenchState, store: *const Store, bounds
     return f.actions.items;
 }
 
+pub fn paintDrawer(c: *C, key: u64, bounds: R, panel: R) !bool {
+    const tint = if (c.palette.dark) ui.theme.rgba(0, 0, 0, 0.36) else ui.theme.rgba(12, 16, 28, 0.16);
+    try c.box(bounds, 14, tint);
+    try c.region(key, bounds, false, .default);
+    try c.region(w.childId(key, 1), panel, false, .default);
+    try ui.glass.paintOverlayGlass(c, panel, 14, .popover);
+    for (c.events.items) |e| if (e.target == key and e.input == .up and e.clicked) return true;
+    return false;
+}
+
 /// Desktop has already composed the window backdrop and optional wallpaper.
 pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport: R) ![]const WorkbenchAction {
     s.cli_terminal_rect = .{};
@@ -802,6 +816,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     const ws_reveal_mem = try c.memory(id("ws.reveal"));
     ws_reveal_mem.scalar = 0;
     s.workspace_rect = .{};
+    s.workspace_overlay = false;
     if (ws_p > 0.005) {
         const fraction = std.math.clamp(s.workspace_fraction, 0.18, 0.8);
         if (s.workspace_bottom and stage.h > 160) {
@@ -813,17 +828,23 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             stage.h = @max(0, stage.h - cur_h - cur_gap);
         } else if (stage.w > 10) {
             const available = stage.w - 10;
-            const main_min = @min(280, available * 0.58);
-            const base_w = @min(available - main_min, available * fraction);
+            const desktop_chat = s.surface == .desktop and s.mode == .chat;
+            s.workspace_overlay = desktop_chat and stage.w < min_split_width;
+            const base_w = if (s.workspace_overlay)
+                @min(stage.w, @max(min_workspace_width, available * fraction))
+            else if (desktop_chat)
+                std.math.clamp(available * fraction, min_workspace_width, available - min_conversation_width)
+            else
+                @min(available - @min(280, available * 0.58), available * fraction);
             const full_w = base_w + (stage.w - base_w) * ws_exp;
             const cur_w = full_w * ws_p;
             const cur_gap = 10 * ws_p * (1 - ws_exp);
             s.workspace_rect = rect(stage.right() - cur_w, stage.y, cur_w, stage.h);
-            stage.w = @max(0, stage.w - cur_w - cur_gap);
+            if (!s.workspace_overlay) stage.w = @max(0, stage.w - cur_w - cur_gap);
             ws_reveal_mem.scalar = full_w;
         }
     }
-    if (!s.workspace_rect.isEmpty()) {
+    if (!s.workspace_overlay and !s.workspace_rect.isEmpty()) {
         const ws_first_item = c.scene.items.items.len;
         const ws_first_clip = c.scene.clips.items.len;
         try ui.glass.paintIslandGlass(c, s.workspace_rect, 14, .right_island);
@@ -956,7 +977,33 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     if (s.images) |*cache| try image_lightbox.paintLightbox(c, cache, &s.lightbox, viewport);
     return f.actions.items;
 }
+test "compact drawers preserve the conversation and wide windows dock both panes" {
+    const a = std.testing.allocator;
+    const c = try C.init(a, null);
+    defer c.deinit();
+    c.scheduler.reduce_motion = true;
+    var s = try WorkbenchState.init(a);
+    defer s.deinit();
+    var store = try Store.init(a, "narrow-layout");
+    defer store.deinit();
+    for ([_]u32{ 740, 740, 898, 740, 1160 }, 0..) |width, i| {
+        if (i == 1) {
+            s.side.toggle();
+            try std.testing.expect(s.side.expand_in_compact);
+        }
+        s.workspace_open = i >= 3;
+        try c.beginFrame(width, 560, 1, @floatFromInt(i + 1));
+        _ = try paintOnBackdrop(c, &s, &store, c.viewport);
+        try std.testing.expect(s.stage_rect.w >= min_conversation_width);
+        try std.testing.expectEqual(i == 3, s.workspace_overlay);
+        if (i == 4) try std.testing.expectEqual(min_workspace_width, s.workspace_rect.w);
+        if (i == 0 or i == 1) try std.testing.expectEqual(@as(f32, 662), s.stage_rect.w);
+        _ = try c.finishFrame(false);
+    }
+}
+
 test {
+    _ = chat;
     _ = runtime_monitor;
     _ = attachment_names;
 }

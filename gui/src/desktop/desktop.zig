@@ -1337,11 +1337,7 @@ pub const Desktop = struct {
             switch (key.code) {
                 'K' => try d.modal.showPalette(),
                 0xbc => try d.settingsTab(.appearance),
-                'B' => {
-                    d.work.side.mode = if (d.work.side.mode == .expanded) .rail else .expanded;
-                    d.work.side.expand_in_compact = d.work.side.mode == .expanded;
-                    d.work.side.rail_flyout_project = null;
-                },
+                'B' => d.work.side.toggle(),
                 // Terminal mode has no drawer and no workspace pane.
                 'J' => if (!pty_keys) try d.toggleDrawer(),
                 0xdc => if (!pty_keys) try d.togglePane(),
@@ -1718,8 +1714,11 @@ pub const Desktop = struct {
         if (!d.work.drawer_rect.isEmpty()) try d.paintSurface(d.work.drawer_rect, d.work.stage_rect, .git_log);
         const old_tab = d.pane.tab;
         if (!d.work.workspace_rect.isEmpty()) {
+            if (d.work.workspace_overlay and try wb.paintDrawer(c, wb.id("workspace.scrim"), d.work.stage_rect, d.work.workspace_rect)) {
+                if (d.work.workspace_open) try d.togglePane();
+            }
             try d.paintSurface(d.work.workspace_rect.inset(.all(1)), d.work.workspace_rect, .workspace);
-            try d.splitter();
+            if (!d.work.workspace_overlay) try d.splitter();
         }
         const workspace_navigation = old_tab != d.pane.tab;
         const modal_jobs = try settings.paintSettingsModal(c, c.viewport, &d.modal);
