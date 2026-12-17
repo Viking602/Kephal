@@ -62,6 +62,7 @@ pub const DriverSession = struct {
     key: []u8,
     bin: []u8,
     gen: u64,
+    invalidated: bool = false,
     io: std.Io,
     child: std.process.Child,
     buf: std.ArrayList(u8) = .empty,
@@ -171,6 +172,7 @@ pub const DriverSession = struct {
     }
 
     pub fn destroy(self: *DriverSession) void {
+        unregisterActiveSession(self);
         const pa = std.heap.page_allocator;
         if (self.child.stdin) |*in_f| {
             in_f.close(self.io);
@@ -194,9 +196,41 @@ fn initAdvertisesTools(a: Allocator, init_res_json: []const u8) bool {
     return caps.object.get("tools") != null;
 }
 
+const StartingSession = struct {
+    key: []const u8,
+    closed: bool = false,
+};
+
 var pool_mu: std.Io.Mutex = .init;
 var pool_sessions: std.ArrayList(*DriverSession) = .empty;
+var active_sessions: std.ArrayList(*DriverSession) = .empty;
+var starting_sessions: std.ArrayList(*StartingSession) = .empty;
 var pool_gen: u64 = 1;
+
+fn removeSessionPtr(list: *std.ArrayList(*DriverSession), target: *DriverSession) void {
+    for (list.items, 0..) |s, i| {
+        if (s == target) {
+            _ = list.orderedRemove(i);
+            return;
+        }
+    }
+}
+
+fn removeStartingPtr(target: *StartingSession) void {
+    for (starting_sessions.items, 0..) |st, i| {
+        if (st == target) {
+            _ = starting_sessions.orderedRemove(i);
+            return;
+        }
+    }
+}
+
+fn unregisterActiveSession(sess: *DriverSession) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    pool_mu.lockUncancelable(io);
+    defer pool_mu.unlock(io);
+    removeSessionPtr(&active_sessions, sess);
+}
 
 fn canonicalSessionKey(raw: []const u8) []const u8 {
     const t = std.mem.trim(u8, raw, " \t\r\n");
@@ -209,6 +243,8 @@ pub fn checkoutSession(session_key: []const u8, bin: []const u8) !*DriverSession
     const key = canonicalSessionKey(session_key);
     const io = std.Io.Threaded.global_single_threaded.io();
     var stale: ?*DriverSession = null;
+    var starting: StartingSession = .{ .key = key };
+    var starting_registered = false;
     const gen: u64 = blk: {
         pool_mu.lockUncancelable(io);
         defer pool_mu.unlock(io);
@@ -217,25 +253,53 @@ pub fn checkoutSession(session_key: []const u8, bin: []const u8) !*DriverSession
             const s = pool_sessions.items[i];
             if (std.mem.eql(u8, s.key, key)) {
                 _ = pool_sessions.orderedRemove(i);
-                if (std.mem.eql(u8, s.bin, bin)) return s;
+                if (std.mem.eql(u8, s.bin, bin)) {
+                    active_sessions.append(std.heap.page_allocator, s) catch {
+                        s.invalidated = true;
+                    };
+                    return s;
+                }
                 stale = s;
                 break;
             }
         }
+        starting_sessions.append(std.heap.page_allocator, &starting) catch {
+            starting.closed = true;
+        };
+        starting_registered = !starting.closed;
         break :blk pool_gen;
     };
+    defer if (starting_registered) {
+        pool_mu.lockUncancelable(io);
+        defer pool_mu.unlock(io);
+        removeStartingPtr(&starting);
+    };
     if (stale) |s| s.destroy();
-    return DriverSession.start(key, bin, gen);
+    const sess = try DriverSession.start(key, bin, gen);
+    {
+        pool_mu.lockUncancelable(io);
+        defer pool_mu.unlock(io);
+        if (starting_registered) {
+            removeStartingPtr(&starting);
+            starting_registered = false;
+        }
+        if (starting.closed) sess.invalidated = true;
+        active_sessions.append(std.heap.page_allocator, sess) catch {
+            sess.invalidated = true;
+        };
+    }
+    return sess;
 }
 
-/// Return a healthy session to the pool (destroying it instead if `closeAll` ran meanwhile).
+/// Return a healthy session to the pool (destroying it instead if `closeSession`/`closeAll` ran meanwhile).
 pub fn checkinSession(sess: *DriverSession) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var evicted: ?*DriverSession = null;
     {
         pool_mu.lockUncancelable(io);
         defer pool_mu.unlock(io);
-        if (sess.gen != pool_gen) {
+        removeSessionPtr(&active_sessions, sess);
+        if (sess.gen != pool_gen or sess.invalidated) {
             evicted = sess;
         } else {
             // Drop any duplicate entry for the same key.
@@ -258,22 +322,36 @@ pub fn checkinSession(sess: *DriverSession) void {
     if (evicted) |e| e.destroy();
 }
 
-/// Close and terminate any parked driver session for `session_key`.
+/// Close and terminate any parked driver session for `session_key`, and invalidate
+/// any currently checked-out or starting session so it is destroyed on check-in.
 pub fn closeSession(session_key: []const u8) void {
     const key = canonicalSessionKey(session_key);
     const io = std.Io.Threaded.global_single_threaded.io();
-    var found: ?*DriverSession = null;
+    var found: [max_pooled_sessions + 4]*DriverSession = undefined;
+    var count: usize = 0;
     {
         pool_mu.lockUncancelable(io);
         defer pool_mu.unlock(io);
-        for (pool_sessions.items, 0..) |s, i| {
-            if (std.mem.eql(u8, s.key, key)) {
-                found = pool_sessions.orderedRemove(i);
-                break;
+        var i: usize = 0;
+        while (i < pool_sessions.items.len) {
+            if (std.mem.eql(u8, pool_sessions.items[i].key, key)) {
+                const s = pool_sessions.orderedRemove(i);
+                if (count < found.len) {
+                    found[count] = s;
+                    count += 1;
+                }
+                continue;
             }
+            i += 1;
+        }
+        for (active_sessions.items) |s| {
+            if (std.mem.eql(u8, s.key, key)) s.invalidated = true;
+        }
+        for (starting_sessions.items) |st| {
+            if (std.mem.eql(u8, st.key, key)) st.closed = true;
         }
     }
-    if (found) |s| s.destroy();
+    for (found[0..count]) |s| s.destroy();
 }
 
 /// Close and terminate all parked driver sessions and invalidate any currently checked-out ones.
@@ -285,6 +363,8 @@ pub fn closeAll() void {
         pool_mu.lockUncancelable(io);
         defer pool_mu.unlock(io);
         pool_gen +%= 1;
+        for (active_sessions.items) |s| s.invalidated = true;
+        for (starting_sessions.items) |st| st.closed = true;
         for (pool_sessions.items) |s| {
             if (count < to_kill.len) {
                 to_kill[count] = s;
@@ -316,7 +396,36 @@ pub fn callWithRetryAlloc(
         };
         if (err != Error.DriverClosed and err != Error.DriverTimeout) return err;
         if (std.Io.Clock.awake.now(sess.io).toMilliseconds() >= deadline) return err;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var starting: StartingSession = .{ .key = sess.key };
+        var starting_registered = false;
+        {
+            pool_mu.lockUncancelable(io);
+            defer pool_mu.unlock(io);
+            starting_sessions.append(std.heap.page_allocator, &starting) catch {
+                starting.closed = true;
+            };
+            starting_registered = !starting.closed;
+        }
+        defer if (starting_registered) {
+            pool_mu.lockUncancelable(io);
+            defer pool_mu.unlock(io);
+            removeStartingPtr(&starting);
+        };
         const retry = try DriverSession.start(sess.key, sess.bin, sess.gen);
+        {
+            pool_mu.lockUncancelable(io);
+            defer pool_mu.unlock(io);
+            if (starting_registered) {
+                removeStartingPtr(&starting);
+                starting_registered = false;
+            }
+            if (sess.invalidated or starting.closed) retry.invalidated = true;
+            removeSessionPtr(&active_sessions, sess);
+            active_sessions.append(std.heap.page_allocator, retry) catch {
+                retry.invalidated = true;
+            };
+        }
         sess.destroy();
         session.* = retry;
         const left = deadline - std.Io.Clock.awake.now(retry.io).toMilliseconds();
@@ -477,4 +586,20 @@ test "driver MCP pool reuses one live driver process per thread and caches tools
     try std.testing.expect(std.mem.indexOf(u8, fresh, "call=1") != null);
     sess.child.kill(sess.io);
     try std.testing.expectError(Error.ActionOutcomeUnknown, callWithRetryAlloc(&sess, a, "click", "{}", false, deadline));
+
+    // closeSession while a session is checked out must invalidate it so checkinSession destroys it
+    // instead of parking a deleted thread's driver back into the pool.
+    {
+        var live = try checkoutSession("thr-pool-deleted", path);
+        const r3 = try callWithRetryAlloc(&live, a, "list_windows", "{}", true, deadline);
+        defer a.free(r3);
+        try std.testing.expect(std.mem.indexOf(u8, r3, "call=1") != null);
+        closeSession("thr-pool-deleted");
+        checkinSession(live);
+    }
+    var after_delete = try checkoutSession("thr-pool-deleted", path);
+    defer after_delete.destroy();
+    const r4 = try callWithRetryAlloc(&after_delete, a, "list_windows", "{}", true, deadline);
+    defer a.free(r4);
+    try std.testing.expect(std.mem.indexOf(u8, r4, "call=1") != null);
 }
