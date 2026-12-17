@@ -1599,7 +1599,7 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
                 else
                     std.fmt.allocPrint(a, "agent turn timed out after {d}s", .{req.timeout_sec}) catch &.{};
             }
-            res.auth_lost = !res.cancelled and isAuthError(res.err);
+            res.auth_lost = !cancel_sent and isAuthError(res.err);
         }
         return res;
     }
