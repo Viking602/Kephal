@@ -504,9 +504,68 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-linux-nix:
+    name: Build Linux Nix Package (${{ matrix.nix_arch }})
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            nix_arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            nix_arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Install packaging verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd desktop-file-utils
+
+      - name: Build Linux Nix package (.tar.zst)
+        run: |
+          bash packaging/linux/package-linux-nix.sh \
+            --version "${{ needs.meta.outputs.version }}" \
+            --arch "${{ matrix.arch }}"
+
+      - name: Verify Linux Nix package artifact
+        run: |
+          set -euo pipefail
+          OUT="dist/kephal-nix-linux-${{ matrix.nix_arch }}.tar.zst"
+          test -s "$OUT"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          tar --zstd -xf "$OUT" -C "$VERIFY_DIR"
+          STAGE="$VERIFY_DIR/kephal-nix-linux-${{ matrix.nix_arch }}"
+          test -x "$STAGE/install-nix.sh"
+          test -s "$STAGE/store-path.txt"
+          test -f "$STAGE/store/nix-cache-info"
+          STORE_PATH="$(tr -d '\r\n' < "$STAGE/store-path.txt")"
+          nix path-info --store "file://${STAGE}/store" "$STORE_PATH"
+          sha256sum "$OUT"
+
+      - name: Upload Linux Nix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kephal-nix-linux-${{ matrix.nix_arch }}
+          path: dist/kephal-nix-linux-${{ matrix.nix_arch }}.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish GitHub Release
-    needs: [meta, build-windows, build-macos, build-linux, build-linux-arch]
+    needs: [meta, build-windows, build-macos, build-linux, build-linux-arch, build-linux-nix]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -576,6 +635,19 @@ jobs:
           ### Linux (Omarchy / Arch Linux x86_64)
           \`\`\`bash
           sudo pacman -U kephal-${PKGVER}-1-x86_64.pkg.tar.zst
+          \`\`\`
+
+          ### Linux (Nix / NixOS — x86_64 & aarch64)
+          Run or install directly via Nix Flakes:
+          \`\`\`bash
+          nix run github:Viking602/Kephal/${TAG}
+          nix profile install github:Viking602/Kephal/${TAG}
+          \`\`\`
+          Or install from the prebuilt Nix binary-cache archive (\`kephal-nix-linux-x86_64.tar.zst\` / \`kephal-nix-linux-aarch64.tar.zst\`):
+          \`\`\`bash
+          tar --zstd -xf kephal-nix-linux-x86_64.tar.zst
+          cd kephal-nix-linux-x86_64
+          ./install-nix.sh
           \`\`\`
 
           All releases are 100% pure-Zig (GUI, daemon, CEF 158 browser sidecar, and installer) with SHA-256 checksums in \`SHA256SUMS.txt\`.
