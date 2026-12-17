@@ -1625,7 +1625,8 @@ pub fn streamingTextSection(p: *l.Pane) !void {
 
     // 1. Five transition effects as tactile liquid-glass chips (matching Theme picker).
     const active_eff = stream.Effect.parse(sp.effect);
-    var chip_row = p.spacedRow(34, 4);
+    p.pad(14);
+    var chip_row = p.row(34);
     var x = chip_row.x;
     var chips: [stream.Effect.all.len]?w.Rect = @splat(null);
     var inputs: [stream.Effect.all.len]w.Interaction = @splat(.{});
@@ -1634,7 +1635,7 @@ pub fn streamingTextSection(p: *l.Pane) !void {
         const sz = try c.text.measure(lbl, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
         const width = @min(chip_row.w, @ceil(sz.width / c.scale) + 28);
         if (i != 0 and x + width > chip_row.right()) {
-            chip_row = p.spacedRow(34, 4);
+            chip_row = p.row(34);
             x = chip_row.x;
         }
         const chip = rect(x, chip_row.y, width, chip_row.h);
@@ -1671,10 +1672,9 @@ pub fn streamingTextSection(p: *l.Pane) !void {
     }
 
     // Short caption describing the selected transition effect.
-    const desc_row = p.spacedRow(18, 8);
-    if (!desc_row.intersect(p.view).isEmpty()) {
-        try c.label(desc_row, stream.Effect.parse(sp.effect).description(is_zh), 11.5, c.palette.text_muted, false);
-    }
+    try l.wrapNote(p, stream.Effect.parse(sp.effect).description(is_zh), c.palette.text_muted);
+    p.pad(4);
+    try p.cardDivider();
 
     // 2. Unit segmented control: Auto | Letter | Word | Phrase
     const unit_labels = [_]m.Str{
@@ -1780,4 +1780,37 @@ pub fn streamingTextSection(p: *l.Pane) !void {
 
     // 6. Interactive Live Preview card driven by the exact same StreamPacer & GPU reveal engine!
     try streamPreviewCard(p, sp, streamConfigOf(sp));
+}
+
+test "streaming effect buttons stay inside the card and wrap before the caption" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const s: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            var f = m.Frame{ .s = s, .c = c };
+            var scroll: m.Scroll = .{};
+            var pane = try l.Pane.begin(&f, view, view.w, m.id("stream.test"), &scroll);
+            defer pane.restore();
+            try pane.beginSection();
+            try streamingTextSection(&pane);
+            try pane.finish();
+        }
+    };
+    for ([_]m.Str{ "zh-Hans", "en" }) |language| {
+        const tester = try ui.tester.Tester.init(t.allocator, 360, 600, true);
+        defer tester.deinit();
+        var state = m.SettingsState.init(t.allocator);
+        defer state.deinit();
+        state.prefs.Language = language;
+        tester.setView(Fixture.draw, &state);
+        try tester.frame();
+        var chips: [stream.Effect.all.len]w.Rect = undefined;
+        for (&chips, 0..) |*chip, i| {
+            chip.* = for (tester.ctx.layout.regions.items) |region| {
+                if (region.id == w.childId(m.id("stream.effect"), i)) break region.rect;
+            } else return error.MissingEffectButton;
+            try t.expect(chip.y >= 12 and chip.right() <= 360 - 16);
+        }
+        try t.expect(chips[chips.len - 1].y >= chips[0].bottom() + 8);
+    }
 }
