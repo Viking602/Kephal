@@ -47,6 +47,12 @@ const Tokens = struct {
     }
 };
 
+pub const Notification = struct {
+    method: []const u8,
+    params: ?std.json.ObjectMap,
+    turn_id: []const u8,
+};
+
 /// One tracker per turn, never shared by concurrent users of the adapter.
 pub const TurnUsage = struct {
     thread_id: []const u8 = "",
@@ -59,9 +65,30 @@ pub const TurnUsage = struct {
         if (id.len > 0) self.turn_key = std.hash.Wyhash.hash(0, id);
     }
 
-    fn sample(self: *TurnUsage, params: ?std.json.ObjectMap) ?core.TurnEvent {
+    pub fn startResponse(self: *TurnUsage, obj: std.json.ObjectMap) []const u8 {
+        const id = getStr(getObj(getObj(obj, "result"), "turn"), "id");
+        self.started(id);
+        return id;
+    }
+
+    // One app-server streams multiple threads. Only the envelope identifies the
+    // sender; a parent subAgentActivity item names its child inside the item.
+    pub fn notification(self: *const TurnUsage, obj: std.json.ObjectMap) ?Notification {
+        const method = getStr(obj, "method");
+        if (method.len == 0) return null;
+        const params = getObj(obj, "params");
         const thread = getStr(params, "threadId");
         if (thread.len > 0 and self.thread_id.len > 0 and !std.mem.eql(u8, thread, self.thread_id)) return null;
+        const nested = getStr(getObj(params, "turn"), "id");
+        const id = if (nested.len > 0) nested else getStr(params, "turnId");
+        if (self.turn_key) |key| {
+            if (id.len > 0 and std.hash.Wyhash.hash(0, id) != key) return null;
+        } else if (self.resumed and id.len > 0 and !std.mem.eql(u8, method, "turn/started") and
+            !std.mem.eql(u8, method, "thread/tokenUsage/updated")) return null;
+        return .{ .method = method, .params = params, .turn_id = id };
+    }
+
+    fn sample(self: *TurnUsage, params: ?std.json.ObjectMap) ?core.TurnEvent {
         const usage = getObj(params, "tokenUsage") orelse return null;
         const total = Tokens.parse(getObj(usage, "total"));
         const last = Tokens.parse(getObj(usage, "last"));
@@ -70,10 +97,6 @@ pub const TurnUsage = struct {
         if (self.resumed and self.turn_key == null) {
             if (total.total > 0) self.previous = total;
             return null;
-        }
-        const id = getStr(params, "turnId");
-        if (self.turn_key) |key| {
-            if (id.len > 0 and std.hash.Wyhash.hash(0, id) != key) return null;
         }
         var step = last;
         if (total.total > 0) {
@@ -197,18 +220,19 @@ pub const CodexAdapter = struct {
 
     /// Parse a single Codex `app-server` JSON-RPC notification line and emit full-fidelity TurnEvents.
     pub fn handleNotificationLine(self: *const CodexAdapter, line: []const u8, sink: core.TurnSink, tracker: *TurnUsage) !void {
-        const a = self.allocator;
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return;
-        const obj = parsed.value.object;
-        const method = if (obj.get("method")) |m| (if (m == .string) m.string else return) else return;
-        const params = if (obj.get("params")) |p| (if (p == .object) p.object else null) else null;
+        try self.handleNotification(tracker.notification(parsed.value.object) orelse return, sink, tracker);
+    }
+
+    pub fn handleNotification(self: *const CodexAdapter, note: Notification, sink: core.TurnSink, tracker: *TurnUsage) !void {
+        const a = self.allocator;
+        const method = note.method;
+        const params = note.params;
 
         if (std.mem.eql(u8, method, "turn/started")) {
-            const thread = getStr(params, "threadId");
-            if (thread.len == 0 or tracker.thread_id.len == 0 or std.mem.eql(u8, thread, tracker.thread_id))
-                tracker.started(getStr(getObj(params, "turn"), "id"));
+            tracker.started(note.turn_id);
         } else if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
             const delta = getStr(params, "delta");
             if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = getStr(params, "itemId"), .text = delta });
@@ -699,6 +723,57 @@ test "Codex native JSON-RPC protocol parses text, reasoning, tool details, usage
     try std.testing.expect(rec.shell_title_ok and rec.shell_out_ok and rec.exit_ok);
     try std.testing.expectEqual(@as(i64, 150), rec.tokens);
     try std.testing.expect(rec.done);
+}
+
+test "Codex ignores child and stale notifications but keeps parent activity until its own completion" {
+    var adapter = try CodexAdapter.init(std.testing.allocator, "codex");
+    defer adapter.deinit();
+    var tracker = TurnUsage{ .thread_id = "parent", .resumed = true };
+    const Recorder = struct {
+        events: usize = 0,
+        last: core.TurnEventKind = .completed,
+        fn emit(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events += 1;
+            self.last = ev.kind;
+        }
+    };
+    var rec = Recorder{};
+    const sink = core.TurnSink{ .ctx = &rec, .emit_fn = Recorder.emit };
+    const previous =
+        \\{"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"old","status":"completed"}}}
+    ;
+    try adapter.handleNotificationLine(previous, sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"turn/started","params":{"threadId":"parent","turn":{"id":"main"}}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(previous, sink, &tracker);
+    const noise =
+        \\{"method":"turn/started","params":{"threadId":"child","turn":{"id":"other"}}}
+        \\{"method":"turn/started","params":{"threadId":"parent","turn":{"id":"old"}}}
+        \\{"method":"item/agentMessage/delta","params":{"threadId":"child","turnId":"main","delta":"foreign"}}
+        \\{"method":"item/reasoning/textDelta","params":{"threadId":"parent","turnId":"old","delta":"stale"}}
+        \\{"method":"item/completed","params":{"threadId":"child","item":{"type":"agentMessage","id":"m","text":"child result"}}}
+        \\{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"other","status":"completed"}}}
+        \\{"method":"turn/completed","params":{"threadId":"child","turn":{"status":"failed"}}}
+        \\{"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"old","status":"interrupted"}}}
+    ;
+    var lines = std.mem.tokenizeScalar(u8, noise, '\n');
+    while (lines.next()) |line| try adapter.handleNotificationLine(line, sink, &tracker);
+    try std.testing.expectEqual(0, rec.events);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"threadId":"parent","turnId":"main","item":{"type":"subAgentActivity","kind":"completed","agentThreadId":"child","agentPath":"/root/ui","id":"report"}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(.tool_end, rec.last);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/agentMessage/delta","params":{"threadId":"parent","turnId":"main","delta":"still running"}}
+    , sink, &tracker);
+    try std.testing.expectEqual(.text_delta, rec.last);
+    try adapter.handleNotificationLine(
+        \\{"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"main","status":"completed"}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(.completed, rec.last);
+    try std.testing.expectEqual(3, rec.events);
 }
 
 test "Codex collaboration keeps the receiver, prompt and wait result across tool boundaries" {

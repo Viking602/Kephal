@@ -278,10 +278,17 @@ fn inlineUnit(src: []const u8, i: usize) ScanUnit {
     return plain;
 }
 
-const Line = struct { bytes: []const u8, end: usize, complete: bool };
+const Line = struct { bytes: []const u8, end: usize, complete: bool, fence_indent: bool };
 fn lineAt(src: []const u8, start: usize) Line {
     const end = std.mem.indexOfScalarPos(u8, src, start, '\n') orelse src.len;
-    return .{ .bytes = std.mem.trim(u8, src[start..end], " \t\r"), .end = end + @intFromBool(end < src.len), .complete = end < src.len };
+    const bytes = std.mem.trim(u8, src[start..end], " \t\r");
+    const indent = src[start .. @intFromPtr(bytes.ptr) - @intFromPtr(src.ptr)];
+    return .{
+        .bytes = bytes,
+        .end = end + @intFromBool(end < src.len),
+        .complete = end < src.len,
+        .fence_indent = indent.len <= 3 and std.mem.allEqual(u8, indent, ' '),
+    };
 }
 
 fn cells(line: []const u8) usize {
@@ -323,10 +330,9 @@ const FenceState = struct {
     is_mermaid: bool = false,
 };
 
-fn openingFence(src: []const u8, line_start: usize, line: Line) ?FenceState {
+fn openingFence(line: Line) ?FenceState {
     const t = line.bytes;
-    if (t.len < 3 or (t[0] != '\x60' and t[0] != '~')) return null;
-    if (@intFromPtr(t.ptr) - @intFromPtr(src[line_start..].ptr) > 3) return null;
+    if (!line.fence_indent or t.len < 3 or (t[0] != '\x60' and t[0] != '~')) return null;
     const n = run(t, 0);
     if (n < 3) return null;
     const info = std.mem.trim(u8, t[n..], " \t\r");
@@ -338,12 +344,22 @@ fn openingFence(src: []const u8, line_start: usize, line: Line) ?FenceState {
 }
 
 fn isClosingFence(line: Line, fence: FenceState) bool {
-    return line.bytes.len >= fence.len and std.mem.allEqual(u8, line.bytes, fence.char);
+    return line.fence_indent and line.bytes.len >= fence.len and std.mem.allEqual(u8, line.bytes, fence.char);
 }
 
-fn looksLikePartialClosingFence(src: []const u8, line_start: usize, line: Line, fence: FenceState) bool {
-    if (line.complete or line.bytes.len == 0) return false;
-    if (@intFromPtr(line.bytes.ptr) - @intFromPtr(src[line_start..].ptr) > 3) return false;
+// Reveal the available diagram together without spending the prose budget on its source.
+fn mermaidEnd(src: []const u8, start: usize, fence: FenceState) usize {
+    var i = start;
+    while (i < src.len) {
+        const line = lineAt(src, i);
+        if ((i == 0 or src[i - 1] == '\n') and isClosingFence(line, fence)) return line.end;
+        i = line.end;
+    }
+    return i;
+}
+
+fn looksLikePartialClosingFence(line: Line, fence: FenceState) bool {
+    if (!line.fence_indent or line.complete or line.bytes.len == 0) return false;
     return std.mem.allEqual(u8, line.bytes, fence.char);
 }
 
@@ -360,7 +376,7 @@ pub fn fenceStateAt(src: []const u8, pos: usize) ?FenceState {
             }
         } else {
             if (line.complete and line.end <= limit) {
-                if (openingFence(src, i, line)) |fence| active = fence;
+                if (openingFence(line)) |fence| active = fence;
             }
         }
         if (line.end <= i) break;
@@ -387,14 +403,11 @@ fn unit(src: []const u8, i: usize, table_columns: *usize) ScanUnit {
         const line = lineAt(src, i);
         const t = line.bytes;
         const pending = ScanUnit{ .end = line.end, .cost = 1, .pending = true };
-        if (openingFence(src, i, line)) |fence| {
+        if (openingFence(line)) |fence| {
             // Hold the opening fence header line until its newline arrives so the
             // language badge never flickers (`z` -> `zi` -> `zig`).
             if (!line.complete) return pending;
-            // Once the opening header line is complete, release the header so the
-            // code body streams smoothly by letter!
-            _ = fence;
-            return .{ .end = line.end, .cost = 1 };
+            return .{ .end = if (fence.is_mermaid) mermaidEnd(src, line.end, fence) else line.end, .cost = 1 };
         }
         if (table_columns.* != 0) {
             if (std.mem.indexOfScalar(u8, t, '|') != null) {
@@ -495,17 +508,17 @@ pub fn safeMarkdownStreamEnd(src: []const u8, active: bool) usize {
                 i = line.end;
                 continue;
             }
-            // Tail inside an open code fence:
-            // - For Mermaid, hold the partial final line so progressive diagrams stay valid.
-            // - For normal code, hold ONLY a partial closing-fence prefix (e.g. "``") or split UTF-8.
-            if (active_fence.is_mermaid or looksLikePartialClosingFence(src, i, line, active_fence)) {
-                return i;
+            if (active_fence.is_mermaid) {
+                // Flowcharts can put multiple statements on one line.
+                const semi = std.mem.lastIndexOfScalar(u8, src[i..], ';') orelse return i;
+                return i + semi + 1;
             }
+            if (looksLikePartialClosingFence(line, active_fence)) return i;
             return trimIncompleteUtf8(src, src.len);
         }
         if (i == 0 or src[i - 1] == '\n') {
             const line = lineAt(src, i);
-            if (openingFence(src, i, line)) |opened| {
+            if (openingFence(line)) |opened| {
                 if (!line.complete) return i;
                 fence = opened;
                 i = line.end;
@@ -640,8 +653,8 @@ fn advancePlainPhrase(bytes: []const u8, cur: usize, streaming: bool) Boundary {
 
 fn snapMarkdownStep(bytes: []const u8, cur: usize, unit_mode: Unit, streaming: bool) Boundary {
     if (cur >= bytes.len) return .{ .end = cur, .cost = 0 };
-    // Inside an open fenced code block, stream letter-by-letter without Markdown inline parsing.
     if (fenceStateAt(bytes, cur)) |fence| {
+        if (fence.is_mermaid) return .{ .end = mermaidEnd(bytes, cur, fence), .cost = 1 };
         if (cur == 0 or bytes[cur - 1] == '\n') {
             const line = lineAt(bytes, cur);
             if (isClosingFence(line, fence)) return .{ .end = line.end, .cost = 1 };
@@ -684,7 +697,7 @@ fn snapMarkdownStep(bytes: []const u8, cur: usize, unit_mode: Unit, streaming: b
     while (i < bytes.len) {
         if (i == 0 or bytes[i - 1] == '\n') {
             const line = lineAt(bytes, i);
-            if (openingFence(bytes, i, line) != null) {
+            if (openingFence(line) != null) {
                 if (i > cur) return .{ .end = i, .cost = @max(1, @as(usize, @intFromFloat(@round(chars)))) };
                 return .{ .end = line.end, .cost = 1 };
             }
@@ -734,6 +747,7 @@ pub fn snapMarkdownStreamBoundary(src: []const u8, cur: usize, next: usize, limi
     if (end <= cur) return .{ .end = cur, .cost = 0 };
     while (end < bytes.len and bytes[end] & 0xc0 == 0x80) end += 1;
     if (fenceStateAt(bytes, cur)) |fence| {
+        if (fence.is_mermaid) return .{ .end = mermaidEnd(bytes, cur, fence), .cost = 1 };
         if (cur == 0 or bytes[cur - 1] == '\n') {
             const line = lineAt(bytes, cur);
             if (isClosingFence(line, fence)) return .{ .end = line.end, .cost = 1 };
@@ -1405,18 +1419,26 @@ pub fn applyDecorationReveal(
     c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, sample.alpha);
 }
 
-/// Apply a crisp Rise reveal to a short newly-generated title or status range.
+/// Stagger the already shaped glyphs within a fixed duration, preserving
+/// kerning, ellipsis and the label's hit area throughout the reveal.
 pub fn applyRiseToRange(
     c: *UiContext,
     first_item: usize,
-    first_clip: usize,
     progress: f32,
 ) void {
-    const p = std.math.clamp(progress, 0.0, 1.0);
-    if (p >= 1.0) return;
-    const inv = 1.0 - p;
-    const rem = inv * inv * inv;
-    c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 5.0 * rem * c.scale, 1, 1, 0, 0, 1.0 - rem);
+    const items = c.scene.items.items[first_item..];
+    if (progress >= 1 or items.len == 0) return;
+    const step = @min(0.08, 0.42 / @as(f32, @floatFromInt(@max(1, items.len - 1))));
+    const span = 1 - step * @as(f32, @floatFromInt(items.len - 1));
+    for (items, 0..) |*item, i| {
+        const t = std.math.clamp((progress - step * @as(f32, @floatFromInt(i))) / span, 0, 1);
+        const ease = t * t * (3 - 2 * t);
+        const dy = (1 - ease) * 6 * c.scale;
+        item.i.color[3] *= ease;
+        item.i.rect[1] += dy;
+        item.area.top += @intFromFloat(@floor(dy));
+        item.area.bottom += @intFromFloat(@ceil(dy));
+    }
 }
 
 // ── The Wait: Waiting Figure (1.5x line height square where answer begins) ─
@@ -1462,6 +1484,27 @@ test "first-token waits use the Kephal ring masks in motion and at rest" {
     host.ctx.scheduler.reduce_motion = true;
     host.ctx.requestFrame();
     try host.frame();
+}
+
+test "Mermaid advances to the matching fence without consuming following prose or code" {
+    const open = "  ~~~~Mermaid\r\ngraph TD\r\n";
+    const body = open ++ "  A --> B\r\n~~~\r\n    ~~~~\r\n";
+    const diagram = body ++ "  ~~~~\r\n";
+    const reply = diagram ++ "说明\n```zig\nconst a = 1;\n```";
+    const single_line = "```mermaid\ngraph TD; A --> B;";
+    try std.testing.expectEqual(single_line.len, safeMarkdownStreamEnd(single_line ++ " B -->", true));
+    try std.testing.expectEqual(body.len, safeMarkdownStreamEnd(body ++ "  ~~", true));
+    for (Unit.all) |mode| {
+        for ([_]usize{ 0, open.len, body.len }) |start| {
+            const step = snapMarkdownStep(reply, start, mode, true);
+            try std.testing.expectEqual(diagram.len, step.end);
+            try std.testing.expectEqual(1, step.cost);
+        }
+        const code = "```zig\n";
+        try std.testing.expectEqual(code.len + 1, snapMarkdownStep(code ++ "const", code.len, mode, true).end);
+    }
+    try std.testing.expectEqual(diagram.len, snapMarkdownStreamBoundary(reply, open.len, open.len + 1, reply.len).end);
+    try std.testing.expectEqual(body.len, snapMarkdownStep(body, open.len, .letter, false).end);
 }
 
 test "stream boundaries hold partial syntax, stream open code fences live, and guard numbers/URLs in phrase mode" {

@@ -7,6 +7,23 @@ pub const Language = enum {
     }
 };
 
+pub fn routineStatus(lang: Language, status: []const u8, approval: bool) []const u8 {
+    const zh = lang == .zh_CN;
+    const eq = std.mem.eql;
+    if (eq(u8, status, "running")) {
+        if (approval) return if (zh) "等待确认" else "Waiting for approval";
+        return if (zh) "正在执行" else "Running";
+    }
+    if (eq(u8, status, "queued")) return if (zh) "排队中" else "Queued";
+    if (eq(u8, status, "declined")) return if (zh) "已拒绝" else "Declined";
+    if (eq(u8, status, "stopped")) return if (zh) "已停止" else "Stopped";
+    if (eq(u8, status, "interrupted")) return if (zh) "已中断" else "Interrupted";
+    if (eq(u8, status, "partial")) return if (zh) "部分步骤未完成" else "Some steps failed";
+    if (eq(u8, status, "failed")) return if (zh) "执行失败" else "Failed";
+    if (eq(u8, status, "completed")) return if (zh) "已完成" else "Completed";
+    return if (zh) "尚未执行" else "Has not run yet";
+}
+
 /// Compact usage totals only. Context limits, rates and chart calculations
 /// retain their native units. Round once, using integer hundredths in Chinese.
 pub fn compactTokens(a: std.mem.Allocator, n: u64, language: Language, comptime kilo: []const u8) ![]const u8 {

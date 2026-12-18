@@ -552,7 +552,7 @@ pub fn runEphemeralTurnAlloc(
     prompt: []const u8,
     opts: EphemeralOpts,
 ) ![]u8 {
-    const exe = try executor.resolveRuntimeExeAlloc(a, probe_json, runtime_id);
+    const exe = try executor.resolveRuntimeExeAlloc(a, opts.data_dir, probe_json, runtime_id);
     defer a.free(exe);
 
     var collector: TitleCollector = .{ .a = a, .timeout_ms = opts.timeout_ms, .instructions = opts.instructions };
@@ -663,7 +663,9 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
                             return;
                         }
                     }
-                    if (std.mem.eql(u8, mv.string, "item/completed") and st.collector.buf.items.len == 0) {
+                    if (st.phase != .wait_turn) return;
+                    const note = st.usage.notification(obj) orelse return;
+                    if (std.mem.eql(u8, note.method, "item/completed") and st.collector.buf.items.len == 0) {
                         if (obj.get("params")) |pv| {
                             if (pv == .object) {
                                 if (pv.object.get("item")) |iv| {
@@ -679,7 +681,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
                         }
                     }
                     const turn_sink: core.TurnSink = .{ .ctx = st.collector, .emit_fn = TitleCollector.onEvent };
-                    st.codex_rt.handleNotificationLine(trimmed, turn_sink, &st.usage) catch {};
+                    st.codex_rt.handleNotification(note, turn_sink, &st.usage) catch {};
                     if (st.collector.completed or st.collector.failed) st.phase = .done;
                     return;
                 }
@@ -741,6 +743,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
                     st.phase = .done;
                     return;
                 }
+                st.usage.thread_id = st.bound_thread_id;
                 st.phase = .wait_turn;
                 var rb: shared.json_raw.RawBuilder = .{};
                 defer rb.deinit(st.a);
@@ -770,7 +773,9 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
                     st.collector.failed = true;
                     st.collector.error_message = emsg;
                     st.phase = .done;
+                    return;
                 }
+                _ = st.usage.startResponse(obj);
             }
         }
     };

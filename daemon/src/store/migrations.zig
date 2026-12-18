@@ -300,6 +300,79 @@ pub const sql_012: [:0]const u8 =
     \\);
 ;
 
+// Dispatch receipts outlive deleted execution threads. A replay must never recreate a run.
+pub const sql_013: [:0]const u8 =
+    \\CREATE TABLE IF NOT EXISTS bots (
+    \\    id TEXT PRIMARY KEY,
+    \\    data TEXT NOT NULL
+    \\);
+    \\CREATE TABLE IF NOT EXISTS bot_messages (
+    \\    id TEXT PRIMARY KEY,
+    \\    bot_id TEXT NOT NULL,
+    \\    conversation_id TEXT NOT NULL DEFAULT '',
+    \\    role TEXT NOT NULL,
+    \\    content TEXT NOT NULL,
+    \\    client_id TEXT,
+    \\    fingerprint TEXT NOT NULL DEFAULT '',
+    \\    parent_id TEXT,
+    \\    UNIQUE(bot_id, client_id),
+    \\    UNIQUE(bot_id, parent_id)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS bot_messages_bot ON bot_messages(bot_id);
+    \\CREATE INDEX IF NOT EXISTS bot_inbox ON bot_messages(bot_id,role,conversation_id);
+    \\CREATE TABLE IF NOT EXISTS bot_routines (
+    \\    id TEXT PRIMARY KEY,
+    \\    bot_id TEXT NOT NULL,
+    \\    conversation_id TEXT NOT NULL,
+    \\    data TEXT NOT NULL,
+    \\    next_at INTEGER NOT NULL,
+    \\    last_message TEXT NOT NULL DEFAULT '',
+    \\    create_key TEXT NOT NULL,
+    \\    UNIQUE(bot_id,create_key)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS bot_wake ON bot_routines(next_at) WHERE next_at>0;
+    \\CREATE TRIGGER IF NOT EXISTS bot_schedule_scope AFTER UPDATE OF data ON bots
+    \\WHEN json_extract(NEW.data,'$.invalidated') OR json_extract(NEW.data,'$.conversation_id')<>json_extract(OLD.data,'$.conversation_id')
+    \\ OR (json_extract(NEW.data,'$.model.model_id')='' AND json_extract(OLD.data,'$.model.model_id')<>'')
+    \\BEGIN
+    \\    UPDATE bot_routines SET next_at=0,data=json_set(data,'$.state','paused','$.version',json_extract(data,'$.version')+1)
+    \\    WHERE bot_id=OLD.id AND next_at>0;
+    \\END;
+    \\CREATE TABLE IF NOT EXISTS bot_steps (
+    \\    message_id TEXT NOT NULL,
+    \\    step INTEGER NOT NULL,
+    \\    name TEXT NOT NULL,
+    \\    detail TEXT NOT NULL,
+    \\    status TEXT NOT NULL,
+    \\    PRIMARY KEY(message_id, step)
+    \\);
+    \\CREATE TABLE IF NOT EXISTS bot_dispatches (
+    \\    bot_id TEXT NOT NULL,
+    \\    message_id TEXT NOT NULL,
+    \\    step INTEGER NOT NULL,
+    \\    project_id TEXT NOT NULL,
+    \\    thread_id TEXT NOT NULL,
+    \\    run_id TEXT NOT NULL UNIQUE,
+    \\    agent TEXT NOT NULL,
+    \\    task TEXT NOT NULL,
+    \\    requested_thread_id TEXT NOT NULL,
+    \\    bot_version INTEGER NOT NULL,
+    \\    worktree TEXT NOT NULL,
+    \\    model TEXT NOT NULL,
+    \\    permission_mode TEXT NOT NULL,
+    \\    result TEXT,
+    \\    PRIMARY KEY(bot_id, message_id, step)
+    \\);
+    \\CREATE TRIGGER IF NOT EXISTS bot_project_removed AFTER DELETE ON projects
+    \\BEGIN
+    \\    UPDATE bots SET data = json_set(data, '$.invalidated', json('true'),
+    \\                                     '$.version', json_extract(data, '$.version') + 1)
+    \\    WHERE json_extract(data, '$.project_id') = OLD.id;
+    \\    UPDATE bot_messages SET role='interrupted' WHERE role='queued' AND
+    \\        bot_id IN (SELECT id FROM bots WHERE json_extract(data, '$.project_id')=OLD.id);
+    \\END;
+;
+
 const all_migrations = [_][:0]const u8{
     sql_001, sql_002, sql_003, sql_004, sql_005,
     sql_006, sql_007, sql_008, sql_009, sql_010,
@@ -386,6 +459,26 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
     try addColumnIfMissing(db, a, "dag_node_states", "attention_json", "TEXT NOT NULL DEFAULT ''");
     try sqlite.exec(db, sql_011);
     try sqlite.exec(db, sql_012);
+    try sqlite.exec(db, sql_013);
+    try addColumnIfMissing(db, a, "bot_messages", "created_at", "TEXT NOT NULL DEFAULT ''");
+    try addColumnIfMissing(db, a, "bot_messages", "routine_id", "TEXT NOT NULL DEFAULT ''");
+    try addColumnIfMissing(db, a, "bot_messages", "routine_name", "TEXT NOT NULL DEFAULT ''");
+    try addColumnIfMissing(db, a, "bot_messages", "scheduled_for", "INTEGER NOT NULL DEFAULT 0");
+    try addColumnIfMissing(db, a, "bot_steps", "commentary", "TEXT NOT NULL DEFAULT ''");
+    try addColumnIfMissing(db, a, "bot_dispatches", "result", "TEXT");
+    // Capture the final reply before maintenance can move its timeline into a chunk or archive.
+    try sqlite.exec(db,
+        \\CREATE TRIGGER IF NOT EXISTS bot_run_completed AFTER UPDATE OF state ON runs
+        \\WHEN NEW.state='completed' AND OLD.state<>'completed'
+        \\BEGIN
+        \\ UPDATE bot_dispatches SET result=coalesce((
+        \\  SELECT substr(json_extract(CAST(t.data AS TEXT),'$.Text'),1,4096) FROM timeline t
+        \\  WHERE t.thread_id=NEW.thread_id AND t.run_id=NEW.id
+        \\    AND json_extract(CAST(t.data AS TEXT),'$.Kind')='assistant'
+        \\  ORDER BY t.seq DESC LIMIT 1),'')
+        \\ WHERE run_id=NEW.id AND thread_id=NEW.thread_id;
+        \\END;
+    );
     try backfillHistoricalRuntimes(db);
 }
 

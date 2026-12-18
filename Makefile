@@ -98,7 +98,7 @@ test-installer:
 # KEPHAL_GHOSTTY_VT_LIB, else the pinned build that scripts/fetch-ghostty-vt.sh
 # downloads. The app IPC and desktop tests start the daemon that build-daemon
 # stages in bin/.
-GUI_TEST_MODULES := gpu core rich app platform workbench settings workspace studio ui desktop
+GUI_TEST_MODULES := gpu core rich app platform workbench settings workspace studio bot ui desktop
 
 test-gui: build-daemon
 	@set -uo pipefail; \

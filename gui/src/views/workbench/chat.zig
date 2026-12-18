@@ -62,7 +62,10 @@ const ReplyWrap = struct {
                 return wrap.extra + wrap.visible(c.scale);
             }
         }
-        if (wrap.height.step(c.dt)) {
+        // While the sidebar moves, let auto-follow advance with the text fade.
+        const tick = b.live_shimmer.indicatorTime;
+        const dt = if (f.s.side.list.isActivelyScrolling()) tick(f, c.workbench_time) - tick(f, c.workbench_time - c.dt) else c.dt;
+        if (wrap.height.step(dt)) {
             if ((wrap.height.target - wrap.height.value) * c.scale < 0.5) {
                 wrap.height.snap();
             } else c.animateAmbient();
@@ -890,6 +893,86 @@ fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
     if (p.glass_level > 0.005 and nebulaPalette(p)) try b.ui.glass.paintLiquidGlassBevel(c, bubble, radius, false);
 }
 
+pub fn botError(f: *b.Frame, code: []const u8) []const u8 {
+    const s = f.s;
+    if (b.same(code, "Declined")) return s.tr("Change declined. The file was left untouched.", "已拒绝这次修改，文件保持原样。");
+    if (b.same(code, "Canceled")) return s.tr("Stopped.", "已停止。");
+    if (b.same(code, "Forbidden")) return s.tr("That request is outside my project scope.", "这项操作超出了我能访问的项目范围。");
+    if (b.same(code, "BotInterrupted")) return s.tr("This turn was interrupted. Check activity before retrying.", "本轮对话已中断，重试前请先查看动态。");
+    if (b.same(code, "BotModelChanged") or b.same(code, "BotUnauthorized") or b.same(code, "ModelUnavailable") or
+        b.same(code, "BotModelRequired") or b.same(code, "OAuthNotSignedIn") or b.same(code, "CodexOAuthNotSignedIn") or b.same(code, "MissingProviderKey"))
+        return s.tr("Check the model and authorization in Bot settings.", "请检查 Bot 设置中的模型和授权。");
+    if (b.same(code, "BotProjectRemoved")) return s.tr("Select an available project in Bot settings.", "请在 Bot 设置里重新选择项目。");
+    return std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ s.tr("Could not finish this turn", "本轮未完成"), code }) catch code;
+}
+
+fn botBubble(f: *b.Frame, g: Segment, area: b.R, draw: bool) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const timeline = f.store.timeline;
+    const e = timeline[g.start];
+    const cap = @min(area.w * 0.75, 620);
+    if (inputEntry(e)) {
+        if (b.same(e.Status, "scheduled") or b.same(e.Status, "triggered")) {
+            if (!draw) return 36;
+            const kind = if (b.same(e.Status, "scheduled")) f.s.tr("Routine", "例行任务") else f.s.tr("Run now", "手动运行");
+            const label = try std.fmt.allocPrint(c.temp(), "{s} · {s} · {s}", .{ try botTime(f, e.StartedAt), kind, e.Title });
+            const width = @min(area.w, 44 + try b.textWidth(c, label, 12, .medium));
+            const pill = rect(area.x + (area.w - width) / 2, area.y + 4, width, 28);
+            try c.border(pill, 14, p.surface_raised, p.border_subtle, 1);
+            try c.icon(.clock, rect(pill.x + 11, pill.y + 7, 14, 14), p.text_muted);
+            try c.labelWeight(rect(pill.x + 31, pill.y, width - 40, pill.h), label, 12, .medium, p.text_muted, false);
+            if (pill.contains(c.pointer)) try w.tooltip(c, pill, e.Text);
+            return 36;
+        }
+        const now = timestamp(e.StartedAt);
+        const previous = if (g.start == 0) null else timestamp(timeline[g.start - 1].StartedAt);
+        const separate = now != null and (previous == null or now.? - previous.? >= 15 * 60 * 1_000_000);
+        const spacer: f32 = if (separate) 36 else 0;
+        if (!draw) return spacer + try measureUserBubbleHeight(f, cap, g.key, e);
+        if (separate) {
+            const clock = try formatLocalHHMM(c.temp(), e.StartedAt);
+            const day = try botDate(f, @divFloor(now.?, 1_000_000));
+            const label = try std.fmt.allocPrint(c.temp(), "{s} {s}", .{ day, clock });
+            const w_label = 6 + try b.tnumWidth(c, label, 12, .medium);
+            try b.composer.drawTnumLabel(c, rect(area.x + (area.w - w_label) / 2, area.y, w_label, 24), label, 12, .medium, false, p.text_muted);
+        }
+        return spacer + try userBubble(f, g.key, rect(area.right() - cap, area.y + spacer, cap, 0), e, false);
+    }
+
+    const failed = b.same(e.Kind, "error");
+    const text = if (failed) botError(f, e.Text) else if (e.Title.len != 0) try b.bot.taskText(f, e) else e.Text;
+    const font = f.s.chat_font_size;
+    var width = cap;
+    if (text.len < 512 and std.mem.indexOf(u8, text, "\x60\x60\x60") == null and std.mem.indexOf(u8, text, "|") == null) {
+        var natural: f32 = 0;
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |line| natural = @max(natural, try b.textWidth(c, line, font, .regular));
+        const slack: f32 = if (std.mem.indexOfScalar(u8, text, '`') != null) 48 else 30;
+        width = @min(cap, slack + natural);
+    }
+    const body = rect(area.x + 13, area.y + 8, @max(1, width - 26), 0);
+    const doc = try document(f, g.key, text);
+    const md_state = &f.s.timeline.markdown;
+    const ink = if (failed) p.text_muted else p.text;
+    const h = 16 + try render.paintProse(f, g.key, doc, body, false, md_state, font, ink, .{});
+    if (!draw) return h;
+    const bubble = rect(area.x, area.y, width, h);
+    const fill = b.ui.theme.mix(p.panel_opaque, p.text, if (p.dark) 0.075 else 0.055);
+    try c.border(bubble, @min(18, h / 2), fill, p.border_subtle, 1);
+    _ = try render.paintProse(f, g.key, doc, body, true, md_state, font, ink, .{});
+    const ctrl = rect(bubble.right() + 4, bubble.bottom() - 29, 26, 26);
+    const key = b.keyId(g.key, "bot.copy");
+    const hit = try c.control(key, ctrl, true);
+    if (hit.clicked) try f.emit(.{ .copy_text = text });
+    const copied = try render.copyFeedback(c, md_state, key, hit.clicked);
+    if (copied or (hit.focused and c.focus_visible) or (!f.s.timeline.suppress_row_hover and rect(area.x, area.y, width + 32, h).contains(c.pointer))) {
+        if (hit.hovered or hit.focused) try c.box(ctrl, 7, p.surface_hover);
+        try c.icon(if (copied) .check else .copy, ctrl.inset(.all(6)), if (copied) p.ok_text else p.icon_muted);
+    }
+    return h;
+}
+
 fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) !f32 {
     const c = f.c;
     const p = c.palette;
@@ -908,7 +991,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const available = @max(1, @min(580, r.w) - 2 * padx);
     const data = try c.temp().create(BubbleText);
     try f.s.timeline.bubble_layouts.ensureUnusedCapacity(f.s.allocator, 1);
-    const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+    const ref_tokens = if (f.s.bot_active) &.{} else try b.composer.sessionRefTokens(c, bytes);
     var pl = try w.layoutProjectedTokens(c, f.s.allocator, bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
     pl.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
     data.* = .{ .layout = pl.layout, .scale = c.scale, .proj = pl.proj };
@@ -922,7 +1005,9 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const bubble = rect(r.right() - width, r.y, width, top + media_h + gap + text_h + bottom);
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
-    try bubbleMaterial(c, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
+    if (f.s.bot_active) {
+        try c.box(bubble, @min(20, bubble.h / 2), b.bot.color(c, f.s.bots, f.s.bots.state.bot_id));
+    } else try bubbleMaterial(c, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
     try b.chat_navigator.paintBubbleHighlight(f, key, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
     if (media) _ = try attachmentGrid(f, att_key, rect(bubble.x + padx, bubble.y + top, width - 2 * padx, 0), files, false, true, null);
     if (bytes.len > 0) {
@@ -964,7 +1049,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
             }
         }
         try c.paintSelectionFor(id, p.selection_bg);
-        try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, p.text);
+        try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, if (f.s.bot_active) b.ui.theme.hex(0xffffff) else p.text);
         try w.paintProjectedTokenIcons(c, data.layout, data.proj, body.x * c.scale, body.y * c.scale, 1);
     }
     if (!delegated) paintLaunch(f, key, entry, bubble, first, clip);
@@ -977,7 +1062,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const hover_zone = rect(bubble.x - 4, bubble.y - 4, bubble.w + 8, bubble.h + 30);
     const copy = try c.control(copy_id, copy_r, true);
     if (copy.clicked) try f.emit(.{ .copy_text = bytes });
-    const branchable = !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
+    const branchable = !f.s.bot_active and !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
     const branch_r = rect(copy_r.x - 26, copy_r.y, 24, 24);
     const edit_r = rect(branch_r.x - 26, copy_r.y, 24, 24);
     const branch: ?@TypeOf(copy) = if (branchable) try c.control(w.childId(key, b.id("user.branch")), branch_r, true) else null;
@@ -1142,6 +1227,11 @@ pub fn isVisibleDiagnostic(e: b.p.Entry) bool {
 }
 
 pub fn hiddenEntry(e: b.p.Entry) bool {
+    // Native activity reports update the original child row.
+    if (tools.nameIs(e.Title, "subAgentActivity")) switch (e.agentEvent()) {
+        .control, .status => return true,
+        else => {},
+    };
     return (b.same(e.Kind, "reasoning") and tools.trim(e.Text).len == 0) or
         b.same(e.Kind, "usage") or
         (b.same(e.Kind, "diagnostic") and !isVisibleDiagnostic(e)) or
@@ -1271,6 +1361,16 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     const s = &f.s.timeline;
     const a = f.s.allocator;
     const entries = f.store.timeline;
+    if (f.s.bot_active) {
+        if (live) {
+            const last = if (rows.len > 0) &rows[rows.len - 1] else null;
+            if (last != null and b.same(entries[last.?.start].Status, "running")) {
+                last.?.live = true;
+                s.markdown.streaming_key = last.?.key;
+            } else s.show_now = !hasBlockingApproval(f);
+        }
+        return s.segments.appendSlice(a, rows);
+    }
     const turn_runtime = turnRuntimeFor(f, rows, run_id);
     var body = rows;
     if (body.len > 0 and inputEntry(entries[body[0].start])) {
@@ -3406,6 +3506,44 @@ test "reply completion keeps the footer until the last glyph and eases the list 
     try std.testing.expectEqual(before - 20, s.row_heights.get(key).?);
 }
 
+test "trackpad scrolling keeps a live reply cached across a growing tail" {
+    if (!b.ui.gpu.tracks_drawables) return;
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 200, true);
+    defer t.deinit();
+    work.compose.dock_rect = rect(40, 192, 780, 4); // Leave a gap below the dock in the 8 DIP inset.
+    var frame = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &frame);
+    const start =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","State":"running"}],
+        \\"Timeline":[{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Question"},
+        \\{"Seq":2,"ID":"answer","Kind":"assistant","RunID":"r","Status":"running","Text":"One\n\nTwo\n\nThree\n\nFour\n\nFive\n\nSix
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "\"}],\"CutoffSeq\":1}"), "a");
+    try t.frame();
+    try t.advance(500);
+    try t.trackpad(420, 110, -36);
+    try t.advance(8);
+    const s = &work.timeline;
+    try std.testing.expect(!s.list.following_bottom and s.live_row_painted);
+    const first = t.ctx.scene.scroll_blit.?;
+    try std.testing.expect(first.live);
+    try std.testing.expectEqual(192, s.list.viewport_h);
+    try std.testing.expectEqual(200, first.rect.bottom);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "\\n\\nSeven\"}],\"CutoffSeq\":2}"), "a");
+    try t.trackpad(420, 110, -10);
+    try t.advance(8);
+    const next = t.ctx.scene.scroll_blit.?;
+    try std.testing.expect(next.live and next.scroll_y_px < first.scroll_y_px);
+    try std.testing.expectEqual(first.content_key, next.content_key);
+}
+
 test "a session switch shows the live turn and its queued attachment together" {
     const View = ChatTestView;
     const a = std.testing.allocator;
@@ -3635,7 +3773,9 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     // while keeping `live_seen = g.live` so subsequent streaming deltas still pace smoothly.
     const seed_existing = !slot.found_existing and s.known_entries.contains(g.key) and !arrived and src.len > 0;
     const ctx: stream.Context = if (g.kind == .reasoning) .reasoning else .prose;
-    p.stepWithConfig(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded or seed_existing, f.s.stream_config, ctx, true);
+    // Keep glyph births and fade samples on the same clock during a scroll.
+    const now = @max(p.last_at orelse 0, b.live_shimmer.indicatorTime(f, f.c.now));
+    p.stepWithConfig(now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded or seed_existing, f.s.stream_config, ctx, true);
     p.stepped_serial = f.c.serial;
     return p;
 }
@@ -3720,7 +3860,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
         .tint = b.ui.theme.mix(live_cols.tint, b.ui.theme.withAlpha(muted, muted[3] * 0.35), k),
     };
     const thinking_moving = g.live and motionAllowed(f) and !head.intersect(c.layer.clip).isEmpty();
-    try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, c.workbench_time, cols, 1.0, thinking_moving);
+    try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, b.live_shimmer.indicatorTime(f, c.workbench_time), cols, 1.0, thinking_moving);
     const width = @min(@max(0, head.w - 46), try b.tnumWidth(c, caption, 12, b.weight(540)));
     try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
     const chevron = rect(r.x + width + 34, r.y + 6.25, 11.5, 11.5);
@@ -3977,20 +4117,37 @@ const LocalClock = extern struct {
     extern "c" fn localtime_r(stamp: *const std.c.time_t, out: *LocalClock) ?*LocalClock;
 };
 
-fn formatLocalHHMM(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    if (raw.len == 0) return "";
-    const us = timestamp(raw) orelse {
-        if (raw.len >= 16 and raw[10] == 'T' and raw[13] == ':') return raw[11..16];
-        return "";
-    };
-    var secs: i64 = @divTrunc(us, 1_000_000);
+fn clockAt(secs: i64) ?LocalClock {
     var t: LocalClock = undefined;
     if (@import("builtin").os.tag == .windows) {
-        if (LocalClock._localtime64_s(&t, &secs) != 0) return if (raw.len >= 16) raw[11..16] else "";
+        if (LocalClock._localtime64_s(&t, &secs) != 0) return null;
     } else {
-        const raw_t = std.math.cast(std.c.time_t, secs) orelse return if (raw.len >= 16) raw[11..16] else "";
-        _ = LocalClock.localtime_r(&raw_t, &t) orelse return if (raw.len >= 16) raw[11..16] else "";
+        const raw_t = std.math.cast(std.c.time_t, secs) orelse return null;
+        _ = LocalClock.localtime_r(&raw_t, &t) orelse return null;
     }
+    return t;
+}
+
+fn botDate(f: *b.Frame, seconds: i64) ![]const u8 {
+    const t = clockAt(seconds) orelse return "";
+    if (clockAt(f.s.now_unix)) |today| {
+        if (today.year == t.year and today.yday == t.yday) return f.s.tr("Today", "今天");
+    }
+    return std.fmt.allocPrint(f.c.temp(), "{d}-{d:0>2}-{d:0>2}", .{ t.year + 1900, @as(u8, @intCast(t.mon + 1)), @as(u8, @intCast(t.mday)) });
+}
+
+pub fn botTime(f: *b.Frame, raw: []const u8) ![]const u8 {
+    const us = timestamp(raw) orelse return "";
+    const day = try botDate(f, @divFloor(us, 1_000_000));
+    const clock = try formatLocalHHMM(f.c.temp(), raw);
+    if (day.len != 10) return clock;
+    return std.fmt.allocPrint(f.c.temp(), "{s} {s}", .{ day[5..], clock });
+}
+
+fn formatLocalHHMM(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const fallback = if (raw.len >= 16 and raw[10] == 'T' and raw[13] == ':') raw[11..16] else "";
+    const us = timestamp(raw) orelse return fallback;
+    const t = clockAt(@divTrunc(us, 1_000_000)) orelse return fallback;
     return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) });
 }
 
@@ -4996,6 +5153,10 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     const entries = f.store.timeline;
     if (i >= total) return 14;
     const cur = s.segments.items[i];
+    if (f.s.bot_active) {
+        if (i + 1 < total and b.same(entries[cur.start].Kind, entries[s.segments.items[i + 1].start].Kind)) return 5;
+        return 16;
+    }
     if (i + 1 < total) {
         const next = s.segments.items[i + 1];
         if (next.start < entries.len and inputEntry(entries[next.start])) return 28;
@@ -5121,7 +5282,10 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         const e = if (segment.start < entries.len) entries[segment.start] else b.p.Entry{};
         const key = segment.key;
         arrival_key = key;
-        if (segment.kind == .turn) {
+        if (f.s.bot_active) {
+            if (segment.live or inputEntry(e)) arrival_key = null;
+            h = try botBubble(f, segment, r, true);
+        } else if (segment.kind == .turn) {
             if (segment.live) {
                 arrival_key = null;
                 _ = s.arrival_times.remove(key);
@@ -6135,6 +6299,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
     if (g.kind == .turn) return snapHeight(c.scale, 32 + gap);
     if (g.start >= f.store.timeline.len) return null;
     const entry = f.store.timeline[g.start];
+    if (f.s.bot_active) return snapHeight(c.scale, try botBubble(f, g, rect(0, 0, width, 0), false) + gap);
     if (inputEntry(entry)) {
         return snapHeight(c.scale, (try measureUserBubbleHeight(f, width, g.key, entry)) + gap);
     }
@@ -6314,7 +6479,13 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
     if (s.reply_wrap) |wrap| {
         if (!s.list.following_bottom or total == 0 or s.segments.items[total - 1].key != wrap.key) s.reply_wrap = null;
     }
-    if (s.list.following_bottom and total > 0) {
+    if (f.s.bot_active and total > 0 and s.segments.items[total - 1].live) {
+        const i = total - 1;
+        const h = (try measureSegmentContentHeight(f, width, i, total)) orelse return;
+        try s.row_heights.put(f.s.allocator, s.segments.items[i].key, h);
+        s.list.updateItemHeight(i + hist_off, h + (if (i == 0) top_pad else 0));
+    }
+    if (!f.s.bot_active and s.list.following_bottom and total > 0) {
         const start_seg = total -| s.measured_tail.len;
         for (start_seg..total) |seg_idx| {
             const slot_i = seg_idx - start_seg;
@@ -6599,6 +6770,10 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     const count = s.segments.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now)) + q_rows;
     const has_docked_asks = s.approvals.items.len > 0 or s.async_asks.items.len > 0 or s.ask.hasExiting();
 
+    // An empty chat still needs a stable backdrop while a sidebar spinner is moving.
+    if (b.ui.gpu.tracks_drawables and count == 0 and c.scene.moving_column != null and c.scene.scroll_base == null)
+        c.scene.scroll_base = c.scene.items.items.len;
+
     // Centered New Session Canvas uses the full pane around the centered composer dock.
     if (count == 0 and !has_docked_asks and !f.store.has_older and b.composer.isNewSessionCanvas(f)) {
         s.shapes.begin(c.serial);
@@ -6634,9 +6809,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 try c.label(rect(r.x, r.y + (r.h - 22) / 2, r.w, 22), f.s.tr("Loading conversation…", "正在加载会话…"), 13, p.text_muted, true);
             }
         } else if (!has_docked_asks) {
-            try welcome(f, r);
+            if (f.s.bot_active) try b.bot.welcome(f, r) else try welcome(f, r);
         }
-        if (s.navigator.markers.items.len > 0) {
+        if (!f.s.bot_active and s.navigator.markers.items.len > 0) {
             try b.chat_navigator.paint(f, r);
         }
     } else {
@@ -6656,14 +6831,11 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
         b.chat_navigator.advance(f);
-        // Keep the tail and navigator above the editor, but supply real message
-        // pixels to its lens all the way down to the bottom of the card.
-        const dock = f.s.compose.dock_rect;
-        const paint_below = if (dock.isEmpty()) 0 else @max(0, @min(pane.bottom(), dock.bottom()) - r.bottom());
         s.history_moving = false;
         s.live_row_painted = false;
         if (s.history_arrivals.count() != 0 and !motionAllowed(f)) s.history_arrivals.clearRetainingCapacity();
         var rows_end: usize = list_first_item;
+        var row_clip: usize = undefined;
         var paint_rect: b.R = r;
         try handleQueueDrag(f);
         s.queue_drag.slot_rects = @splat(.{});
@@ -6688,9 +6860,11 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 c.hovered = saved_hovered;
             };
             try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
-                .paint_below = paint_below,
+                // Paint through the gap below the floating editor without moving the scroll endpoint.
+                .paint_below = bottom_inset,
                 .paint_overscan = chat_overscan,
                 .out_rows_end = &rows_end,
+                .out_row_clip = &row_clip,
                 .out_paint_rect = &paint_rect,
             });
         }
@@ -6700,10 +6874,14 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         // Without glass there is no later lens boundary to return to at rest.
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
         const actively_scrolling = s.list.isActivelyScrolling() or s.navigator.scroll != null;
+        const arrivals = s.arrival_times.count() != 0 or s.history_arrivals.count() != 0;
+        const live_scroll = b.ui.gpu.tracks_drawables and (f.run != null or arrivals) and
+            (actively_scrolling or incoming_scroll or !s.list.following_bottom);
         // Keep the stationary chrome (FireFly plaid, radial washes, sidebar, header) frozen
         // behind the chat list across all disclosures, folds, inspections, hovers, and scrolls.
-        // When Sidebar already claimed `scroll_blit` and Chat is stationary, preserve Sidebar's `scroll_base`.
-        if (c.scene.scroll_blit == null or scroll_changed or actively_scrolling) {
+        // Auto-follow can advance the chat while the user's gesture still belongs to the sidebar.
+        const side_scroll = if (c.scene.scroll_blit) |blit| blit.sidebar and s.list.following_bottom else false;
+        if (c.scene.scroll_blit == null or actively_scrolling or (scroll_changed and !side_scroll)) {
             if (rows_end > list_first_item or s.history_moving or p.glass_level <= 0.005 or scroll_changed or actively_scrolling)
                 c.scene.scroll_base = list_first_item;
         }
@@ -6717,14 +6895,10 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
             !s.ask.isAnimating() and
             s.reveal_start == null and
             !s.history_moving and
-            s.arrival_times.count() == 0 and
-            s.history_arrivals.count() == 0 and
             s.turn_folds.count() == 0 and
-            s.reply_wrap == null and
             s.reply_intro == null and
             s.launch == null and
-            s.measurements.items.len == 0 and
-            !s.live_row_painted)
+            (live_scroll or (!arrivals and s.reply_wrap == null and s.measurements.items.len == 0 and !s.live_row_painted)))
         {
             const q = c.pixels(paint_rect);
             const sb_box = b.ui.scene.Box{
@@ -6751,12 +6925,16 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 }
                 var h = std.hash.Wyhash.init(0x5c2011b1);
                 h.update(std.mem.asBytes(&s.thread));
-                h.update(std.mem.asBytes(&s.revision));
                 h.update(std.mem.asBytes(&s.layout_sig));
-                const item_count = s.list.itemCount();
-                const total_h = s.list.totalHeight() - s.scroll_cache_origin;
-                h.update(std.mem.asBytes(&item_count));
-                h.update(std.mem.asBytes(&total_h));
+                // Live scroll checks the painted pixels by band. An offscreen delta can
+                // change all three values without changing any visible rows.
+                if (!live_scroll) {
+                    h.update(std.mem.asBytes(&s.revision));
+                    const item_count = s.list.itemCount();
+                    const total_h = s.list.totalHeight() - s.scroll_cache_origin;
+                    h.update(std.mem.asBytes(&item_count));
+                    h.update(std.mem.asBytes(&total_h));
+                }
                 h.update(std.mem.asBytes(&c.scale));
                 h.update(std.mem.asBytes(&p.dark));
                 h.update(std.mem.asBytes(&p.preset));
@@ -6775,6 +6953,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                     .end = rows_end,
                     .rect = scrollColumn(c.scene, list_first_item, rows_end, sb_box, paint_rect, c.scale),
                     .recompose_window = true,
+                    .live = live_scroll,
+                    .row_clip = row_clip,
+                    .decoration_tick = if (actively_scrolling and b.ui.gpu.tracks_drawables) b.live_shimmer.indicatorTime(f, c.workbench_time) else null,
                     .scroll_y_px = @intFromFloat(@round((s.list.scroll_y - s.scroll_cache_origin) * scale_f64)),
                     .content_key = h.final(),
                 };
@@ -6796,7 +6977,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 s.reveal_start = null;
             }
         }
-        try b.chat_navigator.paint(f, r);
+        if (!f.s.bot_active) try b.chat_navigator.paint(f, r);
     }
     for (s.measurements.items) |m| s.list.updateItemHeight(m.index, m.height);
     if (s.measurements.items.len > 0 and !c.scheduler.isPaused(.workbench)) c.requestFrame();

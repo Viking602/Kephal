@@ -205,6 +205,7 @@ pub fn searchDirsAlloc(a: Allocator, env: *const Env) ![][]u8 {
         const roaming = env.get("APPDATA");
         try appendJoined(a, &dirs, roaming, &.{"npm"});
         try appendJoined(a, &dirs, home, &.{ ".local", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".opencode", "bin" });
         try appendJoined(a, &dirs, home, &.{ ".antigravity", "bin" });
         try appendJoined(a, &dirs, home, &.{ ".gemini", "antigravity-cli", "bin" });
         try appendJoined(a, &dirs, home, &.{ ".pi", "agent", "bin" });
@@ -222,6 +223,7 @@ pub fn searchDirsAlloc(a: Allocator, env: *const Env) ![][]u8 {
     } else {
         const home = env.get("HOME");
         try appendJoined(a, &dirs, home, &.{ ".local", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".opencode", "bin" });
         try appendJoined(a, &dirs, home, &.{ ".npm-global", "bin" });
         try appendJoined(a, &dirs, home, &.{ ".bun", "bin" });
         try appendJoined(a, &dirs, home, &.{ ".cargo", "bin" });
@@ -376,21 +378,23 @@ pub fn resolveInDirsAlloc(a: Allocator, name_in: []const u8, dirs: []const []con
     return null;
 }
 
-pub fn resolveRuntimeAlloc(a: Allocator, spec: *const RuntimeSpec, configured: []const u8, dirs: []const []const u8, pathext: ?[]const u8) !?[]u8 {
+pub fn resolveRuntimeAlloc(a: Allocator, data_dir: []const u8, spec: *const RuntimeSpec, configured: []const u8, dirs: []const []const u8, pathext: ?[]const u8) !?[]u8 {
     const cfg = std.mem.trim(u8, configured, " \t\r\n");
     if (cfg.len > 0) return resolveInDirsAlloc(a, cfg, dirs, pathext);
+    if (try @import("native_cli.zig").activePathAlloc(a, data_dir, spec.id)) |path| return path;
     for (spec.candidates) |c| {
         if (try resolveInDirsAlloc(a, c, dirs, pathext)) |p| return p;
     }
     return null;
 }
 
-pub fn findRuntimeExecutableAlloc(a: Allocator, spec: *const RuntimeSpec) !?[]u8 {
+pub fn findRuntimeExecutableAlloc(a: Allocator, data_dir: []const u8, spec: *const RuntimeSpec) !?[]u8 {
     var env = try Env.initProcess(a);
     defer env.deinit();
     const dirs = try searchDirsAlloc(a, &env);
     defer freeDirs(a, dirs);
-    return resolveRuntimeAlloc(a, spec, envOverrideExecutable(&env, spec), dirs, env.get("PATHEXT"));
+    if (env.get("KEPHAL_TEST_RUNTIME_DIR")) |dir| return resolveRuntimeAlloc(a, "", spec, "", &.{dir}, env.get("PATHEXT"));
+    return resolveRuntimeAlloc(a, data_dir, spec, envOverrideExecutable(&env, spec), dirs, env.get("PATHEXT"));
 }
 
 fn prepareChildEnv(a: Allocator, map: *std.process.Environ.Map, dirs: []const []const u8) !void {
@@ -2443,7 +2447,8 @@ fn probeRuntimeAlloc(
     probe_network: bool,
     probe_auth_cli: bool,
 ) !ProbeResult {
-    const path = (try resolveRuntimeAlloc(a, spec, configured, dirs, child_env.get("PATHEXT"))) orelse {
+    const lookup_dir = if (child_env.get("KEPHAL_TEST_RUNTIME_DIR") != null) "" else data_dir;
+    const path = (try resolveRuntimeAlloc(a, lookup_dir, spec, configured, dirs, child_env.get("PATHEXT"))) orelse {
         const cfg = std.mem.trim(u8, configured, " \t\r\n");
         return .{
             .launch_json = launchPreviewAlloc(a, spec, settings, ""),
@@ -2464,7 +2469,7 @@ fn probeRuntimeAlloc(
         if (!isOpenCode2(check.version)) {
             errdefer check.deinit(a);
             check.available = false;
-            check.diagnostic = try a.dupe(u8, "OpenCode 2 required. Install @opencode/cli@2 or select the opencode2 executable.");
+            check.diagnostic = try a.dupe(u8, "OpenCode 2 required. Install the native CLI or select the opencode2 executable.");
             return check;
         }
         verified = check;
@@ -2783,6 +2788,7 @@ pub fn probeAllJsonAlloc(a: Allocator, data_dir: []const u8, previous_json: []co
         defer fixture.deinit();
         fixture.path_only = true;
         try fixture.map.put("PATH", dir);
+        try fixture.map.put("KEPHAL_TEST_RUNTIME_DIR", dir);
         return probeAllWithEnvJsonAlloc(a, &fixture, data_dir, previous_json, settings_json, only, timeout_ms);
     }
     return probeAllWithEnvJsonAlloc(a, &env, data_dir, previous_json, settings_json, only, timeout_ms);

@@ -104,12 +104,13 @@ const Painter = struct {
     fn part(p: Painter, layer: Part, col: Color, pose: Pose) !void {
         const q = p.c.pixels(p.dst);
         const uv = try p.c.icons.motionMask(layer, @max(q[2], q[3]));
-        const px = q[0] + q[2] * pose.x / 24;
-        const py = q[1] + q[3] * pose.y / 24;
+        const px = q[2] * pose.x / 24;
+        const py = q[3] * pose.y / 24;
         const dx = q[2] * pose.dx / 24;
         const dy = q[2] * pose.dy / 24;
-        try p.c.scene.maskQuad(q, uv, col);
-        if (pose.degrees == 0 and pose.sx == 1 and pose.sy == 1 and dx == 0 and dy == 0) return;
+        if (pose.degrees == 0 and pose.sx == 1 and pose.sy == 1 and dx == 0 and dy == 0) return p.c.scene.maskQuad(q, uv, col);
+        // Keep rotation local so moving the row only changes the translation.
+        try p.c.scene.maskQuad(.{ -px, -py, q[2], q[3] }, uv, col);
         const rad = pose.degrees * (std.math.pi / 180.0);
         const cs = @cos(rad);
         const sn = @sin(rad);
@@ -117,7 +118,7 @@ const Painter = struct {
         const xy = -sn * pose.sy;
         const yx = sn * pose.sx;
         const yy = cs * pose.sy;
-        p.c.scene.transformLast(.{ xx, xy, px - xx * px - xy * py + cs * dx - sn * dy }, .{ yx, yy, py - yx * px - yy * py + sn * dx + cs * dy });
+        p.c.scene.transformLast(.{ xx, xy, q[0] + (px + cs * dx - sn * dy) }, .{ yx, yy, q[1] + (py + sn * dx + cs * dy) });
     }
 };
 fn sin(t: f64) f32 {

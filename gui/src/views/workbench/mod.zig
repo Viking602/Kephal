@@ -37,6 +37,7 @@ pub const telemetry = @import("telemetry.zig");
 pub const runtime_monitor = @import("runtime_monitor.zig");
 pub const attachment_names = @import("attachment_names.zig");
 pub const StudioMode = enum { chat, board, dag, hud, models };
+pub const bot = @import("bot.zig");
 pub const Model = struct { runtime: []const u8, model: []const u8, provider: []const u8 = "" };
 pub const SessionTelemetry = telemetry.SessionTelemetry;
 pub const MermaidBitmapLookup = *const fn (?*anyopaque, u64, bool) ?[]const u8;
@@ -109,6 +110,9 @@ const chrome_table = std.enums.directEnumArray(Surface, Chrome, 0, .{
 });
 pub const PasteTarget = enum { composer, queue_edit };
 pub const WorkbenchAction = union(enum) {
+    select_bot: []const u8,
+    bot_panel: bot.Panel,
+    bot_send: struct { id: []const u8, conversation: []const u8, text: []const u8 },
     select_project: []const u8,
     toggle_project_collapsed: struct { project_id: []const u8, collapsed: bool },
     select_thread: struct { project: []const u8, thread: []const u8 },
@@ -296,8 +300,16 @@ pub const WorkbenchState = struct {
     /// Fold finished reasoning and tool steps while a turn runs (prefs AutoFoldSteps).
     auto_fold: bool = true,
     stream_config: ui.stream_text.Config = .{},
+    title_jobs: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    new_title: struct { key: u64 = 0, at: f64 = -10 } = .{},
     language: app.i18n.Language = .en,
     mode: StudioMode = .chat,
+    bot_active: bool = false,
+    bots: bot.View = .{},
+    bot_details: ?bool = null,
+    bot_details_visible: bool = false,
+    bot_library: bool = false,
+    bot_list: core.virtual_list.VirtualList,
     last_runtime: []const u8 = "",
     last_model: []const u8 = "",
     last_provider: []const u8 = "",
@@ -394,6 +406,8 @@ pub const WorkbenchState = struct {
         errdefer subagent_drawer.deinit(a);
         var tabs = core.virtual_list.VirtualList.init(a);
         tabs.setEstimatedHeight(46);
+        var bot_list = core.virtual_list.VirtualList.init(a);
+        bot_list.setEstimatedHeight(54);
         return .{
             .allocator = a,
             .quota_list = .init(a),
@@ -403,6 +417,7 @@ pub const WorkbenchState = struct {
             .compose = try composer.State.init(a),
             .chrome = chrome,
             .cli_tab_list = tabs,
+            .bot_list = bot_list,
             .cli_launch_list = .init(a),
             .cli_prompt = prompt,
         };
@@ -414,8 +429,10 @@ pub const WorkbenchState = struct {
     pub fn deinit(s: *WorkbenchState) void {
         s.detach();
         s.monitor.deinit(s.allocator);
+        s.title_jobs.deinit(s.allocator);
         s.telemetry_cache.tier.deinit(s.allocator);
         s.cli_prompt.deinit();
+        s.bot_list.deinit();
         s.cli_launch_list.deinit();
         s.cli_tab_list.deinit();
         s.quota_list.deinit();
@@ -447,6 +464,7 @@ pub const Frame = struct {
     measured_telemetry: ?SessionTelemetry = null,
     actions: std.ArrayList(WorkbenchAction) = .empty,
     context_link: []const u8 = "",
+    bot_activity: []const bot.Activity = &.{},
     snap: p.Snapshot,
     thread: p.Thread = .{},
     quota_providers: []const p.ProviderQuotaInfo = &.{},
@@ -512,36 +530,90 @@ pub fn isDefaultThreadTitle(raw: []const u8) bool {
     return t.len == 0 or same(t, "New thread") or same(t, "新会话") or same(t, "New session");
 }
 
-/// Animate an AI-generated title update with a crisp Rise by phrase without
-/// replaying on cold load, thread switch, or reduced motion.
-pub fn applyGeneratedTitleRise(f: *Frame, mem_key: u64, raw_title: []const u8, first_item: usize, first_clip: usize) !void {
+/// A new thread can already have a title in the first snapshot. Only a local
+/// creation or a change to an existing label should animate, never a cold load.
+pub fn applyGeneratedTitleRise(f: *Frame, scope: u64, thread: p.Thread, first_item: usize) !void {
     const c = f.c;
-    const mem = try c.memory(mem_key);
-    const title_hash: usize = @truncate(std.hash.Wyhash.hash(0x7171e, raw_title));
-    const non_zero: usize = if (title_hash == 0) 1 else title_hash;
-    const is_default = isDefaultThreadTitle(raw_title);
-    if (mem.first == 0) {
-        mem.first = non_zero;
-        mem.flag = is_default;
-        mem.stamp = -10.0;
+    const items = c.scene.items.items[first_item..];
+    if (thread.ID.len == 0 or items.len == 0) return;
+    const key = keyId(id("title.job"), thread.ID);
+    const mem = try c.memory(keyId(scope, thread.ID));
+    const hash: usize = @max(1, @as(usize, @truncate(keyId(scope, thread.Title))));
+    const dur = f.s.stream_config.transitionSec() + 0.14;
+    if (mem.first != hash) {
+        const created = f.s.new_title;
+        const fresh = created.key == key and c.now - created.at < dur;
+        const changed = mem.first != 0 and (mem.flag or f.store.connected);
+        mem.first = hash;
+        mem.flag = isDefaultThreadTitle(thread.Title);
+        mem.stamp = if (!mem.flag and (changed or fresh)) c.now else -10;
+    }
+    if (c.paused() or c.instant_transition) {
+        mem.stamp = -10;
         return;
     }
-    if (mem.first != non_zero) {
-        if (!is_default and (mem.flag or f.store.connected) and !c.scheduler.reduce_motion and !c.paused() and !c.instant_transition) {
-            mem.stamp = c.now;
-        } else {
-            mem.stamp = -10.0;
-        }
-        mem.first = non_zero;
-        mem.flag = is_default;
-    }
-    const dur = f.s.stream_config.transitionSec();
     const age = c.now - mem.stamp;
-    if (mem.stamp >= 0 and age >= 0 and age < dur and !c.scheduler.reduce_motion and !c.paused() and !c.instant_transition) {
-        const p_val: f32 = @floatCast(std.math.clamp(age / dur, 0.0, 1.0));
-        ui.stream_text.applyRiseToRange(c, first_item, first_clip, p_val);
-        c.animateAmbient();
+    if (age >= 0 and age < dur) {
+        ui.stream_text.applyRiseToRange(c, first_item, @floatCast(age / dur));
+        c.requestFrameRate(.init(30, 60, 60));
+        return;
     }
+    if (!f.store.connected) return;
+    var jobs = f.s.title_jobs.valueIterator();
+    while (jobs.next()) |job| {
+        if (job.* != key) continue;
+        const center = live_shimmer.shimmerCenter(live_shimmer.shimmerPhaseAt(c.workbench_time));
+        for (items, 0..) |*item, i| {
+            item.i.color[3] *= live_shimmer.shimmerAlpha((num(i) + 0.5) / num(items.len), center, 0.8);
+        }
+        c.animateSubtle();
+        break;
+    }
+}
+
+test "generated titles shimmer only for their request, rise in order and park after settling" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    var state = try WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    var store = try Store.init(t.allocator, "title-test");
+    defer store.deinit();
+    store.connected = true;
+    var f = Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    const view = struct {
+        fn paint(frame: *Frame, now: f64, tid: []const u8, title: []const u8) !void {
+            const ctx = frame.c;
+            try ctx.beginFrame(340, 60, 1, now);
+            try ctx.label(rect(4, 0, 320, 40), title, 13, ctx.palette.text, false);
+            try applyGeneratedTitleRise(frame, id("header.title.rise"), .{ .ID = tid, .Title = title }, 0);
+            _ = try ctx.finishFrame(false);
+        }
+    };
+    try view.paint(&f, 1, "old", "Existing");
+    try t.expectEqual(0, c.animationRate());
+    const key = keyId(id("title.job"), "new");
+    try state.title_jobs.put(t.allocator, 7, key);
+    state.new_title = .{ .key = key, .at = 2 };
+    try view.paint(&f, 2, "new", "First message");
+    try t.expect(c.animationRate() > 0);
+    try view.paint(&f, 2.6, "new", "First message");
+    try t.expect(c.animationRate() > 0 and c.animationRate() <= 30);
+    try view.paint(&f, 2.7, "other", "Other");
+    try t.expectEqual(0, c.animationRate());
+    try view.paint(&f, 3, "new", "First message");
+    try t.expect(state.title_jobs.remove(7));
+    try view.paint(&f, 4, "new", "切换主分支");
+    try view.paint(&f, 4.18, "new", "切换主分支");
+    const glyphs = c.scene.items.items;
+    try t.expect(glyphs.len >= 2);
+    try t.expect(glyphs[0].i.color[3] > glyphs[glyphs.len - 1].i.color[3]);
+    try t.expect(c.animationRate() > 0);
+    try view.paint(&f, 4.8, "new", "切换主分支");
+    try t.expectEqual(0, c.animationRate());
+    c.scheduler.reduce_motion = true;
+    try view.paint(&f, 5, "new", "Another title");
+    try t.expectEqual(0, c.animationRate());
 }
 
 pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
@@ -606,6 +678,7 @@ pub fn latestThreadRun(runs: []const p.Run, thread_id: []const u8) ?p.Run {
 }
 
 fn header(f: *Frame, r: R) !void {
+    if (f.s.bot_active) return bot.header(f, r);
     const c = f.c;
     const s = f.s;
     const p_pal = c.palette;
@@ -700,11 +773,8 @@ fn header(f: *Frame, r: R) !void {
     const show_menu = f.thread.ID.len != 0 and available >= 26;
     const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
     const title_first_item = c.scene.items.items.len;
-    const title_first_clip = c.scene.clips.items.len;
     try c.labelWeight(rect(title_x, r.y, title_w, r.h), name, 13, weight(620), c.palette.text, false);
-    if (f.thread.ID.len != 0) {
-        try applyGeneratedTitleRise(f, keyId(id("header.title.rise"), f.thread.ID), f.thread.Title, title_first_item, title_first_clip);
-    }
+    try applyGeneratedTitleRise(f, id("header.title.rise"), f.thread, title_first_item);
     if (show_menu) {
         const button = rect(title_x + title_w + 2, r.y + (r.h - 24) / 2, 24, 24);
         const hit = try w.iconButton(c, id("header.session.actions"), button, .ellipsis, .{ .active = s.session_menu_open });
@@ -779,7 +849,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     c.user_data = &f;
     defer c.user_data = caller;
     try sidebar.prepare(&f);
-    try s.compose.bind(&f);
+    if (!s.bot_active) try s.compose.bind(&f);
     if (c.layout.focus_trap == null) for (c.events.items) |event| {
         if (event.input == .key and event.input.key.mods.primary() and @backingInt(event.input.key.code) == 'K') try f.emit(.open_command_palette);
     };
@@ -787,6 +857,13 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     const y = try titlebar.paint(&f, viewport);
     const body = rect(viewport.x + 10, y + 10, @max(0, viewport.w - 20), @max(0, viewport.bottom() - y - 20));
     const width = try sidebar.paint(&f, body);
+    // Keep the original project store for the sidebar and workspace. Only
+    // the shared conversation surface sees the selected Bot's transcript.
+    var conversation: Store = undefined;
+    if (s.bot_active) {
+        try bot.bind(&f, &conversation);
+        try s.compose.bind(&f);
+    }
     const side_space = if (width > 0) width + 10 else 0;
     var stage = rect(body.x + side_space, body.y, @max(0, body.w - side_space), body.h);
 
@@ -798,14 +875,16 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         if (s.workspace_open) try f.emit(.toggle_workspace_pane);
     }
     if (!s.workspace_open) ws_chrome.flag = false;
-    const ws_expanded = s.workspace_open and ws_chrome.flag;
+    s.bot_details_visible = s.bot_active and (s.bot_details orelse (stage.w >= min_split_width));
+    const ws_open = if (s.bot_active) s.bot_details_visible else s.workspace_open;
+    const ws_expanded = !s.bot_active and s.workspace_open and ws_chrome.flag;
 
     // Right Workspace Island Reveal: 280ms .workspaceOpen open / 175ms .softEase close.
     const ws_p = try c.tween(
-        id("ws.reveal"),
-        if (s.workspace_open) 1.0 else 0.0,
-        if (s.workspace_open) 0.280 else 0.175,
-        if (s.workspace_open) .workspaceOpen else .softEase,
+        if (s.bot_active) id("bot.reveal") else id("ws.reveal"),
+        if (ws_open) 1.0 else 0.0,
+        if (ws_open) 0.280 else 0.175,
+        if (ws_open) .workspaceOpen else .softEase,
     );
     const ws_exp = try c.tween(
         id("ws.expand"),
@@ -818,8 +897,8 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     s.workspace_rect = .{};
     s.workspace_overlay = false;
     if (ws_p > 0.005) {
-        const fraction = std.math.clamp(s.workspace_fraction, 0.18, 0.8);
-        if (s.workspace_bottom and stage.h > 160) {
+        const fraction = if (s.bot_active) std.math.clamp(stage.w * 0.27, 280, 348) / @max(stage.w - 10, 1) else std.math.clamp(s.workspace_fraction, 0.18, 0.8);
+        if (!s.bot_active and s.workspace_bottom and stage.h > 160) {
             const base_h = (stage.h - 10) * fraction;
             const full_h = base_h + (stage.h - base_h) * ws_exp;
             const cur_h = full_h * ws_p;
@@ -855,6 +934,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
 
     // Track (mode, surface sessions) transitions for 200ms .softEase directional 14px slide.
     const stage_tid = id("stage.trans");
+    var stage_started = false;
     if (!s.stage_inited) {
         s.stage_inited = true;
         s.prev_stage_mode = s.mode;
@@ -872,10 +952,12 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             tm.tween = core.motion.Tween.init(1, 1, 0, .softEase);
         } else {
             tm.tween = core.motion.Tween.init(0, 1, 0.200, .softEase);
+            stage_started = true;
             c.animate();
         }
     }
-    const stage_p = try c.tween(stage_tid, 1.0, 0.200, .softEase);
+    // The first frame's dt belongs to the previous surface.
+    const stage_p: f32 = if (stage_started) 0 else try c.tween(stage_tid, 1.0, 0.200, .softEase);
 
     const stage_visible = stage.w >= 4 and stage.h >= 4;
     if (stage_visible) try ui.glass.paintIslandGlass(c, stage, 14, .stage);
@@ -890,7 +972,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         const stage_first_clip = c.scene.clips.items.len;
         var pane = stage;
         if (s.mode != .chat or (!s.surface.usesSessions() and f.thread.ID.len > 0)) {
-            const h = @min(pane.h, 40);
+            const h = @min(pane.h, if (s.bot_active) @as(f32, 56) else 40);
             try header(&f, rect(pane.x, pane.y, pane.w, h));
             pane.y += h;
             pane.h -= h;
@@ -957,8 +1039,10 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
             try composer.paint(&f, dock);
             if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
-            try chat_annotations.paintSelectionPill(&f);
-            try chat_annotations.paintContextMenu(&f);
+            if (!s.bot_active) {
+                try chat_annotations.paintSelectionPill(&f);
+                try chat_annotations.paintContextMenu(&f);
+            }
         } else {
             s.compose.resetTransition();
         }
@@ -969,6 +1053,14 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             const op = std.math.clamp(0.35 + 0.65 * stage_p, 0.35, 1.0);
             c.scene.applyPoseAndOpacity(stage_first_item, stage_first_clip, tx, ty, 1, 1, 0, 0, op);
         }
+    }
+    if (s.bot_active and !s.workspace_rect.isEmpty()) {
+        if (s.workspace_overlay and try paintDrawer(c, id("bot.scrim"), s.stage_rect, s.workspace_rect))
+            s.bot_details = false;
+        if (s.workspace_rect.w >= 210) try bot.details(&f, s.workspace_rect);
+        // The right island belongs to the selected Bot during this frame.
+        s.workspace_rect = .{};
+        s.workspace_overlay = false;
     }
     if (s.stats_rect.isEmpty()) s.stats_pop_open = false else try telemetry.sessionPopover(&f);
     try quota_popover.paint(&f);

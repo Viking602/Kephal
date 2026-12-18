@@ -1,0 +1,98 @@
+{
+  "bot_id": "bot_review",
+  "bots": [
+    {
+      "id": "bot_review",
+      "name": "Release review",
+      "avatar": "rocket",
+      "project_id": "project_a",
+      "invalidated": false,
+      "conversation_id": "history_review",
+      "preview": "Update the label in the project file.",
+      "running": true,
+      "model": { "source": "provider", "provider_id": "magpie", "model_id": "team/reviewer" },
+      "effort": "medium",
+      "instructions": "Summarize test failures and link to the affected threads.",
+      "version": 1
+    },
+    {
+      "id": "bot_global",
+      "name": "Project coordinator",
+      "project_id": "",
+      "invalidated": false,
+      "conversation_id": "history_global",
+      "model": { "source": "provider", "provider_id": "gateway", "model_id": "team/reviewer" },
+      "effort": "",
+      "instructions": "Compare the status of selected projects.",
+      "version": 2
+    }
+  ],
+  "models": [
+    {
+      "ref": { "source": "provider", "provider_id": "magpie", "model_id": "team/reviewer" },
+      "label": "Reviewer",
+      "provider_name": "Magpie",
+      "efforts": ["low", "medium", "high"],
+      "tool_calling": true,
+      "reasoning": true,
+      "input_images": false,
+      "context_window": 131072,
+      "unavailable": ""
+    },
+    {
+      "ref": { "source": "provider", "provider_id": "gateway", "model_id": "team/reviewer" },
+      "label": "Reviewer",
+      "provider_name": "Team gateway",
+      "efforts": null,
+      "tool_calling": null,
+      "reasoning": false,
+      "input_images": true,
+      "context_window": 0,
+      "unavailable": ""
+    }
+  ],
+  "routines": [
+    {
+      "id": "routine_1", "version": 1, "name": "Release check",
+      "prompt": "Ask Pi to check the release tests.", "kind": "daily", "time": "02:05",
+      "state": "active", "next_at": 1797645900, "next_local": "2026-12-19 02:05:00",
+      "last_local": "2026-12-18 02:05:00", "last_status": "completed",
+      "last_result": "Pi reported that the release tests passed."
+    }
+  ],
+  "messages": [
+    { "id": "msg_1", "turn_id": "msg_1", "created_at": "2026-12-18T02:05:00Z", "role": "user", "content": "Ask Pi to check the release tests.", "routine_id": "routine_1", "routine_name": "Release check", "scheduled_for": 1797559500 },
+    { "id": "msg_1/0", "turn_id": "msg_1", "role": "tool", "tool": "dispatch", "content": "pi", "status": "completed" },
+    { "id": "msg_2", "turn_id": "msg_1", "role": "assistant", "content": "Pi reported that the release tests passed." },
+    { "id": "msg_3", "turn_id": "msg_3", "created_at": "2026-12-18T02:45:00Z", "role": "user", "content": "Update the label in the project file." },
+    { "id": "msg_3/0", "turn_id": "msg_3", "role": "tool", "tool": "edit_file", "content": "label.txt", "status": "running" }
+  ],
+  "has_older": true,
+  "threads": [
+    {
+      "id": "thread_1",
+      "project_id": "project_a",
+      "title": "Release tests",
+      "agent": "pi",
+      "state": "idle",
+      "archived": false,
+      "managed": false
+    }
+  ],
+  "dispatches": [
+    {
+      "project_id": "project_a",
+      "thread_id": "thread_1",
+      "run_id": "run_1",
+      "agent": "pi",
+      "task": "Check the release tests.",
+      "state": "completed",
+      "result": "Release tests passed."
+    }
+  ],
+  "busy": true,
+  "active_message": "msg_3",
+  "queued": 0,
+  "approval": { "id": "edit_1", "project": "Project A", "path": "label.txt", "old_text": "preview", "new_text": "ready" },
+  "test_result": ""
+}

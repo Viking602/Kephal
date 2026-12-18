@@ -106,6 +106,7 @@ pub const Prefs = struct {
     WallpaperFit: []const u8 = "",
     CustomWallpapers: ?[]const []const u8 = null,
     FavoriteModels: ?p.Map(bool) = null,
+    FavoriteBotModels: ?[]const p.BotModelRef = null,
     PinnedAgents: ?[]const []const u8 = null,
     HiddenAgents: ?[]const []const u8 = null,
     AgentOrder: ?[]const []const u8 = null,

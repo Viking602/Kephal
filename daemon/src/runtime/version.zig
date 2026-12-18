@@ -219,35 +219,29 @@ fn fetchLatestVersionAlloc(
     timeout_ms: u32,
 ) ?[]u8 {
     if (std.mem.eql(u8, runtime_id, "codex")) {
-        if (fetchJsonTagVersionAlloc(a, "https://releases.openai.com/codex/channels/latest", timeout_ms)) |v| return v;
+        if (fetchJsonTagVersionAlloc(a, codex_channel, timeout_ms)) |v| return v;
         if (fetchJsonTagVersionAlloc(a, "https://api.github.com/repos/openai/codex/releases/latest", timeout_ms)) |v| return v;
         return readLocalCodexLatestVersionAlloc(a, home_dir, codex_home);
     }
     if (std.mem.eql(u8, runtime_id, "claude")) {
-        const body = fetchShortTextAlloc(a, "https://downloads.claude.ai/claude-code-releases/latest", timeout_ms) orelse return null;
+        const body = fetchShortTextAlloc(a, claude_releases ++ "/latest", timeout_ms) orelse return null;
         defer a.free(body);
         const sv = extractSemver(body);
         return if (sv.len > 0) a.dupe(u8, sv) catch null else null;
     }
     if (std.mem.eql(u8, runtime_id, "agy")) {
-        const plat = agyManifestPlatform() orelse return null;
-        const url = std.fmt.allocPrint(a, "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{s}.json", .{plat}) catch return null;
-        defer a.free(url);
-        const body = fetchShortTextAlloc(a, url, timeout_ms) orelse return null;
+        const body = fetchShortTextAlloc(a, agyManifestUrl() orelse return null, timeout_ms) orelse return null;
         defer a.free(body);
         return parseTagOrVersionAlloc(a, body);
     }
     if (std.mem.eql(u8, runtime_id, "pi")) {
-        if (fetchJsonTagVersionAlloc(a, "https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest", timeout_ms)) |v| return v;
-        return fetchJsonTagVersionAlloc(a, "https://api.github.com/repos/earendil-works/pi/releases/latest", timeout_ms);
+        return fetchJsonTagVersionAlloc(a, pi_release, timeout_ms);
     }
     if (std.mem.eql(u8, runtime_id, "dim")) {
-        if (fetchJsonTagVersionAlloc(a, "https://registry.npmjs.org/dimcode-alpha/alpha", timeout_ms)) |v| return v;
-        return fetchGitHubReleaseArrayVersionAlloc(a, "https://api.github.com/repos/arcships/dim/releases?per_page=5", timeout_ms);
+        return fetchGitHubReleaseArrayVersionAlloc(a, dim_releases, timeout_ms);
     }
     if (std.mem.eql(u8, runtime_id, "opencode")) {
-        if (fetchOpenCode2JsonVersionAlloc(a, "https://opencode.ai/update/api/latest/cli/npm", timeout_ms)) |v| return v;
-        if (fetchOpenCode2JsonVersionAlloc(a, "https://registry.npmjs.org/@opencode/cli/latest", timeout_ms)) |v| return v;
+        if (fetchOpenCode2JsonVersionAlloc(a, opencode_release, timeout_ms)) |v| return v;
         if (fetchShortTextAlloc(a, "https://api.github.com/repos/anomalyco/opencode/releases?per_page=20", timeout_ms)) |body| {
             defer a.free(body);
             return parseOpenCode2GitHubReleasesAlloc(a, body);
@@ -257,7 +251,13 @@ fn fetchLatestVersionAlloc(
     return null;
 }
 
-fn agyManifestPlatform() ?[]const u8 {
+pub const codex_channel = "https://releases.openai.com/codex/channels/latest";
+pub const claude_releases = "https://downloads.claude.ai/claude-code-releases";
+pub const pi_release = "https://api.github.com/repos/earendil-works/pi/releases/latest";
+pub const dim_releases = "https://api.github.com/repos/arcships/dim/releases?per_page=5";
+pub const opencode_release = "https://opencode.ai/update/api/latest/cli/opencode";
+
+pub fn agyManifestUrl() ?[]const u8 {
     const os_name = switch (builtin.os.tag) {
         .windows => "windows",
         .macos => "darwin",
@@ -269,7 +269,7 @@ fn agyManifestPlatform() ?[]const u8 {
         .aarch64 => "arm64",
         else => return null,
     };
-    return os_name ++ "_" ++ arch_name;
+    return "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/" ++ os_name ++ "_" ++ arch_name ++ ".json";
 }
 
 fn fetchShortTextAlloc(a: Allocator, url: []const u8, timeout_ms: u32) ?[]u8 {

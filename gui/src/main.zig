@@ -107,6 +107,7 @@ const Host = struct {
             return;
         }
         if (d.quit or h.window.isMinimized() or !h.window.drawable()) return;
+        if (builtin.os.tag == .macos and d.c.renderer.?.waitingForGpu()) return;
         // During display hot-unplug / screen switch / backing-scale transition,
         // defer GPU rendering to the main loop so surface invalidation cleanly
         // rebuilds the swapchain after AppKit finishes display reconfiguration.
@@ -346,6 +347,12 @@ const Host = struct {
         }
         loop.input = h.input_serial;
         loop.was_visible = true;
+        // Keep pumping AppKit and IPC without consuming input in a frame that cannot draw.
+        if (builtin.os.tag == .macos and d.c.renderer.?.waitingForGpu()) {
+            h.window.scheduleWakeAfterMs(100);
+            loop.was_idle = true;
+            return .idle;
+        }
         // Waking from 0-FPS idle on user input, timer wake, visibility restore, or incoming
         // daemon/terminal data should process & paint on this turn instead of sleeping a full
         // vsync period first. Likewise, if the previous frame was a no-op (.unchanged, e.g. a
@@ -360,6 +367,7 @@ const Host = struct {
             }
             const serial = d.c.serial;
             const had_overlay = d.overlay();
+            const was_cli = d.work.surface.usesSessions();
             h.needs_unfocused_paint = false;
             h.last_insets_left = h.window.titlebarInsets().left;
             const mode = h.frame() catch |err| {
@@ -393,11 +401,10 @@ const Host = struct {
                 loop.was_idle = false;
                 loop.idle_trimmed = false;
             }
-            if (!had_overlay and d.overlay() and d.c.requested) {
-                // An action emitted during this frame (e.g. clicking the Settings button)
-                // just opened a modal/overlay. Present its first frame immediately instead
-                // of sleeping a full vsync period before starting the modal transition.
+            // Actions run after paint. Start the new surface or overlay before sleeping again.
+            if (d.c.requested and (was_cli != d.work.surface.usesSessions() or (!had_overlay and d.overlay()))) {
                 h.immediate_followup = true;
+                loop.allow_followup = true;
             }
             // Keep GPU work on demand so event handling can resume after the
             // first present. The exit path saves all pipelines used this session.

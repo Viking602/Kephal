@@ -684,7 +684,16 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 @property (nonatomic, strong) NSMutableString *markedText;
 @property (nonatomic, assign) NSRange markedSelectedRange;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
+@property (nonatomic, strong) NSSet<NSNumber *> *agentScreens;
+@property (nonatomic, strong) NSArray *agentWindowIDs;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSView *> *agentPreviews;
+@property (nonatomic) uint64_t nextAgentWindowCheck;
+@property (nonatomic) NSRect previewArea, previewDock;
+@property (nonatomic) BOOL previewZH;
+@property (nonatomic) int8_t previewDark;
 @end
+
+#import "macos_preview.m"
 
 @implementation KephalMetalLayer {
     uint64_t _acquisition;
@@ -1264,6 +1273,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 
 - (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
     [self windowDidChangeScreen:notification];
+    if (self.owner && !self.owner->closed) reconcileAgentScreens(self.owner->view);
 }
 
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
@@ -1740,6 +1750,7 @@ void kephal_macos_window_close(KephalMacWindow *w) {
     if (!w) return;
     @autoreleasepool {
         w->closed = true;
+        kephal_macos_sync_agent_previews(w, NULL, 0, NULL, 0, false);
         invalidateDisplayLink(w);
         if (g_notify_window == w) g_notify_window = NULL;
         if (w->wake_timer) {

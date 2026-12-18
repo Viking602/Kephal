@@ -302,7 +302,9 @@ pub fn paintPhaseKeyed(f: *b.Frame, orb_key: u64, r: b.R, runtime: []const u8, p
     }
 
     if (animate_now and prev_was_live and c.dt > 0 and c.dt < 0.25) {
-        mem.scalar += @floatCast(c.dt * effortSpeed(f.thread.Effort));
+        const tick = b.live_shimmer.indicatorTime;
+        const elapsed = tick(f, c.workbench_time) - tick(f, c.workbench_time - c.dt);
+        mem.scalar += @floatCast(elapsed * effortSpeed(f.thread.Effort));
     }
     const icon_time: f64 = mem.scalar;
 

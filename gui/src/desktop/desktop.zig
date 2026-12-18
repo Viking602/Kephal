@@ -5,6 +5,7 @@ pub const wb = @import("workbench");
 pub const settings = @import("settings");
 pub const workspace = @import("workspace");
 pub const studio = @import("studio");
+const bots = @import("bot.zig");
 const rich = @import("rich");
 const data = @import("data.zig");
 const actions = @import("actions.zig");
@@ -76,6 +77,7 @@ pub const Desktop = struct {
     modal: settings.SettingsState,
     pane: workspace.WorkspaceState,
     studio: studio.StudioState,
+    bots: bots.Controller,
     c: *w.UiContext,
     window: ?*Window = null,
     catalog: data.Models = .{},
@@ -141,6 +143,8 @@ pub const Desktop = struct {
     /// Highest `layout_rev` that a layout request was sent for.
     terminal_layout_asked: i64 = -1,
     request_id: u64 = 0,
+    preview_epoch: u64 = 0,
+    preview_ticket: u64 = 0,
     // Incremented when changing workspace context, used to reject old replies.
     scope_start: u64 = 0,
     citation: ?struct { ticket: u64, first: usize, last: usize } = null,
@@ -190,6 +194,8 @@ pub const Desktop = struct {
         if ((work.surface.usesSessions() or work.drawer_open) and pane.tab == .terminal) pane.tab = .files;
         var st = try studio.StudioState.init(a);
         errdefer st.deinit();
+        var bot_controller = try bots.Controller.init(a);
+        errdefer bot_controller.deinit();
         var nonce: [16]u8 = undefined;
         try io.randomSecure(&nonce);
         const c_ctx = try w.UiContext.init(a, renderer);
@@ -208,6 +214,7 @@ pub const Desktop = struct {
             .work = work,
             .pane = pane,
             .studio = st,
+            .bots = bot_controller,
             .c = c_ctx,
             .system_dark = appearance.dark,
             .system_reduce_motion = appearance.reduce_motion,
@@ -314,6 +321,7 @@ pub const Desktop = struct {
         }
         data.stopTerminal(d);
         d.studio.deinit();
+        d.bots.deinit();
         d.pane.deinit();
         if (d.c.renderer) |renderer| d.work.deinitImages(renderer);
         d.work.deinit();
@@ -367,6 +375,8 @@ pub const Desktop = struct {
         d.pane.browser.remember_media = rememberMedia;
         d.studio.action_context = d;
         d.studio.on_action = studioSink;
+        d.bots.view.action_context = d;
+        d.bots.view.on_action = bots.sink;
         d.studio.dag.launch_flow = launchDagFlow;
         d.studio.dag.plugin_command = dagPluginCommand;
         d.studio.dag.save_plugin = saveDagPlugin;
@@ -556,6 +566,7 @@ pub const Desktop = struct {
                     d.modal.palette.open = false;
                     d.modal.picker.open = false;
                     d.modal.open = false;
+                    bots.leave(d);
                     d.work.mode = .chat;
                     d.work.surface = .desktop;
                     d.select(t.ProjectID, t.ID) catch {};
@@ -645,6 +656,9 @@ pub const Desktop = struct {
     }
     pub fn drain(d: *Desktop) !void {
         d.awakened = false;
+        if (d.work.images) |*cache| {
+            if (cache.takeRedraw()) d.c.requestFrame();
+        }
         if (d.starter != null and d.start_done.load(.acquire)) {
             d.starter.?.join();
             d.starter = null;
@@ -708,6 +722,20 @@ pub const Desktop = struct {
             d.c.requestFrame();
         }
         if (wb.same(method, "providers.quotas")) data.quotaSubmitted(d);
+    }
+    pub fn generateTitle(d: *Desktop, thread_id: Str, first: ?struct { prompt: Str, title: Str }) !void {
+        const jobs = &d.work.title_jobs;
+        try jobs.ensureUnusedCapacity(d.a, 1);
+        const ticket = try d.submit("thread.generate_title", .{
+            .ThreadID = thread_id,
+            .Prompt = if (first) |msg| msg.prompt else "",
+            .ExpectedTitle = if (first) |msg| msg.title else "",
+            .Force = first == null,
+        });
+        const key = wb.keyId(wb.id("title.job"), thread_id);
+        jobs.putAssumeCapacity(ticket, key);
+        if (first != null) d.work.new_title = .{ .key = key, .at = d.c.now };
+        d.c.requestFrame();
     }
     pub fn submit(d: *Desktop, method: Str, value: anytype) !u64 {
         const q = d.worker orelse return error.DaemonOffline;
@@ -904,6 +932,7 @@ pub const Desktop = struct {
             error.FileOutsideWorkspace => d.work.tr("File is outside the current workspace", "该文件不在当前工作区内"),
             error.InvalidFilePath => d.work.tr("Invalid file path", "无效的文件路径"),
             error.FileNotFound => d.work.tr("File not found", "文件不存在"),
+            error.AccessDenied, error.PermissionDenied => d.work.tr("Permission denied to read this file", "没有权限读取该文件"),
             error.NoActiveProject => d.work.tr("No active project", "当前未选择项目"),
             error.OpenLinkFailed => d.work.tr("Failed to open link or file", "无法打开该链接或文件"),
             error.UnsupportedLink => d.work.tr("Unsupported link", "不支持的链接类型"),
@@ -941,6 +970,7 @@ pub const Desktop = struct {
         d.c.requestFrame();
     }
     pub fn select(d: *Desktop, project: Str, thread: Str) !void {
+        bots.leave(d);
         if (wb.same(d.store.active_project, project) and wb.same(d.store.active_thread, thread)) return;
         const same_workspace = d.store.sharesWorkspace(project, thread);
         const prefs = &d.prefs.value;
@@ -1042,7 +1072,7 @@ pub const Desktop = struct {
         d.last_app_icon_key = key;
     }
     pub fn overlay(d: *Desktop) bool {
-        return d.work.lightbox.open or d.modal.open or d.modal.palette.open or d.modal.picker.open;
+        return d.work.lightbox.open or d.modal.open or d.modal.palette.open or d.modal.picker.open or d.bots.view.open;
     }
     fn loadOsFontsWorker(d: *Desktop) void {
         d.os_fonts_pending = platform.enumerateFontFamilies(d.a) catch &.{};
@@ -1181,6 +1211,7 @@ pub const Desktop = struct {
     /// renders with near-zero CPU stall.
     pub fn warmupSettingsUi(d: *Desktop) void {
         d.startOsFontsPrefetch();
+        wb.cli_stage.warmLaunchpad(d.c);
         const scale = if (d.dpi_scale > 0) d.dpi_scale else 2.0;
         const lang = d.modal.language();
         for (std.enums.values(settings.SettingsTab)) |tab| {
@@ -1212,6 +1243,7 @@ pub const Desktop = struct {
     pub fn switchMode(d: *Desktop, mode: wb.StudioMode) !void {
         if (mode == .models) return d.settingsTab(.model_providers);
         const mode_changed = d.work.mode != mode;
+        bots.leave(d);
         d.work.mode = mode;
         d.studio.deactivate();
         d.c.requestFrame();
@@ -1312,6 +1344,11 @@ pub const Desktop = struct {
         d.changed();
     }
     pub fn togglePane(d: *Desktop) !void {
+        if (d.work.bot_active) {
+            d.work.bot_details = !d.work.bot_details_visible;
+            d.c.requestFrame();
+            return;
+        }
         d.work.workspace_open = !d.work.workspace_open;
         d.prefs.value.ShowWorkspace = d.work.workspace_open;
         d.changed();
@@ -1327,6 +1364,7 @@ pub const Desktop = struct {
                 d.modal.confirm_restart = false;
             } else return false;
         } else if (key.primary() and !key.alt and !d.work.lightbox.open) {
+            if (d.bots.view.open and !d.modal.open) return false;
             if (key.repeated) return false;
             // Terminal mode gives a plain Ctrl chord to the shell. App chords need Shift (Cmd on macOS).
             const pty_keys = d.work.surface.chrome().plain_ctrl_to_pty;
@@ -1374,6 +1412,7 @@ pub const Desktop = struct {
             },
             .key_down => |k| if (try d.shortcut(k)) return,
             .file_drop => |paths| {
+                if (d.work.bot_active or d.bots.view.open) return;
                 try actions.attachFilePaths(d, paths, d.work.timeline.queue_edit.isActive());
                 c.requestFrame();
                 return;
@@ -1688,20 +1727,28 @@ pub const Desktop = struct {
         d.pane.paint_subagents = paintSubagentsInWorkspace;
         d.subagent_pane_jobs = &.{};
         c.wallpaper_visible = d.work.wallpaper_visible;
+        d.work.bots = d.bots.chatView();
+        d.work.bots.data_dir = d.config.dir;
+        defer d.work.bots = .{};
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
         if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
         if (d.work.mode == .chat and !d.stageTerminal() and !d.overlay()) {
             const list = &d.work.timeline.list;
-            const reading_history = d.store.has_older and !list.following_bottom;
+            const more = if (d.work.bot_active) d.bots.has_older else d.store.has_older;
+            const loading = if (d.work.bot_active) d.bots.pending == .paging else d.store.loading_older;
+            const reading_history = more and !list.following_bottom;
             const at_top = reading_history and list.scroll_y < 1;
             // Fetch during the last viewport of upward input. A stationary
             // reader must not trigger a cascade of pages after a prepend.
             const near_top = reading_history and @min(list.scroll_y, list.target_y) <= list.viewport_h;
-            if (near_top and d.worker != null and !d.store.loading_older) {
+            if (near_top and d.worker != null and !loading) {
                 const scroll_up = for (c.events.items) |ev| {
                     if (ev.target == wb.id("chat.list") and ev.input == .scroll and ev.input.scroll.dy < 0) break true;
                 } else false;
-                if ((at_top and !d.history_at_top) or scroll_up) d.loadOlderHistory() catch |err| d.notice(@errorName(err));
+                if ((at_top and !d.history_at_top) or scroll_up) {
+                    const request = if (d.work.bot_active) bots.loadOlder(d) else d.loadOlderHistory();
+                    request catch |err| d.notice(@errorName(err));
+                }
             }
             d.history_at_top = at_top;
         }
@@ -1721,6 +1768,7 @@ pub const Desktop = struct {
             if (!d.work.workspace_overlay) try d.splitter();
         }
         const workspace_navigation = old_tab != d.pane.tab;
+        try bots.paintDialog(d);
         const modal_jobs = try settings.paintSettingsModal(c, c.viewport, &d.modal);
         const palette_jobs = try settings.paintCommandPalette(c, c.viewport, &d.modal);
         const picker_jobs = try settings.paintProjectPicker(c, c.viewport, &d.modal);
@@ -1796,6 +1844,13 @@ pub const Desktop = struct {
             wnd.title_height = 10 + wb.titlebar.height;
             wnd.caption_buttons_width = 0;
             wnd.modal = d.overlay();
+            const hide_preview = wnd.modal or c.layout.focus_trap != null or d.work.workspace_overlay or d.modal.menu != null or
+                d.work.mode != .chat or d.stageTerminal() or d.work.bot_active;
+            const dock: w.Rect = if (d.work.compose.prev_new_session != null)
+                d.work.compose.dock_rect.united(d.work.timeline.ask_dock_rect)
+            else
+                .{};
+            platform.layoutAgentPreviews(wnd, if (hide_preview) .{} else d.work.content_rect, dock);
             if (c.layout.hitTest(c.pointer.x, c.pointer.y)) |hit| wnd.setCursor(switch (hit.cursor) {
                 .pointer => .hand,
                 .text => .ibeam,
@@ -1844,6 +1899,47 @@ pub const Desktop = struct {
 
 pub const loadOlderHistory = Desktop.loadOlderHistory;
 
+test "first terminal transition animates without compiling another Metal pipeline and settles" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const renderer = draw.gpu.Renderer.open(null, 2000, 1420, 2) catch |err| switch (err) {
+        error.NoMetalDevice => return error.SkipZigTest,
+        else => return err,
+    };
+    defer renderer.close();
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, renderer);
+    defer d.deinit();
+    d.bind(null);
+    d.system_reduce_motion = false;
+    _ = try d.frame(2000, 1420, 2, 0, false);
+    // An on-screen window uses the copy pipeline on its first present.
+    _ = try renderer.shaders.get(.{ .program = .blit });
+    d.warmupSettingsUi();
+    try t.expect(renderer.blur_warmup.thread != null);
+    for (0..5000) |_| {
+        if (renderer.blur_warmup.ready.load(.acquire)) break;
+        try t.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.WarmupTimeout;
+    _ = try d.frame(2000, 1420, 2, 1, false);
+    try t.expect(renderer.shaders.scroll_down_horiz_pipeline != null and renderer.shaders.scroll_blur_v_pipeline != null);
+    const pipelines = renderer.shaders.pipelines.count();
+    try d.setSurface(.cli);
+    // A delayed first paint must not consume the whole 200 ms transition.
+    for ([_]f64{ 1.350, 1.414, 1.494, 1.574, 1.67, 1.9 }, 0..) |now, i| {
+        _ = try d.frame(2000, 1420, 2, now, false);
+        try t.expectEqual(pipelines, renderer.shaders.pipelines.count());
+        const stage = (try d.c.memory(wb.id("stage.trans"))).tween.?;
+        if (i == 0) {
+            try t.expect(stage.value == 0 and d.c.animationRate() > 0);
+        } else if (now < 1.55) {
+            try t.expect(stage.value > 0 and stage.value < 1 and d.c.animationRate() > 0);
+        } else {
+            try t.expectEqual(1, stage.value);
+        }
+    }
+    try t.expectEqual(0, d.c.animationRate());
+}
+
 /// The project of a DAG run started from the GUI. The sidebar scope wins over the
 /// active project, so the run starts in the project that the user sees.
 pub fn dagProjectId(d: *const Desktop) []const u8 {
@@ -1853,5 +1949,6 @@ pub fn dagProjectId(d: *const Desktop) []const u8 {
 
 test {
     _ = data;
+    _ = bots;
     _ = fs_watch;
 }

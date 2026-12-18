@@ -11,7 +11,6 @@ const std = @import("std");
 const ui = @import("ui");
 const core = @import("core");
 const rich = @import("rich");
-const placement = @import("kit_popover");
 const m = @import("mod.zig");
 const l = @import("controls.zig");
 const thinking = @import("thinking_level.zig");
@@ -58,6 +57,8 @@ pub const PickerState = struct {
 };
 
 pub const Options = struct {
+    /// Direct API consumers can only select references from their own snapshot.
+    direct_models: ?[]const m.protocol.BotModel = null,
     /// When set, constrains selectable models to those runnable by this canonical runtime
     /// (its native models + eligible shared Codex OAuth + eligible custom providers).
     scoped_runtime: ?Str = null,
@@ -84,6 +85,8 @@ pub const ResolvedModelMeta = struct {
 
 pub const Row = struct {
     runtime: Str,
+    source: Str = "",
+    unavailable: bool = false,
     provider: Str = "",
     model: Str,
     resolved: Str = "",
@@ -103,6 +106,7 @@ pub const Row = struct {
     }
 
     pub fn matches(self: Row, selected: m.ModelChoice, scoped_runtime: ?Str) bool {
+        if (self.source.len != 0) return self.choice().directRef().eql(selected.directRef());
         if (self.is_cli_default) return selected.model.len == 0;
         if (selected.model.len == 0) return false;
         if (scoped_runtime == null and selected.provider.len > 0 and !m.equal(self.runtime, selected.provider) and !m.equal(self.provider, selected.provider)) {
@@ -119,9 +123,13 @@ pub const Row = struct {
         return false;
     }
 
+    fn choice(self: Row) m.ModelChoice {
+        return .{ .source = self.source, .provider = m.fallback(self.runtime, self.provider), .model = self.model };
+    }
+
     pub fn rowKey(self: Row) u64 {
         var h = std.hash.Wyhash.init(0x5345544d4f44454c);
-        h.update(if (self.is_cli_default) "__cli_default__" else self.runtime);
+        h.update(if (self.is_cli_default) "__cli_default__" else m.fallback(self.source, self.runtime));
         h.update("\x00");
         h.update(self.provider);
         h.update("\x00");
@@ -321,6 +329,22 @@ fn findRuntime(runtimes: []const m.protocol.RuntimeInfo, id: Str) ?m.protocol.Ru
 ///   runtimes & enabled custom providers following the exact workbench catalog rules.
 pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Options, current: m.ModelChoice) !Catalog {
     var cat = Catalog{ .a = a };
+    if (opts.direct_models) |models| {
+        for (models) |model| {
+            const ref = model.ref;
+            const oauth = m.equal(ref.source, "codex_oauth");
+            const group = try cat.ensureGroup(if (oauth) "codex" else ref.provider_id, !oauth, m.fallback(model.provider_name, ref.provider_id));
+            try group.rows.append(a, .{
+                .runtime = "",
+                .source = ref.source,
+                .provider = ref.provider_id,
+                .model = ref.model_id,
+                .label = m.fallback(model.label, ref.model_id),
+                .unavailable = model.unavailable.len != 0,
+            });
+        }
+        return cat;
+    }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     const oc_installed = opencodeInstalled(s.data.runtimes);
 
@@ -715,6 +739,10 @@ fn containsFold(haystack: Str, needle: Str) bool {
 
 fn isFavorited(s: *const m.SettingsState, row: Row) bool {
     if (row.is_cli_default) return false;
+    if (row.source.len != 0) {
+        for (s.prefs.FavoriteBotModels orelse &.{}) |fav| if (fav.eql(row.choice().directRef())) return true;
+        return false;
+    }
     for (s.data.favorites) |fav| {
         const match_model = m.equal(fav.model, row.model) or (row.resolved.len > 0 and m.equal(fav.model, row.resolved));
         const match_prov = (row.provider.len > 0 and m.equal(fav.provider, row.provider)) or m.equal(fav.provider, row.runtime) or fav.provider.len == 0;
@@ -931,11 +959,8 @@ fn paintListHoverBg(c: *w.UiContext, area: Rect) !void {
 
 fn selectRow(ctx: *MenuCtx, row: Row) void {
     const active = row.matches(ctx.selected, ctx.opts.scoped_runtime);
-    ctx.result = .{
-        .provider = row.runtime,
-        .model = row.model,
-        .effort = if (active) ctx.selected.effort else row.default_effort,
-    };
+    ctx.result = row.choice();
+    ctx.result.?.effort = if (active) ctx.selected.effort else row.default_effort;
     ctx.open = false;
     ctx.frame.c.requestFrame();
 }
@@ -981,6 +1006,7 @@ fn paintItem(c: *w.UiContext, index: usize, r: Rect) !void {
                 .title = row.label,
                 .subtitle = subtitle,
                 .brand_slug = row.brandSlug(),
+                .effort = if (row.unavailable) s.local("Unavailable", "不可用") else "",
                 .effort_runtime = if (ctx.opts.scoped_runtime == null and row.runtime.len > 0) row.runtime else null,
                 .selected = sel,
                 .favorited = isFavorited(s, row),
@@ -992,6 +1018,7 @@ fn paintItem(c: *w.UiContext, index: usize, r: Rect) !void {
             }
             if (painted.star_clicked and !row.is_cli_default) {
                 try f.emit(.{ .toggle_favorite_model = .{
+                    .source = row.source,
                     .provider = m.fallback(row.provider, row.runtime),
                     .model = row.model,
                 } });
@@ -1039,7 +1066,7 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
         const by_provider = containsFold(g.name, query);
         for (g.rows.items) |row| {
             if (fav_only and !isFavorited(s, row)) continue;
-            const row_prov_name = if (row.provider.len > 0) providerDisplayName(s, row.provider) else g.name;
+            const row_prov_name = if (row.source.len == 0 and row.provider.len > 0) providerDisplayName(s, row.provider) else g.name;
             var matches_id = query.len > 0 and (std.ascii.eqlIgnoreCase(row.model, query) or (row.resolved.len > 0 and std.ascii.eqlIgnoreCase(row.resolved, query)));
             var matches_text = by_provider or containsFold(row.label, query) or containsFold(row.subtitle_hint, query) or containsFold(row.model, query) or containsFold(row.resolved, query) or containsFold(row.runtime, query) or containsFold(row.provider, query) or containsFold(row_prov_name, query);
             for (row.aliases) |alias| {
@@ -1051,7 +1078,7 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
             try items.append(c.temp(), .{ .model = .{
                 .row = row,
                 .group_name = row_prov_name,
-                .show_provider = show_provider or (!g.custom and row.provider.len > 0),
+                .show_provider = show_provider or (row.source.len == 0 and !g.custom and row.provider.len > 0),
             } });
         }
         const count = items.items.len - header_idx - 1;
@@ -1062,7 +1089,7 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
         }
     }
 
-    if (query.len > 0 and !exact) {
+    if (ctx.opts.direct_models == null and query.len > 0 and !exact) {
         try items.append(c.temp(), .{ .custom = .{
             .runtime = try c.temp().dupe(u8, custom_runtime),
             .model = try c.temp().dupe(u8, query),
@@ -1101,7 +1128,7 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
 
     // Keyboard navigation: Up/Down across selectable rows, Enter to confirm, Tab across rail filters.
     for (c.events.items) |ev| {
-        if (ev.input != .key) continue;
+        if (ev.input != .key or ed.ime_range != null or c.layout.focus_trap != c.layer.trap) continue;
         const k = ev.input.key;
         if (k.code == .down or k.code == .up) {
             if (items.items.len > 0) {
@@ -1198,71 +1225,67 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
     }
 }
 
-fn beginPopup(c: *w.UiContext, id: u64, r: Rect, opener: Rect, focus: u64, anchor_id: u64) !bool {
-    const trap = m.keyed(id, "backdrop");
-    for (c.events.items) |ev| {
-        if ((ev.target == trap and ev.input == .down) or
-            (c.layout.focus_trap == trap and ev.input == .key and ev.input.key.code == .escape))
-        {
-            return false;
-        }
-    }
-    try c.pushOverlay(trap, false);
-    errdefer c.popOverlay();
-    if (c.layout.focus_trap != trap) c.layer.initial_focus = focus;
-
-    const anim = try c.memory(m.keyed(id, "enter"));
-    const snap = c.paused() or c.instant_transition or c.serial <= 1;
-    if (anim.tween == null) {
-        anim.tween = .init(0, 1, 0.20, .softEase);
-    } else _ = anim.tween.?.step(c.dt);
-    if (snap) anim.tween.?.snap();
-    const progress: f32 = @floatCast(anim.tween.?.value);
-    if (anim.tween.?.active) c.animate();
-    c.layer.opacity = progress;
-    if (!c.scheduler.reduce_motion) {
-        const upward = r.y + r.h / 2 < opener.y + opener.h / 2;
-        c.layer.scale_x = 0.95 + 0.05 * progress;
-        c.layer.scale_y = c.layer.scale_x;
-        c.layer.pivot_x = if (opener.x + opener.w / 2 > r.x + r.w / 2) r.right() else r.x;
-        c.layer.pivot_y = if (upward) r.bottom() else r.y;
-        c.layer.offset_y = (1 - progress) * (if (upward) @as(f32, 6) else -6);
-    }
-    try c.region(trap, c.viewport, false, .default);
-    try c.region(anchor_id, opener, false, .pointer);
-    try c.region(id, r, false, .default);
-    try w.paintOverlayGlass(c, r, 14, .popover);
-    return true;
+fn popupBody(c: *w.UiContext, r: Rect) !void {
+    const ctx: *MenuCtx = @ptrCast(@alignCast(c.user_data.?));
+    if (c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = w.childId(ctx.key, m.id("model.search"));
+    try paintContent(ctx, r);
 }
 
-fn popupBounds(view: Rect, anchor: Rect, width: f32, height: f32) Rect {
-    const margin: f32 = @min(8, @min(view.w, view.h) / 2);
-    const size = [2]f32{ @min(width, @max(280, view.w - 2 * margin)), @min(height, @max(240, view.h - 2 * margin)) };
-    const placed = placement.placePopover(
-        .{ .x = anchor.x, .y = anchor.y, .w = anchor.w, .h = anchor.h },
-        size,
-        .{ .x = view.x, .y = view.y, .w = view.w, .h = view.h },
-        .bottom_end,
-        margin,
-    ).rect;
-    return rect(placed.x, placed.y, placed.w, placed.h);
+pub const Mark = union(enum) { icon: w.IconId, brand: Str, runtime: Str };
+
+/// Shared by settings and compact dialog fields.
+pub fn trigger(c: *w.UiContext, key: u64, anchor: Rect, caption: Str, mark: Mark, open: bool) !bool {
+    const hit = try c.control(key, anchor, true);
+    const pal = c.palette;
+    const hover = try c.tween(w.childId(key, 777), if (hit.hovered or open) 1 else 0, 0.15, .softEase);
+    const down = try c.tween(w.childId(key, 778), if (hit.pressed) 1 else 0, 0.10, .softEase);
+    const active = try c.tweenInteractive(w.childId(key, 779), if (open) 1 else 0, 0.18, .softEase);
+    const fill = ui.theme.mix(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), hover);
+    const edge = ui.theme.mix(ui.theme.mix(l.rim(pal), pal.border_strong, hover), ui.theme.withAlpha(pal.accent, 0.55), active);
+    try c.border(anchor, 8, ui.theme.mix(fill, pal.surface_pressed, down), if (hit.focused and c.focus_visible) pal.focus else edge, 1);
+
+    const icon_r = rect(anchor.x + 9, anchor.y + (anchor.h - 15) / 2, 15, 15);
+    switch (mark) {
+        .brand => |slug| try c.brandSlug(slug, icon_r, null),
+        .runtime => |runtime| try c.runtimeBrand(runtime, icon_r, null),
+        .icon => |icon| try c.icon(icon, icon_r, pal.icon_muted),
+    }
+    try c.labelStyled(anchor.inset(.{ .left = 30, .right = 24 }), caption, .{
+        .px = 12.5,
+        .weight = w.numericWeight(520),
+        .color = pal.text,
+        .ellipsis = true,
+    });
+    try l.rotatedIcon(c, .chevron_down, rect(anchor.right() - 20, anchor.y + (anchor.h - 12) / 2, 12, 12), pal.icon_muted, active * std.math.pi);
+    for (c.events.items) |event| {
+        if (event.target == key and event.input == .key and event.input.key.code == .down) return !open;
+    }
+    return hit.clicked;
 }
 
-/// Paints the trigger button and (when open) the standard Model Picker popover.
-/// Returns the chosen `ModelChoice` on selection, or `null` when unchanged.
 pub fn paint(p: *l.Pane, key: u64, anchor: Rect, value: m.ModelChoice, opts: Options) !?m.ModelChoice {
-    const c = p.f.c;
-    const s = p.f.s;
     if (anchor.intersect(p.view).isEmpty()) return null;
+    return field(p.f, key, anchor, value, opts);
+}
 
-    // Resolve clean trigger label & brand icon (never showing raw provider/model IDs).
+pub fn field(f: *m.Frame, key: u64, anchor: Rect, value: m.ModelChoice, opts: Options) !?m.ModelChoice {
+    const c = f.c;
+    const s = f.s;
     var display: Str = opts.empty_label;
     var brand_slug: Str = "";
-    if (opts.scoped_runtime) |rt_id| {
+    if (opts.direct_models) |models| {
+        if (value.model.len > 0) display = value.model;
+        for (models) |model| {
+            if (!model.ref.eql(value.directRef())) continue;
+            display = m.fallback(model.label, model.ref.model_id);
+            brand_slug = rich.ai_logo.catalogModelBrandSlug(model.ref.provider_id, model.ref.model_id, display);
+            break;
+        }
+    } else if (opts.scoped_runtime) |rt_id| {
         const meta = try resolveRuntimeModelMeta(s, c.temp(), rt_id, value.model);
         if (value.model.len == 0) {
             display = if (meta.default_model_name.len > 0)
-                try p.f.fmt("{s} ({s})", .{ s.local("CLI default", "CLI 默认模型"), meta.default_model_name })
+                try f.fmt("{s} ({s})", .{ s.local("CLI default", "CLI 默认模型"), meta.default_model_name })
             else
                 s.local("CLI default", "CLI 默认模型");
         } else {
@@ -1275,56 +1298,26 @@ pub fn paint(p: *l.Pane, key: u64, anchor: Rect, value: m.ModelChoice, opts: Opt
         display = meta.display_name;
         brand_slug = meta.brand_slug;
     }
-
-    const hit = try c.control(key, anchor, true);
-    const is_open = s.menu == key;
-    const pal = c.palette;
-    const fill = if (is_open) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, hit.hovered);
-    const edge = if (hit.focused and c.focus_visible) pal.focus else if (is_open) ui.theme.withAlpha(pal.accent, 0.55) else if (hit.hovered) pal.border_strong else l.rim(pal);
-    try c.border(anchor, 8, fill, edge, 1);
-
-    const icon_r = rect(anchor.x + 9, anchor.y + (anchor.h - 15) / 2, 15, 15);
-    if (brand_slug.len > 0) {
-        try c.brandSlug(brand_slug, icon_r, null);
-    } else if (opts.scoped_runtime) |rt_id| {
-        try c.runtimeBrand(rt_id, icon_r, null);
-    } else if (value.provider.len > 0) {
-        try c.runtimeBrand(value.provider, icon_r, null);
-    } else {
-        try c.icon(.sparkles, icon_r, pal.icon_muted);
-    }
-
     const caption = if (opts.allow_effort and value.effort.len > 0)
-        try p.f.fmt("{s} · {s}", .{ display, thinking.label(s, value.effort) })
+        try f.fmt("{s} · {s}", .{ display, thinking.label(s, value.effort) })
     else
         display;
-    try c.labelStyled(anchor.inset(.{ .left = 30, .right = 24 }), caption, .{
-        .px = 12.5,
-        .weight = w.numericWeight(520),
-        .color = pal.text,
-        .ellipsis = true,
-    });
-    try c.icon(.chevron_down, rect(anchor.right() - 18, anchor.y + (anchor.h - 12) / 2, 12, 12), pal.text_subtle);
-
+    const runtime = opts.scoped_runtime orelse value.provider;
+    const mark: Mark = if (brand_slug.len > 0) .{ .brand = brand_slug } else if (opts.direct_models == null and runtime.len > 0) .{ .runtime = runtime } else .{ .icon = .sparkles };
     const popup_id = w.childId(key, m.id("model.picker"));
-    const search_id = w.childId(key, m.id("model.search"));
-    if (hit.clicked) {
+    if (try trigger(c, key, anchor, caption, mark, s.menu == key)) {
         if (s.menu == key) {
             s.menu = null;
         } else {
             s.menu = key;
             s.model_picker.resetForOpen(key);
-            try (try s.editor(search_id, "", false)).setText("");
-            _ = c.state.remove(m.keyed(popup_id, "enter"));
+            try (try s.editor(w.childId(key, m.id("model.search")), "", false)).setText("");
         }
         c.requestFrame();
     }
 
-    if (s.menu != key) {
-        _ = c.state.remove(m.keyed(popup_id, "enter"));
-        return null;
-    }
-
+    if (s.menu != key and !w.popoverMounted(c, popup_id)) return null;
+    if (s.menu != key and s.model_picker.active_key != key) return null;
     const catalog = try buildCatalog(s, c.temp(), opts, value);
     const show_rail = catalog.groups.items.len >= 2 or opts.scoped_runtime == null;
     if (show_rail and s.model_picker.filter != m.id("settings.rail.all") and s.model_picker.filter != m.id("settings.rail.favorites")) {
@@ -1332,29 +1325,48 @@ pub fn paint(p: *l.Pane, key: u64, anchor: Rect, value: m.ModelChoice, opts: Opt
             if (g.key == s.model_picker.filter) break;
         } else s.model_picker.filter = m.id("settings.rail.all");
     }
-
-    const pop_w: f32 = if (show_rail) 364 else 320;
-    const pop_h: f32 = if (opts.allow_effort) 410 else 360;
-    const pop_r = popupBounds(c.viewport, anchor, pop_w, pop_h);
-
-    if (!try beginPopup(c, popup_id, pop_r, anchor, search_id, key)) {
-        s.menu = null;
-        c.requestFrame();
-        return null;
-    }
-    defer c.popOverlay();
-
     var ctx = MenuCtx{
-        .frame = p.f,
+        .frame = f,
         .key = key,
         .opts = opts,
         .selected = value,
         .catalog = catalog,
-        .open = true,
+        .open = s.menu == key,
     };
-    try paintContent(&ctx, pop_r);
-    if (!ctx.open) s.menu = null;
+    const old = c.user_data;
+    c.user_data = &ctx;
+    defer c.user_data = old;
+    const room = @max(anchor.y - c.viewport.y, c.viewport.bottom() - anchor.bottom()) - 14;
+    const height: f32 = if (opts.allow_effort) 410 else 360;
+    _ = try w.popover(c, popup_id, anchor, .{
+        .w = if (show_rail) @as(f32, 364) else 320,
+        .h = @min(height, @max(if (opts.allow_effort) @as(f32, 238) else 180, room)),
+        .align_end = true,
+        .manual_navigation = true,
+    }, &ctx.open, popupBody);
+    if (!ctx.open and s.menu == key) s.menu = null;
     return ctx.result;
+}
+
+test "Bot choices and favorites preserve the source even with identical provider and model IDs" {
+    const t = std.testing;
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const models = [_]m.protocol.BotModel{
+        .{ .ref = .{ .provider_id = "openai-codex", .model_id = "same" } },
+        .{ .ref = .{ .source = "codex_oauth", .provider_id = "openai-codex", .model_id = "same" } },
+    };
+    s.prefs.FavoriteBotModels = &.{models[1].ref};
+    const catalog = try buildCatalog(&s, arena.allocator(), .{ .direct_models = &models }, .{ .provider = "", .model = "" });
+    try t.expectEqual(2, catalog.groups.items.len);
+    const api = catalog.groups.items[0].rows.items[0];
+    const oauth = catalog.groups.items[1].rows.items[0];
+    try t.expect(api.rowKey() != oauth.rowKey());
+    try t.expect(!isFavorited(&s, api) and isFavorited(&s, oauth));
+    try t.expect(!api.matches(oauth.choice(), null) and oauth.matches(oauth.choice(), null));
+    try t.expect(oauth.choice().directRef().eql(models[1].ref));
 }
 
 test "settings standard model picker follows Codex OAuth sharing, OpenCode Go merge, free-model isolation, and AGY isolation" {
@@ -1444,8 +1456,8 @@ test "settings standard model picker interactive popover searches, switches prov
             var f = m.Frame{ .c = c, .s = self.s };
             var p = try l.Pane.begin(&f, area, area.w, m.id("test.pane"), &self.s.pages[1]);
             defer p.restore();
-            const trigger = rect(area.x + 260, area.y + 40, 260, 30);
-            if (try paint(&p, m.id("runtime.model.codex"), trigger, self.selected, .{
+            const anchor = rect(area.x + 260, area.y + 40, 260, 30);
+            if (try paint(&p, m.id("runtime.model.codex"), anchor, self.selected, .{
                 .scoped_runtime = "codex",
                 .allow_cli_default = true,
             })) |choice| {

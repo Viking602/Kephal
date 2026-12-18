@@ -42,6 +42,8 @@ pub const ids = struct {
     pub const tree_ctx_menu = tree + 19;
     pub const delete_confirm = tree + 20;
     pub const delete_cancel = tree + 21;
+    pub const preview_prev = tree + 22;
+    pub const preview_next = tree + 23;
 };
 
 pub fn isMarkdownPath(path: []const u8) bool {
@@ -307,6 +309,7 @@ pub const State = struct {
     digest: []const u8 = "",
     baseline: []const u8 = "",
     binary: bool = false,
+    preview_page: ?struct { index: u64, count: u64, hex: bool } = null,
     ui_language: ws.Language = .en,
     language: rich.syntax.Language = .plain,
     // Entry i is the lexer state immediately after line i.
@@ -1302,7 +1305,7 @@ fn coloredLine(c: *C, l: ui.text.Layout, x: f32, top: f32, tokens: []const rich.
 }
 
 fn requestSave(s: *State, sink: Sink) void {
-    if (s.dirty()) sink.emit(.{ .save_file = .{ .path = s.path, .text = s.editor.text(), .digest = s.digest } });
+    if (s.preview_page == null and s.dirty()) sink.emit(.{ .save_file = .{ .path = s.path, .text = s.editor.text(), .digest = s.digest } });
 }
 fn clipboard(c: *C, e: *Editor, k: w.Key) !bool {
     if (k == .v) {
@@ -1319,6 +1322,10 @@ fn clipboard(c: *C, e: *Editor, k: w.Key) !bool {
 }
 fn editKey(c: *C, s: *State, code: w.Key, mods: w.Mods, sink: Sink) !bool {
     const e = &s.editor;
+    if (s.preview_page != null) switch (code) {
+        .a, .c, .left, .right, .up, .down, .home, .end => {},
+        else => return false,
+    };
     if (e.composition() != null) {
         if (code == .escape) e.imeCancel();
         return false;
@@ -1405,16 +1412,16 @@ fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !bool {
                 changed = try editKey(c, s, key.code, key.mods, sink);
                 follow = true;
             },
-            .text => |bytes| if (e.composition() == null) {
+            .text => |bytes| if (s.preview_page == null and e.composition() == null) {
                 had_interaction = true;
                 try e.insertText(bytes);
                 changed = true;
             },
-            .preedit => |v| {
+            .preedit => |v| if (s.preview_page == null) {
                 had_interaction = true;
                 try e.imeUpdate(v.bytes, v.caret);
             },
-            .commit => |bytes| {
+            .commit => |bytes| if (s.preview_page == null) {
                 had_interaction = true;
                 try e.imeCommit(bytes);
                 changed = true;
@@ -1482,7 +1489,7 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     const code = rect(r.x + gutter, r.y, r.w - gutter, r.h);
     const e = &s.editor;
     const editor_focused = c.layout.focused == ids.editor;
-    const show_caret = try c.caretBlink(ids.editor, editor_focused, e.caret, had_interaction, e.composition() != null);
+    const show_caret = s.preview_page == null and try c.caretBlink(ids.editor, editor_focused, e.caret, had_interaction, e.composition() != null);
     const rows = visibleRowsSmooth(c, r, ids.editor, e.lineCount(), row_h, &e.scroll_y, &s.code_scroll_anim);
     const scroll_changed = s.painted_code_scroll != null and s.painted_code_scroll.? != rows.snapped;
     s.painted_code_scroll = rows.snapped;
@@ -1587,7 +1594,7 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     const ctx_x = ed_mem.ctx_menu_x;
     const ctx_y = ed_mem.ctx_menu_y;
     const opened_now = ed_mem.ctx_menu_opened_serial == c.serial;
-    const menu_out = try w.paintEditContextMenu(c, w.childId(ids.editor, 0xCE71), rect(ctx_x, ctx_y, 1, 1), e, false, &ctx_open, opened_now);
+    const menu_out = try w.paintEditContextMenu(c, w.childId(ids.editor, 0xCE71), rect(ctx_x, ctx_y, 1, 1), e, s.preview_page != null, &ctx_open, opened_now);
     if (menu_out.changed) {
         s.states.clearRetainingCapacity();
         s.clearCodeLineCache();
@@ -1737,7 +1744,7 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
     var right_edge = bar.right() - 6;
     const icon_only = compact and bar.w < 480;
     const btn_y = bar.y + (bar.h - 26) / 2;
-    if (!s.binary) {
+    if (!s.binary and s.preview_page == null) {
         const save_w: f32 = if (icon_only) 26 else 56;
         const save_r = rect(right_edge - save_w, btn_y, save_w, 26);
         const save_label = tr(s.ui_language, "Save", "保存");
@@ -1758,7 +1765,7 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
         sink.emit(.{ .reveal_file = s.path });
     }
     right_edge = rev_r.x - 4;
-    if (!s.binary and isMarkdownPath(s.path)) {
+    if (!s.binary and isMarkdownPath(s.path) and (s.preview_page == null or !s.preview_page.?.hex)) {
         const toggle_w: f32 = if (icon_only) 26 else if (s.ui_language == .zh_CN) 72 else 82;
         const toggle_r = rect(right_edge - toggle_w, btn_y, toggle_w, 26);
         const toggle_label = if (s.markdown_preview) tr(s.ui_language, "Source", "源码") else tr(s.ui_language, "Preview", "预览");
@@ -1774,6 +1781,24 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
         right_edge = toggle_r.x - 6;
     }
 
+    if (s.preview_page) |page| {
+        const close = rect(bar.x + 6, btn_y, 26, 26);
+        if ((try w.iconButton(c, ids.files_back, close, .arrow_left, .{ .tooltip = tr(s.ui_language, "Close preview", "关闭预览") })).clicked) {
+            s.file_list_visible = true;
+            c.requestFrame();
+        }
+        const kind = if (page.hex) tr(s.ui_language, "Hex", "十六进制") else tr(s.ui_language, "Read only", "只读");
+        const tag_w: f32 = (try c.text.measure(kind, .{ .px = 11.5 * c.scale }, 0)).width / c.scale + 14;
+        const tag = rect(close.right() + 4, bar.y + 10, tag_w, 20);
+        try c.box(tag, 6, p.surface_hover);
+        try c.label(tag, kind, 11.5, p.text_muted, true);
+        const name = rect(tag.right() + 8, bar.y, @max(0, right_edge - tag.right() - 10), bar.h);
+        if (!name.isEmpty()) {
+            try c.labelWeight(name, basename(s.path), 13, .medium, p.text, false);
+            if (name.contains(c.pointer)) try w.tooltip(c, name, s.path);
+        }
+        return;
+    }
     var crumb_left = bar.x + 8;
     if (compact) {
         if (try backButton(c, bar, ids.files_back, s.ui_language)) {
@@ -1897,6 +1922,16 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
     const header_r = rect(right.x, right.y, right.w, 40);
     var body_top = header_r.bottom();
+    var target_page: ?u64 = null;
+    if (s.preview_page) |page| if (page.count > 1) {
+        const row = rect(right.x, body_top, right.w, 32);
+        const prev = rect(row.x + 6, row.y + 3, 26, 26);
+        const next = rect(row.right() - 32, row.y + 3, 26, 26);
+        if ((try w.iconButton(c, ids.preview_prev, prev, .chevron_left, .{ .disabled = page.index == 0, .tooltip = tr(s.ui_language, "Previous page", "上一页") })).clicked) target_page = page.index - 1;
+        if ((try w.iconButton(c, ids.preview_next, next, .chevron_right, .{ .disabled = page.index + 1 == page.count, .tooltip = tr(s.ui_language, "Next page", "下一页") })).clicked) target_page = page.index + 1;
+        try c.label(row.inset(.symmetric(34, 0)), try std.fmt.allocPrint(c.temp(), "{d} / {d}", .{ page.index + 1, page.count }), 12, p.text_muted, true);
+        body_top = row.bottom();
+    };
     const show_unsaved = s.pending_open_path != null and s.dirty();
     if (!show_unsaved and s.pending_open_path != null) s.clearPendingOpen();
     if (show_unsaved) {
@@ -1907,7 +1942,7 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const body = rect(right.x, body_top, right.w, @max(0, right.bottom() - body_top));
     const content_first = c.scene.items.items.len;
     const content_clips = c.scene.clips.items.len;
-    if (isImagePath(s.path)) {
+    if (s.preview_page == null and isImagePath(s.path)) {
         try paintImagePreview(c, body, s, sink);
     } else if (s.binary) {
         try c.label(body, tr(s.ui_language, "Binary file", "二进制文件"), 13, p.text_subtle, true);
@@ -1921,6 +1956,7 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const header_clips = c.scene.clips.items.len;
     try paintBreadcrumbHeader(c, header_r, s, sink, true);
     detailPose(c, header_first, header_clips, progress, true);
+    if (target_page) |index| sink.emit(.{ .preview_page = index });
 }
 
 fn filePath(file: rich.diff.File) []const u8 {
@@ -2472,6 +2508,48 @@ test "file tree state tracks expanded dirs, prunes deleted folders, invalidates 
     try t.expect(try st.reloadDocumentPreservingScroll(.{ .Path = "a.zig", .Text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n", .Digest = "d2" }));
     try t.expectEqual(@as(f32, 84), st.editor.scroll_y);
     try t.expectEqualStrings("d2", st.digest);
+}
+
+test "external preview can select and copy but ignores writing, IME, paste and save" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 420, 560, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var st = try State.init(t.allocator);
+    defer st.deinit();
+    try st.loadDocument(.{ .Path = "/tmp/README", .Text = "read only" });
+    st.preview_page = .{ .index = 0, .count = 1, .hex = false };
+    const Host = struct {
+        fn dispatch(_: ?*anyopaque, _: ws.WorkspaceAction) void {
+            @panic("preview emitted a workspace action");
+        }
+        fn paint(c: *C, r: Rect) !void {
+            try paintFiles(c, r, @ptrCast(@alignCast(c.user_data.?)), .{ .dispatch = dispatch });
+        }
+    };
+    tester.setView(Host.paint, &st);
+    try tester.frame();
+    for (tester.ctx.layout.regions.items) |region| try t.expect(region.id != ids.save);
+    try tester.click(90, 50);
+    try tester.frame();
+    try tester.keyDown(.a, .{ .ctrl = true });
+    try tester.keyDown(.c, .{ .ctrl = true });
+    try tester.frame();
+    try t.expectEqualStrings("read only", tester.clipboard.items);
+    try tester.keyDown(.x, .{ .ctrl = true });
+    try tester.keyDown(.delete, .{});
+    try tester.keyDown(.enter, .{});
+    try tester.textInput("write");
+    try tester.imeUpdate("wo", 2);
+    try tester.imeCommit("我");
+    try tester.keyDown(.v, .{ .ctrl = true });
+    try tester.keyDown(@fromBackingInt('S'), .{ .ctrl = true });
+    try tester.frame();
+    try t.expectEqualStrings("read only", st.editor.text());
+    try t.expect(!st.dirty());
+    try tester.click(18, 20);
+    try tester.frame();
+    try t.expect(st.file_list_visible);
 }
 
 test "file tree right-click menu supports refresh on blank space and red delete confirmation on files" {

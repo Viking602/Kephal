@@ -219,6 +219,8 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
   - Headless DAG workflows: `flow_list`, `flow_run`, `flow_status`, `flow_wait`, `flow_confirm_timeout`, `flow_resolve`, `flow_cancel`
 - **`kephal_browser`** — Progressive-disclosure embedded browser tools (`list_tools`, `call_tool`) backed by the CEF 158 sidecar with accessibility tree refs and automatic password/secret redaction.
 - **`kephal_computer`** — Progressive-disclosure desktop automation tools (`list_tools`, `call_tool`) with OS-level password and secure-input protection.
+  - On macOS, call `agent_display` with `{"action":"create"}` to get a virtual display. Use `set_window_frame` to place a dedicated test window inside the returned bounds and keep input in `background` mode. `{"action":"list"}` shows displays owned by this driver session. Close or restore the test window before calling `{"action":"remove","display_id":42}` with the returned ID. A separate display shares the desktop's keyboard focus.
+  - On macOS, the read-only **Agent Desktop** preview appears inside Kephal when the current run creates a virtual display and uses a window on it through Computer Use. Creating an empty display shows no preview or permission prompt. Switching threads, ending the run, or moving the last target window off the display hides the preview. It sits beside the composer or above it on smaller windows. Drag to move, double-click to resize, or use the title bar to pause or close the preview without stopping the agent. Kephal needs its own Screen Recording permission. Frames stay in memory on your Mac.
 
 ## Configuration & Data Directories
 

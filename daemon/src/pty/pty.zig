@@ -177,6 +177,7 @@ pub const SpawnOptions = struct {
     shell_path: []const u8 = "",
     cwd: []const u8 = "",
     agent_kind: []const u8 = "shell",
+    data_dir: []const u8 = "",
     initial_prompt: []const u8 = "",
     custom_args: []const u8 = "",
     /// Already separated arguments, including labels that contain spaces.
@@ -503,7 +504,7 @@ pub const PtySession = struct {
 
         const agent_is_nu = isNushell(shell_str);
         const agent_cmd_z: ?[:0]u8 = if (!is_shell) blk: {
-            const resolved_bin = try resolveAgentBinaryAlloc(a, opts.agent_kind);
+            const resolved_bin = try resolveAgentBinaryAlloc(a, opts.data_dir, opts.agent_kind);
             defer a.free(resolved_bin);
             break :blk if (agent_is_nu)
                 try buildNushellAgentCommandZ(a, resolved_bin, opts.initial_prompt)
@@ -757,7 +758,7 @@ pub const PtySession = struct {
             if (i != 0) try args.append(a, ' ');
             try appendWinDoubleQuoted(a, &args, arg);
         }
-        const cmdline_utf8 = try buildWindowsCommandLineAlloc(a, shell_str, opts.agent_kind, opts.initial_prompt, if (opts.args.len > 0) args.items else opts.custom_args);
+        const cmdline_utf8 = try buildWindowsCommandLineAlloc(a, opts.data_dir, shell_str, opts.agent_kind, opts.initial_prompt, if (opts.args.len > 0) args.items else opts.custom_args);
         defer a.free(cmdline_utf8);
         const cmdline_w = try std.unicode.wtf8ToWtf16LeAllocZ(a, cmdline_utf8);
         defer a.free(cmdline_w);
@@ -1653,10 +1654,10 @@ fn resolveAgentBinary(agent_kind: []const u8) []const u8 {
     return agent_kind;
 }
 
-fn resolveAgentBinaryAlloc(a: Allocator, agent_kind: []const u8) ![]u8 {
+fn resolveAgentBinaryAlloc(a: Allocator, data_dir: []const u8, agent_kind: []const u8) ![]u8 {
     const canon = resolveAgentBinary(agent_kind);
     if (discover.findSpec(canon)) |spec| {
-        if (discover.findRuntimeExecutableAlloc(a, spec) catch null) |found| return found;
+        if (discover.findRuntimeExecutableAlloc(a, data_dir, spec) catch null) |found| return found;
     }
     return try a.dupe(u8, canon);
 }
@@ -1835,6 +1836,7 @@ fn appendPowerShellSingleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []cons
 
 fn buildWindowsCommandLineAlloc(
     a: Allocator,
+    data_dir: []const u8,
     shell_str: []const u8,
     agent_kind: []const u8,
     initial_prompt: []const u8,
@@ -1844,7 +1846,7 @@ fn buildWindowsCommandLineAlloc(
     if (is_shell) {
         return buildWindowsCommandLineForBinAlloc(a, shell_str, "", initial_prompt, custom_args);
     }
-    const bin = try resolveAgentBinaryAlloc(a, agent_kind);
+    const bin = try resolveAgentBinaryAlloc(a, data_dir, agent_kind);
     defer a.free(bin);
     return buildWindowsCommandLineForBinAlloc(a, shell_str, bin, initial_prompt, custom_args);
 }
@@ -2053,6 +2055,7 @@ fn defaultTitleForKind(agent_kind: []const u8, shell_label: []const u8) []const 
 
 pub const PtyManager = struct {
     allocator: Allocator,
+    data_dir: []const u8 = "",
     mu: std.Io.Mutex = .init,
     sessions: std.StringHashMapUnmanaged(*PtySession) = .empty,
     /// Split panes of session terminals, by ThreadID. The entry exists after
@@ -2642,6 +2645,7 @@ pub const PtyManager = struct {
             .shell_path = sh.path,
             .cwd = resolved_cwd,
             .agent_kind = agent_kind,
+            .data_dir = self.data_dir,
             .initial_prompt = initial_prompt,
             .custom_args = sh.custom_args,
             .title = title,

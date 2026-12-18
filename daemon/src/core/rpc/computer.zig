@@ -18,7 +18,29 @@ const RawBuilder = shared.json_raw.RawBuilder;
 
 pub const methods = [_]rpc.Method{
     .{ .method = "computer.call_tool", .handle = callTool, .blocking = true },
+    .{ .method = "computer.displays", .handle = displays },
 };
+
+fn previewEpochLocked(ctx: *const rpc.Ctx, thread: []const u8) u64 {
+    const lease = ctx.daemon.thread_leases.get(thread) orelse return 0;
+    return if (lease.cancelling) 0 else lease.epoch;
+}
+
+fn displays(ctx: *const rpc.Ctx) ![]u8 {
+    const params = try ctx.parse(shared.protocol.ThreadParams);
+    defer params.deinit();
+    const thread = params.value.ThreadID;
+    const epoch = previewEpochLocked(ctx, thread);
+    var windows: std.ArrayList(u32) = .empty;
+    defer windows.deinit(ctx.a);
+    const ids = try driver_mcp.displayIdsAlloc(ctx.a, thread, epoch, &windows);
+    defer ctx.a.free(ids);
+    return std.json.Stringify.valueAlloc(ctx.a, shared.protocol.ComputerDisplays{
+        .epoch = epoch,
+        .display_ids = ids,
+        .window_ids = windows.items,
+    }, .{});
+}
 
 /// Share one budget across the action, reconnect and readback. IPC times out at 120 s.
 const driver_timeout_ms: i64 = 90_000;
@@ -48,23 +70,6 @@ fn responseAlloc(a: Allocator, ok: bool, tool: []const u8, key: []const u8, raw:
     try rb.fieldRaw(a, &f, key, raw);
     try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
-}
-
-const CatalogInfo = struct {
-    found: bool = false,
-    read_only: bool = false,
-};
-
-fn lookupCatalogTool(a: Allocator, name: []const u8) !CatalogInfo {
-    const one = try cua.listToolsJsonAlloc(a, &.{name});
-    defer a.free(one);
-    const parsed = std.json.parseFromSlice(std.json.Value, a, one, .{}) catch return .{};
-    defer parsed.deinit();
-    if (parsed.value != .array or parsed.value.array.items.len == 0) return .{};
-    const first = parsed.value.array.items[0];
-    if (first != .object) return .{};
-    const ro = if (first.object.get("readOnly")) |v| (v == .bool and v.bool) else false;
-    return .{ .found = true, .read_only = ro };
 }
 
 fn isPostcheckActionTool(name: []const u8) bool {
@@ -350,6 +355,34 @@ fn objStrField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
     return "";
 }
 
+const DisplayAction = enum { create, list, remove };
+
+fn displayId(obj: std.json.ObjectMap) ?u32 {
+    const id = obj.get("display_id") orelse return null;
+    if (id != .integer or id.integer <= 0) return null;
+    return std.math.cast(u32, id.integer);
+}
+
+fn displayAction(args: std.json.ObjectMap) ?DisplayAction {
+    const action = std.meta.stringToEnum(DisplayAction, objStrField(args, "action")) orelse return null;
+    switch (action) {
+        .list => if (args.count() != 1) return null,
+        .remove => if (args.count() != 2 or displayId(args) == null) return null,
+        .create => {
+            var it = args.iterator();
+            while (it.next()) |arg| {
+                const key = arg.key_ptr.*;
+                const val = arg.value_ptr.*;
+                if (std.mem.eql(u8, key, "action")) continue;
+                if (std.mem.eql(u8, key, "name") and val == .string) continue;
+                if (!std.mem.eql(u8, key, "width") and !std.mem.eql(u8, key, "height")) return null;
+                if (val != .integer or val.integer < 640 or val.integer > 7680) return null;
+            }
+        },
+    }
+    return action;
+}
+
 fn windowMatchesFilter(item: std.json.Value, flt: WindowFilter) bool {
     if (item != .object) return true;
     const o = item.object;
@@ -426,18 +459,18 @@ fn appMatchesFilter(item: std.json.Value, flt: AppFilter) bool {
     return true;
 }
 
-/// Apply host-side filtering to a `list_windows` or `list_apps` MCP CallToolResult JSON string.
-/// Returns `null` when the payload cannot be parsed as structured JSON (caller keeps raw result).
+/// Filter a driver list and replace its unfiltered text summary.
 fn applyHostFilterAlloc(
     a: Allocator,
     raw_result_json: []const u8,
     win_flt: WindowFilter,
     app_flt: AppFilter,
+    display_session: ?*driver_mcp.DriverSession,
 ) !?[]u8 {
-    if (!win_flt.active() and !app_flt.active()) return null;
+    if (!win_flt.active() and !app_flt.active() and display_session == null) return null;
     var result = std.json.parseFromSliceLeaky(std.json.Value, a, raw_result_json, .{}) catch return null;
     if (result != .object) return null;
-    const key = if (win_flt.active()) "windows" else "apps";
+    const key = if (display_session != null) "displays" else if (win_flt.active()) "windows" else "apps";
     // New drivers put the list in structuredContent and repeat unfiltered titles in prose.
     const structured = result.object.get("structuredContent");
     var data = structured orelse legacy: {
@@ -452,12 +485,28 @@ fn applyHostFilterAlloc(
     if (list.* != .array) return null;
     var count: usize = 0;
     for (list.array.items) |item| {
-        if (if (win_flt.active()) windowMatchesFilter(item, win_flt) else appMatchesFilter(item, app_flt)) {
-            list.array.items[count] = item;
-            count += 1;
-        }
+        if (display_session) |sess| {
+            if (item != .object) return null;
+            if (!sess.display_ids.contains(displayId(item.object) orelse return null)) continue;
+        } else if (win_flt.active()) {
+            if (!windowMatchesFilter(item, win_flt)) continue;
+        } else if (!appMatchesFilter(item, app_flt)) continue;
+        list.array.items[count] = item;
+        count += 1;
     }
     list.array.shrinkRetainingCapacity(count);
+    // The driver can retire a display on idle while its MCP connection is still alive.
+    if (display_session) |sess| {
+        var missing: std.ArrayList(u32) = .empty;
+        defer missing.deinit(a);
+        var ids = sess.display_ids.keyIterator();
+        while (ids.next()) |id| {
+            for (list.array.items) |item| {
+                if (displayId(item.object) == id.*) break;
+            } else try missing.append(a, id.*);
+        }
+        for (missing.items) |id| sess.recordDisplay(id, null);
+    }
     const summary = if (structured != null)
         try std.fmt.allocPrint(a, "{d} matching {s}. See structuredContent.", .{ count, key })
     else
@@ -497,13 +546,14 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
     defer p.deinit();
     const name = std.mem.trim(u8, p.value.name, " \t\r\n");
     if (name.len == 0) return error.InvalidParams;
-    const cat = try lookupCatalogTool(a, name);
-    if (!cat.found) return failAlloc(out_a, name, "UNKNOWN_TOOL", "Unknown computer tool. Call list_tools first.", null);
+    const read_only = try cua.toolReadOnly(a, name, p.value.args) orelse return failAlloc(out_a, name, "UNKNOWN_TOOL", "Unknown computer tool. Call list_tools first.", null);
 
+    var tool_epoch: u64 = 0;
     const settings = blk: {
         const io = std.Io.Threaded.global_single_threaded.io();
         d.actor_mu.lockUncancelable(io);
         defer d.actor_mu.unlock(io);
+        tool_epoch = previewEpochLocked(ctx, p.value.ThreadID);
         break :blk try a.dupe(u8, d.settings_json);
     };
     const ex = try cua.extractConfigAlloc(a, settings);
@@ -560,6 +610,13 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
 
     // 3. Extract meta controls (`session_goal`, `observe`, `postcondition`) before driver dispatch
     _ = work_args.swapRemove("session_goal");
+    const display: ?DisplayAction = if (std.mem.eql(u8, name, "agent_display"))
+        displayAction(work_args) orelse return failAlloc(out_a, name, "INVALID_ARGS", "Use create with optional name and 640–7680 pixel dimensions, list without options, or remove with a positive display_id.", null)
+    else
+        null;
+    if (display != null and std.mem.trim(u8, p.value.ThreadID, " \t\r\n").len == 0) {
+        return failAlloc(out_a, name, "THREAD_REQUIRED", "Virtual displays require a thread-bound computer session.", null);
+    }
 
     var observe_obj: ?std.json.ObjectMap = null;
     if (work_args.get("observe")) |ov| {
@@ -608,6 +665,13 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
     defer if (healthy) driver_mcp.checkinSession(sess) else sess.destroy();
 
     const driver_schema = parseDriverToolSchema(a, sess.toolsListJson(), name);
+    if (display) |action| {
+        if (!driver_schema.found) return failAlloc(out_a, name, "UNSUPPORTED_TOOL", "The connected driver does not advertise agent_display.", "Check for a driver update in Settings > Automation.");
+        if (action == .remove and !sess.display_ids.contains(displayId(work_args).?)) {
+            return failAlloc(out_a, name, "DISPLAY_NOT_OWNED", "This driver session does not own that display.", "Use agent_display with action list to see this session's displays.");
+        }
+        if (action == .create) try sess.reserveDisplay();
+    }
 
     // 5. Extract host-only filter fields (stripped if not advertised by driver)
     var win_flt: WindowFilter = .{};
@@ -642,7 +706,7 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
     const args_json = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = work_args }, .{});
 
     // 7. Dispatch to pooled driver (read-only retries once on disconnect; write never replays)
-    const raw_result = driver_mcp.callWithRetryAlloc(&sess, a, name, args_json, cat.read_only, deadline) catch |err| {
+    const raw_result = driver_mcp.callWithRetryAlloc(&sess, a, name, args_json, read_only, deadline) catch |err| {
         healthy = false;
         if (err == driver_mcp.Error.ActionOutcomeUnknown) {
             return failAlloc(
@@ -650,16 +714,39 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
                 name,
                 "ACTION_OUTCOME_UNKNOWN",
                 "cua-driver disconnected during write tool; action outcome is unknown and was NOT replayed.",
-                "Re-observe the target window with get_window_state before deciding whether to retry.",
+                if (display != null) "Check the display state before taking further action. Do not repeat the request automatically." else "Re-observe the target window with get_window_state before deciding whether to retry.",
             );
         }
         return failAlloc(out_a, name, "DRIVER_FAILED", @errorName(err), null);
     };
 
-    // 8. Apply host-side post-filtering for `list_windows` / `list_apps`
+    // 8. Record successful display mutations before filtering driver-wide lists.
     if (resultIsError(a, raw_result)) return responseAlloc(out_a, false, name, "result", raw_result);
-    const final_result = (try applyHostFilterAlloc(a, raw_result, win_flt, app_flt)) orelse raw_result;
-
+    const previous_count = sess.display_ids.count();
+    if (display == .create) {
+        const created = std.json.parseFromSliceLeaky(struct { structuredContent: struct { display_id: u32 } }, a, raw_result, .{ .ignore_unknown_fields = true }) catch null;
+        if (created == null or created.?.structuredContent.display_id == 0) {
+            healthy = false;
+            return failAlloc(out_a, name, "ACTION_OUTCOME_UNKNOWN", "The driver did not return a display ID. Creation was not replayed.", null);
+        }
+        sess.recordDisplay(created.?.structuredContent.display_id, tool_epoch);
+    } else if (display == .remove) {
+        sess.recordDisplay(displayId(work_args).?, null);
+    }
+    const final_result = (try applyHostFilterAlloc(a, raw_result, win_flt, app_flt, if (display == .list) sess else null)) orelse
+        if (display == .list) return failAlloc(out_a, name, "DRIVER_FAILED", "Cannot read the driver's display list.", null) else raw_result;
+    const wid = saved_wid orelse 0;
+    const new_target = wid > 0 and wid <= std.math.maxInt(u32) and sess.recordPreviewWindow(tool_epoch, @intCast(wid));
+    if (previous_count != sess.display_ids.count() or new_target) {
+        // Persist only an invalidation. Replaying events must never recapture an old ID.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        _ = d.store.emitEvent("ComputerDisplaysChanged", "computer", sess.key, "", 0, null) catch |err| {
+            std.log.warn("Could not notify the desktop of a display change: {s}", .{@errorName(err)});
+        };
+        d.event_cv.broadcast(io);
+    }
     // 9. Optional post-action `observe` / `postcondition` readback on the same live session
     if (observe_obj != null or postcondition_arr != null) {
         const read_tool = if (observe_obj != null) "get_window_state" else "verify_state";
@@ -703,12 +790,12 @@ test "desktop list filters remove unrelated records from structured results and 
     const a = arena.allocator();
     const windows = try applyHostFilterAlloc(a,
         \\{"content":[{"type":"text","text":"Found Kephal and Notes"}],"structuredContent":{"windows":[{"app_name":"Kephal","title":"Review"},{"app_name":"Notes"}]}}
-    , .{ .query = "kephal review" }, .{});
+    , .{ .query = "kephal review" }, .{}, null);
     try std.testing.expect(std.mem.indexOf(u8, windows.?, "Review") != null);
     try std.testing.expect(std.mem.indexOf(u8, windows.?, "Notes") == null);
     const apps = try applyHostFilterAlloc(a,
         \\{"structuredContent":{"apps":[{"name":"Editor","running":true},{"name":"Editor Beta","running":false},{"name":"Notes","pid":3}]}}
-    , .{}, .{ .query = "editor", .running_only = true });
+    , .{}, .{ .query = "editor", .running_only = true }, null);
     try std.testing.expect(std.mem.indexOf(u8, apps.?, "Editor") != null);
     try std.testing.expect(std.mem.indexOf(u8, apps.?, "Beta") == null);
     try std.testing.expect(std.mem.indexOf(u8, apps.?, "Notes") == null);

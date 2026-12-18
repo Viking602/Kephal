@@ -377,7 +377,7 @@ fn unlockActor(ctx: *const rpc.Ctx) void {
 }
 
 /// First runtime the planner can start: the requested one, then Go's order.
-fn pickPlannerRuntime(a: Allocator, probe_json: []const u8, wanted: []const u8) ?[]const u8 {
+fn pickPlannerRuntime(a: Allocator, data_dir: []const u8, probe_json: []const u8, wanted: []const u8) ?[]const u8 {
     var buf: [planner_runtimes.len + 1][]const u8 = undefined;
     buf[0] = wanted;
     @memcpy(buf[1..], &planner_runtimes);
@@ -385,7 +385,7 @@ fn pickPlannerRuntime(a: Allocator, probe_json: []const u8, wanted: []const u8) 
         var known = false;
         for (planner_runtimes) |r| known = known or std.mem.eql(u8, r, cand);
         if (!known) continue;
-        const exe = executor.resolveRuntimeExeAlloc(a, probe_json, cand) catch continue;
+        const exe = executor.resolveRuntimeExeAlloc(a, data_dir, probe_json, cand) catch continue;
         a.free(exe);
         return cand;
     }
@@ -415,7 +415,7 @@ fn generate(ctx: *const rpc.Ctx) anyerror![]u8 {
         settings_json = try ar.dupe(u8, d.settings_json);
         cwd = try resolveCwdLocked(ctx, ar, trim(p.project_id));
     }
-    const runtime = pickPlannerRuntime(ar, probe_json, normalizeAgent(p.runtime)) orelse return error.NoRuntimeAvailable;
+    const runtime = pickPlannerRuntime(ar, d.data_dir, probe_json, normalizeAgent(p.runtime)) orelse return error.NoRuntimeAvailable;
     if (title_gen.runtimeConfiguredModelAlloc(ar, settings_json, runtime)) |m| model = m;
 
     const prompt = try plannerPromptAlloc(ar, goal);

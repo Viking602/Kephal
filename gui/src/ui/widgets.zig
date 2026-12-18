@@ -796,6 +796,7 @@ pub const VirtualListOptions = struct {
     paint_overscan: f32 = 0,
     /// Optional out-params for GPU scroll-blit: scene item index right after rows (before scrollbar) and painted rect.
     out_rows_end: ?*usize = null,
+    out_row_clip: ?*usize = null,
     out_paint_rect: ?*Rect = null,
 };
 pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_row: RowView, options: VirtualListOptions) !void {
@@ -883,19 +884,27 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
     } else if (list.isFadingScrollbar()) {
         c.animateSubtle();
     }
-    var window = list.visibleRange(r.h, options.paint_overscan);
+    // Include the next band and its antialiasing margin without extending hit testing.
+    const padding = if (options.out_row_clip != null and @import("gpu").tracks_drawables and list.isActivelyScrolling()) (draw.ScrollBlit.prefetch_px + 16) / c.scale else 0;
+    var window = list.visibleRange(r.h, options.paint_overscan + padding);
     var paint = r;
     const old_hit_clip = layer.hit_clip;
     defer layer.hit_clip = old_hit_clip;
     if (options.paint_below > 0 and list.scroll_y < list.maxScroll()) {
         // Extend only the trailing edge. Keep the first row and scroll physics anchored at r.
-        window.last = @max(window.last, list.visibleRange(r.h, options.paint_below + options.paint_overscan).last);
+        window.last = @max(window.last, list.visibleRange(r.h, options.paint_below + options.paint_overscan + padding).last);
         paint.h += options.paint_below;
         layer.hit_clip = layer.hitClip();
         layer.clip = old_clip.intersect(paint);
     }
     try c.scene.pushClip(c.pixels(paint), 0);
     defer c.scene.popClip() catch unreachable;
+    if (options.out_row_clip) |idx| idx.* = c.scene.active_clip;
+    if (padding > 0) {
+        layer.hit_clip = layer.hitClip();
+        layer.clip.y -= padding;
+        layer.clip.h += 2 * padding;
+    }
     if (options.render_bg) |bg| try bg(c, r);
     // Snap scroll_y (not window.first_y - scroll_y) to whole device pixels while keeping
     // VirtualList.scroll_y high-precision for spring physics. Subtracting an integer-pixel

@@ -197,6 +197,7 @@ pub const WorkspaceAction = union(enum) {
     delete_file: []const u8,
     reveal_file: []const u8,
     open_external_file: []const u8,
+    preview_page: u64,
     open_file_line: FileLineTarget,
     select_change: []const u8,
     save_file: struct { path: []const u8, text: []const u8, digest: []const u8 = "" },
@@ -288,6 +289,9 @@ pub const WorkspaceState = struct {
     tab: WorkspaceTab = .files,
     sink: ActionSink = .{},
     files: files_diff.State,
+    // Keep the workspace editor (including unsaved edits and watcher updates)
+    // alive behind an explicitly opened local file.
+    external_preview: ?files_diff.State = null,
     git: git_github.State,
     terminal: terminal_view.State,
     browser: browser_view.State,
@@ -335,8 +339,14 @@ pub const WorkspaceState = struct {
         return .{ .files = files, .git = git, .terminal = terminal, .browser = try browser_view.State.init(a), .check_input = check_input };
     }
 
+    pub fn closeExternalPreview(self: *WorkspaceState) void {
+        if (self.external_preview) |*preview| preview.deinit();
+        self.external_preview = null;
+    }
+
     /// Release workspace textures while the UI renderer is still alive.
     pub fn deinit(self: *WorkspaceState) void {
+        self.closeExternalPreview();
         self.panels.deinit(self.files.allocator);
         self.browser.deinit();
         self.check_input.deinit();
@@ -1333,7 +1343,11 @@ fn paintWorkspace(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState, on_gl
     defer state.page_motion.apply(c, state, content_first, content_clips);
     if (state.launcher_open) return paintLauncher(c, pane, state);
     switch (state.tab) {
-        .files => try files_diff.paintFiles(c, pane, &state.files, state.sink),
+        .files => if (state.external_preview) |*preview| {
+            preview.ui_language = state.language;
+            try files_diff.paintFiles(c, pane, preview, state.sink);
+            if (preview.file_list_visible) state.closeExternalPreview();
+        } else try files_diff.paintFiles(c, pane, &state.files, state.sink),
         .changes => try files_diff.paintChanges(c, pane, &state.files, state.sink),
         .git_log => try git_github.paintLog(c, pane, &state.git, state.sink),
         .github => try git_github.paintHub(c, pane, &state.git, state.sink),

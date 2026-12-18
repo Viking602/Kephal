@@ -10,6 +10,7 @@ pub const protocol = app.protocol;
 pub const model_name = app.model_name;
 pub const model_studio = @import("model_studio.zig");
 pub const model_picker = @import("model_picker.zig");
+pub const controls = @import("controls.zig");
 pub const Language = app.i18n.Language;
 pub const Theme = ui.theme.Preset;
 pub const Str = []const u8;
@@ -39,7 +40,16 @@ pub const SettingsTab = enum(u8) {
         return values[@backingInt(t)];
     }
 };
-pub const ModelChoice = struct { provider: Str, model: Str, effort: Str = "" };
+pub const ModelChoice = struct {
+    provider: Str,
+    model: Str,
+    effort: Str = "",
+    source: Str = "",
+
+    pub fn directRef(choice: ModelChoice) protocol.BotModelRef {
+        return .{ .source = choice.source, .provider_id = choice.provider, .model_id = choice.model };
+    }
+};
 pub const RuntimeDefault = struct {
     runtime: Str,
     model: Str,
@@ -881,6 +891,9 @@ pub const Frame = struct {
     }
 };
 pub const paintSettingsModal = @import("settings_modal.zig").paintSettingsModal;
+pub const sheetRect = @import("settings_modal.zig").sheetRect;
+pub const settingsScrimColor = @import("settings_modal.zig").settingsScrimColor;
+pub const dialogScrimColor = @import("overlays.zig").dialogScrimColor;
 pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 

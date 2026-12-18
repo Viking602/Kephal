@@ -334,20 +334,56 @@ jobs:
               try std.testing.expect(comp.value.status.installed);
               try std.testing.expectEqualStrings("granted", comp.value.status.permission_state.accessibility);
 
+              const displays = try protocol.parse(protocol.ComputerDisplays, a, @embedFile("computer_displays"));
+              defer displays.deinit();
+              try std.testing.expectEqual(7, displays.value.epoch);
+              try std.testing.expectEqualSlices(u32, &.{ 42, 57 }, displays.value.display_ids);
+              try std.testing.expectEqualSlices(u32, &.{315}, displays.value.window_ids);
+
               const change = try protocol.parse(protocol.SettingsChange, a, @embedFile("settings_v2"));
               defer change.deinit();
               try std.testing.expect(change.value.probe and !change.value.quotas);
+
+              const bots = try protocol.parse(protocol.BotState, a, @embedFile("bot_state"));
+              defer bots.deinit();
+              try std.testing.expect(bots.value.has_older and bots.value.busy);
+              try std.testing.expectEqualStrings("label.txt", bots.value.approval.?.path);
+              try std.testing.expectEqualStrings(bots.value.active_message, bots.value.messages[4].turn_id);
+              try std.testing.expectEqualStrings(bots.value.routines[0].id, bots.value.messages[0].routine_id);
+              try std.testing.expectEqualStrings(bots.value.routines[0].name, bots.value.messages[0].routine_name);
+              try std.testing.expect(bots.value.routines[0].next_at > bots.value.messages[0].scheduled_for);
+              try std.testing.expect(!bots.value.models[0].ref.eql(bots.value.models[1].ref));
+              const BotRPC = struct { method: []const u8, params: protocol.BotRequest };
+              const examples = try protocol.parse([]const BotRPC, a, @embedFile("bot_requests"));
+              defer examples.deinit();
+              for (examples.value) |example| {
+                  if (std.mem.eql(u8, example.method, "bot.routine")) {
+                      const job = example.params.routine.?;
+                      if (example.params.routine_action.? == .save)
+                          try std.testing.expectEqualStrings(bots.value.routines[0].prompt, job.prompt)
+                      else
+                          try std.testing.expectEqualStrings(bots.value.routines[0].id, job.id);
+                  }
+                  if (std.mem.eql(u8, example.method, "bot.decide"))
+                      try std.testing.expectEqualStrings(bots.value.approval.?.id, example.params.approval_id);
+                  if (example.params.before_turn.len != 0)
+                      try std.testing.expectEqualStrings(bots.value.messages[0].turn_id, example.params.before_turn);
+              }
           }
           ZIGTEST
           zig test \
             --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
+            --dep bot_state --dep bot_requests --dep computer_displays \
             -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
             -Mshared=shared/src/mod.zig \
             -Mconnect_info=protocol/rpc-fixtures/connect_info.json \
             -Mupdater_status=protocol/rpc-fixtures/updater_status.json \
             -Mcomputer_status=protocol/rpc-fixtures/computer_status.json \
-            -Msettings_v2=protocol/rpc-fixtures/settings-v2.json
+            -Mcomputer_displays=protocol/rpc-fixtures/computer_displays.json \
+            -Msettings_v2=protocol/rpc-fixtures/settings-v2.json \
+            -Mbot_state=protocol/rpc-fixtures/bot_state.json \
+            -Mbot_requests=protocol/rpc-fixtures/bot_requests.json
 
   nix-linux-check:
     name: Linux Nix Package Check (x86_64)

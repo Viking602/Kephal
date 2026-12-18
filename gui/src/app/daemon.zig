@@ -204,7 +204,7 @@ pub fn shutdownIfIdle(a: Allocator, io: std.Io, data_dir: []const u8) bool {
         pong.deinit();
         if (!idle) return false;
         if (clients <= 1) {
-            if (client.typed(bool, a, "shutdown", "", null, 1000)) |res| {
+            if (client.typed(bool, a, "shutdown", "", .{ .if_idle = true }, 1000)) |res| {
                 const ok = res.value;
                 res.deinit();
                 return ok;

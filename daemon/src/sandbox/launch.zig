@@ -384,6 +384,7 @@ pub fn buildPolicy(a: Allocator, in: Input) !?Policy {
         const dd = try clean(a, in.data_dir);
         const subs = [_]struct { name: []const u8, access: Access, why: []const u8 }{
             .{ .name = "runtime-profiles", .access = .rw, .why = "isolated runtime profiles" },
+            .{ .name = "runtime-cli", .access = .ro, .why = "managed agent binaries and helpers" },
             .{ .name = "plugin-data", .access = .rw, .why = "hook shim plugin data" },
             .{ .name = "extensions", .access = .ro, .why = "skills & plugins" },
             .{ .name = "nodes", .access = .ro, .why = "DAG node plugins" },
@@ -1035,6 +1036,8 @@ test "launch: bwrap, systemd-run, nsjail and container argv follow Go argv.go" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io(), ".", a);
     try tmp.dir.createDirPath(io(), "proj/secrets");
+    try tmp.dir.createDirPath(io(), "runtime-cli");
+    const packages = try std.fs.path.join(a, &.{ root, "runtime-cli" });
     const proj = try std.fs.path.join(a, &.{ root, "proj" });
     const run_dir = try std.fs.path.join(a, &.{ root, "run" });
     var in: Input = .{
@@ -1042,6 +1045,7 @@ test "launch: bwrap, systemd-run, nsjail and container argv follow Go argv.go" {
         .backend_path = "/usr/bin/bwrap",
         .project = proj,
         .cwd = proj,
+        .data_dir = root,
         .home = "/home/u",
         .network = false,
         .writable_dirs = &.{run_dir},
@@ -1059,6 +1063,7 @@ test "launch: bwrap, systemd-run, nsjail and container argv follow Go argv.go" {
     try std.testing.expect(hasSeq(bw, &.{"--unshare-net"}));
     try std.testing.expect(hasSeq(bw, &.{ "--tmpfs", "/home/u" }));
     try std.testing.expect(hasSeq(bw, &.{ "--ro-bind-try", proj, proj }));
+    try std.testing.expect(hasSeq(bw, &.{ "--ro-bind-try", packages, packages }));
     try std.testing.expect(hasSeq(bw, &.{ "--bind-try", run_dir, run_dir }));
     const secrets = try std.fs.path.join(a, &.{ proj, "secrets" });
     try std.testing.expect(hasSeq(bw, &.{ "--perms", "0000", "--tmpfs", secrets, "--remount-ro", secrets }));

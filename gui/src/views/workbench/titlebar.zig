@@ -600,13 +600,13 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
     {
         const slot = rect(edge - 56, bar.y + (bar.h - 28) / 2, 56, 28);
         const show_right = workspaceTarget(f) and s.surface.chrome().workspace_pane;
-        if (f.thread.ID.len != 0 and s.mode == .chat and s.surface.chrome().drawer) {
+        if (!s.bot_active and f.thread.ID.len != 0 and s.mode == .chat and s.surface.chrome().drawer) {
             const drawer_r = s.chrome.hit(rect(if (show_right) slot.x else slot.right() - 26, slot.y + 1, 26, 26));
             if ((try dockToggleButton(c, b.id("drawer.toggle"), drawer_r, .panel_bottom, s.drawer_open, s.tr("Toggle Git log (Ctrl+J)", "切换 Git 提交记录 (Ctrl+J)"))).clicked) try f.emit(.toggle_drawer);
         }
         if (show_right) {
             const ws_r = s.chrome.hit(rect(slot.right() - 26, slot.y + 1, 26, 26));
-            if ((try dockToggleButton(c, b.id("workspace.toggle"), ws_r, .panel_right, s.workspace_open, s.tr("Toggle workspace panel (Ctrl+\\)", "切换工作区 (Ctrl+\\)"))).clicked) try f.emit(.toggle_workspace_pane);
+            if ((try dockToggleButton(c, b.id("workspace.toggle"), ws_r, .panel_right, if (s.bot_active) s.bot_details_visible else s.workspace_open, if (s.bot_active) s.tr("Bot details", "Bot 详情") else s.tr("Toggle workspace panel (Ctrl+\\)", "切换工作区 (Ctrl+\\)"))).clicked) try f.emit(.toggle_workspace_pane);
         }
         edge = slot.x - 8;
     }
@@ -634,12 +634,25 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
     x += 34 + 8;
     if (edge - x >= 50) x += try paintBrand(c, x, bar);
     x += 8;
+    if (s.bot_active) {
+        if (s.bots.current()) |item| {
+            const scope = for (f.snap.Projects orelse &.{}) |proj| {
+                if (b.same(proj.ID, item.project_id)) break proj.Name;
+            } else s.tr("All projects", "全部项目");
+            if (edge - x > 80) {
+                const label = if (item.invalidated) s.tr("Project removed", "项目已移除") else scope;
+                const area = rect(x, bar.y + (bar.h - 26) / 2, @min(205, edge - x), 26);
+                try b.bot.avatar(f, rect(area.x + 5, area.y + 5, 16, 16), item);
+                try c.label(area.inset(.{ .left = 25 }), label, 12, c.palette.text_muted, false);
+            }
+        }
+    }
     const project_name = std.mem.trim(u8, f.project.Name, " \t\r\n");
     const branch_name = f.branchHead().name;
     const checking_branch = s.branches_loading and s.branch_head == null and
         (f.project.GitRoot.len > 0 or f.project.Branch.len > 0 or f.thread.Branch.len > 0);
     const has_section = s.surface.chrome().project_chip and (project_name.len != 0 or branch_name.len != 0 or s.mode != .chat);
-    if (has_section and edge - x >= 62) {
+    if (!s.bot_active and has_section and edge - x >= 62) {
         try c.box(rect(x + 1, bar.y + (bar.h - 13) / 2, 1, 13), 0, b.ui.theme.withAlpha(c.palette.border_strong, 0.42));
         x += 11;
         const named = project_name.len != 0;

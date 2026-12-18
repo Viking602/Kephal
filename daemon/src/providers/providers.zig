@@ -147,6 +147,12 @@ pub const CodexHostOAuth = struct {
 /// Read-only inspection of host `$CODEX_HOME/auth.json` or `~/.codex/auth.json`.
 /// Returns OAuth credentials ONLY when ChatGPT OAuth tokens are present (never mutates host files).
 pub fn readCodexHostOAuthAlloc(a: Allocator, child_env: ?*const std.process.Environ.Map) ?CodexHostOAuth {
+    return readCodexHostOAuthForAccountAlloc(a, child_env, null) catch null;
+}
+
+/// Compare the cached account with the same file snapshot as the access token.
+/// A logout or account switch can precede the next background account probe.
+pub fn readCodexHostOAuthForAccountAlloc(a: Allocator, child_env: ?*const std.process.Environ.Map, expected: ?std.json.ObjectMap) !?CodexHostOAuth {
     const codex_home: ?[]const u8 = blk: {
         if (child_env) |ce| {
             if (ce.get("CODEX_HOME")) |v| if (std.mem.trim(u8, v, " \t\r\n").len > 0) break :blk std.mem.trim(u8, v, " \t\r\n");
@@ -182,6 +188,19 @@ pub fn readCodexHostOAuthAlloc(a: Allocator, child_env: ?*const std.process.Envi
     const access = qJsonStr(tokens.object, "access_token");
     if (access.len == 0) return null;
     const acc_id = qJsonStr(tokens.object, "account_id");
+    if (expected) |account| {
+        const id = qJsonStr(account, "account_id");
+        if (id.len > 0 and !std.mem.eql(u8, id, acc_id)) return error.CodexOAuthAccountChanged;
+        const auth = @import("../runtime/auth.zig");
+        var actual = (try auth.parseCodexAuthJsonAlloc(a, raw)) orelse return null;
+        defer actual.deinit(a);
+        inline for (.{ "email", "workspace" }) |field| {
+            const before = qJsonStr(account, field);
+            const after = @field(actual, field);
+            if (before.len > 0 and after.len > 0 and !std.ascii.eqlIgnoreCase(before, after))
+                return error.CodexOAuthAccountChanged;
+        }
+    }
     return .{
         .access_token = a.dupe(u8, access) catch return null,
         .account_id = a.dupe(u8, acc_id) catch {
@@ -623,7 +642,6 @@ pub const ProviderProxy = struct {
         http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"not found\"}");
     }
 };
-
 
 /// Upper bound for one streamed turn.
 const stream_timeout_ms: u32 = 30 * 60_000;
@@ -4034,7 +4052,6 @@ test "LoopbackServer drops a client that sends no request within the read timeou
     while (srv.activeConnections() != 0 and i < 400) : (i += 1) io.sleep(.fromMilliseconds(5), .awake) catch {};
     try std.testing.expectEqual(@as(usize, 0), srv.activeConnections());
 }
-
 
 test "Issue #24: codexRouteAlloc routes openai-responses custom providers directly with env_key, headers, and stripped model ID" {
     const a = std.testing.allocator;

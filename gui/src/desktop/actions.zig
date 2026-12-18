@@ -5,6 +5,7 @@ const wb = root.wb;
 const st = root.settings;
 const p = root.app.protocol;
 const data = @import("data.zig");
+const bots = @import("bot.zig");
 const platform = root.ui.platform;
 const Str = root.Str;
 const same = wb.same;
@@ -228,13 +229,6 @@ fn resolveWorkspaceDiskPath(a: std.mem.Allocator, root_dir: Str, folders: []cons
     return std.fs.path.resolveAlloc(a, &.{ root_dir, path });
 }
 
-fn ensureLocalFileExists(io: std.Io, path: Str) !void {
-    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.FileNotFound,
-        else => return err,
-    };
-}
-
 fn fileUrlFromPath(a: std.mem.Allocator, path: Str) !Str {
     const norm = try a.dupe(u8, path);
     for (norm) |*ch| if (ch.* == '\\') {
@@ -253,7 +247,9 @@ test "local preview URLs preserve literal path characters after a single decode"
     try std.testing.expectEqualStrings("file:///C:/repo/a%20b.html", try fileUrlFromPath(a, "C:\\repo\\a b.html"));
 }
 
-fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
+const FileLines = struct { first: usize, last: usize };
+
+fn citationLines(url: Str) FileLines {
     var first: usize = 0;
     var last: usize = 0;
     if (std.mem.indexOf(u8, url, "#L")) |i| {
@@ -261,21 +257,87 @@ fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
         first = std.fmt.parseInt(usize, range.first(), 10) catch 0;
         last = if (range.next()) |end| std.fmt.parseInt(usize, std.mem.trimStart(u8, end, "L"), 10) catch first else first;
     }
+    return .{ .first = first, .last = last };
+}
+
+fn showFiles(d: *D) !void {
+    d.pane.launcher_open = false;
     d.pane.tab = .files;
     d.prefs.value.WorkspacePage = @backingInt(d.pane.tab);
     if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
     d.changed();
-    if (same(d.pane.files.path, path)) {
-        d.pane.files.revealLines(first, last);
-        return;
-    }
-    const ticket = try d.submit("file", p.FileParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Path = path });
-    d.citation = .{ .ticket = ticket, .first = first, .last = last };
 }
 
-fn externalChatFile(d: *D, root_dir: Str, url: Str) !wb.markdown_view.ExternalFile {
-    const projects: []const p.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
-    return wb.markdown_view.externalFile(d.c.temp(), root_dir, projects, url);
+fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
+    d.pane.closeExternalPreview();
+    try showFiles(d);
+    const lines = citationLines(url);
+    if (same(d.pane.files.path, path)) {
+        d.pane.files.file_list_visible = false;
+        d.pane.files.revealLines(lines.first, lines.last);
+        return;
+    }
+    if (d.pane.files.dirty()) {
+        d.pane.files.file_list_visible = false;
+        return d.pane.files.setPendingOpen(path);
+    }
+    const ticket = try d.submit("file", p.FileParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Path = path });
+    d.citation = .{ .ticket = ticket, .first = lines.first, .last = lines.last };
+}
+
+const page_bytes = 128 * 1024;
+
+// Read only the requested page. A UTF-8 scalar crossing a page boundary
+// belongs to the page containing its first byte.
+fn previewFile(d: *D, path: Str, index: u64, force_hex: bool) !void {
+    const cwd = std.Io.Dir.cwd();
+    if ((try cwd.statFile(d.io, path, .{})).kind != .file) return error.InvalidFilePath;
+    const file = try cwd.openFile(d.io, path, .{ .allow_directory = false });
+    defer file.close(d.io);
+    const stat = try file.stat(d.io);
+    if (stat.kind != .file) return error.InvalidFilePath;
+    const count = 1 + (stat.size -| 1) / page_bytes;
+    if (index >= count) return error.InvalidFilePath;
+    const offset = index * page_bytes;
+    const temp = d.c.temp();
+    const buf = try temp.alloc(u8, @intCast(@min(stat.size - offset, page_bytes + 3)));
+    const raw = buf[0..try file.readPositionalAll(d.io, buf, offset)];
+    var start: usize = 0;
+    if (index != 0) while (start < @min(3, raw.len) and raw[start] & 0xc0 == 0x80) {
+        start += 1;
+    };
+    var end = @min(page_bytes, raw.len);
+    while (end < raw.len and raw[end] & 0xc0 == 0x80) end += 1;
+    var text = raw[start..end];
+    const hex = force_hex or std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text);
+    if (hex) {
+        var out: std.Io.Writer.Allocating = .init(temp);
+        const bytes = raw[0..@min(page_bytes, raw.len)];
+        var pos: usize = 0;
+        while (pos < bytes.len) : (pos += 16) {
+            try out.writer.print("{x:0>8}  ", .{offset + pos});
+            for (bytes[pos..@min(pos + 16, bytes.len)]) |byte| try out.writer.print("{x:0>2} ", .{byte});
+            try out.writer.writeByte('\n');
+        }
+        text = out.written();
+    }
+
+    var preview = try root.workspace.files_diff.State.init(d.a);
+    errdefer preview.deinit();
+    try preview.loadDocument(.{ .Path = path, .Text = text });
+    preview.preview_page = .{ .index = index, .count = if (!hex and offset + end == stat.size) index + 1 else count, .hex = hex };
+    if (hex) preview.markdown_preview = false;
+    d.pane.closeExternalPreview();
+    d.pane.external_preview = preview;
+    d.c.requestFrame();
+}
+
+fn preferSystemViewer(path: Str) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_]Str{ ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".mp3", ".wav", ".m4a", ".flac", ".mp4", ".mov", ".webm", ".mkv" }) |suffix| {
+        if (std.ascii.eqlIgnoreCase(ext, suffix)) return true;
+    }
+    return false;
 }
 
 fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
@@ -296,37 +358,35 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
             else => return err,
         }
     }
-    const file = try externalChatFile(d, root_dir, url);
-    const abs = try file.checkedPath(temp, d.io);
-    const in_registered_project = file.project_root_len != 0;
-    const is_image = wb.markdown_view.isLocalImagePath(abs);
-    switch (mode) {
-        .reveal => {
-            try ensureLocalFileExists(d.io, abs);
-            return platform.revealPath(d.a, abs);
-        },
-        .external => {
-            if (!in_registered_project and !is_image) return error.FileOutsideWorkspace;
-            try ensureLocalFileExists(d.io, abs);
-            return platform.openPath(d.a, abs);
-        },
-        .normal => {
-            if (is_image) {
-                try ensureLocalFileExists(d.io, abs);
-                d.work.lightbox.openImage(abs, std.fs.path.basename(abs));
-                d.c.requestFrame();
-                return;
-            }
-            if (in_registered_project) {
-                try ensureLocalFileExists(d.io, abs);
-                return platform.revealPath(d.a, abs);
-            }
-            return error.FileOutsideWorkspace;
-        },
+    const path = try wb.markdown_view.clickedFile(temp, root_dir, url);
+    const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
+    if (mode == .reveal or stat.kind == .directory) return platform.revealPath(d.a, path);
+    if (stat.kind != .file) return error.InvalidFilePath;
+    if (mode == .external) return platform.openPath(d.a, path);
+    if (wb.markdown_view.isLocalImagePath(path)) {
+        d.work.lightbox.openImage(path, std.fs.path.basename(path));
+        d.c.requestFrame();
+        return;
     }
+    // Only hand passive document/media formats to an associated application
+    // on a normal click. Scripts and unknown formats use the read-only pane.
+    if (preferSystemViewer(path) and !(std.Io.File.Permissions.has_executable_bit and stat.permissions.toMode() & 0o111 != 0)) {
+        const real = try std.Io.Dir.cwd().realPathFileAlloc(d.io, path, temp);
+        if (preferSystemViewer(real)) {
+            if (platform.openPath(d.a, real)) |_| return else |_| {}
+        }
+    }
+    try previewFile(d, path, 0, false);
+    const lines = citationLines(url);
+    const preview = &d.pane.external_preview.?;
+    if (!preview.preview_page.?.hex and lines.first > 0) {
+        preview.markdown_preview = false;
+        preview.revealLines(lines.first, lines.last);
+    }
+    try showFiles(d);
 }
 
-test "chat image links resolve from the thread worktree inside a registered parent" {
+test "clicked image links resolve from the worktree but passive loads remain confined" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -351,11 +411,91 @@ test "chat image links resolve from the thread worktree inside a registered pare
     try t.expect(lightbox.open);
     try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "repos/web/screen 1.png", a), lightbox.path_buf[0..lightbox.path_len]);
     try t.expectError(error.FileNotFound, openChatLink(&d, "../web/missing.png", .normal));
-    try t.expectError(error.FileOutsideWorkspace, openChatLink(&d, "../../private.png", .normal));
+    const projects = d.store.snapshot.?.value.Projects.?;
+    try t.expectError(error.FileOutsideWorkspace, wb.markdown_view.externalFile(a, worktree, projects, "../../private.png"));
+    try openChatLink(&d, "../../private.png", .normal);
+    try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(t.io, "private.png", a), lightbox.path_buf[0..lightbox.path_len]);
     if (@import("builtin").os.tag != .windows) {
         try tmp.dir.symLink(t.io, "../../private.png", "repos/web/link.png", .{});
-        try t.expectError(error.FileOutsideWorkspace, openChatLink(&d, "../web/link.png", .normal));
+        const automatic = try wb.markdown_view.externalFile(a, worktree, projects, "../web/link.png");
+        try t.expectError(error.FileOutsideWorkspace, automatic.checkedPath(a, t.io));
     }
+}
+
+test "chat opens any external file without replacing the workspace editor or making a file RPC" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "repo");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "设计 #1.md", .data = "# 开发记录\n第二行" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "README", .data = "external" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "script.command", .data = "#!/bin/sh\nexit 42" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "unknown.外部", .data = "\x00\xff\x01" });
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.c.beginFrame(800, 600, 1, 0);
+    const a = d.c.temp();
+    const repo = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
+    const doc = try tmp.dir.realPathFileAlloc(t.io, "设计 #1.md", a);
+    const url = try fileUrlFromPath(a, doc);
+    try openChatLink(&d, url, .normal);
+    try t.expectEqualStrings(doc, d.pane.external_preview.?.path);
+    const snap = try std.json.Stringify.valueAlloc(a, p.Snapshot{
+        .Projects = &.{.{ .ID = "p", .Path = repo }},
+        .Threads = &.{.{ .ID = "t", .ProjectID = "p", .Worktree = repo }},
+    }, .{});
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, t.allocator, snap), "t");
+    try d.pane.files.loadDocument(.{ .Path = "README", .Text = "saved" });
+    try d.pane.files.editor.setText("unsaved");
+    try openChatLink(&d, url, .normal);
+    try t.expect(d.work.workspace_open and d.pane.tab == .files);
+    try t.expect(d.pane.external_preview.?.markdown_preview);
+    try t.expectEqualStrings("# 开发记录\n第二行", d.pane.external_preview.?.editor.text());
+    try openChatLink(&d, try std.mem.concat(a, u8, &.{ url, "#L2-L2" }), .normal);
+    try t.expect(!d.pane.external_preview.?.markdown_preview);
+    try t.expectEqualStrings("第二行", d.pane.external_preview.?.editor.selectedText());
+    try openChatLink(&d, "../README", .normal);
+    try t.expectEqualStrings("external", d.pane.external_preview.?.editor.text());
+    try openChatLink(&d, "../script.command", .normal);
+    try t.expectEqualStrings("#!/bin/sh\nexit 42", d.pane.external_preview.?.editor.text());
+    try openChatLink(&d, "../unknown.外部", .normal);
+    try t.expect(d.pane.external_preview.?.preview_page.?.hex);
+    try t.expect(std.mem.indexOf(u8, d.pane.external_preview.?.editor.text(), "00 ff 01") != null);
+    try t.expectError(error.FileNotFound, openChatLink(&d, "../missing.txt", .normal));
+    try t.expectError(error.FileOutsideWorkspace, openChatLink(&d, "file://server/secret.md", .normal));
+    try t.expectError(error.InvalidFilePath, openChatLink(&d, "../bad%00.txt", .normal));
+    try openChatLink(&d, "README", .normal);
+    try t.expect(d.pane.external_preview == null);
+    try t.expect(d.pane.files.dirty());
+    try t.expectEqualStrings("unsaved", d.pane.files.editor.text());
+    try openChatLink(&d, "other.zig", .normal);
+    try t.expectEqualStrings("other.zig", d.pane.files.pending_open_path.?);
+}
+
+test "external preview pages do not split UTF-8 or discard data at the boundary" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.c.beginFrame(800, 600, 1, 0);
+    const a = d.c.temp();
+    const content = try a.alloc(u8, page_bytes + 5);
+    @memset(content[0 .. page_bytes - 1], 'a');
+    @memcpy(content[page_bytes - 1 ..], "中文");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "large", .data = content });
+    try openChatLink(&d, try tmp.dir.realPathFileAlloc(t.io, "large", a), .normal);
+    try t.expectEqualStrings(content[0 .. page_bytes + 2], d.pane.external_preview.?.editor.text());
+    try workspaceAction(&d, .{ .preview_page = 1 });
+    try t.expectEqualStrings("文", d.pane.external_preview.?.editor.text());
+    try workspaceAction(&d, .{ .preview_page = 0 });
+    try t.expectEqualStrings(content[0 .. page_bytes + 2], d.pane.external_preview.?.editor.text());
+    content[0] = 0;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "binary", .data = content });
+    try openChatLink(&d, try tmp.dir.realPathFileAlloc(t.io, "binary", a), .normal);
+    try workspaceAction(&d, .{ .preview_page = 1 });
+    try t.expectEqualStrings("00020000  b8 ad e6 96 87 \n", d.pane.external_preview.?.editor.text());
 }
 
 pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
@@ -370,6 +510,9 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
     }
     const pref = &d.prefs.value;
     switch (action) {
+        .select_bot => |id| try bots.handle(d, .{ .select = id }),
+        .bot_panel => |page| try bots.show(d, page),
+        .bot_send => |msg| try bots.send(d, msg.id, msg.conversation, msg.text),
         .select_project => |id| try projectSelect(d, id),
         .toggle_project_collapsed => |v| try setProjectCollapsed(d, v.project_id, v.collapsed),
         .select_thread => |v| {
@@ -426,7 +569,10 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             }
         },
         .steer_run => |v| try d.send(d.store.active_project, v, true),
-        .cancel_run => |v| try d.rpc("run.cancel", v),
+        .cancel_run => |v| if (d.work.bot_active and same(v.RunID, d.bots.chatView().state.active_message))
+            try bots.handle(d, .stop)
+        else
+            try d.rpc("run.cancel", v),
         .select_model => |v| {
             const rt = try runtimeId(v.runtime);
             if (d.store.active_thread.len != 0) try d.rpc("thread.config", .{ .ThreadID = d.store.active_thread, .Runtime = rt, .Model = v.model });
@@ -443,7 +589,13 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.work.compose.has_resolved = false;
             d.changed();
         },
-        .decide_approval, .answer_ask_user => |v| try d.rpc("approval.decide", v),
+        .decide_approval, .answer_ask_user => |v| {
+            const approval = d.bots.chatView().state.approval;
+            if (d.work.bot_active and approval != null and same(v.ID, approval.?.id))
+                try bots.handle(d, .{ .decide = .{ .id = v.ID, .decision = v.Decision } })
+            else
+                try d.rpc("approval.decide", v);
+        },
         .answer_async_ask => |v| try d.sendAsyncAskAnswer(v.thread_id, v.run_id, v.text),
         .open_settings => try d.settingsTab(.appearance),
         .open_command_palette => try d.modal.showPalette(),
@@ -589,7 +741,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             for (files) |path| try attachToQueueEdit(d, path);
         },
         .unarchive_thread => |v| try d.rpc("thread.unarchive", .{ .ThreadID = v.ThreadID }),
-        .generate_thread_title => |tid| try d.rpc("thread.generate_title", .{ .ThreadID = tid, .Force = true }),
+        .generate_thread_title => |tid| try d.generateTitle(tid, null),
         .open_project_settings => |pid| {
             if (pid.len > 0) try projectSelect(d, pid);
             try d.settingsTab(.projects);
@@ -741,7 +893,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 const full = if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, path)) |rel|
                     try resolveWorkspaceDiskPath(temp, root_dir, folders, rel)
                 else |err| switch (err) {
-                    error.FileOutsideWorkspace, error.NoActiveProject => try (try externalChatFile(d, root_dir, path)).checkedPath(temp, d.io),
+                    error.FileOutsideWorkspace, error.NoActiveProject => try wb.markdown_view.clickedFile(temp, root_dir, path),
                     else => return err,
                 };
                 break :blk try fileUrlFromPath(temp, full);
@@ -1088,7 +1240,7 @@ fn command(d: *D, name: Str) !void {
         d.prefs.value.WorkspaceBottom = d.work.workspace_bottom;
         d.changed();
         if (!d.work.workspace_open) try d.togglePane();
-    } else if (std.meta.stringToEnum(wb.StudioMode, name)) |mode| try workAction(d, .{ .switch_studio_mode = mode });
+    } else if (same(name, "new_bot")) try bots.show(d, .create) else if (std.meta.stringToEnum(wb.StudioMode, name)) |mode| try workAction(d, .{ .switch_studio_mode = mode });
 }
 pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
     switch (action) {
@@ -1516,7 +1668,15 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
     const tid = d.store.active_thread;
     const pid = d.store.active_project;
     switch (a) {
-        .open_file => |path| try d.rpc("file", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
+        .open_file => |path| {
+            d.pane.closeExternalPreview();
+            try d.rpc("file", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path });
+        },
+        .preview_page => |index| if (d.pane.external_preview) |*preview| {
+            const markdown = preview.markdown_preview;
+            try previewFile(d, preview.path, index, preview.preview_page.?.hex);
+            if (!markdown) d.pane.external_preview.?.markdown_preview = false;
+        },
         .open_dir => |path| try data.openDirChain(d, path),
         .refresh_files => try data.refreshFilesTree(d),
         .delete_file => |path| try d.rpc("file.delete", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
@@ -1533,6 +1693,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             try platform.openPath(d.a, full);
         },
         .open_file_line => |v| {
+            d.pane.closeExternalPreview();
             d.pane.tab = .files;
             d.prefs.value.WorkspacePage = @backingInt(d.pane.tab);
             if (!d.work.workspace_open) try d.togglePane();

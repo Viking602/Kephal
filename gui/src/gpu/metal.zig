@@ -174,9 +174,31 @@ pub fn ioSurfaceTexture(device: Obj, surface: Obj, w: u32, h: u32, usage: usize)
     send(void, desc, "setStorageMode:", .{mode});
     return send(Obj, device, "newTextureWithDescriptor:iosurface:plane:", .{ desc, surface, @as(usize, 0) }) orelse error.MetalTexture;
 }
-pub fn waitScheduled(cb: Obj) void {
+extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+pub const Status = enum(usize) { scheduled = 3, completed = 4, failed = 5 };
+
+pub fn pending(cb: Obj) bool {
+    return cb != null and send(usize, cb, "status", .{}) < @backingInt(Status.completed);
+}
+
+// Metal's synchronous waits have no deadline. Keep the common ready path to one status read.
+pub fn waitFor(cb: Obj, target: Status) !void {
     if (cb == null) return;
-    send(void, cb, "waitUntilScheduled", .{});
+    var status = send(usize, cb, "status", .{});
+    if (status < @backingInt(target)) {
+        const deadline = clock_gettime_nsec_np(.UPTIME_RAW) + 100 * std.time.ns_per_ms;
+        var pause: isize = 20 * std.time.ns_per_us;
+        while (status < @backingInt(target)) {
+            if (clock_gettime_nsec_np(.UPTIME_RAW) >= deadline) return error.GpuTimeout;
+            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = pause }, null);
+            pause = @min(pause * 2, std.time.ns_per_ms);
+            status = send(usize, cb, "status", .{});
+        }
+    }
+    if (status == @backingInt(Status.failed)) {
+        fail(get(cb, "error"));
+        return error.MetalSubmission;
+    }
 }
 pub fn buffer(device: Obj, size: usize) !Obj {
     return send(Obj, device, "newBufferWithLength:options:", .{ size, 0 }) orelse error.MetalBuffer;
@@ -200,10 +222,5 @@ pub fn end(enc: Obj) void {
     send(void, enc, "endEncoding", .{});
 }
 pub fn wait(cb: Obj) !void {
-    if (cb == null) return;
-    send(void, cb, "waitUntilCompleted", .{});
-    if (send(usize, cb, "status", .{}) == 5) {
-        fail(get(cb, "error"));
-        return error.MetalSubmission;
-    }
+    return waitFor(cb, .completed);
 }

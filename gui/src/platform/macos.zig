@@ -43,6 +43,8 @@ extern "c" fn kephal_macos_window_is_maximized(?*const Handle) bool;
 extern "c" fn kephal_macos_window_is_fullscreen(?*const Handle) bool;
 extern "c" fn kephal_macos_window_in_live_resize(?*const Handle) bool;
 extern "c" fn kephal_macos_window_set_background_dark(?*Handle, bool) void;
+extern "c" fn kephal_macos_sync_agent_previews(?*Handle, [*]const u32, usize, [*]const u32, usize, bool) void;
+extern "c" fn kephal_macos_layout_agent_previews(?*Handle, f32, f32, f32, f32, f32, f32, f32, f32) void;
 extern "c" fn kephal_macos_window_set_app_icon(?*Handle, [*]const u8, u32, u32) void;
 extern "c" fn kephal_macos_window_bounds(?*const Handle, *i32, *i32, *i32, *i32) bool;
 extern "c" fn kephal_macos_window_set_position(?*Handle, i32, i32) void;
@@ -422,6 +424,14 @@ pub const Window = struct {
 
     pub fn setBackgroundDark(self: *Window, dark: bool) void {
         kephal_macos_window_set_background_dark(self.handle, dark);
+    }
+
+    pub fn syncAgentPreviews(self: *Window, ids: []const u32, windows: []const u32, zh: bool) void {
+        kephal_macos_sync_agent_previews(self.handle, ids.ptr, ids.len, windows.ptr, windows.len, zh);
+    }
+
+    pub fn layoutAgentPreviews(self: *Window, area: @import("core").geometry.Rect, dock: @import("core").geometry.Rect) void {
+        kephal_macos_layout_agent_previews(self.handle, area.x, area.y, area.w, area.h, dock.x, dock.y, dock.w, dock.h);
     }
 
     pub fn setAppIcon(self: *Window, rgba: []const u8, width: u32, height: u32) void {
