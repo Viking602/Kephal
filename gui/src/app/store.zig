@@ -192,6 +192,8 @@ pub const AppStore = struct {
     explicitly_offline: bool = false,
     outdated_version: bool = false,
     refresh_storage: bool = false,
+    refresh_displays: bool = false,
+    finished_display_epoch: i64 = 0,
     last_error: ?anyerror = null,
     event_cursor: i64 = 0,
     timeline_cutoff: i64 = 0,
@@ -370,6 +372,15 @@ pub const AppStore = struct {
             if (same(run.ThreadID, thread) and same(run.ID, run_id)) return run.Epoch;
         }
         return null;
+    }
+
+    pub fn previewEpoch(self: *const AppStore) u64 {
+        if (!self.connected or self.active_thread.len == 0) return 0;
+        for (self.active_runs) |run| {
+            if (run.Epoch > 0 and run.Epoch != self.finished_display_epoch and
+                same(run.ThreadID, self.active_thread) and same(run.State, "running")) return @intCast(run.Epoch);
+        }
+        return 0;
     }
 
     fn switchTimeline(self: *AppStore, project: []const u8, thread: []const u8) bool {
@@ -647,6 +658,17 @@ pub const AppStore = struct {
     pub fn applyEvent(self: *AppStore, ev: p.DaemonEvent) void {
         if (ev.seq <= self.event_cursor) return;
         self.event_cursor = ev.seq;
+        if (same(ev.kind, "ComputerDisplaysChanged")) {
+            if (same(ev.thread_id, self.active_thread)) self.refresh_displays = true;
+            return;
+        }
+        if (same(ev.kind, "RunFinished") or same(ev.kind, "RunCancelling")) {
+            if (self.liveEpoch(ev.thread_id, ev.run_id)) |epoch| {
+                if (same(ev.thread_id, self.active_thread)) self.finished_display_epoch = epoch;
+            }
+        }
+        // Bot messages have their own snapshot. Run and thread events still update the workbench.
+        if (same(ev.kind, "BotChanged") or same(ev.kind, "BotProgress")) return;
         if (same(ev.kind, "StorageMaintained")) {
             self.refresh_storage = true;
             self.mark(.{ .settings = true });
@@ -665,7 +687,10 @@ pub const AppStore = struct {
         if (!online) self.discardLastLive();
         self.explicitly_offline = !online;
         const cleared = !online and self.active_runs.len != 0;
-        if (!online) self.active_runs = &.{};
+        if (!online) {
+            self.active_runs = &.{};
+            self.finished_display_epoch = 0;
+        }
         if (self.connected == online) {
             if (cleared) self.mark(.{ .sidebar = true, .chat = true });
             return;
@@ -748,7 +773,7 @@ pub const AppStore = struct {
                 const was_online = self.connected;
                 if (!self.explicitly_offline) self.setOnline(true);
                 if (result.response.value.@"error" != null) {
-                    if (same(item.method, "thread.markers")) return;
+                    if (same(item.method, "thread.markers") or same(item.method, "computer.displays")) return;
                     return error.RemoteError;
                 }
                 if (same(item.method, "thread.markers")) {
@@ -928,6 +953,34 @@ test "send acknowledgement shows active work before polling and queued sends pre
     ), "");
     try store.acceptSentRun(sent);
     try std.testing.expectEqual(0, store.active_runs.len);
+}
+
+test "display changes coalesce without invalidating the timeline or replaying old events" {
+    var store = try AppStore.init(std.testing.allocator, "");
+    defer store.deinit();
+    try store.select("p", "active");
+    store.setOnline(true);
+    store.active_runs = &.{.{ .ThreadID = "active", .ID = "r", .State = "running", .Epoch = 6 }};
+    try std.testing.expectEqual(6, store.previewEpoch());
+    store.refresh_snapshot = false;
+    store.applyEvent(.{ .seq = 14, .kind = "ComputerDisplaysChanged", .thread_id = "other" });
+    try std.testing.expect(!store.refresh_displays);
+    const ev: p.DaemonEvent = .{ .seq = 15, .kind = "ComputerDisplaysChanged", .thread_id = "active" };
+    store.applyEvent(ev);
+    try std.testing.expect(store.refresh_displays and !store.refresh_snapshot);
+    store.refresh_displays = false;
+    store.applyEvent(ev);
+    try std.testing.expect(!store.refresh_displays);
+    try store.select("p", "other");
+    try std.testing.expectEqual(0, store.previewEpoch());
+    try store.select("p", "active");
+    try std.testing.expectEqual(6, store.previewEpoch());
+    store.applyEvent(.{ .seq = 16, .kind = "RunFinished", .thread_id = "active", .run_id = "r" });
+    try std.testing.expectEqual(0, store.previewEpoch());
+    store.active_runs = &.{.{ .ThreadID = "active", .ID = "next", .State = "running", .Epoch = 7 }};
+    try std.testing.expectEqual(7, store.previewEpoch());
+    store.setOnline(false);
+    try std.testing.expectEqual(0, store.previewEpoch());
 }
 
 test "a healthy ping during an event outage requests fresh state without dropping active work" {

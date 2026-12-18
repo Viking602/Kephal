@@ -219,6 +219,8 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
   - 无头 DAG 工作流：`flow_list`、`flow_run`、`flow_status`、`flow_wait`、`flow_confirm_timeout`、`flow_resolve`、`flow_cancel`
 - **`kephal_browser`** — 基于 CEF 158 的渐进式浏览器自动化工具（`list_tools`、`call_tool`），支持带稳定元素引用的无障碍树快照与密码/敏感字段自动脱敏。
 - **`kephal_computer`** — 渐进式桌面自动化工具（`list_tools`、`call_tool`），内置操作系统级密码与安全输入模式防护。
+  - macOS 下调用 `agent_display` 并传入 `{"action":"create"}` 创建虚拟显示器。用 `set_window_frame` 把专用测试窗口移到返回的坐标范围内，输入保持 `background` 模式。`{"action":"list"}` 只列出当前驱动会话创建的显示器。关闭测试窗口或恢复原位置后，用返回的 ID 调用 `{"action":"remove","display_id":42}`。虚拟显示器仍与主屏共享系统键盘焦点。
+  - macOS 下，只有当前会话的任务创建了虚拟屏，且本次任务通过 CUA 读取或操作过的窗口在屏上可见时，Kephal 才会在应用内显示「智能体桌面」只读预览。仅创建虚拟屏不会弹出预览或录屏授权提示。切换会话、任务结束或移走最后一个目标窗口时，预览自动消失。预览随主窗口移动和最小化，默认位于输入框右侧，空间不足时移到输入框上方。可拖动、双击缩放，或用标题栏按钮暂停和关闭预览，后台任务会继续执行。预览需给 Kephal 授予屏幕录制权限，画面仅保留在本机内存中。
 
 ## 配置与数据目录
 

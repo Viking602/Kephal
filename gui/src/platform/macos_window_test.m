@@ -22,6 +22,91 @@ static CFDictionaryRef testSession(void) {
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 
 static int64_t nowNs(void) { return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+// Exercise delivery without starting screen capture or requesting a TCC grant.
+@interface TestPreviewStream : NSObject
+@property BOOL stopped;
+@end
+@implementation TestPreviewStream
+- (void)stopCaptureWithCompletionHandler:(id)handler { self.stopped = YES; }
+@end
+
+static void checkAgentPreview(KephalMacWindow *w) {
+    if (@available(macOS 12.3, *)) {
+        uint32_t primary = CGMainDisplayID();
+        CGRect desktop = CGRectMake(-1280, 0, 1280, 800);
+        NSDictionary *entry = @{
+            (__bridge NSString *)kCGWindowNumber: @42,
+            (__bridge NSString *)kCGWindowIsOnscreen: @YES,
+            (__bridge NSString *)kCGWindowLayer: @0,
+            (__bridge NSString *)kCGWindowAlpha: @1,
+            (__bridge NSString *)kCGWindowBounds: CFBridgingRelease(CGRectCreateDictionaryRepresentation(CGRectMake(-940, 40, 630, 460))),
+        };
+        CHECK(!hasAgentWindow(@[], desktop, 1));
+        CHECK(!hasAgentWindow(@[entry], desktop, 42));
+        CHECK(!hasAgentWindow(@[entry], CGDisplayBounds(primary), 1));
+        NSMutableDictionary *thumbnail = [entry mutableCopy];
+        thumbnail[(__bridge NSString *)kCGWindowOwnerName] = @"WindowManager";
+        CHECK(!hasAgentWindow(@[thumbnail], desktop, 1));
+        NSMutableDictionary *hidden = [entry mutableCopy];
+        hidden[(__bridge NSString *)kCGWindowIsOnscreen] = @NO;
+        CHECK(!hasAgentWindow(@[hidden], desktop, 1));
+        CHECK(hasAgentWindow(@[entry], desktop, 1));
+        kephal_macos_sync_agent_previews(w, &primary, 1, NULL, 0, false);
+        CHECK(!w->view.agentScreens.count && !w->view.agentPreviews.count);
+        uint32_t target = (uint32_t)w->window.windowNumber;
+        kephal_macos_sync_agent_previews(w, &primary, 1, &target, 1, false);
+        CHECK(!w->view.agentPreviews.count);
+        kephal_macos_sync_agent_previews(w, NULL, 0, NULL, 0, false);
+        NSResponder *first = w->window.firstResponder;
+        KephalAgentPreview *panel = [[KephalAgentPreview alloc] initWithDisplay:primary index:0 zh:NO];
+        w->view.agentPreviews[@(primary)] = panel;
+        [w->view addSubview:panel];
+        CHECK(panel.window == w->window && !panel.acceptsFirstResponder);
+        CHECK(w->window.firstResponder == first);
+        kephal_macos_layout_agent_previews(w, 20, 60, 690, 460, 40, 385, 640, 115);
+        CHECK(!panel.hidden && NSContainsRect(w->view.previewArea, panel.frame));
+        CHECK(NSMaxY(panel.frame) <= 385 - 12);
+        [panel toggleZoom:nil];
+        CHECK(NSContainsRect(w->view.previewArea, panel.frame) && !NSIntersectsRect(w->view.previewDock, panel.frame));
+        [panel toggleZoom:nil];
+        kephal_macos_layout_agent_previews(w, 0, 0, 0, 0, 0, 0, 0, 0);
+        CHECK(panel.hidden);
+        kephal_macos_layout_agent_previews(w, 20, 60, 690, 460, 30, 385, 215, 115);
+        CHECK(!panel.hidden && NSMinX(panel.frame) >= 245 + 12);
+        CHECK(NSMaxY(panel.frame) == 504 && NSMaxX(panel.frame) == 694);
+
+        CVPixelBufferRef pixels = NULL;
+        NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+        CHECK(CVPixelBufferCreate(NULL, 64, 64, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pixels) == 0);
+        CMVideoFormatDescriptionRef format = NULL;
+        CHECK(CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &format) == 0);
+        CMSampleTimingInfo timing = { CMTimeMake(1, 15), kCMTimeZero, kCMTimeInvalid };
+        CMSampleBufferRef frame = NULL;
+        CHECK(CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, format, &timing, &frame) == 0);
+        NSArray *info = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(frame, true);
+        TestPreviewStream *source = [TestPreviewStream new];
+        SCStream *stream = (SCStream *)source;
+        panel.stream = stream;
+        info.firstObject[SCStreamFrameInfoStatus] = @(SCFrameStatusIdle);
+        [panel stream:stream didOutputSampleBuffer:frame ofType:SCStreamOutputTypeScreen];
+        CHECK(!panel.picture.contents);
+        info.firstObject[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
+        [panel stream:stream didOutputSampleBuffer:frame ofType:SCStreamOutputTypeScreen];
+        CHECK(panel.picture.contents == (__bridge id)CVPixelBufferGetIOSurface(pixels));
+        [panel togglePause:nil];
+        CHECK(source.stopped && panel.picture.contents && !panel.stream);
+        [panel close];
+        [panel stream:stream didOutputSampleBuffer:frame ofType:SCStreamOutputTypeScreen];
+        CHECK(!panel.picture.contents && panel.dismissed && !panel.superview);
+        kephal_macos_sync_agent_previews(w, NULL, 0, NULL, 0, false);
+        CHECK(!w->view.agentPreviews.count);
+        CFRelease(frame);
+        CFRelease(format);
+        CVPixelBufferRelease(pixels);
+    }
+}
+
 static void ignore(void *ctx) {}
 static void pointer(void *ctx, int32_t x, int32_t y) {}
 static void focus(void *ctx, bool focused) {}
@@ -106,6 +191,7 @@ int main(void) {
         };
         w = kephal_macos_window_open(&cb, true, NULL, NULL);
         CHECK(w);
+        checkAgentPreview(w);
         w->window.acceptsMouseMovedEvents = NO;
         kephal_macos_window_pump(w);
         setWindowMinimum(w->window);

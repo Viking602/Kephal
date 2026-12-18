@@ -1606,6 +1606,19 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     d.catalog.catalog_refresh = d.store.refresh_catalog;
     const revision = d.store.dirty_any;
     const count = try d.store.drainAsyncResults(queue);
+    if (builtin.os.tag == .macos) {
+        const epoch = d.store.previewEpoch();
+        if (epoch != d.preview_epoch or !d.store.connected) {
+            if (d.preview_epoch != 0) if (d.window) |window| root.ui.platform.syncAgentPreviews(window, &.{}, &.{}, false);
+            d.preview_epoch = epoch;
+            d.preview_ticket = 0;
+            d.store.refresh_displays = epoch != 0;
+        }
+        if (d.store.refresh_displays and epoch != 0) {
+            d.preview_ticket = try d.submit("computer.displays", .{ .ThreadID = d.store.active_thread });
+            d.store.refresh_displays = false;
+        }
+    }
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
     if (d.store.connected) {
         if (d.restart_notice_pending and !d.restarting and d.starter == null and d.store.info_revision > d.restart_info_rev) {
@@ -2355,7 +2368,7 @@ fn consume(d: *D, node: *const Item) !void {
             showUpdateHint(d);
             return;
         }
-        if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
+        if (same(method, "computer.list_tools") or same(method, "computer.displays") or same(method, "thread.markers")) return;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -2407,6 +2420,13 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     const bytes = result.response.value.result.bytes;
+    if (same(method, "computer.displays")) {
+        if (node.ticket != d.preview_ticket or d.preview_epoch == 0 or d.preview_epoch != d.store.previewEpoch()) return;
+        const state = try parse(p.ComputerDisplays, d.c.temp(), bytes);
+        const ids = if (state.epoch == d.preview_epoch) state.display_ids else &.{};
+        if (d.window) |window| root.ui.platform.syncAgentPreviews(window, ids, state.window_ids, d.modal.language() != .en);
+        return;
+    }
     if ((d.work.bot_active or d.bots.view.open) and (settings_patch or same(method, "probe") or same(method, "providers.oauth.logout") or same(method, "providers.oauth.start"))) try bots.refresh(d);
     if (settings_patch) {
         // A compact acknowledgement avoids putting a full, potentially

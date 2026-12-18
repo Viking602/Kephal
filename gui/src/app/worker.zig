@@ -115,6 +115,7 @@ fn isFastQueryMethod(method: []const u8) bool {
         "runtime.auth.status",
         "runtime.install.status",
         "computer.install.status",
+        "computer.displays",
         "extensions.get",
         "board.list",
         "bot.state",
