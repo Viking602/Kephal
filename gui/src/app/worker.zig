@@ -117,6 +117,7 @@ fn isFastQueryMethod(method: []const u8) bool {
         "computer.install.status",
         "extensions.get",
         "board.list",
+        "bot.state",
         "dag.studio.get",
         "dag.run.list",
     };
@@ -145,6 +146,7 @@ fn isBackgroundMethod(method: []const u8) bool {
         "extensions.market",
         "extensions.pi_market.search",
         "sandbox.test",
+        "bot.models.test",
         "thread.generate_title",
     };
     for (bg) |name| if (std.mem.eql(u8, method, name)) return true;

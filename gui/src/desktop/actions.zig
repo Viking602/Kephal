@@ -5,6 +5,7 @@ const wb = root.wb;
 const st = root.settings;
 const p = root.app.protocol;
 const data = @import("data.zig");
+const bots = @import("bot.zig");
 const platform = root.ui.platform;
 const Str = root.Str;
 const same = wb.same;
@@ -509,6 +510,9 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
     }
     const pref = &d.prefs.value;
     switch (action) {
+        .select_bot => |id| try bots.handle(d, .{ .select = id }),
+        .bot_panel => |page| try bots.show(d, page),
+        .bot_send => |msg| try bots.send(d, msg.id, msg.conversation, msg.text),
         .select_project => |id| try projectSelect(d, id),
         .toggle_project_collapsed => |v| try setProjectCollapsed(d, v.project_id, v.collapsed),
         .select_thread => |v| {
@@ -565,7 +569,10 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             }
         },
         .steer_run => |v| try d.send(d.store.active_project, v, true),
-        .cancel_run => |v| try d.rpc("run.cancel", v),
+        .cancel_run => |v| if (d.work.bot_active and same(v.RunID, d.bots.chatView().state.active_message))
+            try bots.handle(d, .stop)
+        else
+            try d.rpc("run.cancel", v),
         .select_model => |v| {
             const rt = try runtimeId(v.runtime);
             if (d.store.active_thread.len != 0) try d.rpc("thread.config", .{ .ThreadID = d.store.active_thread, .Runtime = rt, .Model = v.model });
@@ -582,7 +589,13 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.work.compose.has_resolved = false;
             d.changed();
         },
-        .decide_approval, .answer_ask_user => |v| try d.rpc("approval.decide", v),
+        .decide_approval, .answer_ask_user => |v| {
+            const approval = d.bots.chatView().state.approval;
+            if (d.work.bot_active and approval != null and same(v.ID, approval.?.id))
+                try bots.handle(d, .{ .decide = .{ .id = v.ID, .decision = v.Decision } })
+            else
+                try d.rpc("approval.decide", v);
+        },
         .answer_async_ask => |v| try d.sendAsyncAskAnswer(v.thread_id, v.run_id, v.text),
         .open_settings => try d.settingsTab(.appearance),
         .open_command_palette => try d.modal.showPalette(),
@@ -1227,7 +1240,7 @@ fn command(d: *D, name: Str) !void {
         d.prefs.value.WorkspaceBottom = d.work.workspace_bottom;
         d.changed();
         if (!d.work.workspace_open) try d.togglePane();
-    } else if (std.meta.stringToEnum(wb.StudioMode, name)) |mode| try workAction(d, .{ .switch_studio_mode = mode });
+    } else if (same(name, "new_bot")) try bots.show(d, .create) else if (std.meta.stringToEnum(wb.StudioMode, name)) |mode| try workAction(d, .{ .switch_studio_mode = mode });
 }
 pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
     switch (action) {

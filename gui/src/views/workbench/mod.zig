@@ -37,6 +37,7 @@ pub const telemetry = @import("telemetry.zig");
 pub const runtime_monitor = @import("runtime_monitor.zig");
 pub const attachment_names = @import("attachment_names.zig");
 pub const StudioMode = enum { chat, board, dag, hud, models };
+pub const bot = @import("bot.zig");
 pub const Model = struct { runtime: []const u8, model: []const u8, provider: []const u8 = "" };
 pub const SessionTelemetry = telemetry.SessionTelemetry;
 pub const MermaidBitmapLookup = *const fn (?*anyopaque, u64, bool) ?[]const u8;
@@ -109,6 +110,9 @@ const chrome_table = std.enums.directEnumArray(Surface, Chrome, 0, .{
 });
 pub const PasteTarget = enum { composer, queue_edit };
 pub const WorkbenchAction = union(enum) {
+    select_bot: []const u8,
+    bot_panel: bot.Panel,
+    bot_send: struct { id: []const u8, conversation: []const u8, text: []const u8 },
     select_project: []const u8,
     toggle_project_collapsed: struct { project_id: []const u8, collapsed: bool },
     select_thread: struct { project: []const u8, thread: []const u8 },
@@ -300,6 +304,12 @@ pub const WorkbenchState = struct {
     new_title: struct { key: u64 = 0, at: f64 = -10 } = .{},
     language: app.i18n.Language = .en,
     mode: StudioMode = .chat,
+    bot_active: bool = false,
+    bots: bot.View = .{},
+    bot_details: ?bool = null,
+    bot_details_visible: bool = false,
+    bot_library: bool = false,
+    bot_list: core.virtual_list.VirtualList,
     last_runtime: []const u8 = "",
     last_model: []const u8 = "",
     last_provider: []const u8 = "",
@@ -396,6 +406,8 @@ pub const WorkbenchState = struct {
         errdefer subagent_drawer.deinit(a);
         var tabs = core.virtual_list.VirtualList.init(a);
         tabs.setEstimatedHeight(46);
+        var bot_list = core.virtual_list.VirtualList.init(a);
+        bot_list.setEstimatedHeight(54);
         return .{
             .allocator = a,
             .quota_list = .init(a),
@@ -405,6 +417,7 @@ pub const WorkbenchState = struct {
             .compose = try composer.State.init(a),
             .chrome = chrome,
             .cli_tab_list = tabs,
+            .bot_list = bot_list,
             .cli_launch_list = .init(a),
             .cli_prompt = prompt,
         };
@@ -419,6 +432,7 @@ pub const WorkbenchState = struct {
         s.title_jobs.deinit(s.allocator);
         s.telemetry_cache.tier.deinit(s.allocator);
         s.cli_prompt.deinit();
+        s.bot_list.deinit();
         s.cli_launch_list.deinit();
         s.cli_tab_list.deinit();
         s.quota_list.deinit();
@@ -450,6 +464,7 @@ pub const Frame = struct {
     measured_telemetry: ?SessionTelemetry = null,
     actions: std.ArrayList(WorkbenchAction) = .empty,
     context_link: []const u8 = "",
+    bot_activity: []const bot.Activity = &.{},
     snap: p.Snapshot,
     thread: p.Thread = .{},
     quota_providers: []const p.ProviderQuotaInfo = &.{},
@@ -663,6 +678,7 @@ pub fn latestThreadRun(runs: []const p.Run, thread_id: []const u8) ?p.Run {
 }
 
 fn header(f: *Frame, r: R) !void {
+    if (f.s.bot_active) return bot.header(f, r);
     const c = f.c;
     const s = f.s;
     const p_pal = c.palette;
@@ -833,7 +849,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     c.user_data = &f;
     defer c.user_data = caller;
     try sidebar.prepare(&f);
-    try s.compose.bind(&f);
+    if (!s.bot_active) try s.compose.bind(&f);
     if (c.layout.focus_trap == null) for (c.events.items) |event| {
         if (event.input == .key and event.input.key.mods.primary() and @backingInt(event.input.key.code) == 'K') try f.emit(.open_command_palette);
     };
@@ -841,6 +857,13 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     const y = try titlebar.paint(&f, viewport);
     const body = rect(viewport.x + 10, y + 10, @max(0, viewport.w - 20), @max(0, viewport.bottom() - y - 20));
     const width = try sidebar.paint(&f, body);
+    // Keep the original project store for the sidebar and workspace. Only
+    // the shared conversation surface sees the selected Bot's transcript.
+    var conversation: Store = undefined;
+    if (s.bot_active) {
+        try bot.bind(&f, &conversation);
+        try s.compose.bind(&f);
+    }
     const side_space = if (width > 0) width + 10 else 0;
     var stage = rect(body.x + side_space, body.y, @max(0, body.w - side_space), body.h);
 
@@ -852,14 +875,16 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         if (s.workspace_open) try f.emit(.toggle_workspace_pane);
     }
     if (!s.workspace_open) ws_chrome.flag = false;
-    const ws_expanded = s.workspace_open and ws_chrome.flag;
+    s.bot_details_visible = s.bot_active and (s.bot_details orelse (stage.w >= min_split_width));
+    const ws_open = if (s.bot_active) s.bot_details_visible else s.workspace_open;
+    const ws_expanded = !s.bot_active and s.workspace_open and ws_chrome.flag;
 
     // Right Workspace Island Reveal: 280ms .workspaceOpen open / 175ms .softEase close.
     const ws_p = try c.tween(
-        id("ws.reveal"),
-        if (s.workspace_open) 1.0 else 0.0,
-        if (s.workspace_open) 0.280 else 0.175,
-        if (s.workspace_open) .workspaceOpen else .softEase,
+        if (s.bot_active) id("bot.reveal") else id("ws.reveal"),
+        if (ws_open) 1.0 else 0.0,
+        if (ws_open) 0.280 else 0.175,
+        if (ws_open) .workspaceOpen else .softEase,
     );
     const ws_exp = try c.tween(
         id("ws.expand"),
@@ -872,8 +897,8 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     s.workspace_rect = .{};
     s.workspace_overlay = false;
     if (ws_p > 0.005) {
-        const fraction = std.math.clamp(s.workspace_fraction, 0.18, 0.8);
-        if (s.workspace_bottom and stage.h > 160) {
+        const fraction = if (s.bot_active) std.math.clamp(stage.w * 0.27, 280, 348) / @max(stage.w - 10, 1) else std.math.clamp(s.workspace_fraction, 0.18, 0.8);
+        if (!s.bot_active and s.workspace_bottom and stage.h > 160) {
             const base_h = (stage.h - 10) * fraction;
             const full_h = base_h + (stage.h - base_h) * ws_exp;
             const cur_h = full_h * ws_p;
@@ -947,7 +972,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         const stage_first_clip = c.scene.clips.items.len;
         var pane = stage;
         if (s.mode != .chat or (!s.surface.usesSessions() and f.thread.ID.len > 0)) {
-            const h = @min(pane.h, 40);
+            const h = @min(pane.h, if (s.bot_active) @as(f32, 56) else 40);
             try header(&f, rect(pane.x, pane.y, pane.w, h));
             pane.y += h;
             pane.h -= h;
@@ -1014,8 +1039,10 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
             try composer.paint(&f, dock);
             if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
-            try chat_annotations.paintSelectionPill(&f);
-            try chat_annotations.paintContextMenu(&f);
+            if (!s.bot_active) {
+                try chat_annotations.paintSelectionPill(&f);
+                try chat_annotations.paintContextMenu(&f);
+            }
         } else {
             s.compose.resetTransition();
         }
@@ -1026,6 +1053,14 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             const op = std.math.clamp(0.35 + 0.65 * stage_p, 0.35, 1.0);
             c.scene.applyPoseAndOpacity(stage_first_item, stage_first_clip, tx, ty, 1, 1, 0, 0, op);
         }
+    }
+    if (s.bot_active and !s.workspace_rect.isEmpty()) {
+        if (s.workspace_overlay and try paintDrawer(c, id("bot.scrim"), s.stage_rect, s.workspace_rect))
+            s.bot_details = false;
+        if (s.workspace_rect.w >= 210) try bot.details(&f, s.workspace_rect);
+        // The right island belongs to the selected Bot during this frame.
+        s.workspace_rect = .{};
+        s.workspace_overlay = false;
     }
     if (s.stats_rect.isEmpty()) s.stats_pop_open = false else try telemetry.sessionPopover(&f);
     try quota_popover.paint(&f);

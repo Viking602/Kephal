@@ -893,6 +893,86 @@ fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
     if (p.glass_level > 0.005 and nebulaPalette(p)) try b.ui.glass.paintLiquidGlassBevel(c, bubble, radius, false);
 }
 
+pub fn botError(f: *b.Frame, code: []const u8) []const u8 {
+    const s = f.s;
+    if (b.same(code, "Declined")) return s.tr("Change declined. The file was left untouched.", "已拒绝这次修改，文件保持原样。");
+    if (b.same(code, "Canceled")) return s.tr("Stopped.", "已停止。");
+    if (b.same(code, "Forbidden")) return s.tr("That request is outside my project scope.", "这项操作超出了我能访问的项目范围。");
+    if (b.same(code, "BotInterrupted")) return s.tr("This turn was interrupted. Check activity before retrying.", "本轮对话已中断，重试前请先查看动态。");
+    if (b.same(code, "BotModelChanged") or b.same(code, "BotUnauthorized") or b.same(code, "ModelUnavailable") or
+        b.same(code, "BotModelRequired") or b.same(code, "OAuthNotSignedIn") or b.same(code, "CodexOAuthNotSignedIn") or b.same(code, "MissingProviderKey"))
+        return s.tr("Check the model and authorization in Bot settings.", "请检查 Bot 设置中的模型和授权。");
+    if (b.same(code, "BotProjectRemoved")) return s.tr("Select an available project in Bot settings.", "请在 Bot 设置里重新选择项目。");
+    return std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ s.tr("Could not finish this turn", "本轮未完成"), code }) catch code;
+}
+
+fn botBubble(f: *b.Frame, g: Segment, area: b.R, draw: bool) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const timeline = f.store.timeline;
+    const e = timeline[g.start];
+    const cap = @min(area.w * 0.75, 620);
+    if (inputEntry(e)) {
+        if (b.same(e.Status, "scheduled") or b.same(e.Status, "triggered")) {
+            if (!draw) return 36;
+            const kind = if (b.same(e.Status, "scheduled")) f.s.tr("Routine", "例行任务") else f.s.tr("Run now", "手动运行");
+            const label = try std.fmt.allocPrint(c.temp(), "{s} · {s} · {s}", .{ try botTime(f, e.StartedAt), kind, e.Title });
+            const width = @min(area.w, 44 + try b.textWidth(c, label, 12, .medium));
+            const pill = rect(area.x + (area.w - width) / 2, area.y + 4, width, 28);
+            try c.border(pill, 14, p.surface_raised, p.border_subtle, 1);
+            try c.icon(.clock, rect(pill.x + 11, pill.y + 7, 14, 14), p.text_muted);
+            try c.labelWeight(rect(pill.x + 31, pill.y, width - 40, pill.h), label, 12, .medium, p.text_muted, false);
+            if (pill.contains(c.pointer)) try w.tooltip(c, pill, e.Text);
+            return 36;
+        }
+        const now = timestamp(e.StartedAt);
+        const previous = if (g.start == 0) null else timestamp(timeline[g.start - 1].StartedAt);
+        const separate = now != null and (previous == null or now.? - previous.? >= 15 * 60 * 1_000_000);
+        const spacer: f32 = if (separate) 36 else 0;
+        if (!draw) return spacer + try measureUserBubbleHeight(f, cap, g.key, e);
+        if (separate) {
+            const clock = try formatLocalHHMM(c.temp(), e.StartedAt);
+            const day = try botDate(f, @divFloor(now.?, 1_000_000));
+            const label = try std.fmt.allocPrint(c.temp(), "{s} {s}", .{ day, clock });
+            const w_label = 6 + try b.tnumWidth(c, label, 12, .medium);
+            try b.composer.drawTnumLabel(c, rect(area.x + (area.w - w_label) / 2, area.y, w_label, 24), label, 12, .medium, false, p.text_muted);
+        }
+        return spacer + try userBubble(f, g.key, rect(area.right() - cap, area.y + spacer, cap, 0), e, false);
+    }
+
+    const failed = b.same(e.Kind, "error");
+    const text = if (failed) botError(f, e.Text) else if (e.Title.len != 0) try b.bot.taskText(f, e) else e.Text;
+    const font = f.s.chat_font_size;
+    var width = cap;
+    if (text.len < 512 and std.mem.indexOf(u8, text, "\x60\x60\x60") == null and std.mem.indexOf(u8, text, "|") == null) {
+        var natural: f32 = 0;
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |line| natural = @max(natural, try b.textWidth(c, line, font, .regular));
+        const slack: f32 = if (std.mem.indexOfScalar(u8, text, '`') != null) 48 else 30;
+        width = @min(cap, slack + natural);
+    }
+    const body = rect(area.x + 13, area.y + 8, @max(1, width - 26), 0);
+    const doc = try document(f, g.key, text);
+    const md_state = &f.s.timeline.markdown;
+    const ink = if (failed) p.text_muted else p.text;
+    const h = 16 + try render.paintProse(f, g.key, doc, body, false, md_state, font, ink, .{});
+    if (!draw) return h;
+    const bubble = rect(area.x, area.y, width, h);
+    const fill = b.ui.theme.mix(p.panel_opaque, p.text, if (p.dark) 0.075 else 0.055);
+    try c.border(bubble, @min(18, h / 2), fill, p.border_subtle, 1);
+    _ = try render.paintProse(f, g.key, doc, body, true, md_state, font, ink, .{});
+    const ctrl = rect(bubble.right() + 4, bubble.bottom() - 29, 26, 26);
+    const key = b.keyId(g.key, "bot.copy");
+    const hit = try c.control(key, ctrl, true);
+    if (hit.clicked) try f.emit(.{ .copy_text = text });
+    const copied = try render.copyFeedback(c, md_state, key, hit.clicked);
+    if (copied or (hit.focused and c.focus_visible) or (!f.s.timeline.suppress_row_hover and rect(area.x, area.y, width + 32, h).contains(c.pointer))) {
+        if (hit.hovered or hit.focused) try c.box(ctrl, 7, p.surface_hover);
+        try c.icon(if (copied) .check else .copy, ctrl.inset(.all(6)), if (copied) p.ok_text else p.icon_muted);
+    }
+    return h;
+}
+
 fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) !f32 {
     const c = f.c;
     const p = c.palette;
@@ -911,7 +991,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const available = @max(1, @min(580, r.w) - 2 * padx);
     const data = try c.temp().create(BubbleText);
     try f.s.timeline.bubble_layouts.ensureUnusedCapacity(f.s.allocator, 1);
-    const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+    const ref_tokens = if (f.s.bot_active) &.{} else try b.composer.sessionRefTokens(c, bytes);
     var pl = try w.layoutProjectedTokens(c, f.s.allocator, bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
     pl.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
     data.* = .{ .layout = pl.layout, .scale = c.scale, .proj = pl.proj };
@@ -925,7 +1005,9 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const bubble = rect(r.right() - width, r.y, width, top + media_h + gap + text_h + bottom);
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
-    try bubbleMaterial(c, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
+    if (f.s.bot_active) {
+        try c.box(bubble, @min(20, bubble.h / 2), b.bot.color(c, f.s.bots, f.s.bots.state.bot_id));
+    } else try bubbleMaterial(c, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
     try b.chat_navigator.paintBubbleHighlight(f, key, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
     if (media) _ = try attachmentGrid(f, att_key, rect(bubble.x + padx, bubble.y + top, width - 2 * padx, 0), files, false, true, null);
     if (bytes.len > 0) {
@@ -967,7 +1049,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
             }
         }
         try c.paintSelectionFor(id, p.selection_bg);
-        try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, p.text);
+        try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, if (f.s.bot_active) b.ui.theme.hex(0xffffff) else p.text);
         try w.paintProjectedTokenIcons(c, data.layout, data.proj, body.x * c.scale, body.y * c.scale, 1);
     }
     if (!delegated) paintLaunch(f, key, entry, bubble, first, clip);
@@ -980,7 +1062,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const hover_zone = rect(bubble.x - 4, bubble.y - 4, bubble.w + 8, bubble.h + 30);
     const copy = try c.control(copy_id, copy_r, true);
     if (copy.clicked) try f.emit(.{ .copy_text = bytes });
-    const branchable = !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
+    const branchable = !f.s.bot_active and !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
     const branch_r = rect(copy_r.x - 26, copy_r.y, 24, 24);
     const edit_r = rect(branch_r.x - 26, copy_r.y, 24, 24);
     const branch: ?@TypeOf(copy) = if (branchable) try c.control(w.childId(key, b.id("user.branch")), branch_r, true) else null;
@@ -1279,6 +1361,16 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     const s = &f.s.timeline;
     const a = f.s.allocator;
     const entries = f.store.timeline;
+    if (f.s.bot_active) {
+        if (live) {
+            const last = if (rows.len > 0) &rows[rows.len - 1] else null;
+            if (last != null and b.same(entries[last.?.start].Status, "running")) {
+                last.?.live = true;
+                s.markdown.streaming_key = last.?.key;
+            } else s.show_now = !hasBlockingApproval(f);
+        }
+        return s.segments.appendSlice(a, rows);
+    }
     const turn_runtime = turnRuntimeFor(f, rows, run_id);
     var body = rows;
     if (body.len > 0 and inputEntry(entries[body[0].start])) {
@@ -4025,20 +4117,37 @@ const LocalClock = extern struct {
     extern "c" fn localtime_r(stamp: *const std.c.time_t, out: *LocalClock) ?*LocalClock;
 };
 
-fn formatLocalHHMM(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    if (raw.len == 0) return "";
-    const us = timestamp(raw) orelse {
-        if (raw.len >= 16 and raw[10] == 'T' and raw[13] == ':') return raw[11..16];
-        return "";
-    };
-    var secs: i64 = @divTrunc(us, 1_000_000);
+fn clockAt(secs: i64) ?LocalClock {
     var t: LocalClock = undefined;
     if (@import("builtin").os.tag == .windows) {
-        if (LocalClock._localtime64_s(&t, &secs) != 0) return if (raw.len >= 16) raw[11..16] else "";
+        if (LocalClock._localtime64_s(&t, &secs) != 0) return null;
     } else {
-        const raw_t = std.math.cast(std.c.time_t, secs) orelse return if (raw.len >= 16) raw[11..16] else "";
-        _ = LocalClock.localtime_r(&raw_t, &t) orelse return if (raw.len >= 16) raw[11..16] else "";
+        const raw_t = std.math.cast(std.c.time_t, secs) orelse return null;
+        _ = LocalClock.localtime_r(&raw_t, &t) orelse return null;
     }
+    return t;
+}
+
+fn botDate(f: *b.Frame, seconds: i64) ![]const u8 {
+    const t = clockAt(seconds) orelse return "";
+    if (clockAt(f.s.now_unix)) |today| {
+        if (today.year == t.year and today.yday == t.yday) return f.s.tr("Today", "今天");
+    }
+    return std.fmt.allocPrint(f.c.temp(), "{d}-{d:0>2}-{d:0>2}", .{ t.year + 1900, @as(u8, @intCast(t.mon + 1)), @as(u8, @intCast(t.mday)) });
+}
+
+pub fn botTime(f: *b.Frame, raw: []const u8) ![]const u8 {
+    const us = timestamp(raw) orelse return "";
+    const day = try botDate(f, @divFloor(us, 1_000_000));
+    const clock = try formatLocalHHMM(f.c.temp(), raw);
+    if (day.len != 10) return clock;
+    return std.fmt.allocPrint(f.c.temp(), "{s} {s}", .{ day[5..], clock });
+}
+
+fn formatLocalHHMM(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const fallback = if (raw.len >= 16 and raw[10] == 'T' and raw[13] == ':') raw[11..16] else "";
+    const us = timestamp(raw) orelse return fallback;
+    const t = clockAt(@divTrunc(us, 1_000_000)) orelse return fallback;
     return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) });
 }
 
@@ -5044,6 +5153,10 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     const entries = f.store.timeline;
     if (i >= total) return 14;
     const cur = s.segments.items[i];
+    if (f.s.bot_active) {
+        if (i + 1 < total and b.same(entries[cur.start].Kind, entries[s.segments.items[i + 1].start].Kind)) return 5;
+        return 16;
+    }
     if (i + 1 < total) {
         const next = s.segments.items[i + 1];
         if (next.start < entries.len and inputEntry(entries[next.start])) return 28;
@@ -5169,7 +5282,10 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         const e = if (segment.start < entries.len) entries[segment.start] else b.p.Entry{};
         const key = segment.key;
         arrival_key = key;
-        if (segment.kind == .turn) {
+        if (f.s.bot_active) {
+            if (segment.live or inputEntry(e)) arrival_key = null;
+            h = try botBubble(f, segment, r, true);
+        } else if (segment.kind == .turn) {
             if (segment.live) {
                 arrival_key = null;
                 _ = s.arrival_times.remove(key);
@@ -6183,6 +6299,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
     if (g.kind == .turn) return snapHeight(c.scale, 32 + gap);
     if (g.start >= f.store.timeline.len) return null;
     const entry = f.store.timeline[g.start];
+    if (f.s.bot_active) return snapHeight(c.scale, try botBubble(f, g, rect(0, 0, width, 0), false) + gap);
     if (inputEntry(entry)) {
         return snapHeight(c.scale, (try measureUserBubbleHeight(f, width, g.key, entry)) + gap);
     }
@@ -6362,7 +6479,13 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
     if (s.reply_wrap) |wrap| {
         if (!s.list.following_bottom or total == 0 or s.segments.items[total - 1].key != wrap.key) s.reply_wrap = null;
     }
-    if (s.list.following_bottom and total > 0) {
+    if (f.s.bot_active and total > 0 and s.segments.items[total - 1].live) {
+        const i = total - 1;
+        const h = (try measureSegmentContentHeight(f, width, i, total)) orelse return;
+        try s.row_heights.put(f.s.allocator, s.segments.items[i].key, h);
+        s.list.updateItemHeight(i + hist_off, h + (if (i == 0) top_pad else 0));
+    }
+    if (!f.s.bot_active and s.list.following_bottom and total > 0) {
         const start_seg = total -| s.measured_tail.len;
         for (start_seg..total) |seg_idx| {
             const slot_i = seg_idx - start_seg;
@@ -6686,9 +6809,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 try c.label(rect(r.x, r.y + (r.h - 22) / 2, r.w, 22), f.s.tr("Loading conversation…", "正在加载会话…"), 13, p.text_muted, true);
             }
         } else if (!has_docked_asks) {
-            try welcome(f, r);
+            if (f.s.bot_active) try b.bot.welcome(f, r) else try welcome(f, r);
         }
-        if (s.navigator.markers.items.len > 0) {
+        if (!f.s.bot_active and s.navigator.markers.items.len > 0) {
             try b.chat_navigator.paint(f, r);
         }
     } else {
@@ -6854,7 +6977,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 s.reveal_start = null;
             }
         }
-        try b.chat_navigator.paint(f, r);
+        if (!f.s.bot_active) try b.chat_navigator.paint(f, r);
     }
     for (s.measurements.items) |m| s.list.updateItemHeight(m.index, m.height);
     if (s.measurements.items.len > 0 and !c.scheduler.isPaused(.workbench)) c.requestFrame();

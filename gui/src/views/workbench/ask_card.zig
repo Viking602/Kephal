@@ -1109,7 +1109,8 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
     }
 
     var badge_edge = r.right() - 12;
-    if (a.Method.len > 0) {
+    const bot_edit = b.same(a.Method, "bot.edit_file");
+    if (a.Method.len > 0 and !bot_edit) {
         const badge_w = @min(r.w * 0.36, try b.textWidth(c, a.Method, 11, .regular) + 16);
         try b.w.badge(c, rect(badge_edge - badge_w, r.y + 9, badge_w, 20), a.Method, if (is_perm) .accent else .warning);
         badge_edge -= badge_w + 6;
@@ -1122,7 +1123,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
         }
     }
 
-    const heading = if (is_perm) f.s.tr("Permission request", "权限请求") else f.s.tr("Approval required", "请求批准执行");
+    const heading = if (bot_edit) f.s.tr("Review file change", "确认文件修改") else if (is_perm) f.s.tr("Permission request", "权限请求") else f.s.tr("Approval required", "请求批准执行");
     try c.labelWeight(rect(r.x + 36, r.y, @max(0, badge_edge - r.x - 40), 38), heading, 14, .semibold, c.palette.text, false);
 
     // Permission scope pills
@@ -1164,7 +1165,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
     const summary_detail = firstLineCompact(content);
     var bx = r.x + 12;
     const allow_lbl = if (is_perm) f.s.tr("Allow for turn", "本轮允许") else f.s.tr("Allow once", "允许一次");
-    const approve_w = @min(r.w * 0.42, 34 + try b.textWidth(c, allow_lbl, 12, b.weight(600)));
+    const approve_w = @min(r.w * 0.42, if (bot_edit) 48 + try b.textWidth(c, allow_lbl, 13, .semibold) else 34 + try b.textWidth(c, allow_lbl, 12, b.weight(600)));
     if ((try b.w.button(c, b.keyId(key, "submit"), rect(bx, btn_y, approve_w, btn_h), .{ .label = allow_lbl, .leading = .check, .variant = .primary })).clicked) {
         try decision(f, a, "accept");
         try state.markDecided(id, key, c.now);
@@ -1178,7 +1179,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
 
     const session_lbl = f.s.tr("Allow for session", "本会话允许");
     const session_w = @min(@max(0, decline_r.x - bx - 8), 34 + try b.textWidth(c, session_lbl, 12, b.weight(560)));
-    if (session_w >= 80) {
+    if (!bot_edit and session_w >= 80) {
         if ((try b.w.button(c, b.keyId(key, "session"), rect(bx, btn_y, session_w, btn_h), .{ .label = session_lbl, .leading = .shield_check, .variant = .secondary })).clicked) {
             try decision(f, a, "acceptForSession");
             try state.markDecided(id, key, c.now);

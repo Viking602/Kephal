@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("desktop.zig");
 const browser = @import("browser.zig");
+const bots = @import("bot.zig");
 const rich = @import("rich");
 const shm = rich.browser_shm;
 const D = root.Desktop;
@@ -276,6 +277,7 @@ const commands = [_]root.settings.Command{
     .{ .id = "workspace_dock", .label = "Move workspace between right and bottom" },
     .{ .id = "dag", .label = "DAG workflow canvas" },
     .{ .id = "board", .label = "Kanban board" },
+    .{ .id = "new_bot", .label = "New bot", .zh = "新建 Bot" },
     .{ .id = "hud", .label = "Telemetry dashboard" },
     .{ .id = "chat", .label = "Chat workbench" },
 };
@@ -1626,6 +1628,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
         }
         if (!prev_connected) {
             d.was_connected = true;
+            bots.refresh(d) catch |err| d.noticeError(err);
             d.catalog.branches_dirty = true;
             d.rpc("updater.status", null) catch {};
             d.rpc("computer.status", null) catch {};
@@ -2119,6 +2122,8 @@ fn consume(d: *D, node: *const Item) !void {
         .events => |batch| {
             var workspace_dirty = false;
             var studio_dirty = false;
+            var bot_dirty = false;
+            var bot_progress: Str = "";
             // DAGRun* events change runs only: reload the run list, not the canvas.
             var dag_runs_dirty = false;
             var cli_dirty = false;
@@ -2129,6 +2134,10 @@ fn consume(d: *D, node: *const Item) !void {
             var pi_auth_finished = false;
             var auth_finished_rt: Str = "";
             for (batch.value orelse &.{}) |ev| {
+                if (same(ev.kind, "BotProgress") and same(ev.run_id, d.bots.chatView().state.active_message)) bot_progress = ev.run_id;
+                if (same(ev.kind, "BotChanged") or std.mem.startsWith(u8, ev.kind, "Project") or
+                    (same(ev.kind, "RunFinished") and d.bots.chatView().state.bots.len > 0) or
+                    ((d.work.bot_active or d.bots.view.open) and bots.affectsState(ev.kind))) bot_dirty = true;
                 quota_dirty = quota_dirty or same(ev.kind, "QuotaUpdated");
                 browser_dirty = browser_dirty or same(ev.kind, "browser.updated");
                 const dag_run_event = std.ascii.startsWithIgnoreCase(ev.kind, "dagrun");
@@ -2163,6 +2172,7 @@ fn consume(d: *D, node: *const Item) !void {
                     if (ev.thread_id.len > 0) auth_finished_rt = ev.thread_id;
                 }
             }
+            if (bot_dirty) try bots.refresh(d) else if (bot_progress.len > 0) try bots.progress(d, bot_progress);
             if (auth_dirty) try d.rpc("runtime.auth.status", null);
             if (pi_auth_finished) {
                 // The daemon has already re-read auth.json. Show it on the fast
@@ -2198,6 +2208,7 @@ fn consume(d: *D, node: *const Item) !void {
         .rpc => {},
     }
     const method = node.method;
+    if (std.mem.startsWith(u8, method, "bot.")) return bots.complete(d, node);
     const m = &d.catalog;
     const settings_patch = same(method, "settings.patch") or same(method, "runtimes.save") or
         same(method, "providers.save") or same(method, "providers.delete");
@@ -2396,6 +2407,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     const bytes = result.response.value.result.bytes;
+    if ((d.work.bot_active or d.bots.view.open) and (settings_patch or same(method, "probe") or same(method, "providers.oauth.logout") or same(method, "providers.oauth.start"))) try bots.refresh(d);
     if (settings_patch) {
         // A compact acknowledgement avoids putting a full, potentially
         // credential-bearing SettingsState in the command receipt table.

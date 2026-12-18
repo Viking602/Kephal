@@ -350,8 +350,8 @@ pub const State = struct {
     }
 
     pub fn bind(s: *State, f: *b.Frame) !void {
-        f.thread_model = threadModel(f);
-        const key = b.keyId(b.keyId(b.id("draft"), f.store.active_project), f.store.active_thread);
+        f.thread_model = if (f.s.bot_active) .{ .runtime = "bot", .model = f.thread.Model } else threadModel(f);
+        const key = if (f.s.bot_active) b.keyId(b.id("bot.draft"), f.thread.ID) else b.keyId(b.keyId(b.id("draft"), f.store.active_project), f.store.active_thread);
         if (!s.drafts.contains(key)) {
             var d = try Draft.init(f.s.allocator, f.thread.Draft);
             errdefer d.deinit();
@@ -397,6 +397,12 @@ pub const State = struct {
 
     pub fn draft(s: *State) *Draft {
         return s.drafts.getPtr(s.current.?).?;
+    }
+
+    pub fn acceptBotDraft(s: *State, conversation: []const u8, text: []const u8) !void {
+        const d = s.drafts.getPtr(b.keyId(b.id("bot.draft"), conversation)) orelse return;
+        // A different conversation may be visible, or the user may have kept typing.
+        if (b.same(d.editor.text(), text)) try d.editor.setText("");
     }
 
     /// Return a rejected submission to its original editor, preserving newer typing.
@@ -739,6 +745,14 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
 pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
     const s = &f.s.compose;
     const d = s.draft();
+    if (f.s.bot_active) {
+        const width = b.columnWidth(pane);
+        const metrics = w.measureEditor(f.c, &d.editor, .{ .font = .{ .px = f.s.chat_font_size } }, @max(1, width - 104));
+        s.editor_max_lines = @intFromFloat(std.math.clamp(@floor((pane.h * 0.42 - 32) / metrics.line_height), 1, 8));
+        // Keep the floating dock's 115 DIP footprint. One-line chats use its bottom edge.
+        const h = @max(115, @ceil(metrics.height(1, s.editor_max_lines)) + 32);
+        return rect(pane.x + (pane.w - width) / 2, pane.bottom() - h - 22, width, h);
+    }
     const new_session = isNewSessionCanvas(f);
     // Cover the message column with 6 DIPs to spare per side at the rounded edges.
     const max_w: f32 = if (new_session) 660 else b.max_column_width + 12;
@@ -782,6 +796,10 @@ pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
 /// the centered New Session home page (and gently cross-rise hero text when switching
 /// projects while already on the New Session home page).
 pub fn animatedBounds(f: *b.Frame, pane: b.R, target: b.R) b.R {
+    if (f.s.bot_active) {
+        f.s.compose.resetTransition();
+        return target;
+    }
     const c = f.c;
     const s = &f.s.compose;
     // Ignore transient empty frames while an existing thread's snapshot is still loading.
@@ -859,6 +877,15 @@ fn submitMode(f: *b.Frame, force_steer: bool) !void {
     const d = f.s.compose.draft();
     if (d.editor.composition() != null) return;
     const raw_src = std.mem.trim(u8, d.editor.text(), " \n\r\t");
+    if (f.s.bot_active) {
+        if (raw_src.len == 0 or f.s.bots.pending) return;
+        if (!f.s.bots.canSend()) return f.emit(.{ .bot_panel = .settings });
+        return f.emit(.{ .bot_send = .{
+            .id = f.s.bots.state.bot_id,
+            .conversation = f.thread.ID,
+            .text = try f.c.temp().dupe(u8, d.editor.text()),
+        } });
+    }
     const has_ann = f.s.timeline.annotations.items.items.len > 0;
     if (raw_src.len == 0 and !hasStructuredDraft(d) and !has_ann) return;
     const steer = f.run != null and force_steer;
@@ -932,6 +959,7 @@ fn addChoice(a: A, items: *std.ArrayList(Choice), choice: Choice, query: []const
 }
 
 fn candidates(f: *b.Frame, tr: b.core.editor_core.Trigger) ![]const Choice {
+    if (f.s.bot_active) return &.{};
     var items: std.ArrayList(Choice) = .empty;
     const a = f.c.temp();
     if (tr.kind == .mention) {
@@ -1091,6 +1119,10 @@ fn intercept(f: *b.Frame, k: w.Key, mods: w.Mods) !bool {
 }
 
 fn composerPlaceholder(f: *b.Frame) []const u8 {
+    if (f.s.bot_active) {
+        if (f.run != null) return f.s.tr("Queue a message…", "排队发送下一条消息…");
+        return std.fmt.allocPrint(f.c.temp(), "{s}{s}{s}", .{ f.s.tr("Message ", "给 "), f.thread.Title, f.s.tr("", " 发消息") }) catch f.s.tr("Message your bot…", "给 Bot 发消息…");
+    }
     if (f.run == null) return f.s.tr("Ask anything…", "想问什么都可以…");
     if (canSteer(f.run, activeRunRuntime(f))) {
         return f.s.tr("Type a message to queue or steer…", "输入下一条排队消息，或直接引导当前回合…");
@@ -1153,9 +1185,9 @@ fn textArea(f: *b.Frame, r: b.R) !void {
         .borderless = true,
         .placeholder = composerPlaceholder(f),
         .auto_grow_lines = s.editor_max_lines,
-        .before_paste = pasteComposerAttachment,
-        .paste_text = pasteMessage,
-        .inline_tokens = sessionRefTokens,
+        .before_paste = if (f.s.bot_active) null else pasteComposerAttachment,
+        .paste_text = if (f.s.bot_active) null else pasteMessage,
+        .inline_tokens = if (f.s.bot_active) null else sessionRefTokens,
     };
     var start: usize = 0;
     for (routed, 0..) |ev, i| {
@@ -1178,11 +1210,13 @@ fn textArea(f: *b.Frame, r: b.R) !void {
     const d = s.draft();
     const result = try w.textArea(c, editor_id, r, &d.editor, options);
     if (result.changed) {
-        d.dirty_draft = true;
-        d.last_edit_time = c.now;
+        if (!f.s.bot_active) {
+            d.dirty_draft = true;
+            d.last_edit_time = c.now;
+        }
         c.requestFrame();
     }
-    if (d.dirty_draft and f.thread.ID.len > 0 and c.now > d.last_edit_time and c.now - d.last_edit_time >= f.s.draft_save_debounce_sec) {
+    if (!f.s.bot_active and d.dirty_draft and f.thread.ID.len > 0 and c.now > d.last_edit_time and c.now - d.last_edit_time >= f.s.draft_save_debounce_sec) {
         d.dirty_draft = false;
         try f.emit(.{ .save_draft = .{ .thread_id = f.thread.ID, .text = try c.temp().dupe(u8, d.editor.text()) } });
     }
@@ -1919,7 +1953,48 @@ fn paintWorkspaceBranchStrip(f: *b.Frame, strip: b.R) !void {
     }
 }
 
+fn botComposer(f: *b.Frame, dock: b.R) !void {
+    const c = f.c;
+    const state = &f.s.compose;
+    const editor = &state.draft().editor;
+    const bot = f.s.bots.current().?;
+    const metrics = w.measureEditor(c, editor, .{ .font = .{ .px = f.s.chat_font_size } }, dock.w - 104);
+    const h = @max(50, @ceil(metrics.height(1, state.editor_max_lines)) + 30);
+    const r = rect(dock.x, dock.bottom() - h, dock.w, h);
+    const focused = c.layout.focused == b.id("composer.editor");
+    try c.region(b.id("composer.dock"), r, false, .default);
+    try b.ui.glass.paintFloatingSurface(c, r, 25, focused, .liquid);
+    try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 25, 1);
+    state.editor_rect = rect(r.x + 44, r.y + 7, r.w - 88, r.h - 14);
+    try textArea(f, state.editor_rect);
+    const plus = rect(r.x + 8, r.bottom() - 42, 34, 34);
+    try c.box(plus, 17, c.palette.surface_hover);
+    if ((try w.iconButton(c, b.id("bot.assign"), plus, .plus, .{
+        .pill = true,
+        .tooltip = f.s.tr("Delegate a task", "派发任务"),
+        .disabled = bot.invalidated or f.s.bots.pending or f.run != null,
+    })).clicked) try f.emit(.{ .bot_panel = .dispatch });
+    const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
+    const stop = f.run != null and !ready;
+    const send = rect(r.right() - 42, plus.y, 34, 34);
+    const hit = try c.control(b.id("send"), send, !f.s.bots.pending and (ready or stop));
+    const tint = b.bot.color(c, f.s.bots, bot.id);
+    try c.box(send, 17, if (hit.pressed) b.ui.theme.mix(tint, b.ui.theme.hex(0), 0.15) else if (ready or stop) tint else b.ui.theme.withAlpha(tint, 0.72));
+    const white = b.ui.theme.hex(0xffffff);
+    if (stop) try c.box(send.inset(.all(11)), 2, white) else try c.icon(.arrow_up, send.inset(.all(8)), white);
+    if (hit.focused and c.focus_visible) try c.border(send.inset(.all(-2)), 19, @splat(0), c.palette.focus, 1.5);
+    if (hit.clicked) {
+        if (stop) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } }) else try submitMode(f, false);
+    }
+    if (hit.hovered) try tooltipDelayed(c, send, if (stop) f.s.tr("Stop", "停止") else if (f.run != null) f.s.tr("Queue message", "排队发送") else f.s.tr("Send", "发送"), 0.35);
+    if (f.s.bots.state.queued > 0) {
+        const count = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("Queued", "排队中"), f.s.bots.state.queued });
+        try drawTnumLabel(c, rect(r.x + 8, r.y - 29, r.w - 16, 24), count, 12, .medium, false, c.palette.text_muted);
+    }
+}
+
 pub fn paint(f: *b.Frame, r: b.R) !void {
+    if (f.s.bot_active) return botComposer(f, r);
     const c = f.c;
     const s = &f.s.compose;
     const d = s.draft();

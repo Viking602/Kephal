@@ -357,7 +357,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Views (strictly platform-agnostic — no win32/OS imports) ────────────
     // Optimize workbench at hot_opt so chat timeline, markdown flow, and scrolling stay 120 FPS even in fast-build.
-    for ([_][]const u8{ "workbench", "settings", "workspace", "studio" }) |name| {
+    for ([_][]const u8{ "workbench", "settings", "workspace", "studio", "bot" }) |name| {
         const view = b.addModule(name, .{
             .root_source_file = b.path(b.fmt("src/views/{s}/mod.zig", .{name})),
             .target = target,
@@ -369,6 +369,10 @@ pub fn build(b: *std.Build) void {
         app_mod.addImport(name, view);
         _ = moduleTestStep(b, b.fmt("test-{s}", .{name}), view, lib_path, daemon_exe_opt);
     }
+
+    const bot = app_mod.import_table.get("bot").?;
+    bot.addImport("settings", app_mod.import_table.get("settings").?);
+    bot.addImport("workbench", app_mod.import_table.get("workbench").?);
 
     const view_test = b.step("view-test", "Run a single view test on the live GPU");
     if (b.option([]const u8, "view-test", "View test root relative to gui/")) |view_test_path| {
