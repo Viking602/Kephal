@@ -421,7 +421,8 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
             .right = @intFromFloat(@ceil(c.layer.clip.right() * c.scale)),
         };
     }
-    const base_angle: f32 = if (paused) 0 else @floatCast(@mod(c.workbench_time, 1.05) / 1.05 * (2.0 * std.math.pi));
+    const time = b.live_shimmer.indicatorTime(f, c.workbench_time);
+    const base_angle: f32 = if (paused) 0 else @floatCast(@mod(time, 1.05) / 1.05 * (2.0 * std.math.pi));
     const sweep: f32 = 0.75 * std.math.pi;
     const steps: usize = 12;
     const ring_r = radius - stroke * 0.45;
@@ -1725,6 +1726,7 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         const saved_hover = c.hovered;
         if (suppress_hover) c.hovered = null;
         const list_first = c.scene.items.items.len;
+        var row_clip: usize = undefined;
         const regions_before = c.layer.regions.items.len;
         var rows_end: usize = list_first;
         var paint_rect = r;
@@ -1739,6 +1741,7 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             prepareThreadGlide(f, r);
             try w.virtualListViewWithOptions(c, list_id, r, &s.list, s.rows.items.len, row, .{
                 .out_rows_end = &rows_end,
+                .out_row_clip = &row_clip,
                 .out_paint_rect = &paint_rect,
             });
         }
@@ -1746,7 +1749,8 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         const scrolling = s.list.isActivelyScrolling();
         const pill_y_active = if ((try c.memory(b.id("sidebar.sel.y"))).spring) |sp| sp.active else false;
         const pill_a_active = if ((try c.memory(b.id("sidebar.sel.alpha"))).tween) |tw| tw.active else false;
-        if (suppress_hover and (scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and c.scene.moving_column == null and !folding and !s.renaming and s.wait_phases.count() == 0 and !pill_y_active and !pill_a_active) {
+        const live_list = s.wait_phases.count() != 0 or c.scene.moving_column != null;
+        if (suppress_hover and (scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and !folding and !s.renaming and (!live_list or b.ui.gpu.tracks_drawables) and !pill_y_active and !pill_a_active) {
             var row_focused: u64 = 0;
             for (c.layer.regions.items[regions_before..]) |region| {
                 const reg = region.hit;
@@ -1759,9 +1763,12 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             const total_h = s.list.totalHeight();
             const active_t = hash(f.store.active_thread);
             const active_p = hash(f.store.active_project);
-            kh.update(std.mem.asBytes(&s.revision));
-            kh.update(std.mem.asBytes(&s.activity_revision));
-            kh.update(std.mem.asBytes(&s.filter_hash));
+            // The filter stamp includes the clock. Metal checks visible labels by band.
+            if (!b.ui.gpu.tracks_drawables) {
+                kh.update(std.mem.asBytes(&s.revision));
+                kh.update(std.mem.asBytes(&s.activity_revision));
+                kh.update(std.mem.asBytes(&s.filter_hash));
+            }
             kh.update(std.mem.asBytes(&row_len));
             kh.update(std.mem.asBytes(&col_len));
             kh.update(std.mem.asBytes(&total_h));
@@ -1778,6 +1785,11 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
             const scroll_px: i32 = @intFromFloat(@round(s.list.scroll_y * scale_f64));
             c.attachScrollBlit(list_first, rows_end, paint_rect, scroll_px, kh.final(), true);
+            if (c.scene.scroll_blit) |*sb| if (sb.first == list_first) {
+                sb.live = b.ui.gpu.tracks_drawables;
+                sb.sidebar = b.ui.gpu.tracks_drawables;
+                sb.row_clip = row_clip;
+            };
         }
         s.painted_scroll_y = s.list.scroll_y;
     }
@@ -2674,12 +2686,18 @@ test "sidebar activity phases gate wakes and report live duration" {
     state.now_unix = 660;
     try std.testing.expectEqualStrings("10 分 00 秒", try elapsedLabel(&f, run));
     state.language = .en;
+    state.timeline.list.motion = .wheel;
     try paintMiniArcSpinner(&f, 50, 50, 6);
     try std.testing.expect(c.needsFrame());
     try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+    const dot = c.scene.items.items[c.scene.moving_column.?.first].i.rect;
+    try c.beginFrame(240, 200, 1, 10 + 1.0 / 120.0);
+    try paintMiniArcSpinner(&f, 50, 50, 6);
+    try std.testing.expectEqual(dot, c.scene.items.items[c.scene.moving_column.?.first].i.rect);
     c.scheduler.window_focused = false;
     try c.beginFrame(240, 200, 1, 10.1);
     try paintMiniArcSpinner(&f, 50, 50, 6);
+    try std.testing.expect(!std.meta.eql(dot, c.scene.items.items[c.scene.moving_column.?.first].i.rect));
     try std.testing.expect(c.needsFrame());
     c.scheduler.window_visible = false;
     try c.beginFrame(240, 200, 1, 10.2);

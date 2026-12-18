@@ -8,6 +8,15 @@ const half_width: f32 = 0.42;
 const floor: f32 = 0.55;
 const settle_duration: f64 = 0.28;
 
+// Scroll frames arrive faster than the indicators' own wakeups. Update them on the same ticks.
+pub fn indicatorTime(f: *const b.Frame, now: f64) f64 {
+    const timeline = &f.s.timeline;
+    if (!timeline.list.isActivelyScrolling() and timeline.list.grab_fraction == null and
+        timeline.navigator.scroll == null and !f.s.side.list.isActivelyScrolling()) return now;
+    const hz: f64 = @floatFromInt(@min(30, b.core.motion.FrameRateRange.subtle(f.c.refreshRate()).preferred));
+    return @floor(now * hz) / hz;
+}
+
 /// The clock is in seconds and shared by all visible workbench indicators.
 pub fn shimmerPhaseAt(now: f64) f32 {
     return @floatCast(@mod(now, period_sec) / period_sec);
@@ -75,7 +84,7 @@ pub fn paintShimmerLabelKeyed(f: *b.Frame, key: u64, r: b.R, text: []const u8, p
     try layout.emitGlyphs(c.scene, q[0], q[1] + (q[3] - layout.line_height) / 2, base_ink);
     const last = c.scene.items.items.len;
     if (first == last) return;
-    const phase = shimmerPhaseAt(c.workbench_time);
+    const phase = shimmerPhaseAt(indicatorTime(f, c.workbench_time));
     const center = shimmerCenter(phase);
     if (!c.paused()) c.animateSubtle();
     var stops: [17]f32 = undefined;
@@ -148,7 +157,8 @@ pub fn breathInk(f: *b.Frame, active: bool) b.w.Color {
     const c = f.c;
     if (!active or c.paused() or c.instant_transition) return c.palette.run_accent;
     if (!c.paused()) c.animateSubtle();
-    const opacity = 0.62 + 0.38 * (0.5 + 0.5 * @cos(2 * std.math.pi * shimmerPhaseAt(c.workbench_time)));
+    const phase = shimmerPhaseAt(indicatorTime(f, c.workbench_time));
+    const opacity = 0.62 + 0.38 * (0.5 + 0.5 * @cos(2 * std.math.pi * phase));
     return theme.withAlpha(c.palette.run_accent, opacity);
 }
 
@@ -162,7 +172,7 @@ pub fn paintActivity(f: *b.Frame, slot: b.R, size: f32, glyph: b.w.IconId, live:
         const emblem_r = centered(slot, emblem_size);
         if (emblem_r.intersect(c.layer.clip).isEmpty()) return;
         const colors = b.ui.kubai_motion.resolveKephalSpinColors(c.palette);
-        try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, c.workbench_time, colors, 1.0, moving);
+        try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, indicatorTime(f, c.workbench_time), colors, 1.0, moving);
         return;
     }
     const r = centered(slot, size);
@@ -183,7 +193,10 @@ fn rotateLast(c: *b.C, r: b.R, angle: f32) void {
     const sn = @sin(angle);
     const x = (r.x + r.w / 2) * c.scale;
     const y = (r.y + r.h / 2) * c.scale;
-    c.scene.transformLast(.{ cs, -sn, x - cs * x + sn * y }, .{ sn, cs, y - sn * x - cs * y });
+    const q = &c.scene.items.items[c.scene.items.items.len - 1].i.rect;
+    q[0] -= x;
+    q[1] -= y;
+    c.scene.transformLast(.{ cs, -sn, x }, .{ sn, cs, y });
 }
 
 /// Rotate chevron_down smoothly between 0° (closed) and 180° (open) in lockstep with progress ∈ [0, 1].
@@ -191,12 +204,7 @@ pub fn paintDownChevron(c: *b.C, r: b.R, progress: f32, ink: b.w.Color) !void {
     const first = c.scene.items.items.len;
     try c.icon(.chevron_down, r, ink);
     if (progress <= 0.001 or c.scene.items.items.len == first) return;
-    const angle = std.math.clamp(progress, 0, 1) * std.math.pi;
-    const cs = @cos(angle);
-    const sn = @sin(angle);
-    const x = (r.x + r.w / 2) * c.scale;
-    const y = (r.y + r.h / 2) * c.scale;
-    c.scene.transformLast(.{ cs, -sn, x - cs * x + sn * y }, .{ sn, cs, y - sn * x - cs * y });
+    rotateLast(c, r, std.math.clamp(progress, 0, 1) * std.math.pi);
 }
 
 pub fn paintPulseDot(f: *b.Frame, center_x: f32, center_y: f32, radius: f32, color: b.w.Color, active: bool) !void {
@@ -208,7 +216,7 @@ pub fn paintPulseDot(f: *b.Frame, center_x: f32, center_y: f32, radius: f32, col
     var core = color;
     if (active and !c.instant_transition and !c.paused()) {
         if (!c.paused()) c.animateSubtle();
-        const phase = shimmerPhaseAt(c.workbench_time);
+        const phase = shimmerPhaseAt(indicatorTime(f, c.workbench_time));
         const breath = 0.5 + 0.5 * @cos(2 * std.math.pi * phase);
         const outer = radius * (1 + 1.3 * phase);
         const aura = b.rect(center_x - outer, center_y - outer, 2 * outer, 2 * outer);
@@ -230,7 +238,7 @@ pub fn paintSpinningLoader(f: *b.Frame, r: b.R, color: b.w.Color, active: bool) 
     if (!active or c.paused() or c.instant_transition)
         return c.icon(.loader, b.rect(x - size / 2, y - size / 2, size, size), color);
     if (!c.paused()) c.animateSubtle();
-    const turn: f32 = @floatCast(@mod(c.workbench_time, 1.1) / 1.1);
+    const turn: f32 = @floatCast(@mod(indicatorTime(f, c.workbench_time), 1.1) / 1.1);
     for (0..12) |i| {
         const tail = b.num(i) / 12;
         const angle = (turn - tail) * (2 * std.math.pi);

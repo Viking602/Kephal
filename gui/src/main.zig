@@ -107,6 +107,7 @@ const Host = struct {
             return;
         }
         if (d.quit or h.window.isMinimized() or !h.window.drawable()) return;
+        if (builtin.os.tag == .macos and d.c.renderer.?.waitingForGpu()) return;
         // During display hot-unplug / screen switch / backing-scale transition,
         // defer GPU rendering to the main loop so surface invalidation cleanly
         // rebuilds the swapchain after AppKit finishes display reconfiguration.
@@ -346,6 +347,12 @@ const Host = struct {
         }
         loop.input = h.input_serial;
         loop.was_visible = true;
+        // Keep pumping AppKit and IPC without consuming input in a frame that cannot draw.
+        if (builtin.os.tag == .macos and d.c.renderer.?.waitingForGpu()) {
+            h.window.scheduleWakeAfterMs(100);
+            loop.was_idle = true;
+            return .idle;
+        }
         // Waking from 0-FPS idle on user input, timer wake, visibility restore, or incoming
         // daemon/terminal data should process & paint on this turn instead of sleeping a full
         // vsync period first. Likewise, if the previous frame was a no-op (.unchanged, e.g. a

@@ -55,6 +55,8 @@ pub const Marker = struct {
 };
 
 pub const NavState = struct {
+    halo_tick: ?f64 = null,
+    halo_fraction: f32 = 0,
     hovered: ?usize = null,
     dragging: bool = false,
     scroll: ?struct { from: f64, to: f64, at: f64 } = null,
@@ -452,7 +454,11 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     const base_w: f32 = if (narrow) 4 else 4.5;
     const active_w: f32 = if (narrow) 11 else 14;
     const peak: f32 = if (hovered) (if (narrow) @as(f32, 15) else 19) else active_w;
-    const fraction: f32 = @floatCast(s.list.scroll_y / @max(1, s.list.maxScroll()));
+    const tick = if (c.scene.scroll_blit) |blit| blit.decoration_tick else null;
+    if (hovered or tick == null or tick != nav.halo_tick)
+        nav.halo_fraction = @floatCast(s.list.scroll_y / @max(1, s.list.maxScroll()));
+    nav.halo_tick = if (hovered) null else tick;
+    const fraction = nav.halo_fraction;
     const focus_y = if (hovered) c.pointer.y else if (!has_unloaded and s.list.maxScroll() > 24 and markers.len >= 2) rail.y + 8 + (rail.h - 16) * fraction else tickY(rail, active_idx, markers.len);
     for (markers, 0..) |m, i| {
         const ty = tickY(rail, i, markers.len);

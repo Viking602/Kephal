@@ -62,7 +62,10 @@ const ReplyWrap = struct {
                 return wrap.extra + wrap.visible(c.scale);
             }
         }
-        if (wrap.height.step(c.dt)) {
+        // While the sidebar moves, let auto-follow advance with the text fade.
+        const tick = b.live_shimmer.indicatorTime;
+        const dt = if (f.s.side.list.isActivelyScrolling()) tick(f, c.workbench_time) - tick(f, c.workbench_time - c.dt) else c.dt;
+        if (wrap.height.step(dt)) {
             if ((wrap.height.target - wrap.height.value) * c.scale < 0.5) {
                 wrap.height.snap();
             } else c.animateAmbient();
@@ -3411,6 +3414,41 @@ test "reply completion keeps the footer until the last glyph and eases the list 
     try std.testing.expectEqual(before - 20, s.row_heights.get(key).?);
 }
 
+test "trackpad scrolling keeps a live reply cached across a growing tail" {
+    if (!b.ui.gpu.tracks_drawables) return;
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 200, true);
+    defer t.deinit();
+    var frame = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &frame);
+    const start =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","State":"running"}],
+        \\"Timeline":[{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Question"},
+        \\{"Seq":2,"ID":"answer","Kind":"assistant","RunID":"r","Status":"running","Text":"One\n\nTwo\n\nThree\n\nFour\n\nFive\n\nSix
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "\"}],\"CutoffSeq\":1}"), "a");
+    try t.frame();
+    try t.advance(500);
+    try t.trackpad(420, 110, -36);
+    try t.advance(8);
+    const s = &work.timeline;
+    try std.testing.expect(!s.list.following_bottom and s.live_row_painted);
+    const first = t.ctx.scene.scroll_blit.?;
+    try std.testing.expect(first.live);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "\\n\\nSeven\"}],\"CutoffSeq\":2}"), "a");
+    try t.trackpad(420, 110, -10);
+    try t.advance(8);
+    const next = t.ctx.scene.scroll_blit.?;
+    try std.testing.expect(next.live and next.scroll_y_px < first.scroll_y_px);
+    try std.testing.expectEqual(first.content_key, next.content_key);
+}
+
 test "a session switch shows the live turn and its queued attachment together" {
     const View = ChatTestView;
     const a = std.testing.allocator;
@@ -3640,7 +3678,9 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     // while keeping `live_seen = g.live` so subsequent streaming deltas still pace smoothly.
     const seed_existing = !slot.found_existing and s.known_entries.contains(g.key) and !arrived and src.len > 0;
     const ctx: stream.Context = if (g.kind == .reasoning) .reasoning else .prose;
-    p.stepWithConfig(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded or seed_existing, f.s.stream_config, ctx, true);
+    // Keep glyph births and fade samples on the same clock during a scroll.
+    const now = @max(p.last_at orelse 0, b.live_shimmer.indicatorTime(f, f.c.now));
+    p.stepWithConfig(now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded or seed_existing, f.s.stream_config, ctx, true);
     p.stepped_serial = f.c.serial;
     return p;
 }
@@ -3725,7 +3765,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
         .tint = b.ui.theme.mix(live_cols.tint, b.ui.theme.withAlpha(muted, muted[3] * 0.35), k),
     };
     const thinking_moving = g.live and motionAllowed(f) and !head.intersect(c.layer.clip).isEmpty();
-    try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, c.workbench_time, cols, 1.0, thinking_moving);
+    try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, b.live_shimmer.indicatorTime(f, c.workbench_time), cols, 1.0, thinking_moving);
     const width = @min(@max(0, head.w - 46), try b.tnumWidth(c, caption, 12, b.weight(540)));
     try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
     const chevron = rect(r.x + width + 34, r.y + 6.25, 11.5, 11.5);
@@ -6604,6 +6644,10 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     const count = s.segments.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now)) + q_rows;
     const has_docked_asks = s.approvals.items.len > 0 or s.async_asks.items.len > 0 or s.ask.hasExiting();
 
+    // An empty chat still needs a stable backdrop while a sidebar spinner is moving.
+    if (b.ui.gpu.tracks_drawables and count == 0 and c.scene.moving_column != null and c.scene.scroll_base == null)
+        c.scene.scroll_base = c.scene.items.items.len;
+
     // Centered New Session Canvas uses the full pane around the centered composer dock.
     if (count == 0 and !has_docked_asks and !f.store.has_older and b.composer.isNewSessionCanvas(f)) {
         s.shapes.begin(c.serial);
@@ -6669,6 +6713,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         s.live_row_painted = false;
         if (s.history_arrivals.count() != 0 and !motionAllowed(f)) s.history_arrivals.clearRetainingCapacity();
         var rows_end: usize = list_first_item;
+        var row_clip: usize = undefined;
         var paint_rect: b.R = r;
         try handleQueueDrag(f);
         s.queue_drag.slot_rects = @splat(.{});
@@ -6696,6 +6741,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 .paint_below = paint_below,
                 .paint_overscan = chat_overscan,
                 .out_rows_end = &rows_end,
+                .out_row_clip = &row_clip,
                 .out_paint_rect = &paint_rect,
             });
         }
@@ -6705,10 +6751,14 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         // Without glass there is no later lens boundary to return to at rest.
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
         const actively_scrolling = s.list.isActivelyScrolling() or s.navigator.scroll != null;
+        const arrivals = s.arrival_times.count() != 0 or s.history_arrivals.count() != 0;
+        const live_scroll = b.ui.gpu.tracks_drawables and (f.run != null or arrivals) and
+            (actively_scrolling or incoming_scroll or !s.list.following_bottom);
         // Keep the stationary chrome (FireFly plaid, radial washes, sidebar, header) frozen
         // behind the chat list across all disclosures, folds, inspections, hovers, and scrolls.
-        // When Sidebar already claimed `scroll_blit` and Chat is stationary, preserve Sidebar's `scroll_base`.
-        if (c.scene.scroll_blit == null or scroll_changed or actively_scrolling) {
+        // Auto-follow can advance the chat while the user's gesture still belongs to the sidebar.
+        const side_scroll = if (c.scene.scroll_blit) |blit| blit.sidebar and s.list.following_bottom else false;
+        if (c.scene.scroll_blit == null or actively_scrolling or (scroll_changed and !side_scroll)) {
             if (rows_end > list_first_item or s.history_moving or p.glass_level <= 0.005 or scroll_changed or actively_scrolling)
                 c.scene.scroll_base = list_first_item;
         }
@@ -6722,14 +6772,10 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
             !s.ask.isAnimating() and
             s.reveal_start == null and
             !s.history_moving and
-            s.arrival_times.count() == 0 and
-            s.history_arrivals.count() == 0 and
             s.turn_folds.count() == 0 and
-            s.reply_wrap == null and
             s.reply_intro == null and
             s.launch == null and
-            s.measurements.items.len == 0 and
-            !s.live_row_painted)
+            (live_scroll or (!arrivals and s.reply_wrap == null and s.measurements.items.len == 0 and !s.live_row_painted)))
         {
             const q = c.pixels(paint_rect);
             const sb_box = b.ui.scene.Box{
@@ -6756,12 +6802,16 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 }
                 var h = std.hash.Wyhash.init(0x5c2011b1);
                 h.update(std.mem.asBytes(&s.thread));
-                h.update(std.mem.asBytes(&s.revision));
                 h.update(std.mem.asBytes(&s.layout_sig));
-                const item_count = s.list.itemCount();
-                const total_h = s.list.totalHeight() - s.scroll_cache_origin;
-                h.update(std.mem.asBytes(&item_count));
-                h.update(std.mem.asBytes(&total_h));
+                // Live scroll checks the painted pixels by band. An offscreen delta can
+                // change all three values without changing any visible rows.
+                if (!live_scroll) {
+                    h.update(std.mem.asBytes(&s.revision));
+                    const item_count = s.list.itemCount();
+                    const total_h = s.list.totalHeight() - s.scroll_cache_origin;
+                    h.update(std.mem.asBytes(&item_count));
+                    h.update(std.mem.asBytes(&total_h));
+                }
                 h.update(std.mem.asBytes(&c.scale));
                 h.update(std.mem.asBytes(&p.dark));
                 h.update(std.mem.asBytes(&p.preset));
@@ -6780,6 +6830,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                     .end = rows_end,
                     .rect = scrollColumn(c.scene, list_first_item, rows_end, sb_box, paint_rect, c.scale),
                     .recompose_window = true,
+                    .live = live_scroll,
+                    .row_clip = row_clip,
+                    .decoration_tick = if (actively_scrolling and b.ui.gpu.tracks_drawables) b.live_shimmer.indicatorTime(f, c.workbench_time) else null,
                     .scroll_y_px = @intFromFloat(@round((s.list.scroll_y - s.scroll_cache_origin) * scale_f64)),
                     .content_key = h.final(),
                 };

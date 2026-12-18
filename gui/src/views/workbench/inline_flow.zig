@@ -461,7 +461,7 @@ pub const Flow = struct {
     fn fadeDecoration(flow: *Flow, frag: Fragment, first: usize) void {
         const track = flow.reveal orelse return;
         const c = flow.f.c;
-        const sample = track.sampleAt(c.now, flow.sourceByte(frag, frag.start));
+        const sample = track.sampleAt(b.live_shimmer.indicatorTime(flow.f, c.now), flow.sourceByte(frag, frag.start));
         stream.applyDecorationReveal(c, first, c.scene.clips.items.len, sample, flow.fragmentEffect(frag));
     }
 
@@ -602,6 +602,7 @@ pub const Flow = struct {
                     const emitted = c.scene.items.items[first_glyph..];
                     if (emitted.len > 0) {
                         const infos = try c.temp().alloc(stream.GlyphInfo, emitted.len);
+                        const sample_time = b.live_shimmer.indicatorTime(flow.f, c.now);
                         for (emitted, infos) |item, *info| {
                             const q = item.i.rect;
                             const center = q[0] + q[2] / 2 - frag.x * c.scale;
@@ -613,7 +614,7 @@ pub const Flow = struct {
                             const byte = @min(frag.end - 1, frag.start + (frag.sourceOffset(caret) -| @intFromBool(trailing)));
                             const src_byte = flow.sourceByte(frag, byte);
                             info.* = .{
-                                .sample = track.sampleAt(c.now, src_byte),
+                                .sample = track.sampleAt(sample_time, src_byte),
                                 .byte_offset = src_byte,
                             };
                         }

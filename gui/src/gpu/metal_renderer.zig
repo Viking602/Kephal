@@ -102,6 +102,50 @@ const Damage = struct {
 };
 const History = struct { tex: Obj = null, dirty: Damage = .{} };
 const Slot = struct { cb: Obj = null, page: res.Page = .{} };
+// The terminal launchpad is often the first frosted surface in an empty
+// workspace. Build its missing pipelines alongside the existing overlay warmup.
+// Only the render thread ever writes to the live shader cache.
+const BlurWarmup = struct {
+    thread: ?std.Thread = null,
+    ready: std.atomic.Value(bool) = .init(false),
+    cache: pipes.Shaders = undefined,
+
+    fn start(w: *BlurWarmup, shaders: *const pipes.Shaders) void {
+        if (w.thread != null or w.ready.load(.monotonic)) return;
+        w.cache = .{ .device = shaders.device, .sampler = null };
+        const needs_blur = shaders.scroll_down_horiz_pipeline == null or shaders.scroll_blur_v_pipeline == null;
+        w.thread = std.Thread.spawn(.{}, compile, .{ w, needs_blur }) catch null;
+    }
+
+    fn compile(w: *BlurWarmup, needs_blur: bool) void {
+        defer w.ready.store(true, .release);
+        const pool = m.Pool.init();
+        defer pool.deinit();
+        _ = w.cache.get(.{ .program = .blur_effect_fast, .blend = .over }) catch null;
+        _ = w.cache.get(.{ .program = .clear }) catch null;
+        if (needs_blur) {
+            _ = w.cache.scrollDownHoriz() catch null;
+            _ = w.cache.scrollBlurV() catch null;
+        }
+    }
+
+    fn collect(w: *BlurWarmup, target: ?*pipes.Shaders) void {
+        const thread = w.thread orelse return;
+        if (target != null and !w.ready.load(.acquire)) return;
+        thread.join();
+        w.thread = null;
+        defer w.cache.deinit();
+        const shaders = target orelse return;
+        // A frame may have populated a slot while the compiler was running.
+        var it = w.cache.pipelines.iterator();
+        while (it.next()) |entry| {
+            const slot = shaders.pipelines.getOrPut(alloc, entry.key_ptr.*) catch continue;
+            if (!slot.found_existing) slot.value_ptr.* = m.objc_retain(entry.value_ptr.*);
+        }
+        if (shaders.scroll_down_horiz_pipeline == null) shaders.scroll_down_horiz_pipeline = m.objc_retain(w.cache.scroll_down_horiz_pipeline);
+        if (shaders.scroll_blur_v_pipeline == null) shaders.scroll_blur_v_pipeline = m.objc_retain(w.cache.scroll_blur_v_pipeline);
+    }
+};
 const Target = struct { width: u32, height: u32, recording: bool = false, stale: bool = false };
 const Native = struct { target: Target };
 const Mode = enum { clear, patch, restore, sample, direct, load };
@@ -153,13 +197,14 @@ fn zoomShadow(list: *const List, b: *const Batch) bool {
 }
 
 fn zoomUI(list: *const List, b: *const Batch) bool {
-    // Axis-aligned fills, monochrome glyphs, or both. Check all instances
-    // before switching pipelines since a single text run can be multicolor.
-    if ((b.classes != 5 and b.classes != 17 and b.classes != 21) or b.flags != 0 or b.clip_mask != 0) return false;
+    // The glyph shader samples in local space, including rotated spinner masks.
+    // Class 1 can contain arbitrary transforms and paints, so check every instance.
+    const masks_only = b.classes == 1;
+    if ((!masks_only and b.classes != 5 and b.classes != 17 and b.classes != 21) or b.flags != 0 or b.clip_mask != 0) return false;
     const instances: [*]align(1) const Instance = @ptrCast(list.instances.?);
     for (instances[b.start..][0..b.count]) |i| {
         if (i.transform0[3] != 1 or (i.transform1[3] != 3 and i.transform1[3] != 0) or
-            i.transform0[1] != 0 or i.transform1[0] != 0 or
+            (!masks_only and (i.transform0[1] != 0 or i.transform1[0] != 0)) or
             i.transform2[0] != 0 or i.transform2[1] != 0 or i.transform2[2] != 0) return false;
         if (i.transform1[3] == 0) {
             for (1..4) |j| if (i.clip_radii[j] != i.clip_radii[0]) return false;
@@ -167,7 +212,7 @@ fn zoomUI(list: *const List, b: *const Batch) bool {
         if (i.clip_radii[0] < 0) return false;
         // Glyphs use radii and inner for contrast, not rounded corners.
         if (i.params[0] == 2 and i.params[2] == 0) continue;
-        if (i.params[0] != 0 or i.params[1] != 0 or i.radii[0] < 0 or i.inner[0] < 0 or
+        if (masks_only or i.params[0] != 0 or i.params[1] != 0 or i.radii[0] < 0 or i.inner[0] < 0 or
             (i.params[2] != 0 and (i.params[2] != 4 or i.color2[1] < 1))) return false;
         for (1..4) |j| if (i.radii[j] != i.radii[0] or i.inner[j] != i.inner[0]) return false;
     }
@@ -194,6 +239,7 @@ pub const Renderer = struct {
         z_pos: f64 = 15.0,
     };
     pub const LensSpec = struct {
+        geom_key: u64 = 0,
         list: ?*const DrawList = null,
         box: Scissor = std.mem.zeroes(Scissor),
         content_key: u64 = 0,
@@ -210,10 +256,12 @@ pub const Renderer = struct {
     backend: Native,
     resources: res.Resources,
     shaders: pipes.Shaders,
+    blur_warmup: BlurWarmup = .{},
     samples: std.ArrayList(Sample) = .empty,
     temporary: Sample = .{},
     slots: [2]Slot = @splat(.{}),
     slot: usize = 0,
+    gpu_stalled: bool = false,
     cb: Obj = null,
     measured: ?usize = null,
     stats: FrameStats,
@@ -265,6 +313,7 @@ pub const Renderer = struct {
     pub fn prewarmOverlayPipelines(r: *Renderer) void {
         const pool = m.Pool.init();
         defer pool.deinit();
+        r.blur_warmup.start(&r.shaders);
         for ([_]pipes.Program{ .glass, .blur_effect, .fast_shadow, .@"fast_ui.frag", .zoom_shadow, .zoom_ui }) |p| {
             _ = r.shaders.get(.{ .program = p, .blend = .over }) catch continue;
         }
@@ -272,6 +321,7 @@ pub const Renderer = struct {
     pub fn close(r: *Renderer) void {
         const pool = m.Pool.init();
         defer pool.deinit();
+        r.blur_warmup.collect(null);
         if (r.cb != null) r.abandon();
         for (&r.slots) |*s| {
             m.wait(s.cb) catch {};
@@ -386,7 +436,7 @@ pub const Renderer = struct {
     pub fn gpuTime(r: *Renderer, wait: bool) u64 {
         const i = r.measured orelse return r.stats.gpu_ns;
         const cb = r.slots[i].cb;
-        if (!wait and send(usize, cb, "status", .{}) < 4) return 0;
+        if (!wait and m.pending(cb)) return 0;
         m.wait(cb) catch {
             r.invalidate();
             return 0;
@@ -399,20 +449,40 @@ pub const Renderer = struct {
     fn page(r: *Renderer) *res.Page {
         return &r.slots[r.slot].page;
     }
-    pub fn begin(r: *Renderer) !void {
-        if (r.cb != null) return error.FrameActive;
-        const pool = m.Pool.init();
-        defer pool.deinit();
-        r.slot = (r.slot + 1) % r.slots.len;
-        const s = &r.slots[r.slot];
-        if (r.measured == r.slot) _ = r.gpuTime(true);
-        const previous = s.cb;
-        s.cb = null;
-        defer m.objc_release(previous);
-        m.wait(previous) catch |err| {
+    pub fn waitingForGpu(r: *Renderer) bool {
+        if (!r.gpu_stalled) return false;
+        for (r.slots) |s| if (m.pending(s.cb)) return true;
+        r.gpu_stalled = false;
+        return false;
+    }
+    fn waitForSlot(r: *Renderer, index: usize, target: m.Status) !void {
+        const s = &r.slots[index];
+        m.waitFor(s.cb, target) catch |err| {
+            if (err == error.GpuTimeout) {
+                // The GPU may still read this slot's upload page. Keep both until completion.
+                r.gpu_stalled = true;
+            } else {
+                m.objc_release(s.cb);
+                s.cb = null;
+            }
+            if (r.measured == index) r.measured = null;
             r.invalidate();
             return err;
         };
+    }
+    pub fn begin(r: *Renderer) !void {
+        if (r.cb != null) return error.FrameActive;
+        if (r.waitingForGpu()) return error.GpuTimeout;
+        const pool = m.Pool.init();
+        defer pool.deinit();
+        r.blur_warmup.collect(&r.shaders);
+        const next = (r.slot + 1) % r.slots.len;
+        try r.waitForSlot(next, .completed);
+        r.slot = next;
+        const s = &r.slots[r.slot];
+        if (r.measured == r.slot) _ = r.gpuTime(false);
+        m.objc_release(s.cb);
+        s.cb = null;
         if (r.backend.target.stale) {
             r.forget();
             r.backend.target.stale = false;
@@ -786,7 +856,12 @@ pub const Renderer = struct {
             fragmentBuffer(enc, in.stops, 1);
             texture(enc, in.mask, 0);
         } else {
-            const bits: u8 = if (b.classes == 1 or b.classes >= 128) 255 else @intCast((b.classes & 1) | ((b.flags & 1) << 1) | ((b.classes & 126) << 1));
+            // Mixed boxes, borders and glyphs share a pipeline even as rows enter the viewport.
+            const classes = switch (b.classes) {
+                2 | 4, 2 | 16, 4 | 16 => 2 | 4 | 16,
+                else => b.classes,
+            };
+            const bits: u8 = if (classes == 1 or classes >= 128) 255 else @intCast((classes & 1) | ((b.flags & 1) << 1) | ((classes & 126) << 1));
             try r.pipeline(enc, .{ .program = .fragment, .blend = blend, .constants = bits });
             fragmentBuffer(enc, in.stops, 0);
             fragmentBuffer(enc, in.instances, 1);
@@ -980,11 +1055,13 @@ pub const Renderer = struct {
         return !(dc.content_key == content_key and content_key != 0 and std.meta.eql(dc.frame_box, box));
     }
 
-    pub fn needsDockLens(r: *const Renderer, box: Box, content_key: u64, sample_slot: usize, sample_key: u64) bool {
+    pub fn dockLensUpdate(r: *const Renderer, box: Box, content_key: u64, sample_slot: usize, sample_key: u64, tick_key: u64) enum { cached, deferred, render } {
         const dl = &r.compositor.dock_lens;
-        if (dl.content_key != content_key or content_key == 0 or !std.meta.eql(dl.frame_box, box)) return true;
-        if (sample_slot >= r.samples.items.len) return true;
-        return r.samples.items[sample_slot].key != sample_key;
+        if (content_key == 0 or !std.meta.eql(dl.frame_box, box) or sample_slot >= r.samples.items.len) return .render;
+        if (dl.content_key == content_key and r.samples.items[sample_slot].key == sample_key) return .cached;
+        // Leave the real sample key untouched so the next tick includes any skipped damage.
+        if (tick_key != 0 and dl.geom_key == tick_key and dl.visible and r.isScrollLayerActive()) return .deferred;
+        return .render;
     }
 
     pub fn needsOverlayRender(r: *const Renderer, box: Box, pose: LayerPose, geom_key: u64, sample_key: u64) bool {
@@ -1206,6 +1283,7 @@ pub const Renderer = struct {
             window = w;
         }
 
+        defer if (entering and window != null) send(void, r.layer, "setPresentsWithTransaction:", .{false});
         var need_gpu = need_base or r.cb != null;
         for (chrome) |ch| if (ch.list != null) {
             need_gpu = true;
@@ -1292,7 +1370,7 @@ pub const Renderer = struct {
             r.current.mode = reported;
             r.stats = r.current;
             r.commit();
-            m.waitScheduled(r.slots[r.slot].cb);
+            try r.waitForSlot(r.slot, .scheduled);
         } else {
             r.measured = null;
             const name = r.stats.adapter_name;
@@ -1306,6 +1384,7 @@ pub const Renderer = struct {
         const win_h = r.backend.target.height;
 
         m.Transaction.begin();
+        errdefer m.Transaction.commit();
         r.compositor.overlay.hide();
         if (entering) {
             if (window) |w| send(void, w.drawable, "present", .{});
@@ -1332,7 +1411,7 @@ pub const Renderer = struct {
         } else r.compositor.dock_shadow.hide();
         if (dock_lens) |dl| {
             if (lens_rendered) {
-                try r.compositor.dock_lens.presentBackGeom(r.layer, 20.0, dl.box, .{}, dl.content_key, 0, scale, win_h, flipped);
+                try r.compositor.dock_lens.presentBackGeom(r.layer, 20.0, dl.box, .{}, dl.content_key, dl.geom_key, scale, win_h, flipped);
             } else {
                 r.compositor.dock_lens.presentCached(dl.box, .{}, scale, win_h, flipped);
             }
@@ -1345,7 +1424,6 @@ pub const Renderer = struct {
             }
         } else r.compositor.dock_chrome.hide();
         m.Transaction.commit();
-        if (entering and window != null) send(void, r.layer, "setPresentsWithTransaction:", .{false});
 
         r.compositor.mode = .scroll;
         r.compositor.base_state = .scroll_prefix;
@@ -1453,6 +1531,7 @@ pub const Renderer = struct {
             try r.renderList(back, lst, &.{Box.full(lst.width, lst.height)}, .clear);
         }
         const tx_present = (from_scroll or entering or hide_old_patch) and window != null;
+        defer if (tx_present) send(void, r.layer, "setPresentsWithTransaction:", .{false});
         if (window) |w| {
             const full_seed = from_scroll or (entering and !base_already_on_screen);
             const areas = if (full_seed) &[_]Box{r.full()} else try r.dirty(base_dirty, r.full());
@@ -1466,9 +1545,10 @@ pub const Renderer = struct {
         r.current.mode = reported;
         r.stats = r.current;
         r.commit();
-        m.waitScheduled(r.slots[r.slot].cb);
+        try r.waitForSlot(r.slot, .scheduled);
 
         m.Transaction.begin();
+        errdefer m.Transaction.commit();
         if (from_scroll) {
             r.compositor.hideScrollLayers();
         } else if (hide_old_patch) {
@@ -1505,7 +1585,6 @@ pub const Renderer = struct {
             r.compositor.overlay.presentCached(overlay_box, overlay_pose, scale, win_h, flipped);
         }
         m.Transaction.commit();
-        if (tx_present) send(void, r.layer, "setPresentsWithTransaction:", .{false});
 
         r.compositor.mode = .overlay;
         r.compositor.base_state = .full_workbench;
@@ -1536,11 +1615,12 @@ pub const Renderer = struct {
             send(void, r.layer, "setPresentsWithTransaction:", .{true});
             window = w;
         }
+        defer if (window != null) send(void, r.layer, "setPresentsWithTransaction:", .{false});
         if (r.cb != null) {
             r.current.mode = reported;
             r.stats = r.current;
             r.commit();
-            m.waitScheduled(r.slots[r.slot].cb);
+            try r.waitForSlot(r.slot, .scheduled);
         } else {
             r.measured = null;
             const name = r.stats.adapter_name;
@@ -1555,7 +1635,6 @@ pub const Renderer = struct {
         r.compositor.overlay.hide();
         r.compositor.mode = .none;
         m.Transaction.commit();
-        if (window != null) send(void, r.layer, "setPresentsWithTransaction:", .{false});
         r.valid_backdrop = backdrop_valid;
         r.valid_surface = true;
         r.present_deferred = false;
@@ -1640,12 +1719,12 @@ pub const Renderer = struct {
         r.commit();
         if (was_layered) {
             if (window) |w| {
-                m.waitScheduled(r.slots[r.slot].cb);
+                defer send(void, r.layer, "setPresentsWithTransaction:", .{false});
+                try r.waitForSlot(r.slot, .scheduled);
                 m.Transaction.begin();
                 send(void, w.drawable, "present", .{});
                 r.compositor.hideAllInTransaction();
                 m.Transaction.commit();
-                send(void, r.layer, "setPresentsWithTransaction:", .{false});
             } else {
                 _ = r.compositor.hideAll();
             }
@@ -1719,9 +1798,34 @@ test "scaled UI accepts solid glyphs and fills but rejects unsupported mixed run
     items[1].params[2] = 0;
     items[1].transform0[1] = 0.05;
     try std.testing.expect(!zoomUI(&list, &batch));
+    batch.classes = 1;
+    try std.testing.expect(zoomUI(&list, &batch));
+    batch.start = 0;
+    batch.count = 2;
+    try std.testing.expect(!zoomUI(&list, &batch));
+    batch.start = 1;
+    batch.count = 1;
+    batch.classes = 17;
     items[1].transform0[1] = 0;
     items[1].transform1[3] = 1;
     try std.testing.expect(!zoomUI(&list, &batch));
+}
+
+test "only defer an active scroll lens within one decoration tick" {
+    const box = Box.full(120, 80);
+    var r: Renderer = undefined;
+    r.compositor = .{ .mode = .scroll, .base_state = .scroll_prefix };
+    r.compositor.dock_lens = .{ .visible = true, .frame_box = box, .content_key = 1, .geom_key = 2 };
+    r.samples = .empty;
+    defer r.samples.deinit(alloc);
+    try r.reserveSamples(1);
+    r.samples.items[0].key = 3;
+    try std.testing.expect(r.dockLensUpdate(box, 1, 0, 3, 2) == .cached);
+    try std.testing.expect(r.dockLensUpdate(box, 4, 0, 5, 2) == .deferred);
+    try std.testing.expect(r.dockLensUpdate(box, 4, 0, 5, 6) == .render);
+    try std.testing.expect(r.dockLensUpdate(box, 4, 0, 5, 0) == .render);
+    try std.testing.expect(r.dockLensUpdate(Box.full(124, 80), 4, 0, 5, 2) == .render);
+    try std.testing.expectEqual(3, r.samples.items[0].key);
 }
 
 test "damage coalesces intersecting footprints without losing old scroll positions" {
@@ -1730,6 +1834,45 @@ test "damage coalesces intersecting footprints without losing old scroll positio
     d.add(.{ .left = 0, .top = 5, .right = 40, .bottom = 45 });
     try std.testing.expectEqual(1, d.count);
     try std.testing.expectEqual(Box.full(40, 45), d.rects[0]);
+}
+
+test "stalled Metal queue releases the UI thread without recycling in-flight buffers" {
+    const t = std.testing;
+    const pool = m.Pool.init();
+    defer pool.deinit();
+    const r = Renderer.open(null, 5, 3, 1) catch |err| switch (err) {
+        error.NoMetalDevice => return error.SkipZigTest,
+        else => return err,
+    };
+    defer r.close();
+    // An earlier enqueued buffer prevents both scheduling and completion on this queue.
+    for ([_]m.Status{ .scheduled, .completed }) |target| {
+        const gate = m.get(r.queue, "commandBuffer") orelse return error.MetalCommandBuffer;
+        {
+            send(void, gate, "enqueue", .{});
+            defer send(void, gate, "commit", .{});
+            try r.begin();
+            r.commit();
+            const blocked = r.slot;
+            const cb = r.slots[blocked].cb;
+            if (target == .scheduled) {
+                try t.expectError(error.GpuTimeout, r.waitForSlot(blocked, target));
+            } else {
+                try r.begin();
+                r.commit();
+                try t.expectError(error.GpuTimeout, r.begin());
+                try t.expect(r.slot != blocked);
+            }
+            try t.expect(r.waitingForGpu() and !r.valid_surface and r.present_whole);
+            try t.expectError(error.GpuTimeout, r.begin());
+            try t.expect(r.slots[blocked].cb == cb);
+        }
+        try m.wait(r.slots[r.slot].cb);
+        try t.expect(!r.waitingForGpu());
+        try r.begin();
+        r.commit();
+        try m.wait(r.slots[r.slot].cb);
+    }
 }
 
 test "partial uploads clear atlas padding and retain row stride across command buffers" {
