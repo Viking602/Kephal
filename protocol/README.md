@@ -16,3 +16,50 @@
 ## Golden Fixtures (`protocol/rpc-fixtures/`)
 
 Golden JSON payloads in `protocol/rpc-fixtures/` serve as contract tests verified by `shared`, `daemon`, and `gui` unit suites so daemon serialization and GUI deserialization structs never drift out of sync.
+
+## Agent display previews
+
+The macOS GUI calls `computer.displays` with `{"ThreadID":"…"}` when selecting a running thread or receiving its `ComputerDisplaysChanged` event. A response such as `{"epoch":7,"display_ids":[42,57],"window_ids":[315]}` lists displays created by the current run and windows it successfully targeted through Computer Use after creating a display. An empty thread ID or an inactive or cancelling run yields `{"epoch":0,"display_ids":[],"window_ids":[]}`. The GUI discards stale replies, checks locally which displays contain a visible target window, and removes previews when the run or selection changes. No frames cross IPC. The agent-facing `agent_display` list and remove operations retain driver-session ownership across runs.
+
+## Bots
+
+All Bot methods take [`BotRequest` parameters](rpc-fixtures/bot_requests.json) and return a [`BotState` result](rpc-fixtures/bot_state.json). The request fixture contains independent examples. Send one method and its parameters per RPC. The shared field definitions live in [protocol.zig](../shared/src/protocol.zig).
+
+| Method | Parameters | Effect |
+| --- | --- | --- |
+| `bot.state` | `bot_id`, `summary_only` (optional) | An empty ID selects the first Bot. An unknown ID clears selection. Sidebar clients can request only names, previews and running status with `summary_only=true`. |
+| `bot.state` | `bot_id`, `conversation_id`, `before_turn` | When `has_older` is true, pass the first visible user message ID. Prepend the returned messages and update `has_older`. Each page includes up to 50 complete turns. This response omits the current Bot settings, live progress and project lists. |
+| `bot.state` | `bot_id`, `run_id` | On a `BotProgress` event matching the active message, request only the current partial assistant reply. Ignore empty or stale responses. A `BotChanged` event still requires a fresh snapshot. |
+| `bot.save` | `bot` | Create with an empty `bot.id` and version 0. To edit, send the current ID and version with the complete form. |
+| `bot.delete` | `bot_id` | Remove the Bot. Its projects and execution threads remain. |
+| `bot.send` | `bot_id`, `conversation_id`, `client_id`, `text` | Enqueue a turn in this Bot's FIFO. Refresh state after `BotChanged` for interim text, tool activity and the final reply. |
+| `bot.routine` | `bot_id`, `conversation_id`, `routine_action`, `routine`, `client_id` on create | Save, pause, resume, run or delete a scheduled prompt for this conversation. |
+| `bot.dispatch` | `bot_id`, `conversation_id`, `client_id`, `project_id`, `thread_id`, `agent`, `text` | Submit a task directly to an Agent. Leave `thread_id` empty to create a thread in the target project. |
+| `bot.cancel` | `bot_id`, `run_id` | Cancel a specific run dispatched by this Bot. |
+| `bot.stop` | `bot_id`, `run_id` | Stop the turn identified by `active_message`. Queued messages keep their order. Use `bot.cancel` for accepted Agent runs. |
+| `bot.decide` | `bot_id`, `approval_id`, `decision` | Accept or decline the single proposed edit. Only `accept` and `decline` are valid. The daemon rejects stale approvals. |
+| `bot.models.test` | `bot_id`, `bot` | Test the form's model selection without saving. This call waits for the model and returns `test_result="ok"` on success. |
+
+For `bot.routine`, use `routine_action="save"` and supply a name, prompt and schedule. Omit the ID and supply a fresh `client_id` to create. Retry an uncertain creation with the same key and payload. Edits and the actions `pause`, `resume`, `run` and `delete` require the latest routine ID and version from `BotState.routines`. Refetch on `BotRoutineChanged`. Running manually preserves the schedule. Pause and deletion affect future triggers only.
+
+| Kind | Parameters |
+| --- | --- |
+| `after`, `every` | `seconds`, minimum 1 for a single delay or 10 for repeating intervals, maximum 366 days |
+| `at` | `time` as a future local `YYYY-MM-DD HH:MM` |
+| `daily`, `weekly` | Local `time` as `HH:MM`, plus `weekday` from 1 (Monday) through 7 (Sunday) for weekly runs |
+
+`next_at` and `scheduled_for` use Unix seconds. A paused or finished routine has no deadline (`next_at=0`). The daemon formats `next_local` and `last_local` in its local time zone. A routine's input message carries `routine_id` and the original `routine_name` even after deletion. A manual run has `scheduled_for=0`. Follow `turn_id` to the steps and reply. The optional `shutdown` parameter `if_idle=true` returns false while a timer, active work or another connected client needs the daemon.
+
+Use a fresh `client_id` for each send or dispatch. Reuse that ID with the same payload for retries. The daemon uses the envelope's `command_id` if the client omits `client_id`. Pass the last observed `conversation_id` when sending to reject stale input after a scope change.
+
+Group messages by `turn_id`. User input, assistant progress and the final answer belong to the conversation. The `tool` role carries the operation, target and status for the activity view. An assistant message with `status=running` is provisional. Replace it on the next snapshot. The active `approval` holds the project, path and exact replacement text. An empty `old_text` requests a new file. On restart, only unclaimed turns resume.
+
+A saved Bot with an empty `project_id` can address any imported project. A bound Bot covers existing and new threads in its project, including threads created by the user. The daemon checks the actual project of a targeted thread. An archived or workflow-managed thread can appear in the list even when it cannot accept a regular dispatch. Look up project names in the existing project snapshot.
+
+Manual dispatches produce an `assistant` message keyed by the run ID with the Agent in `tool`. Its `status` and `content` follow that run. The completion timestamp falls back to the request time until the run finishes.
+
+Treat `bot.conversation_id` as the active Bot history key, separate from the Agent's `thread_id`. Discard cached messages when that key changes. An `invalidated` project binding requires the user's attention and never grants global access.
+
+The optional `bot.avatar` is a `Bot.Symbol` name or a lowercase SHA-256 digest of a local image. An empty value restores the default avatar. Preserve it on edits. The desktop stores images under `<dataDir>/bot-avatars/`. RPCs carry only the identifier.
+
+The Bot's decision model uses the complete `(source, provider_id, model_id)` from `models[].ref`. Preserve slashes in `model_id`. The settings service owns credentials and endpoint configuration. The separate `agent` field selects the task executor (`codex`, `claude`, `agy`, `pi`, `dim`, or `opencode`). Match task results by `run_id` because a thread may host multiple runs.

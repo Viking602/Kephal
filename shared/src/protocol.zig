@@ -65,6 +65,149 @@ pub const CustomModelEntry = struct {
     agents: ?[]const String = null,
 };
 
+// A Bot chooses a provider model directly. No CLI profile or credentials cross this boundary.
+pub const BotModelRef = struct {
+    source: String = "provider",
+    provider_id: String = "",
+    model_id: String = "",
+
+    pub fn eql(a: BotModelRef, b: BotModelRef) bool {
+        return std.mem.eql(u8, a.source, b.source) and std.mem.eql(u8, a.provider_id, b.provider_id) and std.mem.eql(u8, a.model_id, b.model_id);
+    }
+};
+
+pub const BotModel = struct {
+    ref: BotModelRef = .{},
+    label: String = "",
+    provider_name: String = "",
+    efforts: ?[]const String = null,
+    tool_calling: ?bool = null,
+    reasoning: bool = false,
+    input_images: bool = false,
+    context_window: i64 = 0,
+    unavailable: String = "",
+};
+
+pub const Bot = struct {
+    id: String = "",
+    name: String = "",
+    avatar: String = "",
+    project_id: String = "",
+    invalidated: bool = false,
+    conversation_id: String = "",
+    binding: String = "",
+    model: BotModelRef = .{},
+    effort: String = "",
+    instructions: String = "",
+    version: i64 = 0,
+    // Sidebar projections, never accepted from bot.save.
+    preview: String = "",
+    running: bool = false,
+
+    pub const Symbol = enum { bot, sparkles, rocket, code, terminal, globe, layers, cpu, database, wrench, flame, brain };
+
+    // Photo references are local content hashes, never paths or URLs.
+    pub fn isPhoto(key: String) bool {
+        if (key.len != 64) return false;
+        for (key) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+        return true;
+    }
+};
+
+pub const BotMessage = struct {
+    id: String = "",
+    turn_id: String = "",
+    created_at: String = "",
+    routine_id: String = "",
+    routine_name: String = "",
+    scheduled_for: i64 = 0,
+    role: String = "",
+    content: String = "",
+    tool: String = "",
+    status: String = "",
+};
+
+pub const BotRoutine = struct {
+    pub const Kind = enum { after, at, every, daily, weekly };
+    pub const Action = enum { save, pause, @"resume", run, delete };
+    id: String = "",
+    version: i64 = 0,
+    name: String = "",
+    prompt: String = "",
+    kind: Kind = .daily,
+    seconds: i64 = 0,
+    time: String = "",
+    weekday: u8 = 1, // Monday = 1, Sunday = 7
+    state: enum { active, paused, finished } = .active,
+    next_at: i64 = 0,
+    next_local: String = "",
+    last_local: String = "",
+    last_status: String = "",
+    last_result: String = "",
+};
+
+pub const BotThread = struct {
+    id: String = "",
+    project_id: String = "",
+    title: String = "",
+    agent: String = "",
+    state: String = "",
+    archived: bool = false,
+    managed: bool = false,
+};
+
+pub const BotDispatch = struct {
+    project_id: String = "",
+    thread_id: String = "",
+    run_id: String = "",
+    agent: String = "",
+    task: String = "",
+    state: String = "",
+    result: String = "",
+};
+
+pub const BotApproval = struct {
+    id: String = "",
+    project: String = "",
+    path: String = "",
+    old_text: String = "",
+    new_text: String = "",
+};
+
+pub const BotState = struct {
+    bot_id: String = "",
+    bots: []const Bot = &.{},
+    models: []const BotModel = &.{},
+    messages: []const BotMessage = &.{},
+    routines: []const BotRoutine = &.{},
+    has_older: bool = false,
+    threads: []const BotThread = &.{},
+    dispatches: []const BotDispatch = &.{},
+    busy: bool = false,
+    active_message: String = "",
+    queued: usize = 0,
+    approval: ?BotApproval = null,
+    test_result: String = "",
+};
+
+pub const BotRequest = struct {
+    bot_id: String = "",
+    summary_only: bool = false,
+    before_turn: String = "",
+    conversation_id: String = "",
+    approval_id: String = "",
+    decision: String = "",
+    bot: ?Bot = null,
+    routine: ?BotRoutine = null,
+    routine_action: ?BotRoutine.Action = null,
+    client_id: String = "",
+    text: String = "",
+    project_id: String = "",
+    thread_id: String = "",
+    agent: String = "",
+    run_id: String = "",
+};
+
 pub const TitleGeneratorConfig = struct {
     disabled: bool = false,
     runtime: String = "",
@@ -449,6 +592,12 @@ pub const SandboxTestResult = struct {
     output: String = "",
     checks: ?[]const String = null,
     duration_ms: i64 = 0,
+};
+
+pub const ComputerDisplays = struct {
+    epoch: u64 = 0,
+    display_ids: []const u32,
+    window_ids: []const u32 = &.{},
 };
 
 pub const ComputerPermissionState = struct {

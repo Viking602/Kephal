@@ -1,0 +1,109 @@
+[
+  {
+    "method": "bot.state",
+    "params": { "bot_id": "bot_review" }
+  },
+  {
+    "method": "bot.state",
+    "params": { "summary_only": true }
+  },
+  {
+    "method": "bot.state",
+    "params": { "bot_id": "bot_review", "conversation_id": "history_review", "before_turn": "msg_1" }
+  },
+  {
+    "method": "bot.state",
+    "params": { "bot_id": "bot_review", "run_id": "msg_3" }
+  },
+  {
+    "method": "bot.save",
+    "params": {
+      "bot": {
+        "id": "",
+        "name": "Release review",
+        "avatar": "rocket",
+        "project_id": "project_a",
+        "model": { "source": "provider", "provider_id": "magpie", "model_id": "team/reviewer" },
+        "effort": "medium",
+        "instructions": "Summarize test failures and link to the affected threads.",
+        "version": 0
+      }
+    }
+  },
+  {
+    "method": "bot.delete",
+    "params": { "bot_id": "bot_review" }
+  },
+  {
+    "method": "bot.send",
+    "params": {
+      "bot_id": "bot_review",
+      "client_id": "send_1",
+      "conversation_id": "history_review",
+      "text": "Ask Pi to check the release tests."
+    }
+  },
+  {
+    "method": "bot.routine",
+    "params": {
+      "bot_id": "bot_review", "conversation_id": "history_review", "client_id": "schedule_1",
+      "routine_action": "save",
+      "routine": { "name": "Release check", "prompt": "Ask Pi to check the release tests.", "kind": "daily", "time": "02:05" }
+    }
+  },
+  {
+    "method": "bot.routine",
+    "params": { "bot_id": "bot_review", "conversation_id": "history_review", "routine_action": "pause", "routine": { "id": "routine_1", "version": 1 } }
+  },
+  {
+    "method": "bot.routine",
+    "params": { "bot_id": "bot_review", "conversation_id": "history_review", "routine_action": "resume", "routine": { "id": "routine_1", "version": 2 } }
+  },
+  {
+    "method": "bot.routine",
+    "params": { "bot_id": "bot_review", "conversation_id": "history_review", "routine_action": "run", "routine": { "id": "routine_1", "version": 3 } }
+  },
+  {
+    "method": "bot.routine",
+    "params": { "bot_id": "bot_review", "conversation_id": "history_review", "routine_action": "delete", "routine": { "id": "routine_1", "version": 4 } }
+  },
+  {
+    "method": "bot.dispatch",
+    "params": {
+      "bot_id": "bot_review",
+      "client_id": "dispatch_1",
+      "conversation_id": "history_review",
+      "project_id": "project_a",
+      "thread_id": "thread_1",
+      "agent": "pi",
+      "text": "Check the release tests."
+    }
+  },
+  {
+    "method": "bot.cancel",
+    "params": { "bot_id": "bot_review", "run_id": "run_1" }
+  },
+  {
+    "method": "bot.stop",
+    "params": { "bot_id": "bot_review", "run_id": "msg_3" }
+  },
+  {
+    "method": "bot.decide",
+    "params": { "bot_id": "bot_review", "approval_id": "edit_1", "decision": "accept" }
+  },
+  {
+    "method": "bot.models.test",
+    "params": {
+      "bot_id": "bot_review",
+      "bot": {
+        "id": "bot_review",
+        "name": "Release review",
+        "project_id": "project_a",
+        "model": { "source": "provider", "provider_id": "magpie", "model_id": "team/reviewer" },
+        "effort": "medium",
+        "instructions": "Summarize test failures and link to the affected threads.",
+        "version": 1
+      }
+    }
+  }
+]
