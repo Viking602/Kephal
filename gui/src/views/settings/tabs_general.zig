@@ -204,6 +204,12 @@ fn shortVersion(raw: m.Str) m.Str {
     return std.mem.trim(u8, raw, " \t\r\n");
 }
 
+fn unavailableLabel(s: *const m.SettingsState, key: m.Str, rt: m.protocol.RuntimeInfo) m.Str {
+    if (m.equal(key, "opencode") and std.mem.startsWith(u8, shortVersion(rt.Version), "1."))
+        return s.local("Requires v2", "需要 v2");
+    return s.local("Not installed", "未安装");
+}
+
 fn agentDisplayName(ridx: usize) m.Str {
     const names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "Pi", "OpenCode 2" };
     return names[ridx];
@@ -678,6 +684,20 @@ fn installUpgradeCard(p: *Pane, key: m.Str, idx: usize, rt: m.protocol.RuntimeIn
                 s.local("Could not find the CLI. Check its executable path.", "找不到 CLI，请检查可执行文件路径。")
             else if (m.equal(j.message, "VerificationFailed"))
                 s.local("Could not verify the installed version.", "无法验证安装后的版本。")
+            else if (m.equal(j.message, "OpenCode2Required"))
+                s.local("Select an OpenCode 2 executable or clear the custom path and install again.", "请选择 OpenCode 2 程序，或清空自定义路径后重新安装。")
+            else if (m.equal(j.message, "CustomExecutable"))
+                s.local("Clear the custom executable path to use the native installer.", "请先清空自定义程序路径，再使用原生安装。")
+            else if (m.equal(j.message, "InvalidChecksum"))
+                s.local("The package checksum could not be verified. Installation stopped.", "安装包校验未通过，已停止安装。")
+            else if (m.equal(j.message, "NoSupportedInstaller"))
+                s.local("No native package is available for this platform.", "当前平台没有可用的原生安装包。")
+            else if (m.equal(j.message, "ProxyAuthFailed"))
+                s.local("Proxy authentication failed. Check your proxy credentials.", "代理认证失败，请检查代理账号和密码。")
+            else if (std.mem.startsWith(u8, j.message, "Proxy"))
+                s.local("Could not connect to the proxy. Check your proxy settings.", "无法连接代理，请检查代理设置。")
+            else if (m.equal(j.message, "ReleaseUnavailable") or m.equal(j.message, "DownloadFailed") or std.mem.startsWith(u8, j.message, "Http"))
+                s.local("Could not download the official release. Check the network and retry.", "无法下载官方版本，请检查网络后重试。")
             else if (m.equal(j.message, "Timeout"))
                 s.local("Command timed out. Check your network connection.", "命令超时，请检查网络连接。")
             else if (m.equal(j.message, "NpmNotFound"))
@@ -876,7 +896,7 @@ fn agents(p: *Pane) !void {
         const sub_text = if (job_running)
             (if (m.equal(job.?.action, "update")) s.local("Updating…", "更新中…") else s.local("Installing…", "安装中…"))
         else if (!rt.Available)
-            s.local("Not installed", "未安装")
+            unavailableLabel(s, key, rt)
         else blk: {
             const card_cfg = if (s.data.settings.runtimes) |map| map.map.get(key) orelse m.protocol.RuntimeConfig{} else m.protocol.RuntimeConfig{};
             const acct = rt.Account orelse m.protocol.AccountInfo{};
@@ -1000,7 +1020,7 @@ fn agents(p: *Pane) !void {
             cx += v_w + 7;
         }
 
-        const state_str = if (rt.Available) s.local("Ready", "已就绪") else s.local("Not installed", "未安装");
+        const state_str = if (rt.Available) s.local("Ready", "已就绪") else unavailableLabel(s, key, rt);
         const st_m = try c.text.measure(state_str, .{ .px = 11 * c.scale, .weight = .medium }, 0);
         const st_w = @min(@max(0, max_x - cx), @ceil(st_m.width / c.scale) + 14);
         if (st_w >= 26) {

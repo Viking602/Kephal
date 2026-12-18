@@ -7,7 +7,8 @@ const version = @import("version.zig");
 const processes = @import("thread_lock.zig");
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
-const Runtime = enum { codex, claude, agy, pi, dim, opencode };
+const native = @import("native_cli.zig");
+const Runtime = native.Runtime;
 const Method = enum { official, npm };
 const State = enum { idle, running, succeeded, failed, cancelled };
 const Daemon = @import("../core/actor.zig").Daemon;
@@ -89,7 +90,8 @@ pub const Manager = struct {
         const rt = std.meta.stringToEnum(Runtime, params.Runtime) orelse return error.InvalidParams;
         const method = if (params.Method.len > 0)
             std.meta.stringToEnum(Method, params.Method) orelse return error.InvalidParams
-        else if (params.Upgrade) Method.official else Method.npm;
+        else
+            Method.official;
         if (method == .npm and npmPackage(rt) == null) return error.NoSupportedInstaller;
         const settings = try daemon.snapshotSettingsJsonAlloc();
         errdefer daemon.allocator.free(settings);
@@ -119,8 +121,8 @@ pub const Manager = struct {
         const latest = if (rt == .opencode and job.upgrade) cachedOpenCodeVersion(daemon) else null;
         defer if (latest) |v| daemon.allocator.free(v);
         execute(daemon.allocator, daemon.data_dir, rt, settings, latest orelse "", job, &result, &installed_path) catch |err| {
-            result.state = if (err == error.Canceled) .cancelled else .failed;
-            result.message = @errorName(err);
+            result.state = if (err == error.Canceled or job.cancel.load(.acquire)) .cancelled else .failed;
+            result.message = if (result.state == .cancelled) "Canceled" else @errorName(err);
         };
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
@@ -185,12 +187,12 @@ fn npmPackage(rt: Runtime) ?Str {
 
 // Always resolve through the same configuration and search order as the provider card.
 // A test fixture must never fall through to a real installation on the host.
-fn resolve(a: Allocator, env: *const discover.Env, settings: std.json.Value, rt: Runtime, npm: bool) !?Str {
+fn resolve(a: Allocator, data_dir: Str, env: *const discover.Env, settings: std.json.Value, rt: Runtime, npm: bool) !?Str {
     const paths: []const Str = if (env.get("KEPHAL_TEST_RUNTIME_DIR")) |dir| &[_]Str{dir} else try discover.searchDirsAlloc(a, env);
     if (npm) return discover.resolveInDirsAlloc(a, "npm", paths, env.get("PATHEXT"));
     const spec = discover.findSpec(@tagName(rt)) orelse return error.InvalidParams;
     const configured = discover.configuredOrEnvExecutable(env, settings, spec);
-    return discover.resolveRuntimeAlloc(a, spec, configured, paths, env.get("PATHEXT"));
+    return discover.resolveRuntimeAlloc(a, if (env.get("KEPHAL_TEST_RUNTIME_DIR") != null) "" else data_dir, spec, configured, paths, env.get("PATHEXT"));
 }
 
 fn stopDimDaemons(a: Allocator, gpa: Allocator, data_dir: Str, exe: Str, env: *std.process.Environ.Map, job: *Job, result: *Result) !void {
@@ -310,16 +312,33 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, lates
     const a = arena.allocator();
     const settings = try std.json.parseFromSliceLeaky(std.json.Value, a, settings_json, .{});
     const env: discover.Env = .{ .map = try discover.childEnvAlloc(a) };
-    const probe_env = try auth.buildRuntimeEnvAlloc(a, &env.map, settings, @tagName(rt), &.{});
-    const exe = try resolve(a, &env, settings, rt, false);
+    var probe_env = try auth.buildRuntimeEnvAlloc(a, &env.map, settings, @tagName(rt), &.{});
+    const spec = discover.findSpec(@tagName(rt)).?;
+    const pinned = std.mem.trim(u8, discover.configuredOrEnvExecutable(&env, settings, spec), " \t\r\n").len != 0;
+    const managed = job.method == .official and !pinned and env.get("KEPHAL_TEST_RUNTIME_DIR") == null;
+    if (!job.upgrade and job.method == .official and !managed) return error.CustomExecutable;
+    if (spec.profile_env) |apply| try apply(a, std.Io.Threaded.global_single_threaded.io(), data_dir, &probe_env);
+    const exe = try resolve(a, data_dir, &env, settings, rt, false);
     var before: Str = "";
     if (job.upgrade) {
         const prev = try discover.verifyExecutableAlloc(a, exe orelse return error.RuntimeNotFound, 8000, &probe_env);
-        if (!prev.available) return error.VerificationFailed;
-        if (rt == .opencode and !discover.isOpenCode2(prev.version)) return error.OpenCode2Required;
+        if (!prev.available or version.extractSemver(prev.version).len == 0) return error.VerificationFailed;
+        if (rt == .opencode and !discover.isOpenCode2(prev.version) and !managed) return error.OpenCode2Required;
         before = prev.version;
     }
 
+    // Automatic installs and upgrades use a private release, even if PATH points at npm.
+    if (managed) {
+        const stage = try native.prepare(a, data_dir, rt, before, &probe_env, &job.cancel, result);
+        errdefer stage.discard();
+        const path = try gpa.dupe(u8, stage.exe);
+        errdefer gpa.free(path);
+        if (rt == .dim and job.upgrade) try stopDimDaemons(a, gpa, data_dir, exe.?, &probe_env, job, result);
+        try stage.activate(&job.cancel);
+        installed_path.* = path;
+        result.setVersion(stage.ver);
+        return;
+    }
     var child_env = try probe_env.clone(a);
     // Auto checks stay silent and suppressed. Only the explicit update command
     // can opt into the CLI's own updater, never the before/after version probes.
@@ -333,7 +352,7 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, lates
     try child_env.put("NO_COLOR", "1");
     const pi_prefix = if (rt == .pi and job.upgrade) try runtimeNpmPrefix(a, rt, exe.?) else null;
     const npm = job.method == .npm or pi_prefix != null;
-    const cmd = if (npm) try resolve(a, &env, settings, rt, true) orelse return error.NpmNotFound else exe orelse return error.RuntimeNotFound;
+    const cmd = if (npm) try resolve(a, data_dir, &env, settings, rt, true) orelse return error.NpmNotFound else exe orelse return error.RuntimeNotFound;
     const args: []const Str = if (npm)
         &.{ "install", "-g", npmPackage(rt) orelse return error.NoSupportedInstaller }
     else switch (rt) {
@@ -361,7 +380,7 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, lates
                 try runtimeNpmPrefix(a, rt, cmd) orelse return err
             else
                 return err;
-            const npm_path = try resolve(a, &env, settings, rt, true) orelse return error.NpmNotFound;
+            const npm_path = try resolve(a, data_dir, &env, settings, rt, true) orelse return error.NpmNotFound;
             try setNpmPrefix(&child_env, prefix);
             const retry = try discover.fixedCliArgv(a, npm_path, &.{ "install", "-g", npmPackage(rt) orelse return err }, &child_env);
             result.output_len = 0;
@@ -369,7 +388,7 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, lates
         };
     }
 
-    const installed = try resolve(a, &env, settings, rt, false) orelse return error.RuntimeNotFound;
+    const installed = try resolve(a, data_dir, &env, settings, rt, false) orelse return error.RuntimeNotFound;
     const after = try discover.verifyExecutableAlloc(a, installed, 8000, &probe_env);
     if (!after.available or version.extractSemver(after.version).len == 0) return error.VerificationFailed;
     if (rt == .opencode and !discover.isOpenCode2(after.version)) return error.OpenCode2Required;

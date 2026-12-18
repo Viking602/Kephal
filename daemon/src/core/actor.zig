@@ -184,7 +184,7 @@ pub const Daemon = struct {
             .build_id = bid_copy,
             .self_exe = exe_copy,
             .store = st,
-            .pty = .{ .allocator = a },
+            .pty = .{ .allocator = a, .data_dir = dir_copy },
             .auth_mgr = .{ .allocator = a, .data_dir = dir_copy },
             .relay_mgr = rm,
             .settings_json = def_settings,
@@ -1824,7 +1824,7 @@ pub const Daemon = struct {
 
         // 3. Fresh PATH / known-folder lookup
         const spec = discover.findSpec(runtime_id) orelse return error.InvalidParams;
-        if (try discover.findRuntimeExecutableAlloc(a, spec)) |found| return found;
+        if (try discover.findRuntimeExecutableAlloc(a, self.data_dir, spec)) |found| return found;
         return error.RuntimeNotFound;
     }
 

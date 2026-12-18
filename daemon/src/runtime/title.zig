@@ -552,7 +552,7 @@ pub fn runEphemeralTurnAlloc(
     prompt: []const u8,
     opts: EphemeralOpts,
 ) ![]u8 {
-    const exe = try executor.resolveRuntimeExeAlloc(a, probe_json, runtime_id);
+    const exe = try executor.resolveRuntimeExeAlloc(a, opts.data_dir, probe_json, runtime_id);
     defer a.free(exe);
 
     var collector: TitleCollector = .{ .a = a, .timeout_ms = opts.timeout_ms, .instructions = opts.instructions };

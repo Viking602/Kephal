@@ -116,7 +116,7 @@ fn formatIsoNowBuf(buf: *[32]u8) []const u8 {
 /// Resolve an agent CLI executable path from probe_cache.json, common user/homebrew paths, or PATH.
 /// Uses an in-memory cache keyed by `(runtime_id, hash(probe_json))` to avoid re-parsing `probe_json`
 /// and running filesystem probes on every turn.
-pub fn resolveRuntimeExeAlloc(a: Allocator, probe_json: []const u8, runtime_id: []const u8) ![]u8 {
+pub fn resolveRuntimeExeAlloc(a: Allocator, data_dir: []const u8, probe_json: []const u8, runtime_id: []const u8) ![]u8 {
     if (warm_pool.getCachedExeAlloc(a, probe_json, runtime_id)) |cached| return cached;
 
     // 1. Check probe_cache / probe_json for exact probed path
@@ -142,10 +142,7 @@ pub fn resolveRuntimeExeAlloc(a: Allocator, probe_json: []const u8, runtime_id: 
     }
 
     if (discover.findSpec(runtime_id)) |spec| {
-        if (try discover.findRuntimeExecutableAlloc(a, spec)) |path| {
-            warm_pool.putCachedExe(probe_json, runtime_id, path);
-            return path;
-        }
+        if (try discover.findRuntimeExecutableAlloc(a, data_dir, spec)) |path| return path;
     }
     return a.dupe(u8, if (std.mem.eql(u8, runtime_id, "dim")) "dimcode" else runtime_id);
 }
@@ -4847,7 +4844,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             const pcopy = a.dupe(u8, daemon.probe_json) catch "";
             daemon.actor_mu.unlock(io);
             defer if (pcopy.len > 0) a.free(pcopy);
-            break :blk resolveRuntimeExeAlloc(a, pcopy, rt) catch a.dupe(u8, rt) catch return;
+            break :blk resolveRuntimeExeAlloc(a, daemon.data_dir, pcopy, rt) catch a.dupe(u8, rt) catch return;
         };
         defer a.free(exe);
 
