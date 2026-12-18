@@ -55,7 +55,7 @@ fn tabNavOrder(tab: m.SettingsTab) usize {
     };
 }
 
-fn settingsScrimColor(pal: ui.theme.Palette) w.Color {
+pub fn settingsScrimColor(pal: ui.theme.Palette) w.Color {
     const level = std.math.clamp(pal.glass_level, 0, 1);
     if (level <= 0.005) {
         return if (pal.dark) ui.theme.rgba(6, 4, 18, 0.62) else ui.theme.rgba(28, 24, 56, 0.28);
@@ -74,7 +74,7 @@ fn railBase(pal: ui.theme.Palette) w.Color {
     return pal.panel_opaque;
 }
 
-fn sheetRect(viewport: w.Rect, bar: ui.platform.TitlebarInsets) w.Rect {
+pub fn sheetRect(viewport: w.Rect, bar: ui.platform.TitlebarInsets) w.Rect {
     const narrow = viewport.w < 840;
     const side = if (narrow) 10 else std.math.clamp(viewport.w * 0.038, 24, 56);
     const top = @max(bar.top + 10, if (narrow) 14 else std.math.clamp(viewport.h * 0.036, 28, 44));

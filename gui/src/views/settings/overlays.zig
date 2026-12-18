@@ -260,9 +260,9 @@ const kernel32 = if (builtin.os.tag == .windows) struct {
 } else struct {};
 
 fn logicalDriveRoots(a: std.mem.Allocator) ![]const m.Str {
-    if (builtin.os.tag != .windows) return &.{ "/" };
+    if (builtin.os.tag != .windows) return &.{"/"};
     const mask = kernel32.GetLogicalDrives();
-    if (mask == 0) return &.{ "C:/" };
+    if (mask == 0) return &.{"C:/"};
     var list: std.ArrayList(m.Str) = .empty;
     for (0..26) |i| {
         if ((mask & (@as(u32, 1) << @intCast(i))) != 0) {
@@ -273,7 +273,7 @@ fn logicalDriveRoots(a: std.mem.Allocator) ![]const m.Str {
             try list.append(a, drive);
         }
     }
-    if (list.items.len == 0) return &.{ "C:/" };
+    if (list.items.len == 0) return &.{"C:/"};
     return list.items;
 }
 
@@ -762,7 +762,7 @@ pub fn paintProjectPicker(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
     return paint(.picker, c, viewport, s);
 }
 
-fn dialogScrimColor(pal: ui.theme.Palette) w.Color {
+pub fn dialogScrimColor(pal: ui.theme.Palette) w.Color {
     const level = std.math.clamp(pal.glass_level, 0, 1);
     var a: f32 = if (pal.dark) 0.54 else 0.16;
     if (pal.preset == .nebula) a = if (pal.dark) 0.62 else 0.28;

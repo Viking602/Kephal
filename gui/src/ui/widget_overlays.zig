@@ -268,7 +268,9 @@ pub fn popover(c: *C, id: u64, anchor: Rect, size: anytype, open: *bool, content
     const events = c.events;
     if (!open.*) c.events = .empty;
     defer c.events = events;
-    if (c.layout.focus_trap == trap) for (c.events.items) |e| {
+    // Searchable lists keep focus in their editor and move a virtual cursor.
+    const manual_navigation = @hasField(@TypeOf(size), "manual_navigation") and size.manual_navigation;
+    if (!manual_navigation and c.layout.focus_trap == trap) for (c.events.items) |e| {
         if (e.input == .key and (e.input.key.code == .down or e.input.key.code == .up))
             _ = c.layout.focusNext(e.input.key.code == .up);
     };
@@ -312,6 +314,10 @@ pub fn popover(c: *C, id: u64, anchor: Rect, size: anytype, open: *bool, content
         }
     }
     t.apply(c, r, anchor, first_item, first_clip);
+    if (manual_navigation) {
+        c.layer.scale_x = 1;
+        c.layer.scale_y = 1;
+    }
     return .{ .dismissed = was_open and !open.* };
 }
 pub const DropdownIcons = union(enum) {
