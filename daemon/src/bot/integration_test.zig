@@ -275,10 +275,21 @@ test "bot integration: scoped decision model dispatches to a human thread then s
     // Simulate a crash between claiming a turn and finishing it. Only the untouched request is dequeued.
     try store.send(&d.store, created.bots[0], "unfinished", "unfinished", "never replay", "send/test");
     try store.exec(&d.store, "UPDATE bot_messages SET role='user' WHERE id='unfinished'", &.{});
-    try store.send(&d.store, created.bots[0], "waiting", "waiting", "resume waiting", "send/test");
+    {
+        // Occupy the worker slots without starting unrelated provider requests.
+        const slots = "0123456789abcdef";
+        var occupied: @import("engine.zig").Job = undefined;
+        defer subs.bots.jobs.clearRetainingCapacity();
+        for (0..slots.len) |i| try subs.bots.jobs.put(a, slots[i..][0..1], &occupied);
+        const waiting: protocol.BotRequest = .{ .bot_id = id, .client_id = "waiting", .text = "resume waiting" };
+        for (0..2) |_| try testing.expectEqual(1, (try rpc(d, ar, "bot.send", waiting)).queued);
+    }
     try subs.bots.recover(d);
     const recovered = try waitForIdle(d, ar, id);
+    try testing.expectEqual(0, recovered.queued);
     try testing.expectEqualStrings("BotInterrupted", recovered.messages[recovered.messages.len - 3].content);
+    const resumed = recovered.messages[recovered.messages.len - 2];
+    try testing.expectEqualStrings("resume waiting", resumed.content);
     try testing.expectEqualStrings("assistant", recovered.messages[recovered.messages.len - 1].role);
     for (0..50) |i| {
         const key = try std.fmt.allocPrint(ar, "page-{d}", .{i});
@@ -292,7 +303,7 @@ test "bot integration: scoped decision model dispatches to a human thread then s
     const previous = try rpc(d, ar, "bot.state", .{ .bot_id = id, .conversation_id = created.bots[0].conversation_id, .before_turn = latest.messages[0].id });
     try testing.expect(!previous.has_older);
     try testing.expectEqual(recovered.messages.len, previous.messages.len);
-    try testing.expectEqualStrings("waiting", previous.messages[previous.messages.len - 1].turn_id);
+    try testing.expectEqualStrings(resumed.id, previous.messages[previous.messages.len - 1].turn_id);
     try testing.expectError(error.BotChanged, rpc(d, ar, "bot.state", .{ .bot_id = id, .conversation_id = "stale", .before_turn = "page-0" }));
     var trigger = protocol.BotRequest{
         .bot_id = id,

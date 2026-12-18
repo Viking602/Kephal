@@ -152,9 +152,7 @@ fn routine(ctx: *const Ctx) ![]u8 {
     const bot = try store.load(ar, &d.store, args.value.bot_id);
     try ctx.subs.bots.arm(d);
     try routines.change(ar, d, bot, args.value);
-    if (args.value.routine_action == .run) {
-        ctx.subs.bots.start(d, bot.id) catch |err| if (err != error.BotCapacity) return err;
-    }
+    if (args.value.routine_action == .run) try ctx.subs.bots.start(d, bot.id);
     engine.notify(d);
     return snapshot(ctx, bot.id, false, false);
 }

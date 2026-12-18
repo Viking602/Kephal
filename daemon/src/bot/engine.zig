@@ -146,6 +146,8 @@ pub const Job = struct {
 };
 
 pub const Engine = struct {
+    const max_jobs = 16;
+
     jobs: std.StringHashMapUnmanaged(*Job) = .empty,
     closing: bool = false,
     timer: ?std.Thread = null,
@@ -214,8 +216,8 @@ pub const Engine = struct {
 
     pub fn start(self: *Engine, d: *Daemon, bot_id: Str) !void {
         if (self.closing or d.stopping.load(.acquire) or d.draining.load(.acquire)) return error.DaemonRestarting;
-        if (self.busy(bot_id)) return;
-        if (self.jobs.count() >= 16) return error.BotCapacity;
+        // Worker completion calls resumeQueued for both kinds of contention.
+        if (self.busy(bot_id) or self.jobs.count() >= max_jobs) return;
         const a = d.allocator;
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
@@ -247,7 +249,7 @@ pub const Engine = struct {
         defer temp.deinit();
         const ids = try store.query(Str, temp.allocator(), &d.store, "SELECT json_quote(bot_id) FROM bot_messages WHERE role='queued' GROUP BY bot_id ORDER BY min(rowid)", &.{});
         for (ids) |id| {
-            if (self.jobs.count() >= 16) break;
+            if (self.jobs.count() >= max_jobs) break;
             try self.start(d, id);
         }
     }
