@@ -163,7 +163,7 @@ const Diagram = struct {
         if (!c.take(":") or trim(c.rest).len == 0) return error.Invalid;
         try d.edge(.{ .from = from, .to = to, .stroke = stroke, .label = trim(c.rest) });
     }
-    fn parse(d: *Diagram, src: []const u8) !void {
+    fn parse(d: *Diagram, src: []const u8, valid_end: ?*usize) !void {
         if (!std.unicode.utf8ValidateSlice(src)) return error.Invalid;
         var lines = std.mem.splitScalar(u8, src, '\n');
         var header = false;
@@ -200,9 +200,10 @@ const Diagram = struct {
                         if (words.next() != null) return error.Invalid;
                     }
                 } else if (d.sequence) try d.sequenceLine(part) else try d.flowLine(part);
+                if (valid_end) |end_pos| end_pos.* = @intFromPtr(part.ptr) - @intFromPtr(src.ptr) + part.len;
             }
         }
-        if (d.n == 0 or d.group != null) return error.Invalid;
+        if (d.n == 0 or (d.group != null and valid_end == null)) return error.Invalid;
     }
 
     // Remove only DFS back edges for rank assignment. Draw those edges in exterior lanes.
@@ -607,9 +608,31 @@ pub fn repairStreamingSource(a: std.mem.Allocator, src: []const u8) ![]const u8 
 pub const Layout = struct {
     diagram: Diagram,
     extent: b.R,
+    source: []const u8,
     pub fn prepare(self: *Layout, c: *b.C, source: []const u8) !bool {
         self.diagram = .{};
-        self.diagram.parse(source) catch return false;
+        self.diagram.parse(source, null) catch return false;
+        self.source = source;
+        return self.arrange(c);
+    }
+    pub fn prepareLive(self: *Layout, c: *b.C, source: []const u8) !bool {
+        const end = std.mem.findLastAny(u8, source, "\n;") orelse return false;
+        var valid_end: usize = 0;
+        self.diagram = .{};
+        self.diagram.parse(source[0 .. end + 1], &valid_end) catch {
+            // A failed statement may already have interned nodes. Rebuild just the valid prefix.
+            if (valid_end == 0 or self.diagram.n == 0) return false;
+            self.diagram = .{};
+            self.diagram.parse(source[0..valid_end], &valid_end) catch return false;
+        };
+        self.source = source[0..valid_end];
+        return self.arrange(c);
+    }
+    pub fn zoomSource(self: *const Layout, a: std.mem.Allocator) ![]const u8 {
+        if (self.diagram.group == null) return self.source;
+        return std.mem.concat(a, u8, &.{ self.source, "\nend" });
+    }
+    fn arrange(self: *Layout, c: *b.C) !bool {
         if (!self.diagram.sequence) self.diagram.assignRanks();
         self.extent = try self.diagram.layout(c);
         return true;
@@ -624,11 +647,43 @@ pub const Layout = struct {
     pub fn height(self: *const Layout, width: f32) f32 {
         return self.extent.h * @min(1, @max(0, width) / self.extent.w);
     }
+    pub fn drawCard(self: *Layout, c: *b.C, area: b.R, key: u64, live: bool) !void {
+        if (area.intersect(c.layer.clip).isEmpty()) return;
+        const motion = b.keyId(key, "mermaid.motion");
+        if (!live) {
+            const prior = c.state.getPtr(motion) orelse return self.draw(c, area);
+            if (!prior.flag) return self.draw(c, area);
+        }
+        const fit = @min(area.h, self.height(area.w)) / self.extent.h;
+        const zoom = try c.tween(motion, fit * 100, 0.18, .softEase);
+        const scale = zoom / 100;
+        var moving = zoom != fit * 100;
+        // Interpolate in card coordinates so scrolling never moves a node relative to its edges.
+        const mid = self.extent.w / 2;
+        for (self.diagram.groups[0..self.diagram.g]) |*g| g.bounds = .{};
+        for (self.diagram.nodes[0..self.diagram.n]) |*node| {
+            const id = b.keyId(motion, node.id);
+            const target = center(node.box);
+            const x = (target.x - mid) * fit;
+            const y = target.y * fit;
+            const px = try c.tween(b.w.childId(id, 0), x, 0.18, .softEase);
+            const py = try c.tween(b.w.childId(id, 1), y, 0.18, .softEase);
+            moving = moving or px != x or py != y;
+            node.box.x = mid + px / scale - node.box.w / 2;
+            node.box.y = py / scale - node.box.h / 2;
+            if (node.group) |g| self.diagram.groups[g].bounds = self.diagram.groups[g].bounds.united(node.box);
+        }
+        (try c.memory(motion)).flag = live or moving;
+        try self.drawAt(c, area, scale);
+    }
     pub fn draw(self: *const Layout, c: *b.C, area: b.R) !void {
         const h = self.height(area.w);
-        if (rect(area.x, area.y, area.w, h).intersect(c.layer.clip).isEmpty()) return;
-        const scale = h / self.extent.h;
-        try c.scene.pushClip(c.pixels(rect(area.x, area.y, area.w, h)), 0);
+        const clip = rect(area.x, area.y, area.w, h);
+        if (clip.intersect(c.layer.clip).isEmpty()) return;
+        try self.drawAt(c, clip, h / self.extent.h);
+    }
+    fn drawAt(self: *const Layout, c: *b.C, area: b.R, scale: f32) !void {
+        try c.scene.pushClip(c.pixels(area), 0);
         defer c.scene.popClip() catch unreachable;
         try render(&self.diagram, .{ .c = c, .x = area.x + (area.w - self.extent.w * scale) / 2, .y = area.y, .k = scale }, self.extent);
     }
@@ -639,4 +694,53 @@ pub fn paint(c: *b.C, source: []const u8, area: b.R, draw: bool) !?f32 {
     if (!try layout.prepare(c, source)) return null;
     if (draw) try layout.draw(c, area);
     return layout.height(area.w);
+}
+
+test "live Mermaid keeps the valid prefix and moves an existing branch smoothly" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var layout: Layout = undefined;
+    const first = "graph TD\nA --> B\n";
+    const fork = first ++ "A --> C\n";
+    const area = rect(0, 0, 600, 360);
+    try c.beginFrame(800, 600, 1, 0);
+    inline for (.{ "A -->", "A --> C[标签", "A --> C[标签\n" }) |tail| {
+        try t.expect(try layout.prepareLive(c, first ++ tail));
+        try t.expectEqual(2, layout.diagram.n);
+        try t.expectEqual(1, layout.diagram.e);
+    }
+    try layout.drawCard(c, area, 42, true);
+    _ = try c.finishFrame(false);
+    try c.beginFrame(800, 600, 1, 0.016);
+    try t.expect(try layout.prepareLive(c, fork));
+    try t.expectEqual(3, layout.diagram.n);
+    const target = layout.diagram.nodes[1].box.x;
+    try layout.drawCard(c, area, 42, true);
+    const current = layout.diagram.nodes[1].box.x;
+    try t.expect(current > target and current < layout.diagram.nodes[0].box.x);
+    _ = try c.finishFrame(false);
+    c.scheduler.reduce_motion = true;
+    try c.beginFrame(800, 600, 1, 0.032);
+    try t.expect(try layout.prepareLive(c, fork));
+    try layout.drawCard(c, area, 42, true);
+    try t.expectApproxEqAbs(target, layout.diagram.nodes[1].box.x, 0.01);
+}
+
+test "live Mermaid handles inline edges, unfinished subgraphs and sequence messages" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(800, 600, 1, 0);
+    var layout: Layout = undefined;
+    try t.expect(try layout.prepareLive(c, "graph TD; A --> B; B --> C[下一步"));
+    try t.expectEqual(1, layout.diagram.e);
+    try t.expect(try layout.prepareLive(c, "flowchart LR\nsubgraph Core\nA --> B\nB -->\n"));
+    const snapshot = try layout.zoomSource(c.temp());
+    try t.expect(try layout.prepare(c, snapshot));
+    try t.expectEqual(1, layout.diagram.g);
+    try t.expectEqual(2, layout.diagram.n);
+    try t.expect(try layout.prepareLive(c, "sequenceDiagram\nA->>B: request\nB-->>A:"));
+    try t.expect(layout.diagram.sequence);
+    try t.expectEqual(1, layout.diagram.e);
 }

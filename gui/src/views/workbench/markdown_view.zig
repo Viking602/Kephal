@@ -140,6 +140,7 @@ const rect = b.rect;
 const Ink = b.w.Color;
 pub const ProseOptions = struct {
     reveal: ?*const @import("stream_pacer.zig").StreamReveal = null,
+    streaming: bool = false,
     context: @import("stream_pacer.zig").Context = .prose,
     offset: usize = 0,
     projection: ?*const inline_flow.Projection = null,
@@ -662,6 +663,46 @@ pub fn copyFeedback(c: *b.C, state: ?*MarkdownState, key: u64, clicked: bool) !b
     try CopyTimer.arm(c, state, until);
     return true;
 }
+test "streaming Mermaid keeps a single height until the fence closes" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    var store = try b.Store.init(t.allocator, "test");
+    defer store.deinit();
+    var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    const state = &work.timeline.markdown;
+    const key = b.id("streaming-graph");
+    state.streaming_key = key;
+    const area = rect(0, 0, 780, 0);
+    var doc = try md.parse(t.allocator, "```mermaid\n");
+    defer doc.deinit();
+    try c.beginFrame(1600, 1600, 2, 0);
+    const pending = try paintWithState(&f, key, &doc, area, true, state);
+    for ([_][]const u8{ "graph TD\n", "  A[对话] -->", " B[引擎]\n", "  B --> C\n", "  C --> A\n" }) |chunk| {
+        try doc.feed(chunk);
+        try t.expectEqual(pending, try paintWithState(&f, key, &doc, area, false, state));
+    }
+    try t.expectEqual(pending, try paintWithState(&f, key, &doc, area, true, state));
+    const block_key = b.w.childId(key, 0);
+    try state.source_blocks.put(t.allocator, block_key, {});
+    try t.expect((try paintWithState(&f, key, &doc, area, false, state)) != pending);
+    _ = state.source_blocks.remove(block_key);
+
+    // A stopped reply may never receive its closing fence.
+    state.streaming_key = key + 1;
+    const stopped = try paintWithState(&f, key, &doc, area, false, state);
+    try t.expect(stopped != pending);
+    state.streaming_key = key;
+    try doc.feed("``");
+    try t.expectEqual(pending, try paintWithState(&f, key, &doc, area, false, state));
+    try doc.feed("`\n");
+    try t.expectEqual(stopped, try paintWithState(&f, key, &doc, area, true, state));
+    state.streaming_key = null;
+    try t.expectEqual(stopped, try paintWithState(&f, key, &doc, area, false, state));
+}
+
 test "copy feedback coexists with animation and an earlier deadline and expires with reduced motion" {
     const c = try b.C.init(std.testing.allocator, null);
     defer c.deinit();
@@ -718,11 +759,15 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
             } else memory.index = @intFromBool(source);
         }
     }
-    const is_streaming = !block.closed or (state != null and state.?.streaming_key != null);
+    const render_diagram = block.is_mermaid and !source;
+    const mermaid_kind = if (render_diagram) mermaid.detectDiagramKind(src) else mermaid.DiagramKind.unknown;
+    const is_hybrid_candidate = !mermaid_kind.isNative() and mermaid_kind != .unknown;
+    const live = render_diagram and !is_hybrid_candidate and !block.closed and opts.streaming;
     var layout: mermaid.Layout = undefined;
-    const diagram = block.is_mermaid and !source and try layout.prepareStreaming(c, src, is_streaming);
-    const mermaid_kind = if (block.is_mermaid) mermaid.detectDiagramKind(src) else mermaid.DiagramKind.unknown;
-    const is_hybrid_candidate = block.is_mermaid and !source and !diagram and !mermaid_kind.isNative() and mermaid_kind != .unknown;
+    const diagram = if (live)
+        try layout.prepareLive(c, src)
+    else
+        render_diagram and !is_hybrid_candidate and try layout.prepareStreaming(c, src, !block.closed);
     const bmp_hash = if (is_hybrid_candidate) b.keyId(b.keyId(b.id("mermaid.bmp"), src), if (c.palette.dark) "dark" else "light") else 0;
     const bmp_path = if (is_hybrid_candidate) lookupMermaidBitmap(f, bmp_hash, c.palette.dark) else null;
     const bmp_tex = if (bmp_path) |bp| if (f.s.images) |*cache| try cache.get(c, bp, .full) else null else null;
@@ -734,7 +779,10 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     const hybrid_banner_h: f32 = if (is_hybrid_candidate and bmp_tex == null) 30 else 0;
     const code_area = rect(body.x, body.y + hybrid_banner_h, body.w, body.h);
     var prepared_code: ?PreparedCode = null;
-    const body_h = if (diagram)
+    // A stable viewport keeps new ranks from pulling the conversation back and forth.
+    const body_h: f32 = if (live)
+        std.math.clamp(body.w * 0.6, 220, 460)
+    else if (diagram)
         layout.height(body.w)
     else if (bmp_tex != null)
         bmp_h
@@ -792,7 +840,7 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
                 if (bmp_path) |bp| {
                     f.s.lightbox.openImage(bp, "Mermaid");
                 } else {
-                    f.s.lightbox.openMermaid(src, "Mermaid");
+                    f.s.lightbox.openMermaid(try layout.zoomSource(c.temp()), "Mermaid");
                 }
                 f.s.lightbox.setOpenInput(c.focus_visible);
                 c.requestFrame();
@@ -816,7 +864,13 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     if (!compact and !light_spring) try c.labelWeight(rect(copy.x + 27, copy.y, copy.w - 29, copy.h), if (copied) f.s.tr("Copied", "已复制") else f.s.tr("Copy", "复制"), 12, .medium, ink, false);
 
     if (diagram) {
-        try layout.draw(c, body);
+        try layout.drawCard(c, rect(body.x, body.y, body.w, body_h), key, live);
+    } else if (live) {
+        const label = f.s.tr("Generating diagram…", "正在生成图表…");
+        const width = @min(body.w, 26 + try b.textWidth(c, label, 12.5, .medium));
+        const row = rect(body.x + (body.w - width) / 2, body.y + (body_h - 20) / 2, width, 20);
+        try b.live_shimmer.paintSpinningLoader(f, rect(row.x, row.y + 2, 16, 16), c.palette.run_accent, !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run));
+        try c.labelWeight(row.inset(.{ .left = 24 }), label, 12.5, .medium, c.palette.text_muted, false);
     } else if (bmp_tex) |tex| {
         const img_r = rect(body.x, body.y, body.w, bmp_h);
         const hit = try c.control(b.w.childId(key, b.id("mermaid.img")), img_r, true);
@@ -1676,7 +1730,10 @@ pub fn paintWithState(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, dr
     return paintProse(f, key, raw, r, draw, state, f.s.chat_font_size, f.c.palette.text, .{});
 }
 
-pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink, opts: ProseOptions) !f32 {
+pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink, options: ProseOptions) !f32 {
+    var opts = options;
+    opts.streaming = (state != null and state.?.streaming_key == key) or
+        if (f.s.timeline.streams.getPtr(key)) |pacer| pacer.revision != null or pacer.pacing else false;
     // Handle collapsible <details>/<summary> GFM blocks cleanly before normal block rendering.
     if (try splitDetailsSegments(f.c.temp(), raw.source)) |segs| {
         const c = f.c;
