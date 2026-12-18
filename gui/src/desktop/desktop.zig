@@ -904,6 +904,7 @@ pub const Desktop = struct {
             error.FileOutsideWorkspace => d.work.tr("File is outside the current workspace", "该文件不在当前工作区内"),
             error.InvalidFilePath => d.work.tr("Invalid file path", "无效的文件路径"),
             error.FileNotFound => d.work.tr("File not found", "文件不存在"),
+            error.AccessDenied, error.PermissionDenied => d.work.tr("Permission denied to read this file", "没有权限读取该文件"),
             error.NoActiveProject => d.work.tr("No active project", "当前未选择项目"),
             error.OpenLinkFailed => d.work.tr("Failed to open link or file", "无法打开该链接或文件"),
             error.UnsupportedLink => d.work.tr("Unsupported link", "不支持的链接类型"),

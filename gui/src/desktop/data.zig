@@ -811,6 +811,7 @@ pub fn refreshBranchesIfNeeded(d: *D) !void {
 }
 
 pub fn scopeChanged(d: *D, same_workspace: bool) !void {
+    d.pane.closeExternalPreview();
     // HEAD and pending Git operations belong to the worktree, not to the chat.
     if (!same_workspace) {
         d.catalog.branch_scope_start = d.scope_start;

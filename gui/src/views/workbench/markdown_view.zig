@@ -214,9 +214,8 @@ pub fn fileTarget(url: []const u8) ?[]const u8 {
     if (std.mem.indexOfScalar(u8, path, ':')) |i| {
         if (!(i == 1 and std.ascii.isAlphabetic(path[0]) and path.len > 2 and (path[2] == '/' or path[2] == '\\'))) return null;
     }
-    const extension = std.fs.path.extension(path);
-    if (extension.len < 2) return null;
-    for (extension[1..]) |ch| if (!std.ascii.isAlphanumeric(ch)) return null;
+    // A local Markdown destination can be a dotfile, README or an arbitrary
+    // artifact. Its suffix is useful for rendering, not for recognizing a link.
     return path;
 }
 
@@ -243,7 +242,8 @@ fn decodeLocalFileUrl(a: std.mem.Allocator, url: []const u8) ![]const u8 {
         ch.* = '/';
     };
     if (std.ascii.startsWithIgnoreCase(url, "file://")) {
-        if (decoded.len > 3 and decoded[0] == '/' and decoded[2] == ':') {
+        if (std.ascii.startsWithIgnoreCase(decoded, "localhost/")) decoded = decoded["localhost".len..];
+        if (decoded.len > 3 and decoded[0] == '/' and std.ascii.isAlphabetic(decoded[1]) and decoded[2] == ':' and decoded[3] == '/') {
             decoded = decoded[1..];
         } else if (decoded.len > 0 and decoded[0] != '/') {
             return error.FileOutsideWorkspace;
@@ -252,7 +252,21 @@ fn decodeLocalFileUrl(a: std.mem.Allocator, url: []const u8) ![]const u8 {
     if (std.mem.indexOfAny(u8, decoded, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(decoded)) return error.InvalidFilePath;
     if (std.mem.startsWith(u8, decoded, "//")) return error.FileOutsideWorkspace;
     if (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, decoded, '"') != null) return error.InvalidFilePath;
+    if (std.mem.startsWith(u8, decoded, "~/")) {
+        const home = std.c.getenv(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse return error.InvalidFilePath;
+        return std.fs.path.resolveAlloc(a, &.{ std.mem.span(home), std.mem.trimStart(u8, decoded[2..], "/") });
+    }
     return decoded;
+}
+
+/// A user click authorizes viewing this one local path. Inline image loading
+/// still uses externalFile and requires a registered project.
+pub fn clickedFile(a: std.mem.Allocator, root: []const u8, url: []const u8) ![]const u8 {
+    const path = try decodeLocalFileUrl(a, url);
+    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolveAlloc(a, &.{path});
+    if (isAbsoluteNormalized(path) or std.mem.indexOfScalar(u8, path, ':') != null) return error.InvalidFilePath;
+    if (!std.fs.path.isAbsolute(root)) return error.NoActiveProject;
+    return std.fs.path.resolveAlloc(a, &.{ root, path });
 }
 
 fn relativeInsideRoot(a: std.mem.Allocator, root: []const u8, decoded: []const u8) !?[]const u8 {
@@ -1571,6 +1585,26 @@ fn alignImages(images: []InlineImage, height: f32) void {
         img.box.y += shift;
         img.footer.y += shift;
     }
+}
+
+test "clicked paths keep extensionless and encoded local targets distinct from network URLs" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const windows = @import("builtin").os.tag == .windows;
+    const base = if (windows) "C:/files" else "/files";
+    const url = if (windows) "file://localhost/C:/files/" else "file://localhost/files/";
+    for ([_][]const u8{ "LICENSE", ".env", "报告.附件", "result.data-v2" }) |name| {
+        try t.expectEqualStrings(try std.fs.path.resolveAlloc(a, &.{ base, name }), try clickedFile(a, base, name));
+    }
+    try t.expectEqualStrings(try std.fs.path.resolveAlloc(a, &.{ base, "a #b%20" }), try clickedFile(a, "", url ++ "a%20%23b%2520#L3"));
+    for ([_][]const u8{ "", "#anchor", "https://example.com/readme", "javascript:alert(1)", "//server/share" }) |link| {
+        try t.expect(fileTarget(link) == null);
+    }
+    try t.expectError(error.FileOutsideWorkspace, clickedFile(a, base, "file://server/share"));
+    try t.expectError(error.FileOutsideWorkspace, clickedFile(a, base, "%5C%5Cserver/share"));
+    try t.expectError(error.NoActiveProject, clickedFile(a, "", "../README"));
 }
 
 test "image links can reach registered sibling projects and folders only from the active root" {
