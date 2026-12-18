@@ -687,6 +687,11 @@ pub const Manager = struct {
     /// A valid access token for the provider. Refreshes it when it is due, or when
     /// stale_access is the stored token (the upstream rejected it).
     pub fn resolveBearer(m: *Manager, ar: Allocator, provider_id: []const u8, provider_base_url: []const u8, stale_access: []const u8) !Bearer {
+        return m.resolveBearerWithPost(ar, provider_id, provider_base_url, stale_access, null);
+    }
+
+    /// Keep one refresh lock and token store when a caller supplies its own HTTP transport.
+    pub fn resolveBearerWithPost(m: *Manager, ar: Allocator, provider_id: []const u8, provider_base_url: []const u8, stale_access: []const u8, comptime post: anytype) !Bearer {
         const key = try normalizeKeyAlloc(ar, provider_id);
         m.refresh_mu.lockUncancelable(io());
         defer m.refresh_mu.unlock(io());
@@ -698,15 +703,21 @@ pub const Manager = struct {
         };
         if (std.mem.trim(u8, tok.refresh, " ").len == 0) return error.OAuthNotSignedIn;
         if (tok.needs_auth) return error.OAuthExpired;
+        var server = std.mem.trimEnd(u8, std.mem.trim(u8, tok.server, " "), "/");
+        const supplied = @TypeOf(post) != @TypeOf(null);
+        if (supplied and !std.ascii.eqlIgnoreCase(server, try consoleBaseAlloc(ar, provider_base_url))) return error.OAuthServerChanged;
         const now = nowMs();
         const stale = std.mem.trim(u8, stale_access, " ");
         const needs = tok.access.len == 0 or (tok.refresh_after > 0 and now >= tok.refresh_after) or
             (tok.expires_at > 0 and now >= tok.expires_at) or (stale.len > 0 and std.mem.eql(u8, tok.access, stale));
         if (!needs) return .{ .access = tok.access, .org_id = tok.org_id };
-        var server = std.mem.trimEnd(u8, std.mem.trim(u8, tok.server, " "), "/");
         if (server.len == 0) server = std.mem.trimEnd(u8, try consoleBaseAlloc(ar, provider_base_url), "/");
         const url = try std.fmt.allocPrint(ar, "{s}/auth/device/token", .{server});
-        const resp = m.postJson(ar, url, .{ .grant_type = "refresh_token", .refresh_token = tok.refresh, .client_id = client_id }, 15_000) catch |e| {
+        const payload = .{ .grant_type = "refresh_token", .refresh_token = tok.refresh, .client_id = client_id };
+        const resp = (if (!supplied)
+            m.postJson(ar, url, payload, 15_000)
+        else
+            post(ar, url, try std.json.Stringify.valueAlloc(ar, payload, .{}), @min(15_000, m.http_timeout_ms))) catch |e| {
             // An access token that has not expired and was not rejected stays usable.
             if (stale.len == 0 and tok.access.len > 0 and tok.expires_at > now) return .{ .access = tok.access, .org_id = tok.org_id };
             return e;

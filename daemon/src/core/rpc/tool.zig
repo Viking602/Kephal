@@ -932,6 +932,9 @@ fn subagentStart(ctx: *const rpc.Ctx) ![]u8 {
     const id: []const u8 = blk: {
         d.actor_mu.lockUncancelable(io());
         defer d.actor_mu.unlock(io());
+        // A Bot's turn may be stricter than this thread's saved permission mode.
+        // Only the Bot dispatcher can authorize another worker for that turn.
+        if (d.isBotRunLocked(p.value.ThreadID)) return error.Forbidden;
         const parent = (try loadObject(a, try d.store.getThreadJsonAlloc(p.value.ThreadID))) orelse return error.NotFound;
         defer parent.deinit();
         const po = parent.value.object;
@@ -1029,6 +1032,7 @@ fn subagentFollowup(ctx: *const rpc.Ctx) ![]u8 {
     const p = try ctx.parse(P);
     defer p.deinit();
     try requireThread(p.value.ThreadID);
+    if (ctx.daemon.isBotRunLocked(p.value.ThreadID)) return error.Forbidden;
     const prompt = std.mem.trim(u8, p.value.prompt, " \t\r\n");
     if (prompt.len == 0) return error.InvalidParams;
     const rec = ctx.subs.collab.findSubagent(p.value.ThreadID, p.value.id) orelse return error.NotFound;
@@ -1049,6 +1053,7 @@ fn subagentCancel(ctx: *const rpc.Ctx) ![]u8 {
     const p = try ctx.parse(P);
     defer p.deinit();
     try requireThread(p.value.ThreadID);
+    if (ctx.daemon.isBotRunLocked(p.value.ThreadID)) return error.Forbidden;
     const rec = ctx.subs.collab.findSubagent(p.value.ThreadID, p.value.id) orelse return error.NotFound;
     const params = try std.fmt.allocPrint(a, "{{\"RunID\":\"{s}\"}}", .{rec.run_id});
     defer a.free(params);

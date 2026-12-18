@@ -168,46 +168,46 @@ fn deriveMultiUrls(ar: Allocator, base_url: []const u8) ![4][]const u8 {
 
     if ((catalog.isOpenCodeHost(h) and catalog.isOpenCodeGoPath(u.path)) or catalog.isOpenCodeGoPath(u.path)) {
         const root = try catalog.openCodeGoRootAlloc(ar, base_url);
-        urls[@intFromEnum(Wire.responses)] = try std.fmt.allocPrint(ar, "{s}/openai/v1", .{root});
-        urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/openai/v1", .{root});
-        urls[@intFromEnum(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{root});
-        urls[@intFromEnum(Wire.google)] = try std.fmt.allocPrint(ar, "{s}/google/v1beta", .{root});
+        urls[@backingInt(Wire.responses)] = try std.fmt.allocPrint(ar, "{s}/openai/v1", .{root});
+        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/openai/v1", .{root});
+        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{root});
+        urls[@backingInt(Wire.google)] = try std.fmt.allocPrint(ar, "{s}/google/v1beta", .{root});
         return urls;
     }
     if (hostIs(h, "api.deepseek.com")) {
-        urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
-        urls[@intFromEnum(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{o});
+        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
+        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{o});
         return urls;
     }
     if (hostIs(h, "openrouter.ai") or hostIs(h, "www.openrouter.ai")) {
-        urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/api/v1", .{o});
-        urls[@intFromEnum(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/api", .{o});
+        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/api/v1", .{o});
+        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/api", .{o});
         return urls;
     }
     if (hostIs(h, "open.bigmodel.cn") or hostIs(h, "api.z.ai")) {
         const coding = std.ascii.findIgnoreCase(u.path, "/coding") != null;
-        urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}{s}", .{ o, if (coding) "/api/coding/paas/v4" else "/api/paas/v4" });
-        urls[@intFromEnum(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/api/anthropic", .{o});
+        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}{s}", .{ o, if (coding) "/api/coding/paas/v4" else "/api/paas/v4" });
+        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/api/anthropic", .{o});
         return urls;
     }
     if (hostIs(h, "api.minimaxi.com") or hostIs(h, "api.minimax.io")) {
-        urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
-        urls[@intFromEnum(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{o});
+        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
+        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{o});
         return urls;
     }
     if ((hostIs(h, "api.kimi.com") or hostIs(h, "api.kimi.ai")) and std.ascii.findIgnoreCase(u.path, "/coding") != null) {
-        urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/coding/v1", .{o});
-        urls[@intFromEnum(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/coding", .{o});
+        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/coding/v1", .{o});
+        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/coding", .{o});
         return urls;
     }
     if (hostIs(h, "api.siliconflow.cn") or hostIs(h, "api.siliconflow.com")) {
-        urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
-        urls[@intFromEnum(Wire.anthropic)] = o;
+        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
+        urls[@backingInt(Wire.anthropic)] = o;
         return urls;
     }
     if (hostUnder(h, "dashscope.aliyuncs.com") or hostUnder(h, "maas.aliyuncs.com")) {
-        urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/compatible-mode/v1", .{o});
-        urls[@intFromEnum(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/apps/anthropic", .{o});
+        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/compatible-mode/v1", .{o});
+        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/apps/anthropic", .{o});
         return urls;
     }
 
@@ -216,14 +216,15 @@ fn deriveMultiUrls(ar: Allocator, base_url: []const u8) ![4][]const u8 {
     if (std.ascii.endsWithIgnoreCase(root, "/anthropic")) {
         root = std.mem.trimEnd(u8, root[0 .. root.len - "/anthropic".len], "/");
     }
-    urls[@intFromEnum(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}{s}/v1", .{ o, root });
-    urls[@intFromEnum(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}{s}", .{ o, root });
+    urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}{s}/v1", .{ o, root });
+    urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}{s}", .{ o, root });
     return urls;
 }
 
-const Endpoint = struct { wire: Wire, url: []const u8 };
+pub const Endpoint = struct { wire: Wire, url: []const u8 };
 
-fn resolveEndpoint(ar: Allocator, p: ObjectMap, m: ObjectMap) !?Endpoint {
+/// Resolve the provider protocol and base URL without creating any CLI configuration.
+pub fn resolveEndpoint(ar: Allocator, p: ObjectMap, m: ObjectMap) !?Endpoint {
     const api = if (catalog.isMagpieProvider(getStr(p, "id"), getStr(p, "api"))) catalog.Api.magpie else catalog.normalizeApi(getStr(p, "api"));
     const base = std.mem.trimEnd(u8, getStr(p, "base_url"), "/");
     switch (api) {
@@ -248,19 +249,19 @@ fn resolveEndpoint(ar: Allocator, p: ObjectMap, m: ObjectMap) !?Endpoint {
                 while (it.next()) |kv| if (kv.value_ptr.* == .string) {
                     const val = std.mem.trimEnd(u8, trim(kv.value_ptr.string), "/");
                     if (val.len == 0) continue;
-                    if (wireFor(catalog.normalizeApi(kv.key_ptr.*))) |w| urls[@intFromEnum(w)] = val;
+                    if (wireFor(catalog.normalizeApi(kv.key_ptr.*))) |w| urls[@backingInt(w)] = val;
                 };
             };
-            if (preferredNative(m)) |w| if (urls[@intFromEnum(w)].len > 0) return .{ .wire = w, .url = urls[@intFromEnum(w)] };
+            if (preferredNative(m)) |w| if (urls[@backingInt(w)].len > 0) return .{ .wire = w, .url = urls[@backingInt(w)] };
             const mid = getStr(m, "id");
-            if (std.ascii.findIgnoreCase(mid, "claude") != null and urls[@intFromEnum(Wire.anthropic)].len > 0) {
-                return .{ .wire = .anthropic, .url = urls[@intFromEnum(Wire.anthropic)] };
+            if (std.ascii.findIgnoreCase(mid, "claude") != null and urls[@backingInt(Wire.anthropic)].len > 0) {
+                return .{ .wire = .anthropic, .url = urls[@backingInt(Wire.anthropic)] };
             }
-            if (std.ascii.findIgnoreCase(mid, "gemini") != null and urls[@intFromEnum(Wire.google)].len > 0) {
-                return .{ .wire = .google, .url = urls[@intFromEnum(Wire.google)] };
+            if (std.ascii.findIgnoreCase(mid, "gemini") != null and urls[@backingInt(Wire.google)].len > 0) {
+                return .{ .wire = .google, .url = urls[@backingInt(Wire.google)] };
             }
             for ([_]Wire{ .responses, .completions, .anthropic, .google }) |w| {
-                if (urls[@intFromEnum(w)].len > 0) return .{ .wire = w, .url = urls[@intFromEnum(w)] };
+                if (urls[@backingInt(w)].len > 0) return .{ .wire = w, .url = urls[@backingInt(w)] };
             }
             return null;
         },

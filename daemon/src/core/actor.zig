@@ -33,6 +33,7 @@ const relay_mod = @import("../relay/relay.zig");
 const err_detail = @import("rpc/err_detail.zig");
 const app_proxy = @import("../net/proxy.zig");
 const task_life = @import("task_life.zig");
+const bot_dispatch = @import("../bot/dispatch.zig");
 const Allocator = std.mem.Allocator;
 
 pub const TitleGenHookFn = *const fn (ctx: ?*anyopaque, a: Allocator, runtime: []const u8, model: []const u8, prompt: []const u8) anyerror![]u8;
@@ -45,6 +46,7 @@ pub const ThreadLease = struct {
     epoch: u64,
     has_live_worker: bool = false,
     cancelling: bool = false,
+    bot_dispatch: bool = false,
 
     pub fn deinit(self: *ThreadLease, a: Allocator) void {
         a.free(self.run_id);
@@ -119,6 +121,7 @@ pub const Daemon = struct {
     draining: std.atomic.Value(bool) = .init(false),
     active_runs: std.atomic.Value(i64) = .init(0),
     active_dag_runs: std.atomic.Value(i64) = .init(0),
+    active_bot_jobs: std.atomic.Value(i64) = .init(0),
     connected_clients: std.atomic.Value(i64) = .init(0),
     clients_mu: std.Io.Mutex = .init,
     connections: std.DoublyLinkedList = .{},
@@ -872,6 +875,13 @@ pub const Daemon = struct {
         }
     }
 
+    /// A Bot may temporarily execute on a human's thread with stricter permissions.
+    /// Authorize nested tool calls by the current writer, never the saved thread mode.
+    pub fn isBotRunLocked(self: *Daemon, thread_id: []const u8) bool {
+        const lease = self.thread_leases.get(thread_id) orelse return false;
+        return lease.bot_dispatch;
+    }
+
     fn releaseThreadLeaseLocked(self: *Daemon, thread_id: []const u8, run_id: []const u8, epoch: u64) bool {
         const lease = self.thread_leases.get(thread_id) orelse return false;
         if (lease.epoch != epoch or !std.mem.eql(u8, lease.run_id, run_id)) return false;
@@ -1077,6 +1087,45 @@ pub const Daemon = struct {
         return list.toOwnedSlice(a);
     }
 
+    /// Persist only. A Bot must commit the dispatch receipt and queued run together
+    /// before notifying subscribers or allowing the worker to start.
+    pub fn queueRunLocked(
+        self: *Daemon,
+        thread_id: []const u8,
+        thread: std.json.ObjectMap,
+        run_id: []const u8,
+        text: []const u8,
+        attachments: []const rt_core.OwnedAttachment,
+        created_at: []const u8,
+        bot_id: []const u8,
+    ) !struct { raw: []u8, seq: i64 } {
+        const a = self.allocator;
+        const rt = jsonGetStr(thread, "Runtime");
+        const runtime = if (rt.len > 0) rt else "codex";
+        const model = jsonGetStr(thread, "Model");
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "ID", run_id);
+        try rb.fieldString(a, &f, "ThreadID", thread_id);
+        try rb.fieldString(a, &f, "Kind", "agent");
+        try rb.fieldString(a, &f, "Runtime", runtime);
+        if (model.len > 0) try rb.fieldString(a, &f, "Model", model);
+        if (bot_id.len > 0) try rb.fieldString(a, &f, "BotID", bot_id);
+        try rb.fieldString(a, &f, "Input", text);
+        try appendAttachmentsField(a, &rb, &f, attachments);
+        try rb.fieldString(a, &f, "ProviderID", jsonGetStr(thread, "ProviderID"));
+        try rb.fieldString(a, &f, "State", "queued");
+        try rb.fieldInt(a, &f, "Epoch", @as(i64, 0));
+        try rb.fieldString(a, &f, "CreatedAt", created_at);
+        try rb.endObject(a);
+        const raw = try rb.buf.toOwnedSlice(a);
+        errdefer a.free(raw);
+        try self.store.upsertRun(run_id, thread_id, "queued", self.store.nextRunOrdinal(thread_id), raw, raw);
+        return .{ .raw = raw, .seq = try self.store.emitEvent("RunQueued", runtime, thread_id, run_id, 0, null) };
+    }
+
     fn startRunImmediateLocked(
         self: *Daemon,
         thread_id: []const u8,
@@ -1084,7 +1133,7 @@ pub const Daemon = struct {
         text: []const u8,
         attachments: []const rt_core.OwnedAttachment,
         created_at: []const u8,
-        existing_ordinal: ?i64,
+        queued: ?std.json.ObjectMap,
     ) ![]u8 {
         const a = self.allocator;
         const t_raw = (try self.store.getThreadJsonAlloc(thread_id)) orelse return error.NotFound;
@@ -1098,7 +1147,9 @@ pub const Daemon = struct {
         const rt = jsonGetStr(t_obj, "Runtime");
         const model = jsonGetStr(t_obj, "Model");
         const effort = try effort_levels.resolve(a, self.probe_json, rt, model, jsonGetStr(t_obj, "Effort"));
-        const perm = jsonGetStr(t_obj, "PermissionMode");
+        const bot_id = if (queued) |q| jsonGetStr(q, "BotID") else "";
+        const saved_permission = jsonGetStr(t_obj, "PermissionMode");
+        const perm = if (bot_id.len > 0 and !std.mem.eql(u8, saved_permission, "plan")) "approval-required" else saved_permission;
         const tier = jsonGetStr(t_obj, "ServiceTier");
         const prov_id = jsonGetStr(t_obj, "ProviderID");
         const cwd_opt = if (worktree_str.len > 0)
@@ -1123,18 +1174,24 @@ pub const Daemon = struct {
         const effective_rt = if (rt.len > 0) rt else "codex";
 
         // Reserve per-thread single-writer lease BEFORE persisting/spawning.
-        const lease_key = try a.dupe(u8, thread_id);
-        errdefer a.free(lease_key);
-        var lease: ThreadLease = .{
-            .run_id = try a.dupe(u8, run_id),
-            .writer_id = try a.dupe(u8, &writer_hex),
-            .runtime = try a.dupe(u8, effective_rt),
-            .epoch = epoch,
-            .has_live_worker = spawn_worker,
-            .cancelling = false,
-        };
-        errdefer lease.deinit(a);
-        try self.thread_leases.put(a, lease_key, lease);
+        {
+            const lease_key = try a.dupe(u8, thread_id);
+            errdefer a.free(lease_key);
+            const lease_run = try a.dupe(u8, run_id);
+            errdefer a.free(lease_run);
+            const writer = try a.dupe(u8, &writer_hex);
+            errdefer a.free(writer);
+            const runtime = try a.dupe(u8, effective_rt);
+            errdefer a.free(runtime);
+            try self.thread_leases.put(a, lease_key, .{
+                .run_id = lease_run,
+                .writer_id = writer,
+                .runtime = runtime,
+                .epoch = epoch,
+                .has_live_worker = spawn_worker,
+                .bot_dispatch = bot_id.len > 0,
+            });
+        }
         errdefer _ = self.releaseThreadLeaseLocked(thread_id, run_id, epoch);
 
         // Persist Run record with State = "running" & Writer Epoch.
@@ -1146,6 +1203,7 @@ pub const Daemon = struct {
         try rrb.fieldString(a, &rf, "ThreadID", thread_id);
         try rrb.fieldString(a, &rf, "Kind", "agent");
         try rrb.fieldString(a, &rf, "Runtime", effective_rt);
+        if (bot_id.len > 0) try rrb.fieldString(a, &rf, "BotID", bot_id);
         if (model.len > 0) try rrb.fieldString(a, &rf, "Model", model);
         try rrb.fieldString(a, &rf, "Input", text);
         try appendAttachmentsField(a, &rrb, &rf, attachments);
@@ -1159,7 +1217,7 @@ pub const Daemon = struct {
         const run_json = try rrb.buf.toOwnedSlice(a);
         errdefer a.free(run_json);
 
-        if (existing_ordinal != null) {
+        if (queued != null) {
             try self.store.updateRunJson(run_id, "running", run_json);
         } else {
             const ord = self.store.nextRunOrdinal(thread_id);
@@ -1180,6 +1238,7 @@ pub const Daemon = struct {
         try urb.fieldString(a, &uf, "Runtime", effective_rt);
         try urb.fieldInt(a, &uf, "Seq", user_seq);
         try urb.fieldString(a, &uf, "Kind", "input");
+        if (bot_id.len > 0) try urb.fieldString(a, &uf, "BotID", bot_id);
         try urb.fieldString(a, &uf, "Text", text);
         try appendAttachmentsField(a, &urb, &uf, attachments);
         try urb.fieldString(a, &uf, "Status", "completed");
@@ -1263,7 +1322,7 @@ pub const Daemon = struct {
         return run_json;
     }
 
-    fn drainThreadQueueLocked(self: *Daemon, thread_id: []const u8) void {
+    pub fn drainThreadQueueLocked(self: *Daemon, thread_id: []const u8) void {
         if (self.stopping.load(.acquire)) return;
         if (self.thread_leases.contains(thread_id)) return;
         const a = self.allocator;
@@ -1271,34 +1330,48 @@ pub const Daemon = struct {
             a.free(active_raw);
             return;
         }
-        const q_raw = (self.store.getNextQueuedRunJsonForThreadAlloc(thread_id) catch null) orelse return;
-        defer a.free(q_raw);
-        var parsed = std.json.parseFromSlice(std.json.Value, a, q_raw, .{}) catch return;
-        defer parsed.deinit();
-        if (parsed.value != .object) return;
-        const obj = parsed.value.object;
-        const q_id = jsonGetStr(obj, "ID");
-        const q_input = jsonGetStr(obj, "Input");
-        const q_created = jsonGetStr(obj, "CreatedAt");
-        if (q_id.len == 0) return;
-        if (std.mem.eql(u8, jsonGetStr(obj, "Kind"), "check")) {
-            // A queued run.check. When it cannot start, the run is failed and
-            // the next queued run starts.
-            task_life.startQueuedCheckLocked(self, thread_id, q_id, q_input, q_created) catch {
-                // Continue with the next queued run only when the failed check
-                // left the queue. This stops a loop on a run that stays queued.
-                const left = (self.store.getRunJsonAlloc(q_id) catch null) orelse return;
-                defer a.free(left);
-                if (std.mem.indexOf(u8, left, "\"State\":\"queued\"") != null) return;
-                self.drainThreadQueueLocked(thread_id);
+        while (self.store.getNextQueuedRunJsonForThreadAlloc(thread_id) catch null) |q_raw| {
+            defer a.free(q_raw);
+            var parsed = std.json.parseFromSlice(std.json.Value, a, q_raw, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .object) return;
+            const obj = parsed.value.object;
+            const q_id = jsonGetStr(obj, "ID");
+            const q_input = jsonGetStr(obj, "Input");
+            const q_created = jsonGetStr(obj, "CreatedAt");
+            if (q_id.len == 0) return;
+            if (std.mem.eql(u8, jsonGetStr(obj, "Kind"), "check")) {
+                task_life.startQueuedCheckLocked(self, thread_id, q_id, q_input, q_created) catch {
+                    // Only advance if the failed check actually left the queue.
+                    const left = (self.store.getRunJsonAlloc(q_id) catch null) orelse return;
+                    defer a.free(left);
+                    if (std.mem.indexOf(u8, left, "\"State\":\"queued\"") != null) return;
+                    self.drainThreadQueueLocked(thread_id);
+                };
+                return;
+            }
+            const bot_id = jsonGetStr(obj, "BotID");
+            if (bot_id.len > 0 and !(bot_dispatch.validLocked(self, bot_id, thread_id, q_id) catch return)) {
+                bot_dispatch.failLocked(self, thread_id, q_id, &parsed, "BotDispatchConflict") catch return;
+                continue;
+            }
+            const q_atts: []rt_core.OwnedAttachment = parseAttachmentsFromJsonValueAlloc(a, obj.get("Attachments")) catch &.{};
+            defer freeOwnedAttachments(a, q_atts);
+            const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, obj) catch |err| {
+                if (bot_id.len == 0) return;
+                bot_dispatch.failLocked(self, thread_id, q_id, &parsed, @errorName(err)) catch return;
+                continue;
             };
+            a.free(started_json);
+            // A thread spawn failure drops its lease synchronously. Finish the
+            // receipt and advance without waiting for a worker that never ran.
+            if (bot_id.len > 0 and !self.thread_leases.contains(thread_id)) {
+                bot_dispatch.failLocked(self, thread_id, q_id, &parsed, "WorkerSpawnFailed") catch return;
+                continue;
+            }
+            task_life.onRunStartedLocked(self, q_id);
             return;
         }
-        const q_atts: []rt_core.OwnedAttachment = parseAttachmentsFromJsonValueAlloc(a, obj.get("Attachments")) catch &.{};
-        defer freeOwnedAttachments(a, q_atts);
-        const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, 1) catch return;
-        a.free(started_json);
-        task_life.onRunStartedLocked(self, q_id);
     }
 
     /// Update a thread's bound `ProviderID` & `LastActiveAt` while `actor_mu` is held.
@@ -1696,6 +1769,9 @@ pub const Daemon = struct {
     }
 
     fn shouldPersistCommandReceipt(method: []const u8) bool {
+        // Bot responses include scoped history. Rebuild them on replay; the durable
+        // client message key handles idempotency without retaining a second copy.
+        if (std.mem.startsWith(u8, method, "bot.")) return false;
         const no_receipt = [_][]const u8{
             "ping",
             "snapshot",
@@ -1735,6 +1811,7 @@ pub const Daemon = struct {
     /// Work that keeps the daemon busy: runs, DAG runs, terminals, auth jobs, cua installs.
     fn activeJobCount(self: *Daemon) i64 {
         var n: i64 = self.active_runs.load(.acquire) + self.active_dag_runs.load(.acquire);
+        n += self.active_bot_jobs.load(.acquire);
         n += @intCast(self.pty.activeCount());
         n += @intCast(self.auth_mgr.runningJobCount());
         n += @intCast(self.install_mgr.runningJobCount());
@@ -1748,6 +1825,7 @@ pub const Daemon = struct {
         if (self.stopping.load(.acquire) or self.draining.load(.acquire)) return false;
         if (self.active_runs.load(.acquire) != 0) return false;
         if (self.active_dag_runs.load(.acquire) != 0) return false;
+        if (self.active_bot_jobs.load(.acquire) != 0) return false;
         if (self.auth_mgr.runningJobCount() != 0) return false;
         if (self.install_mgr.runningJobCount() != 0) return false;
         if (cua.installRunning()) return false;
@@ -1764,7 +1842,8 @@ pub const Daemon = struct {
             "cli.relaunch",          "cli.pty.attach",      "terminal.attach",
             "runtime.install",       "runtime.auth.login",  "runtime.auth.logout",
             "providers.oauth.start", "updater.download",    "computer.install",
-            "computer.update",
+            "computer.update",       "bot.send",            "bot.dispatch",
+            "bot.models.test",       "bot.routine",
         };
         for (work) |m| if (std.mem.eql(u8, method, m)) return true;
         return false;
@@ -3005,11 +3084,15 @@ pub const Daemon = struct {
             try rb.fieldString(a, &f, "LastActiveAt", iso_now);
             try rb.endObject(a);
             const t_json = try rb.buf.toOwnedSlice(a);
+            errdefer a.free(t_json);
 
             const seq = try self.store.emitEvent("ThreadCreated", "host", tid, "", 0, null);
             try self.store.upsertThread(tid, proj_id, ws.worktree, seq, "warm", iso_now, t_json, t_json);
-            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
-            self.broadcastDelta(seq, .{ .threads = true }, tid, .thread_upsert, t_json);
+            // A transaction owner (Bot dispatch) publishes after COMMIT.
+            if (@import("../c_libs.zig").sqlite.sqlite3_get_autocommit(self.store.db) != 0) {
+                self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+                self.broadcastDelta(seq, .{ .threads = true }, tid, .thread_upsert, t_json);
+            }
             return .{ .codec = .json, .body = t_json };
         }
 
@@ -3251,10 +3334,6 @@ pub const Daemon = struct {
             var t_parsed = try std.json.parseFromSlice(std.json.Value, a, t_raw, .{});
             defer t_parsed.deinit();
             if (t_parsed.value != .object) return error.InvalidState;
-            const prov_id = jsonGetStr(t_parsed.value.object, "ProviderID");
-            const rt = jsonGetStr(t_parsed.value.object, "Runtime");
-            const model_str = jsonGetStr(t_parsed.value.object, "Model");
-
             const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
             defer a.free(iso_now);
 
@@ -3277,30 +3356,10 @@ pub const Daemon = struct {
             if (active_in_db) |buf| a.free(buf);
 
             if (thread_busy) {
-                const ord = self.store.nextRunOrdinal(p.value.ThreadID);
-                var rrb: shared.json_raw.RawBuilder = .{};
-                errdefer rrb.deinit(a);
-                var rf = true;
-                try rrb.beginObject(a);
-                try rrb.fieldString(a, &rf, "ID", &run_id);
-                try rrb.fieldString(a, &rf, "ThreadID", p.value.ThreadID);
-                try rrb.fieldString(a, &rf, "Kind", "agent");
-                try rrb.fieldString(a, &rf, "Runtime", if (rt.len > 0) rt else "codex");
-                if (model_str.len > 0) try rrb.fieldString(a, &rf, "Model", model_str);
-                try rrb.fieldString(a, &rf, "Input", p.value.Text);
-                try appendAttachmentsField(a, &rrb, &rf, norm_atts);
-                try rrb.fieldString(a, &rf, "ProviderID", prov_id);
-                try rrb.fieldString(a, &rf, "State", "queued");
-                try rrb.fieldInt(a, &rf, "Epoch", @as(i64, 0));
-                try rrb.fieldString(a, &rf, "CreatedAt", iso_now);
-                try rrb.endObject(a);
-                const q_json = try rrb.buf.toOwnedSlice(a);
-                errdefer a.free(q_json);
-                try self.store.upsertRun(&run_id, p.value.ThreadID, "queued", ord, q_json, q_json);
-                const ev_seq = try self.store.emitEvent("RunQueued", if (rt.len > 0) rt else "codex", p.value.ThreadID, &run_id, 0, null);
+                const q = try self.queueRunLocked(p.value.ThreadID, t_parsed.value.object, &run_id, p.value.Text, norm_atts, iso_now, "");
                 self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
-                self.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, p.value.ThreadID, .run_upsert, q_json);
-                return .{ .codec = .json, .body = q_json };
+                self.broadcastDelta(q.seq, .{ .runs = true, .threads = true }, p.value.ThreadID, .run_upsert, q.raw);
+                return .{ .codec = .json, .body = q.raw };
             }
 
             const run_json = try self.startRunImmediateLocked(p.value.ThreadID, &run_id, p.value.Text, norm_atts, iso_now, null);
@@ -3392,6 +3451,7 @@ pub const Daemon = struct {
             if (parsed.value != .object) return error.InvalidState;
             const cur_state = jsonGetStr(parsed.value.object, "State");
             if (!std.mem.eql(u8, cur_state, "queued")) return error.Conflict;
+            if (parsed.value.object.contains("BotID")) return error.Conflict;
             const tid = jsonGetStr(parsed.value.object, "ThreadID");
             const arena = parsed.arena.allocator();
 
@@ -3447,6 +3507,7 @@ pub const Daemon = struct {
             const tid = jsonGetStr(parsed.value.object, "ThreadID");
             const q_text = jsonGetStr(parsed.value.object, "Input");
             const mode: []const u8 = if (p.value.Mode.len > 0) p.value.Mode else blk: {
+                if (parsed.value.object.contains("BotID")) break :blk "front";
                 if (self.thread_leases.get(tid)) |lease| {
                     if (!lease.cancelling and self.canSteerRun(lease.run_id)) break :blk "steer";
                 }
@@ -3454,6 +3515,7 @@ pub const Daemon = struct {
             };
 
             if (std.mem.eql(u8, mode, "steer")) {
+                if (parsed.value.object.contains("BotID")) return error.Conflict;
                 const lease = self.thread_leases.get(tid) orelse return error.Conflict;
                 if (lease.cancelling) return error.Conflict;
                 if (p.value.ActiveRunID.len > 0 and !std.mem.eql(u8, p.value.ActiveRunID, lease.run_id)) return error.Conflict;
@@ -3778,6 +3840,17 @@ pub const Daemon = struct {
         }
 
         if (std.mem.eql(u8, method, "shutdown")) {
+            if (params_json.len != 0 and !std.mem.eql(u8, params_json, "null")) {
+                const opts = try shared.protocol.parse(struct { if_idle: bool = false }, a, params_json);
+                defer opts.deinit();
+                if (opts.value.if_idle) {
+                    var temp = std.heap.ArenaAllocator.init(a);
+                    defer temp.deinit();
+                    if (self.activeJobCount() != 0 or self.activeClientCount() > 1 or
+                        try @import("../bot/routines.zig").earliest(temp.allocator(), &self.store) != 0)
+                        return .{ .codec = .json, .body = try a.dupe(u8, "false") };
+                }
+            }
             self.stopping.store(true, .release);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };

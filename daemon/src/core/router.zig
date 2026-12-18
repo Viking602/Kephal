@@ -35,6 +35,7 @@ pub const Subsystems = struct {
     /// Set by `attach`; handlers in core/rpc/ get it as `rpc.Ctx.daemon`.
     daemon: ?*Daemon = null,
     dag: DagEngine,
+    bots: @import("../bot/engine.zig").Engine = .{},
 
     pub fn init(a: Allocator, version: []const u8, data_dir: []const u8, self_exe: []const u8, store: *Store) !*Subsystems {
         const self = try a.create(Subsystems);
@@ -53,6 +54,7 @@ pub const Subsystems = struct {
     }
 
     pub fn deinit(self: *Subsystems) void {
+        if (self.daemon) |d| self.bots.deinit(d);
         self.dag.deinit();
         providers.stopSharedProxy();
         self.browser.deinit();
@@ -69,6 +71,7 @@ pub const Subsystems = struct {
         self.browser.setNotify(d, @import("rpc/browser.zig").notifyGui);
         d.setExtraRouter(self, route);
         d.setBlockingRouter(routeBlocking);
+        self.bots.recover(d) catch |err| std.log.warn("Bot recovery failed: {s}", .{@errorName(err)});
     }
 
     /// Runs a registry method marked `.blocking` without `actor_mu`. Returns null for
@@ -151,7 +154,6 @@ pub const Subsystems = struct {
         if (std.mem.eql(u8, method, "usage.stats")) {
             return try self.store.queryUsageStatsJsonAlloc();
         }
-
 
         // Browser Coordinator (accepts both lowercase GUI params and PascalCase legacy params)
         if (std.mem.eql(u8, method, "browser.state") or std.mem.eql(u8, method, "browser.status")) {
@@ -241,6 +243,7 @@ pub const Subsystems = struct {
             const P = struct { ThreadID: []const u8 = "", Target: []const u8 = "", Text: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
+            if (self.daemon) |d| if (d.isBotRunLocked(p.value.ThreadID)) return error.Forbidden;
             try self.collab.sendMessage(p.value.ThreadID, p.value.Target, p.value.Text);
             return try a.dupe(u8, "{\"ok\":true}");
         }
@@ -248,6 +251,7 @@ pub const Subsystems = struct {
             const P = struct { ThreadID: []const u8 = "", UnreadOnly: bool = true };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
+            if (self.daemon) |d| if (d.isBotRunLocked(p.value.ThreadID)) return error.Forbidden;
             return try self.collab.readMessagesJsonAlloc(p.value.ThreadID, p.value.UnreadOnly);
         }
 
