@@ -728,7 +728,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             for (files) |path| try attachToQueueEdit(d, path);
         },
         .unarchive_thread => |v| try d.rpc("thread.unarchive", .{ .ThreadID = v.ThreadID }),
-        .generate_thread_title => |tid| try d.rpc("thread.generate_title", .{ .ThreadID = tid, .Force = true }),
+        .generate_thread_title => |tid| try d.generateTitle(tid, null),
         .open_project_settings => |pid| {
             if (pid.len > 0) try projectSelect(d, pid);
             try d.settingsTab(.projects);

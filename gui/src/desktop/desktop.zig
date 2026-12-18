@@ -712,6 +712,20 @@ pub const Desktop = struct {
         }
         if (wb.same(method, "providers.quotas")) data.quotaSubmitted(d);
     }
+    pub fn generateTitle(d: *Desktop, thread_id: Str, first: ?struct { prompt: Str, title: Str }) !void {
+        const jobs = &d.work.title_jobs;
+        try jobs.ensureUnusedCapacity(d.a, 1);
+        const ticket = try d.submit("thread.generate_title", .{
+            .ThreadID = thread_id,
+            .Prompt = if (first) |msg| msg.prompt else "",
+            .ExpectedTitle = if (first) |msg| msg.title else "",
+            .Force = first == null,
+        });
+        const key = wb.keyId(wb.id("title.job"), thread_id);
+        jobs.putAssumeCapacity(ticket, key);
+        if (first != null) d.work.new_title = .{ .key = key, .at = d.c.now };
+        d.c.requestFrame();
+    }
     pub fn submit(d: *Desktop, method: Str, value: anytype) !u64 {
         const q = d.worker orelse return error.DaemonOffline;
         const params = if (@TypeOf(value) == @TypeOf(.{})) struct {}{} else value;

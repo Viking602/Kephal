@@ -1801,6 +1801,7 @@ pub fn applyCachedProbe(d: *D, bytes: Str) void {
 
 pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
     const d: *D = @ptrCast(@alignCast(ctx.?));
+    if (d.work.title_jobs.remove(node.ticket)) d.c.requestFrame();
     d.catalog.catalog_refresh = d.catalog.catalog_refresh or d.store.refresh_catalog;
     if (d.async_ask_steers.fetchRemove(node.ticket)) |entry| {
         const params = entry.value.value;
@@ -1833,12 +1834,7 @@ pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
             // trigger non-blocking AI title generation on the first message when enabled!
             const trimmed_text = std.mem.trim(u8, body.Text, " \t\r\n");
             if (!d.modal.data.settings.title_generator.disabled and trimmed_text.len > 0) {
-                d.rpc("thread.generate_title", .{
-                    .ThreadID = thread.value.ID,
-                    .Prompt = body.Text,
-                    .ExpectedTitle = thread.value.Title,
-                    .Force = false,
-                }) catch {};
+                d.generateTitle(thread.value.ID, .{ .prompt = body.Text, .title = thread.value.Title }) catch {};
             }
         } else if (same(node.method, "thread.fork")) {
             // Edit and resend: the edited message goes to the new branch only.

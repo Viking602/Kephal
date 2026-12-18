@@ -296,6 +296,8 @@ pub const WorkbenchState = struct {
     /// Fold finished reasoning and tool steps while a turn runs (prefs AutoFoldSteps).
     auto_fold: bool = true,
     stream_config: ui.stream_text.Config = .{},
+    title_jobs: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    new_title: struct { key: u64 = 0, at: f64 = -10 } = .{},
     language: app.i18n.Language = .en,
     mode: StudioMode = .chat,
     last_runtime: []const u8 = "",
@@ -414,6 +416,7 @@ pub const WorkbenchState = struct {
     pub fn deinit(s: *WorkbenchState) void {
         s.detach();
         s.monitor.deinit(s.allocator);
+        s.title_jobs.deinit(s.allocator);
         s.telemetry_cache.tier.deinit(s.allocator);
         s.cli_prompt.deinit();
         s.cli_launch_list.deinit();
@@ -512,36 +515,90 @@ pub fn isDefaultThreadTitle(raw: []const u8) bool {
     return t.len == 0 or same(t, "New thread") or same(t, "新会话") or same(t, "New session");
 }
 
-/// Animate an AI-generated title update with a crisp Rise by phrase without
-/// replaying on cold load, thread switch, or reduced motion.
-pub fn applyGeneratedTitleRise(f: *Frame, mem_key: u64, raw_title: []const u8, first_item: usize, first_clip: usize) !void {
+/// A new thread can already have a title in the first snapshot. Only a local
+/// creation or a change to an existing label should animate, never a cold load.
+pub fn applyGeneratedTitleRise(f: *Frame, scope: u64, thread: p.Thread, first_item: usize) !void {
     const c = f.c;
-    const mem = try c.memory(mem_key);
-    const title_hash: usize = @truncate(std.hash.Wyhash.hash(0x7171e, raw_title));
-    const non_zero: usize = if (title_hash == 0) 1 else title_hash;
-    const is_default = isDefaultThreadTitle(raw_title);
-    if (mem.first == 0) {
-        mem.first = non_zero;
-        mem.flag = is_default;
-        mem.stamp = -10.0;
+    const items = c.scene.items.items[first_item..];
+    if (thread.ID.len == 0 or items.len == 0) return;
+    const key = keyId(id("title.job"), thread.ID);
+    const mem = try c.memory(keyId(scope, thread.ID));
+    const hash: usize = @max(1, @as(usize, @truncate(keyId(scope, thread.Title))));
+    const dur = f.s.stream_config.transitionSec() + 0.14;
+    if (mem.first != hash) {
+        const created = f.s.new_title;
+        const fresh = created.key == key and c.now - created.at < dur;
+        const changed = mem.first != 0 and (mem.flag or f.store.connected);
+        mem.first = hash;
+        mem.flag = isDefaultThreadTitle(thread.Title);
+        mem.stamp = if (!mem.flag and (changed or fresh)) c.now else -10;
+    }
+    if (c.paused() or c.instant_transition) {
+        mem.stamp = -10;
         return;
     }
-    if (mem.first != non_zero) {
-        if (!is_default and (mem.flag or f.store.connected) and !c.scheduler.reduce_motion and !c.paused() and !c.instant_transition) {
-            mem.stamp = c.now;
-        } else {
-            mem.stamp = -10.0;
-        }
-        mem.first = non_zero;
-        mem.flag = is_default;
-    }
-    const dur = f.s.stream_config.transitionSec();
     const age = c.now - mem.stamp;
-    if (mem.stamp >= 0 and age >= 0 and age < dur and !c.scheduler.reduce_motion and !c.paused() and !c.instant_transition) {
-        const p_val: f32 = @floatCast(std.math.clamp(age / dur, 0.0, 1.0));
-        ui.stream_text.applyRiseToRange(c, first_item, first_clip, p_val);
-        c.animateAmbient();
+    if (age >= 0 and age < dur) {
+        ui.stream_text.applyRiseToRange(c, first_item, @floatCast(age / dur));
+        c.requestFrameRate(.init(30, 60, 60));
+        return;
     }
+    if (!f.store.connected) return;
+    var jobs = f.s.title_jobs.valueIterator();
+    while (jobs.next()) |job| {
+        if (job.* != key) continue;
+        const center = live_shimmer.shimmerCenter(live_shimmer.shimmerPhaseAt(c.workbench_time));
+        for (items, 0..) |*item, i| {
+            item.i.color[3] *= live_shimmer.shimmerAlpha((num(i) + 0.5) / num(items.len), center, 0.8);
+        }
+        c.animateSubtle();
+        break;
+    }
+}
+
+test "generated titles shimmer only for their request, rise in order and park after settling" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    var state = try WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    var store = try Store.init(t.allocator, "title-test");
+    defer store.deinit();
+    store.connected = true;
+    var f = Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    const view = struct {
+        fn paint(frame: *Frame, now: f64, tid: []const u8, title: []const u8) !void {
+            const ctx = frame.c;
+            try ctx.beginFrame(340, 60, 1, now);
+            try ctx.label(rect(4, 0, 320, 40), title, 13, ctx.palette.text, false);
+            try applyGeneratedTitleRise(frame, id("header.title.rise"), .{ .ID = tid, .Title = title }, 0);
+            _ = try ctx.finishFrame(false);
+        }
+    };
+    try view.paint(&f, 1, "old", "Existing");
+    try t.expectEqual(0, c.animationRate());
+    const key = keyId(id("title.job"), "new");
+    try state.title_jobs.put(t.allocator, 7, key);
+    state.new_title = .{ .key = key, .at = 2 };
+    try view.paint(&f, 2, "new", "First message");
+    try t.expect(c.animationRate() > 0);
+    try view.paint(&f, 2.6, "new", "First message");
+    try t.expect(c.animationRate() > 0 and c.animationRate() <= 30);
+    try view.paint(&f, 2.7, "other", "Other");
+    try t.expectEqual(0, c.animationRate());
+    try view.paint(&f, 3, "new", "First message");
+    try t.expect(state.title_jobs.remove(7));
+    try view.paint(&f, 4, "new", "切换主分支");
+    try view.paint(&f, 4.18, "new", "切换主分支");
+    const glyphs = c.scene.items.items;
+    try t.expect(glyphs.len >= 2);
+    try t.expect(glyphs[0].i.color[3] > glyphs[glyphs.len - 1].i.color[3]);
+    try t.expect(c.animationRate() > 0);
+    try view.paint(&f, 4.8, "new", "切换主分支");
+    try t.expectEqual(0, c.animationRate());
+    c.scheduler.reduce_motion = true;
+    try view.paint(&f, 5, "new", "Another title");
+    try t.expectEqual(0, c.animationRate());
 }
 
 pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
@@ -700,11 +757,8 @@ fn header(f: *Frame, r: R) !void {
     const show_menu = f.thread.ID.len != 0 and available >= 26;
     const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
     const title_first_item = c.scene.items.items.len;
-    const title_first_clip = c.scene.clips.items.len;
     try c.labelWeight(rect(title_x, r.y, title_w, r.h), name, 13, weight(620), c.palette.text, false);
-    if (f.thread.ID.len != 0) {
-        try applyGeneratedTitleRise(f, keyId(id("header.title.rise"), f.thread.ID), f.thread.Title, title_first_item, title_first_clip);
-    }
+    try applyGeneratedTitleRise(f, id("header.title.rise"), f.thread, title_first_item);
     if (show_menu) {
         const button = rect(title_x + title_w + 2, r.y + (r.h - 24) / 2, 24, 24);
         const hit = try w.iconButton(c, id("header.session.actions"), button, .ellipsis, .{ .active = s.session_menu_open });
