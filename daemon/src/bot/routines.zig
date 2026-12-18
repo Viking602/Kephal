@@ -182,7 +182,9 @@ pub fn change(ar: Allocator, d: *Daemon, bot: wire.Bot, req: wire.BotRequest) !v
 
 pub fn pauseAfterFailure(st: *Store, bot_id: Str, message: Str, err: anyerror) !void {
     switch (err) {
-        error.BotProjectRemoved, error.BotModelRequired, error.BotModelChanged, error.BotUnauthorized, error.ModelUnavailable, error.OAuthNotSignedIn, error.CodexOAuthNotSignedIn, error.MissingProviderKey => {},
+        error.BotProjectRemoved, error.BotModelRequired, error.BotModelChanged, error.ModelUnavailable, error.AmbiguousModel, error.InvalidModel => {},
+        error.InvalidEndpoint, error.InvalidOAuthEndpoint, error.InvalidHeader, error.MissingProviderKey => {},
+        error.BotUnauthorized, error.OAuthNotSignedIn, error.OAuthExpired, error.OAuthServerChanged, error.CodexOAuthNotSignedIn, error.CodexOAuthAccountChanged => {},
         else => return,
     }
     try store.exec(st,
@@ -279,6 +281,7 @@ test "Routine results distinguish decline, interruption and authorization failur
     try store.set(a, st, bot);
     const r = Routine{ .id = "daily", .name = "Report", .kind = .every, .seconds = 60, .prompt = "inspect", .version = 1 };
     try write(a, st, bot, r, 1000, "daily");
+    var last_message: Str = "";
     for ([_]anyerror{ error.Declined, error.Canceled, error.BotInterrupted, error.BotUnauthorized }, [_]Str{ "declined", "stopped", "interrupted", "failed" }, 0..) |err, status, i| {
         const due = try earliest(a, st);
         try t.expectEqual(@as(i64, @intCast(1000 + i * 60)), due);
@@ -289,10 +292,19 @@ test "Routine results distinguish decline, interruption and authorization failur
         try store.reply(a, st, bot, messages[0], "error", @errorName(err));
         try pauseAfterFailure(st, bot.id, messages[0], err);
         try t.expectEqualStrings(status, (try list(a, st, bot))[0].last_status);
+        last_message = messages[0];
     }
     try t.expectEqual(0, try earliest(a, st));
     try t.expect((try list(a, st, bot))[0].state == .paused);
+    for ([_]anyerror{ error.InvalidEndpoint, error.AmbiguousModel, error.CodexOAuthAccountChanged, error.OAuthServerChanged, error.OAuthExpired }) |err| {
+        try write(a, st, bot, r, 2000, null);
+        try pauseAfterFailure(st, bot.id, last_message, err);
+        try t.expectEqual(0, try earliest(a, st));
+    }
     try write(a, st, bot, r, 2000, null);
+    try pauseAfterFailure(st, bot.id, last_message, error.Timeout);
+    try pauseAfterFailure(st, bot.id, last_message, error.BotRateLimited);
+    try t.expectEqual(2000, try earliest(a, st));
     bot.model = .{};
     try store.set(a, st, bot);
     try t.expectEqual(0, try earliest(a, st));
