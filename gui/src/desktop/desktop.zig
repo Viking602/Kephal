@@ -645,6 +645,9 @@ pub const Desktop = struct {
     }
     pub fn drain(d: *Desktop) !void {
         d.awakened = false;
+        if (d.work.images) |*cache| {
+            if (cache.takeRedraw()) d.c.requestFrame();
+        }
         if (d.starter != null and d.start_done.load(.acquire)) {
             d.starter.?.join();
             d.starter = null;

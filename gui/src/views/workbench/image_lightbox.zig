@@ -202,6 +202,7 @@ const AsyncDecoder = struct {
     cv: std.Io.Condition = .init,
     pending: std.ArrayList(DecodeJob) = .empty,
     ready: std.ArrayList(DecodedResult) = .empty,
+    redraw: bool = false,
     stopping: bool = false,
     thread: std.Thread,
 
@@ -241,6 +242,7 @@ const AsyncDecoder = struct {
         defer self.mutex.unlock(self.io);
         const batch = self.ready;
         self.ready = .empty;
+        self.redraw = false;
         return batch;
     }
 
@@ -285,6 +287,7 @@ const AsyncDecoder = struct {
                 tmp.deinit(a);
             };
             const win = self.window;
+            self.redraw = self.ready.items.len != 0;
             self.mutex.unlock(self.io);
             if (win) |w| w.postWake();
         }
@@ -424,6 +427,16 @@ pub const ImageCache = struct {
                 .size_bytes = item.size_bytes,
             });
         }
+    }
+
+    /// A decoder wake can arrive after the last interactive frame.
+    pub fn takeRedraw(self: *const ImageCache) bool {
+        const dec = self.decoder orelse return false;
+        dec.mutex.lockUncancelable(dec.io);
+        defer dec.mutex.unlock(dec.io);
+        const dirty = dec.redraw;
+        dec.redraw = false;
+        return dirty;
     }
 
     pub fn isInFlight(self: *const ImageCache, path: []const u8, size: ImageSize) bool {
@@ -1347,6 +1360,19 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
         lb.clearContent();
         c.requestFrame();
     }
+}
+
+test "an asynchronous image completion requests just one redraw" {
+    const t = std.testing;
+    var cache = ImageCache.init(t.allocator, t.io);
+    try t.expect(!cache.takeRedraw());
+    var decoder = AsyncDecoder{ .allocator = t.allocator, .io = t.io, .window = null, .thread = undefined, .redraw = true };
+    cache.decoder = &decoder;
+    try t.expect(cache.takeRedraw());
+    try t.expect(!cache.takeRedraw());
+    decoder.redraw = true;
+    _ = decoder.takeReady();
+    try t.expect(!cache.takeRedraw());
 }
 
 test "lightbox durations follow activation source and remaining travel" {
