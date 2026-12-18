@@ -3425,6 +3425,7 @@ test "trackpad scrolling keeps a live reply cached across a growing tail" {
     defer work.deinit();
     const t = try b.ui.tester.Tester.init(a, 860, 200, true);
     defer t.deinit();
+    work.compose.dock_rect = rect(40, 192, 780, 4); // Leave a gap below the dock in the 8 DIP inset.
     var frame = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
     t.setView(ChatTestView.draw, &frame);
     const start =
@@ -3441,6 +3442,8 @@ test "trackpad scrolling keeps a live reply cached across a growing tail" {
     try std.testing.expect(!s.list.following_bottom and s.live_row_painted);
     const first = t.ctx.scene.scroll_blit.?;
     try std.testing.expect(first.live);
+    try std.testing.expectEqual(192, s.list.viewport_h);
+    try std.testing.expectEqual(200, first.rect.bottom);
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "\\n\\nSeven\"}],\"CutoffSeq\":2}"), "a");
     try t.trackpad(420, 110, -10);
     try t.advance(8);
@@ -6705,10 +6708,6 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
         b.chat_navigator.advance(f);
-        // Keep the tail and navigator above the editor, but supply real message
-        // pixels to its lens all the way down to the bottom of the card.
-        const dock = f.s.compose.dock_rect;
-        const paint_below = if (dock.isEmpty()) 0 else @max(0, @min(pane.bottom(), dock.bottom()) - r.bottom());
         s.history_moving = false;
         s.live_row_painted = false;
         if (s.history_arrivals.count() != 0 and !motionAllowed(f)) s.history_arrivals.clearRetainingCapacity();
@@ -6738,7 +6737,8 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 c.hovered = saved_hovered;
             };
             try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
-                .paint_below = paint_below,
+                // Paint through the gap below the floating editor without moving the scroll endpoint.
+                .paint_below = bottom_inset,
                 .paint_overscan = chat_overscan,
                 .out_rows_end = &rows_end,
                 .out_row_clip = &row_clip,
