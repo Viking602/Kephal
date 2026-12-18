@@ -7,6 +7,7 @@ const providers = @import("../providers/providers.zig");
 const endpoints = providers.opencode_route;
 const catalog = @import("../providers/catalog.zig");
 const oauth = @import("../providers/opencode_oauth.zig");
+const store = @import("store.zig");
 const transport = @import("llm/transport.zig");
 
 const Allocator = std.mem.Allocator;
@@ -243,11 +244,16 @@ fn refresh(ar: Allocator, url: Str, body: Str, timeout_ms: u32) !transport.Reply
     }, body, null, timeout_ms);
 }
 
-fn providerHeaders(ar: Allocator, data_dir: Str, p: Obj, ep: endpoints.Endpoint, h: *Headers) !void {
+fn providerHeaders(ar: Allocator, data_dir: Str, p: Obj, ep: endpoints.Endpoint, conversation_id: Str, h: *Headers) !void {
     const pid = str(p, "id");
     const endpoint = catalog.Url.parse(ep.url) orelse return error.InvalidEndpoint;
     const is_oauth = catalog.isOAuthMode(str(p, "auth_mode"));
-    if (catalog.isOpenCodeHost(endpoint.host)) try h.put("User-Agent", catalog.user_agent);
+    if (catalog.isOpenCodeHost(endpoint.host)) {
+        try h.put("User-Agent", catalog.user_agent);
+        // OpenCode Go requires a session even for a connection test before the Bot is saved.
+        const id = if (conversation_id.len > 0) conversation_id else try store.id(ar);
+        try h.put("x-opencode-session", try std.fmt.allocPrint(ar, "ses_{s}", .{id}));
+    }
     if (ep.wire == .anthropic) try h.put("anthropic-version", "2023-06-01");
     if (is_oauth) {
         const base = str(p, "base_url");
@@ -295,7 +301,7 @@ fn codexHeaders(ar: Allocator, settings: Obj, account: Obj, h: *Headers) !void {
 }
 
 /// Re-evaluate provider/model permissions on every turn. Never route by a bare model name.
-pub fn resolve(ar: Allocator, data_dir: Str, settings_json: Str, probe_json: Str, ref: Ref) !Route {
+pub fn resolve(ar: Allocator, data_dir: Str, settings_json: Str, probe_json: Str, ref: Ref, conversation_id: Str) !Route {
     const settings = try settingsObject(ar, settings_json);
     var sel: Selection = .{ .ar = ar, .ref = ref };
     const hit = try sel.selected(settings, probe_json);
@@ -314,7 +320,7 @@ pub fn resolve(ar: Allocator, data_dir: Str, settings_json: Str, probe_json: Str
         const ep = hit.endpoint orelse return error.InvalidEndpoint;
         result.wire = ep.wire;
         result.url = try requestUrl(ar, ep, result.model_id);
-        try providerHeaders(ar, data_dir, p, ep, &h);
+        try providerHeaders(ar, data_dir, p, ep, conversation_id, &h);
     } else {
         if (!providers.isCodexOAuthShareEnabled(settings_json)) return error.ModelUnavailable;
         try codexHeaders(ar, settings, sel.codex_account, &h);
@@ -364,18 +370,18 @@ test "bot models: shared scope, identity, effort and no provider secrets" {
     try t.expectEqual(50000, rows[2].context_window);
     try t.expectEqualStrings("medium", rows[2].efforts.?[0]);
 
-    const a = try resolve(ar, ":memory:", settings, probe, rows[0].ref);
+    const a = try resolve(ar, ":memory:", settings, probe, rows[0].ref, "");
     try t.expectEqualStrings("team/model", a.model_id);
     try t.expectEqualStrings("https://host.invalid/v1/chat/completions", a.url);
     try t.expectEqualStrings("Bearer fixture-secret", header(a, "Authorization").?);
     try t.expectEqualStrings("extra-secret", header(a, "X-Extra").?);
     try t.expect(!a.tool_calling.?);
-    const b = try resolve(ar, ":memory:", settings, probe, rows[1].ref);
+    const b = try resolve(ar, ":memory:", settings, probe, rows[1].ref, "");
     try t.expectEqualStrings("https://a.invalid/v1/messages", b.url);
     try t.expectEqualStrings("test2", header(b, "x-api-key").?);
     try t.expect(b.tool_calling.?);
-    try t.expectError(error.ModelUnavailable, resolve(ar, ":memory:", "{}", probe, rows[1].ref));
-    try t.expectError(error.ModelUnavailable, resolve(ar, ":memory:", settings, probe, .{ .provider_id = "primary", .model_id = "disjoint" }));
+    try t.expectError(error.ModelUnavailable, resolve(ar, ":memory:", "{}", probe, rows[1].ref, ""));
+    try t.expectError(error.ModelUnavailable, resolve(ar, ":memory:", settings, probe, .{ .provider_id = "primary", .model_id = "disjoint" }, ""));
 }
 
 test "bot models: Magpie native endpoints, OpenCode Go and multi-protocol override" {
@@ -404,10 +410,16 @@ test "bot models: Magpie native endpoints, OpenCode Go and multi-protocol overri
         "https://opencode.ai/inference/go/openai/v1/chat/completions",
         "https://secondary.invalid/edge/v1/responses",
     }, [_]Wire{ .responses, .google, .anthropic, .completions, .responses }) |row, url, expected| {
-        const route = try resolve(ar, ":memory:", settings, "{}", row.ref);
+        const route = try resolve(ar, ":memory:", settings, "{}", row.ref, "thread-1");
         try t.expectEqualStrings(url, route.url);
         try t.expectEqual(expected, route.wire);
         if (expected == .google) try t.expectEqualStrings("magpie-kephal", header(route, "x-goog-api-key").?);
+        if (std.mem.eql(u8, row.ref.provider_id, "opencode-go")) {
+            try t.expectEqualStrings("ses_thread-1", header(route, "x-opencode-session").?);
+            const probe = try resolve(ar, ":memory:", settings, "{}", row.ref, "");
+            const session = header(probe, "x-opencode-session").?;
+            try t.expect(std.mem.startsWith(u8, session, "ses_") and session.len > 4);
+        } else try t.expect(header(route, "x-opencode-session") == null);
     }
 }
 
@@ -427,9 +439,9 @@ test "bot models: binding tracks route and identity, not key rotation" {
     const duplicate = try std.mem.replaceOwned(u8, ar, settings, "[{\"id\":\"m\"", "[{\"id\":\"m\",\"enabled\":true},{\"id\":\"m\"");
     try t.expectError(error.AmbiguousModel, binding(ar, duplicate, "{}", ref));
     const invalid = try std.mem.replaceOwned(u8, ar, settings, "a.invalid", "user@a.invalid");
-    try t.expectError(error.InvalidEndpoint, resolve(ar, ":memory:", invalid, "{}", ref));
+    try t.expectError(error.InvalidEndpoint, resolve(ar, ":memory:", invalid, "{}", ref, ""));
     const bad_header = try std.mem.replaceOwned(u8, ar, settings, "old_key", "name\\r\\nExtra: test");
-    try t.expectError(error.InvalidHeader, resolve(ar, ":memory:", bad_header, "{}", ref));
+    try t.expectError(error.InvalidHeader, resolve(ar, ":memory:", bad_header, "{}", ref, ""));
 }
 
 test "bot models: direct shared Codex OAuth uses only isolated fixture and binds its account" {
@@ -452,11 +464,11 @@ test "bot models: direct shared Codex OAuth uses only isolated fixture and binds
     try t.expect(!std.mem.eql(u8, &digest, &try binding(ar, settings, changed, ref)));
     const private = try std.mem.replaceOwned(u8, ar, probe, "chatgpt", "api_key");
     try t.expectEqual(0, (try list(ar, settings, private)).len);
-    try t.expectError(error.CodexOAuthNotSignedIn, resolve(ar, dir, settings, probe, ref));
+    try t.expectError(error.CodexOAuthNotSignedIn, resolve(ar, dir, settings, probe, ref, ""));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data =
         \\{"tokens":{"access_token":"example-secret","account_id":"example-id"}}
     });
-    const route = try resolve(ar, dir, settings, probe, ref);
+    const route = try resolve(ar, dir, settings, probe, ref, "");
     try t.expect(route.codex_oauth);
     try t.expectEqualStrings("https://chatgpt.com/backend-api/codex/responses", route.url);
     try t.expectEqualStrings("Bearer example-secret", header(route, "authorization").?);
@@ -464,7 +476,7 @@ test "bot models: direct shared Codex OAuth uses only isolated fixture and binds
     const claims = try std.fmt.allocPrint(ar, "header.{b64}.fixture", .{"{\"email\":\"other@example.invalid\"}"});
     const other = try std.json.Stringify.valueAlloc(ar, .{ .tokens = .{ .access_token = "other", .id_token = claims } }, .{});
     try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = other });
-    try t.expectError(error.CodexOAuthAccountChanged, resolve(ar, dir, settings, probe, ref));
+    try t.expectError(error.CodexOAuthAccountChanged, resolve(ar, dir, settings, probe, ref, ""));
 }
 
 test "bot models: Zig OAuth refresh rotates OpenCode Go credentials and rejects a changed server" {
@@ -504,11 +516,11 @@ test "bot models: Zig OAuth refresh rotates OpenCode Go credentials and rejects 
         .models = .{.{ .id = "test", .enabled = true, .native_endpoints = .{"responses"} }},
     }} }, .{});
     const ref: Ref = .{ .provider_id = "opencode-go", .model_id = "test" };
-    const result = try resolve(ar, dir, settings, "{}", ref);
+    const result = try resolve(ar, dir, settings, "{}", ref, "");
     try t.expectEqualStrings("Bearer renewed", header(result, "Authorization").?);
     try t.expectEqualStrings("fixture-org", header(result, "x-opencode-org-id").?);
     const other = try std.mem.replaceOwned(u8, ar, settings, host, "https://changed.invalid");
-    try t.expectError(error.OAuthServerChanged, resolve(ar, dir, other, "{}", ref));
+    try t.expectError(error.OAuthServerChanged, resolve(ar, dir, other, "{}", ref, ""));
     const raw = try tmp.dir.readFileAlloc(t.io, oauth.file_name, ar, .limited(8192));
     try t.expect(std.mem.indexOf(u8, raw, "rotated") != null);
 }
