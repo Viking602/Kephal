@@ -35,7 +35,7 @@ const Snapshot = struct {
     }
 
     pub fn generate(snap: Snapshot, ar: Allocator, d: *Daemon, bot: wire.Bot, input: llm.Input) !llm.Result {
-        const route = try models.resolve(ar, d.data_dir, snap.settings, snap.probe, bot.model);
+        const route = try models.resolve(ar, d.data_dir, snap.settings, snap.probe, bot.model, bot.conversation_id);
         return llm.generate(ar, route, input);
     }
 };
