@@ -34,7 +34,7 @@ pub const SubagentData = struct {
 fn runtimeFrom(e: b.p.Entry, model: []const u8) []const u8 {
     const operation = b.p.agent_events.operation(e.Title, e.Text);
     if (b.contains(model, "claude") or b.contains(model, "sonnet") or b.contains(model, "opus") or b.contains(model, "haiku")) return "claude";
-    if (b.contains(model, "gpt") or b.contains(model, "codex") or std.ascii.startsWithIgnoreCase(operation, "collab:") or t.nameIs(operation, "spawn_agent")) return "codex";
+    if (b.contains(model, "gpt") or b.contains(model, "codex") or std.ascii.startsWithIgnoreCase(operation, "collab:") or t.oneOf(operation, &.{ "spawn_agent", "subAgentActivity" })) return "codex";
     if (t.nameIs(operation, "invoke_subagent")) return "agy";
     if (b.contains(model, "gemini")) return "gemini";
     if (t.oneOf(e.Title, &.{ "agent", "task" })) return "claude";
@@ -212,7 +212,8 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
     const state = b.fallback(child_state, b.fallback(e.Status, t.string(args, &.{ "status", "state" })));
     const actual_model = b.fallback(t.string(child, &.{"model"}), b.fallback(model, t.string(doc.root, &.{"model"})));
     const named = b.fallback(role, b.fallback(t.string(recipient, &.{ "agentRole", "role" }), t.string(child, &.{ "agentRole", "role", "title" })));
-    const native_spawn = std.ascii.startsWithIgnoreCase(e.Title, "collab:");
+    const activity = t.nameIs(e.Title, "subAgentActivity");
+    const native_spawn = std.ascii.startsWithIgnoreCase(e.Title, "collab:") or activity;
     return .{
         .runtime = b.fallback(t.string(child, &.{ "agent", "runtime" }), b.fallback(runtime, runtimeFrom(e, actual_model))),
         .name = name,
@@ -221,6 +222,9 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         .effort = b.fallback(t.string(child, &.{"effort"}), b.fallback(effort, t.string(doc.root, &.{"reasoningEffort"}))),
         .status = if ((e.ExitCode orelse 0) != 0 or statusOf(e.Status, true) == .failed)
             .failed
+        else if (activity)
+            // The tool ends when creation is acknowledged, before the child finishes.
+            statusOf("running", live)
         else if (live and native_spawn and receiver.len > 0 and child_state.len == 0 and summary.len == 0)
             .running
         else
@@ -234,7 +238,7 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         .thread_id = b.fallback(
             t.string(child, &.{ "threadId", "childThreadId", "workerThreadId" }),
             b.fallback(
-                t.string(args, &.{ "childThreadId", "workerThreadId", "threadId" }),
+                t.string(args, &.{ "agentThreadId", "childThreadId", "workerThreadId", "threadId" }),
                 b.fallback(
                     t.string(doc.root, &.{ "childThreadId", "workerThreadId", "threadId" }),
                     b.fallback(t.string(raw_root, &.{ "childThreadId", "workerThreadId", "threadId" }), receiver),
@@ -245,7 +249,7 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
     };
 }
 
-// Index only wait events, once per changed timeline. Keep row numbers, not
+// Index wait results and status reports once per changed timeline. Keep row numbers, not
 // parsed strings that could outlive the snapshot or the frame's scratch arena.
 pub const Reports = struct {
     sources: std.AutoHashMapUnmanaged(u64, usize) = .empty,
@@ -272,6 +276,12 @@ pub const Reports = struct {
         for (entries[start..], start..) |row, i| {
             const event = row.agentEvent();
             if (event != .wait and event != .status) continue;
+            if (t.nameIs(row.Title, "subAgentActivity")) {
+                const id = t.string((try t.payload(temp, row.Text)).root, &.{"agentThreadId"});
+                if (id.len > 0) try self.sources.put(a, key(row.RunID, id), i);
+                sig = b.keyId(b.keyId(sig, row.Text), row.EndedAt);
+                continue;
+            }
             if (event == .status or t.nameIs(b.p.agent_events.operation(row.Title, row.Text), "subagent_wait")) {
                 for (try records(temp, row)) |child| {
                     const id = t.string(child, &.{"threadId"});
@@ -295,7 +305,13 @@ pub const Reports = struct {
         if (data.thread_id.len == 0 or data.status == .failed) return;
         const index = self.sources.get(key(run, data.thread_id)) orelse return;
         if (index >= entries.len) return;
-        const root = (try t.payload(a, entries[index].Text)).root;
+        const row = entries[index];
+        const root = (try t.payload(a, row.Text)).root;
+        if (t.nameIs(row.Title, "subAgentActivity")) {
+            data.status = statusOf(t.string(root, &.{"kind"}), live);
+            data.ended_at = b.fallback(row.EndedAt, row.StartedAt);
+            return;
+        }
         const states = t.field(root, &.{"agentsStates"});
         const state = if (states == .object) states.object.get(data.thread_id) orelse return else blk: {
             for (try records(a, entries[index])) |record| {
@@ -602,8 +618,16 @@ pub fn listedByDelegation(a: A, entries: []const b.p.Entry, worker: []const u8) 
 }
 
 pub fn hasRunningChild(f: *const b.Frame, run: b.p.Run, entries: []const b.p.Entry) bool {
+    var reports = Reports{};
+    const a = f.c.temp();
     for (entries) |child| {
-        if (b.same(child.RunID, run.ID) and child.EndedAt.len == 0 and child.isSubagentEntry() and statusOf(child.Status, true) == .running) return true;
+        if (!b.same(child.RunID, run.ID) or !child.isSubagentEntry()) continue;
+        if (t.nameIs(child.Title, "subAgentActivity")) {
+            if (reports.sources.count() == 0) reports.update(a, a, entries, 0) catch continue;
+            var data = parseAgent(a, child, true, false) catch continue;
+            reports.resolve(a, entries, run.ID, true, &data) catch continue;
+            if (data.status == .running) return true;
+        } else if (child.EndedAt.len == 0 and statusOf(child.Status, true) == .running) return true;
     }
     for (f.snap.Tasks orelse &.{}) |task| {
         if (taskInThread(task, run.ThreadID) and activeTask(task)) return true;
@@ -1446,6 +1470,17 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
     }
 }
 
+fn drawAgentTestChat(c: *b.C, area: b.R) !void {
+    const f = b.Frame.get(c);
+    f.snap = f.store.snapshot.?.value;
+    f.run = null;
+    try b.sidebar.prepare(f);
+    try f.s.compose.bind(f);
+    const anchor = try b.chat.prepare(f);
+    try b.chat.paint(f, area, 8, false, anchor);
+    if (f.s.subagent_drawer.open) try paintPanel(f, area);
+}
+
 test "the chat count, workspace and agent list agree on wrapped tools, shell commands and child reports" {
     const testing = std.testing;
     const a = testing.allocator;
@@ -1467,17 +1502,7 @@ test "the chat count, workspace and agent list agree on wrapped tools, shell com
     ;
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start), "parent");
     var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
-    const View = struct {
-        fn draw(c: *b.C, area: b.R) !void {
-            const fr = b.Frame.get(c);
-            fr.snap = fr.store.snapshot.?.value;
-            try b.sidebar.prepare(fr);
-            try fr.s.compose.bind(fr);
-            const anchor = try b.chat.prepare(fr);
-            try b.chat.paint(fr, area, 8, false, anchor);
-        }
-    };
-    tester.setView(View.draw, &f);
+    tester.setView(drawAgentTestChat, &f);
     try tester.frame();
     try testing.expectEqual(0, work.timeline.live_agents.total);
     try testing.expectEqual(0, countForThread(&f));
@@ -1512,6 +1537,74 @@ test "the chat count, workspace and agent list agree on wrapped tools, shell com
     try testing.expectEqualStrings("Reviewed", completed[0].data.summary);
     try testing.expectEqualStrings("Kite", completed[0].label);
     try testing.expect(!work.subagent_drawer.stats(&store).running);
+}
+
+test "Codex child state follows native activity by run and agent thread, not the outer tool status" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var store = try b.Store.init(a, "activity");
+    defer store.deinit();
+    try store.select("p", "parent");
+    store.connected = true;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 920, 660, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(drawAgentTestChat, &f);
+    const header =
+        \\{"Threads":[{"ID":"parent","ProjectID":"p","Runtime":"codex"}],"Runs":[{"ID":"r","ThreadID":"parent","State":"running"}],
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
+        \\"CutoffSeq":5,"Timeline":[
+        \\{"ID":"old","RunID":"old","Seq":1,"Kind":"tool","Title":"subAgentActivity","Text":"{\"kind\":\"completed\",\"agentThreadId\":\"ui\"}"},
+        \\{"ID":"q","RunID":"r","Seq":2,"Kind":"input","Text":"Check both"},
+        \\{"ID":"a","RunID":"r","Seq":3,"Kind":"tool","Title":"subAgentActivity","Status":"completed","EndedAt":"2026-12-17T00:00:01Z","Text":"{\"type\":\"subAgentActivity\",\"kind\":\"started\",\"agentThreadId\":\"ui\",\"agentPath\":\"/root/ui\",\"model\":\"gpt-6.3-astra\",\"reasoningEffort\":\"xhigh\"}"},
+        \\{"ID":"b","RunID":"r","Seq":4,"Kind":"tool","Title":"subAgentActivity","Status":"completed","EndedAt":"2026-12-17T00:00:02Z","Text":"{\"kind\":\"started\",\"agentThreadId\":\"queue\",\"agentPath\":\"/root/queue\"}"},
+        \\{"ID":"c","RunID":"r","Seq":5,"Kind":"tool","Title":"subAgentActivity","Status":"completed","Text":"{\"kind\":\"interacted\",\"agentThreadId\":\"ui\"}"}]}
+    ), "parent");
+    try tester.frame();
+    try testing.expectEqual(2, countForThread(&f));
+    try testing.expectEqual(2, work.timeline.live_agents.running);
+    try testing.expect(hasRunningChild(&f, f.run.?, store.timeline));
+    try testing.expect(b.chat.hiddenEntry(store.timeline[4]));
+    const running = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(2, running.len);
+    try testing.expectEqualStrings("ui", running[0].label);
+    try testing.expectEqualStrings("ui", running[0].data.thread_id);
+    try testing.expectEqualStrings("gpt-6.3-astra", running[0].data.model);
+    try testing.expectEqualStrings("", running[0].data.ended_at);
+    const queue_key = running[1].key;
+    work.subagent_drawer.setOpen(true);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
+        \\"CutoffSeq":6,"TimelineDelta":true,"Timeline":[
+        \\{"ID":"d","RunID":"r","Seq":6,"Kind":"tool","Title":"subAgentActivity","Status":"completed","EndedAt":"2026-12-17T00:01:00Z","Text":"{\"kind\":\"completed\",\"agentThreadId\":\"ui\"}"}]}
+    ), "parent");
+    try tester.frame();
+    try testing.expectEqual(1, work.timeline.live_agents.running);
+    try testing.expect(work.subagent_drawer.stats(&store).running);
+    const queue_row = for (tester.ctx.layout.hitRegions()) |hit| {
+        if (hit.id == rowId(queue_key)) break hit.rect.intersect(hit.clip);
+    } else return error.MissingQueueRow;
+    try tester.click(queue_row.x + queue_row.w / 2, queue_row.y + queue_row.h / 2);
+    try tester.frame();
+    try testing.expectEqual(queue_key, work.subagent_drawer.selected_key);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
+        \\"CutoffSeq":7,"TimelineDelta":true,"Timeline":[
+        \\{"ID":"e","RunID":"r","Seq":7,"Kind":"tool","Title":"subAgentActivity","Status":"completed","Text":"{\"kind\":\"interrupted\",\"agentThreadId\":\"queue\"}"}]}
+    ), "parent");
+    try tester.frame();
+    const done = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(2, done.len);
+    try testing.expectEqual(Status.completed, done[0].data.status);
+    try testing.expectEqualStrings("2026-12-17T00:01:00Z", done[0].data.ended_at);
+    try testing.expectEqual(Status.interrupted, done[1].data.status);
+    try testing.expectEqual(queue_key, work.subagent_drawer.selected_key);
+    try testing.expectEqual(0, work.timeline.live_agents.running);
+    try testing.expect(!work.subagent_drawer.stats(&store).running);
+    try testing.expect(!hasRunningChild(&f, f.run.?, store.timeline));
+    try testing.expect(b.chat.hiddenEntry(store.timeline[6]));
 }
 
 test "agent names come from the right receiver, wrapped arguments, native result and late reports" {

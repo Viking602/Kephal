@@ -90,11 +90,25 @@ pub fn operation(title: Str, text: Str) Str {
     return leaf(wrappedName(args) catch "");
 }
 
+fn activityEvent(text: Str) Event {
+    const Activity = struct { kind: enum { started, interacted, completed, interrupted }, agentThreadId: Str };
+    var bytes: [512]u8 = undefined;
+    var stack = std.heap.FixedBufferAllocator.init(&bytes);
+    const activity = std.json.parseFromSliceLeaky(Activity, stack.allocator(), text, .{ .ignore_unknown_fields = true }) catch return .none;
+    if (activity.agentThreadId.len == 0) return .none;
+    return switch (activity.kind) {
+        .started => .delegate,
+        .interacted => .control,
+        .completed, .interrupted => .status,
+    };
+}
+
 pub fn classify(kind: Str, title: Str, text: Str) Event {
     if (std.mem.eql(u8, kind, "subagent")) return .delegate;
     if (std.mem.eql(u8, kind, "peer") or std.mem.eql(u8, kind, "handoff")) return .peer;
     if (!std.mem.eql(u8, kind, "tool") and !std.mem.eql(u8, kind, "trace")) return .none;
     const op = operation(title, text);
+    if (nameIs(op, "subAgentActivity")) return activityEvent(text);
     const collab = std.ascii.startsWithIgnoreCase(op, "collab:");
     const name = if (collab) op["collab:".len..] else op;
     if (oneOf(name, &.{ "agent", "task", "spawn_agent", "delegate_task", "subagent", "subagent_start", "invoke_subagent", "run_subagent", "spawn_subagent" })) return .delegate;
@@ -103,6 +117,16 @@ pub fn classify(kind: Str, title: Str, text: Str) Event {
     if (nameIs(name, "subagent_status")) return .status;
     if (collab or oneOf(name, &.{ "list_agents", "subagent_cancel", "subagent_followup", "close_agent", "send_input", "taskoutput" })) return .control;
     return .none;
+}
+
+test "Codex native activities only count the start of an identified child" {
+    const expect = std.testing.expectEqual;
+    try expect(Event.delegate, classify("tool", "subAgentActivity", "{\"type\":\"subAgentActivity\",\"model\":null,\"kind\":\"started\",\"agentThreadId\":\"c\",\"agentPath\":\"/root/ui\"}"));
+    try expect(Event.control, classify("tool", "subAgentActivity", "{\"kind\":\"interacted\",\"agentThreadId\":\"c\"}"));
+    try expect(Event.status, classify("tool", "subAgentActivity", "{\"kind\":\"completed\",\"agentThreadId\":\"c\"}"));
+    try expect(Event.status, classify("tool", "subAgentActivity", "{\"kind\":\"interrupted\",\"agentThreadId\":\"c\"}"));
+    try expect(Event.none, classify("tool", "subAgentActivity", "{\"kind\":\"started\"}"));
+    try expect(Event.none, classify("tool", "subAgentActivity", "{\"arguments\":{\"kind\":\"started\",\"agentThreadId\":\"c\"}}"));
 }
 
 test "only tool identities can delegate, never command text, output, argument names or control calls" {

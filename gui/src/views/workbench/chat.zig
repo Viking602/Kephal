@@ -1142,6 +1142,11 @@ pub fn isVisibleDiagnostic(e: b.p.Entry) bool {
 }
 
 pub fn hiddenEntry(e: b.p.Entry) bool {
+    // Native activity reports update the original child row.
+    if (tools.nameIs(e.Title, "subAgentActivity")) switch (e.agentEvent()) {
+        .control, .status => return true,
+        else => {},
+    };
     return (b.same(e.Kind, "reasoning") and tools.trim(e.Text).len == 0) or
         b.same(e.Kind, "usage") or
         (b.same(e.Kind, "diagnostic") and !isVisibleDiagnostic(e)) or
