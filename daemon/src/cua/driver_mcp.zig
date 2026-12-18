@@ -69,6 +69,45 @@ pub const DriverSession = struct {
     next_id: i64 = 2,
     /// Cached JSON string of the driver's `tools/list` result (`{"tools":[...]}`), or empty if skipped.
     tools_list_json: []u8 = &.{},
+    // Ownership lasts for the session. Only the creating turn may preview the display.
+    display_ids: std.AutoHashMapUnmanaged(u32, u64) = .empty,
+    preview_epoch: u64 = 0,
+    preview_windows: std.ArrayList(u32) = .empty,
+
+    // The desktop can read ownership while a tool has the session checked out.
+    pub fn reserveDisplay(self: *DriverSession) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pool_mu.lockUncancelable(io);
+        defer pool_mu.unlock(io);
+        try self.display_ids.ensureUnusedCapacity(std.heap.page_allocator, 1);
+    }
+
+    pub fn recordDisplay(self: *DriverSession, id: u32, epoch: ?u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pool_mu.lockUncancelable(io);
+        defer pool_mu.unlock(io);
+        if (epoch) |value| {
+            self.display_ids.putAssumeCapacity(id, value);
+            if (value != self.preview_epoch) {
+                self.preview_windows.clearRetainingCapacity();
+                self.preview_epoch = value;
+            }
+        } else {
+            _ = self.display_ids.remove(id);
+            if (self.display_ids.count() == 0) self.preview_windows.clearRetainingCapacity();
+        }
+    }
+
+    pub fn recordPreviewWindow(self: *DriverSession, epoch: u64, id: u32) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pool_mu.lockUncancelable(io);
+        defer pool_mu.unlock(io);
+        if (epoch == 0 or epoch != self.preview_epoch or self.display_ids.count() == 0 or
+            std.mem.indexOfScalar(u32, self.preview_windows.items, id) != null) return false;
+        // The tool already succeeded. A preview failure must not cause an action retry.
+        self.preview_windows.append(std.heap.page_allocator, id) catch return false;
+        return true;
+    }
 
     fn start(key: []const u8, bin: []const u8, gen: u64) !*DriverSession {
         const pa = std.heap.page_allocator;
@@ -180,6 +219,8 @@ pub const DriverSession = struct {
         }
         self.child.kill(self.io);
         self.buf.deinit(pa);
+        self.display_ids.deinit(pa);
+        self.preview_windows.deinit(pa);
         if (self.tools_list_json.len > 0) pa.free(self.tools_list_json);
         pa.free(self.key);
         pa.free(self.bin);
@@ -206,6 +247,28 @@ var pool_sessions: std.ArrayList(*DriverSession) = .empty;
 var active_sessions: std.ArrayList(*DriverSession) = .empty;
 var starting_sessions: std.ArrayList(*StartingSession) = .empty;
 var pool_gen: u64 = 1;
+
+/// GUI only. Never start or check out a driver to discover previews.
+pub fn displayIdsAlloc(a: Allocator, thread: []const u8, epoch: u64, windows: *std.ArrayList(u32)) ![]u32 {
+    if (thread.len == 0 or epoch == 0) return &.{};
+    const io = std.Io.Threaded.global_single_threaded.io();
+    pool_mu.lockUncancelable(io);
+    defer pool_mu.unlock(io);
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(a);
+    for ([_][]*DriverSession{ pool_sessions.items, active_sessions.items }) |sessions| {
+        for (sessions) |s| {
+            if (s.invalidated or s.gen != pool_gen or !std.mem.eql(u8, s.key, thread)) continue;
+            const before = ids.items.len;
+            var it = s.display_ids.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* == epoch) try ids.append(a, entry.key_ptr.*);
+            }
+            if (ids.items.len != before and s.preview_epoch == epoch) try windows.appendSlice(a, s.preview_windows.items);
+        }
+    }
+    return ids.toOwnedSlice(a);
+}
 
 fn removeSessionPtr(list: *std.ArrayList(*DriverSession), target: *DriverSession) void {
     for (list.items, 0..) |s, i| {

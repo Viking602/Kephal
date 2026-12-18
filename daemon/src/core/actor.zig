@@ -1717,6 +1717,7 @@ pub const Daemon = struct {
             "runtime.auth.status",
             "runtime.install.status",
             "computer.install.status",
+            "computer.displays",
             "providers.presets",
             "providers.oauth.status",
             "providers.fetch_models",

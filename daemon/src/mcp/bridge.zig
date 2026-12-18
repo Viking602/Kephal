@@ -2,7 +2,9 @@
 //! Replaces the 35-48 MB RSS Go MCP bridge processes with a ~2-4 MB RSS Zig bridge,
 //! maintaining a single persistent IPC v2 connection (with automatic v1 fallback against legacy Go daemon).
 const std = @import("std");
+const is_macos = @import("builtin").os.tag == .macos;
 const shared = @import("shared");
+const cua = @import("../cua/cua.zig");
 const build_info = @import("../build_info.zig");
 const Allocator = std.mem.Allocator;
 const tool_files = @import("tools/registry.zig");
@@ -41,7 +43,7 @@ const computer_instructions =
     \\- Use `kephal_computer` proactively whenever a task involves checking or verifying a native/desktop GUI app, locating running windows, reading accessibility trees or window screenshots, launching desktop apps, or performing UI steps—instead of asking the user to inspect or click manually.
     \\- Workflow: call `list_tools` (pass `names` such as `["status","list_windows","get_window_state","click","set_value"]` for exact schemas, or omit `names` for the compact tool index and workflow guide), then invoke tools via `call_tool`.
     \\- Start read-only (`status` / `check_permissions` → `list_windows` or `list_apps` → `get_window_state`), then act with `observe:{}` (or `observe:{include_screenshot:true}`) to get the post-action snapshot in the same call. Prefer background delivery, `element_token`, `set_value` (for text fields), and `invoke_menu` over stealing foreground focus.
-;
+++ (if (is_macos) "\n- On macOS, use agent_display with set_window_frame for a dedicated off-screen window. Keep background delivery and remove the display when finished." else "");
 
 const browser_tool_names_enum =
     \\"browser_status","browser_open","browser_navigate","browser_snapshot","browser_click","browser_type","browser_screenshot","browser_close"
@@ -49,7 +51,7 @@ const browser_tool_names_enum =
 
 const computer_tool_names_enum =
     \\"status","check_permissions","get_accessibility_tree","launch_app","list_apps","list_windows","get_window_state","bring_to_front","invoke_menu","set_window_frame","get_desktop_state","verify_state","click","double_click","right_click","drag","type_text","set_value","press_key","hotkey","scroll","zoom","get_screen_size","get_cursor_position","move_cursor","get_agent_cursor_state","start_recording","stop_recording","replay_trajectory"
-;
+++ (if (is_macos) ",\"agent_display\"" else "");
 
 const ToolSpec = tool_files.ToolSpec;
 
@@ -201,9 +203,21 @@ pub const Bridge = struct {
                     if (!reply.is_error) return self.allocator.dupe(u8, reply.body);
                     return error.RemoteRpcError;
                 } else |_| {
-                    // Legacy Go daemon drops unknown 'KP' v2 header -> fall back cleanly to v1!
                     c.close();
                     self.v2_client = null;
+                    // The daemon may already have dispatched the action before the reply was lost.
+                    if (std.mem.eql(u8, method, "computer.call_tool")) {
+                        const Call = struct { name: []const u8, args: ?std.json.Value = null };
+                        const call = try std.json.parseFromSlice(Call, self.allocator, params_json, .{ .ignore_unknown_fields = true });
+                        defer call.deinit();
+                        const name = std.mem.trim(u8, call.value.name, " \t\r\n");
+                        if (!(try cua.toolReadOnly(self.allocator, name, call.value.args) orelse false)) {
+                            return self.allocator.dupe(u8,
+                                \\{"ok":false,"errorCode":"ACTION_OUTCOME_UNKNOWN","message":"Lost the daemon reply. The action was not replayed. Check the target state before continuing."}
+                            );
+                        }
+                    }
+                    // A legacy daemon may drop the v2 header.
                     self.prefer_v2 = false;
                 }
             }
@@ -811,6 +825,32 @@ test "MCP ask_user schema defines items on questions and options and advertises 
     try std.testing.expect(found);
 }
 
+test "MCP lost display creation reply does not replay through v1" {
+    if (!is_macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const dir = @import("../test_tmp.zig").path("mcp-lost-display");
+    var ln = try shared.transport.Listener.bind(a, dir);
+    const DropReply = struct {
+        fn run(listener: *shared.transport.Listener) void {
+            var conn = listener.accept() catch return;
+            defer conn.close(std.testing.allocator);
+            defer listener.close();
+            _ = conn.readV2Frame(std.testing.allocator) catch return;
+        }
+    };
+    const server = try std.Thread.spawn(.{}, DropReply.run, .{&ln});
+    defer server.join();
+    var bridge: Bridge = .{ .allocator = a, .mode = .computer, .data_dir = dir, .token = "0123456789012345678901234567890123456789", .thread_id = "test-display" };
+    defer bridge.deinit();
+    const reply = (try bridge.handleJsonRpcLine(
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"agent_display","args":{"action":"create"}}}}
+    )).?;
+    defer a.free(reply);
+    try std.testing.expect(bridge.prefer_v2);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "ACTION_OUTCOME_UNKNOWN") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"isError\":true") != null);
+}
+
 test "MCP computer and browser bridges emit initialize instructions and enum tool schemas" {
     const a = std.testing.allocator;
     {
@@ -828,6 +868,7 @@ test "MCP computer and browser bridges emit initialize instructions and enum too
         try std.testing.expect(std.mem.indexOf(u8, init_resp, "\"instructions\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, init_resp, "kephal_computer") != null);
         try std.testing.expect(std.mem.indexOf(u8, init_resp, "get_window_state") != null);
+        try std.testing.expectEqual(is_macos, std.mem.indexOf(u8, init_resp, "agent_display") != null);
 
         const list_resp = (try comp.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
         defer a.free(list_resp);
@@ -838,11 +879,20 @@ test "MCP computer and browser bridges emit initialize instructions and enum too
 
         const list_schema = tools[0].object.get("inputSchema").?.object;
         const names_enum = list_schema.get("properties").?.object.get("names").?.object.get("items").?.object.get("enum").?.array.items;
-        try std.testing.expectEqual(@as(usize, 29), names_enum.len);
 
         const call_schema = tools[1].object.get("inputSchema").?.object;
         const name_enum = call_schema.get("properties").?.object.get("name").?.object.get("enum").?.array.items;
-        try std.testing.expectEqual(@as(usize, 29), name_enum.len);
+        const catalog_json = try cua.listToolsSummaryJsonAlloc(a);
+        defer a.free(catalog_json);
+        const catalog = try std.json.parseFromSlice(std.json.Value, a, catalog_json, .{});
+        defer catalog.deinit();
+        const entries = catalog.value.array.items;
+        try std.testing.expectEqual(entries.len, names_enum.len);
+        try std.testing.expectEqual(entries.len, name_enum.len);
+        for (entries, names_enum, name_enum) |entry, listed, callable| {
+            try std.testing.expectEqualStrings(entry.object.get("name").?.string, listed.string);
+            try std.testing.expectEqualStrings(listed.string, callable.string);
+        }
         try std.testing.expect(std.mem.indexOf(u8, tools[0].object.get("description").?.string, "osascript") != null);
     }
     {
