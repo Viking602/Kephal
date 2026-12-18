@@ -450,6 +450,37 @@ test "links, attachments and tree rows resolve the same Kubai symbol from the fi
     try t.expectEqual(icons.IconId.file_python, icons.fileIconForPath("scripts/setup.py"));
 }
 
+test "language marks stay centered at 1x and 2x, with a square two-tone Python logo" {
+    for (std.enums.values(files.FileIconId)) |id| {
+        if (files.lineIcon(id) != null) continue;
+        for ([_]u16{ 16, 32 }) |size| for ([_]bool{ false, true }) |dark| {
+            const pixels = try svg.rasterizeRgba(t.allocator, files.svgForFileIcon(id), size, size, white, dark);
+            defer t.allocator.free(pixels);
+            var left: usize = size;
+            var right: usize = size;
+            var top: usize = size;
+            var bottom: usize = size;
+            for (0..size) |y| for (0..size) |x| {
+                if (pixels[4 * (y * size + x) + 3] < 64) continue;
+                left = @min(left, x);
+                right = @min(right, size - 1 - x);
+                top = @min(top, y);
+                bottom = @min(bottom, size - 1 - y);
+            };
+            const margin = @min(left, right, top, bottom);
+            try t.expect(margin > 0 and margin <= size / 8);
+            try t.expect(@max(left, right) - @min(left, right) <= 1);
+            try t.expect(@max(top, bottom) - @min(top, bottom) <= 1);
+            if (id == .file_python) {
+                try t.expectEqual(left + right, top + bottom);
+                const blue = 4 * (size * 3 / 8 * size + size / 2);
+                const gold = 4 * (size * 5 / 8 * size + size / 2);
+                try t.expect(pixels[blue + 2] > pixels[blue] and pixels[gold] > pixels[gold + 2]);
+            }
+        };
+    }
+}
+
 test "file artwork uses its exact light and dark CSS tokens" {
     for (std.enums.values(files.FileIconId)) |id| {
         const img = try svg.rasterizeRgba(t.allocator, files.svgForFileIcon(id), 24, 24, white, false);
