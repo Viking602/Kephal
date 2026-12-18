@@ -1836,6 +1836,7 @@ fn runCodexLive(
 
         fn onLine(ptr: *anyopaque, line: []const u8) void {
             const st: *@This() = @ptrCast(@alignCast(ptr));
+            if (st.phase == .done) return;
             const trimmed = std.mem.trim(u8, line, " \t\r\n");
             if (trimmed.len == 0 or trimmed[0] != '{') return;
 
@@ -1922,49 +1923,37 @@ fn runCodexLive(
                         }
                     }
 
-                    if (std.mem.eql(u8, mv.string, "serverRequest/resolved")) {
+                    const note = st.usage.notification(obj) orelse return;
+                    if (st.phase != .wait_turn and !std.mem.eql(u8, note.method, "thread/tokenUsage/updated")) return;
+                    if (std.mem.eql(u8, note.method, "serverRequest/resolved")) {
                         st.handleServerRequestResolved(obj.get("params"));
                         return;
                     }
 
-                    if (std.mem.eql(u8, mv.string, "turn/completed")) {
+                    if (std.mem.eql(u8, note.method, "turn/completed")) {
                         st.settlePendingAsksOnTurnComplete();
                     }
 
                     // Capture turn ID from `turn/started` notification so live `turn/steer` & `turn/interrupt` work immediately.
-                    if (std.mem.eql(u8, mv.string, "turn/started")) {
-                        if (obj.get("params")) |pv| {
-                            if (pv == .object) {
-                                if (pv.object.get("turn")) |tv| {
-                                    if (tv == .object) {
-                                        if (tv.object.get("id")) |tid_v| {
-                                            if (tid_v == .string and tid_v.string.len > 0) {
-                                                st.daemon.updateCodexTurnId(st.spec.run_id, tid_v.string);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if (std.mem.eql(u8, note.method, "turn/started") and note.turn_id.len > 0) {
+                        st.daemon.updateCodexTurnId(st.spec.run_id, note.turn_id);
                     }
 
                     // Capture fatal non-retrying `error` notification message in case stream ends without `turn/completed`.
-                    if (std.mem.eql(u8, mv.string, "error")) {
-                        if (obj.get("params")) |pv| {
-                            if (pv == .object) {
-                                const will_retry = if (pv.object.get("willRetry")) |wr| (wr == .bool and wr.bool) else false;
-                                if (!will_retry) {
-                                    if (extractJsonErrorAlloc(st.a, pv.object)) |emsg| {
-                                        if (st.sink.outcome.error_message.len > 0) st.a.free(st.sink.outcome.error_message);
-                                        st.sink.outcome.error_message = emsg;
-                                    }
+                    if (std.mem.eql(u8, note.method, "error")) {
+                        if (note.params) |params| {
+                            const will_retry = if (params.get("willRetry")) |wr| (wr == .bool and wr.bool) else false;
+                            if (!will_retry) {
+                                if (extractJsonErrorAlloc(st.a, params)) |emsg| {
+                                    if (st.sink.outcome.error_message.len > 0) st.a.free(st.sink.outcome.error_message);
+                                    st.sink.outcome.error_message = emsg;
                                 }
                             }
                         }
                     }
 
                     const turn_sink: core.TurnSink = .{ .ctx = st.sink, .emit_fn = LiveSink.onEvent };
-                    st.codex_rt.handleNotificationLine(trimmed, turn_sink, &st.usage) catch {};
+                    st.codex_rt.handleNotification(note, turn_sink, &st.usage) catch {};
                     if (st.sink.outcome.completed or st.sink.outcome.failed) st.phase = .done;
                     return;
                 }
@@ -2052,20 +2041,8 @@ fn runCodexLive(
                     st.phase = .done;
                     return;
                 }
-                if (obj.get("result")) |rv| {
-                    if (rv == .object) {
-                        if (rv.object.get("turn")) |tv| {
-                            if (tv == .object) {
-                                if (tv.object.get("id")) |tid_v| {
-                                    if (tid_v == .string and tid_v.string.len > 0) {
-                                        st.usage.started(tid_v.string);
-                                        st.daemon.updateCodexTurnId(st.spec.run_id, tid_v.string);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                const turn_id = st.usage.startResponse(obj);
+                if (turn_id.len > 0) st.daemon.updateCodexTurnId(st.spec.run_id, turn_id);
             }
         }
     };
@@ -6193,6 +6170,10 @@ test "runCodexLive enables ask flags, replies nested answers, handles non-blocki
         \\    *'"id":71'*)
         \\      printf '%s\n' "$line" > '{s}'
         \\      echo '{{"jsonrpc":"2.0","id":72,"method":"item/tool/requestUserInput","params":{{"itemId":"nb-resolved","isBlocking":false,"questions":[{{"id":"q2","question":"Temp?"}}]}}}}'
+        \\      echo '{{"method":"turn/started","params":{{"threadId":"child","turn":{{"id":"child-turn"}}}}}}'
+        \\      echo '{{"method":"error","params":{{"threadId":"child","turnId":"child-turn","error":{{"message":"child failed"}},"willRetry":false}}}}'
+        \\      echo '{{"method":"turn/completed","params":{{"threadId":"child","turn":{{"id":"child-turn","status":"completed"}}}}}}'
+        \\      echo '{{"method":"turn/completed","params":{{"threadId":"ct-ask-1","turn":{{"id":"stale","status":"completed"}}}}}}'
         \\      echo '{{"method":"serverRequest/resolved","params":{{"requestId":72}}}}'
         \\      echo '{{"jsonrpc":"2.0","id":73,"method":"item/tool/requestUserInput","params":{{"itemId":"nb-persist","isBlocking":false,"questions":[{{"id":"q3","question":"Keep cache?","options":[{{"label":"Yes"}},{{"label":"No"}}]}}]}}}}'
         \\      echo '{{"method":"item/completed","params":{{"item":{{"id":"msg-1","type":"agentMessage","text":"Done!"}}}}}}'
@@ -6297,6 +6278,8 @@ test "runCodexLive enables ask flags, replies nested answers, handles non-blocki
 
     try runCodexLive(a, d, &spec, mock_exe, &sink, &guard);
     try std.testing.expect(ans.answered.load(.acquire));
+    try std.testing.expect(sink.outcome.completed and !sink.outcome.failed);
+    try std.testing.expectEqualStrings("", sink.outcome.error_message);
 
     // 1. Codex was launched with both interactive ask and async ask feature flags.
     const args_txt = try tmp.dir.readFileAlloc(io, "codex-ask-args.txt", a, .limited(1 << 16));
@@ -6315,6 +6298,7 @@ test "runCodexLive enables ask flags, replies nested answers, handles non-blocki
     try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "\"Kind\":\"event\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "\"Title\":\"async_user_input\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "nb-persist") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "nb-resolved") == null);
     try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "Keep cache?") != null);
 
     // 4. All approvals (blocking, serverRequest/resolved, and non-blocking on turn/completed) were settled.
