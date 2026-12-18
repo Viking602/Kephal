@@ -367,6 +367,7 @@ const Host = struct {
             }
             const serial = d.c.serial;
             const had_overlay = d.overlay();
+            const was_cli = d.work.surface.usesSessions();
             h.needs_unfocused_paint = false;
             h.last_insets_left = h.window.titlebarInsets().left;
             const mode = h.frame() catch |err| {
@@ -400,11 +401,10 @@ const Host = struct {
                 loop.was_idle = false;
                 loop.idle_trimmed = false;
             }
-            if (!had_overlay and d.overlay() and d.c.requested) {
-                // An action emitted during this frame (e.g. clicking the Settings button)
-                // just opened a modal/overlay. Present its first frame immediately instead
-                // of sleeping a full vsync period before starting the modal transition.
+            // Actions run after paint. Start the new surface or overlay before sleeping again.
+            if (d.c.requested and (was_cli != d.work.surface.usesSessions() or (!had_overlay and d.overlay()))) {
                 h.immediate_followup = true;
+                loop.allow_followup = true;
             }
             // Keep GPU work on demand so event handling can resume after the
             // first present. The exit path saves all pipelines used this session.

@@ -1185,6 +1185,7 @@ pub const Desktop = struct {
     /// renders with near-zero CPU stall.
     pub fn warmupSettingsUi(d: *Desktop) void {
         d.startOsFontsPrefetch();
+        wb.cli_stage.warmLaunchpad(d.c);
         const scale = if (d.dpi_scale > 0) d.dpi_scale else 2.0;
         const lang = d.modal.language();
         for (std.enums.values(settings.SettingsTab)) |tab| {
@@ -1847,6 +1848,47 @@ pub const Desktop = struct {
 };
 
 pub const loadOlderHistory = Desktop.loadOlderHistory;
+
+test "first terminal transition animates without compiling another Metal pipeline and settles" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const renderer = draw.gpu.Renderer.open(null, 2000, 1420, 2) catch |err| switch (err) {
+        error.NoMetalDevice => return error.SkipZigTest,
+        else => return err,
+    };
+    defer renderer.close();
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, renderer);
+    defer d.deinit();
+    d.bind(null);
+    d.system_reduce_motion = false;
+    _ = try d.frame(2000, 1420, 2, 0, false);
+    // An on-screen window uses the copy pipeline on its first present.
+    _ = try renderer.shaders.get(.{ .program = .blit });
+    d.warmupSettingsUi();
+    try t.expect(renderer.blur_warmup.thread != null);
+    for (0..5000) |_| {
+        if (renderer.blur_warmup.ready.load(.acquire)) break;
+        try t.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.WarmupTimeout;
+    _ = try d.frame(2000, 1420, 2, 1, false);
+    try t.expect(renderer.shaders.scroll_down_horiz_pipeline != null and renderer.shaders.scroll_blur_v_pipeline != null);
+    const pipelines = renderer.shaders.pipelines.count();
+    try d.setSurface(.cli);
+    // A delayed first paint must not consume the whole 200 ms transition.
+    for ([_]f64{ 1.350, 1.414, 1.494, 1.574, 1.67, 1.9 }, 0..) |now, i| {
+        _ = try d.frame(2000, 1420, 2, now, false);
+        try t.expectEqual(pipelines, renderer.shaders.pipelines.count());
+        const stage = (try d.c.memory(wb.id("stage.trans"))).tween.?;
+        if (i == 0) {
+            try t.expect(stage.value == 0 and d.c.animationRate() > 0);
+        } else if (now < 1.55) {
+            try t.expect(stage.value > 0 and stage.value < 1 and d.c.animationRate() > 0);
+        } else {
+            try t.expectEqual(1, stage.value);
+        }
+    }
+    try t.expectEqual(0, d.c.animationRate());
+}
 
 /// The project of a DAG run started from the GUI. The sidebar scope wins over the
 /// active project, so the run starts in the project that the user sees.

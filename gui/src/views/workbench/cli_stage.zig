@@ -155,6 +155,18 @@ pub fn tabRow(c: *b.C, i: usize, r: b.R) !void {
 }
 
 const launch_order = [_][]const u8{ "claude", "codex", "agy", "pi", "dim", "shell" };
+const launch_tile_size = 28;
+
+pub fn warmLaunchpad(c: *b.C) void {
+    // These tiles use a different atlas size from the model picker.
+    for (launch_order) |kind| {
+        if (!b.same(kind, "shell")) c.icons.warmAgentTileBrand(kind, launch_tile_size, c.scale, c.palette.dark);
+    }
+    // The launch button measures the return symbol in medium and draws it in semibold.
+    for ([_]w.FontWeight{ .medium, .semibold }) |weight| {
+        _ = c.text.glyph('↵', .{ .px = 12.5 * c.scale, .weight = weight }) catch {};
+    }
+}
 
 fn shortName(s: *const b.WorkbenchState, kind: []const u8) []const u8 {
     if (b.same(kind, "codex")) return "Codex";
@@ -342,7 +354,7 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
         const selected = b.same(kind, s.cli_agent);
         const rim = if (hit.hovered or selected) b.ui.theme.withAlpha(c.palette.accent, if (hit.hovered) 0.55 else 0.32) else c.palette.border_subtle;
         try c.border(card, 11, if (selected or hit.hovered) c.palette.surface_raised else c.palette.surface, rim, 1);
-        try mark(c, kind, rect(card.x + 14, card.y + 13, 28, 28), true);
+        try mark(c, kind, rect(card.x + 14, card.y + 13, launch_tile_size, launch_tile_size), true);
         const hint = if (selected) s.tr("Target", "当前目标") else commandHint(s, kind);
         const hw_hint = @min(cw * 0.30, 12 + try b.textWidth(c, hint, 10, .medium));
         try c.labelWeight(rect(card.x + 51, card.y + 13, @max(0, cw - hw_hint - 74), 28), displayName(s, kind), 13, .medium, c.palette.text, false);

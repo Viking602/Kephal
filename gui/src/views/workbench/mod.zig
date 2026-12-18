@@ -855,6 +855,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
 
     // Track (mode, surface sessions) transitions for 200ms .softEase directional 14px slide.
     const stage_tid = id("stage.trans");
+    var stage_started = false;
     if (!s.stage_inited) {
         s.stage_inited = true;
         s.prev_stage_mode = s.mode;
@@ -872,10 +873,12 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             tm.tween = core.motion.Tween.init(1, 1, 0, .softEase);
         } else {
             tm.tween = core.motion.Tween.init(0, 1, 0.200, .softEase);
+            stage_started = true;
             c.animate();
         }
     }
-    const stage_p = try c.tween(stage_tid, 1.0, 0.200, .softEase);
+    // The first frame's dt belongs to the previous surface.
+    const stage_p: f32 = if (stage_started) 0 else try c.tween(stage_tid, 1.0, 0.200, .softEase);
 
     const stage_visible = stage.w >= 4 and stage.h >= 4;
     if (stage_visible) try ui.glass.paintIslandGlass(c, stage, 14, .stage);
