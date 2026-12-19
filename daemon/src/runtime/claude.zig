@@ -74,7 +74,16 @@ pub const ClaudeAdapter = struct {
         self.last_context_tokens = 0;
         self.context_window = 0;
         self.turn_usage = .{};
-        self.cur_msg_usage = .{};
+        self.resetOpenBlocks();
+    }
+
+    /// Flush per-message stream/tool state when an in-flight turn is superseded by a
+    /// mid-turn steer, preserving cumulative turn usage and discovered context window.
+    pub fn resetOpenBlocks(self: *ClaudeAdapter) void {
+        if (self.cur_msg_usage.hasData()) {
+            self.turn_usage.add(self.cur_msg_usage);
+            self.cur_msg_usage = .{};
+        }
         if (self.cur_msg_id.len > 0) {
             self.allocator.free(self.cur_msg_id);
             self.cur_msg_id = &.{};

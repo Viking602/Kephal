@@ -461,9 +461,10 @@ pub fn resumePromptAlloc(a: Allocator, daemon: *Daemon, spec: *const executor.Li
         summary = try a.dupe(u8, str(p.value.object, "HandoffSummary"));
         title = try a.dupe(u8, str(p.value.object, "Title"));
     }
-    const history = try executor.buildSessionHandoffPromptAlloc(a, daemon, spec, spec.prompt);
+    const already_has_handoff = std.mem.indexOf(u8, spec.prompt, "<session_handoff") != null;
+    const history = if (already_has_handoff) null else try executor.buildSessionHandoffPromptAlloc(a, daemon, spec, spec.prompt);
     defer if (history) |h| a.free(h);
-    if (summary.len == 0 and history == null) return null;
+    if (summary.len == 0 and history == null and !already_has_handoff) return null;
     return try composeResumePromptAlloc(a, rt, title, spec.cwd, summary, history orelse spec.prompt);
 }
 

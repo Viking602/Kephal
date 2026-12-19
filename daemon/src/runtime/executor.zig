@@ -2422,8 +2422,9 @@ pub fn contextPlan(runtime: []const u8, provider_id: []const u8, branch: bool) C
     return if (branch) .prompt_handoff else .fresh;
 }
 
-/// Expand explicit references on new and resumed sessions alike. A fresh
-/// branch also carries its own copied history into its new provider session.
+/// Expand explicit references on new and resumed sessions alike. Any fresh
+/// non-AGY turn on a thread with existing history (branch OR cross-agent switch)
+/// carries structured `<session_handoff>` context into its new provider session.
 pub fn buildTurnPromptAlloc(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec) !?[]u8 {
     const linked = blk: {
         if (std.mem.indexOf(u8, spec.prompt[spec.user_offset..], "【") == null) break :blk null;
@@ -2433,7 +2434,8 @@ pub fn buildTurnPromptAlloc(a: Allocator, daemon: *Daemon, spec: *const LiveTurn
         break :blk try @import("session_context.zig").expandLocked(a, &daemon.store, spec.thread_id, spec.prompt, spec.user_offset);
     };
     errdefer if (linked) |prompt| a.free(prompt);
-    if (contextPlan(spec.runtime, spec.provider_id, spec.branch) == .prompt_handoff) {
+    const plan = contextPlan(spec.runtime, spec.provider_id, spec.branch);
+    if (plan == .prompt_handoff or plan == .fresh) {
         if (try buildSessionHandoffPromptAlloc(a, daemon, spec, linked orelse spec.prompt)) |handoff| {
             if (linked) |prompt| a.free(prompt);
             return handoff;
@@ -2442,10 +2444,76 @@ pub fn buildTurnPromptAlloc(a: Allocator, daemon: *Daemon, spec: *const LiveTurn
     return linked;
 }
 
+const HandoffBudget = struct {
+    max_budget_bytes: usize = 96_000,
+    recent_count: usize = 16,
+    recent_max_bytes: usize = 8_000,
+    earlier_max_bytes: usize = 600,
+    max_tools_per_block: usize = 12,
+    max_tool_note_bytes: usize = 260,
+    max_tool_notes_per_block: usize = 6,
+
+    fn fromSettingsJson(a: Allocator, settings_json: []const u8) HandoffBudget {
+        var cfg: HandoffBudget = .{};
+        const parsed = std.json.parseFromSlice(std.json.Value, a, std.mem.trim(u8, settings_json, " \t\r\n"), .{}) catch return cfg;
+        defer parsed.deinit();
+        if (parsed.value != .object) return cfg;
+        const root = if (parsed.value.object.get("settings")) |s| (if (s == .object) s.object else parsed.value.object) else parsed.value.object;
+        const st = if (root.get("storage")) |v| (if (v == .object) v.object else return cfg) else return cfg;
+        if (st.get("handoff_budget_kb")) |v| {
+            const kb: i64 = switch (v) {
+                .integer => |i| i,
+                .float => |f| if (f > 0 and f < 1e6) @intFromFloat(f) else 0,
+                else => 0,
+            };
+            if (kb > 0) {
+                const clamped: usize = @intCast(std.math.clamp(kb, 16, 512));
+                cfg.max_budget_bytes = clamped * 1024;
+            }
+        }
+        if (st.get("handoff_recent_messages")) |v| {
+            const n: i64 = switch (v) {
+                .integer => |i| i,
+                .float => |f| if (f > 0 and f < 1e4) @intFromFloat(f) else 0,
+                else => 0,
+            };
+            if (n > 0) {
+                cfg.recent_count = @intCast(std.math.clamp(n, 4, 64));
+            }
+        }
+        return cfg;
+    }
+};
+
+fn compactSingleLineAlloc(a: Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
+    var lb: std.ArrayList(u8) = .empty;
+    errdefer lb.deinit(a);
+    var prev_space = true;
+    var written: usize = 0;
+    for (raw) |ch| {
+        if (written >= max_bytes) break;
+        if (ch == '\n' or ch == '\r' or ch == '\t' or ch == ' ') {
+            if (!prev_space) {
+                try lb.append(a, ' ');
+                written += 1;
+                prev_space = true;
+            }
+        } else {
+            try lb.append(a, ch);
+            written += 1;
+            prev_space = false;
+        }
+    }
+    while (lb.items.len > 0 and (lb.items[lb.items.len - 1] & 0xC0) == 0x80) lb.items.len -= 1;
+    if (lb.items.len > 0 and (lb.items[lb.items.len - 1] & 0xC0) == 0xC0) lb.items.len -= 1;
+    while (lb.items.len > 0 and lb.items[lb.items.len - 1] == ' ') lb.items.len -= 1;
+    return lb.toOwnedSlice(a);
+}
+
 /// Build a structured, budget-bounded `<session_handoff>` prompt from Kephal's persisted
 /// SQLite timeline (`timeline` + warm `timeline_chunks` + cold `.karc` archives) whenever a
 /// runtime must continue an existing conversation on a fresh session (for example after
-/// switching AGY accounts, missing native `.db` cache, or switching runtimes).
+/// switching AGY accounts, missing native `.db` cache, branching, or switching runtimes).
 /// Returns `null` when there are no prior conversation entries (fresh Turn 1).
 pub fn buildSessionHandoffPromptAlloc(
     a: Allocator,
@@ -2463,37 +2531,92 @@ pub fn buildSessionHandoffPromptAlloc(
     defer a.free(timeline_json);
     if (timeline_json.len <= 2) return null;
 
+    const settings_snap = daemon.snapshotSettingsJsonAlloc() catch null;
+    defer if (settings_snap) |s| daemon.allocator.free(s);
+    const budget = if (settings_snap) |s| HandoffBudget.fromSettingsJson(a, s) else HandoffBudget{};
+
     const HandoffEntry = struct {
         ID: []const u8 = "",
         RunID: []const u8 = "",
+        Runtime: []const u8 = "",
         Kind: []const u8 = "",
         Title: []const u8 = "",
         Text: []const u8 = "",
+        OutputTail: []const u8 = "",
+        OutputHead: []const u8 = "",
         Status: []const u8 = "",
     };
     const parsed = std.json.parseFromSlice([]const HandoffEntry, a, timeline_json, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
 
+    const ToolNote = struct {
+        title: []const u8,
+        excerpt: []u8,
+    };
     const Item = struct {
         role: []const u8,
         text: []const u8,
         tools: std.ArrayList([]const u8) = .empty,
+        tool_notes: std.ArrayList(ToolNote) = .empty,
         note: []const u8 = "",
     };
     var items: std.ArrayList(Item) = .empty;
     defer {
-        for (items.items) |*it| it.tools.deinit(a);
+        for (items.items) |*it| {
+            it.tools.deinit(a);
+            for (it.tool_notes.items) |tn| a.free(tn.excerpt);
+            it.tool_notes.deinit(a);
+        }
         items.deinit(a);
     }
     var pending_tools: std.ArrayList([]const u8) = .empty;
     defer pending_tools.deinit(a);
+    var pending_tool_notes: std.ArrayList(ToolNote) = .empty;
+    defer {
+        for (pending_tool_notes.items) |tn| a.free(tn.excerpt);
+        pending_tool_notes.deinit(a);
+    }
+    var touched_files: std.ArrayList([]u8) = .empty;
+    defer {
+        for (touched_files.items) |f| a.free(f);
+        touched_files.deinit(a);
+    }
+    var seen_files: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_files.deinit(a);
+    var latest_plan: []const u8 = "";
+    var last_source_rt: []const u8 = "";
 
     for (parsed.value) |e| {
         if (spec.run_id.len > 0 and std.mem.eql(u8, e.RunID, spec.run_id)) continue;
+        const e_rt = std.mem.trim(u8, e.Runtime, " \t\r\n");
+        if (e_rt.len > 0) last_source_rt = e_rt;
+
+        if (std.mem.eql(u8, e.Kind, "changes")) {
+            const ChangesPayload = struct { files: ?[]const struct { path: []const u8 = "" } = null };
+            if (std.json.parseFromSlice(ChangesPayload, a, e.Text, .{ .ignore_unknown_fields = true })) |cp| {
+                defer cp.deinit();
+                for (cp.value.files orelse &.{}) |f| {
+                    const fp = std.mem.trim(u8, f.path, " \t\r\n");
+                    if (fp.len == 0 or seen_files.contains(fp)) continue;
+                    const dup = try a.dupe(u8, fp);
+                    errdefer a.free(dup);
+                    try seen_files.put(a, dup, {});
+                    try touched_files.append(a, dup);
+                }
+            } else |_| {}
+            continue;
+        }
+        if (std.mem.eql(u8, e.Kind, "plan")) {
+            const ptxt = std.mem.trim(u8, e.Text, " \t\r\n");
+            if (ptxt.len > 0) latest_plan = ptxt;
+            continue;
+        }
         if (std.mem.eql(u8, e.Kind, "input") or std.mem.eql(u8, e.Kind, "user")) {
             const txt = std.mem.trim(u8, e.Text, " \t\r\n");
             if (txt.len == 0) continue;
             pending_tools.clearRetainingCapacity();
+            for (pending_tool_notes.items) |tn| a.free(tn.excerpt);
+            pending_tool_notes.clearRetainingCapacity();
             try items.append(a, .{ .role = "User", .text = txt });
         } else if (std.mem.eql(u8, e.Kind, "steer")) {
             if (std.mem.eql(u8, e.Status, "declined") or std.mem.eql(u8, e.Status, "not_delivered")) continue;
@@ -2503,7 +2626,23 @@ pub fn buildSessionHandoffPromptAlloc(
         } else if (std.mem.eql(u8, e.Kind, "tool")) {
             const title = std.mem.trim(u8, e.Title, " \t\r\n");
             if (title.len > 0) {
-                try pending_tools.append(a, truncateUtf8(title, 96));
+                const short_title = truncateUtf8(title, 96);
+                try pending_tools.append(a, short_title);
+                const detail_raw = if (std.mem.trim(u8, e.OutputTail, " \t\r\n").len > 0)
+                    e.OutputTail
+                else if (std.mem.trim(u8, e.OutputHead, " \t\r\n").len > 0)
+                    e.OutputHead
+                else
+                    e.Text;
+                const detail_trim = std.mem.trim(u8, detail_raw, " \t\r\n");
+                if (detail_trim.len > 0 and !std.mem.eql(u8, detail_trim, "{}") and pending_tool_notes.items.len < budget.max_tool_notes_per_block) {
+                    const excerpt = try compactSingleLineAlloc(a, detail_trim, budget.max_tool_note_bytes);
+                    if (excerpt.len > 0) {
+                        try pending_tool_notes.append(a, .{ .title = short_title, .excerpt = excerpt });
+                    } else {
+                        a.free(excerpt);
+                    }
+                }
             }
         } else if (std.mem.eql(u8, e.Kind, "assistant")) {
             const txt = std.mem.trim(u8, e.Text, " \t\r\n");
@@ -2515,6 +2654,10 @@ pub fn buildSessionHandoffPromptAlloc(
             if (pending_tools.items.len > 0) {
                 try item.tools.appendSlice(a, pending_tools.items);
                 pending_tools.clearRetainingCapacity();
+            }
+            if (pending_tool_notes.items.len > 0) {
+                try item.tool_notes.appendSlice(a, pending_tool_notes.items);
+                pending_tool_notes.clearRetainingCapacity();
             }
             try items.append(a, item);
         } else if (std.mem.eql(u8, e.Kind, "task")) {
@@ -2528,12 +2671,15 @@ pub fn buildSessionHandoffPromptAlloc(
                 if (pending_tools.items.len > 0) {
                     if (items.items.len > 0 and std.mem.eql(u8, items.items[items.items.len - 1].role, "Assistant")) {
                         try items.items[items.items.len - 1].tools.appendSlice(a, pending_tools.items);
+                        try items.items[items.items.len - 1].tool_notes.appendSlice(a, pending_tool_notes.items);
                     } else {
                         var item: Item = .{ .role = "Assistant", .text = "(performed tool actions before stopping)" };
                         try item.tools.appendSlice(a, pending_tools.items);
+                        try item.tool_notes.appendSlice(a, pending_tool_notes.items);
                         try items.append(a, item);
                     }
                     pending_tools.clearRetainingCapacity();
+                    pending_tool_notes.clearRetainingCapacity();
                 }
                 if (items.items.len > 0) {
                     items.items[items.items.len - 1].note = e.Status;
@@ -2543,72 +2689,133 @@ pub fn buildSessionHandoffPromptAlloc(
     }
     if (pending_tools.items.len > 0 and items.items.len > 0) {
         try items.items[items.items.len - 1].tools.appendSlice(a, pending_tools.items);
+        try items.items[items.items.len - 1].tool_notes.appendSlice(a, pending_tool_notes.items);
+        pending_tool_notes.clearRetainingCapacity();
     }
     if (items.items.len == 0) return null;
 
-    const recent_count: usize = 8;
-    const recent_max_bytes: usize = 2400;
-    const earlier_max_bytes: usize = 340;
-    const max_budget_bytes: usize = 24_000;
-    const max_tools_per_block: usize = 6;
-
-    const split: usize = if (items.items.len > recent_count) items.items.len - recent_count else 0;
+    const split: usize = if (items.items.len > budget.recent_count) items.items.len - budget.recent_count else 0;
     const earlier = items.items[0..split];
     const recent = items.items[split..];
 
     const target_name = runtimeDisplayName(spec.runtime);
+    const source_name = if (last_source_rt.len > 0) runtimeDisplayName(last_source_rt) else target_name;
+    const cross_agent = last_source_rt.len > 0 and !std.ascii.eqlIgnoreCase(last_source_rt, spec.runtime);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
 
     try out.appendSlice(a, "<session_handoff source_agent=\"");
-    try out.appendSlice(a, target_name);
+    try out.appendSlice(a, source_name);
     try out.appendSlice(a, "\" target_agent=\"");
     try out.appendSlice(a, target_name);
     try out.appendSlice(a, "\">\n");
-    try out.appendSlice(a, "You are seamlessly continuing an existing ");
-    try out.appendSlice(a, target_name);
-    try out.appendSlice(a, " coding session in the same workspace whose previous native session could not be resumed (for example, after switching accounts or when local session state changed). Treat the prior conversation history below as your own session context: do NOT ask the user to repeat it and do NOT restart from scratch; directly continue the work.\n");
+    if (cross_agent) {
+        try out.print(
+            a,
+            "You are seamlessly continuing an existing coding session handed off from {s} to {s} in the same workspace. Because each agent keeps its own native session format, the recent full conversation history, touched files, and key tool outputs are included below. Treat this as your own direct session context: do NOT ask the user to repeat it and do NOT restart from scratch; directly continue the work.\n",
+            .{ source_name, target_name },
+        );
+    } else {
+        try out.appendSlice(a, "You are seamlessly continuing an existing ");
+        try out.appendSlice(a, target_name);
+        try out.appendSlice(a, " coding session in the same workspace whose previous native session could not be resumed (for example, after switching accounts or when local session state changed). Treat the prior conversation history below as your own session context: do NOT ask the user to repeat it and do NOT restart from scratch; directly continue the work.\n");
+    }
     if (spec.cwd.len > 0) {
         try out.appendSlice(a, "\nWorkspace: ");
         try out.appendSlice(a, spec.cwd);
         try out.append(a, '\n');
     }
+    if (touched_files.items.len > 0) {
+        try out.appendSlice(a, "Modified files in session: ");
+        const max_files = @min(touched_files.items.len, 32);
+        for (touched_files.items[0..max_files], 0..) |fp, fi| {
+            if (fi > 0) try out.appendSlice(a, ", ");
+            try out.appendSlice(a, fp);
+        }
+        if (touched_files.items.len > max_files) {
+            try out.print(a, " (+{d} more)", .{touched_files.items.len - max_files});
+        }
+        try out.append(a, '\n');
+    }
+    if (latest_plan.len > 0) {
+        const plan_line = try compactSingleLineAlloc(a, latest_plan, 600);
+        defer a.free(plan_line);
+        if (plan_line.len > 0) {
+            try out.appendSlice(a, "Latest plan: ");
+            try out.appendSlice(a, plan_line);
+            try out.append(a, '\n');
+        }
+    }
 
-    // Build recent section first so we know remaining budget for earlier summary lines.
+    // Build recent section first (newest messages preserved verbatim within budget) so
+    // we know remaining budget for earlier summary lines.
     var recent_buf: std.ArrayList(u8) = .empty;
     defer recent_buf.deinit(a);
     try recent_buf.appendSlice(a, "\nRecent conversation history:\n");
-    for (recent, 0..) |it, idx| {
-        if (idx > 0) try recent_buf.appendSlice(a, "\n\n");
-        try recent_buf.appendSlice(a, it.role);
-        try recent_buf.appendSlice(a, ":\n");
-        const clipped = truncateUtf8(it.text, recent_max_bytes);
-        try recent_buf.appendSlice(a, clipped);
-        if (clipped.len < it.text.len) try recent_buf.appendSlice(a, "...");
+    var recent_bytes_used: usize = 0;
+    const recent_budget: usize = if (budget.max_budget_bytes > 4096) budget.max_budget_bytes - 4096 else budget.max_budget_bytes;
+    var recent_chunks: std.ArrayList([]u8) = .empty;
+    defer {
+        for (recent_chunks.items) |ch| a.free(ch);
+        recent_chunks.deinit(a);
+    }
+    var ri: usize = recent.len;
+    while (ri > 0) {
+        ri -= 1;
+        const it = recent[ri];
+        var cb: std.ArrayList(u8) = .empty;
+        errdefer cb.deinit(a);
+        try cb.appendSlice(a, it.role);
+        try cb.appendSlice(a, ":\n");
+        const clipped = truncateUtf8(it.text, budget.recent_max_bytes);
+        try cb.appendSlice(a, clipped);
+        if (clipped.len < it.text.len) try cb.appendSlice(a, "...");
         if (it.tools.items.len > 0) {
-            try recent_buf.appendSlice(a, "\n[Tools: ");
-            const shown = @min(it.tools.items.len, max_tools_per_block);
+            try cb.appendSlice(a, "\n[Tools: ");
+            const shown = @min(it.tools.items.len, budget.max_tools_per_block);
             for (it.tools.items[0..shown], 0..) |tn, ti| {
-                if (ti > 0) try recent_buf.appendSlice(a, "; ");
-                try recent_buf.appendSlice(a, tn);
+                if (ti > 0) try cb.appendSlice(a, "; ");
+                try cb.appendSlice(a, tn);
             }
             if (it.tools.items.len > shown) {
                 var extra_buf: [32]u8 = undefined;
                 const extra_s = std.fmt.bufPrint(&extra_buf, "; +{d} more", .{it.tools.items.len - shown}) catch "";
-                try recent_buf.appendSlice(a, extra_s);
+                try cb.appendSlice(a, extra_s);
             }
-            try recent_buf.append(a, ']');
+            try cb.append(a, ']');
+        }
+        if (it.tool_notes.items.len > 0) {
+            try cb.appendSlice(a, "\n[Tool details:");
+            for (it.tool_notes.items) |tn| {
+                try cb.appendSlice(a, "\n  - ");
+                try cb.appendSlice(a, tn.title);
+                try cb.appendSlice(a, ": ");
+                try cb.appendSlice(a, tn.excerpt);
+            }
+            try cb.appendSlice(a, "\n]");
         }
         if (it.note.len > 0) {
-            try recent_buf.appendSlice(a, "\n[Turn status: ");
-            try recent_buf.appendSlice(a, it.note);
-            try recent_buf.append(a, ']');
+            try cb.appendSlice(a, "\n[Turn status: ");
+            try cb.appendSlice(a, it.note);
+            try cb.append(a, ']');
         }
+        if (recent_chunks.items.len > 0 and recent_bytes_used + cb.items.len + 2 > recent_budget) {
+            cb.deinit(a);
+            break;
+        }
+        recent_bytes_used += cb.items.len + 2;
+        try recent_chunks.append(a, try cb.toOwnedSlice(a));
+    }
+    var rj: usize = recent_chunks.items.len;
+    while (rj > 0) {
+        rj -= 1;
+        if (rj + 1 < recent_chunks.items.len) try recent_buf.appendSlice(a, "\n\n");
+        try recent_buf.appendSlice(a, recent_chunks.items[rj]);
     }
 
     if (earlier.len > 0) {
-        const used = out.items.len + recent_buf.items.len + 96;
-        var remaining: usize = if (max_budget_bytes > used) max_budget_bytes - used else 0;
+        const used = out.items.len + recent_buf.items.len + 128;
+        var remaining: usize = if (budget.max_budget_bytes > used) budget.max_budget_bytes - used else 0;
         var rev_lines: std.ArrayList([]u8) = .empty;
         defer {
             for (rev_lines.items) |ln| a.free(ln);
@@ -2623,30 +2830,9 @@ pub fn buildSessionHandoffPromptAlloc(
             try lb.appendSlice(a, "- ");
             try lb.appendSlice(a, it.role);
             try lb.appendSlice(a, ": ");
-            // Flatten newlines/tabs into single spaces up to earlier_max_bytes
-            var prev_space = true;
-            var written: usize = 0;
-            for (it.text) |ch| {
-                if (written >= earlier_max_bytes) break;
-                if (ch == '\n' or ch == '\r' or ch == '\t' or ch == ' ') {
-                    if (!prev_space) {
-                        try lb.append(a, ' ');
-                        written += 1;
-                        prev_space = true;
-                    }
-                } else {
-                    try lb.append(a, ch);
-                    written += 1;
-                    prev_space = false;
-                }
-            }
-            // Ensure UTF-8 validity if we stopped mid-character
-            while (lb.items.len > 0 and (lb.items[lb.items.len - 1] & 0xC0) == 0x80) {
-                lb.items.len -= 1;
-            }
-            if (lb.items.len > 0 and (lb.items[lb.items.len - 1] & 0x80) != 0 and (lb.items[lb.items.len - 1] & 0xC0) == 0xC0) {
-                lb.items.len -= 1;
-            }
+            const compact = try compactSingleLineAlloc(a, it.text, budget.earlier_max_bytes);
+            defer a.free(compact);
+            try lb.appendSlice(a, compact);
             if (it.tools.items.len > 0) {
                 var tb: [32]u8 = undefined;
                 const ts = std.fmt.bufPrint(&tb, " [{d} tool actions]", .{it.tools.items.len}) catch "";
@@ -2870,7 +3056,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
             defer st.a.free(full_prompt);
             var handoff_owned: ?[]u8 = null;
             defer if (handoff_owned) |h| st.a.free(h);
-            const final_prompt: []const u8 = if (st.use_handoff) blk: {
+            const final_prompt: []const u8 = if (st.use_handoff and std.mem.indexOf(u8, full_prompt, "<session_handoff") == null) blk: {
                 handoff_owned = buildSessionHandoffPromptAlloc(st.a, st.daemon, st.spec, full_prompt) catch null;
                 break :blk handoff_owned orelse full_prompt;
             } else full_prompt;
@@ -3529,7 +3715,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     defer a.free(with_att);
     var handoff_owned: ?[]u8 = null;
     defer if (handoff_owned) |h| a.free(h);
-    const full_prompt: []const u8 = if (!resumed and spec.provider_id.len > 0) blk: {
+    const full_prompt: []const u8 = if (!resumed and spec.provider_id.len > 0 and std.mem.indexOf(u8, with_att, "<session_handoff") == null) blk: {
         handoff_owned = buildSessionHandoffPromptAlloc(a, daemon, spec, with_att) catch null;
         break :blk handoff_owned orelse with_att;
     } else with_att;
@@ -4161,6 +4347,51 @@ fn promptRuntimeCardAlloc(
     return null;
 }
 
+/// Encode a Claude Code `--input-format stream-json` user message (plain text or
+/// base64 image blocks + text with attachment paths). Shared by initial turns and live steering.
+pub fn buildClaudeUserMessageAlloc(
+    a: Allocator,
+    io: std.Io,
+    text: []const u8,
+    attachments: []const core.OwnedAttachment,
+) ![]u8 {
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    if (attachments.len == 0) {
+        try rb.appendRaw(a, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":");
+        try rb.appendQuoted(a, text);
+        try rb.appendRaw(a, "}}");
+    } else {
+        try rb.appendRaw(a, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[");
+        var first_blk = true;
+        for (attachments) |att| {
+            const mime = core.imageMimeFor(att.mime_type, att.path, att.name);
+            if (mime.len == 0 or att.path.len == 0) continue;
+            const b64_opt = try readBase64ImageAlloc(a, io, att.path);
+            if (b64_opt) |b64| {
+                defer a.free(b64);
+                if (!first_blk) try rb.appendByte(a, ',') else first_blk = false;
+                try rb.appendRaw(a, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+                try rb.appendQuoted(a, mime);
+                try rb.appendRaw(a, ",\"data\":");
+                try rb.appendQuoted(a, b64);
+                try rb.appendRaw(a, "}}");
+            }
+        }
+        const base_text = if (std.mem.trim(u8, text, " \t\r\n").len == 0)
+            "Please inspect the attachments."
+        else
+            text;
+        const full_text = try core.appendAttachmentPathsAlloc(a, base_text, attachments);
+        defer a.free(full_text);
+        if (!first_blk) try rb.appendByte(a, ',');
+        try rb.appendRaw(a, "{\"type\":\"text\",\"text\":");
+        try rb.appendQuoted(a, full_text);
+        try rb.appendRaw(a, "}]}}");
+    }
+    return rb.buf.toOwnedSlice(a);
+}
+
 /// Drive a live Claude Code (`claude -p --input-format stream-json --output-format stream-json`) turn.
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
@@ -4294,43 +4525,21 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     var claude_rt = try reg.claude.ClaudeAdapter.init(a, exe);
     defer claude_rt.deinit();
 
+    var claude_in_flight: std.atomic.Value(i32) = .init(1);
     if (entry.child.stdin) |*in_f| {
-        var rb: shared.json_raw.RawBuilder = .{};
-        defer rb.deinit(a);
-        if (spec.attachments.len == 0) {
-            try rb.appendRaw(a, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":");
-            try rb.appendQuoted(a, spec.prompt);
-            try rb.appendRaw(a, "}}");
-        } else {
-            try rb.appendRaw(a, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[");
-            var first_blk = true;
-            for (spec.attachments) |att| {
-                const mime = core.imageMimeFor(att.mime_type, att.path, att.name);
-                if (mime.len == 0 or att.path.len == 0) continue;
-                const b64_opt = try readBase64ImageAlloc(a, io, att.path);
-                if (b64_opt) |b64| {
-                    defer a.free(b64);
-                    if (!first_blk) try rb.appendByte(a, ',') else first_blk = false;
-                    try rb.appendRaw(a, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
-                    try rb.appendQuoted(a, mime);
-                    try rb.appendRaw(a, ",\"data\":");
-                    try rb.appendQuoted(a, b64);
-                    try rb.appendRaw(a, "}}");
-                }
-            }
-            const base_text = if (std.mem.trim(u8, spec.prompt, " \t\r\n").len == 0)
-                "Please inspect the attachments."
-            else
-                spec.prompt;
-            const full_text = try core.appendAttachmentPathsAlloc(a, base_text, spec.attachments);
-            defer a.free(full_text);
-            if (!first_blk) try rb.appendByte(a, ',');
-            try rb.appendRaw(a, "{\"type\":\"text\",\"text\":");
-            try rb.appendQuoted(a, full_text);
-            try rb.appendRaw(a, "}]}}");
-        }
-        // Keep stdin open so the Claude process remains warm for subsequent turns on this thread!
-        try writeJsonLine(io, in_f, rb.bytes());
+        const msg_line = try buildClaudeUserMessageAlloc(a, io, spec.prompt, spec.attachments);
+        defer a.free(msg_line);
+        // Keep stdin open so the Claude process accepts live mid-turn steering and remains warm for subsequent turns!
+        try writeJsonLine(io, in_f, msg_line);
+        daemon.registerClaudeControl(
+            spec.run_id,
+            spec.thread_id,
+            spec.epoch,
+            io,
+            in_f,
+            &claude_in_flight,
+            &sink.pending_steer_split,
+        );
     }
 
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access");
@@ -4389,6 +4598,9 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
                                             break :blk std.fmt.allocPrint(c.a, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{s}\",\"response\":{{\"behavior\":\"deny\",\"message\":\"User declined\"}}}}}}", .{req_id}) catch return;
                                         } else (std.fmt.allocPrint(c.a, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{s}\",\"response\":{{\"behavior\":\"deny\",\"message\":\"Cancelled\"}}}}}}", .{req_id}) catch return);
                                         defer c.a.free(reply);
+                                        const g_io = std.Io.Threaded.global_single_threaded.io();
+                                        c.daemon.pid_mu.lockUncancelable(g_io);
+                                        defer c.daemon.pid_mu.unlock(g_io);
                                         writeJsonLine(c.io, c.stdin_f.?, reply) catch {};
                                         return;
                                     } else {
@@ -4404,9 +4616,26 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
                                         else
                                             (std.fmt.allocPrint(c.a, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{s}\",\"response\":{{\"behavior\":\"deny\",\"message\":\"Denied\"}}}}}}", .{req_id}) catch return);
                                         defer c.a.free(reply);
+                                        const g_io = std.Io.Threaded.global_single_threaded.io();
+                                        c.daemon.pid_mu.lockUncancelable(g_io);
+                                        defer c.daemon.pid_mu.unlock(g_io);
                                         writeJsonLine(c.io, c.stdin_f.?, reply) catch {};
                                         return;
                                     }
+                                }
+                            }
+                        } else |_| {}
+                    }
+                    if (trimmed.len > 0 and trimmed[0] == '{' and std.mem.indexOf(u8, trimmed, "\"result\"") != null) {
+                        if (std.json.parseFromSlice(std.json.Value, c.a, trimmed, .{})) |parsed| {
+                            defer parsed.deinit();
+                            if (parsed.value == .object and std.mem.eql(u8, jsonObjStr(parsed.value.object, "type"), "result")) {
+                                if (c.daemon.consumeClaudeResult(c.spec.run_id)) {
+                                    // Superseded turn finished after a mid-turn steer interrupted it;
+                                    // keep reading the live stdout stream for the steered follow-up turn.
+                                    c.rt.resetOpenBlocks();
+                                    LiveSink.onEvent(c.sink, .{ .kind = .stream_pause });
+                                    return;
                                 }
                             }
                         } else |_| {}
@@ -5350,6 +5579,69 @@ test "buildSessionHandoffPromptAlloc formats prior conversation history and excl
     try std.testing.expect(std.mem.indexOf(u8, handoff, "[Tools: read auth.zig]") != null);
     try std.testing.expect(std.mem.indexOf(u8, handoff, "Individual quota reached") == null);
     try std.testing.expect(std.mem.indexOf(u8, handoff, "<latest_user_message>\ncontinue from previous turn\n</latest_user_message>") != null);
+}
+
+test "buildTurnPromptAlloc triggers cross-agent handoff with source_agent, modified files, tool details, and generous budget" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/handoff-cross\",\"Name\":\"Cross\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+
+    const tc = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Cross Agent\",\"Runtime\":\"codex\"}}", .{parsed_p.value.ID});
+    defer a.free(tc);
+    const t = try d.dispatchRpc("thread.create", "", tc, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+
+    // Long recent assistant message (> 3500 bytes, previously truncated at 2400)
+    const long_body = try a.alloc(u8, 3600);
+    defer a.free(long_body);
+    @memset(long_body, 'X');
+    const tail_marker = "END_MARKER_42";
+    @memcpy(long_body[long_body.len - tail_marker.len ..], tail_marker);
+    const e3_json = try std.fmt.allocPrint(
+        a,
+        "{{\"ID\":\"e3\",\"RunID\":\"run-1\",\"Runtime\":\"codex\",\"Seq\":3,\"Kind\":\"assistant\",\"Text\":\"{s}\"}}",
+        .{long_body},
+    );
+    defer a.free(e3_json);
+
+    try d.store.upsertTimelineEntry("e1", parsed_t.value.ID, "run-1", 1, "{\"ID\":\"e1\",\"RunID\":\"run-1\",\"Runtime\":\"codex\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"Investigate auth bug\"}");
+    try d.store.upsertTimelineEntry("e2", parsed_t.value.ID, "run-1", 2, "{\"ID\":\"e2\",\"RunID\":\"run-1\",\"Runtime\":\"codex\",\"Seq\":2,\"Kind\":\"tool\",\"Title\":\"read auth.zig\",\"OutputTail\":\"token expired at line 88\"}");
+    try d.store.upsertTimelineEntry("e3", parsed_t.value.ID, "run-1", 3, e3_json);
+    try d.store.upsertTimelineEntry("e4", parsed_t.value.ID, "run-1", 4, "{\"ID\":\"e4\",\"RunID\":\"run-1\",\"Runtime\":\"codex\",\"Seq\":4,\"Kind\":\"changes\",\"Text\":\"{\\\"files\\\":[{\\\"path\\\":\\\"src/auth.zig\\\"}]}\"}");
+
+    // Switching to Claude Code on the same thread (provider_id empty, branch = false):
+    // buildTurnPromptAlloc MUST inject rich cross-agent handoff rather than starting blank!
+    const spec: LiveTurnSpec = .{
+        .run_id = @constCast("run-2"),
+        .thread_id = @constCast(parsed_t.value.ID),
+        .writer_id = @constCast("w1"),
+        .epoch = 2,
+        .runtime = @constCast("claude"),
+        .model = @constCast("claude-sonnet-4-6"),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .branch = false,
+        .cwd = @constCast("/tmp/handoff-cross"),
+        .prompt = @constCast("Now write the fix"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    const out = (try buildTurnPromptAlloc(a, d, &spec)) orelse return error.MissingCrossAgentHandoff;
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<session_handoff source_agent=\"Codex\" target_agent=\"Claude Code\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Modified files in session: src/auth.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "token expired at line 88") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, tail_marker) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Now write the fix") != null);
 }
 
 test "runAgyLive recovers historical messages via session/load replay suppression and account-switch handoff fallback" {
