@@ -836,6 +836,7 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     }
     d.catalog.pr_detail = null;
     d.catalog.check_logs = &.{};
+    d.files_refresh_ticket = 0;
     d.pane.files.resetTree();
     d.pane.files.changes = &.{};
     d.work.mention_files = &.{};
@@ -2280,7 +2281,10 @@ fn consume(d: *D, node: *const Item) !void {
             }
             d.pending_history_target_seq = 0;
         }
-        if (same(method, "files")) d.pane.files.files_refreshing = false;
+        if (same(method, "files") and d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket) {
+            d.files_refresh_ticket = 0;
+            d.pane.files.files_refreshing = false;
+        }
         if (same(method, "changes")) d.pane.files.refreshing = false;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
@@ -2369,7 +2373,10 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "computer.list_tools") or same(method, "computer.displays") or same(method, "thread.markers")) return;
-        if (same(method, "files")) d.pane.files.files_refreshing = false;
+        if (same(method, "files") and d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket) {
+            d.files_refresh_ticket = 0;
+            d.pane.files.files_refreshing = false;
+        }
         if (same(method, "changes")) d.pane.files.refreshing = false;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
@@ -2840,6 +2847,10 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .quota;
         }
         if (same(method, "files")) {
+            if (d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket) {
+                d.files_refresh_ticket = 0;
+                d.pane.files.files_refreshing = false;
+            }
             if (node.ticket < d.scope_start) return;
             const FilesReq = struct { Path: Str = "" };
             const req: FilesReq = parse(FilesReq, a, node.params_json) catch .{};
@@ -2849,7 +2860,6 @@ fn consume(d: *D, node: *const Item) !void {
             for (nodes) |file| if (!file.Directory and file.Path.len > 0) try paths.append(a, file.Path);
             d.pane.files.nodes = nodes;
             d.pane.files.pruneDirStates(nodes);
-            if (req.Path.len == 0) d.pane.files.files_refreshing = false;
             d.work.mention_files = paths.items;
             break :out .files;
         }
@@ -3630,9 +3640,8 @@ pub fn refreshFilesTree(d: *D) !void {
     }
     if (evicted.len > 0) try stripDirsFromTree(d, evicted);
 
+    d.files_refresh_ticket = try d.submit("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
     d.pane.files.files_refreshing = true;
-    errdefer d.pane.files.files_refreshing = false;
-    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
 
     const expanded = try d.pane.files.collectExpandedDirs(d.a);
     defer {

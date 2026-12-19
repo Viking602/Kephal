@@ -900,6 +900,11 @@ pub fn writeJsonLine(io: std.Io, file: *std.Io.File, line: []const u8) !void {
     try w.interface.writeAll("\n");
 }
 
+pub fn writeRaw(io: std.Io, file: *std.Io.File, data: []const u8) !void {
+    var w = file.writerStreaming(io, &.{});
+    try w.interface.writeAll(data);
+}
+
 pub fn jsonIdEquals(val: std.json.Value, want: i64) bool {
     return switch (val) {
         .integer => |i| i == want,

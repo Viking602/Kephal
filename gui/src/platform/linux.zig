@@ -1540,6 +1540,7 @@ pub const Window = struct {
     has_focus: bool = false,
     tray: ?*linux_tray.Tray = null,
     pending_tray_show: std.atomic.Value(bool) = .init(false),
+    pending_tray_host_lost: std.atomic.Value(bool) = .init(false),
     pending_tray_quit: std.atomic.Value(bool) = .init(false),
 
     context: *anyopaque = undefined,
@@ -1970,8 +1971,9 @@ pub const Window = struct {
 
     fn onTrayHostLost(ctx: ?*anyopaque) void {
         const self: *Window = @ptrCast(@alignCast(ctx orelse return));
-        // Never leave the window stranded hidden if the StatusNotifier host disappears.
-        self.pending_tray_show.store(true, .release);
+        // Only restore on host loss if the window is actually hidden to tray;
+        // never raise or steal focus for an already visible/background window.
+        self.pending_tray_host_lost.store(true, .release);
         self.postWake();
     }
 
@@ -2206,6 +2208,9 @@ pub const Window = struct {
         }
         if (self.pending_tray_show.swap(false, .acq_rel)) {
             self.restoreFromTray();
+        }
+        if (self.pending_tray_host_lost.swap(false, .acq_rel)) {
+            if (self.hidden_to_tray) self.restoreFromTray();
         }
         if (self.takePendingBringToFront()) {
             self.bringToFront();

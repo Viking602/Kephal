@@ -148,6 +148,7 @@ pub const Desktop = struct {
     preview_ticket: u64 = 0,
     // Incremented when changing workspace context, used to reject old replies.
     scope_start: u64 = 0,
+    files_refresh_ticket: u64 = 0,
     citation: ?struct { ticket: u64, first: usize, last: usize } = null,
     history_at_top: bool = false,
     pending_history_target_seq: i64 = 0,
@@ -981,6 +982,8 @@ pub const Desktop = struct {
         d.history_at_top = false;
         d.pending_history_target_seq = 0;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
+        d.files_refresh_ticket = 0;
+        d.pane.files.files_refreshing = false;
         d.changed();
         try data.scopeChanged(d, same_workspace);
     }

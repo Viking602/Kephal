@@ -811,21 +811,19 @@ pub const Daemon = struct {
             .claude => {
                 const rpc_id = ctrl.next_rpc_id;
                 ctrl.next_rpc_id += 1;
-                var int_buf: [160]u8 = undefined;
-                const int_line = std.fmt.bufPrint(
-                    &int_buf,
-                    "{{\"type\":\"control_request\",\"request_id\":\"steer-int-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}",
-                    .{rpc_id},
-                ) catch return false;
                 const user_line = executor.buildClaudeUserMessageAlloc(self.allocator, ctrl.io, text, attachments) catch return false;
                 defer self.allocator.free(user_line);
+                // Serialize interrupt + user message into a single payload written in one call
+                // so a write failure cannot interrupt the active turn without delivering the steer.
+                const payload = std.fmt.allocPrint(
+                    self.allocator,
+                    "{{\"type\":\"control_request\",\"request_id\":\"steer-int-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}\n{s}\n",
+                    .{ rpc_id, user_line },
+                ) catch return false;
+                defer self.allocator.free(payload);
                 if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchAdd(1, .acq_rel);
                 if (ctrl.steer_split) |flag| flag.store(true, .release);
-                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, int_line) catch {
-                    if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchSub(1, .acq_rel);
-                    return false;
-                };
-                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, user_line) catch {
+                executor.writeRaw(ctrl.io, ctrl.stdin_f, payload) catch {
                     if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchSub(1, .acq_rel);
                     return false;
                 };
