@@ -343,3 +343,273 @@ test "bot integration: scoped decision model dispatches to a human thread then s
     try testing.expect(manual.routines[0].state == .finished and manual.routines[0].next_at == 0);
     try provider.await(testing.io);
 }
+
+fn runAgentWithApprovals(_: ?*anyopaque, d: *Daemon, turn: *Turn) void {
+    defer {
+        turn.deinit(d.allocator);
+        d.allocator.destroy(turn);
+        _ = d.active_runs.fetchSub(1, .acq_rel);
+    }
+    defer d.finishThreadLeaseAndDrain(turn.thread_id, turn.run_id, turn.epoch);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const warm_pool = @import("../runtime/warm_pool.zig");
+    const gate_a = std.heap.page_allocator;
+
+    const reqs = [_]struct { id: Str, cmd: Str }{
+        .{ .id = "appr-bot-fast-1", .cmd = "gh issue list --state open" },
+        .{ .id = "appr-bot-llm-2", .cmd = "zig build test" },
+    };
+    var all_accepted = true;
+    for (reqs) |req| {
+        warm_pool.runtime_asks.open(gate_a, req.id) catch {
+            all_accepted = false;
+            break;
+        };
+        const sum = std.fmt.allocPrint(d.allocator, "{{\"command\":\"{s}\"}}", .{req.cmd}) catch {
+            all_accepted = false;
+            break;
+        };
+        defer d.allocator.free(sum);
+        const card = std.json.Stringify.valueAlloc(d.allocator, .{
+            .ID = req.id,
+            .ThreadID = turn.thread_id,
+            .RunID = turn.run_id,
+            .Method = "item/commandExecution/requestApproval",
+            .Summary = sum,
+            .State = "pending",
+        }, .{}) catch {
+            all_accepted = false;
+            break;
+        };
+        defer d.allocator.free(card);
+        {
+            d.actor_mu.lockUncancelable(io);
+            defer d.actor_mu.unlock(io);
+            d.store.upsertApproval(req.id, turn.run_id, "pending", card) catch {
+                all_accepted = false;
+                break;
+            };
+            d.event_cv.broadcast(io);
+        }
+        const dec = warm_pool.runtime_asks.take(gate_a, req.id, 5000);
+        if (dec) |val| {
+            defer gate_a.free(val);
+            if (!std.mem.eql(u8, val, "accept") and !std.mem.eql(u8, val, "acceptForSession")) all_accepted = false;
+        } else {
+            _ = warm_pool.runtime_asks.remove(gate_a, req.id);
+            all_accepted = false;
+        }
+        {
+            d.actor_mu.lockUncancelable(io);
+            defer d.actor_mu.unlock(io);
+            d.store.upsertApproval(req.id, turn.run_id, "resolved", card) catch {};
+            d.event_cv.broadcast(io);
+        }
+    }
+
+    d.actor_mu.lockUncancelable(io);
+    defer d.actor_mu.unlock(io);
+    if (!d.isCurrentWriterLocked(turn.thread_id, turn.run_id, turn.epoch)) return;
+    const seq = d.store.nextTimelineSeq(turn.thread_id);
+    const entry = std.json.Stringify.valueAlloc(d.allocator, .{
+        .ID = "worker-appr-reply",
+        .ThreadID = turn.thread_id,
+        .RunID = turn.run_id,
+        .Seq = seq,
+        .Kind = "assistant",
+        .Text = if (all_accepted) @as(Str, "both-approvals-passed") else "approval-failed",
+        .Status = "completed",
+    }, .{}) catch return;
+    defer d.allocator.free(entry);
+    d.store.upsertTimelineEntry("worker-appr-reply", turn.thread_id, turn.run_id, seq, entry) catch return;
+    const run = std.json.Stringify.valueAlloc(d.allocator, .{
+        .ID = turn.run_id,
+        .ThreadID = turn.thread_id,
+        .Kind = "agent",
+        .State = "completed",
+        .Epoch = turn.epoch,
+    }, .{}) catch return;
+    defer d.allocator.free(run);
+    d.store.updateRunJson(turn.run_id, "completed", run) catch return;
+    _ = d.store.emitEvent("RunFinished", "pi", turn.thread_id, turn.run_id, @intCast(turn.epoch), seq) catch return;
+    d.event_cv.broadcast(io);
+}
+
+fn serveGrokBotFlow(listener: *std.Io.net.Server) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    // Turn 1 Round 1: private scratchpad prose + parallel [run_command, send_message(final="false")].
+    // The harness MUST keep scratchpad prose private, deliver send_message immediately BEFORE run_command,
+    // and execute run_command directly without dispatching an agent.
+    const private_note = .{
+        .type = "message",
+        .content = .{.{ .type = "output_text", .text = "PRIVATE_SCRATCHPAD_NEVER_SHOW" }},
+    };
+    const run_cmd_item = .{
+        .type = "function_call",
+        .name = "run_command",
+        .call_id = "cmd-1",
+        .arguments = try std.json.Stringify.valueAlloc(ar, .{ .project_id = "p-seg", .command = "echo hello-direct-bot" }, .{}),
+    };
+    const heads_up_item = .{
+        .type = "function_call",
+        .name = "send_message",
+        .call_id = "msg-1",
+        .arguments = try std.json.Stringify.valueAlloc(ar, .{ .text = "我去直接跑一下命令。", .final = "false" }, .{}),
+    };
+    const round1 = try std.fmt.allocPrint(ar, "data: {s}\n\n", .{try std.json.Stringify.valueAlloc(ar, .{
+        .type = "response.completed",
+        .response = .{ .status = "completed", .output = .{ private_note, run_cmd_item, heads_up_item } },
+    }, .{})});
+
+    // Turn 1 Round 2: two intentional send_message bubbles, the second with final="true",
+    // closing the turn immediately with ZERO wasted extra round-trip.
+    const bubble2 = .{
+        .type = "function_call",
+        .name = "send_message",
+        .call_id = "msg-2",
+        .arguments = try std.json.Stringify.valueAlloc(ar, .{ .text = "命令已执行，输出包含 hello-direct-bot。", .final = "false" }, .{}),
+    };
+    const bubble3 = .{
+        .type = "function_call",
+        .name = "send_message",
+        .call_id = "msg-3",
+        .arguments = try std.json.Stringify.valueAlloc(ar, .{ .text = "还需要我继续查什么吗？", .final = "true" }, .{}),
+    };
+    const round2 = try std.fmt.allocPrint(ar, "data: {s}\n\n", .{try std.json.Stringify.valueAlloc(ar, .{
+        .type = "response.completed",
+        .response = .{ .status = "completed", .output = .{ bubble2, bubble3 } },
+    }, .{})});
+
+    // Turn 2: two consecutive silent tool rounds trigger Grok-Bot <system_reminder> middleware,
+    // followed by send_message(final="false") and "(pass)" silent termination.
+    const silent1 = try functionCall(ar, "list_files", .{ .project_id = "p-seg", .path = "" });
+    const silent2 = try functionCall(ar, "search_files", .{ .project_id = "p-seg", .query = "hello", .path = "" });
+    const after_reminder = try functionCall(ar, "send_message", .{ .text = "查完目录了，一切正常。", .final = "false" });
+    const pass_reply =
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"(pass)\"}]}]}}\n\n";
+
+    // Turn 3: dispatched agent triggers both Tier-1 fast-path approval and Tier-2 LLM autonomous judge.
+    const dispatch_round = try functionCall(ar, "dispatch", .{
+        .project_id = "p-seg",
+        .thread_id = "",
+        .agent = "pi",
+        .task = "run checks and tests",
+    });
+    const judge_reply =
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"decision\\\":\\\"accept\\\",\\\"reason\\\":\\\"requested test command\\\"}\"}]}]}}\n\n";
+    const dispatch_final = try functionCall(ar, "send_message", .{ .text = "代理已经完成检查。", .final = "true" });
+
+    const exchanges = [_]struct { input: Str, tools: bool, output: Str }{
+        .{ .input = "check direct tools", .tools = true, .output = round1 },
+        .{ .input = "hello-direct-bot", .tools = true, .output = round2 },
+        .{ .input = "silent tool rounds", .tools = true, .output = silent1 },
+        .{ .input = "entries", .tools = true, .output = silent2 },
+        .{ .input = "<system_reminder>", .tools = true, .output = after_reminder },
+        .{ .input = "\\\"sent\\\":true", .tools = true, .output = pass_reply },
+        .{ .input = "dispatch with approvals", .tools = true, .output = dispatch_round },
+        .{ .input = "zig build test", .tools = false, .output = judge_reply },
+        .{ .input = "both-approvals-passed", .tools = true, .output = dispatch_final },
+    };
+
+    for (exchanges) |exchange| {
+        const conn = try listener.accept(testing.io);
+        defer conn.close(testing.io);
+        var in_buffer: [4096]u8 = undefined;
+        var out_buffer: [4096]u8 = undefined;
+        var in = conn.reader(testing.io, &in_buffer);
+        var out = conn.writer(testing.io, &out_buffer);
+        var server = std.http.Server.init(&in.interface, &out.interface);
+        var request = try server.receiveHead();
+        const reader = try request.readerExpectContinue(&.{});
+        const body = try reader.allocRemaining(testing.allocator, .limited(256 * 1024));
+        defer testing.allocator.free(body);
+        const value = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer value.deinit();
+        try testing.expectEqual(exchange.tools, value.value.object.contains("tools"));
+        try testing.expect(std.mem.indexOf(u8, body, exchange.input) != null);
+        try request.respond(exchange.output, .{
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
+        });
+    }
+}
+
+test "bot integration: Grok-Bot send_message bubbles, direct tools, silent-tool reminder, and autonomous approval" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(testing.io, .{});
+    defer listener.deinit(testing.io);
+
+    const d = try Daemon.init(a, ":memory:", "test", "test", "kephal");
+    defer d.deinit();
+    const subs = try Subsystems.init(a, "test", ":memory:", "", &d.store);
+    defer subs.deinit();
+    d.turn_runner_hook = runAgentWithApprovals;
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .settings = .{
+        .title_generator = .{ .disabled = true },
+        .model_providers = .{.{
+            .id = "local-bot",
+            .api = "openai-responses",
+            .base_url = try std.fmt.allocPrint(ar, "http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()}),
+            .enabled = true,
+            .models = .{.{ .id = "team/fast", .enabled = true, .tool_calling = true, .efforts = .{ "low", "medium", "high" } }},
+        }},
+    } }, .{});
+    a.free(d.settings_json);
+    d.settings_json = settings;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "note.txt", .data = "hello world" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", ar);
+    try d.store.upsertProject("p-seg", path, try std.json.Stringify.valueAlloc(ar, .{ .ID = "p-seg", .Name = "SegDemo", .Path = path }, .{}));
+    subs.attach(d);
+
+    const created = try rpc(d, ar, "bot.save", .{ .bot = .{
+        .name = "FastBot",
+        .project_id = "p-seg",
+        .model = .{ .provider_id = "local-bot", .model_id = "team/fast" },
+    } });
+    var provider = try testing.io.concurrent(serveGrokBotFlow, .{&listener});
+    defer provider.cancel(testing.io) catch {};
+
+    // Turn 1: send_message bubbles are intentionally emitted by tool calls; private prose never leaks!
+    const state1 = try runTurn(d, ar, .{ .bot_id = created.bot_id, .client_id = "seg-1", .text = "check direct tools" });
+    try testing.expectEqual(@as(usize, 0), state1.dispatches.len);
+    var t1_bubbles: std.ArrayList(Str) = .empty;
+    for (state1.messages) |m| {
+        if (std.mem.eql(u8, m.role, "assistant")) try t1_bubbles.append(ar, m.content);
+        try testing.expect(std.mem.indexOf(u8, m.content, "PRIVATE_SCRATCHPAD") == null);
+    }
+    try testing.expectEqual(@as(usize, 3), t1_bubbles.items.len);
+    try testing.expectEqualStrings("我去直接跑一下命令。", t1_bubbles.items[0]);
+    try testing.expectEqualStrings("命令已执行，输出包含 hello-direct-bot。", t1_bubbles.items[1]);
+    try testing.expectEqualStrings("还需要我继续查什么吗？", t1_bubbles.items[2]);
+
+    // Turn 2: consecutive silent tool rounds trigger <system_reminder> and "(pass)" is suppressed!
+    const state2 = try runTurn(d, ar, .{ .bot_id = created.bot_id, .client_id = "seg-2", .text = "silent tool rounds" });
+    var t2_bubbles: std.ArrayList(Str) = .empty;
+    for (state2.messages) |m| {
+        if (std.mem.eql(u8, m.role, "assistant")) {
+            try testing.expect(!std.mem.eql(u8, m.content, "(pass)"));
+            try t2_bubbles.append(ar, m.content);
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), t2_bubbles.items.len);
+    try testing.expectEqualStrings("查完目录了，一切正常。", t2_bubbles.items[3]);
+    try testing.expectEqualStrings("assistant", state2.messages[state2.messages.len - 1].role);
+
+    // Turn 3: Bot dispatches an agent and autonomously approves both fast-path and LLM-judged requests!
+    const state3 = try runTurn(d, ar, .{ .bot_id = created.bot_id, .client_id = "seg-3", .text = "dispatch with approvals" });
+    try testing.expectEqual(@as(usize, 1), state3.dispatches.len);
+    try testing.expectEqualStrings("completed", state3.dispatches[0].state);
+    try testing.expectEqualStrings("both-approvals-passed", state3.dispatches[0].result);
+    try testing.expectEqualStrings("代理已经完成检查。", state3.messages[state3.messages.len - 1].content);
+
+    try provider.await(testing.io);
+}

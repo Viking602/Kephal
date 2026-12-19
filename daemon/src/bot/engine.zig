@@ -50,6 +50,8 @@ pub const Job = struct {
     request: Str,
     approval: ?wire.BotApproval = null,
     decision: ?bool = null,
+    emitted_segments: usize = 0,
+    last_sent_text: Str = "",
     cancel: std.atomic.Value(bool) = .init(false),
 
     pub fn checkLocked(j: *Job) !void {
@@ -63,6 +65,8 @@ pub const Job = struct {
     }
 
     // Every return path reacquires actor_mu before the worker publishes a result.
+    // Following Grok Bot's model, raw model prose is never streamed to chat:
+    // user-visible bubbles are emitted explicitly via the `send_message` tool.
     pub fn generate(j: *Job, system: Str, prompt: Str, exchanges: []const llm.Exchange, tools: bool) !llm.Result {
         const d = j.daemon;
         var round = std.heap.ArenaAllocator.init(d.allocator);
@@ -71,8 +75,6 @@ pub const Job = struct {
         try j.checkLocked();
         const snap = try Snapshot.capture(ar, d);
         d.actor_mu.unlock(io());
-        // Bot replies are delivered as complete iMessage-style messages (no token streaming to UI).
-        // Upstream SSE transport is preserved for provider compatibility and responsive cancellation.
         const response = snap.generate(ar, d, j.bot, .{
             .instructions = system,
             .prompt = prompt,
@@ -105,11 +107,7 @@ pub const Job = struct {
         const d = j.daemon;
         d.actor_mu.lockUncancelable(io());
         defer d.actor_mu.unlock(io());
-        const answer = agent.runLocked(j);
-        if (answer) |text| {
-            store.reply(j.arena.allocator(), &d.store, j.bot, j.message_id, "assistant", text) catch |err|
-                std.log.warn("Bot response not saved: {s}", .{@errorName(err)});
-        } else |err| {
+        if (agent.runLocked(j)) |_| {} else |err| {
             store.exec(&d.store, "UPDATE bot_steps SET status='interrupted' WHERE message_id=? AND status='running'", &.{j.message_id}) catch {};
             store.reply(j.arena.allocator(), &d.store, j.bot, j.message_id, "error", @errorName(err)) catch |save_err|
                 std.log.warn("Bot failure not saved: {s}", .{@errorName(save_err)});
@@ -262,10 +260,10 @@ pub const Engine = struct {
         defer d.actor_mu.unlock(io());
         store.recoverResults(ar, &d.store) catch |err| std.log.warn("Bot receipts: {s}", .{@errorName(err)});
         try store.exec(&d.store,
-            \\INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content)
-            \\SELECT lower(hex(randomblob(16))),m.bot_id,m.conversation_id,m.id,'error','BotInterrupted'
+            \\INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content,fingerprint)
+            \\SELECT lower(hex(randomblob(16))),m.bot_id,m.conversation_id,m.id,'error','BotInterrupted','final'
             \\FROM bot_messages m WHERE m.role='user' AND m.fingerprint LIKE 'send/%'
-            \\AND NOT EXISTS(SELECT 1 FROM bot_messages reply WHERE reply.bot_id=m.bot_id AND reply.parent_id=m.id)
+            \\AND NOT EXISTS(SELECT 1 FROM bot_messages reply WHERE reply.bot_id=m.bot_id AND reply.parent_id=m.id AND reply.fingerprint<>'segment')
         , &.{});
         const queued = try store.query(Str, ar, &d.store,
             \\SELECT DISTINCT json_quote(b.thread_id) FROM bot_dispatches b JOIN runs r ON b.run_id=r.id

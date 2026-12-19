@@ -17,12 +17,16 @@ pub const Options = struct {
     timeout_ms: i64 = 30_000,
     /// Each output stream keeps at most this many bytes.
     max_output: usize = 1 << 20,
+    /// Optional cooperative cancellation flag polled every 200ms while waiting.
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 pub const Output = struct {
-    /// Exit status. -1 when a signal or the timeout stopped the process.
+    /// Exit status. -1 when a signal, cancel, or timeout stopped the process.
     exit_code: i32,
     timed_out: bool,
+    canceled: bool = false,
+    truncated: bool = false,
     stdout: []u8,
     stderr: []u8,
 
@@ -34,6 +38,15 @@ pub const Output = struct {
 
 pub fn run(a: Allocator, opts: Options) !Output {
     const io = workspace.sharedProcIo();
+    if (opts.cancel) |flag| if (flag.load(.acquire)) {
+        return .{
+            .exit_code = -1,
+            .timed_out = false,
+            .canceled = true,
+            .stdout = try a.alloc(u8, 0),
+            .stderr = try a.alloc(u8, 0),
+        };
+    };
 
     var env_map = try workspace.processEnviron().createMap(a);
     defer env_map.deinit();
@@ -64,18 +77,43 @@ pub fn run(a: Allocator, opts: Options) !Output {
     defer mr.deinit();
 
     const timeout_ms = @max(opts.timeout_ms, 1);
-    const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } }).toDeadline(io);
+    const start_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    const deadline_ms = start_ms + timeout_ms;
     var timed_out = false;
-    while (mr.fill(256, deadline)) |_| {
-        if (mr.reader(0).buffered().len > opts.max_output or mr.reader(1).buffered().len > opts.max_output) break;
-    } else |err| switch (err) {
-        error.EndOfStream => {},
-        error.Timeout => timed_out = true,
-        else => |e| return e,
+    var canceled = false;
+    var truncated = false;
+    while (true) {
+        if (opts.cancel) |flag| if (flag.load(.acquire)) {
+            canceled = true;
+            break;
+        };
+        const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+        const rem_ms = deadline_ms - now_ms;
+        if (rem_ms <= 0) {
+            timed_out = true;
+            break;
+        }
+        const slice_ms: i64 = if (opts.cancel != null) @min(rem_ms, 200) else rem_ms;
+        const slice = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(slice_ms), .clock = .awake } }).toDeadline(io);
+        if (mr.fill(256, slice)) |_| {
+            if (mr.reader(0).buffered().len > opts.max_output or mr.reader(1).buffered().len > opts.max_output) {
+                truncated = true;
+                break;
+            }
+        } else |err| switch (err) {
+            error.EndOfStream => break,
+            error.Timeout => {
+                if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) {
+                    timed_out = true;
+                    break;
+                }
+            },
+            else => |e| return e,
+        }
     }
 
     var exit_code: i32 = -1;
-    if (timed_out) {
+    if (timed_out or canceled or truncated) {
         child.kill(io);
     } else {
         const term = try child.wait(io);
@@ -89,7 +127,14 @@ pub fn run(a: Allocator, opts: Options) !Output {
     const out = try capped(a, try mr.toOwnedSlice(0), opts.max_output);
     errdefer a.free(out);
     const err_out = try capped(a, try mr.toOwnedSlice(1), opts.max_output);
-    return .{ .exit_code = exit_code, .timed_out = timed_out, .stdout = out, .stderr = err_out };
+    return .{
+        .exit_code = exit_code,
+        .timed_out = timed_out,
+        .canceled = canceled,
+        .truncated = truncated,
+        .stdout = out,
+        .stderr = err_out,
+    };
 }
 
 fn capped(a: Allocator, buf: []u8, max: usize) ![]u8 {
