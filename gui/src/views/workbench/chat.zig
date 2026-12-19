@@ -74,6 +74,56 @@ const ReplyWrap = struct {
     }
 };
 
+/// Softly fade newly-wrapped streaming prose lines that extend past `limit_px`
+/// instead of hard-slicing glyphs, bullet dots, and inline-code pills with a
+/// rectangular scissor. Sibling items on the crossing visual line share the same
+/// fade so pills and text never tear or split mid-character.
+fn fadeStreamingTail(scene: *b.ui.scene.Scene, first: usize, limit_px: f32, scale: f32, clip_tall: bool) !void {
+    const items = scene.items.items[first..];
+    if (items.len == 0) return;
+    const band = @max(@as(f32, 1), 14.0 * scale);
+    const max_line_item_h = 38.0 * scale;
+
+    var cross_top: f32 = std.math.inf(f32);
+    var cross_bot: f32 = -std.math.inf(f32);
+    var has_cross = false;
+    var has_overflow = false;
+    for (items) |it| {
+        const top: f32 = @floatFromInt(it.area.top);
+        const bot: f32 = @floatFromInt(it.area.bottom);
+        if (bot <= limit_px) continue;
+        has_overflow = true;
+        if (bot - top <= max_line_item_h and top < limit_px) {
+            has_cross = true;
+            cross_top = @min(cross_top, top);
+            cross_bot = @max(cross_bot, bot);
+        }
+    }
+    if (!has_overflow) return;
+
+    const saved_clip = scene.active_clip;
+    defer scene.active_clip = saved_clip;
+    for (items) |*it| {
+        const top: f32 = @floatFromInt(it.area.top);
+        const bot: f32 = @floatFromInt(it.area.bottom);
+        if (bot - top > max_line_item_h) {
+            if (clip_tall and bot > limit_px and top < limit_px) {
+                scene.active_clip = it.clip;
+                try scene.pushClip(.{ 0, 0, b.ui.scene.number(scene.width), limit_px }, 0);
+                it.clip = scene.active_clip;
+            }
+            continue;
+        }
+        const on_cross_line = has_cross and top >= cross_top - 2.0 * scale and top < cross_bot - 1.0 * scale;
+        const effective_bot = if (on_cross_line) @max(bot, cross_bot) else bot;
+        const overflow = effective_bot - limit_px;
+        if (overflow <= 0) continue;
+        const u = std.math.clamp(1.0 - overflow / band, 0.0, 1.0);
+        const alpha = u * u * (3.0 - 2.0 * u);
+        it.i.params[3] *= alpha;
+    }
+}
+
 // One reveal edge for the live tail. A second event can arrive before the
 // first line is visible, so carry the unopened portion across row boundaries.
 // Full row heights stay cached. Only the list and the paint clip see the edge.
@@ -202,6 +252,7 @@ const Segment = struct {
     subagents: AgentSummary = .{},
     notes: usize = 0,
     duration_us: i64 = 0,
+    started_at_us: ?i64 = null,
     live: bool = false,
     // The run can still be active between the last token and the next step.
     // Keep its status in the reply without treating settled Markdown as live.
@@ -1323,6 +1374,19 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const width = @min(580, r.w, @max(media_w, if (bytes.len > 0) data.layout.metrics.width / c.scale + 2 * inner else 0) + 2 * padx);
     const gap: f32 = if (media and !only) 8 else 0;
     const bubble = rect(r.right() - width, r.y, width, top + media_h + gap + text_h + bottom);
+    const branchable = !f.s.bot_active and !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
+    const copy_r = rect(bubble.right() - 24, bubble.bottom() + 2, 24, 24);
+    const branch_r = rect(copy_r.x - 26, copy_r.y, 24, 24);
+    const edit_r = rect(branch_r.x - 26, copy_r.y, 24, 24);
+    const hover_left = if (bytes.len == 0)
+        bubble.x - 4
+    else
+        @min(bubble.x - 4, if (branchable) edit_r.x - 4 else copy_r.x - 4);
+    const hover_zone = rect(hover_left, bubble.y - 4, bubble.right() + 4 - hover_left, bubble.h + 30);
+    // Register a non-focusable default-cursor hover region underneath text/buttons so
+    // entering the bubble padding or image-only bubble wakes hover-reveal without
+    // interfering with text selection or action clicks.
+    try c.region(b.keyId(key, "bubble.hover"), hover_zone, false, .default);
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
     if (f.s.bot_active) {
@@ -1373,18 +1437,33 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
         try w.paintProjectedTokenIcons(c, data.layout, data.proj, body.x * c.scale, body.y * c.scale, 1);
     }
     if (!delegated) _ = paintLaunch(f, key, entry, bubble, first, clip);
-    if (bytes.len == 0) return bubble.h;
+    const pointer_in_hover = hover_zone.contains(c.pointer) and c.layer.hitClip().contains(c.pointer);
+    const sent_us = if (!f.s.bot_active) entrySentTimeUs(f, entry) else null;
+    if (bytes.len == 0) {
+        if (sent_us) |us| {
+            const show_time = !f.s.timeline.suppress_row_hover and c.layout.focus_trap == null and pointer_in_hover;
+            const time_op = try c.tween(b.keyId(key, "user.time.fade"), if (show_time) 1 else 0, 0.14, .easeOut);
+            if ((show_time and time_op < 0.999) or (!show_time and time_op > 0.001)) f.s.timeline.live_row_painted = true;
+            if (time_op > 0.01) {
+                const sent_label = try formatLocalTimestamp(c.temp(), us, f.s.now_unix);
+                if (sent_label.len > 0) {
+                    const tw = 2 + try b.tnumWidth(c, sent_label, 11.5, .regular);
+                    const time_right = bubble.right() - 2;
+                    if (r.x + tw <= time_right) {
+                        const ink = b.ui.theme.withAlpha(p.text_subtle, p.text_subtle[3] * time_op);
+                        try b.composer.drawTnumLabel(c, rect(time_right - tw, copy_r.y, tw, copy_r.h), sent_label, 11.5, .regular, false, ink);
+                    }
+                }
+            }
+        }
+        return bubble.h;
+    }
 
-    // Hover-reveal 24x24 buttons floating cleanly underneath (zero layout shift):
-    // copy, branch from here, and edit and resend in a new branch.
+    // Hover-reveal 24x24 buttons + ChatGPT-style sent timestamp floating cleanly underneath (zero layout shift):
+    // [sent time]  [edit] [branch] [copy]
     const copy_id = w.childId(key, b.id("user.copy"));
-    const copy_r = rect(bubble.right() - 24, bubble.bottom() + 2, 24, 24);
-    const hover_zone = rect(bubble.x - 4, bubble.y - 4, bubble.w + 8, bubble.h + 30);
     const copy = try c.control(copy_id, copy_r, true);
     if (copy.clicked) try f.emit(.{ .copy_text = bytes });
-    const branchable = !f.s.bot_active and !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
-    const branch_r = rect(copy_r.x - 26, copy_r.y, 24, 24);
-    const edit_r = rect(branch_r.x - 26, copy_r.y, 24, 24);
     const branch: ?@TypeOf(copy) = if (branchable) try c.control(w.childId(key, b.id("user.branch")), branch_r, true) else null;
     const edit: ?@TypeOf(copy) = if (branchable) try c.control(w.childId(key, b.id("user.edit")), edit_r, true) else null;
     if (branch) |h| if (h.clicked) try emitBranch(f, entry.ID, null, null);
@@ -1394,7 +1473,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     };
     const copied = try render.copyFeedback(c, &f.s.timeline.markdown, copy_id, copy.clicked);
     const action_focused = (if (branch) |h| h.focused else false) or (if (edit) |h| h.focused else false);
-    const show = copied or (!f.s.timeline.suppress_row_hover and c.layout.focus_trap == null and hover_zone.contains(c.pointer)) or (c.focus_visible and (copy.focused or action_focused));
+    const show = copied or (!f.s.timeline.suppress_row_hover and c.layout.focus_trap == null and pointer_in_hover) or (c.focus_visible and (copy.focused or action_focused));
     const op = try c.tween(b.keyId(copy_id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if ((show and op < 0.999) or (!show and op > 0.001)) f.s.timeline.live_row_painted = true;
     if (op > 0.01) {
@@ -1405,6 +1484,18 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
         try c.icon(if (copied) .check else .copy, rect(copy_r.x + 5.5, copy_r.y + 5.5, 13, 13), b.ui.theme.withAlpha(base_ink, base_ink[3] * op));
         if (branch) |h| try paintMessageAction(f, h, branch_r, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), op);
         if (edit) |h| try paintMessageAction(f, h, edit_r, .pencil, f.s.tr("Edit and resend in a new branch", "编辑并在新分支中重新发送"), op);
+        if (sent_us) |us| {
+            const sent_label = try formatLocalTimestamp(c.temp(), us, f.s.now_unix);
+            if (sent_label.len > 0) {
+                const action_left = if (branchable) edit_r.x else copy_r.x;
+                const time_right = action_left - 8;
+                const tw = 2 + try b.tnumWidth(c, sent_label, 11.5, .regular);
+                if (r.x + tw <= time_right) {
+                    const ink = b.ui.theme.withAlpha(p.text_subtle, p.text_subtle[3] * op);
+                    try b.composer.drawTnumLabel(c, rect(time_right - tw, copy_r.y, tw, copy_r.h), sent_label, 11.5, .regular, false, ink);
+                }
+            }
+        }
     }
 
     return bubble.h;
@@ -1616,7 +1707,7 @@ pub fn activeEntry(f: *b.Frame, e: b.p.Entry, i: usize) bool {
 }
 
 // Daemon timestamps use RFC 3339, including fractional seconds and zone offsets.
-fn timestamp(raw: []const u8) ?i64 {
+pub fn timestamp(raw: []const u8) ?i64 {
     if (raw.len < 20 or raw[4] != '-' or raw[7] != '-' or raw[10] != 'T' or raw[13] != ':' or raw[16] != ':') return null;
     const year = std.fmt.parseUnsigned(u16, raw[0..4], 10) catch return null;
     const month = std.fmt.parseUnsigned(u8, raw[5..7], 10) catch return null;
@@ -1677,7 +1768,12 @@ fn asyncDismissKey(thread_id: []const u8, e: b.p.Entry) u64 {
     return if (e.ID.len > 0) b.keyId(parent, e.ID) else b.keyId(parent, std.mem.asBytes(&e.Seq));
 }
 
-fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_duration: i64) !void {
+const RunTiming = struct {
+    duration_us: i64 = 0,
+    started_at_us: ?i64 = null,
+};
+
+fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_timing: RunTiming) !void {
     const s = &f.s.timeline;
     const a = f.s.allocator;
     const entries = f.store.timeline;
@@ -1687,7 +1783,9 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     }
     const turn_runtime = turnRuntimeFor(f, rows, run_id);
     var body = rows;
+    var input_started_us: ?i64 = null;
     if (body.len > 0 and inputEntry(entries[body[0].start])) {
+        input_started_us = timestamp(entries[body[0].start].StartedAt);
         try s.segments.append(a, body[0]);
         body = body[1..];
     }
@@ -1695,6 +1793,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     var header = Segment{ .kind = .turn, .key = turnKey(f.store.active_thread, run_id), .start = if (body.len > 0) body[0].start else entries.len, .end = if (body.len > 0) body[body.len - 1].end else entries.len, .runtime = turn_runtime, .live = live };
     if (live) {
         header.expandable = body.len > 0;
+        var first_body_time: ?i64 = null;
         for (body) |g| {
             // A finished assistant step can still be followed by tools. Keep
             // the receipt out of both measurement and paint until the run ends.
@@ -1702,7 +1801,14 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             header.calls += g.calls;
             header.edits += g.edits;
             header.notes += g.notes;
+            for (entries[g.start..g.end]) |entry| {
+                if (timestamp(entry.StartedAt)) |v| first_body_time = @min(first_body_time orelse v, v);
+            }
         }
+        header.started_at_us = run_timing.started_at_us orelse
+            (if (f.run) |ar| timestamp(b.fallback(ar.StartedAt, ar.CreatedAt)) else null) orelse
+            first_body_time orelse
+            input_started_us;
         try s.segments.append(a, header);
         if (body.len > 0) {
             const tail = &body[body.len - 1];
@@ -1750,7 +1856,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
         }
         return;
     }
-    var duration = run_duration;
+    var duration = run_timing.duration_us;
     var first_time: ?i64 = null;
     var last_time: ?i64 = null;
     var final: ?usize = null;
@@ -1783,6 +1889,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
         duration = @intCast(@min(tools.number(usage.args, &.{ "duration_ms", "durationMs" }), std.math.maxInt(i64) / 1000) * 1000);
     };
     header.duration_us = duration;
+    header.started_at_us = run_timing.started_at_us orelse first_time orelse input_started_us;
     // Consecutive trailing assistant messages comprise the final answer.
     var first_reply = final orelse body.len;
     while (first_reply > 0 and b.same(entries[body[first_reply - 1].start].Kind, "assistant")) first_reply -= 1;
@@ -1914,10 +2021,14 @@ fn segments(f: *b.Frame) !usize {
         !s.live_collapsed.contains(turnKey(f.store.active_thread, f.run.?.ID));
     var new_calls: usize = 0;
     var raw: std.ArrayList(Segment) = .empty;
-    var durations: std.StringHashMapUnmanaged(i64) = .empty;
+    var run_timings: std.StringHashMapUnmanaged(RunTiming) = .empty;
     for (f.snap.Runs orelse &.{}) |run| {
-        const duration = elapsed(b.fallback(run.StartedAt, run.CreatedAt), run.FinishedAt);
-        if (duration > 0) try durations.put(f.c.temp(), run.ID, duration);
+        const started_raw = b.fallback(run.StartedAt, run.CreatedAt);
+        const duration = elapsed(started_raw, run.FinishedAt);
+        const started_at_us = timestamp(started_raw);
+        if (duration > 0 or started_at_us != null) {
+            try run_timings.put(f.c.temp(), run.ID, .{ .duration_us = duration, .started_at_us = started_at_us });
+        }
     }
     var group_start: usize = 0;
     var group_run: []const u8 = "";
@@ -1931,7 +2042,7 @@ fn segments(f: *b.Frame) !usize {
         const run_id = if (active) f.run.?.ID else e.RunID;
         if (!b.same(run_id, group_run) or active != group_live) {
             if (group_run.len > 0) {
-                try appendTurn(f, raw.items[group_start..], group_run, group_live, durations.get(group_run) orelse 0);
+                try appendTurn(f, raw.items[group_start..], group_run, group_live, run_timings.get(group_run) orelse .{});
                 emitted_live = emitted_live or group_live;
             } else try s.segments.appendSlice(f.s.allocator, raw.items[group_start..]);
             group_start = raw.items.len;
@@ -1985,12 +2096,12 @@ fn segments(f: *b.Frame) !usize {
         if (active and (kind == .reasoning or b.same(e.Kind, "assistant"))) s.latest_tool = null;
     }
     if (group_run.len > 0) {
-        try appendTurn(f, raw.items[group_start..], group_run, group_live, durations.get(group_run) orelse 0);
+        try appendTurn(f, raw.items[group_start..], group_run, group_live, run_timings.get(group_run) orelse .{});
         emitted_live = emitted_live or group_live;
     } else try s.segments.appendSlice(f.s.allocator, raw.items[group_start..]);
     // Runs are global. A new selection can already have a live run and
     // queued messages even though its conversation has not arrived yet.
-    if (f.run != null and !emitted_live and !f.store.timeline_pending) try appendTurn(f, &.{}, f.run.?.ID, true, 0);
+    if (f.run != null and !emitted_live and !f.store.timeline_pending) try appendTurn(f, &.{}, f.run.?.ID, true, run_timings.get(f.run.?.ID) orelse .{});
     if (s.latest_plan == null) {
         s.dock_expanded = false;
         s.dock_drag = null;
@@ -2782,6 +2893,28 @@ fn turnLine(f: *b.Frame, g: Segment, r: b.R, rt: []const u8, seconds: ?i64, prog
         if ((timed or g.calls > 0) and g.notes > 0) try meta(f, &x, bar, try countLabel(f, .thoughts, g.notes), p.text_muted);
     }
     if (g.expandable) try b.live_shimmer.paintChevron(c, rect(x + 3, r.y + 7, 12, 12), progress);
+    if (g.started_at_us) |us| {
+        const head_hovered = c.hovered == g.key or (!g.live and g.subagents.total > 0 and c.hovered == b.keyId(g.key, "subagents"));
+        const show_start = !f.s.timeline.suppress_row_hover and c.layout.focus_trap == null and head_hovered;
+        const time_op = try c.tween(b.keyId(g.key, "turn.time.fade"), if (show_start) 1 else 0, 0.14, .easeOut);
+        if ((show_start and time_op < 0.999) or (!show_start and time_op > 0.001)) f.s.timeline.live_row_painted = true;
+        if (time_op > 0.01) {
+            const left_end = x + (if (g.expandable) @as(f32, 20) else @as(f32, 8));
+            const right_pad: f32 = if (!g.live and g.subagents.total > 0) 8 else 2;
+            const avail_w = right_edge - right_pad - left_end;
+            const compact = try formatLocalTimestamp(c.temp(), us, f.s.now_unix);
+            if (compact.len > 0 and avail_w > 0) {
+                const prefixed = try std.fmt.allocPrint(c.temp(), "{s} {s}", .{ f.s.tr("Started", "开始于"), compact });
+                const prefixed_w = 2 + try b.tnumWidth(c, prefixed, 11.5, .regular);
+                const label_text = if (prefixed_w <= avail_w) prefixed else compact;
+                const tw = if (prefixed_w <= avail_w) prefixed_w else 2 + try b.tnumWidth(c, compact, 11.5, .regular);
+                if (tw <= avail_w) {
+                    const ink = b.ui.theme.withAlpha(p.text_subtle, p.text_subtle[3] * time_op);
+                    try b.composer.drawTnumLabel(c, rect(right_edge - right_pad - tw, r.y, tw, 26), label_text, 11.5, .regular, false, ink);
+                }
+            }
+        }
+    }
     const ink = if (!p.dark and p.preset == .spring_missive) b.ui.theme.withAlpha(b.ui.theme.hex(0xE5E0D3), 0.82) else b.ui.theme.withAlpha(p.border, 0.62);
     try c.box(rect(r.x, r.y + 31, r.w, 1), 0, ink);
 }
@@ -3440,6 +3573,7 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
                     if (last_ts == null or te > last_ts.?) last_ts = te;
                 }
             }
+            g.started_at_us = first_ts orelse timestamp(conv.started_at);
             const block_dur: i64 = blk: {
                 if (first_ts != null and last_ts != null and last_ts.? >= first_ts.?) break :blk last_ts.? - first_ts.?;
                 if (work_group_ord == 1) {
@@ -3465,7 +3599,10 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
             }
 
             const head = rect(r.x, r.y + height, r.w, 32);
-            const head_clicked = g.expandable and (try c.control(work_key, head, true)).clicked;
+            const head_clicked = if (g.expandable) (try c.control(work_key, head, true)).clicked else blk: {
+                try c.region(work_key, head, false, .default);
+                break :blk false;
+            };
             const fold = try childDisclosure(f, work_key, g.live or !f.s.auto_fold or !has_reply_after, head_clicked);
             try turnLine(f, g, head, rt, live_sec, fold.progress);
             height += head.h;
@@ -4220,7 +4357,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     const body_wq: i32 = @intFromFloat(@round(body.w * 4));
     const settled_reason = !g.live and !s.streams.contains(g.key);
     const wrap_height = ReplyWrap.clipHeight(s, g.key, c.scale);
-    if (!open or progress < 1 or wrap_height != null) {
+    if (!open or progress < 1) {
         height = wrap_height orelse blk: {
             const full_h = cached_h: {
                 if (settled_reason) {
@@ -4257,6 +4394,11 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
             c.scene.applyPoseAndOpacity(first_item, first_clip, 0, slide_y, 1, 1, 0, 0, body_op);
             try c.scene.popClip();
         }
+    } else if (wrap_height) |visible| {
+        const first_item = c.scene.items.items.len;
+        _ = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
+        try fadeStreamingTail(c.scene, first_item, (body.y + visible + 6.0) * c.scale, c.scale, true);
+        height = visible;
     } else {
         height = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
         try s.disclosure_heights.put(f.s.allocator, g.key, height);
@@ -4483,6 +4625,52 @@ fn formatLocalHHMM(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
     const us = timestamp(raw) orelse return fallback;
     const t = clockAt(@divTrunc(us, 1_000_000)) orelse return fallback;
     return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) });
+}
+
+/// Format a microsecond UTC timestamp in local time for hover-revealed turn/message timestamps.
+/// Same day: `HH:MM:SS`; same year: `MM-DD HH:MM`; older year: `YYYY-MM-DD HH:MM`.
+pub fn formatLocalTimestamp(a: std.mem.Allocator, us: i64, now_unix: i64) ![]const u8 {
+    const secs = @divFloor(us, 1_000_000);
+    const t = clockAt(secs) orelse return "";
+    if (now_unix > 0) {
+        if (clockAt(now_unix)) |today| {
+            if (today.year == t.year and today.yday == t.yday) {
+                return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}:{d:0>2}", .{
+                    @as(u8, @intCast(t.hour)),
+                    @as(u8, @intCast(t.min)),
+                    @as(u8, @intCast(t.sec)),
+                });
+            }
+            if (today.year == t.year) {
+                return std.fmt.allocPrint(a, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+                    @as(u8, @intCast(t.mon + 1)),
+                    @as(u8, @intCast(t.mday)),
+                    @as(u8, @intCast(t.hour)),
+                    @as(u8, @intCast(t.min)),
+                });
+            }
+        }
+    }
+    return std.fmt.allocPrint(a, "{d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        t.year + 1900,
+        @as(u8, @intCast(t.mon + 1)),
+        @as(u8, @intCast(t.mday)),
+        @as(u8, @intCast(t.hour)),
+        @as(u8, @intCast(t.min)),
+    });
+}
+
+pub fn entrySentTimeUs(f: *const b.Frame, entry: b.p.Entry) ?i64 {
+    if (timestamp(entry.StartedAt)) |us| return us;
+    if (entry.RunID.len > 0) {
+        for (f.snap.Runs orelse &.{}) |run| {
+            if (b.same(run.ID, entry.RunID)) {
+                if (timestamp(b.fallback(run.CreatedAt, run.StartedAt))) |us| return us;
+                break;
+            }
+        }
+    }
+    return null;
 }
 
 fn queuedBubbleColors(p: b.ui.theme.Palette) struct { fill: w.Color, border: w.Color } {
@@ -5494,6 +5682,8 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
             if (cur_speaker != .none and next_start < entries.len and botSpeaker(entries[next_start]) == cur_speaker and !botHasTimestampBreak(entries, next_start)) {
                 return 4;
             }
+        } else if (s.show_now and cur_speaker == .bot) {
+            return 6;
         }
         return 14;
     }
@@ -5692,16 +5882,16 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             const body = rect(r.x, r.y + h, r.w, 0);
             const reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
             const awaiting_prose = pstream != null and pstream.?.shown == 0 and segment.live and f.s.stream_config.wait_figure;
-            const clip_h = if (intro != null and s.showingReplyFooter(segment))
-                intro.?.visible_prose
-            else
-                ReplyWrap.clipHeight(s, key, c.scale);
+            const has_usage = !revealing and s.markdown.streaming_key != key and s.usage.contains(segment.start);
+            const finish = ReplyFinish.sample(f, segment, revealing, has_usage);
+            const has_live_footer = segment.activity_footer or finish.outgoing > 0;
+            const intro_clip: ?f32 = if (intro != null and s.showingReplyFooter(segment)) intro.?.visible_prose else null;
+            const wrap_clip: ?f32 = if (intro_clip == null) ReplyWrap.clipHeight(s, key, c.scale) else null;
             if (awaiting_prose) {
                 const side = stream.waitFigureSide(f.s.chat_font_size);
                 try stream.paintWaitFigure(c, rect(body.x, body.y, side, side), motionAllowed(f));
                 h += side + 4;
-            } else if (clip_h) |visible| {
-                // Clip text and controls to the space opened above the live status.
+            } else if (intro_clip) |visible| {
                 const clip = c.layer.clip;
                 c.layer.clip = clip.intersect(rect(clip.x, clip.y, clip.w, @max(0, body.y + visible - clip.y)));
                 defer c.layer.clip = clip;
@@ -5709,12 +5899,19 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 defer c.scene.popClip() catch unreachable;
                 _ = try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
                 h += visible;
+            } else if (wrap_clip) |visible| {
+                // Keep newly-wrapped streaming lines whole instead of hard-slicing glyphs and inline-code pills.
+                // When no live status sits immediately below, allow the 26 DIP breathing margin above the composer;
+                // when a live status is present, softly fade overflowing lines cleanly above its text baseline.
+                const prose_first = c.scene.items.items.len;
+                _ = try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
+                const pad: f32 = if (has_live_footer) 5.0 else 26.0;
+                try fadeStreamingTail(c.scene, prose_first, (body.y + visible + pad) * c.scale, c.scale, has_live_footer);
+                h += visible;
             } else {
                 h += try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
             }
-            const has_usage = !revealing and s.markdown.streaming_key != key and s.usage.contains(segment.start);
-            const finish = ReplyFinish.sample(f, segment, revealing, has_usage);
-            if (segment.activity_footer or finish.outgoing > 0) {
+            if (has_live_footer) {
                 // Only prose arrives. Never transform the status or move its
                 // pixels away from the interrupt control's hit rectangle.
                 arrival_key = null;
@@ -6361,6 +6558,18 @@ pub fn prepare(f: *b.Frame) !?Anchor {
             if (snap or s.tool_arrivals.values()[i].finished(f.c.now)) s.tool_arrivals.swapRemoveAt(i);
         }
     }
+    if (s.arrival_times.count() != 0) {
+        if (f.c.scheduler.reduce_motion or !motionAllowed(f)) {
+            s.arrival_times.clearRetainingCapacity();
+        } else {
+            // Prune offscreen entries whose arrival animation & stream-pace window expired,
+            // so unvisited offscreen messages never permanently disable GPU scroll_blit.
+            var it = s.arrival_times.iterator();
+            while (it.next()) |kv| {
+                if (f.c.now - kv.value_ptr.* >= 1.5) s.arrival_times.removeByPtr(kv.key_ptr);
+            }
+        }
+    }
     if (s.revision != f.store.dirty_chat) {
         s.approvals.clearRetainingCapacity();
         const all_approvals = f.snap.Approvals orelse &.{};
@@ -6622,9 +6831,9 @@ fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) 
     const available = @max(1, @min(580, width) - 2 * padx);
     var text_h: f32 = 0;
     if (bytes.len > 0) {
-        var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = f.s.chat_font_size * c.scale }, @max(1, available - 2 * inner) * c.scale, .word, false);
-        defer lay.deinit();
-        text_h = b.num(lay.lines.items.len) * (f.s.chat_font_size * 1.56);
+        var lay_ref = try c.text.layoutLinesReadOnly(c.temp(), bytes, .{ .px = f.s.chat_font_size * c.scale }, @max(1, available - 2 * inner) * c.scale, .word, false);
+        defer lay_ref.deinit();
+        text_h = b.num(lay_ref.get().lines.items.len) * (f.s.chat_font_size * 1.56);
     }
     const att_key = b.keyId(key, "attachments");
     const media_h = if (media) try attachmentGrid(f, att_key, rect(0, 0, available, 0), files, false, false, null) else 0;
@@ -6820,11 +7029,16 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
     if (s.reply_wrap) |wrap| {
         if (!s.list.following_bottom or total == 0 or s.segments.items[total - 1].key != wrap.key) s.reply_wrap = null;
     }
-    if (f.s.bot_active and total > 0 and s.segments.items[total - 1].live) {
-        const i = total - 1;
-        const h = (try measureSegmentContentHeight(f, width, i, total)) orelse return;
-        try s.row_heights.put(f.s.allocator, s.segments.items[i].key, h);
-        s.list.updateItemHeight(i + hist_off, h + (if (i == 0) top_pad else 0));
+    if (f.s.bot_active and total > 0) {
+        const start_i = total -| 2;
+        const last_live = s.segments.items[total - 1].live or s.arrival_times.contains(s.segments.items[total - 1].key);
+        if (last_live or s.show_now) {
+            for (start_i..total) |i| {
+                const h = (try measureSegmentContentHeight(f, width, i, total)) orelse continue;
+                try s.row_heights.put(f.s.allocator, s.segments.items[i].key, h);
+                s.list.updateItemHeight(i + hist_off, h + (if (i == 0) top_pad else 0));
+            }
+        }
     }
     if (!f.s.bot_active and s.list.following_bottom and total > 0) {
         const start_seg = total -| s.measured_tail.len;
@@ -7101,6 +7315,10 @@ test "only whole pixel measurements above the painted rows preserve the scroll c
 }
 
 pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, history_anchor: ?Anchor) !void {
+    return paintWithHeader(f, pane, 0, bottom_inset, plan_visible, history_anchor);
+}
+
+pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32, plan_visible: bool, history_anchor: ?Anchor) !void {
     const c = f.c;
     const s = &f.s.timeline;
     s.releaseBubbleLayouts();
@@ -7201,7 +7419,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 c.hovered = saved_hovered;
             };
             try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
-                // Paint through the gap below the floating editor without moving the scroll endpoint.
+                // Paint scrolled rows behind the top translucent glass header and bottom floating editor
+                // without moving the scroll endpoints or hit-test bounds.
+                .paint_above = if (archived_h == 0) top_inset else 0,
                 .paint_below = bottom_inset,
                 .paint_overscan = chat_overscan,
                 .out_rows_end = &rows_end,
@@ -7215,9 +7435,19 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         // Without glass there is no later lens boundary to return to at rest.
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
         const actively_scrolling = s.list.isActivelyScrolling() or s.navigator.scroll != null;
-        const arrivals = s.arrival_times.count() != 0 or s.history_arrivals.count() != 0;
-        const live_scroll = b.ui.gpu.tracks_drawables and (f.run != null or arrivals) and
-            (actively_scrolling or incoming_scroll or !s.list.following_bottom);
+        const arrivals = blk: {
+            if (s.history_arrivals.count() != 0) break :blk true;
+            var ait = s.arrival_times.valueIterator();
+            while (ait.next()) |started| {
+                if (c.now - started.* < 0.35) break :blk true;
+            }
+            break :blk false;
+        };
+        const streaming_auto_follow = s.list.following_bottom and
+            (f.run != null or s.reply_wrap != null or s.live_row_painted) and
+            (scroll_changed or s.list.scroll_y > 0.5);
+        const live_scroll = (f.run != null or arrivals or s.reply_wrap != null or s.live_row_painted) and
+            (actively_scrolling or incoming_scroll or !s.list.following_bottom or streaming_auto_follow);
         // Keep the stationary chrome (FireFly plaid, radial washes, sidebar, header) frozen
         // behind the chat list across all disclosures, folds, inspections, hovers, and scrolls.
         // Auto-follow can advance the chat while the user's gesture still belongs to the sidebar.
@@ -7226,7 +7456,8 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
             if (rows_end > list_first_item or s.history_moving or p.glass_level <= 0.005 or scroll_changed or actively_scrolling)
                 c.scene.scroll_base = list_first_item;
         }
-        if ((scroll_changed or actively_scrolling) and
+        if ((scroll_changed or actively_scrolling or streaming_auto_follow) and
+            !side_scroll and
             c.scene.scroll_base == list_first_item and
             rows_end > list_first_item and
             !c.scroll_edge_fade and
@@ -7243,10 +7474,10 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         {
             const q = c.pixels(paint_rect);
             const sb_box = b.ui.scene.Box{
-                .left = @intFromFloat(@ceil(q[0])),
-                .top = @intFromFloat(@ceil(q[1])),
-                .right = @intFromFloat(@floor(q[0] + q[2])),
-                .bottom = @intFromFloat(@floor(q[1] + q[3])),
+                .left = @intFromFloat(@floor(q[0])),
+                .top = @intFromFloat(@floor(q[1])),
+                .right = @intFromFloat(@ceil(q[0] + q[2])),
+                .bottom = @intFromFloat(@ceil(q[1] + q[3])),
             };
             if (!sb_box.empty()) {
                 // Only hash hover/press/focus IDs that belong to a painted chat-row control,
@@ -7293,6 +7524,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                     .first = list_first_item,
                     .end = rows_end,
                     .rect = scrollColumn(c.scene, list_first_item, rows_end, sb_box, paint_rect, c.scale),
+                    .clip = c.scene.active_clip,
                     .recompose_window = true,
                     .live = live_scroll,
                     .row_clip = row_clip,
@@ -7610,4 +7842,127 @@ test "Bot iMessage bubble geometry keeps short messages oblong and clusters tail
     try t.expectApproxEqAbs(@as(f32, 1.0), typing_end.scale, 0.001);
     try t.expectApproxEqAbs(@as(f32, 0.0), typing_end.dy, 0.001);
     try t.expectApproxEqAbs(@as(f32, 1.0), typing_end.opacity, 0.001);
+}
+
+test "fadeStreamingTail fades crossing bullet dots, code pills, and text as a whole line without hard slicing" {
+    const t = std.testing;
+    var scene = b.ui.scene.Scene.init(t.allocator, 640, 320, @splat(0));
+    defer scene.deinit();
+    // Line 1: fully above limit_px (y = 20..40)
+    try scene.box(.{ 20, 20, 200, 18 }, 4, @splat(1));
+    // Line 2 (crossing limit_px = 58): bullet dot (y = 53..57, above limit!), green code pill (y = 46..66), text (y = 49..63)
+    try scene.box(.{ 12, 53, 4, 4 }, 2, @splat(1));
+    try scene.box(.{ 24, 46, 90, 20 }, 5, @splat(1));
+    try scene.box(.{ 120, 49, 80, 14 }, 0, @splat(1));
+    // Line 3: well below limit_px (y = 74..94)
+    try scene.box(.{ 24, 74, 100, 20 }, 5, @splat(1));
+
+    const clips_before = scene.clips.items.len;
+    try fadeStreamingTail(&scene, 0, 58, 1, false);
+    // No rectangular scissor clip added for normal prose lines.
+    try t.expectEqual(clips_before, scene.clips.items.len);
+    // Line 1 stays fully opaque.
+    try t.expectApproxEqAbs(@as(f32, 1.0), scene.items.items[0].i.params[3], 0.001);
+    // All 3 sibling items on Line 2 share the exact same soft fade (0 < op < 1), never split.
+    const dot_op = scene.items.items[1].i.params[3];
+    const pill_op = scene.items.items[2].i.params[3];
+    const text_op = scene.items.items[3].i.params[3];
+    try t.expect(dot_op > 0.05 and dot_op < 0.95);
+    try t.expectApproxEqAbs(pill_op, dot_op, 0.001);
+    try t.expectApproxEqAbs(pill_op, text_op, 0.001);
+    // Line 3 is completely faded out while still past the fade band.
+    try t.expectEqual(@as(f32, 0.0), scene.items.items[4].i.params[3]);
+}
+
+test "hovering turn header shows right-aligned start time and hovering user bubble shows sent time" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ts_same_day = timestamp("2026-12-19T14:58:56Z").?;
+    const now_same_day = @divFloor(timestamp("2026-12-19T15:05:00Z").?, 1_000_000);
+    const same_day_str = try formatLocalTimestamp(a, ts_same_day, now_same_day);
+    defer a.free(same_day_str);
+    try t.expectEqual(@as(usize, 8), same_day_str.len); // HH:MM:SS
+    try t.expectEqual(@as(u8, ':'), same_day_str[2]);
+    try t.expectEqual(@as(u8, ':'), same_day_str[5]);
+
+    const ts_prev_day = timestamp("2026-12-18T14:58:56Z").?;
+    const prev_day_str = try formatLocalTimestamp(a, ts_prev_day, now_same_day);
+    defer a.free(prev_day_str);
+    try t.expectEqual(@as(usize, 11), prev_day_str.len); // MM-DD HH:MM
+
+    const ts_prev_year = timestamp("2025-12-18T14:58:56Z").?;
+    const prev_year_str = try formatLocalTimestamp(a, ts_prev_year, now_same_day);
+    defer a.free(prev_year_str);
+    try t.expectEqual(@as(usize, 16), prev_year_str.len); // YYYY-MM-DD HH:MM
+
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "hover-time");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    state.language = .zh_CN;
+    state.now_unix = now_same_day;
+
+    const snap = try b.p.parse(b.p.Snapshot, a,
+        \\{"CutoffSeq":4,"Projects":[{"ID":"p1","Name":"Proj"}],"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],
+        \\"Runs":[{"ID":"r1","ThreadID":"t1","State":"completed","Runtime":"agy","StartedAt":"2026-12-19T14:58:56Z","FinishedAt":"2026-12-19T15:02:12Z"}],
+        \\"Timeline":[
+        \\  {"ID":"e1","Seq":1,"RunID":"r1","Kind":"input","StartedAt":"2026-12-19T14:58:56Z","Text":"构建最新安装包"},
+        \\  {"ID":"e2","Seq":2,"RunID":"r1","Kind":"tool","Title":"run_command","StartedAt":"2026-12-19T14:58:58Z","EndedAt":"2026-12-19T15:02:00Z"},
+        \\  {"ID":"e3","Seq":3,"RunID":"r1","Kind":"assistant","StartedAt":"2026-12-19T15:02:05Z","EndedAt":"2026-12-19T15:02:12Z","Text":"Done"}
+        \\]}
+    );
+    try store.select("p1", "t1");
+    try store.applySnapshot(snap, "t1");
+
+    try c.beginFrame(800, 600, 1, 1.0);
+    c.instant_transition = true;
+    var f = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = store.snapshot.?.value,
+        .thread = store.snapshot.?.value.Threads.?[0],
+    };
+    _ = try segments(&f);
+    // Segment 0 = user input, Segment 1 = turn header
+    try t.expect(state.timeline.segments.items.len >= 2);
+    const turn_seg = state.timeline.segments.items[1];
+    try t.expectEqual(Kind.turn, turn_seg.kind);
+    try t.expectEqual(ts_same_day, turn_seg.started_at_us.?);
+
+    // 1. Turn header: unhovered emits fewer items than hovered, with zero height shift.
+    const head_area = rect(40, 80, 620, 32);
+    c.hovered = null;
+    const base_items = c.scene.items.items.len;
+    const h_idle = try turnHeader(&f, turn_seg, head_area);
+    const count_idle = c.scene.items.items.len - base_items;
+
+    c.hovered = turn_seg.key;
+    const hover_items_start = c.scene.items.items.len;
+    const h_hover = try turnHeader(&f, turn_seg, head_area);
+    const count_hover = c.scene.items.items.len - hover_items_start;
+    try t.expectEqual(h_idle, h_hover);
+    try t.expect(count_hover > count_idle);
+
+    // 2. User bubble: unhovered vs hovered emits extra glyphs for sent timestamp + action icons, with zero height shift.
+    const user_entry = store.timeline[0];
+    const user_key = entryKey("t1", user_entry);
+    const user_area = rect(40, 20, 620, 0);
+    c.pointer = .{ .x = 0, .y = 0 };
+    const u_idle_start = c.scene.items.items.len;
+    const uh_idle = try userBubble(&f, user_key, user_area, user_entry, false);
+    const u_idle_count = c.scene.items.items.len - u_idle_start;
+
+    state.timeline.releaseBubbleLayouts();
+    try c.beginFrame(800, 600, 1, 2.0);
+    c.instant_transition = true;
+    c.pointer = .{ .x = user_area.right() - 20, .y = user_area.y + 12 };
+    const u_hover_start = c.scene.items.items.len;
+    const uh_hover = try userBubble(&f, user_key, user_area, user_entry, false);
+    const u_hover_count = c.scene.items.items.len - u_hover_start;
+    try t.expectEqual(uh_idle, uh_hover);
+    // 3 icon buttons (3 items) + sent timestamp glyphs (>8 items) > 3.
+    try t.expect(u_hover_count >= u_idle_count + 9);
 }

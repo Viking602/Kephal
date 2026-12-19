@@ -51,6 +51,7 @@ pub const Marker = struct {
     kind: MarkerKind,
     title: []const u8,
     preview: []const u8 = "",
+    started_at_us: ?i64 = null,
     pending: bool = false,
 };
 
@@ -120,6 +121,17 @@ fn unloadedKey(seq: i64) u64 {
     return b.keyId(b.id("chat.nav.unloaded"), std.mem.asBytes(&seq));
 }
 
+fn markerTimestampUs(f: *const b.Frame, entry: b.p.Entry) ?i64 {
+    if (b.chat.entrySentTimeUs(f, entry)) |us| return us;
+    for (f.store.nav_markers) |nm| {
+        if (nm.Seq == entry.Seq) {
+            if (b.chat.timestamp(nm.StartedAt)) |us| return us;
+            break;
+        }
+    }
+    return null;
+}
+
 /// Scans persistent thread markers plus loaded timeline segments to extract one
 /// chronological navigation node per user-initiated message, including earlier
 /// unloaded pages and initial loading before the full timeline arrives.
@@ -145,6 +157,7 @@ pub fn extractMarkers(f: *b.Frame) !void {
                 .kind = if (is_steer) .steer else .user,
                 .title = b.fallback(nm.Title, fallback_title),
                 .preview = nm.Preview,
+                .started_at_us = b.chat.timestamp(nm.StartedAt),
             });
         }
     }
@@ -163,6 +176,7 @@ pub fn extractMarkers(f: *b.Frame) !void {
                 .kind = .user,
                 .title = sp.title,
                 .preview = sp.preview,
+                .started_at_us = markerTimestampUs(f, e),
             });
         } else if (b.same(e.Kind, "steer")) {
             const sp = splitHeadline(e.Text, f.s.tr("Steering message", "中途插话"));
@@ -174,6 +188,7 @@ pub fn extractMarkers(f: *b.Frame) !void {
                 .kind = .steer,
                 .title = sp.title,
                 .preview = sp.preview,
+                .started_at_us = markerTimestampUs(f, e),
             });
         }
     }
@@ -488,8 +503,17 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     if (nav.hovered) |hi| {
         const m = markers[hi];
         const ty = tickY(rail, hi, markers.len);
+        const time_lbl = if (m.started_at_us) |us|
+            try b.chat.formatLocalTimestamp(c.temp(), us, f.s.now_unix)
+        else
+            "";
         const pop_w: f32 = 248;
-        const pop_h: f32 = if (m.preview.len > 0) 76 else 54;
+        const has_preview = m.preview.len > 0;
+        const has_time = time_lbl.len > 0;
+        const pop_h: f32 = if (has_preview)
+            (if (has_time) @as(f32, 91) else 76)
+        else
+            (if (has_time) @as(f32, 72) else 54);
         const pop_y = std.math.clamp(ty - pop_h / 2, timeline_rect.y + 8, @max(timeline_rect.y + 8, timeline_rect.bottom() - pop_h - 8));
         const pop = rect(@min(rail.right() + 8, timeline_rect.right() - pop_w), pop_y, pop_w, pop_h);
         try c.pushOverlay(null, false);
@@ -499,7 +523,7 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
             if (original.segment_key == m.segment_key) break i;
         } else hi;
         const pos_lbl = try std.fmt.allocPrint(c.temp(), "{d} / {d}", .{ chronological + 1, nav.markers.items.len });
-        const pos_w = try b.textWidth(c, pos_lbl, 10.5, .medium) + 4;
+        const pos_w = try b.tnumWidth(c, pos_lbl, 10.5, .regular);
         const loading_this = !m.loaded and nav.pending_jump_seq == m.seq;
         const dot_col = if (loading_this) c.palette.accent else m.kind.color(c.palette, true);
         const hdr_lbl = if (m.loaded)
@@ -510,11 +534,16 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
             try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ m.kind.label(f.s), f.s.tr("Click to load", "点击加载") });
         const hdr_col = if (loading_this) c.palette.accent else if (m.kind.isPriority()) dot_col else c.palette.text_muted;
         try c.box(rect(pop.x + 11, pop.y + 13, 6, 6), 3, dot_col);
-        try c.labelWeight(rect(pop.x + 22, pop.y + 7, pop.w - 34 - pos_w, 18), hdr_lbl, 11, .medium, hdr_col, false);
-        try c.labelStyled(rect(pop.right() - pos_w - 10, pop.y + 7, pos_w, 18), pos_lbl, .{ .px = 10.5, .align_x = .right, .color = c.palette.text_subtle });
+        try c.labelWeight(rect(pop.x + 22, pop.y + 7, @max(0, pop.w - 39 - pos_w), 18), hdr_lbl, 11, .medium, hdr_col, false);
+        try b.composer.drawTnumLabel(c, rect(pop.right() - pos_w - 11, pop.y + 7, pos_w + 1, 18), pos_lbl, 10.5, .regular, false, c.palette.text_subtle);
         try c.labelWeight(rect(pop.x + 11, pop.y + 27, pop.w - 22, 20), m.title, 12.5, .medium, c.palette.text, false);
-        if (m.preview.len > 0) {
-            try c.label(rect(pop.x + 11, pop.y + 48, pop.w - 22, 20), m.preview, 11.5, c.palette.text_muted, false);
+        if (has_preview) {
+            try c.label(rect(pop.x + 11, pop.y + 48, pop.w - 22, if (has_time) 18 else 20), m.preview, 11.5, c.palette.text_muted, false);
+        }
+        if (has_time) {
+            const time_y = pop.y + (if (has_preview) @as(f32, 68) else 49);
+            try c.icon(.clock, rect(pop.x + 11, time_y + 2.5, 11, 11), c.palette.icon_muted);
+            try b.composer.drawTnumLabel(c, rect(pop.x + 26, time_y, pop.w - 37, 16), time_lbl, 11, .regular, false, c.palette.text_subtle);
         }
     }
 }
@@ -525,4 +554,106 @@ test "navigator left rail, sparse thresholds and slot pitch" {
     try std.testing.expect(railRect(rect(0, 0, 840, 300), 0, 0, 500) == null);
     try std.testing.expectEqual(@as(f32, 4), railRect(rect(0, 0, 839, 300), 0, 1, 61).?.x);
     try std.testing.expectEqual(@as(f32, 33), railRect(rect(0, 0, 840, 300), 0, 3, 0).?.h);
+}
+
+test "navigator tooltip carries consistent local timestamps for unloaded and loaded markers" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ts_prev2 = b.chat.timestamp("2026-12-17T08:15:00Z").?;
+    const ts_prev1 = b.chat.timestamp("2026-12-18T14:32:00Z").?;
+    const ts_today = b.chat.timestamp("2026-12-19T14:58:56Z").?;
+    const ts_run_fb = b.chat.timestamp("2026-12-19T15:01:02Z").?;
+    const now_unix = @divFloor(b.chat.timestamp("2026-12-19T15:16:27Z").?, 1_000_000);
+
+    // Distinct local strings separate day-before-yesterday, yesterday, and today.
+    const lbl_prev2 = try b.chat.formatLocalTimestamp(a, ts_prev2, now_unix);
+    defer a.free(lbl_prev2);
+    const lbl_prev1 = try b.chat.formatLocalTimestamp(a, ts_prev1, now_unix);
+    defer a.free(lbl_prev1);
+    const lbl_today = try b.chat.formatLocalTimestamp(a, ts_today, now_unix);
+    defer a.free(lbl_today);
+    try t.expect(!std.mem.eql(u8, lbl_prev2, lbl_prev1));
+    try t.expect(!std.mem.eql(u8, lbl_prev1, lbl_today));
+    try t.expectEqual(@as(usize, 11), lbl_prev2.len); // MM-DD HH:MM
+    try t.expectEqual(@as(usize, 11), lbl_prev1.len); // MM-DD HH:MM
+    try t.expectEqual(@as(usize, 8), lbl_today.len); // HH:MM:SS
+
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "nav-time");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    state.language = .zh_CN;
+    state.now_unix = now_unix;
+
+    const snap = try b.p.parse(b.p.Snapshot, a,
+        \\{"CutoffSeq":60,"HasOlder":true,
+        \\"Projects":[{"ID":"p1","Name":"Proj"}],
+        \\"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],
+        \\"Runs":[{"ID":"r4","ThreadID":"t1","State":"completed","CreatedAt":"2026-12-19T15:01:02Z"}],
+        \\"NavMarkers":[
+        \\  {"ID":"m1","Seq":10,"Kind":"input","Title":"前天的问题","Preview":"历史预览","StartedAt":"2026-12-17T08:15:00Z"},
+        \\  {"ID":"m2","Seq":20,"Kind":"steer","Title":"昨天的插话","StartedAt":"2026-12-18T14:32:00Z"},
+        \\  {"ID":"m3","Seq":50,"Kind":"input","Title":"今天的消息","StartedAt":"2026-12-19T14:58:56Z"},
+        \\  {"ID":"m4","Seq":55,"Kind":"input","Title":"无条目标记回退Run时间","StartedAt":"2026-12-19T15:01:02Z"}
+        \\],
+        \\"Timeline":[
+        \\  {"ID":"m3","Seq":50,"Kind":"input","StartedAt":"2026-12-19T14:58:56Z","Text":"今天的消息\n第二行预览"},
+        \\  {"ID":"m4","Seq":55,"RunID":"r4","Kind":"input","Text":"无条目标记回退Run时间"}
+        \\]}
+    );
+    try store.select("p1", "t1");
+    try store.applySnapshot(snap, "t1");
+
+    try c.beginFrame(900, 600, 1, 1.0);
+    var f = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = store.snapshot.?.value,
+        .thread = store.snapshot.?.value.Threads.?[0],
+    };
+    try state.timeline.segments.append(a, .{ .kind = .entry, .start = 0, .end = 1, .key = 101 });
+    try state.timeline.segments.append(a, .{ .kind = .entry, .start = 1, .end = 2, .key = 102 });
+    try extractMarkers(&f);
+
+    const markers = state.timeline.navigator.markers.items;
+    try t.expectEqual(@as(usize, 4), markers.len);
+    try t.expect(!markers[0].loaded);
+    try t.expect(!markers[1].loaded);
+    try t.expect(markers[2].loaded);
+    try t.expect(markers[3].loaded);
+    // Unloaded and loaded markers resolve identical microsecond timestamps.
+    try t.expectEqual(ts_prev2, markers[0].started_at_us.?);
+    try t.expectEqual(ts_prev1, markers[1].started_at_us.?);
+    try t.expectEqual(ts_today, markers[2].started_at_us.?);
+    try t.expectEqual(ts_run_fb, markers[3].started_at_us.?);
+
+    const area = rect(0, 0, 900, 600);
+    const rail = railRect(area, state.timeline.top_pad, markers.len, 500).?;
+
+    // Hover unloaded marker #0 with timestamp vs without timestamp -> overlay renders extra clock + time glyphs.
+    c.pointer = .{ .x = rail.x + 8, .y = tickY(rail, 0, markers.len) };
+    try paint(&f, area);
+    try t.expectEqual(@as(?usize, 0), state.timeline.navigator.hovered);
+    try t.expect(c.layer.children.items.len > 0);
+    const with_ts_count = c.layer.children.items[c.layer.children.items.len - 1].scene.items.items.len;
+
+    state.timeline.navigator.markers.items[0].started_at_us = null;
+    try c.beginFrame(900, 600, 1, 2.0);
+    c.pointer = .{ .x = rail.x + 8, .y = tickY(rail, 0, markers.len) };
+    try paint(&f, area);
+    try t.expect(c.layer.children.items.len > 0);
+    const no_ts_count = c.layer.children.items[c.layer.children.items.len - 1].scene.items.items.len;
+    try t.expect(with_ts_count >= no_ts_count + 8);
+
+    // Hover loaded marker #2 with timestamp -> overlay renders popover with clock + time glyphs too.
+    try c.beginFrame(900, 600, 1, 3.0);
+    c.pointer = .{ .x = rail.x + 8, .y = tickY(rail, 2, markers.len) };
+    try paint(&f, area);
+    try t.expectEqual(@as(?usize, 2), state.timeline.navigator.hovered);
+    try t.expect(c.layer.children.items.len > 0);
+    const loaded_count = c.layer.children.items[c.layer.children.items.len - 1].scene.items.items.len;
+    try t.expect(loaded_count >= 15);
 }
