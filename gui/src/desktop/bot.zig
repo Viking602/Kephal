@@ -862,3 +862,275 @@ test "Bot outgoing bubble, typing indicator, and incoming reply animate smoothly
     _ = try d.frame(1000, 720, 1, now, false);
     try t.expect(!d.c.needsFrame());
 }
+
+test "Bot progressive segmented bubbles arrive while busy, cluster tightly, and settle to 0 FPS" {
+    const t = std.testing;
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.store.connected = true;
+    d.prefs.value.ReduceMotion = false;
+    d.work.bot_active = true;
+    d.work.bot_details = false;
+
+    const loadState = struct {
+        fn apply(desk: *Desktop, json: []const u8) !void {
+            const next = try p.parse(p.BotState, desk.a, json);
+            const rows = try root.wb.bot.entries(next.arena.allocator(), next.value.messages);
+            try desk.bots.updateRows(rows, next.value.has_older, false);
+            if (desk.bots.snapshot) |prev| prev.deinit();
+            desk.bots.snapshot = next;
+            desk.bots.revision +%= 1;
+        }
+    }.apply;
+
+    // Seed an idle user message first.
+    try loadState(&d,
+        \\{"bot_id":"x","busy":true,"active_message":"u1","bots":[{"id":"x","name":"小助手"}],"messages":[
+        \\ {"role":"user","id":"u1","turn_id":"u1","created_at":"2026-12-19T04:47:00Z","content":"看看开放的issue"}
+        \\]}
+    );
+    var now: f64 = 1.0;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expect(d.work.timeline.show_now);
+
+    // Segment 1 arrives while Bot is still busy: pops in, typing indicator stays below.
+    try loadState(&d,
+        \\{"bot_id":"x","busy":true,"active_message":"u1","bots":[{"id":"x","name":"小助手"}],"messages":[
+        \\ {"role":"user","id":"u1","turn_id":"u1","created_at":"2026-12-19T04:47:00Z","content":"看看开放的issue"},
+        \\ {"role":"assistant","id":"s1","turn_id":"u1","created_at":"2026-12-19T04:47:01Z","content":"我去查一下 Kephal 当前的开放 Issue。"}
+        \\]}
+    );
+    now += 0.1;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expectEqual(@as(usize, 2), d.bots.timeline.items.len);
+    try t.expect(d.work.timeline.show_now);
+    try t.expect(d.work.timeline.arrival_times.count() == 1);
+    try t.expect(d.c.needsFrame());
+
+    // Segment 2 arrives while still busy: both bubbles stack cleanly, typing indicator stays below.
+    try loadState(&d,
+        \\{"bot_id":"x","busy":true,"active_message":"u1","bots":[{"id":"x","name":"小助手"}],"messages":[
+        \\ {"role":"user","id":"u1","turn_id":"u1","created_at":"2026-12-19T04:47:00Z","content":"看看开放的issue"},
+        \\ {"role":"assistant","id":"s1","turn_id":"u1","created_at":"2026-12-19T04:47:01Z","content":"我去查一下 Kephal 当前的开放 Issue。"},
+        \\ {"role":"assistant","id":"s2","turn_id":"u1","created_at":"2026-12-19T04:47:03Z","content":"目前有 2 个开放 Issue。"}
+        \\]}
+    );
+    now += 0.4;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expectEqual(@as(usize, 3), d.bots.timeline.items.len);
+    try t.expect(d.work.timeline.show_now);
+    try t.expect(d.work.timeline.arrival_times.count() >= 1);
+
+    // Final segment arrives and busy turns false: settles cleanly to 0 FPS.
+    try loadState(&d,
+        \\{"bot_id":"x","busy":false,"bots":[{"id":"x","name":"小助手"}],"messages":[
+        \\ {"role":"user","id":"u1","turn_id":"u1","created_at":"2026-12-19T04:47:00Z","content":"看看开放的issue"},
+        \\ {"role":"assistant","id":"s1","turn_id":"u1","created_at":"2026-12-19T04:47:01Z","content":"我去查一下 Kephal 当前的开放 Issue。"},
+        \\ {"role":"assistant","id":"s2","turn_id":"u1","created_at":"2026-12-19T04:47:03Z","content":"目前有 2 个开放 Issue。"},
+        \\ {"role":"assistant","id":"s3","turn_id":"u1","created_at":"2026-12-19T04:47:04Z","content":"需要我先处理哪一个？"}
+        \\]}
+    );
+    now += 0.4;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expectEqual(@as(usize, 4), d.bots.timeline.items.len);
+    try t.expect(!d.work.timeline.show_now);
+    now += 0.40;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expectEqual(@as(usize, 0), d.work.timeline.arrival_times.count());
+    now += 0.10;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expect(!d.c.needsFrame());
+}
+
+test "Bot scroll-blit matches whole GPU render without horizontal clipping seams" {
+    const t = std.testing;
+    const R = root.ui.gpu.Renderer;
+    const width: u32 = 1000;
+    const height: u32 = 720;
+    const scale: f32 = 1.25;
+    const pw: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(width)) * scale));
+    const ph: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(height)) * scale));
+    const r = R.open(null, pw, ph, scale) catch return error.SkipZigTest;
+    defer r.close();
+
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, r);
+    defer d.deinit();
+    d.bind(null);
+    d.store.connected = true;
+    d.prefs.value.ReduceMotion = true;
+    d.prefs.value.Theme = "spring_missive";
+    d.prefs.value.Appearance = "light";
+    d.work.bot_active = true;
+    d.work.bot_details = false;
+
+    const json =
+        \\{"bot_id":"x","busy":false,"bots":[{"id":"x","name":"小助手"}],"messages":[
+        \\ {"role":"user","id":"m1","turn_id":"t1","created_at":"2026-12-19T04:47:00Z","content":"分析一下哪些issue值得吸收"},
+        \\ {"role":"assistant","id":"m2","turn_id":"t1","created_at":"2026-12-19T04:47:02Z","content":"我去看看这几个 issue 的具体内容再分析。"},
+        \\ {"role":"assistant","id":"m3","turn_id":"t1","created_at":"2026-12-19T04:47:10Z","content":"**建议先做：#51 显示真实时间**\n\n- 纯前端改动，不碰 daemon 执行链路\n- 用户痛点真实，验收标准清晰\n- 评论补充的 tooltip 显示绝对时间\n- 统一时间来源和本地时区格式化\n\n**可以吸收，但排第二：#26 Linux 检测并启动系统终端**\n\n- 范围局部，不影响其他平台和核心运行时\n- 价值中等，面向想用自己桌面终端的用户\n- 与开放 PR #18 有交集，建议先对齐\n- 注意保留内置终端作为兜底\n\n**价值高但成本大：#40 omp 独立供应商**\n\n- 真正的价值在于运行时 profile 抽象：`--help` 探测\n- 顺带解决硬编码 flag 的脆弱性（`--no-themes`）\n- 但涉及多个核心模块，改动面大\n\n**暂不建议：#48 按难度自动选思考等级**\n\n- 收益不确定、成本最高\n- 首要任务是性能与稳定性\n- 自动判断难度本身容易做成玄学\n\n一句话结论：#51 立刻吸收，#26 其次，#40 吸收抽象，#48 观望。"},
+        \\ {"role":"user","id":"m4","turn_id":"t2","created_at":"2026-12-19T04:48:00Z","content":"先看 #51 吧"},
+        \\ {"role":"assistant","id":"m5","turn_id":"t2","created_at":"2026-12-19T04:48:05Z","content":"好的，我来整理 #51 的改动范围和验收步骤。\n\n- 检查消息时间戳来源\n- 补齐本地日期与时间格式\n- 保持相对时间作为补充展示\n- 覆盖跨天与夏令时边界\n- 补充单元测试验证不同时区与 DST 偏移\n- 检查消息导航刻度条 tooltip 的完整时间显示\n- 验证长会话滚动时的时间显示稳定性\n- 最后运行全量 GUI 测试套件确认无回归"},
+        \\ {"role":"user","id":"m6","turn_id":"t3","created_at":"2026-12-19T04:49:00Z","content":"继续分析 #26 和 #40"},
+        \\ {"role":"assistant","id":"m7","turn_id":"t3","created_at":"2026-12-19T04:49:10Z","content":"好的，下面是更详细的拆解：\n\n- #26：优先检测系统默认终端（kitty、alacritty、wezterm、gnome-terminal、konsole）\n- #26：找不到系统终端时自动回退到内置 libghostty-vt 终端\n- #40：抽象 runtime profile 结构，把二进制路径、参数模板和探测命令统一管理\n- #40：支持用 `--help` 动态探测可用 flag，替代写死的 `--no-themes`\n- #40：保持会话目录隔离与 OAuth 凭证隔离不变"}
+        \\]}
+    ;
+    const next = try p.parse(p.BotState, d.a, json);
+    const rows = try root.wb.bot.entries(next.arena.allocator(), next.value.messages);
+    try d.bots.updateRows(rows, next.value.has_older, false);
+    d.bots.snapshot = next;
+    d.bots.revision +%= 1;
+
+    var now: f64 = 1.0;
+    // Settle initial measurements & layout.
+    for (0..4) |_| {
+        _ = try d.frame(pw, ph, scale, now, false);
+        now += 0.016;
+    }
+    try t.expect(d.work.timeline.list.maxScroll() > 400);
+
+    // Jump to the top, then scroll down across multiple frames past the composer height
+    // so content rasterized near the bottom island border rises into the visible chat viewport.
+    d.work.timeline.list.setStickToBottom(false);
+    d.work.timeline.list.scrollTo(0);
+    _ = try d.frame(pw, ph, scale, now, false);
+    now += 0.016;
+
+    const deltas = [_]f64{ 28, 26, 24, 22, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, -18, -14, 21, 16 };
+    var saw_scroll_blit = false;
+    for (deltas) |dy| {
+        const cur = d.work.timeline.list.scroll_y;
+        d.work.timeline.list.scrollTo(cur + dy);
+        _ = try d.frame(pw, ph, scale, now, false);
+        now += 0.016;
+        if (d.c.scene.scroll_blit != null) saw_scroll_blit = true;
+    }
+    try t.expect(saw_scroll_blit);
+    try t.expect(d.c.cache.scroll_blit_valid);
+
+    // Compare the accumulated scroll-blit surface against a clean full-frame GPU render
+    // across both the main chat viewport and the gap below the composer dock.
+    const stage = d.work.stage_rect;
+    const dock = d.work.compose.dock_rect;
+    const x0: usize = @intFromFloat(@ceil((stage.x + 1) * scale));
+    const y0: usize = @intFromFloat(@ceil((stage.y + 58) * scale));
+    const x1: usize = @intFromFloat(@floor((stage.right() - 1) * scale));
+    const y1: usize = @intFromFloat(@floor((stage.bottom() - 1) * scale));
+    const dock_x0: usize = @intFromFloat(@floor((dock.x - 16) * scale));
+    const dock_y0: usize = @intFromFloat(@floor((dock.y - 16) * scale));
+    const dock_x1: usize = @intFromFloat(@ceil((dock.right() + 16) * scale));
+    const dock_y1: usize = @intFromFloat(@ceil((dock.bottom() + 16) * scale));
+    const expected = try t.allocator.alloc(u8, @as(usize, pw) * ph * 4);
+    defer t.allocator.free(expected);
+    const actual = try t.allocator.alloc(u8, @as(usize, pw) * ph * 4);
+    defer t.allocator.free(actual);
+    const stride = @as(usize, pw) * 4;
+    try r.readback(actual, stride);
+    try r.begin();
+    try d.c.scene.renderWhole(r, false);
+    try r.readback(expected, stride);
+    var mismatches: usize = 0;
+    for (y0..y1) |py| {
+        for (x0..x1) |px| {
+            if (px >= dock_x0 and px < dock_x1 and py >= dock_y0 and py < dock_y1) continue;
+            const off = py * stride + px * 4;
+            var diff: u8 = 0;
+            for (0..4) |ch| {
+                const a = expected[off + ch];
+                const b_ch = actual[off + ch];
+                const dch: u8 = if (a > b_ch) a - b_ch else b_ch - a;
+                if (dch > diff) diff = dch;
+            }
+            if (diff > 2) mismatches += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 0), mismatches);
+}
+
+test "Chat and Bot headers render translucent Liquid Glass with divider over scrolled rows without GPU spikes" {
+    const t = std.testing;
+    const R = root.ui.gpu.Renderer;
+    const width: u32 = 1040;
+    const height: u32 = 680;
+    const scale: f32 = 1.25;
+    const pw: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(width)) * scale));
+    const ph: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(height)) * scale));
+
+    for ([_]bool{ true, false }) |is_bot| {
+        const r = R.open(null, pw, ph, scale) catch return error.SkipZigTest;
+        defer r.close();
+        var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, r);
+        defer d.deinit();
+        d.bind(null);
+        d.store.connected = true;
+        d.prefs.value.ReduceMotion = true;
+        d.prefs.value.Theme = "spring_missive";
+        d.prefs.value.Appearance = "light";
+        d.work.bot_details = false;
+        d.work.workspace_open = !is_bot;
+
+        if (is_bot) {
+            d.work.bot_active = true;
+            const json =
+                \\{"bot_id":"x","busy":false,"bots":[{"id":"x","name":"小助手"}],"messages":[
+                \\ {"role":"user","id":"m1","turn_id":"t1","created_at":"2026-12-19T04:47:00Z","content":"分析一下哪些issue值得吸收"},
+                \\ {"role":"assistant","id":"m2","turn_id":"t1","created_at":"2026-12-19T04:47:10Z","content":"| # | 标题 | 优先级 | 结论 |\n|---|---|---|---|\n| #51 | 显示真实时间 | P0 | 建议先做 |\n| #26 | Linux 检测并启动系统终端 | P1 | 可以吸收 |\n| #40 | omp 独立供应商 | P2 | 吸收抽象 |\n| #48 | 按难度自动选思考等级 | P3 | 暂不建议 |\n\n- 纯前端/数据展示层改动，不碰 daemon 执行链路\n- 用户痛点真实，跨天翻记录可区分日期\n- 评论补充的消息导航刻度条 tooltip 也一并覆盖\n- 范围局部，不影响其他平台和核心运行时\n- 保持会话目录隔离与 OAuth 凭证隔离不变\n- 最后运行全量 GUI 测试套件确认无回归\n\n一句话结论：#51 立刻吸收，#26 其次，#40 吸收抽象，#48 观望。"},
+                \\ {"role":"user","id":"m3","turn_id":"t2","created_at":"2026-12-19T04:48:00Z","content":"继续展开"},
+                \\ {"role":"assistant","id":"m4","turn_id":"t2","created_at":"2026-12-19T04:48:08Z","content":"好的，以下是详细拆解和验收清单：\n\n1. 检查时间戳来源与本地时区转换\n2. 补齐跨天日期与夏令时边界单元测试\n3. 在消息导航刻度条 tooltip 展示完整时间\n4. 保持相对时间作为补充展示\n5. 验证长对话滚动性能与 0 FPS 静息"}
+                \\]}
+            ;
+            const next = try p.parse(p.BotState, d.a, json);
+            const rows = try root.wb.bot.entries(next.arena.allocator(), next.value.messages);
+            try d.bots.updateRows(rows, next.value.has_older, false);
+            d.bots.snapshot = next;
+            d.bots.revision +%= 1;
+        } else {
+            d.work.bot_active = false;
+            try d.store.select("p1", "th1");
+            const snap_json =
+                \\{"Projects":[{"ID":"p1","Name":"Kephal","Path":"D:/code/Akivili"}],
+                \\"Threads":[{"ID":"th1","ProjectID":"p1","Title":"Bot滚动问题修正","Runtime":"codex"}],
+                \\"Timeline":[
+                \\ {"Seq":1,"ID":"e1","Kind":"input","Text":"修复 Bot 滚动和 Windows GPU 获取"},
+                \\ {"Seq":2,"ID":"e2","Kind":"assistant","Text":"已定位并修复问题：\n\n1. 为 `scroll_blit` 补齐外层圆角裁剪，消除水平条纹\n2. 接入 Windows DXGI + WDDM `D3DKMTQueryStatistics`\n3. 补充端到端 D3D11 像素级与性能回归测试\n\n```zig\nconst lens = theme.regularGlass(p, short, scale, fill, 0.48, clear);\n```\n\n- 保持静息 0 FPS\n- 保持四分之一分辨率下采样模糊\n- 避免重复嵌套模糊造成 GPU 升高\n- 所有 7 套主题明暗双模式均保持高可读性\n- 校验全部 PE/DLL 依赖加载正常"},
+                \\ {"Seq":3,"ID":"e3","Kind":"input","Text":"再确认一下顶部玻璃效果"},
+                \\ {"Seq":4,"ID":"e4","Kind":"assistant","Text":"好的，已将常规对话与 Bot 对话顶栏统一接入透明液态玻璃与 1px 底部分割线：\n\n- 滚动时消息柔和潜入顶部液态玻璃之后\n- 底部分割线与 7px 滚动唇阴影提供清晰层次\n- 顶部玻璃固定使用 down=4 四分之一分辨率缓存"}
+                \\],"CutoffSeq":1}
+            ;
+            try d.store.applySnapshot(try p.parse(p.Snapshot, d.a, snap_json), "th1");
+        }
+
+        var now: f64 = 1.0;
+        for (0..4) |_| {
+            _ = try d.frame(pw, ph, scale, now, false);
+            now += 0.016;
+        }
+        try t.expect(d.work.timeline.list.maxScroll() > 140);
+
+        // Scroll mid-page so content visibly sits behind the top translucent glass header.
+        d.work.timeline.list.setStickToBottom(false);
+        d.work.timeline.list.scrollTo(90);
+        _ = try d.frame(pw, ph, scale, now, false);
+        now += 0.016;
+        // Steady scroll frames: must reuse scroll_blit and keep blur passes bounded (header + composer <= 4 passes).
+        var max_scroll_blurs: u32 = 0;
+        for ([_]f64{ 16, 14, 12, 10, 8 }) |dy| {
+            d.work.timeline.list.scrollTo(d.work.timeline.list.scroll_y + dy);
+            _ = try d.frame(pw, ph, scale, now, false);
+            max_scroll_blurs = @max(max_scroll_blurs, r.stats.blur_passes);
+            now += 0.016;
+            try t.expect(d.c.cache.scroll_blit_valid);
+        }
+        // Verify glass lens count: only 2 retained lenses (composer + header), zero prefix blurs!
+        try t.expect(d.c.cache.glass_count == 2);
+        try t.expect(max_scroll_blurs <= 4);
+
+        // First stationary frame transitions cleanly out of scroll_blit; subsequent stationary
+        // frames (e.g., composer cursor blink / hover) must incur 0 blur passes!
+        _ = try d.frame(pw, ph, scale, now, false);
+        now += 0.016;
+        d.c.cache.full = null;
+        _ = try d.frame(pw, ph, scale, now, false);
+        try t.expectEqual(@as(u32, 0), r.stats.blur_passes);
+    }
+}

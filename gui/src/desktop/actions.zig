@@ -720,7 +720,20 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.changed();
         },
         .switch_studio_mode => |v| try d.switchMode(v),
-        .refresh_quotas => |force| try d.rpc("providers.quotas", p.ProviderQuotasParams{ .force = force }),
+        .refresh_quotas => |force| {
+            if (force) {
+                if (d.worker == null) return;
+                data.beginManualQuotaRefresh(d, 2);
+                d.rpc("providers.quotas", p.ProviderQuotasParams{ .force = true }) catch |err| {
+                    data.finishManualQuotaRequest(d, @errorName(err));
+                };
+                d.rpc("probe", p.ProbeParams{ .Force = true, .ManualQuota = true }) catch |err| {
+                    data.finishManualQuotaRequest(d, @errorName(err));
+                };
+            } else {
+                try d.rpc("providers.quotas", p.ProviderQuotasParams{ .cached_only = true });
+            }
+        },
         .set_context_window => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
             if (tid.len > 0) try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = tid, .ContextWindow = .{ .Tokens = v.tokens } });
@@ -1357,6 +1370,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .updater_open_downloaded => |v| return d.rpc("updater.open_downloaded", .{ .Reveal = v.reveal }),
         .runtime_login => |s| return d.rpc("runtime.auth.login", .{ .Runtime = s }),
         .runtime_logout => |s| return d.rpc("runtime.auth.logout", .{ .Runtime = s }),
+        .runtime_check_status => |s| return d.rpc("probe", p.ProbeParams{ .Runtime = s, .Force = true }),
         .runtime_oauth_login => |v| return d.rpc("runtime.auth.login", .{ .Runtime = v.runtime, .Provider = v.provider }),
         .runtime_oauth_logout => |v| return d.rpc("runtime.auth.logout", .{ .Runtime = v.runtime, .Provider = v.provider, .CredentialID = v.credential_id }),
         .runtime_install => |s| return d.rpc("runtime.install", .{ .Runtime = s }),

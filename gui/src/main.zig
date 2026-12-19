@@ -273,15 +273,16 @@ const Host = struct {
             }
         }
         var drained_work = false;
-        if (d.awakened or d.store.refresh_snapshot or d.store.refresh_nav_markers) {
+        if (d.awakened or d.store.refresh_snapshot or d.store.refresh_nav_markers or (d.pane_reload_pending and d.store.connected and d.starter == null)) {
             const before = d.store.dirty_any;
             const requested = d.c.requested;
             const term_seq_before = d.terminal_seq;
+            const files_ticket_before = d.files_refresh_ticket;
             d.drain() catch |err| {
                 logGuiError(d.io, d.config.dir, "dispatch.drain", err);
                 d.notice(@errorName(err));
             };
-            if (d.store.dirty_any != before or (d.c.requested and !requested) or d.terminal_seq != term_seq_before) {
+            if (d.store.dirty_any != before or (d.c.requested and !requested) or d.terminal_seq != term_seq_before or d.files_refresh_ticket != files_ticket_before) {
                 loop.allow_followup = true;
                 drained_work = true;
             }
@@ -750,14 +751,23 @@ fn desktopConfig(opts: Opts, dir: []const u8, exe: []const u8) root.Config {
     return config;
 }
 
+const EarlyTickets = struct {
+    snapshot: ?u64 = null,
+    files: ?u64 = null,
+};
+
 /// Queues the bootstrap RPCs before the window opens. Terminal mode shows no
 /// provider state, so it sends no probe before its first prompt (design decision f).
-fn submitEarly(w: *app.worker.AsyncWorker, surface: root.wb.Surface, snap_body: []const u8) ?u64 {
+fn submitEarly(w: *app.worker.AsyncWorker, surface: root.wb.Surface, snap_body: []const u8, files_body: ?[]const u8) EarlyTickets {
     const ticket = w.submit("snapshot", "", snap_body, 10000) catch null;
     _ = w.submit("ping", "", "null", 3000) catch {};
     _ = w.submit("settings.get", "", "null", 5000) catch {};
+    const files_ticket = if (surface.chrome().workspace_pane)
+        if (files_body) |body| w.submit("files", "", body, 10000) catch null else null
+    else
+        null;
     if (surface != .terminal) _ = w.submit("probe", "", "{\"CachedOnly\":true}", 20000) catch {};
-    return ticket;
+    return .{ .snapshot = ticket, .files = files_ticket };
 }
 
 fn initialWindowFromPrefs(saved: app.prefs.Prefs, system_dark: bool) kit.platform.InitialWindow {
@@ -831,7 +841,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var early_worker: ?*app.worker.AsyncWorker = null;
-    var early_snapshot_ticket: ?u64 = null;
+    var early_tickets: EarlyTickets = .{};
     errdefer if (early_worker) |w| w.destroy();
     if (!opts.smoke and !opts.offline) {
         if (app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = init.io, .data_dir = dir }, 0, Host.earlyWake, &host)) |w| {
@@ -840,7 +850,17 @@ pub fn main(init: std.process.Init) !void {
             // in parallel while the OS creates the window and GPU resources.
             const snap_body = std.json.Stringify.valueAlloc(a, app.protocol.ThreadParams{ .ThreadID = saved_thread }, .{ .emit_null_optional_fields = false }) catch "{\"ThreadID\":\"\"}";
             const launch = root.startSurface(opts.surface, if (saved_prefs) |sp| sp.value else .{});
-            early_snapshot_ticket = submitEarly(w, launch, snap_body);
+            const files_body: ?[]const u8 = if (saved_prefs) |sp| blk: {
+                const pv = sp.value;
+                if (launch.chrome().workspace_pane and pv.ShowWorkspace and pv.WorkspacePage == 0 and (pv.Project.len > 0 or pv.Thread.len > 0)) {
+                    break :blk std.json.Stringify.valueAlloc(a, app.protocol.FileParams{
+                        .ProjectID = pv.Project,
+                        .ThreadID = pv.Thread,
+                    }, .{ .emit_null_optional_fields = false }) catch null;
+                }
+                break :blk null;
+            } else null;
+            early_tickets = submitEarly(w, launch, snap_body, files_body);
         } else |_| {}
     }
 
@@ -897,7 +917,7 @@ pub fn main(init: std.process.Init) !void {
     if (!opts.offline) {
         if (early_worker) |w| {
             early_worker = null;
-            d.attachEarlyWorker(w, early_snapshot_ticket) catch |err| {
+            d.attachEarlyWorker(w, early_tickets.snapshot, early_tickets.files) catch |err| {
                 logGuiError(init.io, dir, "startup.attach_worker", err);
                 d.notice(@errorName(err));
             };
@@ -980,7 +1000,7 @@ test "the early worker sends no probe before a terminal window opens" {
         defer t.allocator.free(path);
         const w = try app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
         defer w.destroy();
-        _ = submitEarly(w, surface, "{}");
+        _ = submitEarly(w, surface, "{}", null);
         w.flushPending();
         var methods: usize = 0;
         var probes: usize = 0;
@@ -991,6 +1011,25 @@ test "the early worker sends no probe before a terminal window opens" {
         }
         try t.expectEqual(@as(usize, if (surface == .terminal) 3 else 4), methods);
         try t.expectEqual(@as(usize, @intFromBool(surface != .terminal)), probes);
+    }
+    // With an open file explorer on a workspace-capable surface, submitEarly prefetches "files".
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(path);
+        const w = try app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
+        defer w.destroy();
+        const tickets = submitEarly(w, .desktop, "{}", "{\"ProjectID\":\"p1\",\"ThreadID\":\"t1\"}");
+        try t.expect(tickets.snapshot != null);
+        try t.expect(tickets.files != null);
+        w.flushPending();
+        var files_reqs: usize = 0;
+        while (w.take()) |req| {
+            defer req.deinit();
+            if (std.mem.eql(u8, req.method, "files")) files_reqs += 1;
+        }
+        try t.expectEqual(@as(usize, 1), files_reqs);
     }
 }
 
