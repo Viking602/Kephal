@@ -283,7 +283,8 @@ pub fn runCommand(ar: Allocator, root: Str, command: Str, cancel: *const std.ato
         .cwd = root,
         .env = &env,
         .timeout_ms = 30_000,
-        .max_output = 32 * 1024,
+        // Retain up to 64 KiB per stream; `proc.run` drains remaining output until normal exit without killing the child.
+        .max_output = 64 * 1024,
         .cancel = cancel,
     });
     if (out.canceled) return error.Canceled;
@@ -337,4 +338,13 @@ test "Bot file tools reject escapes and stale edits, and atomically create rathe
     const cmd_out = try runCommand(ar, root, "echo bot-direct-ok", &cancel);
     try t.expect(std.mem.indexOf(u8, cmd_out, "bot-direct-ok") != null);
     try t.expect(std.mem.indexOf(u8, cmd_out, "\"exit_code\":0") != null);
+
+    // Output larger than the capture cap drains to completion and returns exit_code 0 with truncated=true.
+    const noisy_cmd: Str = if (builtin.os.tag == .windows)
+        "for /L %i in (1,1,1200) do @echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    else
+        "i=0; while [ $i -lt 1200 ]; do echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; i=$((i+1)); done";
+    const noisy_out = try runCommand(ar, root, noisy_cmd, &cancel);
+    try t.expect(std.mem.indexOf(u8, noisy_out, "\"exit_code\":0") != null);
+    try t.expect(std.mem.indexOf(u8, noisy_out, "\"truncated\":true") != null);
 }

@@ -3,9 +3,9 @@
 //! subagents. The bridge adds Token and ThreadID (the calling session) to the
 //! tool arguments. Claims and sibling messages stay in router.zig.
 //!
-//! tool.ask_user, tool.subagent_start and tool.subagent_wait wait for a person or a
-//! child run. They are registered with `.blocking = true`, so they run without
-//! `actor_mu` and lock it only for short store accesses (see registry.zig).
+//! tool.ask_user, tool.subagent_start, tool.subagent_wait, tool.thread_history_search
+//! and tool.thread_history_read are registered with `.blocking = true`, so they run
+//! without `actor_mu` and lock it only for short store accesses (see registry.zig).
 const std = @import("std");
 const shared = @import("shared");
 const rpc = @import("registry.zig");
@@ -20,8 +20,8 @@ const RawBuilder = shared.json_raw.RawBuilder;
 
 pub const methods = [_]rpc.Method{
     .{ .method = "tool.thread_list", .handle = threadList },
-    .{ .method = "tool.thread_history_search", .handle = threadHistorySearch },
-    .{ .method = "tool.thread_history_read", .handle = threadHistoryRead },
+    .{ .method = "tool.thread_history_search", .handle = threadHistorySearch, .blocking = true },
+    .{ .method = "tool.thread_history_read", .handle = threadHistoryRead, .blocking = true },
     .{ .method = "tool.task_status", .handle = taskStatus },
     .{ .method = "tool.artifact_publish", .handle = artifactPublish },
     .{ .method = "tool.artifact_read", .handle = artifactRead },
@@ -1140,7 +1140,21 @@ fn matchKindFilter(kind: []const u8, kinds: ?[]const []const u8) bool {
     return false;
 }
 
+fn queryTimelinePageLocked(
+    ctx: *const rpc.Ctx,
+    thread_id: []const u8,
+    after_seq: i64,
+    before_seq: i64,
+    limit: i64,
+) !Store.TimelinePage {
+    const d = ctx.daemon;
+    d.actor_mu.lockUncancelable(io());
+    defer d.actor_mu.unlock(io());
+    return d.store.queryThreadTimelinePageAlloc(thread_id, after_seq, before_seq, limit);
+}
+
 /// On-demand keyword search across the calling thread's full persisted timeline (hot + warm + `.karc`).
+/// Blocking: acquires `actor_mu` only per page read and keeps at most `limit` top-ranked hits in memory.
 fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
     const a = ctx.a;
     const P = struct {
@@ -1164,7 +1178,6 @@ fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
     }
     if (q_tokens.items.len == 0) return error.InvalidParams;
 
-    const st = store(ctx);
     const Hit = struct {
         seq: i64,
         kind: []u8,
@@ -1187,26 +1200,27 @@ fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
         for (hits.items) |h| h.deinit(a);
         hits.deinit(a);
     }
-    var seen_seqs: std.AutoHashMapUnmanaged(i64, void) = .empty;
-    defer seen_seqs.deinit(a);
+    var total_matches: usize = 0;
 
     var before_seq: i64 = 0;
     var pages: usize = 0;
     const max_pages: usize = 200;
     while (pages < max_pages) : (pages += 1) {
-        const page = try st.queryThreadTimelinePageAlloc(p.value.ThreadID, 0, before_seq, 1000);
-        defer a.free(page.entries_json);
+        const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, 0, before_seq, 1000);
+        defer ctx.daemon.store.allocator.free(page.entries_json);
         const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
 
         var min_page_seq: i64 = std.math.maxInt(i64);
+        var prev_seq_in_page: ?i64 = null;
         for (parsed.value) |row| {
             if (before_seq > 0 and row.Seq >= before_seq) continue;
             if (row.Seq < min_page_seq) min_page_seq = row.Seq;
             if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
             if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
             if (!matchKindFilter(row.Kind, p.value.kinds)) continue;
-            if (seen_seqs.contains(row.Seq)) continue;
+            if (prev_seq_in_page != null and prev_seq_in_page.? == row.Seq) continue;
+            prev_seq_in_page = row.Seq;
 
             const body = try entryBodyForHistoryAlloc(a, row);
             defer a.free(body);
@@ -1229,7 +1243,21 @@ fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
             }
             if (score == 0) continue;
 
-            try seen_seqs.put(a, row.Seq, {});
+            total_matches += 1;
+            var replace_idx: ?usize = null;
+            if (hits.items.len >= limit) {
+                var worst_idx: usize = 0;
+                for (hits.items[1..], 1..) |cand, ci| {
+                    const cur = hits.items[worst_idx];
+                    if (cand.score < cur.score or (cand.score == cur.score and cand.seq < cur.seq)) {
+                        worst_idx = ci;
+                    }
+                }
+                const worst = hits.items[worst_idx];
+                if (score < worst.score or (score == worst.score and row.Seq <= worst.seq)) continue;
+                replace_idx = worst_idx;
+            }
+
             const center = first_pos orelse 0;
             const win_start = if (center > 96) center - 96 else 0;
             const win = sliceUtf8Window(body, win_start, 320);
@@ -1250,7 +1278,7 @@ fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
             errdefer if (title_dup.len > 0) a.free(title_dup);
             const status_dup = try a.dupe(u8, row.Status);
             errdefer if (status_dup.len > 0) a.free(status_dup);
-            try hits.append(a, .{
+            const hit: Hit = .{
                 .seq = row.Seq,
                 .kind = kind_dup,
                 .runtime = rt_dup,
@@ -1258,7 +1286,13 @@ fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
                 .status = status_dup,
                 .score = score,
                 .snippet = snippet,
-            });
+            };
+            if (replace_idx) |ri| {
+                hits.items[ri].deinit(a);
+                hits.items[ri] = hit;
+            } else {
+                try hits.append(a, hit);
+            }
         }
 
         if (!page.has_older or min_page_seq == std.math.maxInt(i64) or min_page_seq <= 1) break;
@@ -1280,11 +1314,10 @@ fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
     try rb.beginObject(a);
     try rb.fieldString(a, &f, "thread_id", p.value.ThreadID);
     try rb.fieldString(a, &f, "query", query);
-    try rb.fieldInt(a, &f, "total_matches", @as(i64, @intCast(hits.items.len)));
+    try rb.fieldInt(a, &f, "total_matches", @as(i64, @intCast(total_matches)));
     try rb.fieldKey(a, &f, "matches");
     try rb.beginArray(a);
-    const shown = @min(hits.items.len, limit);
-    for (hits.items[0..shown], 0..) |h, idx| {
+    for (hits.items, 0..) |h, idx| {
         if (idx > 0) try rb.appendByte(a, ',');
         var mf = true;
         try rb.beginObject(a);
@@ -1302,6 +1335,7 @@ fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
 }
 
 /// On-demand paginated reader for specific seqs or seq ranges of the calling thread.
+/// Blocking: acquires `actor_mu` only per page read and keeps at most 20 items in memory.
 fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
     const a = ctx.a;
     const P = struct {
@@ -1318,7 +1352,6 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
 
     const max_chars: usize = @intCast(std.math.clamp(p.value.max_chars_per_item, 256, 8000));
     const offset: usize = if (p.value.offset > 0) @intCast(p.value.offset) else 0;
-    const st = store(ctx);
 
     const ReadItem = struct {
         seq: i64,
@@ -1343,13 +1376,19 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
         for (collected.items) |it| it.deinit(a);
         collected.deinit(a);
     }
-    var seen_seqs: std.AutoHashMapUnmanaged(i64, void) = .empty;
-    defer seen_seqs.deinit(a);
 
-    const appendRow = struct {
-        fn push(alloc: Allocator, list: *std.ArrayList(ReadItem), seen: *std.AutoHashMapUnmanaged(i64, void), row: HistoryTimelineRow, off: usize, max_c: usize) !void {
-            if (seen.contains(row.Seq)) return;
-            try seen.put(alloc, row.Seq, {});
+    const pushBounded = struct {
+        fn push(alloc: Allocator, list: *std.ArrayList(ReadItem), max_cap: usize, row: HistoryTimelineRow, off: usize, max_c: usize) !void {
+            for (list.items) |it| if (it.seq == row.Seq) return;
+            var replace_idx: ?usize = null;
+            if (list.items.len >= max_cap) {
+                var max_idx: usize = 0;
+                for (list.items[1..], 1..) |cand, ci| {
+                    if (cand.seq > list.items[max_idx].seq) max_idx = ci;
+                }
+                if (row.Seq >= list.items[max_idx].seq) return;
+                replace_idx = max_idx;
+            }
             const body = try entryBodyForHistoryAlloc(alloc, row);
             defer alloc.free(body);
             const win = sliceUtf8Window(body, off, max_c);
@@ -1363,7 +1402,7 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
             errdefer if (status_dup.len > 0) alloc.free(status_dup);
             const text_dup = try alloc.dupe(u8, win.slice);
             errdefer if (text_dup.len > 0) alloc.free(text_dup);
-            try list.append(alloc, .{
+            const item: ReadItem = .{
                 .seq = row.Seq,
                 .kind = kind_dup,
                 .runtime = rt_dup,
@@ -1372,7 +1411,13 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
                 .text = text_dup,
                 .total_bytes = @as(i64, @intCast(body.len)),
                 .next_offset = if (win.next_offset) |no| @as(i64, @intCast(no)) else null,
-            });
+            };
+            if (replace_idx) |ri| {
+                list.items[ri].deinit(alloc);
+                list.items[ri] = item;
+            } else {
+                try list.append(alloc, item);
+            }
         }
     }.push;
 
@@ -1394,9 +1439,10 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
             if (wanted.count() > 0) {
                 var before_seq: i64 = max_s + 1;
                 var pages: usize = 0;
-                while (pages < max_pages and collected.items.len < wanted.count()) : (pages += 1) {
-                    const page = try st.queryThreadTimelinePageAlloc(p.value.ThreadID, 0, before_seq, 500);
-                    defer a.free(page.entries_json);
+                while (pages < max_pages) : (pages += 1) {
+                    if (wanted.count() <= max_items and collected.items.len >= wanted.count()) break;
+                    const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, 0, before_seq, 500);
+                    defer ctx.daemon.store.allocator.free(page.entries_json);
                     const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
                     defer parsed.deinit();
 
@@ -1408,7 +1454,7 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
                         if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
                         if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
                         if (!wanted.contains(row.Seq)) continue;
-                        try appendRow(a, &collected, &seen_seqs, row, offset, max_chars);
+                        try pushBounded(a, &collected, max_items, row, offset, max_chars);
                     }
                     if (!page.has_older or min_page_seq == std.math.maxInt(i64) or min_page_seq <= min_s or min_page_seq >= before_seq) break;
                     before_seq = min_page_seq;
@@ -1422,8 +1468,8 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
                 var after_seq: i64 = p.value.seq_start - 1;
                 var pages: usize = 0;
                 while (pages < max_pages and collected.items.len < max_items) : (pages += 1) {
-                    const page = try st.queryThreadTimelinePageAlloc(p.value.ThreadID, after_seq, 0, 100);
-                    defer a.free(page.entries_json);
+                    const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, after_seq, 0, 100);
+                    defer ctx.daemon.store.allocator.free(page.entries_json);
                     const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
                     defer parsed.deinit();
                     if (parsed.value.len == 0) break;
@@ -1433,7 +1479,7 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
                         if (row.Seq < p.value.seq_start) continue;
                         if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
                         if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
-                        try appendRow(a, &collected, &seen_seqs, row, offset, max_chars);
+                        try pushBounded(a, &collected, max_items, row, offset, max_chars);
                         if (collected.items.len >= max_items) break;
                     }
                     if (parsed.value.len < 100 or max_page_seq <= after_seq) break;
@@ -1443,8 +1489,8 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
                 var before_seq: i64 = if (p.value.seq_end > 0) p.value.seq_end + 1 else 0;
                 var pages: usize = 0;
                 while (pages < max_pages) : (pages += 1) {
-                    const page = try st.queryThreadTimelinePageAlloc(p.value.ThreadID, 0, before_seq, 500);
-                    defer a.free(page.entries_json);
+                    const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, 0, before_seq, 500);
+                    defer ctx.daemon.store.allocator.free(page.entries_json);
                     const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
                     defer parsed.deinit();
 
@@ -1456,7 +1502,7 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
                         if (p.value.seq_end > 0 and row.Seq > p.value.seq_end) continue;
                         if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
                         if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
-                        try appendRow(a, &collected, &seen_seqs, row, offset, max_chars);
+                        try pushBounded(a, &collected, max_items, row, offset, max_chars);
                     }
                     if (p.value.seq_start == 0 and collected.items.len >= max_items) break;
                     if (!page.has_older or min_page_seq == std.math.maxInt(i64)) break;
@@ -1470,8 +1516,8 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
         var before_seq: i64 = 0;
         var pages: usize = 0;
         while (pages < max_pages and collected.items.len < 10) : (pages += 1) {
-            const page = try st.queryThreadTimelinePageAlloc(p.value.ThreadID, 0, before_seq, 100);
-            defer a.free(page.entries_json);
+            const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, 0, before_seq, 100);
+            defer ctx.daemon.store.allocator.free(page.entries_json);
             const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             var min_page_seq: i64 = std.math.maxInt(i64);
@@ -1483,7 +1529,7 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
                 if (row.Seq < min_page_seq) min_page_seq = row.Seq;
                 if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
                 if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
-                try appendRow(a, &collected, &seen_seqs, row, offset, max_chars);
+                try pushBounded(a, &collected, 10, row, offset, max_chars);
                 if (collected.items.len >= 10) break;
             }
             if (!page.has_older or min_page_seq == std.math.maxInt(i64) or (before_seq > 0 and min_page_seq >= before_seq)) break;
@@ -1504,8 +1550,7 @@ fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
     try rb.fieldString(a, &f, "thread_id", p.value.ThreadID);
     try rb.fieldKey(a, &f, "items");
     try rb.beginArray(a);
-    const emit_len = @min(collected.items.len, max_items);
-    for (collected.items[0..emit_len], 0..) |item, idx| {
+    for (collected.items, 0..) |item, idx| {
         if (idx > 0) try rb.appendByte(a, ',');
         var item_f = true;
         try rb.beginObject(a);

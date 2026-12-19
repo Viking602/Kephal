@@ -15,7 +15,7 @@ pub const Options = struct {
     /// Written to the child stdin, then stdin is closed. Empty: stdin is /dev/null.
     stdin: []const u8 = "",
     timeout_ms: i64 = 30_000,
-    /// Each output stream keeps at most this many bytes.
+    /// Each output stream keeps at most this many bytes; excess output is drained until exit without killing the child.
     max_output: usize = 1 << 20,
     /// Optional cooperative cancellation flag polled every 200ms while waiting.
     cancel: ?*const std.atomic.Value(bool) = null,
