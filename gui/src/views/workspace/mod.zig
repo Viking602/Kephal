@@ -637,11 +637,6 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
         c.layer.clip = clip;
         c.layer.wheel = wheel;
     }
-    c.layer.clip = clip.intersect(track);
-    c.layer.wheel = tabs_id;
-    try c.region(tabs_id, track, false, .default);
-    try c.scene.pushClip(c.pixels(track), 0);
-    defer c.scene.popClip() catch unreachable;
     var pos: f32 = 0;
     var close: ?usize = null;
     const previous = s.last_active;
@@ -654,25 +649,35 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
         } else unreachable;
         const browser = if (key.tab == .browser) s.browser.record(key.browser_id) else null;
         const label = if (browser) |tab| (if (tab.snapshot.title.len != 0) tab.snapshot.title else tr(s.language, "New tab", "新标签页")) else tr(s.language, entry.short, entry.zh_short);
-        const measured = (try c.text.measure(label, .{ .px = 12 * c.scale, .weight = .medium }, 0)).width / c.scale;
+        const measured = (try c.text.measure(label, .{ .px = 12 * c.scale, .weight = w.numericWeight(580) }, 0)).width / c.scale;
         const pin_w: f32 = if (browser != null and browser.?.pinned) 16 else 0;
         const label_w = if (browser != null) @min(128, measured) else measured;
         const badge = try DockIndicator.make(c, s, key, false);
-        const width = 7 + 12.5 + 6 + pin_w + label_w + if (badge.width > 0) badge.width + 6 + 3 + 20 + 4 else 3 + 20 + 4;
+        const width = 9 + 12.5 + 6 + pin_w + label_w + if (badge.width > 0) badge.width + 6 + 3 + 20 + 4 else 4 + 20 + 4;
         tab_layout.* = .{ .entry = entry, .label = label, .width = width, .label_w = label_w, .badge = badge };
         if (!s.launcher_open and std.meta.eql(key, selected) and (previous == null or !std.meta.eql(previous.?, selected))) {
             s.dock_scroll = std.math.clamp(s.dock_scroll, @max(0, pos + width - track.w), @max(pos, pos + width - track.w));
         }
         pos += width + 4;
     }
-    s.dock_bounds = track.intersect(c.layer.clip);
     s.dock_max_scroll = @max(0, pos - 4 - track.w);
+    const shadow_pad: f32 = if (s.dock_max_scroll <= 0.5) 5 else 0;
+    const clip_rect = w.rect(track.x - shadow_pad, track.y, track.w + shadow_pad * 2, track.h);
+    c.layer.clip = clip.intersect(clip_rect);
+    c.layer.wheel = tabs_id;
+    try c.region(tabs_id, track, false, .default);
+    try c.scene.pushClip(c.pixels(clip_rect), 0);
+    defer c.scene.popClip() catch unreachable;
+    s.dock_bounds = track.intersect(c.layer.clip);
     _ = try c.smoothScroll(tabs_id, &s.dock_scroll, s.dock_max_scroll, .{});
+    const tab_h: f32 = 28;
+    const tab_y_off = @floor((track.h - tab_h) * 0.5);
+    const tab_rad: f32 = 9;
     pos = 0;
     const track_first = c.scene.items.items.len;
     for (s.panels.items, measured_tabs, 0..) |key, layout, index| {
         const active = !s.launcher_open and std.meta.eql(key, selected);
-        const tile = w.rect(track.x + pos - s.dock_scroll, track.y + 2, layout.width, 28);
+        const tile = w.rect(track.x + pos - s.dock_scroll, track.y + tab_y_off, layout.width, tab_h);
         pos += layout.width + 4;
         const browser = if (key.tab == .browser) s.browser.record(key.browser_id) else null;
         const id = dockTabId(key);
@@ -688,28 +693,33 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
             s.focus_dock = dockTabId(s.panels.items[next]);
             selectPanel(c, s, s.panels.items[next]);
         };
-        if (tile.intersect(track).isEmpty()) continue;
-        if (!active and hit.hovered) try c.box(tile, 7, ui.glass.glassHoverBg(c.palette));
+        if (tile.intersect(clip_rect).isEmpty()) continue;
+        if (!active and hit.hovered) try ui.glass.paintGlassRowHighlight(c, tile, tab_rad, 0, 1);
+        if (c.focus_visible and hit.focused) try c.border(tile, tab_rad, .{ 0, 0, 0, 0 }, c.palette.focus, 1.25);
         if (browser != null and hit.hovered and layout.label.len > 0) {
             const elapsed = c.now - c.hover_since;
             if (elapsed >= 0.5) try w.tooltip(c, tile, layout.label) else c.scheduleWake(0.5 - elapsed);
         }
-        const icon = w.rect(tile.x + 7, tile.y + 7.75, 12.5, 12.5);
+        const icon = w.rect(tile.x + 9, tile.y + (tab_h - 12.5) * 0.5, 12.5, 12.5);
         if (browser) |record|
             try browser_view.paintFavicon(c, &s.browser, record, icon)
         else if (key.tab == .subagents and s.subagent_running)
-            try ui.kubai_motion.paintIcon(c, .kephal_spin, w.rect(tile.x + 5.5, tile.y + 6.25, 15.5, 15.5), c.workbench_time, ui.kubai_motion.resolveKephalSpinColors(c.palette), 1.0, !c.paused())
+            try ui.kubai_motion.paintIcon(c, .kephal_spin, w.rect(tile.x + 7.5, tile.y + (tab_h - 15.5) * 0.5, 15.5, 15.5), c.workbench_time, ui.kubai_motion.resolveKephalSpinColors(c.palette), 1.0, !c.paused())
         else
             try c.icon(layout.entry.icon, icon, if (active) c.palette.accent else c.palette.icon_muted);
         const pin_w: f32 = if (browser != null and browser.?.pinned) 16 else 0;
         if (pin_w != 0) try c.icon(.pin, w.rect(icon.right() + 6, tile.y + 9, 10, 10), c.palette.icon_muted);
         const title_x = icon.right() + 6 + pin_w;
-        try c.labelStyled(w.rect(title_x, tile.y, layout.label_w + 0.5, 28), layout.label, .{ .px = 12, .weight = w.numericWeight(500), .color = if (active or hit.hovered) c.palette.text else c.palette.text_muted });
-        try layout.badge.paint(c, title_x + layout.label_w + 6, tile.y + 14, false);
+        try c.labelStyled(w.rect(title_x, tile.y, layout.label_w + 1.5, tab_h), layout.label, .{
+            .px = 12,
+            .weight = if (active) w.numericWeight(580) else w.numericWeight(500),
+            .color = if (active or hit.hovered) c.palette.text else c.palette.text_muted,
+        });
+        try layout.badge.paint(c, title_x + layout.label_w + 6, tile.y + tab_h * 0.5, false);
         const cr = w.rect(tile.right() - 24, tile.y + 4, 20, 20);
         const ch = try c.control(if (browser != null) browser_view.closeId(key.browser_id) else w.childId(id, 99), cr, true);
         if (ch.hovered) try c.box(cr, 5, ui.glass.glassHoverBg(c.palette));
-        if (active or hit.hovered or ch.hovered) try c.icon(.x, cr.inset(.all(5)), if (ch.hovered) c.palette.text else c.palette.text_muted);
+        if (active or hit.hovered or ch.hovered) try c.icon(.x, cr.inset(.all(5)), if (ch.hovered) c.palette.text else c.palette.text_subtle);
         if (ch.clicked) close = index;
     }
     if (!s.launcher_open) {
@@ -717,13 +727,12 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
         var tab_x: f32 = 0;
         for (s.panels.items, measured_tabs) |key, layout| {
             if (std.meta.eql(key, cur_sel)) {
-                var pill = try c.elasticPillFor(std.hash.Wyhash.hash(0, "ws.dock.pill"), dockTabId(cur_sel), w.rect(tab_x, 2, layout.width, 28), true, 0.08, c.focus_visible);
+                var pill = try c.elasticPillFor(std.hash.Wyhash.hash(0, "ws.dock.pill"), dockTabId(cur_sel), w.rect(tab_x, tab_y_off, layout.width, tab_h), true, 0.08, c.focus_visible);
                 pill.x += track.x - s.dock_scroll;
                 pill.y += track.y;
-                if (!pill.intersect(track).isEmpty()) {
+                if (!pill.intersect(clip_rect).isEmpty()) {
                     const before_pill = c.scene.items.items.len;
-                    try c.box(pill, 7, c.palette.sidebar_row_selected);
-                    try c.box(w.rect(pill.x, pill.bottom() - 1, pill.w, 1), 0.5, ui.theme.withAlpha(c.palette.accent, 0.65));
+                    try ui.glass.paintLiquidActivePill(c, pill, tab_rad, 1);
                     const slice = c.scene.items.items[track_first..];
                     std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - track_first);
                 }
@@ -787,7 +796,7 @@ fn navigation(c: *w.UiContext, r: w.Rect, state: *WorkspaceState, on_glass: bool
     const launcher_w: f32 = if (show_launcher) btn_sz + 6 else 0;
     const strip_x = r.x + pad_x;
     const strip_w = @max(0, r.w - pad_x * 2 - chrome_w - launcher_w);
-    const occupied = try dockTrack(c, w.rect(strip_x, r.y + (r.h - 32) / 2, strip_w, 32), state);
+    const occupied = try dockTrack(c, w.rect(strip_x, r.y, strip_w, r.h), state);
     if (show_launcher) {
         const anchor = w.rect(strip_x + occupied + 6, btn_y, btn_sz, btn_sz);
         const btn = try dockIconButton(

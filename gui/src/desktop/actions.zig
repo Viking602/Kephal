@@ -694,6 +694,20 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.changed();
         },
         .toggle_workspace_pane => try d.togglePane(),
+        .toggle_file_explorer => {
+            if (d.work.mode != .chat) try d.switchMode(.chat);
+            if (d.work.surface.usesSessions()) try d.setSurface(.desktop);
+            if (d.work.bot_active) d.work.bot_active = false;
+            if (d.work.workspace_open and d.pane.tab == .files and !d.pane.launcher_open) {
+                try d.togglePane();
+            } else {
+                d.pane.tab = .files;
+                d.pane.launcher_open = false;
+                pref.WorkspacePage = @backingInt(d.pane.tab);
+                if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
+            }
+            d.changed();
+        },
         .set_subagents_pane => |want_open| {
             if (want_open) {
                 d.pane.tab = .subagents;
@@ -1302,6 +1316,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_wallpaper_clarity => |v| pref.WallpaperTextClarity = v,
         .set_language => |v| pref.Language = if (v == .en) "en" else "zh-Hans",
         .set_reduce_motion => |v| pref.ReduceMotion = v,
+        .set_close_to_tray => |v| pref.CloseToTray = v,
         .set_reduce_transparency => |v| pref.ReduceTransparency = v,
         .set_chat_font_size => |v| pref.ChatFontSize = v,
         .set_auto_fold => |v| pref.AutoFoldSteps = v,
@@ -1421,6 +1436,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         },
         .restart_backend_daemon => return restart(d),
         .shutdown_daemon_and_quit => {
+            d.daemon_shutdown_requested = true;
             d.rpc("shutdown", null) catch {};
             d.quit = true;
             return;

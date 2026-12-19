@@ -15,7 +15,7 @@ pub fn preview(ar: std.mem.Allocator, text: Str) !Str {
     return line;
 }
 
-test "Bot bubbles preserve streamed progress and Markdown while the sidebar and activity stay separate" {
+test "Bot bubbles filter live streaming previews and preserve completed replies, Markdown, and delegated receipts" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -25,6 +25,7 @@ test "Bot bubbles preserve streamed progress and Markdown while the sidebar and 
         .{ .id = "a", .role = "user", .content = "read", .created_at = "2026-01-01T13:00:00Z" },
         .{ .id = "b", .role = "assistant", .content = "Checking" },
         .{ .id = "c", .role = "tool", .tool = "read_file" },
+        .{ .id = "a/live", .role = "assistant", .status = "running", .content = "Partial" },
         .{ .id = "d", .role = "assistant", .content = source },
         .{ .id = "e", .role = "assistant", .tool = "pi", .status = "queued" },
     });
@@ -68,6 +69,8 @@ pub fn entries(a: std.mem.Allocator, messages: []const b.p.BotMessage) ![]b.p.En
     var n: usize = 0;
     for (messages) |msg| {
         if (b.same(msg.role, "tool")) continue;
+        // Bot chat delivers complete replies (iMessage-style) rather than streaming token previews.
+        if (b.same(msg.role, "assistant") and msg.tool.len == 0 and b.same(msg.status, "running")) continue;
         rows[n] = .{
             .ID = msg.id,
             .Seq = @intCast(n + 1),

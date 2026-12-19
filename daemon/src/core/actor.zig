@@ -58,7 +58,7 @@ pub const ThreadLease = struct {
     }
 };
 
-pub const SteerKind = enum { codex, agy, pi, dim };
+pub const SteerKind = enum { codex, agy, claude, pi, dim };
 
 /// Placeholder stdin for DimAgent controls; the .dim paths never use it.
 var dim_no_stdin: std.Io.File = undefined;
@@ -583,6 +583,39 @@ pub const Daemon = struct {
         self.registerLiveControl(.agy, run_id, thread_id, epoch, io, stdin_f, session_id, in_flight, steer_split);
     }
 
+    pub fn registerClaudeControl(
+        self: *Daemon,
+        run_id: []const u8,
+        thread_id: []const u8,
+        epoch: u64,
+        io: std.Io,
+        stdin_f: *std.Io.File,
+        in_flight: ?*std.atomic.Value(i32),
+        steer_split: ?*std.atomic.Value(bool),
+    ) void {
+        self.registerLiveControl(.claude, run_id, thread_id, epoch, io, stdin_f, "", in_flight, steer_split);
+    }
+
+    /// Atomically consume one `result` event for a live Claude run under `pid_mu`.
+    /// Returns true while a steered follow-up turn is still in flight; returns false
+    /// on the final result and unregisters the control so no late steer can race into `warm_pool`.
+    pub fn consumeClaudeResult(self: *Daemon, run_id: []const u8) bool {
+        const g_io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(g_io);
+        defer self.pid_mu.unlock(g_io);
+        const ctrl = self.active_controls.getPtr(run_id) orelse return false;
+        if (ctrl.agy_in_flight) |cnt| {
+            const remaining = cnt.fetchSub(1, .acq_rel) - 1;
+            if (remaining > 0) return true;
+        }
+        if (self.active_controls.fetchRemove(run_id)) |kv| {
+            self.allocator.free(kv.key);
+            var v = kv.value;
+            v.deinit(self.allocator);
+        }
+        return false;
+    }
+
     pub fn registerPiControl(
         self: *Daemon,
         run_id: []const u8,
@@ -681,7 +714,7 @@ pub const Daemon = struct {
         return switch (ctrl.kind) {
             .codex => ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0,
             .agy => ctrl.codex_thread_id.len > 0,
-            .pi, .dim => true,
+            .claude, .pi, .dim => true,
         };
     }
 
@@ -775,6 +808,27 @@ pub const Daemon = struct {
                 };
                 return true;
             },
+            .claude => {
+                const rpc_id = ctrl.next_rpc_id;
+                ctrl.next_rpc_id += 1;
+                const user_line = executor.buildClaudeUserMessageAlloc(self.allocator, ctrl.io, text, attachments) catch return false;
+                defer self.allocator.free(user_line);
+                // Serialize interrupt + user message into a single payload written in one call
+                // so a write failure cannot interrupt the active turn without delivering the steer.
+                const payload = std.fmt.allocPrint(
+                    self.allocator,
+                    "{{\"type\":\"control_request\",\"request_id\":\"steer-int-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}\n{s}\n",
+                    .{ rpc_id, user_line },
+                ) catch return false;
+                defer self.allocator.free(payload);
+                if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchAdd(1, .acq_rel);
+                if (ctrl.steer_split) |flag| flag.store(true, .release);
+                executor.writeRaw(ctrl.io, ctrl.stdin_f, payload) catch {
+                    if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchSub(1, .acq_rel);
+                    return false;
+                };
+                return true;
+            },
             .pi => {
                 var img_inputs: std.ArrayList(pi_rt.PiImageInput) = .empty;
                 defer {
@@ -860,6 +914,18 @@ pub const Daemon = struct {
                         rb.endObject(self.allocator) catch {};
                         rb.endObject(self.allocator) catch {};
                         executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch {};
+                    } else |_| {}
+                },
+                .claude => {
+                    const rpc_id = ctrl.next_rpc_id;
+                    ctrl.next_rpc_id += 1;
+                    var int_buf: [160]u8 = undefined;
+                    if (std.fmt.bufPrint(
+                        &int_buf,
+                        "{{\"type\":\"control_request\",\"request_id\":\"cancel-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}",
+                        .{rpc_id},
+                    )) |int_line| {
+                        executor.writeJsonLine(ctrl.io, ctrl.stdin_f, int_line) catch {};
                     } else |_| {}
                 },
                 .pi => {
@@ -5521,6 +5587,42 @@ test "AGY & Pi live steering, run.promote default steer, and run.edit image atta
     try std.testing.expect(std.mem.indexOf(u8, pi_written, "\"type\":\"steer\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, pi_written, "\"message\":\"look at this\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, pi_written, "\"images\":[{\"type\":\"image\"") != null);
+
+    // 4. Switch live control to Claude Code and send direct run.steer with image ->
+    // emits control_request(interrupt) + stream-json user message with base64 image block,
+    // tracks in-flight count, and atomically unregisters on the final result.
+    var claude_stdin = try tmp.dir.createFile(io, "claude_stdin.jsonl", .{ .read = true, .truncate = true });
+    defer claude_stdin.close(io);
+    var claude_in_flight: std.atomic.Value(i32) = .init(1);
+    steer_split.store(false, .release);
+    d.registerClaudeControl(pr1.value.ID, pt.value.ID, 1, io, &claude_stdin, &claude_in_flight, &steer_split);
+    try std.testing.expect(d.canSteerRun(pr1.value.ID));
+
+    const claude_steer_p = try std.fmt.allocPrint(
+        a,
+        "{{\"ThreadID\":\"{s}\",\"RunID\":\"{s}\",\"Text\":\"pivot to zig\",\"Attachments\":[{{\"name\":\"a.png\",\"path\":{f},\"mimeType\":\"image/png\",\"sizeBytes\":12}}]}}",
+        .{ pt.value.ID, pr1.value.ID, std.json.fmt(img_path, .{}) },
+    );
+    defer a.free(claude_steer_p);
+    const claude_steer_r = try d.dispatchRpc("run.steer", "", claude_steer_p, false);
+    defer claude_steer_r.deinit(a);
+    try std.testing.expect(steer_split.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 2), claude_in_flight.load(.acquire));
+
+    const claude_written = try tmp.dir.readFileAlloc(io, "claude_stdin.jsonl", a, .limited(64 * 1024));
+    defer a.free(claude_written);
+    try std.testing.expect(std.mem.indexOf(u8, claude_written, "\"type\":\"control_request\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, claude_written, "\"subtype\":\"interrupt\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, claude_written, "\"type\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, claude_written, "\"type\":\"image\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, claude_written, "pivot to zig") != null);
+
+    // First result belongs to the interrupted initial turn -> stays alive (returns true).
+    try std.testing.expect(d.consumeClaudeResult(pr1.value.ID));
+    try std.testing.expect(d.canSteerRun(pr1.value.ID));
+    // Second result finishes the steered turn -> returns false and unregisters control atomically.
+    try std.testing.expect(!d.consumeClaudeResult(pr1.value.ID));
+    try std.testing.expect(!d.canSteerRun(pr1.value.ID));
 }
 
 test "prepare_restart refuses a busy daemon, then drains and stops in one step" {

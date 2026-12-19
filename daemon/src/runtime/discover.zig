@@ -233,6 +233,17 @@ pub fn searchDirsAlloc(a: Allocator, env: *const Env) ![][]u8 {
         try appendJoined(a, &dirs, home, &.{ ".claude", "local" });
         try appendJoined(a, &dirs, home, &.{"bin"});
         for ([_][]const u8{ "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin" }) |d| try appendDir(a, &dirs, d);
+        for ([_][]const u8{ "/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin" }) |d| try appendDir(a, &dirs, d);
+        try appendJoined(a, &dirs, home, &.{ ".nix-profile", "bin" });
+        if (env.get("USER") orelse env.get("LOGNAME")) |user| {
+            if (user.len > 0 and std.mem.indexOfScalar(u8, user, '/') == null and !std.mem.eql(u8, user, ".") and !std.mem.eql(u8, user, "..")) {
+                const per_user = try std.fmt.allocPrint(a, "/etc/profiles/per-user/{s}/bin", .{user});
+                defer a.free(per_user);
+                try appendDir(a, &dirs, per_user);
+            }
+        }
+        try appendDir(a, &dirs, "/run/current-system/profile/bin");
+        try appendJoined(a, &dirs, home, &.{ ".guix-profile", "bin" });
     }
     return dirs.toOwnedSlice(a);
 }

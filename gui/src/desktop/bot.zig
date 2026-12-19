@@ -673,27 +673,25 @@ test "Bot history stays anchored as pages arrive and the live page advances" {
     try t.expect(b.has_older);
 }
 
-test "Bot progress replaces one live bubble without accepting deltas for another turn" {
+test "Bot keeps turns non-streaming until the completed reply arrives" {
     const t = std.testing;
     var b = try Controller.init(t.allocator);
     defer b.deinit();
     b.snapshot = try p.parse(p.BotState, t.allocator,
-        \\{"bot_id":"pilot","busy":true,"active_message":"a","messages":[{"id":"a","turn_id":"a","role":"user","content":"hello"}]}
+        \\{"bot_id":"pilot","busy":true,"active_message":"a","messages":[{"id":"a","turn_id":"a","role":"user","content":"hello"},{"id":"a/live","turn_id":"a","role":"assistant","status":"running","content":"partial"}]}
     );
     try b.updateRows(try root.wb.bot.entries(b.snapshot.?.arena.allocator(), b.state().messages), false, false);
+    try t.expectEqual(1, b.timeline.items.len);
+    try t.expectEqualStrings("hello", b.timeline.items[0].Text);
+    // Streaming preview frames are ignored by entries() even if received from an older daemon.
     const frames = [_]Str{
         \\{"bot_id":"pilot","messages":[{"id":"a/live","turn_id":"a","role":"assistant","status":"running","content":"o"}]}
         ,
         \\{"bot_id":"pilot","messages":[{"id":"a/live","turn_id":"a","role":"assistant","status":"running","content":"ok"}]}
-        ,
-        \\{"bot_id":"pilot","messages":[{"id":"z/live","turn_id":"z","role":"assistant","status":"running","content":"stale"}]}
-        ,
-        \\{"bot_id":"other","messages":[{"id":"a/live","turn_id":"a","role":"assistant","status":"running","content":"stale"}]}
     };
     for (frames) |frame| try b.applyPreview(try p.parse(p.BotState, t.allocator, frame));
-    try t.expectEqual(2, b.timeline.items.len);
-    try t.expectEqual(2, b.revision);
-    try t.expectEqualStrings("ok", b.timeline.items[1].Text);
+    try t.expectEqual(1, b.timeline.items.len);
+    try t.expectEqual(0, b.revision);
 }
 
 test "Bot details respect the conversation width and project pane settings across themes" {
@@ -704,7 +702,7 @@ test "Bot details respect the conversation width and project pane settings acros
     d.prefs.value.ReduceMotion = true;
     d.work.bot_active = true;
     d.bots.snapshot = try p.parse(p.BotState, t.allocator,
-        \\{"bot_id":"x","bots":[{"id":"x","name":"构建助手"}],"messages":[{"role":"user","id":"1","turn_id":"1","content":"检查构建"},{"role":"assistant","id":"2","turn_id":"1","content":"**Build** ready"}]}
+        \\{"bot_id":"x","busy":true,"active_message":"1","bots":[{"id":"x","name":"构建助手"}],"messages":[{"role":"user","id":"1","turn_id":"1","content":"hi"},{"role":"assistant","id":"2","turn_id":"1","content":"**Build** ready"}]}
     );
     try d.bots.updateRows(try root.wb.bot.entries(d.bots.snapshot.?.arena.allocator(), d.bots.state().messages), false, false);
     const original = d.work.workspace_open;
@@ -786,4 +784,81 @@ test "Bot retry covers identical input only and favorites keep provider identiti
     const favorites = d.prefs.value.FavoriteBotModels.?;
     try t.expectEqual(1, favorites.len);
     try t.expect(favorites[0].eql(b));
+}
+
+test "Bot outgoing bubble, typing indicator, and incoming reply animate smoothly and settle to 0 FPS" {
+    const t = std.testing;
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.store.connected = true;
+    d.prefs.value.ReduceMotion = false;
+    d.work.bot_active = true;
+    d.work.bot_details = false;
+
+    const loadState = struct {
+        fn apply(desk: *Desktop, json: []const u8) !void {
+            const next = try p.parse(p.BotState, desk.a, json);
+            const rows = try root.wb.bot.entries(next.arena.allocator(), next.value.messages);
+            try desk.bots.updateRows(rows, next.value.has_older, false);
+            if (desk.bots.snapshot) |prev| prev.deinit();
+            desk.bots.snapshot = next;
+            desk.bots.revision +%= 1;
+        }
+    }.apply;
+
+    // 1. Seed existing history: must NOT pop-animate historical bubbles.
+    try loadState(&d,
+        \\{"bot_id":"x","busy":false,"bots":[{"id":"x","name":"小助手"}],"messages":[
+        \\ {"role":"user","id":"m1","turn_id":"t1","created_at":"2026-12-18T14:04:00Z","content":"hi"},
+        \\ {"role":"assistant","id":"m2","turn_id":"t1","created_at":"2026-12-18T14:04:05Z","content":"Hello!"}
+        \\]}
+    );
+    var now: f64 = 1.0;
+    _ = try d.frame(1000, 720, 1, now, false);
+    now += 0.5;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expectEqual(@as(usize, 0), d.work.timeline.arrival_times.count());
+    try t.expect(!d.c.needsFrame());
+
+    // 2. New outgoing message + busy typing indicator arrive: must animate (>0 frames).
+    try loadState(&d,
+        \\{"bot_id":"x","busy":true,"active_message":"m3","bots":[{"id":"x","name":"小助手"}],"messages":[
+        \\ {"role":"user","id":"m1","turn_id":"t1","created_at":"2026-12-18T14:04:00Z","content":"hi"},
+        \\ {"role":"assistant","id":"m2","turn_id":"t1","created_at":"2026-12-18T14:04:05Z","content":"Hello!"},
+        \\ {"role":"user","id":"m3","turn_id":"t2","created_at":"2026-12-18T14:05:00Z","content":"你好"}
+        \\]}
+    );
+    now += 0.1;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expect(d.work.timeline.arrival_times.count() == 1);
+    try t.expect(d.c.needsFrame());
+    now += 0.12;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expect(d.c.needsFrame());
+
+    // 3. Completed Bot reply arrives: springs in from bottom-left, then settles to 0 FPS.
+    try loadState(&d,
+        \\{"bot_id":"x","busy":false,"bots":[{"id":"x","name":"小助手"}],"messages":[
+        \\ {"role":"user","id":"m1","turn_id":"t1","created_at":"2026-12-18T14:04:00Z","content":"hi"},
+        \\ {"role":"assistant","id":"m2","turn_id":"t1","created_at":"2026-12-18T14:04:05Z","content":"Hello!"},
+        \\ {"role":"user","id":"m3","turn_id":"t2","created_at":"2026-12-18T14:05:00Z","content":"你好"},
+        \\ {"role":"assistant","id":"m4","turn_id":"t2","created_at":"2026-12-18T14:05:08Z","content":"你好！我是你的 Kephal 助手。"}
+        \\]}
+    );
+    now += 0.5;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expect(d.work.timeline.arrival_times.count() >= 1);
+    try t.expect(d.c.needsFrame());
+    now += 0.14;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expect(d.work.timeline.arrival_times.count() >= 1);
+    try t.expect(d.c.needsFrame());
+    // After 320ms entrance + settle frame, animation clears cleanly back to 0 FPS.
+    now += 0.30;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expectEqual(@as(usize, 0), d.work.timeline.arrival_times.count());
+    now += 0.10;
+    _ = try d.frame(1000, 720, 1, now, false);
+    try t.expect(!d.c.needsFrame());
 }

@@ -96,6 +96,7 @@ pub const Desktop = struct {
     system_dark: bool,
     system_reduce_motion: bool,
     quit: bool = false,
+    daemon_shutdown_requested: bool = false,
     awakened: bool = false,
     notifications: notifications.Engine,
     mermaid_cache: mermaid_sidecar.Cache,
@@ -147,6 +148,7 @@ pub const Desktop = struct {
     preview_ticket: u64 = 0,
     // Incremented when changing workspace context, used to reject old replies.
     scope_start: u64 = 0,
+    files_refresh_ticket: u64 = 0,
     citation: ?struct { ticket: u64, first: usize, last: usize } = null,
     history_at_top: bool = false,
     pending_history_target_seq: i64 = 0,
@@ -980,6 +982,8 @@ pub const Desktop = struct {
         d.history_at_top = false;
         d.pending_history_target_seq = 0;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
+        d.files_refresh_ticket = 0;
+        d.pane.files.files_refreshing = false;
         d.changed();
         try data.scopeChanged(d, same_workspace);
     }
@@ -1287,6 +1291,9 @@ pub const Desktop = struct {
     pub fn subagentPanelOpen(d: *const Desktop) bool {
         return d.work.workspace_open and d.pane.tab == .subagents and !d.pane.launcher_open;
     }
+    pub fn fileExplorerOpen(d: *const Desktop) bool {
+        return !d.work.bot_active and d.work.workspace_open and d.pane.tab == .files and !d.pane.launcher_open;
+    }
     fn paintSubagentsInWorkspace(ctx: ?*anyopaque, c: *w.UiContext, bounds: w.Rect) anyerror!void {
         const d: *Desktop = @ptrCast(@alignCast(ctx orelse return));
         d.subagent_pane_jobs = try wb.paintSubagentPanel(c, &d.work, &d.store, bounds);
@@ -1392,6 +1399,17 @@ pub const Desktop = struct {
         const c = d.c;
         switch (ev) {
             .close_requested => {
+                if (d.prefs.value.CloseToTray) {
+                    if (d.window) |wnd| {
+                        if (ui.platform.hideToTray(wnd)) return;
+                    }
+                }
+                d.quit = true;
+                return;
+            },
+            .tray_quit => {
+                d.daemon_shutdown_requested = true;
+                d.rpc("shutdown", null) catch {};
                 d.quit = true;
                 return;
             },
@@ -1667,14 +1685,18 @@ pub const Desktop = struct {
         }
         c.instant_transition = d.wave != null or resized;
         d.modal.prefs = d.prefs.value;
+        d.modal.data.supports_tray = ui.platform.supports_system_tray;
+        d.modal.data.tray_available = if (d.window) |wnd| ui.platform.trayAvailable(wnd) else false;
         c.palette = d.modal.appearancePalette(d.system_dark);
         if (d.prefs.value.ReduceTransparency) c.palette.glass_level = 0;
         const active_lang = d.modal.language();
+        if (d.window) |wnd| ui.platform.setTrayLanguage(wnd, active_lang != .en);
         d.work.language = active_lang;
         d.pane.language = active_lang;
         d.pane.git.language = active_lang;
         d.pane.browser.language = active_lang;
         d.pane.files.ui_language = active_lang;
+        d.pane.files.has_workspace = d.store.active_project.len > 0 or d.store.active_thread.len > 0;
         d.pane.terminal.language = active_lang;
         d.studio.language = active_lang;
         // Sync active Workspace bound folders to the Git drawer for multi-repo switching.
@@ -1720,6 +1742,7 @@ pub const Desktop = struct {
         d.work.wallpaper_visible = d.wallpaper != 0 or std.mem.startsWith(u8, d.prefs.value.Wallpaper, "preset:");
         d.work.settings_open = d.modal.open;
         d.work.palette_open = d.modal.palette.open;
+        d.work.file_explorer_open = d.fileExplorerOpen();
         d.work.subagent_drawer.setOpen(d.subagentPanelOpen());
         const sa_stats = d.work.subagent_drawer.stats(&d.store);
         d.pane.subagent_count = sa_stats.count;

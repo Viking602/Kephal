@@ -14,7 +14,7 @@ pub fn runtimeID(rt: b.p.RuntimeInfo) Str {
 pub const runtime_order = [_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" };
 
 pub fn runtimeName(id: Str) Str {
-    inline for (.{ .{ "codex", "OpenAI (Codex)" }, .{ "agy", "AGY" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "pi" }, .{ "opencode", "OpenCode" } }) |pair| {
+    inline for (.{ .{ "codex", "OpenAI (Codex)" }, .{ "agy", "AGY" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "Pi" }, .{ "opencode", "OpenCode" } }) |pair| {
         if (b.same(id, pair[0])) return pair[1];
     }
     return id;

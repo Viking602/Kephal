@@ -137,6 +137,7 @@ pub const WorkbenchAction = union(enum) {
     toggle_theme_dark: Point,
     switch_theme_preset: ui.theme.Preset,
     toggle_workspace_pane,
+    toggle_file_explorer,
     set_subagents_pane: bool,
     toggle_drawer,
     set_surface: Surface,
@@ -346,6 +347,7 @@ pub const WorkbenchState = struct {
     board_count: usize = 0,
     dag_count: usize = 0,
     workspace_open: bool = false,
+    file_explorer_open: bool = false,
     /// Share of the area to the right of the sidebar, from the user's split preference.
     workspace_fraction: f32 = 0.38,
     workspace_bottom: bool = false,

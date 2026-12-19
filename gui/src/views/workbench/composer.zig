@@ -632,7 +632,7 @@ fn supportsSpeedRuntime(rt: []const u8) bool {
 }
 
 pub fn supportsSteerRuntime(rt: []const u8) bool {
-    return b.same(rt, "codex") or b.same(rt, "agy") or b.same(rt, "dim") or b.same(rt, "pi") or b.same(rt, "opencode");
+    return b.same(rt, "codex") or b.same(rt, "agy") or b.same(rt, "claude") or b.same(rt, "dim") or b.same(rt, "pi") or b.same(rt, "opencode");
 }
 
 pub fn activeRunRuntime(f: *const b.Frame) []const u8 {
@@ -651,7 +651,8 @@ pub fn canSteer(active: ?b.p.Run, runtime: []const u8) bool {
 test "Steer requires a running steerable agent" {
     const run = b.p.Run{ .Kind = "agent", .State = "running" };
     try std.testing.expect(canSteer(run, "agy"));
-    try std.testing.expect(!canSteer(run, "claude"));
+    try std.testing.expect(canSteer(run, "claude"));
+    try std.testing.expect(!canSteer(run, "unknown"));
     try std.testing.expect(!canSteer(.{ .Kind = "agent", .State = "needs_reconcile" }, "codex"));
     try std.testing.expect(!canSteer(.{ .Kind = "shell", .State = "running" }, "codex"));
 }
@@ -738,6 +739,110 @@ fn attachmentTargetHeight(f: *const b.Frame, files: []const b.p.Attachment, widt
     return @max(62, flow.heightUsed() + 14);
 }
 
+pub const CrossAgentNotice = struct {
+    kind: enum { handoff, resume_native },
+    from_runtime: []const u8,
+    to_runtime: []const u8,
+};
+
+fn lastExecutedRuntime(f: *const b.Frame) []const u8 {
+    if (f.snap.Timeline) |entries| {
+        var i: usize = entries.len;
+        while (i > 0) {
+            i -= 1;
+            const e = entries[i];
+            const rt = b.p.canonicalRuntimeId(e.Runtime);
+            if (rt.len == 0) continue;
+            if (b.same(e.Kind, "assistant") or b.same(e.Kind, "tool") or b.same(e.Kind, "result") or b.same(e.Kind, "input") or b.same(e.Kind, "user")) {
+                return rt;
+            }
+        }
+    }
+    if (f.snap.Runs) |runs| {
+        var i: usize = runs.len;
+        while (i > 0) {
+            i -= 1;
+            const run = runs[i];
+            if (f.thread.ID.len > 0 and !b.same(run.ThreadID, f.thread.ID)) continue;
+            if (b.same(run.State, "queued")) continue;
+            const rt = b.p.canonicalRuntimeId(run.Runtime);
+            if (rt.len > 0) return rt;
+        }
+    }
+    return "";
+}
+
+fn hasSavedNativeSession(thread: b.p.Thread, runtime: []const u8) bool {
+    if (thread.RuntimeSessions) |rs| {
+        var it = rs.map.iterator();
+        while (it.next()) |kv| {
+            if (b.same(b.p.canonicalRuntimeId(kv.key_ptr.*), runtime) and std.mem.trim(u8, kv.value_ptr.*, " \t\r\n").len > 0) {
+                return true;
+            }
+        }
+    }
+    return b.same(b.p.canonicalRuntimeId(thread.Runtime), runtime) and std.mem.trim(u8, thread.ProviderID, " \t\r\n").len > 0;
+}
+
+/// Detect when the user has switched execution Agent on an existing conversation
+/// with prior history so the composer can show how context will carry over.
+pub fn crossAgentNotice(f: *b.Frame) ?CrossAgentNotice {
+    if (f.s.bot_active or f.thread.ID.len == 0) return null;
+    const entries = f.snap.Timeline orelse return null;
+    if (entries.len == 0) return null;
+    const from_rt = lastExecutedRuntime(f);
+    if (from_rt.len == 0) return null;
+    const to_rt = b.p.canonicalRuntimeId(selection(f).runtime);
+    if (to_rt.len == 0 or b.same(from_rt, to_rt)) return null;
+    return .{
+        .kind = if (hasSavedNativeSession(f.thread, to_rt)) .resume_native else .handoff,
+        .from_runtime = from_rt,
+        .to_runtime = to_rt,
+    };
+}
+
+fn paintCrossAgentBanner(f: *b.Frame, r: b.R, notice: CrossAgentNotice) !void {
+    const c = f.c;
+    const p = c.palette;
+    const from_name = models.runtimeName(notice.from_runtime);
+    const to_name = models.runtimeName(notice.to_runtime);
+    const is_resume = notice.kind == .resume_native;
+    const tint = if (is_resume) p.success else p.accent;
+    const bg = b.ui.theme.withAlpha(tint, if (p.dark) 0.12 else 0.08);
+    const rim = b.ui.theme.withAlpha(tint, if (p.dark) 0.28 else 0.22);
+    const hit = try c.control(b.id("composer.handoff_notice"), r, false);
+    try c.border(r, 8, bg, rim, 1);
+
+    var x = r.x + 8;
+    const icon_y = r.y + (r.h - 12) * 0.5;
+    try c.runtimeBrand(notice.from_runtime, rect(x, icon_y, 12, 12), null);
+    x += 15;
+    try c.labelWeight(rect(x, r.y, 12, r.h), "→", 11, .medium, p.text_subtle, true);
+    x += 14;
+    try c.runtimeBrand(notice.to_runtime, rect(x, icon_y, 12, 12), null);
+    x += 18;
+
+    const msg = if (is_resume) (if (f.s.language == .en)
+        try std.fmt.allocPrint(c.temp(), "Switched {s} → {s} · Resumes saved {s} session ({s} preserved)", .{ from_name, to_name, to_name, from_name })
+    else
+        try std.fmt.allocPrint(c.temp(), "已切换 {s} → {s} · 将续接已保存的 {s} 原生会话（{s} 会话不变）", .{ from_name, to_name, to_name, from_name })) else (if (f.s.language == .en)
+        try std.fmt.allocPrint(c.temp(), "Switched {s} → {s} · Hands off recent full history & tool details ({s} preserved)", .{ from_name, to_name, from_name })
+    else
+        try std.fmt.allocPrint(c.temp(), "已切换 {s} → {s} · 将携带近期完整对话与工具摘要交接（{s} 原生会话保留）", .{ from_name, to_name, from_name }));
+    try c.labelWeight(rect(x, r.y, @max(0, r.right() - x - 8), r.h), msg, 11.5, .medium, p.text_muted, false);
+
+    if (hit.hovered) {
+        const tip = if (is_resume) (if (f.s.language == .en)
+            try std.fmt.allocPrint(c.temp(), "{s} already has a saved native session on this thread and will resume directly. Switching back to {s} restores its session too.", .{ to_name, from_name })
+        else
+            try std.fmt.allocPrint(c.temp(), "当前会话已有 {s} 的原生会话记录，发送将直接续接；随时切回 {s} 也可恢复其完整上下文。", .{ to_name, from_name })) else (if (f.s.language == .en)
+            try std.fmt.allocPrint(c.temp(), "Each Agent keeps its own native session format. Next turn carries recent full messages, modified files, and tool details into {s}; {s}'s native session stays intact.", .{ to_name, from_name })
+        else
+            try std.fmt.allocPrint(c.temp(), "各 Agent 独立保存原生会话格式。下一条消息会自动携带近期完整对话、改动文件与工具摘要交接给 {s}；{s} 的原生会话完整保留，随时可切回。", .{ to_name, from_name }));
+        try tooltipDelayed(c, r, tip, 0.25);
+    }
+}
+
 pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     return restBounds(f, pane);
 }
@@ -767,9 +872,10 @@ pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
         0;
     const ann_h = b.chat_annotations.stripHeight(&f.s.timeline.annotations);
     const structured_h: f32 = if (d.delegations.items.len > 0 or d.skills.items.len > 0) 28 else 0;
+    const handoff_h: f32 = if (crossAgentNotice(f) != null) 28 else 0;
     // Reserve 42px below the card: 8px gap + 24px workspace/branch strip + 10px margin.
     const below_reserve: f32 = @min(42, @max(28, pane.h * 0.14));
-    const extra_h = file_h + ann_h + structured_h;
+    const extra_h = file_h + ann_h + structured_h + handoff_h;
     const max_h = @max(1, pane.h - below_reserve);
     // Use the same limit for the measured height and the editor's internal
     // scroll. A large font may fill the dock with fewer than eight lines.
@@ -869,7 +975,7 @@ fn hasStructuredDraft(d: *const Draft) bool {
 
 fn canSteerDraft(d: *const Draft, runtime: []const u8) bool {
     if (d.delegations.items.len > 0 or d.skills.items.len > 0) return b.same(runtime, "codex");
-    if (d.files.items.len > 0) return b.same(runtime, "codex") or b.same(runtime, "pi") or b.same(runtime, "agy");
+    if (d.files.items.len > 0) return b.same(runtime, "codex") or b.same(runtime, "claude") or b.same(runtime, "pi") or b.same(runtime, "agy");
     return true;
 }
 
@@ -880,6 +986,7 @@ fn submitMode(f: *b.Frame, force_steer: bool) !void {
     if (f.s.bot_active) {
         if (raw_src.len == 0 or f.s.bots.pending) return;
         if (!f.s.bots.canSend()) return f.emit(.{ .bot_panel = .settings });
+        b.chat.recordLaunch(f, f.s.compose.editor_rect, raw_src);
         return f.emit(.{ .bot_send = .{
             .id = f.s.bots.state.bot_id,
             .conversation = f.thread.ID,
@@ -2029,6 +2136,12 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     var top = r.y + 13;
 
+    // 0. Cross-agent context handoff / native resume notice on existing sessions
+    if (crossAgentNotice(f)) |notice| {
+        try paintCrossAgentBanner(f, rect(r.x + side_pad, top, r.w - side_pad * 2, 23), notice);
+        top += 28;
+    }
+
     // 1. Composer annotation strip (when user quoted/annotated messages)
     const ann_h = b.chat_annotations.stripHeight(&f.s.timeline.annotations);
     if (ann_h > 0) {
@@ -2573,4 +2686,45 @@ test "speed titles and descriptions localize provider names and both fast multip
     state.language = .en;
     try std.testing.expectEqualStrings("2x speed, increased usage", localizedSpeedSubtitle(&state, .fast, "2x speed"));
     try std.testing.expectEqualStrings("Ultrafast", localizedSpeedTitle(&state, "turbo", "Custom name"));
+}
+
+test "crossAgentNotice distinguishes fresh handoff vs saved native session resume" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "cross-agent-notice");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    const history = [_]b.p.Entry{
+        .{ .ID = "e1", .RunID = "r1", .Runtime = "codex", .Kind = "input", .Text = "hello" },
+        .{ .ID = "e2", .RunID = "r1", .Runtime = "codex", .Kind = "assistant", .Text = "hi" },
+    };
+    var f = b.Frame{
+        .c = undefined,
+        .s = &state,
+        .store = &store,
+        .snap = .{ .Timeline = &history },
+        .thread = .{ .ID = "t1", .Runtime = "codex", .ProviderID = "codex-sid-1" },
+        .thread_model = .{ .runtime = "codex", .model = "gpt-5.4" },
+    };
+    try state.compose.bind(&f);
+
+    // Same runtime -> no notice.
+    try std.testing.expect(crossAgentNotice(&f) == null);
+
+    // Switch to Claude with no saved Claude native session -> .handoff notice.
+    f.thread.Runtime = "claude";
+    f.thread.ProviderID = "";
+    f.thread_model = .{ .runtime = "claude", .model = "claude-sonnet-4-6" };
+    const n1 = crossAgentNotice(&f) orelse return error.MissingHandoffNotice;
+    try std.testing.expectEqual(.handoff, n1.kind);
+    try std.testing.expectEqualStrings("codex", n1.from_runtime);
+    try std.testing.expectEqualStrings("claude", n1.to_runtime);
+
+    // Once Claude has a saved session in RuntimeSessions -> .resume_native notice.
+    var rs = b.p.Map(b.p.String){};
+    defer rs.map.deinit(a);
+    try rs.map.put(a, "claude", "claude-sid-9");
+    f.thread.RuntimeSessions = rs;
+    const n2 = crossAgentNotice(&f) orelse return error.MissingResumeNotice;
+    try std.testing.expectEqual(.resume_native, n2.kind);
 }

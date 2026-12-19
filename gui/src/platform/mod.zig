@@ -76,6 +76,7 @@ pub const Event = union(enum) {
     focus_change: bool,
     file_drop: []const []const u8,
     close_requested,
+    tray_quit,
     wake,
 };
 pub const Handler = *const fn (*anyopaque, Event) void;
@@ -185,6 +186,20 @@ pub fn sleepMs(ms: u32) void {
         .windows, .macos, .linux => impl.sleepMs(ms),
         else => {},
     }
+}
+
+pub const supports_system_tray: bool = builtin.os.tag == .linux;
+
+pub fn trayAvailable(window: *const Window) bool {
+    return if (builtin.os.tag == .linux) window.trayAvailable() else false;
+}
+
+pub fn hideToTray(window: *Window) bool {
+    return if (builtin.os.tag == .linux) window.hideToTray() else false;
+}
+
+pub fn setTrayLanguage(window: *Window, zh: bool) void {
+    if (builtin.os.tag == .linux) window.setTrayLanguage(zh);
 }
 
 pub fn syncAgentPreviews(window: *Window, ids: []const u32, windows: []const u32, zh: bool) void {
@@ -635,5 +650,6 @@ test "macOS pasteboard reads file URLs, Finder file reference URLs, and legacy N
 
 test {
     if (builtin.os.tag == .windows or builtin.os.tag == .linux) _ = impl;
+    _ = @import("linux_tray.zig");
     _ = process_metrics;
 }

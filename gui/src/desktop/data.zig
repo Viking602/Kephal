@@ -836,6 +836,7 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     }
     d.catalog.pr_detail = null;
     d.catalog.check_logs = &.{};
+    d.files_refresh_ticket = 0;
     d.pane.files.resetTree();
     d.pane.files.changes = &.{};
     d.work.mention_files = &.{};
@@ -2136,7 +2137,6 @@ fn consume(d: *D, node: *const Item) !void {
             var workspace_dirty = false;
             var studio_dirty = false;
             var bot_dirty = false;
-            var bot_progress: Str = "";
             // DAGRun* events change runs only: reload the run list, not the canvas.
             var dag_runs_dirty = false;
             var cli_dirty = false;
@@ -2147,7 +2147,6 @@ fn consume(d: *D, node: *const Item) !void {
             var pi_auth_finished = false;
             var auth_finished_rt: Str = "";
             for (batch.value orelse &.{}) |ev| {
-                if (same(ev.kind, "BotProgress") and same(ev.run_id, d.bots.chatView().state.active_message)) bot_progress = ev.run_id;
                 if (same(ev.kind, "BotChanged") or std.mem.startsWith(u8, ev.kind, "Project") or
                     (same(ev.kind, "RunFinished") and d.bots.chatView().state.bots.len > 0) or
                     ((d.work.bot_active or d.bots.view.open) and bots.affectsState(ev.kind))) bot_dirty = true;
@@ -2185,7 +2184,7 @@ fn consume(d: *D, node: *const Item) !void {
                     if (ev.thread_id.len > 0) auth_finished_rt = ev.thread_id;
                 }
             }
-            if (bot_dirty) try bots.refresh(d) else if (bot_progress.len > 0) try bots.progress(d, bot_progress);
+            if (bot_dirty) try bots.refresh(d);
             if (auth_dirty) try d.rpc("runtime.auth.status", null);
             if (pi_auth_finished) {
                 // The daemon has already re-read auth.json. Show it on the fast
@@ -2282,6 +2281,11 @@ fn consume(d: *D, node: *const Item) !void {
             }
             d.pending_history_target_seq = 0;
         }
+        if (same(method, "files") and d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket) {
+            d.files_refresh_ticket = 0;
+            d.pane.files.files_refreshing = false;
+        }
+        if (same(method, "changes")) d.pane.files.refreshing = false;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -2369,6 +2373,11 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "computer.list_tools") or same(method, "computer.displays") or same(method, "thread.markers")) return;
+        if (same(method, "files") and d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket) {
+            d.files_refresh_ticket = 0;
+            d.pane.files.files_refreshing = false;
+        }
+        if (same(method, "changes")) d.pane.files.refreshing = false;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -2416,7 +2425,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (same(method, "shutdown")) {
-        try d.ensure(.restart);
+        if (d.restarting and !d.quit) try d.ensure(.restart);
         return;
     }
     const bytes = result.response.value.result.bytes;
@@ -2838,6 +2847,10 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .quota;
         }
         if (same(method, "files")) {
+            if (d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket) {
+                d.files_refresh_ticket = 0;
+                d.pane.files.files_refreshing = false;
+            }
             if (node.ticket < d.scope_start) return;
             const FilesReq = struct { Path: Str = "" };
             const req: FilesReq = parse(FilesReq, a, node.params_json) catch .{};
@@ -3627,7 +3640,8 @@ pub fn refreshFilesTree(d: *D) !void {
     }
     if (evicted.len > 0) try stripDirsFromTree(d, evicted);
 
-    try d.rpc("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
+    d.files_refresh_ticket = try d.submit("files", p.FileParams{ .ProjectID = pid, .ThreadID = tid });
+    d.pane.files.files_refreshing = true;
 
     const expanded = try d.pane.files.collectExpandedDirs(d.a);
     defer {

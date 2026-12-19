@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ui = @import("mod.zig");
 const linux_notify = @import("linux_notify.zig");
+const linux_tray = @import("linux_tray.zig");
 const WaylandIme = @import("wayland_ime.zig").State;
 const appearance = @import("kit_appearance");
 const Rect = @import("core").geometry.Rect;
@@ -1533,7 +1534,14 @@ pub const Window = struct {
     maximized: bool = false,
     fullscreen: bool = false,
     minimized: bool = false,
+    hidden_to_tray: bool = false,
+    display_disconnected: bool = false,
+    surface_invalidated: bool = false,
     has_focus: bool = false,
+    tray: ?*linux_tray.Tray = null,
+    pending_tray_show: std.atomic.Value(bool) = .init(false),
+    pending_tray_host_lost: std.atomic.Value(bool) = .init(false),
+    pending_tray_quit: std.atomic.Value(bool) = .init(false),
 
     context: *anyopaque = undefined,
     handler: ui.Handler = undefined,
@@ -1740,12 +1748,26 @@ pub const Window = struct {
             if (self.configured and (self.keyboard == null or self.xkb_state != null or self.xkb_ctx == null)) break;
         }
         self.applyScaleFactor(self.scale_factor, false);
+        if (!smoke) {
+            self.tray = linux_tray.Tray.create(.{
+                .ctx = self,
+                .on_show = onTrayShow,
+                .on_quit = onTrayQuit,
+                .on_host_lost = onTrayHostLost,
+            });
+        }
         self.initialized = true;
     }
 
     pub fn close(self: *Window) void {
         self.initialized = false;
         self.mapped = false;
+        self.hidden_to_tray = false;
+        self.surface_invalidated = false;
+        if (self.tray) |tr| {
+            tr.destroy();
+            self.tray = null;
+        }
         self.repeat_evdev = null;
         self.repeat_deadline_ms = null;
         if (self.takePendingActivationToken()) |tok| std.heap.c_allocator.free(tok);
@@ -1935,7 +1957,96 @@ pub const Window = struct {
         self.activation_token_proxy = tok;
     }
 
+    fn onTrayShow(ctx: ?*anyopaque) void {
+        const self: *Window = @ptrCast(@alignCast(ctx orelse return));
+        self.pending_tray_show.store(true, .release);
+        self.postWake();
+    }
+
+    fn onTrayQuit(ctx: ?*anyopaque) void {
+        const self: *Window = @ptrCast(@alignCast(ctx orelse return));
+        self.pending_tray_quit.store(true, .release);
+        self.postWake();
+    }
+
+    fn onTrayHostLost(ctx: ?*anyopaque) void {
+        const self: *Window = @ptrCast(@alignCast(ctx orelse return));
+        // Only restore on host loss if the window is actually hidden to tray;
+        // never raise or steal focus for an already visible/background window.
+        self.pending_tray_host_lost.store(true, .release);
+        self.postWake();
+    }
+
+    pub fn trayAvailable(self: *const Window) bool {
+        if (self.display_disconnected) return false;
+        return if (self.tray) |tr| tr.isAvailable() else false;
+    }
+
+    pub fn setTrayLanguage(self: *Window, zh: bool) void {
+        if (self.tray) |tr| tr.setLanguage(zh);
+    }
+
+    fn unmapForTray(self: *Window) void {
+        self.hidden_to_tray = true;
+        self.mapped = false;
+        self.configured = false;
+        self.seen_surface_enter = false;
+        self.setFocused(false);
+        if (self.wl) |api| {
+            if (self.xdg_toplevel) |top| {
+                api.marshalDestroy(top, 0); // xdg_toplevel.destroy
+                self.xdg_toplevel = null;
+            }
+            if (self.xdg_surface) |xs| {
+                api.marshalDestroy(xs, 0); // xdg_surface.destroy
+                self.xdg_surface = null;
+            }
+            if (self.wl_surface) |surf| {
+                var attach_args = [_]WlArgument{ .{ .o = null }, .{ .i = 0 }, .{ .i = 0 } };
+                api.marshal(surf, 1, &attach_args); // wl_surface.attach(NULL, 0, 0)
+                api.marshal(surf, 6, null); // wl_surface.commit
+            }
+            if (self.display) |d| _ = api.display_flush(d);
+        }
+    }
+
+    pub fn hideToTray(self: *Window) bool {
+        if (!self.trayAvailable()) return false;
+        if (self.hidden_to_tray) return true;
+        self.unmapForTray();
+        return true;
+    }
+
+    pub fn restoreFromTray(self: *Window) void {
+        const was_hidden = self.hidden_to_tray;
+        self.hidden_to_tray = false;
+        self.minimized = false;
+        if (was_hidden or self.xdg_toplevel == null) {
+            self.surface_invalidated = true;
+            if (self.xdg_toplevel == null and self.wl_surface != null and self.xdg_wm_base != null) {
+                self.createXdgToplevel(self.maximized, false) catch {};
+            }
+            if (self.wl) |api| if (self.display) |d| {
+                _ = api.display_flush(d);
+                var roundtrips: usize = 0;
+                while (roundtrips < 2 and !self.configured) : (roundtrips += 1) {
+                    if (api.display_roundtrip(d) < 0) break;
+                }
+            };
+            self.mapped = true;
+            if (self.initialized) {
+                self.send(.{ .resize = .{ .w = self.width, .h = self.height } });
+                self.send(.wake);
+            }
+        }
+        self.bringToFront();
+    }
+
     pub fn bringToFront(self: *Window) void {
+        if (self.hidden_to_tray) {
+            self.restoreFromTray();
+            return;
+        }
         _ = self.takePendingBringToFront();
         const ext_token = self.takePendingActivationToken();
         defer if (ext_token) |tok| std.heap.c_allocator.free(tok);
@@ -1994,10 +2105,10 @@ pub const Window = struct {
     }
 
     pub fn needsInitialPresent(self: *const Window) bool {
-        return self.configured and !self.minimized and !self.seen_surface_enter;
+        return !self.hidden_to_tray and self.configured and !self.minimized and !self.seen_surface_enter;
     }
     pub fn drawable(self: *const Window) bool {
-        return (self.mapped or self.has_focus) and !self.minimized;
+        return !self.hidden_to_tray and (self.mapped or self.has_focus) and !self.minimized;
     }
 
     pub fn focused(self: *const Window) bool {
@@ -2013,11 +2124,13 @@ pub const Window = struct {
     pub fn takeAppearanceChanged(_: *Window) bool {
         return false;
     }
-    pub fn hasSurfaceInvalidated(_: *const Window) bool {
-        return false;
+    pub fn hasSurfaceInvalidated(self: *const Window) bool {
+        return self.surface_invalidated;
     }
-    pub fn takeSurfaceInvalidated(_: *Window) bool {
-        return false;
+    pub fn takeSurfaceInvalidated(self: *Window) bool {
+        const inv = self.surface_invalidated;
+        self.surface_invalidated = false;
+        return inv;
     }
 
     pub fn beginFrame(self: *Window, ts: i64) void {
@@ -2044,7 +2157,9 @@ pub const Window = struct {
         return false;
     }
     pub fn setBackgroundDark(_: *Window, _: bool) void {}
-    pub fn setAppIcon(_: *Window, _: []const u8, _: u32, _: u32) void {}
+    pub fn setAppIcon(self: *Window, rgba: []const u8, width: u32, height: u32) void {
+        if (self.tray) |tr| tr.setIconRgba(rgba, width, height);
+    }
 
     fn scheduleWakeAt(self: *Window, at: i64) void {
         self.timer_deadline_ns = @min(self.timer_deadline_ns orelse at, at);
@@ -2087,12 +2202,23 @@ pub const Window = struct {
         if (self.wake.drain()) {
             self.send(.wake);
         }
+        if (self.pending_tray_quit.swap(false, .acq_rel)) {
+            self.send(.tray_quit);
+            return;
+        }
+        if (self.pending_tray_show.swap(false, .acq_rel)) {
+            self.restoreFromTray();
+        }
+        if (self.pending_tray_host_lost.swap(false, .acq_rel)) {
+            if (self.hidden_to_tray) self.restoreFromTray();
+        }
         if (self.takePendingBringToFront()) {
             self.bringToFront();
         }
         if (self.wl) |api| if (self.display) |d| {
             while (api.display_prepare_read(d) != 0) {
                 if (api.display_dispatch_pending(d) < 0) {
+                    self.display_disconnected = true;
                     self.send(.close_requested);
                     return;
                 }
@@ -2110,6 +2236,7 @@ pub const Window = struct {
                 api.display_cancel_read(d);
             }
             if (rc > 0 and (wl_pfd[0].revents & (std.c.POLL.ERR | std.c.POLL.HUP)) != 0) {
+                self.display_disconnected = true;
                 self.send(.close_requested);
                 return;
             }
@@ -2147,7 +2274,10 @@ pub const Window = struct {
         var wl_idx: ?usize = null;
         if (self.wl) |api| if (self.display) |d| {
             if (api.display_prepare_read(d) != 0) {
-                if (api.display_dispatch_pending(d) < 0) self.send(.close_requested);
+                if (api.display_dispatch_pending(d) < 0) {
+                    self.display_disconnected = true;
+                    self.send(.close_requested);
+                }
                 return animate and now() >= frame_due;
             }
             var wl_events: i16 = std.c.POLL.IN;
@@ -2180,6 +2310,7 @@ pub const Window = struct {
                 _ = api.display_flush(d);
             }
             if (rc > 0 and (revents & (std.c.POLL.ERR | std.c.POLL.HUP)) != 0) {
+                self.display_disconnected = true;
                 self.send(.close_requested);
                 return false;
             }
@@ -2742,6 +2873,7 @@ pub const Window = struct {
             self.normal_height = next_h;
         }
         self.configured = true;
+        if (!self.hidden_to_tray) self.mapped = true;
         self.updateOutputs();
 
         var geom = [_]WlArgument{
@@ -3615,6 +3747,110 @@ test "Niri IPC focusNiriWindow queries Windows and sends FocusWindow for matchin
 
 test {
     _ = linux_notify;
+    _ = linux_tray;
+}
+
+test "Wayland tray hide unmaps toplevel with null attach and restore remaps with surface invalidation" {
+    const Trace = struct {
+        var active: ?*@This() = null;
+        requests: std.ArrayList(u8) = .empty,
+        wm_proxy_ptr: *WlProxy = undefined,
+        surf_proxy_ptr: *WlProxy = undefined,
+        xdg_surf_proxy: u8 = 0,
+        xdg_top_proxy: u8 = 0,
+
+        fn marshal(proxy: *WlProxy, op: u32, args: ?[*]WlArgument) callconv(.c) void {
+            const tr = active.?;
+            const a = std.testing.allocator;
+            if (proxy == tr.surf_proxy_ptr) {
+                switch (op) {
+                    1 => {
+                        const is_null = args != null and args.?[0].o == null;
+                        tr.requests.appendSlice(a, if (is_null) "surf_attach(null) " else "surf_attach ") catch unreachable;
+                    },
+                    6 => tr.requests.appendSlice(a, "surf_commit ") catch unreachable,
+                    else => {},
+                }
+            } else if (proxy == @as(*WlProxy, @ptrCast(&tr.xdg_top_proxy)) and op == 0) {
+                tr.requests.appendSlice(a, "top_destroy ") catch unreachable;
+            } else if (proxy == @as(*WlProxy, @ptrCast(&tr.xdg_surf_proxy)) and op == 0) {
+                tr.requests.appendSlice(a, "xdg_surf_destroy ") catch unreachable;
+            }
+        }
+
+        fn constructor(proxy: *WlProxy, op: u32, _: ?[*]WlArgument, _: *const WlInterface) callconv(.c) ?*WlProxy {
+            const tr = active.?;
+            const a = std.testing.allocator;
+            if (proxy == tr.wm_proxy_ptr and op == 2) {
+                tr.requests.appendSlice(a, "get_xdg_surface ") catch unreachable;
+                return @ptrCast(&tr.xdg_surf_proxy);
+            }
+            if (proxy == @as(*WlProxy, @ptrCast(&tr.xdg_surf_proxy)) and op == 1) {
+                tr.requests.appendSlice(a, "get_toplevel ") catch unreachable;
+                return @ptrCast(&tr.xdg_top_proxy);
+            }
+            return null;
+        }
+
+        fn addListener(_: *WlProxy, _: *const anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+        fn destroy(_: *WlProxy) callconv(.c) void {}
+    };
+
+    var wm_obj: u8 = 0;
+    var surf_obj: u8 = 0;
+    var trace = Trace{
+        .wm_proxy_ptr = @ptrCast(&wm_obj),
+        .surf_proxy_ptr = @ptrCast(&surf_obj),
+    };
+    defer trace.requests.deinit(std.testing.allocator);
+    Trace.active = &trace;
+    defer Trace.active = null;
+
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.marshal;
+    api.proxy_marshal_array_constructor = Trace.constructor;
+    api.proxy_add_listener = Trace.addListener;
+    api.proxy_destroy = Trace.destroy;
+    api.iface_region = null;
+
+    var win: Window = .{
+        .wl = api,
+        .wl_surface = trace.surf_proxy_ptr,
+        .xdg_wm_base = trace.wm_proxy_ptr,
+        .xdg_surface = @ptrCast(&trace.xdg_surf_proxy),
+        .xdg_toplevel = @ptrCast(&trace.xdg_top_proxy),
+        .mapped = true,
+        .configured = true,
+    };
+
+    // Without a StatusNotifier host registered, hideToTray MUST return false (fallback to exit).
+    try std.testing.expect(!win.trayAvailable());
+    try std.testing.expect(!win.hideToTray());
+
+    // Unmapping for tray destroys xdg_toplevel + xdg_surface, attaches null buffer, and clears drawable.
+    win.unmapForTray();
+    try std.testing.expect(win.hidden_to_tray);
+    try std.testing.expect(!win.drawable());
+    try std.testing.expect(win.xdg_toplevel == null);
+    try std.testing.expect(win.xdg_surface == null);
+    try std.testing.expectEqualStrings(
+        "top_destroy xdg_surf_destroy surf_attach(null) surf_commit ",
+        trace.requests.items,
+    );
+
+    // Restoring from tray recreates xdg_surface + xdg_toplevel, flags surface invalidation, and remaps.
+    trace.requests.clearRetainingCapacity();
+    win.restoreFromTray();
+    try std.testing.expect(!win.hidden_to_tray);
+    try std.testing.expect(win.drawable());
+    try std.testing.expect(win.xdg_surface != null);
+    try std.testing.expect(win.xdg_toplevel != null);
+    try std.testing.expect(win.takeSurfaceInvalidated());
+    try std.testing.expect(!win.takeSurfaceInvalidated());
+    try std.testing.expectEqualStrings("get_xdg_surface get_toplevel surf_commit ", trace.requests.items);
 }
 
 test "Wayland disables an enabled text input before it destroys it" {

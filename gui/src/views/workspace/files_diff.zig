@@ -44,6 +44,7 @@ pub const ids = struct {
     pub const delete_cancel = tree + 21;
     pub const preview_prev = tree + 22;
     pub const preview_next = tree + 23;
+    pub const tree_refresh = tree + 24;
 };
 
 pub fn isMarkdownPath(path: []const u8) bool {
@@ -337,6 +338,8 @@ pub const State = struct {
     changes_scroll_anim: SmoothScroll = .{},
     painted_changes_scroll: ?f32 = null,
     refreshing: bool = false,
+    files_refreshing: bool = false,
+    has_workspace: bool = true,
     refresh_changes: ?*const fn (?*anyopaque) void = null,
     diagrams: md_preview.DiagramPainter = .{},
     images: md_preview.ImageResolver = .{},
@@ -553,6 +556,7 @@ pub const State = struct {
         self.tree_scroll = 0;
         self.tree_scroll_anim.reset(0);
         self.painted_tree_scroll = null;
+        self.files_refreshing = false;
     }
     fn hasCollapsedAncestor(self: *const State, path: []const u8) bool {
         for (path, 0..) |ch, i| {
@@ -1002,7 +1006,11 @@ fn paintTreeContextMenu(c: *C, s: *State, sink: Sink) !void {
     var acts_buf: [6]Action = undefined;
     var count: usize = 0;
 
-    items_buf[count] = .{ .label = tr(s.ui_language, "Refresh", "刷新"), .icon = .refresh };
+    items_buf[count] = .{
+        .label = tr(s.ui_language, "Refresh", "刷新"),
+        .icon = .refresh,
+        .enabled = s.has_workspace and !s.files_refreshing,
+    };
     acts_buf[count] = .refresh;
     count += 1;
 
@@ -1076,7 +1084,11 @@ fn paintTreeContextMenu(c: *C, s: *State, sink: Sink) !void {
 fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     const p = c.palette;
     const inset = r.inset(.all(6));
-    const filter_rect = rect(inset.x, inset.y, inset.w, 28);
+    const refresh_size: f32 = 26;
+    const refresh_gap: f32 = 6;
+    const show_refresh = inset.w >= refresh_size + refresh_gap + 40;
+    const filter_w = if (show_refresh) @max(0, inset.w - refresh_size - refresh_gap) else inset.w;
+    const filter_rect = rect(inset.x, inset.y, filter_w, 28);
     const has_q = s.filter.text().len > 0;
     const result = try w.textInput(c, ids.filter, filter_rect, &s.filter, .{
         .placeholder = tr(s.ui_language, "Filter files…", "筛选文件…"),
@@ -1097,11 +1109,43 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
             c.requestFrame();
         }
     }
+    if (show_refresh) {
+        const refresh_rect = rect(inset.right() - refresh_size, inset.y + 1, refresh_size, refresh_size);
+        if ((try w.iconButton(c, ids.tree_refresh, refresh_rect, .refresh, .{
+            .tooltip = tr(s.ui_language, "Refresh", "刷新"),
+            .disabled = !s.has_workspace or s.files_refreshing,
+        })).clicked) {
+            sink.emit(.refresh_files);
+        }
+    }
     if (result.changed) {
         s.tree_scroll = 0;
         s.tree_scroll_anim.reset(0);
     }
     var list_top = filter_rect.bottom() + 5;
+    if (s.files_refreshing) {
+        const bar = rect(r.x, list_top, r.w, 2);
+        try c.box(bar, 1, ui.theme.withAlpha(p.accent, if (p.dark) 0.14 else 0.08));
+        if (c.paused()) {
+            try c.box(rect(bar.x + bar.w * 0.33, bar.y, bar.w * 0.34, 2), 1, ui.theme.withAlpha(p.accent, 0.45));
+        } else {
+            const t: f32 = @floatCast(@mod(c.now, 1.4) / 1.4);
+            const phase = t * t * (3 - 2 * t);
+            const bw = @max(48, bar.w * 0.3);
+            const x = bar.x - bw * 0.6 + phase * (bar.w + bw * 1.2);
+            const segment = rect(x, bar.y, bw, 2).intersect(bar);
+            if (segment.w > 0.5) {
+                const q = c.pixels(segment);
+                try c.scene.gradient(q, c.scale, false, .{ q[0], 0, q[0] + q[2], 0 }, &.{
+                    .{ .at = 0, .color = ui.theme.withAlpha(p.accent, 0) },
+                    .{ .at = 0.5, .color = ui.theme.withAlpha(p.accent, 0.55) },
+                    .{ .at = 1, .color = ui.theme.withAlpha(p.accent, 0) },
+                });
+            }
+            if (!bar.intersect(c.layer.clip).isEmpty()) c.animateAmbient();
+        }
+        list_top += 3;
+    }
     if (s.pending_delete_path != null) {
         const del_bar = rect(r.x, list_top, r.w, 38);
         try paintDeleteConfirmBar(c, del_bar, s, sink);
@@ -1455,26 +1499,7 @@ fn hashCodeLineSig(ver: u64, carry: rich.syntax.LineState, scale_q: i32, theme: 
     std.hash.autoHash(&h, ver);
     std.hash.autoHash(&h, scale_q);
     std.hash.autoHash(&h, theme);
-    std.hash.autoHash(&h, carry.html_tag);
-    std.hash.autoHash(&h, std.meta.activeTag(carry.carry));
-    switch (carry.carry) {
-        .rust_raw => |v| std.hash.autoHash(&h, v),
-        .here_string => |v| std.hash.autoHash(&h, v),
-        .yaml_scalar => |v| std.hash.autoHash(&h, v),
-        .cpp_raw => |d| {
-            std.hash.autoHash(&h, d.len);
-            h.update(d.bytes[0..d.len]);
-        },
-        else => {},
-    }
-    if (carry.fence) |f| {
-        std.hash.autoHash(&h, @as(u8, 1));
-        std.hash.autoHash(&h, f.char);
-        std.hash.autoHash(&h, f.width);
-        std.hash.autoHash(&h, f.content);
-    } else {
-        std.hash.autoHash(&h, @as(u8, 0));
-    }
+    carry.hash(&h);
     return h.final();
 }
 
@@ -2632,4 +2657,55 @@ test "file tree right-click menu supports refresh on blank space and red delete 
     try t.expect(st.pending_delete_path == null);
     try t.expect(host.deleted != null);
     try t.expectEqualStrings("README.md", host.deleted.?);
+}
+
+test "file tree toolbar refresh button emits refresh_files and disables without active workspace" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 420, 560, false);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = true;
+
+    var st = try State.init(t.allocator);
+    defer st.deinit();
+    st.ui_language = .zh_CN;
+    st.has_workspace = true;
+    const nodes = [_]protocol.FileNode{
+        .{ .Name = "src", .Path = "src", .Directory = true },
+        .{ .Name = "README.md", .Path = "README.md", .Directory = false },
+    };
+    st.nodes = &nodes;
+
+    const Host = struct {
+        s: *State,
+        refreshes: usize = 0,
+
+        fn dispatch(ctx: ?*anyopaque, act: ws.WorkspaceAction) void {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (act == .refresh_files) h.refreshes += 1;
+        }
+        fn paint(c: *C, r: Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try paintFiles(c, r, h.s, .{ .context = h, .dispatch = dispatch });
+        }
+        fn region(c: *C, key: u64) ?Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &st };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+
+    const btn = Host.region(tester.ctx, ids.tree_refresh) orelse return error.MissingToolbarRefreshButton;
+    try tester.click(btn.x + btn.w / 2, btn.y + btn.h / 2);
+    try tester.frame();
+    try t.expectEqual(@as(usize, 1), host.refreshes);
+
+    // Without an active workspace, clicking the toolbar refresh button must not emit `.refresh_files`.
+    st.has_workspace = false;
+    try tester.frame();
+    try tester.click(btn.x + btn.w / 2, btn.y + btn.h / 2);
+    try tester.frame();
+    try t.expectEqual(@as(usize, 1), host.refreshes);
 }

@@ -145,6 +145,7 @@ pub const ProseOptions = struct {
     offset: usize = 0,
     projection: ?*const inline_flow.Projection = null,
     line_height: f32 = 1.64,
+    trim_trailing_gap: bool = false,
 
     fn bind(opts: ProseOptions, flow: *Flow, start: usize) void {
         flow.projection = opts.projection;
@@ -608,35 +609,67 @@ fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R
 
 fn languageFile(lang: []const u8) ?[]const u8 {
     return switch (syntax.normalizeLanguage(lang)) {
-        .plain => blk: {
-            for ([_]struct { []const u8, []const u8 }{
-                .{ "java", "code.java" },        .{ "kotlin", "code.kt" },     .{ "ruby", "code.rb" },
-                .{ "swift", "code.swift" },      .{ "php", "code.php" },       .{ "graphql", "code.graphql" },
-                .{ "vue", "code.vue" },          .{ "svelte", "code.svelte" }, .{ "scss", "code.scss" },
-                .{ "dockerfile", "Dockerfile" },
-            }) |entry| if (std.ascii.eqlIgnoreCase(lang, entry[0])) break :blk entry[1];
-            break :blk null;
-        },
+        .plain => null,
         .zig => "code.zig",
-        .go => "code.go",
+        .go, .gomod => "code.go",
         .javascript => "code.js",
         .typescript => "code.ts",
         .tsx => "code.tsx",
         .jsx => "code.jsx",
+        .vue => "code.vue",
+        .svelte => "code.svelte",
         .python => "code.py",
         .rust => "code.rs",
         .json => "code.json",
         .c => "code.c",
         .cpp => "code.cpp",
+        .objc => "code.m",
+        .csharp => "code.cs",
+        .fsharp => "code.fs",
+        .java => "code.java",
+        .kotlin => "code.kt",
+        .scala => "code.scala",
+        .groovy => "code.groovy",
+        .swift => "code.swift",
+        .dart => "code.dart",
+        .ruby => "code.rb",
+        .php => "code.php",
+        .lua => "code.lua",
+        .perl => "code.pl",
+        .r => "code.r",
+        .elixir => "code.ex",
+        .erlang => "code.erl",
+        .haskell => "code.hs",
+        .ocaml => "code.ml",
+        .clojure => "code.clj",
+        .nix => "code.nix",
+        .solidity => "code.sol",
+        .shader => "code.glsl",
+        .assembly => "code.asm",
+        .graphql => "code.graphql",
+        .prisma => "code.prisma",
+        .proto => "code.proto",
+        .hcl => "code.tf",
+        .cmake => "CMakeLists.txt",
+        .makefile => "Makefile",
+        .dockerfile => "Dockerfile",
         .sh => "code.sh",
         .powershell => "code.ps1",
+        .batch => "code.bat",
+        .vim => "code.vim",
         .sql => "code.sql",
         .markdown => "code.md",
         .html => "code.html",
         .css => "code.css",
+        .scss => "code.scss",
+        .latex => "code.tex",
+        .mermaid => "code.mmd",
+        .csv => "code.csv",
+        .log => "code.log",
         .diff => "code.diff",
         .toml => "code.toml",
         .yaml => "code.yaml",
+        .ini => "code.ini",
     };
 }
 
@@ -1740,8 +1773,10 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
         const gap = base * 0.55;
         var y: f32 = 0;
         for (segs, 0..) |seg, si| {
+            const last_seg = si + 1 == segs.len;
             const skey = b.w.childId(b.keyId(key, "details.seg"), si);
             var sub_opts = opts;
+            sub_opts.trim_trailing_gap = opts.trim_trailing_gap and last_seg;
             if (seg.body.len != 0) sub_opts.offset += @intFromPtr(seg.body.ptr) - @intFromPtr(raw.source.ptr);
             if (!seg.is_details) {
                 const sub = try fragmentDocument(f, skey, seg.body, state);
@@ -1779,7 +1814,7 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
                         }
                     }
                 }
-                y += total_h + gap;
+                y += total_h + if (opts.trim_trailing_gap and last_seg) @as(f32, 0) else gap;
             }
         }
         return y;
@@ -1796,17 +1831,19 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
     const gap = base * 0.55;
     var y: f32 = 0;
     for (doc.blocks, 0..) |block, i| {
+        const last = i + 1 == doc.blocks.len;
+        const trim_last = opts.trim_trailing_gap and last;
         const block_key = b.w.childId(key, i);
         switch (block.kind) {
-            .code_block => y += (try codeCard(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, opts)) + gap,
-            .alert => y += (try callout(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, opts)) + gap,
+            .code_block => y += (try codeCard(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, opts)) + if (trim_last) @as(f32, 0) else gap,
+            .alert => y += (try callout(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, opts)) + if (trim_last) @as(f32, 0) else gap,
             .thematic_break => {
                 if (draw) try c.box(rect(r.x, r.y + y + 7, r.w, 1), 0, c.palette.border);
                 y += 16;
             },
             .table => {
                 y += try table(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, prose, opts);
-                y += gap;
+                if (!trim_last) y += gap;
             },
             .frontmatter => {
                 for (block.fields.slice(doc.fields), 0..) |field, j| {
@@ -1879,7 +1916,7 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                     if (draw and block.kind == .blockquote) try c.box(rect(r.x, image_area.y, 3, ih), 1.5, c.palette.border_strong);
                     y += ih;
                 }
-                y += trail;
+                if (!trim_last) y += trail;
             },
         }
     }
