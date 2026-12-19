@@ -76,6 +76,25 @@ pub fn run(a: Allocator, opts: Options) !Output {
     mr.init(a, io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer mr.deinit();
 
+    var out_buf: std.ArrayList(u8) = .empty;
+    errdefer out_buf.deinit(a);
+    var err_buf: std.ArrayList(u8) = .empty;
+    errdefer err_buf.deinit(a);
+
+    const drainStream = struct {
+        fn drain(alloc: Allocator, reader: anytype, acc: *std.ArrayList(u8), cap: usize, was_truncated: *bool) !void {
+            const bytes = reader.buffered();
+            if (bytes.len == 0) return;
+            const rem = cap -| acc.items.len;
+            if (rem > 0) {
+                const take = @min(bytes.len, rem);
+                try acc.appendSlice(alloc, bytes[0..take]);
+            }
+            if (bytes.len > rem) was_truncated.* = true;
+            reader.toss(bytes.len);
+        }
+    }.drain;
+
     const timeout_ms = @max(opts.timeout_ms, 1);
     const start_ms = std.Io.Clock.awake.now(io).toMilliseconds();
     const deadline_ms = start_ms + timeout_ms;
@@ -96,13 +115,17 @@ pub fn run(a: Allocator, opts: Options) !Output {
         const slice_ms: i64 = if (opts.cancel != null) @min(rem_ms, 200) else rem_ms;
         const slice = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(slice_ms), .clock = .awake } }).toDeadline(io);
         if (mr.fill(256, slice)) |_| {
-            if (mr.reader(0).buffered().len > opts.max_output or mr.reader(1).buffered().len > opts.max_output) {
-                truncated = true;
-                break;
-            }
+            try drainStream(a, mr.reader(0), &out_buf, opts.max_output, &truncated);
+            try drainStream(a, mr.reader(1), &err_buf, opts.max_output, &truncated);
         } else |err| switch (err) {
-            error.EndOfStream => break,
+            error.EndOfStream => {
+                try drainStream(a, mr.reader(0), &out_buf, opts.max_output, &truncated);
+                try drainStream(a, mr.reader(1), &err_buf, opts.max_output, &truncated);
+                break;
+            },
             error.Timeout => {
+                try drainStream(a, mr.reader(0), &out_buf, opts.max_output, &truncated);
+                try drainStream(a, mr.reader(1), &err_buf, opts.max_output, &truncated);
                 if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) {
                     timed_out = true;
                     break;
@@ -113,7 +136,7 @@ pub fn run(a: Allocator, opts: Options) !Output {
     }
 
     var exit_code: i32 = -1;
-    if (timed_out or canceled or truncated) {
+    if (timed_out or canceled) {
         child.kill(io);
     } else {
         const term = try child.wait(io);
@@ -124,9 +147,9 @@ pub fn run(a: Allocator, opts: Options) !Output {
     }
     reaped = true;
 
-    const out = try capped(a, try mr.toOwnedSlice(0), opts.max_output);
+    const out = try out_buf.toOwnedSlice(a);
     errdefer a.free(out);
-    const err_out = try capped(a, try mr.toOwnedSlice(1), opts.max_output);
+    const err_out = try err_buf.toOwnedSlice(a);
     return .{
         .exit_code = exit_code,
         .timed_out = timed_out,
@@ -137,10 +160,24 @@ pub fn run(a: Allocator, opts: Options) !Output {
     };
 }
 
-fn capped(a: Allocator, buf: []u8, max: usize) ![]u8 {
-    if (buf.len <= max) return buf;
-    defer a.free(buf);
-    return a.dupe(u8, buf[0..max]);
+test "proc.run drains output beyond max_output without killing the child" {
+    const a = std.testing.allocator;
+    const is_win = @import("builtin").os.tag == .windows;
+    const argv: []const []const u8 = if (is_win)
+        &.{ "cmd.exe", "/d", "/c", "for /L %i in (1,1,120) do @echo 0123456789abcdef0123456789abcdef" }
+    else
+        &.{ "/bin/sh", "-c", "i=0; while [ $i -lt 120 ]; do echo 0123456789abcdef0123456789abcdef; i=$((i+1)); done" };
+    const out = try run(a, .{
+        .argv = argv,
+        .max_output = 256,
+        .timeout_ms = 10_000,
+    });
+    defer out.deinit(a);
+    try std.testing.expectEqual(@as(i32, 0), out.exit_code);
+    try std.testing.expect(!out.timed_out);
+    try std.testing.expect(!out.canceled);
+    try std.testing.expect(out.truncated);
+    try std.testing.expectEqual(@as(usize, 256), out.stdout.len);
 }
 
 test "proc.run passes stdin and env, and reports the exit code" {

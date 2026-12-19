@@ -13,6 +13,7 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const json = std.json.Stringify.valueAlloc;
 const max_steps = 24;
+const max_bubbles = 24;
 
 const instructions =
     \\You are a Kephal Bot communicating in an iMessage-style chat. Reply in the user's language.
@@ -300,10 +301,14 @@ fn perform(j: *Job, first: usize, step_order: f64, result_turn: llm.Result) !Per
     }
 
     // Pass 2: execute project/runtime tools.
+    var step_ids: [llm.max_calls]usize = @splat(0);
+    var work_idx: usize = 0;
     for (calls, 0..) |call, i| {
         if (call.name == .send_message) continue;
         try j.checkLocked();
-        const step = first + i;
+        const step = first + work_idx;
+        work_idx += 1;
+        step_ids[i] = step;
         const label = target(call);
         try trace(j, step, call, "running", label);
         const result: anyerror!Str = if (call.name == .dispatch) dispatch.submitLocked(d, ar, .{
@@ -351,7 +356,7 @@ fn perform(j: *Job, first: usize, step_order: f64, result_turn: llm.Result) !Per
                 try json(ar, .{ .results = .{item}, .autonomous_approvals = approval_records.items }, .{})
             else
                 try json(ar, .{ .results = .{item} }, .{});
-            try trace(j, first + i, calls[i], item.state, item.agent);
+            try trace(j, step_ids[i], calls[i], item.state, item.agent);
         }
     }
     return .{
@@ -362,6 +367,24 @@ fn perform(j: *Job, first: usize, step_order: f64, result_turn: llm.Result) !Per
     };
 }
 
+const CallCounts = struct {
+    work_calls: usize = 0,
+    msg_calls: usize = 0,
+};
+
+fn countCalls(calls: []const llm.Call) CallCounts {
+    var counts: CallCounts = .{};
+    for (calls) |call| {
+        if (call.name == .send_message) counts.msg_calls += 1 else counts.work_calls += 1;
+    }
+    return counts;
+}
+
+fn validateCallBudget(steps: usize, emitted_segments: usize, msg_rounds: usize, more: bool, counts: CallCounts) !void {
+    if (counts.work_calls > 0 and (!more or steps + counts.work_calls > max_steps)) return error.TooManyCalls;
+    if (counts.msg_calls > 0 and (emitted_segments + counts.msg_calls > max_bubbles or msg_rounds >= max_bubbles)) return error.TooManyCalls;
+}
+
 pub fn runLocked(j: *Job) !void {
     try j.checkLocked();
     const ar = j.arena.allocator();
@@ -369,6 +392,7 @@ pub fn runLocked(j: *Job) !void {
     const prompt = try context(j);
     var history: std.ArrayList(llm.Exchange) = .empty;
     var steps: usize = 0;
+    var msg_rounds: usize = 0;
     var bytes: usize = 0;
     var silent_tool_rounds: usize = 0;
     while (true) {
@@ -393,7 +417,10 @@ pub fn runLocked(j: *Job) !void {
             j.emitted_segments += 1;
             return;
         }
-        if (!more or steps + result.calls.len > max_steps) return error.TooManyCalls;
+        // Only project/runtime work calls consume the tool step budget; `send_message`
+        // chat bubbles have their own generous delivery budget so a closing batch never aborts.
+        const counts = countCalls(result.calls);
+        try validateCallBudget(steps, j.emitted_segments, msg_rounds, more, counts);
         for (result.calls, 0..) |call, i| {
             if (call.name != .dispatch and call.name != .edit_file) continue;
             for (history.items) |prev| for (prev.calls) |old| {
@@ -418,7 +445,8 @@ pub fn runLocked(j: *Job) !void {
             silent_tool_rounds = 0;
         }
 
-        steps += result.calls.len;
+        steps += counts.work_calls;
+        if (counts.work_calls == 0 and counts.msg_calls > 0) msg_rounds += 1;
         for (outcome.outputs) |out| bytes += out.len;
         try history.append(ar, .{ .calls = result.calls, .outputs = outcome.outputs, .text = result.text });
     }
@@ -438,6 +466,34 @@ test "bot silent sentinel recognizes pass, NO_RESPONSE, and dot placeholders wit
     try t.expect(isSilentSentinel("…"));
     try t.expect(!isSilentSentinel("已完成"));
     try t.expect(!isSilentSentinel("OK"));
+}
+
+test "bot send_message chat bubbles do not consume work tool step budget" {
+    const t = std.testing;
+    // Near max_steps (22/24), a closing batch of 5 send_message bubbles still delivers cleanly.
+    const closing = [_]llm.Call{
+        .{ .name = .send_message, .id = "m1", .arguments = "{}", .text = "1" },
+        .{ .name = .send_message, .id = "m2", .arguments = "{}", .text = "2" },
+        .{ .name = .send_message, .id = "m3", .arguments = "{}", .text = "3" },
+        .{ .name = .send_message, .id = "m4", .arguments = "{}", .text = "4" },
+        .{ .name = .send_message, .id = "m5", .arguments = "{}", .text = "5" },
+    };
+    try validateCallBudget(22, 1, 0, true, countCalls(&closing));
+    try validateCallBudget(max_steps, 1, 0, false, countCalls(&closing));
+
+    // Mixed batch with 2 work calls + 3 bubbles fits within remaining 2 work steps.
+    const mixed = [_]llm.Call{
+        .{ .name = .send_message, .id = "m1", .arguments = "{}", .text = "working" },
+        .{ .name = .read_file, .id = "w1", .arguments = "{}" },
+        .{ .name = .read_file, .id = "w2", .arguments = "{}" },
+        .{ .name = .send_message, .id = "m2", .arguments = "{}", .text = "done" },
+        .{ .name = .send_message, .id = "m3", .arguments = "{}", .text = "bye" },
+    };
+    try validateCallBudget(22, 0, 0, true, countCalls(&mixed));
+    // Exceeding max_steps with work calls still fails with TooManyCalls.
+    try t.expectError(error.TooManyCalls, validateCallBudget(23, 0, 0, true, countCalls(&mixed)));
+    // Exceeding max_bubbles still bounds runaway message loops.
+    try t.expectError(error.TooManyCalls, validateCallBudget(0, max_bubbles - 2, 0, true, countCalls(&closing)));
 }
 
 test {

@@ -131,8 +131,51 @@ pub fn isObviouslyDestructive(cmd: Str) bool {
     return false;
 }
 
+fn stripQuotes(s: Str) Str {
+    if (s.len >= 2 and ((s[0] == '"' and s[s.len - 1] == '"') or (s[0] == '\'' and s[s.len - 1] == '\''))) {
+        return s[1 .. s.len - 1];
+    }
+    return s;
+}
+
+/// Rejects arguments that escape or reference paths outside the current worktree
+/// (absolute POSIX/Windows paths, home-relative `~`, parent traversal `..`, or env expansion).
+fn hasUnsafePathArg(raw: Str) bool {
+    const arg = stripQuotes(raw);
+    if (arg.len == 0) return false;
+    if (arg[0] == '/' or arg[0] == '\\' or arg[0] == '~') return true;
+    if (arg.len >= 2 and std.ascii.isAlphabetic(arg[0]) and arg[1] == ':') return true;
+    if (std.mem.indexOfAny(u8, arg, "$%") != null) return true;
+    if (eq(arg, "..")) return true;
+    if (std.mem.startsWith(u8, arg, "../") or std.mem.startsWith(u8, arg, "..\\")) return true;
+    if (std.mem.endsWith(u8, arg, "/..") or std.mem.endsWith(u8, arg, "\\..")) return true;
+    if (std.mem.indexOf(u8, arg, "/../") != null or std.mem.indexOf(u8, arg, "\\..\\") != null) return true;
+    return false;
+}
+
+fn flagArgHasUnsafePath(raw: Str) bool {
+    const arg = stripQuotes(raw);
+    if (std.mem.indexOfScalar(u8, arg, '=')) |eq_idx| {
+        return hasUnsafePathArg(arg[eq_idx + 1 ..]);
+    }
+    return hasUnsafePathArg(arg);
+}
+
+fn isSafeGitWriteOrExecFlag(raw: Str) bool {
+    const arg = stripQuotes(raw);
+    return eq(arg, "--output") or std.mem.startsWith(u8, arg, "--output=") or
+        eq(arg, "-o") or std.mem.startsWith(u8, arg, "-o=") or
+        eq(arg, "--ext-diff") or eq(arg, "--textconv") or
+        eq(arg, "-c") or std.mem.startsWith(u8, arg, "--config") or
+        eq(arg, "--git-dir") or std.mem.startsWith(u8, arg, "--git-dir=") or
+        eq(arg, "--work-tree") or std.mem.startsWith(u8, arg, "--work-tree=") or
+        eq(arg, "--exec-path") or std.mem.startsWith(u8, arg, "--exec-path=") or
+        std.mem.startsWith(u8, arg, "--exec=") or
+        eq(arg, "--upload-pack") or std.mem.startsWith(u8, arg, "--upload-pack=");
+}
+
 /// Tier-1 instant allow for strictly single, read-only inspection commands with no shell
-/// chaining, redirection, command substitution, or secret file references.
+/// chaining, redirection, command substitution, external path access, or secret references.
 pub fn isSafeReadOnlyCommand(cmd: Str) bool {
     const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
     if (trimmed.len == 0 or trimmed.len > 512) return false;
@@ -146,10 +189,11 @@ pub fn isSafeReadOnlyCommand(cmd: Str) bool {
 
     if (eqIgnoreCase(base, "git") or eqIgnoreCase(base, "git.exe")) {
         var sub = it.next() orelse return false;
-        // Skip safe read-only global flags like `-C <path>` or `--no-pager`.
+        // Skip strictly read-only global flags like `-C <relative-path>` or `--no-pager`.
         while (std.mem.startsWith(u8, sub, "-")) {
             if (eq(sub, "-C")) {
-                _ = it.next() orelse return false;
+                const dir = it.next() orelse return false;
+                if (hasUnsafePathArg(dir)) return false;
             } else if (!eq(sub, "--no-pager") and !eq(sub, "-P")) {
                 return false;
             }
@@ -157,13 +201,47 @@ pub fn isSafeReadOnlyCommand(cmd: Str) bool {
         }
         const safe_git = eq(sub, "status") or eq(sub, "log") or eq(sub, "diff") or eq(sub, "show") or
             eq(sub, "rev-parse") or eq(sub, "ls-files") or eq(sub, "describe") or eq(sub, "shortlog") or eq(sub, "blame");
-        if (safe_git) return true;
-        if (eq(sub, "branch") or eq(sub, "tag") or eq(sub, "remote")) {
+        if (safe_git) {
             while (it.next()) |arg| {
-                if (eq(arg, "-d") or eq(arg, "-D") or eq(arg, "--delete") or eq(arg, "-f") or eq(arg, "--force") or
-                    eq(arg, "add") or eq(arg, "remove") or eq(arg, "set-url") or eq(arg, "rename")) return false;
+                if (isSafeGitWriteOrExecFlag(arg)) return false;
+                if (flagArgHasUnsafePath(arg)) return false;
             }
             return true;
+        }
+        // Only allow pure listing forms of `git branch`, `git tag`, and `git remote`.
+        if (eq(sub, "branch")) {
+            while (it.next()) |arg| {
+                const allowed = eq(arg, "-a") or eq(arg, "--all") or
+                    eq(arg, "-r") or eq(arg, "--remotes") or
+                    eq(arg, "-v") or eq(arg, "-vv") or eq(arg, "--verbose") or
+                    eq(arg, "--list") or eq(arg, "--show-current") or
+                    eq(arg, "--merged") or eq(arg, "--no-merged") or
+                    eq(arg, "--no-color") or eq(arg, "--color=never") or eq(arg, "--no-abbrev") or
+                    std.mem.startsWith(u8, arg, "--sort=") or std.mem.startsWith(u8, arg, "--format=");
+                if (!allowed or flagArgHasUnsafePath(arg)) return false;
+            }
+            return true;
+        }
+        if (eq(sub, "tag")) {
+            while (it.next()) |arg| {
+                const allowed = eq(arg, "-l") or eq(arg, "--list") or
+                    eq(arg, "-n") or eq(arg, "--no-color") or eq(arg, "--color=never") or
+                    std.mem.startsWith(u8, arg, "--sort=") or std.mem.startsWith(u8, arg, "--format=");
+                if (!allowed or flagArgHasUnsafePath(arg)) return false;
+            }
+            return true;
+        }
+        if (eq(sub, "remote")) {
+            const arg1 = it.next() orelse return true;
+            if (eq(arg1, "-v") or eq(arg1, "--verbose")) {
+                return it.next() == null;
+            }
+            if (eq(arg1, "show") or eq(arg1, "get-url")) {
+                const name = it.next() orelse return false;
+                if (std.mem.startsWith(u8, name, "-") or hasUnsafePathArg(name)) return false;
+                return it.next() == null;
+            }
+            return false;
         }
         return false;
     }
@@ -173,11 +251,52 @@ pub fn isSafeReadOnlyCommand(cmd: Str) bool {
         const action = it.next() orelse return false;
         const safe_area = eq(area, "issue") or eq(area, "pr") or eq(area, "release") or eq(area, "run") or eq(area, "workflow") or eq(area, "repo");
         const safe_action = eq(action, "list") or eq(action, "view") or eq(action, "status") or eq(action, "checks") or eq(action, "diff");
-        return safe_area and safe_action;
+        if (!safe_area or !safe_action) return false;
+        while (it.next()) |arg| {
+            if (eq(arg, "-w") or eq(arg, "--web") or eq(arg, "--output") or std.mem.startsWith(u8, arg, "--output=")) return false;
+            if (flagArgHasUnsafePath(arg)) return false;
+        }
+        return true;
     }
 
-    for ([_]Str{ "rg", "ls", "dir", "pwd", "cat", "head", "tail", "wc", "tree", "which", "where", "whoami", "uname" }) |ro| {
-        if (eqIgnoreCase(base, ro) or (std.mem.endsWith(u8, base, ".exe") and eqIgnoreCase(base[0 .. base.len - 4], ro))) return true;
+    const base_no_exe = if (std.mem.endsWith(u8, base, ".exe")) base[0 .. base.len - 4] else base;
+
+    if (eqIgnoreCase(base_no_exe, "rg")) {
+        while (it.next()) |arg| {
+            const clean = stripQuotes(arg);
+            if (eq(clean, "--pre") or std.mem.startsWith(u8, clean, "--pre=") or
+                eq(clean, "--pre-glob") or std.mem.startsWith(u8, clean, "--pre-glob=") or
+                eq(clean, "-z") or eq(clean, "--search-zip") or
+                eq(clean, "-f") or eq(clean, "--file") or std.mem.startsWith(u8, clean, "--file=") or
+                eq(clean, "--ignore-file") or std.mem.startsWith(u8, clean, "--ignore-file=") or
+                eq(clean, "--debug")) return false;
+            if (flagArgHasUnsafePath(arg)) return false;
+        }
+        return true;
+    }
+
+    for ([_]Str{ "ls", "dir", "cat", "head", "tail", "wc", "tree" }) |ro| {
+        if (!eqIgnoreCase(base_no_exe, ro)) continue;
+        while (it.next()) |arg| {
+            const clean = stripQuotes(arg);
+            if (eqIgnoreCase(ro, "tail") and (eq(clean, "-f") or eq(clean, "-F") or eq(clean, "--follow") or std.mem.startsWith(u8, clean, "--follow="))) {
+                return false;
+            }
+            if (std.mem.startsWith(u8, clean, "--files0-from")) return false;
+            if (flagArgHasUnsafePath(arg)) return false;
+        }
+        return true;
+    }
+
+    for ([_]Str{ "pwd", "whoami", "uname", "which", "where" }) |ro| {
+        if (!eqIgnoreCase(base_no_exe, ro)) continue;
+        if (eqIgnoreCase(ro, "pwd") or eqIgnoreCase(ro, "whoami")) {
+            return it.next() == null;
+        }
+        while (it.next()) |arg| {
+            if (flagArgHasUnsafePath(arg)) return false;
+        }
+        return true;
     }
     return false;
 }
@@ -324,8 +443,31 @@ test "bot approval fastPolicy approves safe read-only commands and denies catast
     try t.expect(isSafeReadOnlyCommand("gh issue list --state open"));
     try t.expect(isSafeReadOnlyCommand("git status"));
     try t.expect(isSafeReadOnlyCommand("git -C sub diff HEAD"));
+    try t.expect(isSafeReadOnlyCommand("git branch -a"));
+    try t.expect(isSafeReadOnlyCommand("git branch --show-current"));
+    try t.expect(isSafeReadOnlyCommand("git tag -l"));
+    try t.expect(isSafeReadOnlyCommand("git remote -v"));
+    try t.expect(isSafeReadOnlyCommand("git remote get-url origin"));
     try t.expect(isSafeReadOnlyCommand("rg TODO src"));
+    try t.expect(isSafeReadOnlyCommand("cat src/main.zig"));
     try t.expect(!isSafeReadOnlyCommand("git push --force"));
+    try t.expect(!isSafeReadOnlyCommand("git branch new-branch"));
+    try t.expect(!isSafeReadOnlyCommand("git branch -m old new"));
+    try t.expect(!isSafeReadOnlyCommand("git tag v1.0.0"));
+    try t.expect(!isSafeReadOnlyCommand("git remote set-head origin main"));
+    try t.expect(!isSafeReadOnlyCommand("git remote prune origin"));
+    try t.expect(!isSafeReadOnlyCommand("git diff --output=pwn.txt HEAD"));
+    try t.expect(!isSafeReadOnlyCommand("git log --output out.txt -n 1"));
+    try t.expect(!isSafeReadOnlyCommand("git show --ext-diff HEAD"));
+    try t.expect(!isSafeReadOnlyCommand("git -C ../other status"));
+    try t.expect(!isSafeReadOnlyCommand("rg --pre sh TODO src"));
+    try t.expect(!isSafeReadOnlyCommand("rg --pre=sh TODO src"));
+    try t.expect(!isSafeReadOnlyCommand("rg TODO /etc/passwd"));
+    try t.expect(!isSafeReadOnlyCommand("cat /etc/passwd"));
+    try t.expect(!isSafeReadOnlyCommand("cat ../outside.txt"));
+    try t.expect(!isSafeReadOnlyCommand("head ~/.ssh/config"));
+    try t.expect(!isSafeReadOnlyCommand("tail -f app.log"));
+    try t.expect(!isSafeReadOnlyCommand("cat C:\\Windows\\win.ini"));
     try t.expect(!isSafeReadOnlyCommand("gh issue list && rm -rf build"));
     try t.expect(!isSafeReadOnlyCommand("cat .env"));
     try t.expect(!isSafeReadOnlyCommand("zig build test"));
