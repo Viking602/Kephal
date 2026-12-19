@@ -78,7 +78,7 @@ fn mergeQuota(runtime: ?b.p.QuotaInfo, provider: ?b.p.QuotaInfo) ?b.p.QuotaInfo 
 }
 
 fn isNonOAuthAccount(id: []const u8, account: b.p.AccountInfo) bool {
-    if (!account.logged_in) return true;
+    if (!account.isUsable()) return true;
     const m = std.mem.trim(u8, account.auth_method, " \t\r\n");
     const endpoint = std.mem.trim(u8, account.endpoint, " \t\r\n");
     if (endpoint.len > 0 and !(eql(id, "dim") and eql(m, "oauth"))) return true;
@@ -107,6 +107,19 @@ fn runtimeProvider(f: *b.Frame, id: []const u8) !?Provider {
         if (b.same(models.runtimeID(rt), id)) break rt;
     } else b.p.RuntimeInfo{};
     const account = rt.Account orelse b.p.AccountInfo{};
+    if (account.isExpired()) {
+        var expired_row: Provider = .{
+            .provider_id = id,
+            .provider_name = b.fallback(rt.Name, id),
+            .plan = try planName(f.c.temp(), std.mem.trim(u8, account.plan, " \t\r\n")),
+            .@"error" = if (account.isVerificationRequired())
+                f.s.tr("Account verification required — sign in again", "账号需要验证，请重新登录")
+            else
+                f.s.tr("Session expired — sign in again", "登录已失效，请重新登录"),
+        };
+        if (expired_row.plan.len == 0) expired_row.plan = authMethodDisplay(f.s, id, account.auth_method);
+        return expired_row;
+    }
     var row = for (f.s.quotas) |q| {
         if (!isBalance(q) and eql(q.provider_id, id)) break q;
     } else row: {
@@ -254,7 +267,7 @@ fn modelLimit(model: []const u8, limit: []const u8) bool {
     return true;
 }
 
-fn summary(f: *b.Frame) ?f32 {
+pub fn summary(f: *b.Frame) ?f32 {
     const selected = b.composer.selection(f);
     const provider = selectedProvider(selected);
     const model = if (std.mem.lastIndexOfScalar(u8, selected.model, '/')) |slash| selected.model[slash + 1 ..] else selected.model;
@@ -424,7 +437,6 @@ pub fn headerPill(f: *b.Frame, right: f32, y: f32) !b.R {
         s.quota_open = !s.quota_open;
         if (s.quota_open) {
             s.quota_list.scrollTo(0);
-            if (!s.quotas_loading) try f.emit(.{ .refresh_quotas = false });
         }
     }
     const highlighted = hit.hovered or s.quota_open;
@@ -690,6 +702,17 @@ const Status = struct { label: []const u8, ink: Color };
 fn quotaStatus(f: *b.Frame, q: Provider, minimum: ?f32) Status {
     const s = f.s;
     const p = f.c.palette;
+    for (f.s.runtimes) |rt| {
+        if (b.same(models.runtimeID(rt), q.provider_id)) {
+            if (rt.Account) |acc| if (acc.isExpired()) {
+                return .{
+                    .label = if (acc.isVerificationRequired()) s.tr("Verify", "需验证") else s.tr("Expired", "已失效"),
+                    .ink = p.danger,
+                };
+            };
+            break;
+        }
+    }
     if (q.@"error".len > 0) return .{ .label = s.tr("Error", "错误"), .ink = p.danger };
     if (q.quota != null and q.quota.?.note.len > 0) return .{ .label = s.tr("Last fetched quota", "上次拉取配额"), .ink = p.warning };
     const pct = minimum orelse return .{ .label = s.tr("No data", "暂无数据"), .ink = p.text_subtle };
@@ -1140,4 +1163,69 @@ test "quota snapshot merges runtime and provider data in display order and local
     const with_data = try providers(&f);
     try t.expectEqual(@as(usize, 1), with_data.len);
     try t.expectEqualStrings("agy", with_data[0].provider_id);
+}
+
+test "opening quota popover reads background-polled state without auto-refreshing, while clicking Refresh forces refresh" {
+    const t = try b.ui.tester.Tester.init(std.testing.allocator, 520, 420, false);
+    defer t.deinit();
+    var s = try b.WorkbenchState.init(std.testing.allocator);
+    defer s.deinit();
+    var store = try b.Store.init(std.testing.allocator, "quota-no-auto");
+    defer store.deinit();
+    store.connected = true;
+    const weekly = Bucket{ .label = "Weekly", .used_percent = 30 };
+    s.quotas = &.{.{ .provider_id = "codex", .quota = .{ .buckets = &.{weekly} } }};
+
+    const Fixture = struct {
+        frame: b.Frame,
+        refresh_emitted: usize = 0,
+        last_force: ?bool = null,
+
+        fn view(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            self.frame.actions = .empty;
+            c.user_data = &self.frame;
+            defer c.user_data = self;
+            self.frame.quota_providers = try providers(&self.frame);
+            self.frame.s.quota_rect = try headerPill(&self.frame, 480, 10);
+            try paint(&self.frame);
+            for (self.frame.actions.items) |act| {
+                switch (act) {
+                    .refresh_quotas => |force| {
+                        self.refresh_emitted += 1;
+                        self.last_force = force;
+                    },
+                    else => {},
+                }
+            }
+        }
+    };
+    var fx = Fixture{
+        .frame = .{ .c = t.ctx, .s = &s, .store = &store, .snap = .{}, .thread = .{ .Runtime = "codex" } },
+    };
+    try s.compose.bind(&fx.frame);
+    t.setView(Fixture.view, &fx);
+    try t.frame();
+
+    // Clicking the header pill opens the popover WITHOUT emitting `.refresh_quotas`.
+    const pill = s.quota_rect;
+    try t.click(pill.x + pill.w * 0.5, pill.y + pill.h * 0.5);
+    try t.frame();
+    try std.testing.expect(s.quota_open);
+    try std.testing.expectEqual(@as(usize, 0), fx.refresh_emitted);
+
+    // Explicitly clicking the manual "Refresh quota" button emits `.{ .refresh_quotas = true }`.
+    try t.advance(200);
+    var refresh_rect: ?b.R = null;
+    for (t.ctx.layout.regions.items) |reg| {
+        if (reg.id == b.id("quota.refresh")) {
+            refresh_rect = reg.rect;
+            break;
+        }
+    }
+    const rr = refresh_rect orelse return error.MissingRefreshButton;
+    try t.click(rr.x + rr.w * 0.5, rr.y + rr.h * 0.5);
+    try t.frame();
+    try std.testing.expectEqual(@as(usize, 1), fx.refresh_emitted);
+    try std.testing.expectEqual(@as(?bool, true), fx.last_force);
 }

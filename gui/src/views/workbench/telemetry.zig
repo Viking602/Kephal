@@ -35,6 +35,7 @@ pub const SessionTelemetry = struct {
     turn_cache_read: i64 = 0,
     turn_cache_write: i64 = 0,
     turn_cache_known: bool = false,
+    turn_spend_estimated: bool = false,
     turn_speed: f32 = 0,
     turn_average: bool = false,
     overall_speed: f32 = 0,
@@ -50,6 +51,7 @@ const Usage = struct {
     read: i64 = 0,
     write: i64 = 0,
     cache_known: bool = false,
+    estimated: bool = false,
     context: i64 = 0,
     window: i64 = 0,
     speed: f32 = 0,
@@ -121,6 +123,7 @@ fn usageFromObject(root: Value, runtime: []const u8) ?Usage {
     const read = f.count(&.{ "cache_read_tokens", "cacheReadTokens", "cachedReadTokens", "cache_read_input_tokens", "cached_input_tokens", "cachedInputTokens", "cached_tokens" });
     const write = f.count(&.{ "cache_write_tokens", "cacheWriteTokens", "cachedWriteTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_input_tokens" });
     const known = f.get(&.{ "cache_known", "cacheKnown" });
+    const est = f.get(&.{"estimated"});
     const tps = f.get(&.{ "tok_per_sec", "tokens_per_sec", "tokPerSec", "tokensPerSec" });
     const speed: f32 = switch (tps) {
         .integer => b.num(tps.integer),
@@ -141,6 +144,7 @@ fn usageFromObject(root: Value, runtime: []const u8) ?Usage {
         .read = read,
         .write = write,
         .cache_known = (known == .bool and known.bool) or read > 0 or write > 0,
+        .estimated = est == .bool and est.bool,
         .context = f.count(&.{ "context_tokens", "contextTokens" }),
         .window = f.count(&.{ "context_window", "contextWindow" }),
         .duration = duration_ms,
@@ -279,8 +283,10 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
     const active_runtime = if (active) |run| b.fallback(run.Runtime, thread.Runtime) else thread.Runtime;
     const codex = b.same(active_runtime, "codex");
     var has_usage = false;
+    var have_real_context = false;
     for (timeline) |e| {
-        if (e.RunID.len > 0) latest_run = e.RunID;
+        const is_carry_usage = b.same(e.Kind, "usage") and std.mem.endsWith(u8, e.ID, "-usage-ctx");
+        if (e.RunID.len > 0 and (!is_carry_usage or latest_run.len == 0)) latest_run = e.RunID;
         if (b.same(e.Kind, "input")) {
             st.turns += 1;
         } else if (b.same(e.Kind, "tool")) {
@@ -323,6 +329,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
                 if (after > 0) {
                     st.context_tokens = after;
                     st.context_exact = true;
+                    have_real_context = true;
                 }
             }
         } else if (b.same(e.Kind, "usage")) {
@@ -336,16 +343,21 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
                 break :blk thread.Runtime;
             };
             const m = try parseUsage(a, entry_rt, e.Text) orelse continue;
-            if (m.context > 0) {
+            if (m.context > 0 and (!is_carry_usage or !have_real_context)) {
                 st.context_tokens = m.context;
                 st.context_exact = true;
+                if (!is_carry_usage) have_real_context = true;
             }
             if (m.window > 0 and (thread.ContextWindowSeq == 0 or e.Seq > thread.ContextWindowSeq)) st.context_window = m.window;
             // An older daemon may still be streaming thread-wide counters after
             // a GUI restart. Preserve context but estimate live output from text.
             if (m.scope == .legacy_thread and active != null and b.same(e.RunID, active.?.ID)) continue;
             has_usage = true;
-            if (e.RunID.len > 0) try usage_by_run.put(e.RunID, m) else {
+            if (e.RunID.len > 0) {
+                if (!is_carry_usage or !usage_by_run.contains(e.RunID)) {
+                    try usage_by_run.put(e.RunID, m);
+                }
+            } else {
                 m.accumulate(&st);
                 average.add(m.output, m.speed);
             }
@@ -386,6 +398,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         if (m.output == 0 and live_tokens > 0) {
             m.output = live_tokens;
             if (m.total == 0) m.total = live_tokens;
+            if (m.input == 0 and m.read == 0 and m.write == 0 and !m.cache_known) m.estimated = true;
             const live_ms = if (m.scope == .turn or live_stream_ms == 0)
                 @max(st.turn_duration_ms, m.duration)
             else
@@ -439,6 +452,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         st.turn_cache_read = m.read;
         st.turn_cache_write = m.write;
         st.turn_cache_known = m.cache_known;
+        st.turn_spend_estimated = m.estimated and m.input == 0 and m.read == 0 and m.write == 0 and !m.cache_known;
         st.turn_service_tier = m.tier;
         st.turn_speed = m.speed;
         st.turn_average = m.scope == .turn;
@@ -453,6 +467,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
     } else if (st.running and live_tokens > 0) {
         st.turn_total = live_tokens;
         st.turn_output = live_tokens;
+        st.turn_spend_estimated = true;
         st.total_tokens +|= live_tokens;
         st.output_tokens +|= live_tokens;
         const live_ms = if (codex or live_stream_ms == 0) st.turn_duration_ms else live_stream_ms;
@@ -1372,13 +1387,20 @@ fn detailRows(f: *b.Frame, st: SessionTelemetry) ![]const DetailRow {
     var rows: std.ArrayList(DetailRow) = .empty;
     try rows.append(a, .{ .key = s.tr("Status", "状态"), .value = if (st.running) s.tr("In progress", "进行中") else s.tr("Completed", "已完成") });
     if (st.turn_total > 0 or st.turn_output > 0) {
-        try rows.append(a, .{ .key = s.tr("Tokens", "用量"), .value = try std.fmt.allocPrint(a, "{s} ({s} {s} · {s} {s})", .{
-            try formatCompactContext(a, st.turn_total),
-            s.tr("Input", "输入"),
-            try formatCompactContext(a, st.turn_input),
-            s.tr("Output", "输出"),
-            try formatCompactContext(a, st.turn_output),
-        }) });
+        if (st.turn_spend_estimated) {
+            try rows.append(a, .{ .key = s.tr("Tokens", "用量"), .value = try std.fmt.allocPrint(a, "~{s} ({s})", .{
+                try formatCompactContext(a, st.turn_output),
+                s.tr("est. output", "估算输出"),
+            }) });
+        } else {
+            try rows.append(a, .{ .key = s.tr("Tokens", "用量"), .value = try std.fmt.allocPrint(a, "{s} ({s} {s} · {s} {s})", .{
+                try formatCompactContext(a, st.turn_total),
+                s.tr("Input", "输入"),
+                try formatCompactContext(a, st.turn_input),
+                s.tr("Output", "输出"),
+                try formatCompactContext(a, st.turn_output),
+            }) });
+        }
     }
     if (cacheHitRate(st.turn_input, st.turn_cache_read, st.turn_cache_write, st.turn_cache_known)) |pct| {
         try rows.append(a, .{ .key = s.tr("Cache", "缓存"), .value = try std.fmt.allocPrint(a, "{s} {s} · {s} {s} · {d:.1}%", .{
@@ -1388,8 +1410,12 @@ fn detailRows(f: *b.Frame, st: SessionTelemetry) ![]const DetailRow {
             try formatCompactContext(a, st.turn_cache_write),
             pct,
         }) });
+    } else if (st.running and (st.turn_total > 0 or st.turn_output > 0 or st.context_tokens > 0)) {
+        try rows.append(a, .{ .key = s.tr("Cache", "缓存"), .value = s.tr("Pending turn usage", "待本轮结算") });
+    } else if (st.turn_spend_estimated) {
+        try rows.append(a, .{ .key = s.tr("Cache", "缓存"), .value = s.tr("Unsettled", "未结算") });
     } else if (st.turn_total > 0) {
-        try rows.append(a, .{ .key = s.tr("Cache", "缓存"), .value = s.tr("Not captured (legacy)", "未记录（旧版）") });
+        try rows.append(a, .{ .key = s.tr("Cache", "缓存"), .value = s.tr("Not reported", "服务商未上报") });
     }
     if (st.turn_duration_ms > 0 or st.running) try rows.append(a, .{ .key = s.tr("Duration", "时长"), .value = try duration(f, st.turn_duration_ms) });
     if (st.total_duration_ms > 0) try rows.append(a, .{ .key = s.tr("Total duration", "累计耗时"), .value = try duration(f, st.total_duration_ms) });
@@ -1397,7 +1423,11 @@ fn detailRows(f: *b.Frame, st: SessionTelemetry) ![]const DetailRow {
     if (st.context_tokens > 0 and !st.context_legacy) try rows.append(a, .{ .key = s.tr("Context", "当前上下文"), .value = try std.fmt.allocPrint(a, "{s} / {s} ({s})", .{
         try formatCompactContext(a, st.context_tokens), try formatCompactContext(a, st.context_window), try percent(a, st, true),
     }) });
-    const model = b.composer.selection(f);
+    const model = if (f.s.compose.current != null) b.composer.selection(f) else b.Model{
+        .runtime = b.fallback(f.thread.Runtime, f.thread_model.runtime),
+        .model = b.fallback(f.thread.Model, f.thread_model.model),
+        .provider = f.thread_model.provider,
+    };
     try rows.append(a, .{ .key = s.tr("Model", "模型"), .value = if (model.model.len == 0) model.runtime else try std.fmt.allocPrint(a, "{s} / {s}", .{ model.runtime, model.model }) });
     return rows.items;
 }
@@ -1957,4 +1987,67 @@ test "duration keeps zero-padded minutes and seconds whenever a higher unit is p
     try t.expectEqualStrings("10m 04s", try duration(&f, 604_000));
     try t.expectEqualStrings("1h 00m 00s", try duration(&f, 3_600_000));
     try t.expectEqualStrings("1h 02m 09s", try duration(&f, 3_729_000));
+}
+
+test "detailRows never labels running, estimated, or unreported cache as legacy and preserves carried-forward session totals" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "tel-cache-label");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    state.language = .zh_CN;
+    var f = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = .{},
+        .thread = .{ .ID = "t1", .Runtime = "agy", .Model = "gemini-4-neon" },
+    };
+
+    const findRow = struct {
+        fn get(rows: []const DetailRow, key: []const u8) ?[]const u8 {
+            for (rows) |row| if (std.mem.eql(u8, row.key, key)) return row.value;
+            return null;
+        }
+    }.get;
+
+    // 1. Active AGY turn before spend settles + carried-forward historical run_usage:
+    //    session totals include the historical run, context keeps the live turn's newer value,
+    //    and current turn cache says "待本轮结算" (NEVER "未记录（旧版）").
+    const run_live = b.p.Run{ .ThreadID = "t1", .ID = "r-live", .Runtime = "agy", .StartedAt = "1970-01-01T00:01:00Z" };
+    const entries = [_]b.p.Entry{
+        .{ .ID = "e-old-anchor", .Seq = 100, .Kind = "input", .RunID = "r-live" },
+        .{ .ID = "r-prev-usage-ctx", .Seq = 100, .Kind = "usage", .RunID = "r-prev", .Runtime = "agy", .Text = "{\"total_tokens\":1000000,\"input_tokens\":20000,\"output_tokens\":5000,\"cache_read_tokens\":975000,\"cache_write_tokens\":0,\"cache_known\":true,\"context_tokens\":200000,\"context_window\":1048576}" },
+        .{ .ID = "r-live-usage", .Seq = 105, .Kind = "usage", .RunID = "r-live", .Runtime = "agy", .Text = "{\"total_tokens\":0,\"input_tokens\":0,\"output_tokens\":0,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"cache_known\":false,\"context_tokens\":346900,\"context_window\":1048576}" },
+        .{ .ID = "a-live", .Seq = 106, .Kind = "assistant", .RunID = "r-live", .Status = "inProgress", .StartedAt = "1970-01-01T00:01:10Z", .Text = "12345678901234567890" },
+    };
+    const st_live = try buildSessionStats(c.temp(), .{ .ID = "t1", .Runtime = "agy" }, &entries, &.{run_live}, run_live, 80, 1_000_000, .{});
+    try t.expectEqual(@as(i64, 346_900), st_live.context_tokens);
+    try t.expectEqual(@as(i64, 975_000), st_live.cache_read_tokens);
+    try t.expect(st_live.cache_known);
+    try t.expect(st_live.turn_spend_estimated);
+    const live_rows = try detailRows(&f, st_live);
+    try t.expectEqualStrings("待本轮结算", findRow(live_rows, "缓存").?);
+    try t.expect(std.mem.indexOf(u8, findRow(live_rows, "用量").?, "估算输出") != null);
+
+    // 2. Cancelled/interrupted turn with estimated-only usage says "未结算".
+    const est_entries = [_]b.p.Entry{
+        .{ .ID = "u-est", .Seq = 1, .Kind = "usage", .RunID = "r-est", .Text = "{\"total_tokens\":27,\"output_tokens\":27,\"estimated\":true}" },
+    };
+    const st_est = try buildSessionStats(c.temp(), .{ .ID = "t1" }, &est_entries, &.{}, null, 0, 1_000_000, .{});
+    const est_rows = try detailRows(&f, st_est);
+    try t.expectEqualStrings("未结算", findRow(est_rows, "缓存").?);
+
+    // 3. Completed turn where provider omitted cache fields says "服务商未上报" (EN: "Not reported").
+    const no_cache_entries = [_]b.p.Entry{
+        .{ .ID = "u-nc", .Seq = 1, .Kind = "usage", .RunID = "r-nc", .Text = "{\"total_tokens\":500,\"input_tokens\":400,\"output_tokens\":100}" },
+    };
+    const st_nc = try buildSessionStats(c.temp(), .{ .ID = "t1" }, &no_cache_entries, &.{}, null, 0, 1_000_000, .{});
+    const nc_rows_zh = try detailRows(&f, st_nc);
+    try t.expectEqualStrings("服务商未上报", findRow(nc_rows_zh, "缓存").?);
+    state.language = .en;
+    const nc_rows_en = try detailRows(&f, st_nc);
+    try t.expectEqualStrings("Not reported", findRow(nc_rows_en, "Cache").?);
 }

@@ -248,7 +248,7 @@ fn modelAllowsRuntime(model: m.protocol.CustomModelEntry, runtime: Str) bool {
 }
 
 fn officialAccount(runtime_id: Str, account: m.protocol.AccountInfo) bool {
-    if (!account.logged_in) return false;
+    if (!account.isUsable()) return false;
     const method = std.mem.trim(u8, account.auth_method, " \r\n\t");
     const endpoint = std.mem.trim(u8, account.endpoint, " \r\n\t");
     if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return false;
@@ -262,6 +262,56 @@ fn officialAccount(runtime_id: Str, account: m.protocol.AccountInfo) bool {
         if (std.ascii.eqlIgnoreCase(method, blocked)) return false;
     }
     return true;
+}
+
+fn providerConfigExpired(s: *const m.SettingsState, provider_id: Str) bool {
+    if (provider_id.len == 0) return false;
+    for (s.data.settings.model_providers orelse &.{}) |p| {
+        if (m.equal(p.id, provider_id)) return m.protocol.providerOAuthExpired(p, s.data.provider_oauth);
+    }
+    for (s.data.provider_oauth) |st| {
+        if (m.equal(st.provider_id, provider_id)) return st.isExpired();
+    }
+    return false;
+}
+
+fn runtimeModelUsable(s: *const m.SettingsState, rt_id: Str, rt: m.protocol.RuntimeInfo, mi: m.protocol.ModelInfo) bool {
+    if (mi.custom_provider_id.len > 0) return !providerConfigExpired(s, mi.custom_provider_id);
+    const acc = rt.Account orelse return true;
+    if (m.equal(rt_id, "opencode")) {
+        return rt.Available and !m.protocol.modelBelongsToExpiredOAuthProvider(rt_id, mi.id, acc);
+    }
+    if (!rt.Available or acc.isExpired() or !officialAccount(rt_id, acc)) return false;
+    if (m.equal(rt_id, "pi") and m.protocol.modelBelongsToExpiredOAuthProvider(rt_id, mi.id, acc)) return false;
+    return true;
+}
+
+fn currentChoiceExpired(s: *const m.SettingsState, rt_id: Str, model_id: Str) bool {
+    const parts = splitQualified(model_id);
+    if (m.equal(parts.prefix, "openai-codex")) {
+        if (m.equal(rt_id, "pi")) {
+            if (findRuntime(s.data.runtimes, "pi")) |pi_rt| if (pi_rt.Account) |acc| {
+                if (m.protocol.modelBelongsToExpiredOAuthProvider("pi", model_id, acc)) return true;
+                for (acc.oauth_providers orelse &.{}) |op| {
+                    if (m.equal(op.id, "openai-codex") and op.isUsable()) return false;
+                }
+            };
+        }
+        if (findRuntime(s.data.runtimes, "codex")) |codex_rt| {
+            if (codex_rt.Account) |acc| return acc.isExpired() or !officialAccount("codex", acc);
+        }
+        return false;
+    }
+    if (parts.prefix.len > 0 and !m.equal(parts.prefix, rt_id)) {
+        if (providerConfigExpired(s, parts.prefix)) return true;
+    }
+    if (findRuntime(s.data.runtimes, rt_id)) |rt| {
+        const acc = rt.Account orelse return false;
+        if (m.equal(rt_id, "opencode")) return m.protocol.modelBelongsToExpiredOAuthProvider(rt_id, model_id, acc);
+        if (m.equal(rt_id, "pi")) return acc.isExpired() or m.protocol.modelBelongsToExpiredOAuthProvider(rt_id, model_id, acc);
+        return acc.isExpired();
+    }
+    return false;
 }
 
 fn isSharedCodexTarget(runtime: Str) bool {
@@ -358,12 +408,14 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
             var default_model_name: Str = "";
             if (rt_opt) |rt| {
                 const models = rt.Models orelse &.{};
-                var def_m: ?m.protocol.ModelInfo = if (models.len > 0) models[0] else null;
+                var def_m: ?m.protocol.ModelInfo = null;
                 for (models) |mi| {
+                    if (!runtimeModelUsable(s, rt_id, rt, mi)) continue;
                     if (mi.is_default and mi.custom_provider_id.len == 0) {
                         def_m = mi;
                         break;
                     }
+                    if (def_m == null and mi.custom_provider_id.len == 0) def_m = mi;
                 }
                 if (def_m) |dm| {
                     default_model_name = try m.model_name.resolveDisplayName(a, dm.name, dm.id);
@@ -384,6 +436,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
                 if (mi.id.len == 0) continue;
                 const custom = mi.custom_provider_id;
                 if (custom.len > 0 and m.equal(rt_id, "agy")) continue;
+                if (!runtimeModelUsable(s, rt_id, rt, mi)) continue;
                 const g = if (custom.len == 0)
                     own_group
                 else if (oc_installed and m.equal(rt_id, "opencode") and isOpenCodeGoProviderId(s, custom))
@@ -414,7 +467,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
         // 3. Codex OAuth sharing (dim / pi / opencode only).
         if (isSharedCodexTarget(rt_id)) {
             if (findRuntime(s.data.runtimes, "codex")) |codex_rt| {
-                const codex_ready = codex_rt.Account == null or codex_rt.Account.?.logged_in;
+                const codex_ready = codex_rt.Available and (codex_rt.Account == null or officialAccount("codex", codex_rt.Account.?));
                 if (codex_ready) {
                     var codex_group: ?*Group = null;
                     for (codex_rt.Models orelse &.{}) |mi| {
@@ -448,6 +501,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
         if (!m.equal(rt_id, "agy")) {
             for (s.data.settings.model_providers orelse &.{}) |p| {
                 if (!p.enabled or !providerAllowsRuntime(p, rt_id)) continue;
+                if (m.protocol.providerOAuthExpired(p, s.data.provider_oauth)) continue;
                 const merge_into_opencode = oc_installed and m.equal(rt_id, "opencode") and isOpenCodeGoProvider(p);
                 var grp_opt: ?*Group = null;
                 for (p.models orelse &.{}) |cm| {
@@ -480,8 +534,9 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
             }
         }
 
-        // 5. Preserve currently configured model if not present in discovered groups, with clean display name.
-        if (current.model.len > 0 and cat.find(current, rt_id) == null) {
+        // 5. Preserve currently configured model if not present in discovered groups, with clean display name,
+        //    unless its account/OAuth session is expired.
+        if (current.model.len > 0 and cat.find(current, rt_id) == null and !currentChoiceExpired(s, rt_id, current.model)) {
             const parts = splitQualified(current.model);
             const is_codex_shared = m.equal(parts.prefix, "openai-codex");
             const is_custom = parts.prefix.len > 0 and !is_codex_shared and !m.equal(parts.prefix, rt_id);
@@ -516,6 +571,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
             if (mi.id.len == 0) continue;
             const custom = mi.custom_provider_id;
             if (custom.len > 0 and m.equal(rt_id, "agy")) continue;
+            if (!runtimeModelUsable(s, rt_id, rt, mi)) continue;
             const g = if (custom.len == 0)
                 try cat.ensureGroup(rt_id, false, runtimeName(rt_id))
             else if (oc_installed and isOpenCodeGoProviderId(s, custom))
@@ -543,6 +599,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
 
     for (s.data.settings.model_providers orelse &.{}) |p| {
         if (!p.enabled) continue;
+        if (m.protocol.providerOAuthExpired(p, s.data.provider_oauth)) continue;
         const merge_into_opencode = oc_installed and isOpenCodeGoProvider(p);
         var grp_opt: ?*Group = null;
         for (p.models orelse &.{}) |cm| {
@@ -1516,4 +1573,70 @@ test "settings standard model picker interactive popover searches, switches prov
     try t.expect(h.picked != null);
     try t.expectEqualStrings("", h.picked.?.model);
     try t.expectEqual(@as(?u64, null), s.menu);
+}
+
+test "settings model picker hides models from expired accounts and expired OAuth providers in both scoped and cross-runtime modes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+
+    const codex_models = [_]m.protocol.ModelInfo{.{ .id = "gpt-5.4", .name = "GPT-5.4", .is_default = true }};
+    const pi_models = [_]m.protocol.ModelInfo{
+        .{ .id = "anthropic/claude-opus-4-6", .name = "Claude Opus" },
+        .{ .id = "xai/grok-4", .name = "Grok 4" },
+    };
+    const pi_oauth = [_]m.protocol.OAuthProviderEntry{
+        .{ .id = "anthropic", .connected = false, .needs_relogin = true, .auth_type = "needs_auth", .status = "expired" },
+        .{ .id = "xai", .connected = true, .auth_type = "oauth", .status = "valid" },
+    };
+    const go_models = [_]m.protocol.CustomModelEntry{.{ .id = "qwen4-max", .name = "Qwen4 Max", .enabled = true }};
+    const providers = [_]m.protocol.ProviderConfig{
+        .{ .id = "opencode-go", .name = "OpenCode Go", .auth_mode = "oauth", .base_url = "https://opencode.ai/zen/go/v1", .enabled = true, .models = &go_models },
+    };
+    const runtimes = [_]m.protocol.RuntimeInfo{
+        .{
+            .ID = "codex",
+            .Name = "Codex",
+            .Available = true,
+            .Account = .{ .logged_in = false, .needs_relogin = true, .status = "expired", .auth_method = "chatgpt", .email = "expired@codex.test" },
+            .Models = &codex_models,
+        },
+        .{
+            .ID = "pi",
+            .Name = "Pi",
+            .Available = true,
+            .Account = .{ .logged_in = true, .status = "valid", .auth_method = "oauth", .oauth_providers = &pi_oauth },
+            .Models = &pi_models,
+        },
+    };
+    const oauth_st = [_]m.protocol.ProviderOAuthStatus{
+        .{ .provider_id = "opencode-go", .connected = false, .needs_auth = true, .last_error = "expired" },
+    };
+    s.data.runtimes = &runtimes;
+    s.data.settings.model_providers = &providers;
+    s.data.provider_oauth = &oauth_st;
+
+    // 1. Scoped Codex picker: only CLI default row remains (no expired gpt-5.4, no expired opencode-go).
+    const codex_cat = try buildCatalog(&s, a, .{ .scoped_runtime = "codex", .allow_cli_default = true }, .{ .provider = "codex", .model = "gpt-5.4" });
+    try t.expectEqual(@as(usize, 1), codex_cat.groups.items.len);
+    try t.expectEqual(@as(usize, 1), codex_cat.groups.items[0].rows.items.len);
+    try t.expect(codex_cat.groups.items[0].rows.items[0].is_cli_default);
+    try t.expectEqualStrings("", codex_cat.groups.items[0].rows.items[0].subtitle_hint);
+
+    // 2. Scoped Pi picker: hides expired anthropic/*, hides shared expired codex/*, keeps valid xai/grok-4.
+    const pi_cat = try buildCatalog(&s, a, .{ .scoped_runtime = "pi", .allow_cli_default = false }, .{ .provider = "pi", .model = "" });
+    try t.expect(pi_cat.find(.{ .provider = "pi", .model = "xai/grok-4" }, "pi") != null);
+    try t.expect(pi_cat.find(.{ .provider = "pi", .model = "anthropic/claude-opus-4-6" }, "pi") == null);
+    try t.expect(pi_cat.find(.{ .provider = "pi", .model = "openai-codex/gpt-5.4" }, "pi") == null);
+
+    // 3. Cross-runtime picker: excludes expired Codex and expired OpenCode Go, keeps valid Pi xai/grok-4.
+    const cross_cat = try buildCatalog(&s, a, .{}, .{ .provider = "", .model = "" });
+    try t.expect(cross_cat.find(.{ .provider = "codex", .model = "gpt-5.4" }, "") == null);
+    try t.expect(cross_cat.find(.{ .provider = "opencode-go", .model = "opencode-go/qwen4-max" }, "") == null);
+    try t.expect(cross_cat.find(.{ .provider = "pi", .model = "anthropic/claude-opus-4-6" }, "") == null);
+    try t.expect(cross_cat.find(.{ .provider = "pi", .model = "xai/grok-4" }, "") != null);
 }

@@ -157,7 +157,7 @@ fn monogramChars(seed: m.Str, buf: *[2]u8) m.Str {
     return buf[0..count];
 }
 
-const TileTone = enum { neutral, accent, success };
+const TileTone = enum { neutral, accent, success, danger };
 
 fn brandTile(c: *w.UiContext, brand_id: m.Str, display_name: m.Str, r: w.Rect, tone: TileTone) !void {
     if (r.isEmpty()) return;
@@ -167,11 +167,13 @@ fn brandTile(c: *w.UiContext, brand_id: m.Str, display_name: m.Str, r: w.Rect, t
     const radius: f32 = if (size >= 40) 11 else if (size <= 26) 7 else 9;
     const fill = switch (tone) {
         .success => pal.success_surface,
+        .danger => pal.danger_surface,
         .accent => pal.accent_surface,
         .neutral => if (pal.dark) alpha(white, 0.06) else alpha(white, 0.78),
     };
     const edge = switch (tone) {
         .success => alpha(pal.success, 0.28),
+        .danger => alpha(pal.danger, 0.34),
         .accent => alpha(pal.accent, 0.30),
         .neutral => pal.border_subtle,
     };
@@ -184,12 +186,14 @@ fn brandTile(c: *w.UiContext, brand_id: m.Str, display_name: m.Str, r: w.Rect, t
             .neutral => pal.text,
             .accent => pal.accent,
             .success => pal.success,
+            .danger => pal.danger,
         });
         return;
     }
     const spec = rich.ai_logo.agentSpec(m.fallback(display_name, brand_id), pal.dark);
     const ink = switch (tone) {
         .success => pal.success,
+        .danger => pal.danger,
         .accent => pal.accent,
         .neutral => ui.theme.hex(spec.accent),
     };
@@ -218,6 +222,7 @@ test "brand tiles retain SVG pigments and tint only monochrome artwork" {
             .neutral => c.palette.text,
             .accent => c.palette.accent,
             .success => c.palette.success,
+            .danger => c.palette.danger,
         }, mask.color);
     }
 }
@@ -256,22 +261,41 @@ pub fn glassSearchInput(c: *w.UiContext, key: u64, r: w.Rect, ed: *m.Editor, pla
     return changed;
 }
 
-fn statusDotPill(c: *w.UiContext, x: f32, y: f32, label: m.Str, active: bool) !f32 {
+const PillTone = enum { neutral, success, danger };
+
+fn statusDotPillTone(c: *w.UiContext, x: f32, y: f32, label: m.Str, tone: PillTone) !f32 {
     const pal = c.palette;
+    const has_dot = tone != .neutral;
     const tw = try textWidth(c, label, 11, .medium);
-    const pw = tw + (if (active) @as(f32, 25) else 16);
+    const pw = tw + (if (has_dot) @as(f32, 25) else 16);
     const pill = rect(x, y, pw, 20);
-    const fill = if (active) pal.success_surface else pal.surface;
-    const edge = if (active) alpha(pal.success, 0.28) else pal.border_subtle;
-    const ink = if (active) pal.success else pal.text_subtle;
+    const fill = switch (tone) {
+        .success => pal.success_surface,
+        .danger => pal.danger_surface,
+        .neutral => pal.surface,
+    };
+    const edge = switch (tone) {
+        .success => alpha(pal.success, 0.28),
+        .danger => alpha(pal.danger, 0.34),
+        .neutral => pal.border_subtle,
+    };
+    const ink = switch (tone) {
+        .success => pal.success,
+        .danger => pal.danger,
+        .neutral => pal.text_subtle,
+    };
     try c.border(pill, 10, fill, edge, 1 / c.scale);
-    if (active) {
-        try c.box(rect(pill.x + 7, pill.y + 7, 6, 6), 3, pal.success);
+    if (has_dot) {
+        try c.box(rect(pill.x + 7, pill.y + 7, 6, 6), 3, ink);
         try c.labelWeight(rect(pill.x + 17, pill.y, tw + 2, pill.h), label, 11, .medium, ink, false);
     } else {
         try c.labelWeight(pill, label, 11, .medium, ink, true);
     }
     return pw;
+}
+
+fn statusDotPill(c: *w.UiContext, x: f32, y: f32, label: m.Str, active: bool) !f32 {
+    return statusDotPillTone(c, x, y, label, if (active) .success else .neutral);
 }
 
 fn quietBadge(c: *w.UiContext, x: f32, y: f32, label: m.Str, accent_tone: bool) !f32 {
@@ -366,8 +390,28 @@ fn builtinDisplayName(rid: m.Str, fallback_name: m.Str) m.Str {
 }
 
 fn runtimeLoggedIn(rt: pcol.RuntimeInfo) bool {
-    if (rt.Account) |acc| return acc.logged_in or acc.email.len > 0;
+    if (rt.Account) |acc| return acc.isUsable();
     return false;
+}
+
+fn runtimeAccountExpired(rid: m.Str, rt: pcol.RuntimeInfo) bool {
+    const acc = rt.Account orelse return false;
+    if (acc.isExpired()) return true;
+    if (std.ascii.eqlIgnoreCase(rid, "pi") or std.ascii.eqlIgnoreCase(rid, "opencode")) {
+        return acc.hasExpiredOAuthProvider();
+    }
+    return false;
+}
+
+fn runtimeModelVisible(rid: m.Str, rt: pcol.RuntimeInfo, rt_model: pcol.ModelInfo) bool {
+    if (rt_model.custom_provider_id.len > 0) return true;
+    const acc = rt.Account orelse return true;
+    if (std.ascii.eqlIgnoreCase(rid, "opencode")) {
+        return rt.Available and !pcol.modelBelongsToExpiredOAuthProvider(rid, rt_model.id, acc);
+    }
+    if (!rt.Available or !acc.isUsable()) return false;
+    if (std.ascii.eqlIgnoreCase(rid, "pi") and pcol.modelBelongsToExpiredOAuthProvider(rid, rt_model.id, acc)) return false;
+    return true;
 }
 
 /// The credential's bytes never enter the glyph atlas, text layout or clipboard copy path unless explicitly revealed.
@@ -556,21 +600,42 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
 
     const rt = prov.runtime orelse pcol.RuntimeInfo{};
     const runtime_models = rt.Models orelse &.{};
-    const attached_models = if (prov.attached_custom) |ac| (ac.models orelse &.{}) else &.{};
-    const custom_models = prov.config.models orelse &.{};
-    const count = if (prov.builtin) runtime_models.len + attached_models.len else custom_models.len;
+    const attached_expired = if (prov.attached_custom) |ac| pcol.providerOAuthExpired(ac, s.data.provider_oauth) else false;
+    const attached_models = if (prov.attached_custom) |ac| (if (attached_expired) @as([]const pcol.CustomModelEntry, &.{}) else (ac.models orelse &.{})) else &.{};
+    const custom_expired = !prov.builtin and pcol.providerOAuthExpired(prov.config, s.data.provider_oauth);
+    const custom_models = if (custom_expired) @as([]const pcol.CustomModelEntry, &.{}) else (prov.config.models orelse &.{});
+    var usable_runtime_count: usize = 0;
+    if (prov.builtin) {
+        for (runtime_models) |rm| {
+            if (prov.attached_custom != null and rm.custom_provider_id.len > 0) continue;
+            if (runtimeModelVisible(prov.config.id, rt, rm)) usable_runtime_count += 1;
+        }
+    }
+    const count = if (prov.builtin) usable_runtime_count + attached_models.len else custom_models.len;
 
     const title = if (prov.builtin)
         builtinDisplayName(prov.config.id, prov.config.name)
     else
         m.fallback(prov.config.name, prov.config.id);
 
-    const tile_tone: TileTone = if (active) .accent else .neutral;
+    const is_pi = prov.builtin and std.ascii.eqlIgnoreCase(prov.config.id, "pi");
+    const is_opencode = prov.builtin and std.ascii.eqlIgnoreCase(prov.config.id, "opencode");
+    const is_expired = if (prov.builtin)
+        (runtimeAccountExpired(prov.config.id, rt) or attached_expired)
+    else
+        custom_expired;
+    const tile_tone: TileTone = if (is_expired) .danger else if (active) .accent else .neutral;
     try brandTile(c, prov.config.id, title, rect(r.x + 8, r.y + 10, 26, 26), tile_tone);
 
-    const is_pi = prov.builtin and std.ascii.eqlIgnoreCase(prov.config.id, "pi");
-    const is_connected = if (is_pi) rt.Available else if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
-    const dot_color = if (is_connected) pal.success else alpha(pal.text_subtle, 0.36);
+    const is_connected = if (is_expired)
+        false
+    else if (is_pi or is_opencode)
+        rt.Available
+    else if (prov.builtin)
+        (runtimeLoggedIn(rt) or (rt.Available and rt.Account == null))
+    else
+        prov.config.enabled;
+    const dot_color = if (is_expired) pal.danger else if (is_connected) pal.success else alpha(pal.text_subtle, 0.36);
 
     // Title line + right-aligned 6x6 status dot
     const text_x = r.x + 42;
@@ -580,13 +645,18 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
     try c.labelWeight(rect(text_x, r.y + 6, title_w, 18), title, 12.5, if (active) .medium else .regular, title_color, false);
     try c.box(dot_r, 3, dot_color);
 
-    // Subtitle line (email for logged-in subscription, or model count for Pi without OAuth info)
+    // Subtitle line (expired notice, email for logged-in subscription, or model count)
     const subtitle: m.Str = blk: {
+        if (is_expired) {
+            break :blk s.local("Expired · Sign in again", "登录已失效，请重新登录");
+        }
         if (prov.builtin) {
             if (!is_pi) {
                 if (rt.Account) |acc| {
-                    if (acc.email.len > 0) break :blk acc.email;
-                    if (acc.logged_in) break :blk m.fallback(acc.workspace, s.local("Connected", "已连接"));
+                    if (acc.isUsable()) {
+                        if (acc.email.len > 0) break :blk acc.email;
+                        break :blk m.fallback(acc.workspace, s.local("Connected", "已连接"));
+                    }
                 }
             }
             if (prov.attached_custom) |ac| {
@@ -597,6 +667,9 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
                 break :blk try f.fmt("Go · {d} {s}", .{ count, s.local(if (count == 1) "model" else "models", "个模型") });
             }
             if (count > 0) break :blk try f.fmt("{d} {s}", .{ count, s.local(if (count == 1) "model" else "models", "个模型") });
+            if (rt.Available and !is_pi and !is_opencode and rt.Account != null and !rt.Account.?.isUsable()) {
+                break :blk s.local("Signed out", "未登录");
+            }
             break :blk if (rt.Available) s.local("Installed", "已安装") else s.local("Not installed", "未安装");
         } else {
             const oauth = findProviderOAuth(&s.data, prov.config.id);
@@ -608,7 +681,7 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
     };
     try c.labelStyled(rect(text_x, r.y + 24, @max(10, r.right() - text_x - 8), 16), subtitle, .{
         .px = 11,
-        .color = pal.text_subtle,
+        .color = if (is_expired) pal.danger else pal.text_subtle,
     });
 
     if (input.clicked) {
@@ -919,6 +992,7 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
     if (maybe_st == null and !is_oauth_vendor) return;
     const st = maybe_st orelse pcol.ProviderOAuthStatus{ .provider_id = prov.config.id };
     const running = m.equal(st.state, "running");
+    const oauth_expired = !running and st.isExpired();
 
     const title_r = p.spacedRow(18, 4);
     if (!title_r.intersect(p.view).isEmpty()) {
@@ -928,12 +1002,14 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
         m.fallback(st.email, m.fallback(st.org_name, s.local("Connected via OAuth", "已通过 OAuth 连接")))
     else if (running)
         m.fallback(st.message, s.local("Complete sign-in in browser…", "请在浏览器中完成登录…"))
+    else if (oauth_expired)
+        m.fallback(st.last_error, s.local("OAuth session expired. Sign in again to restore models.", "OAuth 登录已失效，请重新登录以恢复模型。"))
     else
         s.local("Sign in with provider OAuth instead of a static API key.", "使用供应商 OAuth 登录以替代静态 API 密钥。");
-    const row = try p.flatRow(s.local("OAuth status", "OAuth 状态"), desc, 190, 28, running or st.@"error".len > 0 or st.last_error.len > 0);
+    const row = try p.flatRow(s.local("OAuth status", "OAuth 状态"), desc, 198, 28, running or st.@"error".len > 0 or st.last_error.len > 0);
     if (!row.intersect(p.view).isEmpty()) {
-        const tone: w.Tone = if (st.connected) .success else if (running) .accent else .neutral;
-        const badge_txt = if (st.connected) s.local("Connected", "已连接") else if (running) s.local("Signing in…", "登录中…") else s.local("Disconnected", "未连接");
+        const tone: w.Tone = if (st.connected) .success else if (running) .accent else if (oauth_expired) .danger else .neutral;
+        const badge_txt = if (st.connected) s.local("Connected", "已连接") else if (running) s.local("Signing in…", "登录中…") else if (oauth_expired) s.local("Expired", "已失效") else s.local("Disconnected", "未连接");
         try w.badge(c, rect(row.x, row.y + 4, 82, 20), badge_txt, tone);
         const btn_r = rect(row.x + 88, row.y, row.w - 88, 28);
         if (running) {
@@ -943,6 +1019,10 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
         } else if (st.connected) {
             if (try l.glassButton(c, m.keyed(id("prov.oauth.logout"), prov.config.id), btn_r, s.local("Disconnect", "断开连接"), .x, true)) {
                 try f.emit(.{ .provider_oauth_logout = prov.config.id });
+            }
+        } else if (oauth_expired) {
+            if (try l.accentButton(c, m.keyed(id("prov.oauth.relogin"), prov.config.id), btn_r, s.local("Sign in again", "重新登录"), .link, true)) {
+                try f.emit(.{ .provider_oauth_start = .{ .provider_id = prov.config.id, .base_url = base_url } });
             }
         } else {
             if (try l.glassButton(c, m.keyed(id("prov.oauth.start"), prov.config.id), btn_r, s.local("Connect", "连接"), .link, true)) {
@@ -2619,12 +2699,18 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     var total_count: usize = 0;
     var visible: std.ArrayList(CardModelItem) = .empty;
 
+    const builtin_rt = prov.runtime orelse pcol.RuntimeInfo{};
+    const builtin_acc = builtin_rt.Account orelse pcol.AccountInfo{};
+    const builtin_expired = prov.builtin and runtimeAccountExpired(builtin_target, builtin_rt);
+    const custom_oauth_expired = if (custom_prov) |cp| pcol.providerOAuthExpired(cp.config, s.data.provider_oauth) else false;
+
     if (prov.builtin) {
         const cfg = if (s.data.settings.runtimes) |map| map.map.get(builtin_target) orelse pcol.RuntimeConfig{} else pcol.RuntimeConfig{};
         const same_runtime = builtin_target.len > 0 and m.equal(pcol.canonicalRuntimeId(last_runtime), builtin_target);
         const prefer_last = same_runtime and chosen.model.len > 0 and (!configuredProvider(&s.data, builtin_target) or cfg.model.len == 0);
         for (runtimes) |rt_model| {
             if (custom_prov != null and rt_model.custom_provider_id.len > 0) continue;
+            if (!runtimeModelVisible(builtin_target, builtin_rt, rt_model)) continue;
             total_count += 1;
             const model = try fromRuntime(c.temp(), rt_model);
             if (!matches(model.name, query.text()) and !matches(model.key, query.text())) continue;
@@ -2672,7 +2758,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         }
     }
 
-    if (custom_prov) |cp| {
+    if (if (custom_oauth_expired) null else custom_prov) |cp| {
         const cfg = if (s.data.settings.runtimes) |map| map.map.get(custom_target) orelse pcol.RuntimeConfig{} else pcol.RuntimeConfig{};
         const same_runtime = custom_target.len > 0 and m.equal(pcol.canonicalRuntimeId(last_runtime), custom_target);
         const prefer_last = same_runtime and chosen.model.len > 0 and (!configuredProvider(&s.data, custom_target) or cfg.model.len == 0);
@@ -2799,7 +2885,45 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
 
     if (visible.items.len == 0) {
         try p.beginSection();
-        try p.note(s.tr(.no_models));
+        if (builtin_expired and builtin_acc.isExpired()) {
+            const msg = m.fallback(builtin_acc.status_message, s.local(
+                "Account session expired. Models from expired logins are hidden — sign in again to restore them.",
+                "账号登录已失效，失效登录的模型已隐藏，请重新登录以恢复使用。",
+            ));
+            try l.banner(p, msg, .danger);
+            const relogin_lbl = s.local("Sign in again", "重新登录");
+            const rw = try l.buttonWidth(c, relogin_lbl, null);
+            const br = p.spacedRow(30, 6);
+            if (!br.intersect(p.view).isEmpty()) {
+                if (try l.accentButton(c, m.keyed(id("studio.relogin"), prov.config.id), rect(br.x, br.y, @min(br.w, rw), 28), relogin_lbl, null, true)) {
+                    const is_multi = std.ascii.eqlIgnoreCase(prov.config.id, "pi") or std.ascii.eqlIgnoreCase(prov.config.id, "opencode");
+                    if (is_multi) {
+                        s.runtime_index = l.selected(&g.runtime_ids, prov.config.id);
+                        s.show(.agents);
+                        try f.emit(.{ .select_tab = .agents });
+                    } else {
+                        try f.emit(.{ .runtime_login = prov.config.id });
+                    }
+                }
+            }
+        } else if (custom_oauth_expired) {
+            try l.banner(p, s.local(
+                "Provider OAuth session expired. Models are hidden until you sign in again.",
+                "供应商 OAuth 登录已失效，模型已隐藏，请重新登录以恢复。",
+            ), .danger);
+            if (custom_prov) |cp| {
+                const relogin_lbl = s.local("Sign in again", "重新登录");
+                const rw = try l.buttonWidth(c, relogin_lbl, .link);
+                const br = p.spacedRow(30, 6);
+                if (!br.intersect(p.view).isEmpty()) {
+                    if (try l.accentButton(c, m.keyed(id("studio.oauth.relogin"), cp.config.id), rect(br.x, br.y, @min(br.w, rw), 28), relogin_lbl, .link, true)) {
+                        try f.emit(.{ .provider_oauth_start = .{ .provider_id = cp.config.id, .base_url = cp.config.base_url } });
+                    }
+                }
+            }
+        } else {
+            try p.note(s.tr(.no_models));
+        }
         try p.endSection();
     } else if (primary_target.len == 0 and custom_target.len == 0) {
         try p.note(s.local("No runtime advertises these models yet.", "尚无运行时提供这些模型。"));
@@ -2831,9 +2955,22 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
 
     const rt = prov.runtime orelse pcol.RuntimeInfo{};
     const is_pi = prov.builtin and std.ascii.eqlIgnoreCase(prov.config.id, "pi");
+    const is_opencode = prov.builtin and std.ascii.eqlIgnoreCase(prov.config.id, "opencode");
     const acc = rt.Account orelse pcol.AccountInfo{};
-    const is_connected = if (is_pi) rt.Available else if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
     const custom_prov = prov.customProvider();
+    const attached_expired = if (prov.attached_custom) |ac| pcol.providerOAuthExpired(ac, s.data.provider_oauth) else false;
+    const is_expired = if (prov.builtin)
+        (runtimeAccountExpired(prov.config.id, rt) or attached_expired)
+    else
+        pcol.providerOAuthExpired(prov.config, s.data.provider_oauth);
+    const is_connected = if (is_expired)
+        false
+    else if (is_pi or is_opencode)
+        rt.Available
+    else if (prov.builtin)
+        (runtimeLoggedIn(rt) or (rt.Available and rt.Account == null))
+    else
+        prov.config.enabled;
 
     const show_custom_actions = custom_prov != null;
     const stack_actions = show_custom_actions and p.body.w < 540;
@@ -2852,7 +2989,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
 
     // Left 36x36 brand icon tile
     const tile_r = rect(card.x + 14, card.y + 14, 36, 36);
-    try brandTile(c, prov.config.id, title, tile_r, if (is_connected) .success else .neutral);
+    try brandTile(c, prov.config.id, title, tile_r, if (is_expired) .danger else if (is_connected) .success else .neutral);
 
     // Right action controls
     var actions_left = card.right() - 14;
@@ -2876,7 +3013,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         }
         if (!stack_actions) actions_left = test_r.x - 10;
     } else {
-        // Serene built-in hero matching Screenshot 3: quiet configure icon only reveals on hover
+        // Serene built-in hero matching Screenshot 3; surface direct Re-login CTA when expired.
         const cfg_r = rect(card.right() - 40, card.y + 19, 26, 26);
         const cfg_in = try c.control(w.childId(prov.key, 12), cfg_r, true);
         if (cfg_in.hovered or cfg_in.focused) {
@@ -2889,9 +3026,24 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
             try f.emit(.{ .select_tab = .agents });
         }
         actions_left = cfg_r.x - 8;
+        if (is_expired) {
+            const rel_lbl = s.local("Sign in again", "重新登录");
+            const rel_w = @min(124, try l.buttonWidth(c, rel_lbl, null));
+            const rel_r = rect(actions_left - rel_w, card.y + 19, rel_w, 26);
+            if (try l.accentButton(c, w.childId(prov.key, 13), rel_r, rel_lbl, null, true)) {
+                if (is_pi or is_opencode) {
+                    s.runtime_index = l.selected(&g.runtime_ids, prov.config.id);
+                    s.show(.agents);
+                    try f.emit(.{ .select_tab = .agents });
+                } else {
+                    try f.emit(.{ .runtime_login = prov.config.id });
+                }
+            }
+            actions_left = rel_r.x - 8;
+        }
     }
 
-    // Line 1: Bold Provider Name + optional [Pro] plan pill + [• Connected / Enabled] dot pill
+    // Line 1: Bold Provider Name + optional [Pro] plan pill + [• Connected / Expired / Enabled] dot pill
     const text_x = tile_r.right() + 12;
     const avail_w = @max(40, actions_left - text_x);
     const name_w = @min(avail_w, try textWidth(c, title, 13.5, .semibold));
@@ -2899,14 +3051,16 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
 
     const show_account_identity = prov.builtin and !is_pi;
     var bx = text_x + name_w + 8;
-    if (show_account_identity and acc.plan.len > 0 and bx + 42 < actions_left) {
+    if (show_account_identity and acc.isUsable() and acc.plan.len > 0 and bx + 42 < actions_left) {
         const pw = try quietBadge(c, bx, card.y + 13.5, acc.plan, true);
         bx += pw + 6;
     }
-    const status_lbl = if (is_pi)
+    const status_lbl = if (is_expired)
+        (if (acc.isVerificationRequired()) s.local("Verify required", "需要验证") else s.local("Expired", "登录已失效"))
+    else if (is_pi or is_opencode)
         (if (rt.Available) s.local("Ready", "已就绪") else s.local("Not installed", "未安装"))
     else if (prov.builtin)
-        (if (is_connected) s.local("Connected", "已连接") else s.local("Not installed", "未安装"))
+        (if (is_connected) s.local("Connected", "已连接") else if (rt.Available) s.local("Signed out", "未登录") else s.local("Not installed", "未安装"))
     else if (prov.creating)
         s.local("Draft", "草稿")
     else if (prov.config.enabled)
@@ -2914,7 +3068,8 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     else
         s.local("Disabled", "已停用");
     if (bx + 68 <= actions_left) {
-        const sw = try statusDotPill(c, bx, card.y + 13, status_lbl, is_connected);
+        const pill_tone: PillTone = if (is_expired) .danger else if (is_connected) .success else .neutral;
+        const sw = try statusDotPillTone(c, bx, card.y + 13, status_lbl, pill_tone);
         bx += sw + 6;
     }
     if (prov.builtin) {
@@ -3094,7 +3249,7 @@ fn compactProviders(p: *l.Pane) !void {
         const attached = if (m.equal(rid, "opencode")) mergedOpenCodeGoConfig(&s.data) else null;
         if (std.ascii.eqlIgnoreCase(rid, "pi") or std.ascii.eqlIgnoreCase(rid, "opencode")) {
             if (!rt.Available) continue;
-        } else if (!runtimeLoggedIn(rt)) continue;
+        } else if (!runtimeLoggedIn(rt) and !runtimeAccountExpired(rid, rt)) continue;
         if (selected_agent.len > 0) {
             const shared_codex = m.equal(rid, "codex") and hasAgent(&codex_oauth_shared_agents, selected_agent);
             const shared_go = if (attached) |ac| (!isAgyId(selected_agent) and hasAgent(ac.agents orelse protocolRuntimes(ac.api), selected_agent)) else false;
@@ -3534,4 +3689,87 @@ test "Add provider wizard and preset catalog maintain spacious card padding, too
     try t.expectEqualStrings("Anthropic Messages", protocolDisplayLabel(&state, "anthropic-messages"));
     try t.expectEqualStrings("Google Gemini", protocolDisplayLabel(&state, "google-generative-ai"));
     try t.expectEqualStrings("Multi-protocol (Auto)", protocolDisplayLabel(&state, "multi"));
+}
+
+test "model studio and agents settings treat expired accounts as not logged in, hide models, and emit relogin" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1180, 780, true);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = true;
+
+    const codex_models = [_]pcol.ModelInfo{.{ .id = "gpt-5.4", .name = "GPT-5.4", .is_default = true }};
+    const expired_rt = pcol.RuntimeInfo{
+        .ID = "codex",
+        .Name = "Codex",
+        .Path = "C:\\bin\\codex.exe",
+        .Version = "0.177.4",
+        .Available = true,
+        .Account = .{
+            .logged_in = false,
+            .needs_relogin = true,
+            .status = "expired",
+            .status_message = "Codex OAuth token expired.",
+            .auth_method = "chatgpt",
+            .email = "expired@codex.test",
+            .plan = "Pro",
+        },
+        .Models = &codex_models,
+    };
+    try t.expect(!runtimeLoggedIn(expired_rt));
+    try t.expect(runtimeAccountExpired("codex", expired_rt));
+    try t.expect(!runtimeModelVisible("codex", expired_rt, codex_models[0]));
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.prefs.Language = "zh-Hans";
+    const rts = [_]pcol.RuntimeInfo{expired_rt};
+    state.data.runtimes = &rts;
+
+    const Host = struct {
+        s: *m.SettingsState,
+        last_login: ?m.Str = null,
+        last_check: ?m.Str = null,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const actions = try m.paintSettingsModal(c, r, h.s);
+            for (actions) |act| switch (act) {
+                .runtime_login => |rt| h.last_login = rt,
+                .runtime_check_status => |rt| h.last_check = rt,
+                else => {},
+            };
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+
+    // 1. Model Studio hides expired models and displays Re-login CTA.
+    state.tab = .model_providers;
+    state.provider = providerId("codex", true);
+    try tester.frame();
+    try t.expect(Host.region(tester.ctx, modelId(providerId("codex", true), "gpt-5.4")) == null);
+    const relogin_btn = Host.region(tester.ctx, m.keyed(id("studio.relogin"), "codex")) orelse return error.MissingStudioRelogin;
+    try tester.click(relogin_btn.x + relogin_btn.w / 2, relogin_btn.y + relogin_btn.h / 2);
+    try tester.frame();
+    try t.expectEqualStrings("codex", host.last_login.?);
+
+    // 2. Agents tab displays Re-login and Check account status controls.
+    host.last_login = null;
+    state.tab = .agents;
+    state.runtime_index = 0;
+    try tester.frame();
+    const agent_relogin = Host.region(tester.ctx, m.keyed(id("runtime.acct.relogin"), "codex")) orelse return error.MissingAgentRelogin;
+    try tester.click(agent_relogin.x + agent_relogin.w / 2, agent_relogin.y + agent_relogin.h / 2);
+    try tester.frame();
+    try t.expectEqualStrings("codex", host.last_login.?);
+
+    const check_btn = Host.region(tester.ctx, m.keyed(id("runtime.acct.check"), "codex")) orelse return error.MissingAgentCheck;
+    try tester.click(check_btn.x + check_btn.w / 2, check_btn.y + check_btn.h / 2);
+    try tester.frame();
+    try t.expectEqualStrings("codex", host.last_check.?);
 }

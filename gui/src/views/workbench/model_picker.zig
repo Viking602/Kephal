@@ -906,30 +906,20 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
 }
 
 fn officialAccount(runtime_id: Str, account: b.p.AccountInfo) bool {
-    if (!account.logged_in) return false;
-    const method = std.mem.trim(u8, account.auth_method, " \r\n\t");
-    const endpoint = std.mem.trim(u8, account.endpoint, " \r\n\t");
-    if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return false;
-    for ([_]Str{
-        "custom_providers", "custom_provider",   "codex_bridge",
-        "auth_token",       "api_key",           "apikey",
-        "openai_api_key",   "anthropic_api_key", "gemini-api-key",
-        "gemini_api_key",   "bearer",            "token",
-        "none",             "unknown",
-    }) |blocked| {
-        if (std.ascii.eqlIgnoreCase(method, blocked)) return false;
-    }
-    return true;
+    return models.officialAccount(runtime_id, account);
 }
 
 fn connectedGroup(f: *const b.Frame, group: models.Group) bool {
+    if (group.rows.items.len == 0) return false;
     if (group.custom) {
         if (f.store.settings) |settings| for (settings.value.settings.model_providers orelse &.{}) |provider| {
-            if (provider.enabled and b.same(group.provider_id, provider.id)) return true;
+            if (provider.enabled and b.same(group.provider_id, provider.id)) {
+                return !b.p.providerOAuthExpired(provider, f.s.provider_oauth);
+            }
         };
     } else if (b.same(group.provider_id, "opencode") and models.opencodeInstalled(f)) {
         if (f.store.settings) |settings| for (settings.value.settings.model_providers orelse &.{}) |provider| {
-            if (provider.enabled and models.isOpenCodeGoProvider(provider)) return true;
+            if (provider.enabled and models.isOpenCodeGoProvider(provider) and !b.p.providerOAuthExpired(provider, f.s.provider_oauth)) return true;
         };
     }
     for (f.s.runtimes) |runtime| {
@@ -942,6 +932,7 @@ fn connectedGroup(f: *const b.Frame, group: models.Group) bool {
         if (!group.custom and !is_opencode and runtime.Account != null and (!runtime.Available or !officialAccount(rid, runtime.Account.?))) continue;
         for (runtime.Models orelse &.{}) |model| {
             if (model.id.len == 0) continue;
+            if (!models.modelUsableForRuntime(f, runtime, model)) continue;
             if (if (group.custom) b.same(group.provider_id, model.custom_provider_id) else model.custom_provider_id.len == 0) return true;
         }
     }
@@ -1420,6 +1411,81 @@ test "connectedGroup exposes installed OpenCode free models without OAuth login 
     }
     try t.expect(!oc_visible);
     try t.expect(go_visible);
+}
+
+test "expired agent accounts and expired OAuth providers never expose models in workbench picker" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "picker-expired-test");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 600, 400, true);
+    defer tester.deinit();
+
+    const settings_json =
+        \\{"settings":{"model_providers":[{"id":"opencode-go","name":"OpenCode Go","api":"multi","auth_mode":"oauth","base_url":"https://opencode.ai/inference/go","enabled":true,"agents":["codex","claude","pi","dim","opencode"],"models":[{"id":"qwen4-max","name":"Qwen4 Max","enabled":true}]}]}}
+    ;
+    store.settings = try std.json.parseFromSlice(b.p.SettingsState, a, settings_json, .{ .ignore_unknown_fields = true });
+
+    const codex_models = [_]b.p.ModelInfo{.{ .id = "gpt-5.4", .name = "GPT-5.4" }};
+    const pi_models = [_]b.p.ModelInfo{
+        .{ .id = "anthropic/claude-opus-4-6", .name = "Claude Opus" },
+        .{ .id = "xai/grok-4", .name = "Grok 4" },
+    };
+    const pi_oauth = [_]b.p.OAuthProviderEntry{
+        .{ .id = "anthropic", .connected = false, .needs_relogin = true, .auth_type = "needs_auth", .status = "expired" },
+        .{ .id = "xai", .connected = true, .auth_type = "oauth", .status = "valid" },
+    };
+    const oc_models = [_]b.p.ModelInfo{
+        .{ .id = "opencode/big-pickle", .name = "Big Pickle" },
+        .{ .id = "openai/gpt-5.4", .name = "GPT-5.4" },
+    };
+    const oc_oauth = [_]b.p.OAuthProviderEntry{
+        .{ .id = "openai", .connected = false, .needs_relogin = true, .auth_type = "needs_auth", .status = "expired" },
+    };
+    work.runtimes = &.{
+        .{
+            .ID = "codex",
+            .Name = "Codex",
+            .Available = true,
+            .Account = .{ .logged_in = false, .needs_relogin = true, .status = "expired", .auth_method = "chatgpt", .email = "old@codex.test" },
+            .Models = &codex_models,
+        },
+        .{
+            .ID = "pi",
+            .Name = "Pi",
+            .Available = true,
+            .Account = .{ .logged_in = true, .status = "valid", .auth_method = "oauth", .oauth_providers = &pi_oauth },
+            .Models = &pi_models,
+        },
+        .{
+            .ID = "opencode",
+            .Name = "OpenCode",
+            .Available = true,
+            .Account = .{ .logged_in = false, .needs_relogin = true, .status = "expired", .oauth_providers = &oc_oauth },
+            .Models = &oc_models,
+        },
+    };
+    work.provider_oauth = &.{
+        .{ .provider_id = "opencode-go", .connected = false, .needs_auth = true, .last_error = "OAuth expired" },
+    };
+
+    var frame = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    try work.compose.bind(&frame);
+    // Even if the thread was previously on expired Codex gpt-5.4, full picker catalog must NOT list it.
+    const cat = try models.Catalog.init(&frame, .{ .runtime = "codex", .model = "gpt-5.4" }, true);
+    try t.expect(models.selectionAccountExpired(&frame, .{ .runtime = "codex", .model = "gpt-5.4" }));
+    try t.expect(cat.find(.{ .runtime = "codex", .model = "gpt-5.4" }) == null);
+    try t.expect(cat.find(.{ .runtime = "pi", .model = "openai-codex/gpt-5.4" }) == null);
+    try t.expect(cat.find(.{ .runtime = "pi", .model = "anthropic/claude-opus-4-6" }) == null);
+    try t.expect(cat.find(.{ .runtime = "pi", .model = "xai/grok-4" }) != null);
+    try t.expect(cat.find(.{ .runtime = "opencode", .model = "openai/gpt-5.4" }) == null);
+    try t.expect(cat.find(.{ .runtime = "opencode", .model = "opencode/big-pickle" }) != null);
+    try t.expect(cat.find(.{ .runtime = "opencode", .model = "opencode-go/qwen4-max", .provider = "opencode-go" }) == null);
+    for (cat.groups.items) |grp| {
+        if (!grp.custom and b.same(grp.provider_id, "codex")) try t.expect(!connectedGroup(&frame, grp));
+    }
 }
 
 pub fn paint(f: *b.Frame, catalog: models.Catalog) !void {

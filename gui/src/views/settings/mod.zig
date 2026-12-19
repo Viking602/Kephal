@@ -279,6 +279,7 @@ pub const SettingsAction = union(enum) {
     updater_open_downloaded: UpdaterOpenParams,
     runtime_login: Str,
     runtime_logout: Str,
+    runtime_check_status: Str,
     runtime_oauth_login: struct { runtime: Str, provider: Str },
     runtime_oauth_logout: struct { runtime: Str, provider: Str, credential_id: Str },
     runtime_install: Str,

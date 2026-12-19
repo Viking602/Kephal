@@ -501,13 +501,22 @@ fn threadModel(f: *b.Frame) b.Model {
         if (!b.same(models.runtimeID(rt), runtime)) continue;
         const catalog = rt.Models orelse &.{};
         if (model.len == 0 and catalog.len > 0) {
-            const default = for (catalog) |m| {
-                if (m.is_default) break m;
-            } else catalog[0];
-            model = default.id;
-            provider = default.custom_provider_id;
+            var default_opt: ?b.p.ModelInfo = null;
+            for (catalog) |m| {
+                if (!models.modelUsableForRuntime(f, rt, m)) continue;
+                if (m.is_default) {
+                    default_opt = m;
+                    break;
+                }
+                if (default_opt == null) default_opt = m;
+            }
+            if (default_opt) |default| {
+                model = default.id;
+                provider = default.custom_provider_id;
+            }
         }
         for (catalog) |m| {
+            if (!models.modelUsableForRuntime(f, rt, m)) continue;
             if (m.custom_provider_id.len > 0 and (b.same(m.custom_provider_id, pref_provider) or (b.same(m.id, model) and qualifiedBy(model, m.custom_provider_id)))) {
                 provider = m.custom_provider_id;
                 break;
@@ -804,7 +813,6 @@ pub fn crossAgentNotice(f: *b.Frame) ?CrossAgentNotice {
 fn paintCrossAgentBanner(f: *b.Frame, r: b.R, notice: CrossAgentNotice) !void {
     const c = f.c;
     const p = c.palette;
-    const from_name = models.runtimeName(notice.from_runtime);
     const to_name = models.runtimeName(notice.to_runtime);
     const is_resume = notice.kind == .resume_native;
     const tint = if (is_resume) p.success else p.accent;
@@ -823,22 +831,22 @@ fn paintCrossAgentBanner(f: *b.Frame, r: b.R, notice: CrossAgentNotice) !void {
     x += 18;
 
     const msg = if (is_resume) (if (f.s.language == .en)
-        try std.fmt.allocPrint(c.temp(), "Switched {s} → {s} · Resumes saved {s} session ({s} preserved)", .{ from_name, to_name, to_name, from_name })
+        try std.fmt.allocPrint(c.temp(), "Next message returns to {s} and syncs recent context", .{to_name})
     else
-        try std.fmt.allocPrint(c.temp(), "已切换 {s} → {s} · 将续接已保存的 {s} 原生会话（{s} 会话不变）", .{ from_name, to_name, to_name, from_name })) else (if (f.s.language == .en)
-        try std.fmt.allocPrint(c.temp(), "Switched {s} → {s} · Hands off recent full history & tool details ({s} preserved)", .{ from_name, to_name, from_name })
+        try std.fmt.allocPrint(c.temp(), "下一条消息将切回 {s} 并同步期间上下文", .{to_name})) else (if (f.s.language == .en)
+        try std.fmt.allocPrint(c.temp(), "Next message switches to {s} with context handoff", .{to_name})
     else
-        try std.fmt.allocPrint(c.temp(), "已切换 {s} → {s} · 将携带近期完整对话与工具摘要交接（{s} 原生会话保留）", .{ from_name, to_name, from_name }));
+        try std.fmt.allocPrint(c.temp(), "下一条消息将切换至 {s} 并自动接续上下文", .{to_name}));
     try c.labelWeight(rect(x, r.y, @max(0, r.right() - x - 8), r.h), msg, 11.5, .medium, p.text_muted, false);
 
     if (hit.hovered) {
         const tip = if (is_resume) (if (f.s.language == .en)
-            try std.fmt.allocPrint(c.temp(), "{s} already has a saved native session on this thread and will resume directly. Switching back to {s} restores its session too.", .{ to_name, from_name })
+            try std.fmt.allocPrint(c.temp(), "Resumes {s} and carries only new messages and changes made while away.", .{to_name})
         else
-            try std.fmt.allocPrint(c.temp(), "当前会话已有 {s} 的原生会话记录，发送将直接续接；随时切回 {s} 也可恢复其完整上下文。", .{ to_name, from_name })) else (if (f.s.language == .en)
-            try std.fmt.allocPrint(c.temp(), "Each Agent keeps its own native session format. Next turn carries recent full messages, modified files, and tool details into {s}; {s}'s native session stays intact.", .{ to_name, from_name })
+            try std.fmt.allocPrint(c.temp(), "发送后将续接 {s} 原有会话，并自动补充期间新增对话与改动。", .{to_name})) else (if (f.s.language == .en)
+            try std.fmt.allocPrint(c.temp(), "Passes a compact work ledger and key history to {s}, with on-demand recall for older details.", .{to_name})
         else
-            try std.fmt.allocPrint(c.temp(), "各 Agent 独立保存原生会话格式。下一条消息会自动携带近期完整对话、改动文件与工具摘要交接给 {s}；{s} 的原生会话完整保留，随时可切回。", .{ to_name, from_name }));
+            try std.fmt.allocPrint(c.temp(), "发送后将向 {s} 传递工作记录与关键历史，较早细节可按需检索。", .{to_name}));
         try tooltipDelayed(c, r, tip, 0.25);
     }
 }
@@ -1555,6 +1563,7 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
     for (f.s.runtimes) |rt| {
         if (!b.same(models.runtimeID(rt), models.canonical(m.agent))) continue;
         for (rt.Models orelse &.{}, 0..) |mi, k| {
+            if (!models.modelUsableForRuntime(f, rt, mi)) continue;
             if (y + 26 > r.bottom() - 8) break;
             found_any = true;
             const mr = rect(r.x + 8, y, r.w - 16, 24);
@@ -1943,8 +1952,14 @@ fn paintUnifiedCapsule(
         try c.scene.popClip();
     }
 
-    const rim = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.16) else b.ui.theme.rgba(255, 255, 255, 0.84);
-    try c.border(capsule, 13, @splat(0), rim, 1);
+    const expired = models.selectionAccountExpired(f, selected);
+    const rim = if (expired)
+        b.ui.theme.withAlpha(p.danger, if (p.dark) 0.72 else 0.65)
+    else if (p.dark)
+        b.ui.theme.rgba(255, 255, 255, 0.16)
+    else
+        b.ui.theme.rgba(255, 255, 255, 0.84);
+    try c.border(capsule, 13, if (expired) b.ui.theme.withAlpha(p.danger, if (p.dark) 0.10 else 0.06) else @splat(0), rim, 1);
     if ((left_hit.focused or right_hit.focused) and c.focus_visible) {
         try c.border(if (left_hit.focused) r_left else r_right, 13, @splat(0), p.focus, 1.5);
     }
@@ -1952,24 +1967,42 @@ fn paintUnifiedCapsule(
     // 2. Left zone: 18x18 circular icon badge + 13.5px brand logo + 11.5px semibold model name + rotating 10px chevron.
     if (r_left.w >= 26) {
         const badge = rect(r_left.x + 4, r_left.y + 4, 18, 18);
-        const badge_bg = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(255, 255, 255, 0.78);
-        const badge_rim = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.14) else b.ui.theme.rgba(22, 26, 34, 0.10);
+        const badge_bg = if (expired)
+            p.danger_surface
+        else if (p.dark)
+            b.ui.theme.rgba(255, 255, 255, 0.08)
+        else
+            b.ui.theme.rgba(255, 255, 255, 0.78);
+        const badge_rim = if (expired)
+            b.ui.theme.withAlpha(p.danger, 0.45)
+        else if (p.dark)
+            b.ui.theme.rgba(255, 255, 255, 0.14)
+        else
+            b.ui.theme.rgba(22, 26, 34, 0.10);
         try c.border(badge, 9, badge_bg, badge_rim, 1);
         const mark = rect(badge.x + 2.25, badge.y + 2.25, 13.5, 13.5);
-        if (selected.model.len == 0) {
+        if (expired) {
+            try c.icon(.alert_triangle, rect(badge.x + 3.5, badge.y + 3.5, 11, 11), p.danger);
+        } else if (selected.model.len == 0) {
             try c.runtimeBrand(selected.runtime, mark, null);
         } else if (current) |row| {
             try c.brandSlug(row.brandSlug(), mark, null);
         } else try c.modelBrand(selected.runtime, selected.model, mark, null);
     }
     const compact_left = r_left.w < 54;
-    if (compact_left and left_hit.hovered) try tooltipDelayed(c, r_left, model_label, 0.5);
+    if (left_hit.hovered) {
+        if (expired) {
+            try tooltipDelayed(c, r_left, f.s.tr("Account session expired — sign in again or switch model", "账号登录已失效，请重新登录或切换模型"), 0.25);
+        } else if (compact_left) {
+            try tooltipDelayed(c, r_left, model_label, 0.5);
+        }
+    }
     if (!compact_left) {
         const text_x = r_left.x + 27;
         const chev_x = r_left.right() - 16;
-        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, p.text, false);
+        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else p.text, false);
         const model_chev = try c.tween(b.id("composer.model.chev"), if (s.picker_open) 1 else 0, 0.16, .easeOut);
-        try b.live_shimmer.paintDownChevron(c, rect(chev_x, r_left.y + 8, 10, 10), model_chev, p.icon_muted);
+        try b.live_shimmer.paintDownChevron(c, rect(chev_x, r_left.y + 8, 10, 10), model_chev, if (expired) p.danger else p.icon_muted);
     }
 
     // 3. Center 1x13 vertical hairline + Right zone (Effort gauge + label, or AGY Orchestrator).
