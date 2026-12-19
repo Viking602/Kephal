@@ -220,9 +220,129 @@ test "store merges delta entries, filters active runs and ignores stale selectio
 test "typed RPC helpers compile for every method" {
     std.testing.refAllDecls(ipc.Client);
     std.testing.refAllDecls(ipc.AsyncWorker);
+    std.testing.refAllDecls(@import("v2_conn.zig").PersistentConn);
     std.testing.refAllDecls(store.AppStore);
     _ = &ipc.ensureDaemon;
     _ = &ipc.resolveDefaultDataDir;
+}
+
+test "persistent IPC v2 connection reuses pipe across calls, handles RawSegments and V2Error, and reconnects safely" {
+    const shared = @import("shared");
+    const v2_conn = @import("v2_conn.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    var listener = try shared.transport.Listener.bind(a, dir);
+    errdefer listener.close();
+
+    const ServerState = struct {
+        listener: *shared.transport.Listener,
+        alloc: std.mem.Allocator,
+        accepts: std.atomic.Value(u32) = .init(0),
+        requests: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn run(s: *@This()) void {
+            while (!s.stop.load(.acquire)) {
+                var conn = s.listener.accept() catch break;
+                const accept_idx = s.accepts.fetchAdd(1, .acq_rel) + 1;
+                defer conn.close(s.alloc);
+                const sniff = conn.sniffPrefix() catch continue;
+                if (sniff.version != .v2) continue;
+                var first_prefix: ?[4]u8 = sniff.first4;
+                while (!s.stop.load(.acquire)) {
+                    const msg = conn.readV2FrameWithPrefix(s.alloc, first_prefix) catch break;
+                    first_prefix = null;
+                    if (msg.header.kind != .req) continue;
+                    const req = shared.frame.V2Request.decode(msg.body) catch break;
+                    _ = s.requests.fetchAdd(1, .acq_rel);
+                    if (std.mem.eql(u8, req.method, "ping")) {
+                        conn.writeV2Frame(s.alloc, .{
+                            .kind = .res_ok,
+                            .codec = .json,
+                            .stream_id = msg.header.stream_id,
+                            .body_len = 0,
+                        }, "{\"Backend\":\"kephal\",\"BuildID\":\"test:1:1\"}") catch break;
+                    } else if (std.mem.eql(u8, req.method, "snapshot")) {
+                        var enc: shared.frame.RawSegmentsEncoder = .{};
+                        defer enc.deinit(s.alloc);
+                        enc.begin(s.alloc, 42, 3) catch break;
+                        enc.addSegment(s.alloc, .{ .domain = .projects, .rev = 9, .bytes = "[{\"ID\":\"p1\"}]" }) catch break;
+                        const segs = enc.finish();
+                        conn.writeV2Frame(s.alloc, .{
+                            .kind = .res_ok,
+                            .codec = .raw_segments,
+                            .stream_id = msg.header.stream_id,
+                            .body_len = 0,
+                        }, segs) catch break;
+                    } else if (std.mem.eql(u8, req.method, "fail_me")) {
+                        const eb = (shared.frame.V2Error{ .code = "bad_req", .message = "Boom", .detail = "extra detail" }).encodeAlloc(s.alloc) catch break;
+                        defer s.alloc.free(eb);
+                        conn.writeV2Frame(s.alloc, .{
+                            .kind = .res_err,
+                            .codec = .raw_bytes,
+                            .stream_id = msg.header.stream_id,
+                            .body_len = 0,
+                        }, eb) catch break;
+                    } else if (std.mem.eql(u8, req.method, "drop_once")) {
+                        // Simulate idle pipe disconnect on first accept; succeed on reconnect.
+                        if (accept_idx == 1) break;
+                        conn.writeV2Frame(s.alloc, .{
+                            .kind = .res_ok,
+                            .codec = .json,
+                            .stream_id = msg.header.stream_id,
+                            .body_len = 0,
+                        }, "{\"Backend\":\"kephal\"}") catch break;
+                    }
+                }
+            }
+        }
+    };
+
+    var srv: ServerState = .{ .listener = &listener, .alloc = a };
+    const th = try std.Thread.spawn(.{}, ServerState.run, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        listener.close();
+        th.join();
+    }
+
+    var stop = try ipc.Stop.init();
+    defer stop.deinit();
+    var conn = v2_conn.PersistentConn.init(a, io, dir, &stop);
+    defer conn.deinit();
+
+    // 1) Multiple RPCs share ONE persistent connection (accepts == 1).
+    const r1 = try conn.call(a, "ping", "", "null", 5000);
+    defer r1.deinit();
+    try t.expectEqual(shared.frame.Codec.json, r1.codec);
+    const ci = try r1.decode(p.ConnectInfo, a);
+    defer ci.deinit();
+    try t.expectEqualStrings("kephal", ci.value.Backend);
+
+    const r2 = try conn.call(a, "snapshot", "", "{\"ThreadID\":\"\",\"KnownRevs\":[0,0,0,0,0,0]}", 5000);
+    defer r2.deinit();
+    try t.expectEqual(shared.frame.Codec.raw_segments, r2.codec);
+    const delta = try @import("worker.zig").decodeRawSegments(a, r2.response.value.result.bytes);
+    defer delta.deinit();
+    try t.expectEqual(@as(i64, 42), delta.cutoff_seq);
+    try t.expectEqual(@as(u64, 9), delta.projects_rev.?);
+    try t.expectEqualStrings("p1", delta.projects.?.value.?[0].ID);
+
+    const r3 = try conn.call(a, "fail_me", "", "null", 5000);
+    defer r3.deinit();
+    try t.expectEqualStrings("bad_req", r3.response.value.@"error".?.code);
+    try t.expectEqualStrings("Boom", r3.response.value.@"error".?.message);
+    try t.expectEqualStrings("extra detail", r3.response.value.@"error".?.detail);
+    try t.expectEqual(@as(u32, 1), srv.accepts.load(.acquire));
+
+    // 2) Command-ID-deduplicated RPC auto-reconnects seamlessly if server dropped the idle pipe.
+    const r4 = try conn.call(a, "drop_once", "cmd-idempotent-1", "null", 5000);
+    defer r4.deinit();
+    try t.expectEqual(@as(u32, 2), srv.accepts.load(.acquire));
+    try t.expectEqual(@as(u32, 5), srv.requests.load(.acquire));
 }
 
 test "data directory follows channel, home and explicit override" {

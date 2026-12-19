@@ -1,9 +1,107 @@
 const std = @import("std");
+const shared = @import("shared");
 const rpc = @import("ipc_client.zig");
+const v2_conn = @import("v2_conn.zig");
 const p = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 pub const WakeFn = *const fn (?*anyopaque) void;
 pub const EventBatch = std.json.Parsed(?[]const p.DaemonEvent);
+
+/// Background-decoded 6-domain incremental snapshot (`Codec.raw_segments`).
+/// Only domains whose daemon revision differed from `KnownRevs` are populated;
+/// untouched domains remain `null` and skip JSON parsing completely.
+pub const SnapshotV2Delta = struct {
+    cutoff_seq: i64 = 0,
+    browser_rev: u64 = 0,
+    projects_rev: ?u64 = null,
+    projects: ?std.json.Parsed(?[]const p.Project) = null,
+    threads_rev: ?u64 = null,
+    threads: ?std.json.Parsed(?[]const p.Thread) = null,
+    runs_rev: ?u64 = null,
+    runs: ?std.json.Parsed(?[]const p.Run) = null,
+    approvals_rev: ?u64 = null,
+    approvals: ?std.json.Parsed(?[]const p.Approval) = null,
+    tasks_rev: ?u64 = null,
+    tasks: ?std.json.Parsed(?[]const p.Task) = null,
+    timeline: ?std.json.Parsed(?[]const p.Entry) = null,
+    timeline_delta: bool = false,
+    has_older: bool = false,
+
+    pub fn deinit(self: SnapshotV2Delta) void {
+        if (self.projects) |v| v.deinit();
+        if (self.threads) |v| v.deinit();
+        if (self.runs) |v| v.deinit();
+        if (self.approvals) |v| v.deinit();
+        if (self.tasks) |v| v.deinit();
+        if (self.timeline) |v| v.deinit();
+    }
+};
+
+pub fn decodeRawSegments(a: Allocator, bytes: []const u8) !SnapshotV2Delta {
+    const view = try shared.frame.RawSegmentsView.parse(bytes);
+    var out: SnapshotV2Delta = .{
+        .cutoff_seq = view.cutoff_seq,
+        .browser_rev = view.browser_rev,
+    };
+    errdefer out.deinit();
+    var it = view.iterator();
+    while (try it.next()) |seg| {
+        switch (seg.domain) {
+            .projects => {
+                if (out.projects) |old| old.deinit();
+                out.projects = try p.parse(?[]const p.Project, a, seg.bytes);
+                out.projects_rev = seg.rev;
+            },
+            .threads => {
+                if (out.threads) |old| old.deinit();
+                out.threads = try p.parse(?[]const p.Thread, a, seg.bytes);
+                out.threads_rev = seg.rev;
+            },
+            .runs => {
+                if (out.runs) |old| old.deinit();
+                out.runs = try p.parse(?[]const p.Run, a, seg.bytes);
+                out.runs_rev = seg.rev;
+            },
+            .approvals => {
+                if (out.approvals) |old| old.deinit();
+                out.approvals = try p.parse(?[]const p.Approval, a, seg.bytes);
+                out.approvals_rev = seg.rev;
+            },
+            .tasks => {
+                if (out.tasks) |old| old.deinit();
+                out.tasks = try p.parse(?[]const p.Task, a, seg.bytes);
+                out.tasks_rev = seg.rev;
+            },
+            .timeline => {
+                if (out.timeline) |old| old.deinit();
+                out.timeline = try p.parse(?[]const p.Entry, a, seg.bytes);
+                out.timeline_delta = seg.flags.delta;
+                out.has_older = seg.flags.has_older;
+            },
+            .browser, .extra_timelines => {},
+        }
+    }
+    return out;
+}
+
+pub const Decoded = union(enum) {
+    none,
+    snapshot: std.json.Parsed(p.Snapshot),
+    snapshot_v2: SnapshotV2Delta,
+    thread_markers: std.json.Parsed(p.ThreadMarkers),
+    connect_info: std.json.Parsed(p.ConnectInfo),
+    settings: std.json.Parsed(p.SettingsState),
+    usage: std.json.Parsed(p.UsageStats),
+    storage: std.json.Parsed(p.StorageStats),
+    cli_capabilities: std.json.Parsed(p.CliTerminalCapabilities),
+
+    pub fn deinit(self: Decoded) void {
+        switch (self) {
+            .none => {},
+            inline else => |parsed| parsed.deinit(),
+        }
+    }
+};
 
 /// next is private to the queues. The consumer owns a node returned by take().
 pub const Completion = struct {
@@ -25,12 +123,14 @@ pub const Completion = struct {
         events: EventBatch,
         connection: ?anyerror,
     } = .pending,
+    decoded: Decoded = .none,
 
     pub fn deinit(node: *Completion) void {
         const a = node.allocator;
         a.free(node.method);
         a.free(node.command_id);
         a.free(node.params_json);
+        node.decoded.deinit();
         switch (node.outcome) {
             .rpc => |res| if (res) |r| r.deinit() else |_| {},
             .events => |batch| batch.deinit(),
@@ -57,6 +157,22 @@ const Queue = struct {
         node.next = null;
         q.len -= 1;
         return node;
+    }
+
+    fn removeQueuedMethod(q: *Queue, method: []const u8) ?*Completion {
+        var prev: ?*Completion = null;
+        var it = q.head;
+        while (it) |node| : (it = node.next) {
+            if (std.mem.eql(u8, node.method, method)) {
+                if (prev) |pnode| pnode.next = node.next else q.head = node.next;
+                if (q.tail == node) q.tail = prev;
+                node.next = null;
+                q.len -= 1;
+                return node;
+            }
+            prev = node;
+        }
+        return null;
     }
 
     // Only AppStore's selection reads can supersede a queued request. Leave
@@ -103,6 +219,7 @@ fn isTerminalInputMethod(method: []const u8) bool {
 
 fn isFastQueryMethod(method: []const u8) bool {
     const fast = [_][]const u8{
+        "files",
         "history",
         "thread.markers",
         "sandbox.config.get",
@@ -128,6 +245,13 @@ fn isFastQueryMethod(method: []const u8) bool {
 
 fn isFastQuery(method: []const u8, params_json: []const u8) bool {
     if (isFastQueryMethod(method)) return true;
+    // Cached-only quota reads hit daemon RAM immediately and must not wait behind live probes.
+    if (std.mem.eql(u8, method, "providers.quotas") and
+        std.mem.indexOf(u8, params_json, "\"cached_only\":true") != null and
+        std.mem.indexOf(u8, params_json, "\"force\":true") == null)
+    {
+        return true;
+    }
     // Targeted CachedOnly runtime probes are guaranteed O(1) RAM reads in the daemon
     // (e.g. right after CLI install succeeds) and must not wait behind slow background work.
     return std.mem.eql(u8, method, "probe") and
@@ -154,6 +278,32 @@ fn isBackgroundMethod(method: []const u8) bool {
     return false;
 }
 
+fn isWorkspaceReadMethod(method: []const u8) bool {
+    const reads = [_][]const u8{
+        "changes",
+        "diff",
+        "file",
+        "git.branches",
+        "git.log",
+        "git.commit.detail",
+        "git.commit.diff",
+        "runtime.commands",
+        "browser.status",
+        "browser.bookmarks",
+        "browser.history",
+        "browser.downloads",
+        "browser.site_data",
+    };
+    for (reads) |name| if (std.mem.eql(u8, method, name)) return true;
+    return false;
+}
+
+fn isCoalescableWorkspaceRead(method: []const u8) bool {
+    return std.mem.eql(u8, method, "changes") or
+        std.mem.eql(u8, method, "git.branches") or
+        std.mem.eql(u8, method, "git.log");
+}
+
 fn isGitHubRead(method: []const u8) bool {
     for ([_][]const u8{ "github.pr.list", "github.issue.list", "github.pr.detail", "github.issue.detail", "github.prs", "github.issues", "github.pr.get", "github.issue.get" }) |name| {
         if (std.mem.eql(u8, method, name)) return true;
@@ -161,7 +311,7 @@ fn isGitHubRead(method: []const u8) bool {
     return false;
 }
 
-const Lane = enum { fg, query, bg, github, input };
+const Lane = enum { fg, snapshot, query, workspace, bg, github, input };
 
 const PollRetry = struct {
     next_ms: ?i64 = null,
@@ -192,13 +342,48 @@ test "offline polls give restart a grace period, then wake an idle desktop with 
 }
 
 test "CachedOnly probes route to the fast query lane while live probes stay on the background lane" {
+    try std.testing.expect(isFastQuery("files", "{\"ProjectID\":\"p1\"}"));
     try std.testing.expect(isFastQuery("thread.markers", "{\"ThreadID\":\"t1\"}"));
     try std.testing.expect(isFastQuery("probe", "{\"Runtime\":\"opencode\",\"CachedOnly\":true}"));
+    try std.testing.expect(isFastQuery("providers.quotas", "{\"cached_only\":true}"));
+    try std.testing.expect(!isFastQuery("providers.quotas", "{\"force\":true}"));
+    try std.testing.expect(!isFastQuery("providers.quotas", "{\"force\":true,\"cached_only\":true}"));
+    try std.testing.expect(!isFastQuery("providers.quotas", "{}"));
     try std.testing.expect(!isFastQuery("probe", "{\"CachedOnly\":true}"));
     try std.testing.expect(!isFastQuery("probe", "{\"Runtime\":\"\",\"CachedOnly\":true}"));
     try std.testing.expect(!isFastQuery("probe", "{\"Runtime\":\"opencode\",\"Force\":true}"));
     try std.testing.expect(!isFastQuery("probe", "{\"Runtime\":\"opencode\",\"CachedOnly\":true,\"Force\":true}"));
     try std.testing.expect(!isFastQuery("probe", "{}"));
+}
+
+test "workspace git reads stay off fg and coalesce redundant queued refreshes" {
+    try std.testing.expect(isWorkspaceReadMethod("changes"));
+    try std.testing.expect(isWorkspaceReadMethod("git.branches"));
+    try std.testing.expect(isWorkspaceReadMethod("git.log"));
+    try std.testing.expect(isWorkspaceReadMethod("diff"));
+    try std.testing.expect(isWorkspaceReadMethod("file"));
+    try std.testing.expect(isWorkspaceReadMethod("runtime.commands"));
+    try std.testing.expect(!isWorkspaceReadMethod("snapshot"));
+    try std.testing.expect(!isWorkspaceReadMethod("run.send"));
+    try std.testing.expect(!isWorkspaceReadMethod("file.save"));
+    try std.testing.expect(isCoalescableWorkspaceRead("changes"));
+    try std.testing.expect(isCoalescableWorkspaceRead("git.branches"));
+    try std.testing.expect(isCoalescableWorkspaceRead("git.log"));
+    try std.testing.expect(!isCoalescableWorkspaceRead("file"));
+    try std.testing.expect(!isCoalescableWorkspaceRead("diff"));
+
+    var q = Queue{};
+    var c1 = Completion{ .allocator = std.testing.allocator, .method = "changes" };
+    var f1 = Completion{ .allocator = std.testing.allocator, .method = "file" };
+    var c2 = Completion{ .allocator = std.testing.allocator, .method = "changes" };
+    q.push(&c1);
+    q.push(&f1);
+    try std.testing.expect(q.removeQueuedMethod("changes") == &c1);
+    try std.testing.expect(q.removeQueuedMethod("changes") == null);
+    q.push(&c2);
+    try std.testing.expect(q.pop() == &f1);
+    try std.testing.expect(q.pop() == &c2);
+    try std.testing.expect(q.head == null and q.len == 0);
 }
 
 pub const AsyncWorker = struct {
@@ -207,7 +392,9 @@ pub const AsyncWorker = struct {
     mutex: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
     pending: Queue = .{},
+    snapshot_pending: Queue = .{},
     query_pending: Queue = .{},
+    workspace_pending: Queue = .{},
     bg_pending: Queue = .{},
     github_pending: Queue = .{},
     input_pending: Queue = .{},
@@ -216,12 +403,16 @@ pub const AsyncWorker = struct {
     notify_on_poll: std.atomic.Value(bool) = .init(false),
     next_ticket: u64 = 1,
     rpc_busy: bool = false,
+    snapshot_busy: bool = false,
     query_busy: bool = false,
+    workspace_busy: bool = false,
     bg_busy: bool = false,
     github_busy: bool = false,
     input_busy: bool = false,
     rpc_thread: std.Thread,
+    snapshot_thread: ?std.Thread = null,
     query_thread: ?std.Thread,
+    workspace_thread: ?std.Thread = null,
     bg_thread: ?std.Thread,
     github_thread: ?std.Thread = null,
     input_thread: ?std.Thread,
@@ -260,6 +451,14 @@ pub const AsyncWorker = struct {
             self.stop();
             self.rpc_thread.join();
         }
+        // Dedicated snapshot lane with its own persistent v2 connection so thread
+        // switches never head-of-line block behind slow git (`changes`, `git.log`,
+        // `git.branches`), browser, terminal attach, or mutation RPCs.
+        self.snapshot_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.snapshot }) else null;
+        errdefer if (self.snapshot_thread) |thread| {
+            self.stop();
+            thread.join();
+        };
         // Separate fast interactive settings/studio queries from multi-second probes
         // (`probe`, `computer.check_update`, `providers.quotas`) so tabs like Isolation
         // never wait behind slow background scans or stall foreground chat snapshots.
@@ -295,14 +494,18 @@ pub const AsyncWorker = struct {
     pub fn destroy(self: *AsyncWorker) void {
         self.stop();
         self.rpc_thread.join();
+        if (self.snapshot_thread) |thread| thread.join();
         if (self.query_thread) |thread| thread.join();
+        if (self.workspace_thread) |thread| thread.join();
         if (self.bg_thread) |thread| thread.join();
         if (self.github_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
         self.stopping.deinit();
         while (self.pending.pop()) |node| node.deinit();
+        while (self.snapshot_pending.pop()) |node| node.deinit();
         while (self.query_pending.pop()) |node| node.deinit();
+        while (self.workspace_pending.pop()) |node| node.deinit();
         while (self.bg_pending.pop()) |node| node.deinit();
         while (self.github_pending.pop()) |node| node.deinit();
         while (self.input_pending.pop()) |node| node.deinit();
@@ -336,13 +539,29 @@ pub const AsyncWorker = struct {
         node.ticket = self.next_ticket;
         self.next_ticket += 1;
         if (mode == .selection) {
-            const lane = if (self.query_thread != null and isFastQueryMethod(method)) &self.query_pending else &self.pending;
+            const lane = if (self.snapshot_thread != null and std.mem.eql(u8, method, "snapshot"))
+                &self.snapshot_pending
+            else if (self.query_thread != null and isFastQueryMethod(method))
+                &self.query_pending
+            else
+                &self.pending;
             if (lane.removeSelectionRead(method)) |old| old.deinit();
             lane.push(node);
+        } else if (self.snapshot_thread != null and !streaming and std.mem.eql(u8, method, "snapshot")) {
+            self.snapshot_pending.push(node);
         } else if (self.input_thread != null and !streaming and isTerminalInputMethod(method)) {
             self.input_pending.push(node);
         } else if (self.query_thread != null and !streaming and isFastQuery(method, params_json)) {
             self.query_pending.push(node);
+        } else if (self.bg_thread != null and !streaming and isWorkspaceReadMethod(method)) {
+            // Isolate git/diff/file/command/browser reads onto their own lane so
+            // slow subprocesses (`changes`, `git.log`, `git.branches`) never stall
+            // interactive mutations (`Lane.fg`) or thread switches (`Lane.snapshot`).
+            if (self.workspace_thread == null) self.workspace_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.workspace });
+            if (isCoalescableWorkspaceRead(method)) {
+                while (self.workspace_pending.removeQueuedMethod(method)) |old| old.deinit();
+            }
+            self.workspace_pending.push(node);
         } else if (self.bg_thread != null and !streaming and isGitHubRead(method)) {
             // Start only when a GitHub pane is used. Remote reads must not wait
             // for quota checks, title generation or computer updates.
@@ -378,6 +597,54 @@ pub const AsyncWorker = struct {
         return batch;
     }
 
+    /// Re-queue un-drained items at the front of `ready` when the UI turn's
+    /// drain budget expires, preserving FIFO order and scheduling the next wake.
+    pub fn putBackFront(self: *AsyncWorker, head: *Completion) void {
+        var tail = head;
+        var count: usize = 1;
+        while (tail.next) |n| {
+            tail = n;
+            count += 1;
+        }
+        const io = self.client.io;
+        self.mutex.lockUncancelable(io);
+        tail.next = self.ready.head;
+        self.ready.head = head;
+        if (self.ready.tail == null) self.ready.tail = tail;
+        self.ready.len += count;
+        self.mutex.unlock(io);
+        if (self.wake_fn) |wake| wake(self.wake_context);
+    }
+
+    fn preDecode(a: Allocator, method: []const u8, res: rpc.CallResult) Decoded {
+        if (res.response.value.@"error" != null) return .none;
+        if (std.mem.eql(u8, method, "snapshot")) {
+            if (res.codec == .raw_segments) {
+                return .{ .snapshot_v2 = decodeRawSegments(a, res.response.value.result.bytes) catch return .none };
+            }
+            return .{ .snapshot = res.decode(p.Snapshot, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "thread.markers")) {
+            return .{ .thread_markers = res.decode(p.ThreadMarkers, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "ping")) {
+            return .{ .connect_info = res.decode(p.ConnectInfo, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "settings.get") or std.mem.eql(u8, method, "settings.save")) {
+            return .{ .settings = res.decode(p.SettingsState, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "usage.stats")) {
+            return .{ .usage = res.decode(p.UsageStats, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "storage.stats")) {
+            return .{ .storage = res.decode(p.StorageStats, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "cli.config.get") or std.mem.eql(u8, method, "cli.config.save")) {
+            return .{ .cli_capabilities = res.decode(p.CliTerminalCapabilities, a) catch return .none };
+        }
+        return .none;
+    }
+
     fn publish(self: *AsyncWorker, node: *Completion) void {
         const io = self.client.io;
         self.mutex.lockUncancelable(io);
@@ -389,16 +656,22 @@ pub const AsyncWorker = struct {
 
     fn rpcLoop(self: *AsyncWorker, lane: Lane) void {
         const io = self.client.io;
+        var conn = v2_conn.PersistentConn.init(self.allocator, io, self.client.data_dir, self.client.stop);
+        defer conn.deinit();
         const queue = switch (lane) {
             .fg => &self.pending,
+            .snapshot => &self.snapshot_pending,
             .query => &self.query_pending,
+            .workspace => &self.workspace_pending,
             .bg => &self.bg_pending,
             .github => &self.github_pending,
             .input => &self.input_pending,
         };
         const busy = switch (lane) {
             .fg => &self.rpc_busy,
+            .snapshot => &self.snapshot_busy,
             .query => &self.query_busy,
+            .workspace => &self.workspace_busy,
             .bg => &self.bg_busy,
             .github => &self.github_busy,
             .input => &self.input_busy,
@@ -411,7 +684,16 @@ pub const AsyncWorker = struct {
             busy.* = node != null;
             self.mutex.unlock(io);
             const job = node orelse return;
-            job.outcome = .{ .rpc = if (job.streaming) self.client.request(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms, self, deliverStream) else self.client.call(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms) };
+            const call_res = if (job.streaming)
+                self.client.request(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms, self, deliverStream)
+            else
+                conn.call(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms);
+            if (!job.streaming) {
+                if (call_res) |res| {
+                    job.decoded = preDecode(self.allocator, job.method, res);
+                } else |_| {}
+            }
+            job.outcome = .{ .rpc = call_res };
             self.publish(job);
             self.mutex.lockUncancelable(io);
             busy.* = false;
@@ -437,17 +719,19 @@ pub const AsyncWorker = struct {
         item.* = .{ .allocator = self.allocator, .outcome = .{ .rpc = result } };
         self.publish(item);
     }
-    fn backendReachable(self: *AsyncWorker, err: anyerror) bool {
+    fn backendReachable(self: *AsyncWorker, conn: *v2_conn.PersistentConn, err: anyerror) bool {
         switch (err) {
             error.DaemonUnavailable, error.ConnectionRefused, error.FileNotFound, error.Canceled => return false,
             else => {},
         }
-        const pong = self.client.typed(p.ConnectInfo, self.allocator, "ping", "", null, 600) catch return false;
+        const pong = conn.typed(p.ConnectInfo, self.allocator, "ping", "", null, 600) catch return false;
         defer pong.deinit();
         return std.mem.eql(u8, pong.value.Backend, "kephal");
     }
     fn pollLoop(self: *AsyncWorker, initial: i64) void {
         const io = self.client.io;
+        var conn = v2_conn.PersistentConn.init(self.allocator, io, self.client.data_dir, self.client.stop);
+        defer conn.deinit();
         var after = initial;
         var online: ?bool = null;
         var quiet = false;
@@ -471,14 +755,15 @@ pub const AsyncWorker = struct {
             // Events wake the long poll immediately. Only extend the deadline
             // after an empty poll, never during connection or recovery.
             const wait_ms: i64 = if (online != true) 1 else if (quiet and !self.notify_on_poll.load(.acquire)) 4000 else 1000;
-            const batch = self.client.events(self.allocator, .{ .After = after, .WaitMillis = wait_ms, .ClientKind = "gui" }) catch |err| {
+            const timeout_ms: u32 = @intCast(@max(1000, @min(wait_ms, 4000) + 3000));
+            const batch = conn.typed(?[]const p.DaemonEvent, self.allocator, "events", "", p.EventsParams{ .After = after, .WaitMillis = wait_ms, .ClientKind = "gui" }, timeout_ms) catch |err| {
                 quiet = false;
                 if (self.stopping.isSet()) return;
                 const step = retry.failed(@intCast(std.Io.Clock.awake.now(io).toMilliseconds()));
                 if (step != .wait) {
                     // A slow or invalid events reply need not imply process loss.
                     // Keep the cursor and use snapshots until polling works again.
-                    const alive = self.backendReachable(err);
+                    const alive = self.backendReachable(&conn, err);
                     if (self.stopping.isSet()) return;
                     node.outcome = .{ .connection = if (alive) null else err };
                     node.recovery_poll = alive or step == .retry;

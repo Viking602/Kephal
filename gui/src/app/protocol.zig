@@ -84,6 +84,7 @@ pub const NavMarker = struct {
     Kind: String = "",
     Title: String = "",
     Preview: String = "",
+    StartedAt: String = "",
 };
 
 pub const ThreadMarkers = struct {
@@ -165,6 +166,7 @@ pub const Thread = struct {
     Orchestrator: ?OrchestratorConfig = null,
     RuntimeSessions: ?Map(String) = null,
     RuntimeSessionSeqs: ?Map(i64) = null,
+    RuntimeSessionTokens: ?Map(i64) = null,
     PendingHandoffFrom: String = "",
     ContextWindow: i64 = 0,
     ContextWindowSeq: i64 = 0,
@@ -374,6 +376,24 @@ pub const OAuthProviderEntry = struct {
     email: String = "",
     expires_at: i64 = 0,
     auth_type: String = "",
+    needs_relogin: bool = false,
+    status: String = "",
+    status_message: String = "",
+
+    pub fn isExpired(self: OAuthProviderEntry) bool {
+        if (self.needs_relogin) return true;
+        if (std.ascii.eqlIgnoreCase(self.auth_type, "needs_auth")) return true;
+        if (std.ascii.eqlIgnoreCase(self.status, "expired") or
+            std.ascii.eqlIgnoreCase(self.status, "needs_auth") or
+            std.ascii.eqlIgnoreCase(self.status, "verification_required") or
+            std.ascii.eqlIgnoreCase(self.status, "invalid"))
+            return true;
+        return false;
+    }
+
+    pub fn isUsable(self: OAuthProviderEntry) bool {
+        return self.connected and !self.isExpired();
+    }
 };
 
 pub const AccountInfo = struct {
@@ -383,8 +403,95 @@ pub const AccountInfo = struct {
     plan: String = "",
     workspace: String = "",
     endpoint: String = "",
+    status: String = "",
+    needs_relogin: bool = false,
+    status_message: String = "",
+    expires_at: i64 = 0,
+    checked_at: i64 = 0,
     oauth_providers: ?[]const OAuthProviderEntry = null,
+
+    pub fn isVerificationRequired(self: AccountInfo) bool {
+        return std.ascii.eqlIgnoreCase(self.status, "verification_required");
+    }
+
+    pub fn isExpired(self: AccountInfo) bool {
+        if (self.needs_relogin) return true;
+        if (std.ascii.eqlIgnoreCase(self.status, "expired") or
+            std.ascii.eqlIgnoreCase(self.status, "verification_required") or
+            std.ascii.eqlIgnoreCase(self.status, "needs_auth") or
+            std.ascii.eqlIgnoreCase(self.status, "invalid"))
+            return true;
+        return false;
+    }
+
+    pub fn isUsable(self: AccountInfo) bool {
+        return self.logged_in and !self.isExpired();
+    }
+
+    pub fn hasExpiredOAuthProvider(self: AccountInfo) bool {
+        const list = self.oauth_providers orelse return false;
+        for (list) |op| {
+            if (op.isExpired()) return true;
+        }
+        return false;
+    }
 };
+
+pub fn canonicalOAuthProviderPrefix(runtime_id: String, raw: String) String {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(runtime_id, "pi")) {
+        if (std.ascii.eqlIgnoreCase(trimmed, "google-gemini-cli") or
+            std.ascii.eqlIgnoreCase(trimmed, "google-antigravity") or
+            std.ascii.eqlIgnoreCase(trimmed, "google"))
+            return "google-ai-ultra";
+        if (std.ascii.eqlIgnoreCase(trimmed, "codex")) return "openai-codex";
+        if (std.ascii.eqlIgnoreCase(trimmed, "copilot")) return "github-copilot";
+        if (std.ascii.eqlIgnoreCase(trimmed, "kimi")) return "kimi-coding";
+        if (std.ascii.eqlIgnoreCase(trimmed, "muse")) return "meta";
+    }
+    return trimmed;
+}
+
+/// Returns true when `model_id` belongs to a multi-OAuth provider (on Pi or OpenCode)
+/// whose stored credential has expired and has no other usable credential for that provider.
+pub fn modelBelongsToExpiredOAuthProvider(runtime_id: String, model_id: String, account: AccountInfo) bool {
+    const list = account.oauth_providers orelse return false;
+    if (list.len == 0) return false;
+    const slash = std.mem.indexOfScalar(u8, model_id, '/') orelse return false;
+    if (slash == 0 or slash + 1 >= model_id.len) return false;
+    const raw_prefix = model_id[0..slash];
+    // OpenCode's built-in `opencode/*` free models never depend on OAuth credentials.
+    if (std.ascii.eqlIgnoreCase(runtime_id, "opencode") and std.ascii.eqlIgnoreCase(raw_prefix, "opencode")) {
+        return false;
+    }
+    const target = canonicalOAuthProviderPrefix(runtime_id, raw_prefix);
+    var saw_expired = false;
+    var saw_usable = false;
+    for (list) |op| {
+        const op_canon = canonicalOAuthProviderPrefix(runtime_id, op.id);
+        if (!std.ascii.eqlIgnoreCase(op_canon, target)) continue;
+        if (op.isUsable()) {
+            saw_usable = true;
+        } else if (op.isExpired()) {
+            saw_expired = true;
+        }
+    }
+    return saw_expired and !saw_usable;
+}
+
+pub fn providerOAuthExpired(provider: ProviderConfig, statuses: []const ProviderOAuthStatus) bool {
+    const uses_oauth = std.ascii.eqlIgnoreCase(std.mem.trim(u8, provider.auth_mode, " \t\r\n"), "oauth") or
+        (std.mem.trim(u8, provider.api_key, " \t\r\n").len == 0 and
+            (std.ascii.eqlIgnoreCase(provider.id, "opencode-go") or
+                std.ascii.startsWithIgnoreCase(provider.id, "opencode-go-")));
+    if (!uses_oauth) return false;
+    for (statuses) |st| {
+        if (std.ascii.eqlIgnoreCase(st.provider_id, provider.id)) {
+            return st.isExpired();
+        }
+    }
+    return false;
+}
 
 pub const QuotaInfo = struct {
     buckets: ?[]const QuotaBucket = null,
@@ -543,6 +650,7 @@ pub const ThreadParams = struct {
     SkipExtras: bool = false,
     TimelineEventsAfter: i64 = 0,
     TimelineCursors: ?Map(i64) = null,
+    KnownRevs: ?[6]u64 = null,
 };
 
 pub const EventsParams = struct {
@@ -908,6 +1016,7 @@ pub const ProjectRemoveParams = struct {
 
 pub const ProviderQuotasParams = struct {
     force: bool = false,
+    cached_only: bool = false,
 };
 
 pub const ProviderQuotasResult = struct {
@@ -1759,6 +1868,12 @@ pub const ProviderOAuthStatus = struct {
     user_code: String = "",
     message: String = "",
     @"error": String = "",
+
+    pub fn isExpired(self: ProviderOAuthStatus) bool {
+        if (self.connected) return false;
+        if (self.needs_auth) return true;
+        return self.last_error.len > 0 and self.email.len > 0;
+    }
 };
 
 pub const ProviderOAuthStatusResponse = struct {

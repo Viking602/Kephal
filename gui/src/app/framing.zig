@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared = @import("shared");
 const p = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 
@@ -76,6 +77,7 @@ pub const Response = struct {
 
 pub const CallResult = struct {
     peer_pid: ?u32 = null,
+    codec: shared.frame.Codec = .json,
     response: std.json.Parsed(Response),
 
     pub fn deinit(self: CallResult) void {
@@ -84,6 +86,7 @@ pub const CallResult = struct {
 
     pub fn decode(self: CallResult, comptime T: type, a: Allocator) !std.json.Parsed(T) {
         if (self.response.value.@"error" != null) return error.RemoteError;
+        if (self.codec != .json) return error.InvalidCodec;
         return p.parse(T, a, self.response.value.result.bytes);
     }
 };
@@ -94,4 +97,44 @@ pub fn decodeResponse(a: Allocator, json: []const u8, id: []const u8) !CallResul
     if (parsed.value.version != 1) return error.ProtocolVersion;
     if (!std.mem.eql(u8, parsed.value.request_id, id)) return error.RequestIdMismatch;
     return .{ .response = parsed };
+}
+
+/// Construct a CallResult directly from an IPC v2 response frame (`res_ok` or `res_err`)
+/// without outer JSON envelope parsing or scanning. Owns a copy of `body` inside
+/// the returned `Parsed(Response)` arena so `deinit()` behaves identically to v1.
+pub fn fromV2(
+    a: Allocator,
+    codec: shared.frame.Codec,
+    is_error: bool,
+    body: []const u8,
+    peer_pid: ?u32,
+) !CallResult {
+    const arena = try a.create(std.heap.ArenaAllocator);
+    errdefer a.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    var resp: Response = .{
+        .version = 2,
+        .request_id = "",
+    };
+    if (is_error) {
+        const verr = try shared.frame.V2Error.decode(body);
+        resp.@"error" = .{
+            .code = try aa.dupe(u8, verr.code),
+            .message = try aa.dupe(u8, verr.message),
+            .detail = if (verr.detail.len > 0) try aa.dupe(u8, verr.detail) else "",
+        };
+    } else {
+        resp.result = .{ .bytes = try aa.dupe(u8, body) };
+    }
+    return .{
+        .peer_pid = peer_pid,
+        .codec = codec,
+        .response = .{
+            .arena = arena,
+            .value = resp,
+        },
+    };
 }
