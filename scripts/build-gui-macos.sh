@@ -17,6 +17,9 @@ destination=$(cd "$destination" && pwd)
 prefix=${KEPHAL_FREETYPE_PREFIX:-$(brew --prefix)}
 if [ -d "$prefix/lib/pkgconfig" ]; then
     export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    if [ -n "${KEPHAL_ZIG_TARGET:-}" ]; then
+        export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
+    fi
 fi
 
 host_arch=$(uname -m)

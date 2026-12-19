@@ -267,7 +267,7 @@ jobs:
           - arch: arm64
             runner: macos-15
           - arch: amd64
-            runner: macos-15-intel
+            runner: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -281,7 +281,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/kephal/macos-deps-${{ matrix.arch }}
-          key: macos-deps-metal-png1.6.59-ft2.14.1-hb15.2.0-${{ matrix.arch }}-v1
+          key: macos-deps-metal-png1.6.59-ft2.14.1-hb15.2.0-${{ matrix.arch }}-v2
 
       - name: Build macOS text dependencies (${{ matrix.arch }})
         env:
@@ -358,6 +358,24 @@ jobs:
 
           APP_PATH="bin/Kephal.app"
           DMG_PATH="dist/Kephal-darwin-${{ matrix.arch }}.dmg"
+
+          WANT_ARCH="${{ matrix.arch }}"
+          if [[ "$WANT_ARCH" == "amd64" ]]; then WANT_ARCH="x86_64"; fi
+          for bin in \
+            "$APP_PATH/Contents/MacOS/kephal-gui" \
+            "$APP_PATH/Contents/MacOS/kephal" \
+            "$APP_PATH/Contents/MacOS/libghostty-vt.dylib" \
+            "$APP_PATH/Contents/MacOS/libs"/*.dylib; do
+            if [[ ! -f "$bin" ]]; then
+              echo "error: missing expected Mach-O binary: $bin" >&2
+              exit 1
+            fi
+            GOT_ARCH="$(lipo -archs "$bin")"
+            if [[ "$GOT_ARCH" != "$WANT_ARCH" ]]; then
+              echo "error: Mach-O architecture mismatch for $bin: expected $WANT_ARCH, got $GOT_ARCH" >&2
+              exit 1
+            fi
+          done
 
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
           if [[ -n "$APPLE_TEAM_ID" ]]; then
