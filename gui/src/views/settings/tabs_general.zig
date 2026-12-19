@@ -118,6 +118,29 @@ fn appearance(p: *Pane) !void {
 
     try titleGeneration(p);
     try notifications(p);
+    if (s.data.supports_tray) {
+        try p.section(s.local("System tray", "系统托盘"));
+        const tray_row = try p.flatRow(
+            s.local("Close window to system tray", "关闭窗口时隐藏到系统托盘"),
+            s.local(
+                "Keep Kephal running in the background tray when closing the window. Exits directly if no StatusNotifier tray host is active.",
+                "关闭主窗口时最小化到系统托盘并在后台保持运行；若当前桌面没有 StatusNotifier 托盘宿主，将直接退出。",
+            ),
+            44,
+            24,
+            false,
+        );
+        if (try p.toggleAt(id("tray.close_to_tray"), tray_row, pref.CloseToTray)) |v| {
+            pref.CloseToTray = v;
+            try f.emit(.{ .set_close_to_tray = v });
+        }
+        if (pref.CloseToTray and !s.data.tray_available) {
+            try l.banner(p, s.local(
+                "No StatusNotifier system tray host detected — closing the window will exit directly.",
+                "当前未检测到 StatusNotifier 系统托盘宿主，关闭窗口时将直接退出。",
+            ), .info);
+        }
+    }
     try p.section(s.local("Workspace defaults", "工作区默认设置"));
     const diff = try p.flatRow(s.local("Diff view layout", "差异视图布局"), s.local("Choose inline or side-by-side diffs.", "选择行内显示或并排对照差异。"), 196, 30, false);
     if (try p.segmentAt(id("diff.split"), diff, &.{ s.local("Unified view", "统一视图"), s.local("Split view", "分栏视图") }, @intFromBool(pref.DiffSplit))) |i| {

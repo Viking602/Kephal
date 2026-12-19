@@ -98,6 +98,7 @@ pub const Prefs = struct {
     CollapsedProjects: ?p.Map(bool) = null,
     ReduceMotion: bool = false,
     AutoFoldSteps: bool = true,
+    CloseToTray: bool = true,
     ReduceTransparency: bool = false,
     GlassTransparency: ?i32 = null,
     Wallpaper: []const u8 = "",

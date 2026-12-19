@@ -488,7 +488,7 @@ const Host = struct {
         d.flush() catch |err| logGuiError(d.io, d.config.dir, "exit.flush", err);
         d.flushBootstrapCache();
         if (builtin.os.tag == .linux and d.config.persist) if (d.c.renderer) |r| r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
-        if (!h.smoke_mode and d.worker != null) d.shutdownDaemonIfIdle();
+        if (!h.smoke_mode and d.worker != null and !d.daemon_shutdown_requested) d.shutdownDaemonIfIdle();
     }
     fn sampleFrame(h: *Host) !kit.scene.Mode {
         const mode = try h.frame();
