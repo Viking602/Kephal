@@ -1424,6 +1424,12 @@ pub const UiContext = struct {
     pub fn fileIcon(c: *UiContext, path: []const u8, r: Rect) !void {
         try c.icons.drawFileIconForPath(c.scene, path, r, &c.palette, c.scale);
     }
+    pub fn bubbleTail(c: *UiContext, r: Rect, outgoing: bool, ink: Color) !void {
+        if (r.isEmpty()) return;
+        const q = c.pixels(r);
+        const uv = try c.icons.motionMask(if (outgoing) .imessage_tail_out else .imessage_tail_in, @max(q[2], q[3]));
+        try c.scene.maskQuad(q, uv, ink);
+    }
 };
 
 test "rail pill bounds stretch on long jumps, including mid-glide reversals and motion snaps" {

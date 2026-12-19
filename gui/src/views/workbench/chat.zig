@@ -758,29 +758,85 @@ pub fn recordLaunch(f: *b.Frame, input: b.R, text: []const u8) void {
     f.s.timeline.launch = .{ .origin = input, .fingerprint = b.keyId(0, tools.trim(text)), .project = b.keyId(0, f.project.ID), .thread = if (f.thread.ID.len > 0) b.keyId(0, f.thread.ID) else null, .last_seq = if (rows.len > 0) rows[rows.len - 1].Seq else null, .submitted = f.c.now };
 }
 
-fn paintLaunch(f: *b.Frame, key: u64, e: b.p.Entry, bubble: b.R, first: usize, clip: usize) void {
+fn paintLaunch(f: *b.Frame, key: u64, e: b.p.Entry, bubble: b.R, first: usize, clip: usize) bool {
     const c = f.c;
-    const launch = if (f.s.timeline.launch) |*l| l else return;
-    if (c.paused() or c.instant_transition or (launch.started == null and c.now - launch.submitted > 1.5)) {
+    const launch = if (f.s.timeline.launch) |*l| l else return false;
+    if (c.paused() or c.instant_transition or c.scheduler.reduce_motion or (launch.started == null and c.now - launch.submitted > 1.5)) {
         f.s.timeline.launch = null;
-        return;
+        return false;
     }
     if (launch.entry) |id| {
-        if (key != id) return;
+        if (key != id) return false;
     } else {
+        const is_new = launch.last_seq == null or e.Seq > launch.last_seq.? or f.s.timeline.arrival_times.contains(key);
         if (launch.project != b.keyId(0, f.project.ID) or (launch.thread != null and launch.thread.? != b.keyId(0, f.thread.ID)) or
-            (launch.last_seq != null and e.Seq <= launch.last_seq.?) or launch.fingerprint != b.keyId(0, tools.trim(e.Text))) return;
+            !is_new or launch.fingerprint != b.keyId(0, tools.trim(e.Text))) return false;
         launch.entry = key;
         launch.started = c.now;
     }
+    _ = f.s.timeline.arrival_times.remove(key);
     const age = c.now - launch.started.?;
     const media = if (e.Attachments) |files| files.len != 0 else false;
     const pose = bubbleLaunchPose(age, media, launch.origin, bubble.bottom()) orelse {
         f.s.timeline.launch = null;
-        return;
+        return false;
     };
     c.scene.applyPoseAndOpacity(first, clip, 0, pose.offset * c.scale, pose.scale, pose.scale, (bubble.x + bubble.w * 0.92) * c.scale, bubble.bottom() * c.scale, pose.opacity);
+    f.s.timeline.live_row_painted = true;
     if (!c.paused()) c.animate();
+    return true;
+}
+
+const BotPopPose = struct {
+    dy: f32,
+    scale: f32,
+    opacity: f32,
+};
+
+fn botIncomingPose(age: f64, bubble_h: f32) ?BotPopPose {
+    const duration: f64 = 0.32;
+    if (age >= duration) return null;
+    const u = std.math.clamp(age / duration, 0, 1);
+    const fade: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, @min(1, age / 0.14)));
+    const glide: f32 = @floatCast(b.core.motion.cubicBezier(0.22, 1.0, 0.36, 1.0).sample(u));
+    const min_scale: f32 = if (bubble_h <= 64) 0.76 else if (bubble_h <= 160) 0.84 else 0.89;
+    const spring_y1: f64 = if (bubble_h <= 64) 1.16 else if (bubble_h <= 160) 1.08 else 1.03;
+    const spring: f32 = @floatCast(b.core.motion.cubicBezier(0.20, spring_y1, 0.34, 1.0).sample(u));
+    return .{
+        .dy = 18.0 * (1.0 - glide),
+        .scale = min_scale + (1.0 - min_scale) * spring,
+        .opacity = 0.08 + 0.92 * fade,
+    };
+}
+
+fn botTypingPopPose(raw: f64) BotPopPose {
+    const u = std.math.clamp(raw, 0, 1);
+    const fade: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, @min(1, u / 0.45)));
+    const glide: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, u));
+    const spring: f32 = @floatCast(b.core.motion.cubicBezier(0.22, 1.18, 0.36, 1.0).sample(u));
+    return .{
+        .dy = 10.0 * (1.0 - glide),
+        .scale = 0.62 + 0.38 * spring,
+        .opacity = fade,
+    };
+}
+
+fn paintBotBubbleArrival(f: *b.Frame, key: u64, bubble: b.R, outgoing: bool, first: usize, clip: usize) void {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const started = s.arrival_times.get(key) orelse return;
+    if (c.paused() or c.instant_transition or c.scheduler.reduce_motion or !motionAllowed(f)) {
+        _ = s.arrival_times.remove(key);
+        return;
+    }
+    const pose = botIncomingPose(@max(0, c.now - started), bubble.h) orelse {
+        _ = s.arrival_times.remove(key);
+        return;
+    };
+    const pivot_x = if (outgoing) bubble.right() else bubble.x;
+    c.scene.applyPoseAndOpacity(first, clip, 0, pose.dy * c.scale, pose.scale, pose.scale, pivot_x * c.scale, bubble.bottom() * c.scale, pose.opacity);
+    s.live_row_painted = true;
+    c.animate();
 }
 
 fn paintQueuedLaunch(f: *b.Frame, key: u64, run: b.p.Run, bubble: b.R, first: usize, clip: usize) void {
@@ -906,12 +962,250 @@ pub fn botError(f: *b.Frame, code: []const u8) []const u8 {
     return std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ s.tr("Could not finish this turn", "本轮未完成"), code }) catch code;
 }
 
-fn botBubble(f: *b.Frame, g: Segment, area: b.R, draw: bool) !f32 {
+const imessage_padx: f32 = 13;
+const imessage_pady: f32 = 6.5;
+const imessage_radius: f32 = 16;
+const imessage_stack_radius: f32 = 5.5;
+const imessage_tail_inset: f32 = 6;
+const imessage_tail_size: f32 = 17;
+const imessage_line_ratio: f32 = 1.38;
+const bot_typing_height: f32 = 38;
+
+fn imessageMinBubbleWidth(font: f32) f32 {
+    // Keep even 1-2 character messages (e.g. "hi", "嗯") clearly oblong like iMessage, never circular.
+    const single_line_h = font * imessage_line_ratio + 2 * imessage_pady;
+    return @max(52, single_line_h * 1.56);
+}
+
+const BotSpeaker = enum { none, user, bot };
+
+fn botSpeaker(e: b.p.Entry) BotSpeaker {
+    if (inputEntry(e)) {
+        if (b.same(e.Status, "scheduled") or b.same(e.Status, "triggered")) return .none;
+        return .user;
+    }
+    return .bot;
+}
+
+fn botHasTimestampBreak(timeline: []const b.p.Entry, seg_start: usize) bool {
+    if (seg_start >= timeline.len) return false;
+    const e = timeline[seg_start];
+    if (botSpeaker(e) != .user) return false;
+    const now = timestamp(e.StartedAt);
+    const previous = if (seg_start == 0) null else timestamp(timeline[seg_start - 1].StartedAt);
+    return now != null and (previous == null or now.? - previous.? >= 15 * 60 * 1_000_000);
+}
+
+const BotCluster = struct {
+    prev_same: bool = false,
+    next_same: bool = false,
+
+    fn hasTail(self: BotCluster) bool {
+        return !self.next_same;
+    }
+
+    fn radii(self: BotCluster, outgoing: bool, w_dip: f32, h_dip: f32) [4]f32 {
+        // Cap outer radius below 0.48 * height so compact bubbles stay sleek capsules and never collapse into circles.
+        const max_r = @min(imessage_radius, h_dip * 0.47, w_dip * 0.36);
+        const stack_r = @min(imessage_stack_radius, max_r);
+        return if (outgoing)
+            .{ max_r, if (self.prev_same) stack_r else max_r, if (self.next_same) stack_r else max_r, max_r }
+        else
+            .{ if (self.prev_same) stack_r else max_r, max_r, max_r, if (self.next_same) stack_r else max_r };
+    }
+};
+
+fn botClusterFor(f: *const b.Frame, seg_idx: usize) BotCluster {
+    const segs = f.s.timeline.segments.items;
+    const timeline = f.store.timeline;
+    if (seg_idx >= segs.len or segs[seg_idx].start >= timeline.len) return .{};
+    const cur_start = segs[seg_idx].start;
+    const cur_kind = botSpeaker(timeline[cur_start]);
+    if (cur_kind == .none) return .{};
+    const prev_same = seg_idx > 0 and
+        segs[seg_idx - 1].start < timeline.len and
+        botSpeaker(timeline[segs[seg_idx - 1].start]) == cur_kind and
+        !botHasTimestampBreak(timeline, cur_start);
+    const next_same = seg_idx + 1 < segs.len and
+        segs[seg_idx + 1].start < timeline.len and
+        botSpeaker(timeline[segs[seg_idx + 1].start]) == cur_kind and
+        !botHasTimestampBreak(timeline, segs[seg_idx + 1].start);
+    return .{ .prev_same = prev_same, .next_same = next_same };
+}
+
+fn botIncomingFill(p: b.ui.theme.Palette, failed: bool) w.Color {
+    var fill = b.ui.theme.mix(p.panel_opaque, p.text, if (p.dark) 0.135 else 0.082);
+    if (failed) fill = b.ui.theme.mix(fill, p.danger, if (p.dark) 0.18 else 0.10);
+    fill[3] = 1;
+    return fill;
+}
+
+fn paintImessageBubble(c: *b.C, bubble: b.R, cluster: BotCluster, outgoing: bool, fill: w.Color, high_contrast: bool) !void {
+    const sc = c.scale;
+    const r = cluster.radii(outgoing, bubble.w, bubble.h);
+    const max_r = @max(@max(r[0], r[1]), @max(r[2], r[3]));
+    const first = c.scene.items.items.len;
+    if (high_contrast) {
+        try c.border(bubble, max_r, fill, c.palette.border, 1);
+    } else {
+        try c.box(bubble, max_r, fill);
+    }
+    if (c.scene.items.items.len > first) {
+        const it = &c.scene.items.items[c.scene.items.items.len - 1];
+        for (0..4) |j| {
+            const px = r[j] * sc;
+            it.i.radii[j] = px;
+            if (high_contrast) it.i.inner[j] = @max(0, px - sc);
+        }
+    }
+    if (cluster.hasTail()) {
+        const ts = @min(imessage_tail_size, bubble.h * 0.54);
+        const out_ext = ts * (6.0 / 18.0);
+        const tail_r = if (outgoing)
+            rect(bubble.right() - (ts - out_ext), bubble.bottom() - ts, ts, ts)
+        else
+            rect(bubble.x - out_ext, bubble.bottom() - ts, ts, ts);
+        try c.bubbleTail(tail_r, outgoing, fill);
+    }
+}
+
+fn botUserBubble(f: *b.Frame, key: u64, area: b.R, cap: f32, entry: b.p.Entry, cluster: BotCluster, draw: bool) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const bytes = tools.trim(entry.Text);
+    const font = f.s.chat_font_size;
+    const max_w = @max(imessageMinBubbleWidth(font), @min(cap, area.w - 2 * imessage_tail_inset));
+    const available = @max(1, max_w - 2 * imessage_padx);
+    if (!draw) {
+        var text_h: f32 = font * imessage_line_ratio;
+        if (bytes.len > 0) {
+            var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = font * c.scale }, available * c.scale, .word, false);
+            defer lay.deinit();
+            text_h = @max(1, b.num(lay.lines.items.len)) * (font * imessage_line_ratio);
+        }
+        return text_h + 2 * imessage_pady;
+    }
+
+    const data = try c.temp().create(BubbleText);
+    try f.s.timeline.bubble_layouts.ensureUnusedCapacity(f.s.allocator, 1);
+    var pl = try w.layoutProjectedTokens(c, f.s.allocator, bytes, &.{}, .{ .px = font }, available * c.scale, .word);
+    pl.layout.line_height = font * imessage_line_ratio * c.scale;
+    data.* = .{ .layout = pl.layout, .scale = c.scale, .proj = pl.proj };
+    f.s.timeline.bubble_layouts.appendAssumeCapacity(data.layout);
+
+    const line_count = @max(@as(usize, 1), data.layout.lines.items.len);
+    const text_h = b.num(line_count) * data.layout.line_height / c.scale;
+    const natural_w = if (bytes.len > 0) data.layout.metrics.width / c.scale else 0;
+    const min_w = imessageMinBubbleWidth(font);
+    const width = @min(max_w, @max(min_w, natural_w + 2 * imessage_padx));
+    const bubble_h = text_h + 2 * imessage_pady;
+    const bubble = rect(area.right() - imessage_tail_inset - width, area.y, width, bubble_h);
+
+    const first = c.scene.items.items.len;
+    const clip = c.scene.clips.items.len;
+    const fill = b.bot.color(c, f.s.bots, f.s.bots.state.bot_id);
+    try paintImessageBubble(c, bubble, cluster, true, fill, b.ui.theme.system_high_contrast);
+
+    if (bytes.len > 0) {
+        // Center very short single-line text ("hi", "嗯") horizontally and balance line leading vertically like iMessage.
+        const inner_w = @max(1, width - 2 * imessage_padx);
+        const center_pad: f32 = if (line_count == 1 and natural_w < inner_w) (inner_w - natural_w) * 0.5 else 0;
+        const glyph_h = (data.layout.metrics.ascent + data.layout.metrics.descent) / c.scale;
+        const lead_offset = @max(0, (data.layout.line_height / c.scale - glyph_h) * 0.5);
+        const body = rect(bubble.x + imessage_padx + center_pad, bubble.y + imessage_pady + lead_offset, @max(1, inner_w - center_pad), text_h);
+        const id = b.keyId(key, "bubble.text");
+        try c.registerSelectable(id, body, bytes, .{ .ctx = data, .hit = BubbleText.hit, .rects = BubbleText.rects });
+        try c.paintSelectionFor(id, b.ui.theme.withAlpha(b.ui.theme.hex(0xffffff), 0.28));
+        try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, b.ui.theme.hex(0xffffff));
+    }
+    if (!paintLaunch(f, key, entry, bubble, first, clip)) {
+        paintBotBubbleArrival(f, key, bubble, true, first, clip);
+    }
+    if (bytes.len == 0) return bubble.h;
+
+    const copy_id = w.childId(key, b.id("user.copy"));
+    const copy_y = bubble.y + @max((bubble.h - 26) * 0.5, bubble.h - 28);
+    const copy_r = rect(bubble.x - 30, copy_y, 26, 26);
+    const hover_zone = rect(copy_r.x - 4, bubble.y - 2, (bubble.right() + imessage_tail_inset) - copy_r.x + 8, bubble.h + 4);
+    const copy = try c.control(copy_id, copy_r, true);
+    if (copy.clicked) try f.emit(.{ .copy_text = bytes });
+    const copied = try render.copyFeedback(c, &f.s.timeline.markdown, copy_id, copy.clicked);
+    const show = copied or (!f.s.timeline.suppress_row_hover and c.layout.focus_trap == null and hover_zone.contains(c.pointer)) or (c.focus_visible and copy.focused);
+    const op = try c.tween(b.keyId(copy_id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
+    if ((show and op < 0.999) or (!show and op > 0.001)) f.s.timeline.live_row_painted = true;
+    if (op > 0.01) {
+        if (copy.hovered or copy.focused) {
+            try c.box(copy_r, 7, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
+        }
+        const base_ink = if (copied) p.ok_text else p.icon_muted;
+        try c.icon(if (copied) .check else .copy, copy_r.inset(.all(6)), b.ui.theme.withAlpha(base_ink, base_ink[3] * op));
+    }
+    return bubble.h;
+}
+
+fn botTypingBubble(f: *b.Frame, r: b.R) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const fill = botIncomingFill(p, false);
+    const pill = rect(r.x + imessage_tail_inset, r.y + 1, 54, 32);
+    // Signature iMessage typing indicator: rounded incoming pill + two descending thought dots.
+    const dot_large = rect(pill.x - 2, pill.bottom() - 8.5, 9.5, 9.5);
+    const dot_small = rect(pill.x - 5.5, pill.bottom() - 1, 4.5, 4.5);
+    try c.box(dot_small, 2.25, fill);
+    try c.box(dot_large, 4.75, fill);
+    if (b.ui.theme.system_high_contrast) {
+        try c.border(pill, 16, fill, p.border, 1);
+    } else {
+        try c.box(pill, 16, fill);
+    }
+
+    const animate = !c.paused() and !c.scheduler.reduce_motion and motionAllowed(f);
+    if (animate) c.animateAmbient();
+    const t = b.live_shimmer.indicatorTime(f, c.workbench_time);
+    const base_dot = b.ui.theme.mix(p.text_muted, p.text, if (p.dark) 0.20 else 0.10);
+    const cx = pill.x + pill.w * 0.5;
+    const cy = pill.y + pill.h * 0.5;
+    const spacing: f32 = 10.5;
+    const static_alphas = [3]f32{ 0.40, 0.62, 0.84 };
+    for (0..3) |di| {
+        const offset_x = (@as(f32, @floatFromInt(di)) - 1.0) * spacing;
+        var alpha: f32 = static_alphas[di];
+        var dy: f32 = 0;
+        var diam: f32 = 6.2;
+        if (animate) {
+            const phase = @mod(t - @as(f64, @floatFromInt(di)) * 0.18, 1.25) / 1.25;
+            const pulse: f32 = if (phase < 0.58)
+                @floatCast(0.5 - 0.5 * @cos((phase / 0.58) * std.math.tau))
+            else
+                0;
+            alpha = 0.30 + 0.62 * pulse;
+            dy = -1.8 * pulse;
+            diam = 6.0 + 0.9 * pulse;
+        }
+        try c.box(
+            rect(cx + offset_x - diam * 0.5, cy + dy - diam * 0.5, diam, diam),
+            diam * 0.5,
+            b.ui.theme.withAlpha(base_dot, alpha),
+        );
+    }
+    if (!f.s.timeline.suppress_row_hover and pill.contains(c.pointer)) {
+        const hover_age = c.now - c.hover_since;
+        if (hover_age >= 0.45) {
+            try w.tooltip(c, pill, f.s.tr("Typing…", "正在输入…"));
+        } else {
+            c.scheduleWake(0.45 - hover_age);
+        }
+    }
+    return bot_typing_height;
+}
+
+fn botBubble(f: *b.Frame, g: Segment, seg_idx: usize, area: b.R, draw: bool) !f32 {
     const c = f.c;
     const p = c.palette;
     const timeline = f.store.timeline;
     const e = timeline[g.start];
-    const cap = @min(area.w * 0.75, 620);
+    const cap = @min(area.w * 0.74, 620);
+    const cluster = botClusterFor(f, seg_idx);
     if (inputEntry(e)) {
         if (b.same(e.Status, "scheduled") or b.same(e.Status, "triggered")) {
             if (!draw) return 36;
@@ -925,50 +1219,76 @@ fn botBubble(f: *b.Frame, g: Segment, area: b.R, draw: bool) !f32 {
             if (pill.contains(c.pointer)) try w.tooltip(c, pill, e.Text);
             return 36;
         }
-        const now = timestamp(e.StartedAt);
-        const previous = if (g.start == 0) null else timestamp(timeline[g.start - 1].StartedAt);
-        const separate = now != null and (previous == null or now.? - previous.? >= 15 * 60 * 1_000_000);
-        const spacer: f32 = if (separate) 36 else 0;
-        if (!draw) return spacer + try measureUserBubbleHeight(f, cap, g.key, e);
-        if (separate) {
+        const separate = botHasTimestampBreak(timeline, g.start);
+        const spacer: f32 = if (separate) 32 else 0;
+        if (draw and separate) {
+            const now = timestamp(e.StartedAt).?;
             const clock = try formatLocalHHMM(c.temp(), e.StartedAt);
-            const day = try botDate(f, @divFloor(now.?, 1_000_000));
+            const day = try botDate(f, @divFloor(now, 1_000_000));
             const label = try std.fmt.allocPrint(c.temp(), "{s} {s}", .{ day, clock });
-            const w_label = 6 + try b.tnumWidth(c, label, 12, .medium);
-            try b.composer.drawTnumLabel(c, rect(area.x + (area.w - w_label) / 2, area.y, w_label, 24), label, 12, .medium, false, p.text_muted);
+            const w_label = 6 + try b.tnumWidth(c, label, 11.5, .medium);
+            try b.composer.drawTnumLabel(c, rect(area.x + (area.w - w_label) / 2, area.y + 2, w_label, 22), label, 11.5, .medium, false, p.text_muted);
         }
-        return spacer + try userBubble(f, g.key, rect(area.right() - cap, area.y + spacer, cap, 0), e, false);
+        return spacer + try botUserBubble(f, g.key, rect(area.x, area.y + spacer, area.w, 0), cap, e, cluster, draw);
     }
 
     const failed = b.same(e.Kind, "error");
     const text = if (failed) botError(f, e.Text) else if (e.Title.len != 0) try b.bot.taskText(f, e) else e.Text;
     const font = f.s.chat_font_size;
-    var width = cap;
+    const min_w = imessageMinBubbleWidth(font);
+    const max_w = @max(min_w, @min(cap, area.w - 2 * imessage_tail_inset));
+    var width = max_w;
+    var single_line_natural: ?f32 = null;
     if (text.len < 512 and std.mem.indexOf(u8, text, "\x60\x60\x60") == null and std.mem.indexOf(u8, text, "|") == null) {
         var natural: f32 = 0;
+        var line_n: usize = 0;
         var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-        while (lines.next()) |line| natural = @max(natural, try b.textWidth(c, line, font, .regular));
-        const slack: f32 = if (std.mem.indexOfScalar(u8, text, '`') != null) 48 else 30;
-        width = @min(cap, slack + natural);
+        while (lines.next()) |line| {
+            natural = @max(natural, try b.textWidth(c, line, font, .regular));
+            line_n += 1;
+        }
+        const has_md = std.mem.indexOfAny(u8, text, "*_`#[>-") != null;
+        const slack: f32 = if (std.mem.indexOfScalar(u8, text, '`') != null) 48 else if (has_md) 2 * imessage_padx + 8 else 2 * imessage_padx + 2;
+        width = @min(max_w, @max(min_w, slack + natural));
+        if (line_n == 1 and !has_md and natural + 2 * imessage_padx < width) {
+            single_line_natural = natural;
+        }
     }
-    const body = rect(area.x + 13, area.y + 8, @max(1, width - 26), 0);
+    const inner_w = @max(1, width - 2 * imessage_padx);
+    const center_pad: f32 = if (single_line_natural) |nw| @max(0, (inner_w - nw - 1) * 0.5) else 0;
+    const bubble_x = area.x + imessage_tail_inset;
+    const body = rect(bubble_x + imessage_padx + center_pad, area.y + imessage_pady, @max(1, inner_w - center_pad), 0);
     const doc = try document(f, g.key, text);
     const md_state = &f.s.timeline.markdown;
-    const ink = if (failed) p.text_muted else p.text;
-    const h = 16 + try render.paintProse(f, g.key, doc, body, false, md_state, font, ink, .{});
+    const ink = if (failed) p.danger else p.text;
+    const prose_opts = render.ProseOptions{ .line_height = imessage_line_ratio, .trim_trailing_gap = true };
+    const h = 2 * imessage_pady + try render.paintProse(f, g.key, doc, body, false, md_state, font, ink, prose_opts);
     if (!draw) return h;
-    const bubble = rect(area.x, area.y, width, h);
-    const fill = b.ui.theme.mix(p.panel_opaque, p.text, if (p.dark) 0.075 else 0.055);
-    try c.border(bubble, @min(18, h / 2), fill, p.border_subtle, 1);
-    _ = try render.paintProse(f, g.key, doc, body, true, md_state, font, ink, .{});
-    const ctrl = rect(bubble.right() + 4, bubble.bottom() - 29, 26, 26);
+    const bubble = rect(bubble_x, area.y, width, h);
+    const fill = botIncomingFill(p, failed);
+    const first = c.scene.items.items.len;
+    const clip = c.scene.clips.items.len;
+    try paintImessageBubble(c, bubble, cluster, false, fill, b.ui.theme.system_high_contrast);
+    _ = try render.paintProse(f, g.key, doc, body, true, md_state, font, ink, prose_opts);
+    paintBotBubbleArrival(f, g.key, bubble, false, first, clip);
+
+    const ctrl_x = bubble.right() + 6;
+    const ctrl_y = bubble.y + @max((bubble.h - 26) * 0.5, bubble.h - 28);
+    if (failed) {
+        try c.icon(.circle_alert, rect(ctrl_x + 4, ctrl_y + 5, 16, 16), p.danger);
+    }
+    const ctrl = rect(if (failed) ctrl_x + 24 else ctrl_x, ctrl_y, 26, 26);
     const key = b.keyId(g.key, "bot.copy");
     const hit = try c.control(key, ctrl, true);
     if (hit.clicked) try f.emit(.{ .copy_text = text });
     const copied = try render.copyFeedback(c, md_state, key, hit.clicked);
-    if (copied or (hit.focused and c.focus_visible) or (!f.s.timeline.suppress_row_hover and rect(area.x, area.y, width + 32, h).contains(c.pointer))) {
-        if (hit.hovered or hit.focused) try c.box(ctrl, 7, p.surface_hover);
-        try c.icon(if (copied) .check else .copy, ctrl.inset(.all(6)), if (copied) p.ok_text else p.icon_muted);
+    const show = copied or (hit.focused and c.focus_visible) or (!f.s.timeline.suppress_row_hover and rect(area.x, area.y, (ctrl.right() - area.x) + 6, h).contains(c.pointer));
+    const op = try c.tween(b.keyId(key, "fade"), if (show) 1 else 0, 0.14, .easeOut);
+    if ((show and op < 0.999) or (!show and op > 0.001)) f.s.timeline.live_row_painted = true;
+    if (op > 0.01) {
+        if (hit.hovered or hit.focused) try c.box(ctrl, 7, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
+        const base_ink = if (copied) p.ok_text else p.icon_muted;
+        try c.icon(if (copied) .check else .copy, ctrl.inset(.all(6)), b.ui.theme.withAlpha(base_ink, base_ink[3] * op));
     }
     return h;
 }
@@ -1052,7 +1372,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
         try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, if (f.s.bot_active) b.ui.theme.hex(0xffffff) else p.text);
         try w.paintProjectedTokenIcons(c, data.layout, data.proj, body.x * c.scale, body.y * c.scale, 1);
     }
-    if (!delegated) paintLaunch(f, key, entry, bubble, first, clip);
+    if (!delegated) _ = paintLaunch(f, key, entry, bubble, first, clip);
     if (bytes.len == 0) return bubble.h;
 
     // Hover-reveal 24x24 buttons floating cleanly underneath (zero layout shift):
@@ -1362,13 +1682,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     const a = f.s.allocator;
     const entries = f.store.timeline;
     if (f.s.bot_active) {
-        if (live) {
-            const last = if (rows.len > 0) &rows[rows.len - 1] else null;
-            if (last != null and b.same(entries[last.?.start].Status, "running")) {
-                last.?.live = true;
-                s.markdown.streaming_key = last.?.key;
-            } else s.show_now = !hasBlockingApproval(f);
-        }
+        if (live) s.show_now = !hasBlockingApproval(f);
         return s.segments.appendSlice(a, rows);
     }
     const turn_runtime = turnRuntimeFor(f, rows, run_id);
@@ -2221,20 +2535,39 @@ fn toolHeight(f: *b.Frame, g: Segment) f32 {
 fn statusProgress(f: *b.Frame, group: ?Segment) f32 {
     const c = f.c;
     const s = &f.s.timeline;
-    const raw = std.math.clamp((c.now - s.tail_at) / 0.24, 0, 1);
+    const bot_typing = f.s.bot_active and group == null;
+    const raw = std.math.clamp((c.now - s.tail_at) / @as(f64, if (bot_typing) 0.26 else 0.24), 0, 1);
     if (raw >= 1 or c.scheduler.reduce_motion or !motionAllowed(f) or (group != null and (s.step_choice.get(group.?.key) orelse false))) return 1;
-    return @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw));
+    return @floatCast(b.core.motion.Easing.sample(if (bot_typing) .easeOutCubic else .disclosureOpen, raw));
+}
+
+fn nowRowHeight(f: *const b.Frame) f32 {
+    return if (f.s.bot_active) bot_typing_height else activity_height;
 }
 
 fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
+    if (f.s.bot_active and group == null) {
+        const raw = std.math.clamp((c.now - s.tail_at) / 0.26, 0, 1);
+        if (raw >= 1 or c.paused() or c.instant_transition or c.scheduler.reduce_motion or !motionAllowed(f)) {
+            return botTypingBubble(f, r);
+        }
+        const height = bot_typing_height * @as(f32, @floatCast(b.core.motion.Easing.sample(.easeOutCubic, raw)));
+        const first = c.scene.items.items.len;
+        const first_clip = c.scene.clips.items.len;
+        _ = try botTypingBubble(f, r);
+        const pose = botTypingPopPose(raw);
+        c.scene.applyPoseAndOpacity(first, first_clip, 0, pose.dy * c.scale, pose.scale, pose.scale, (r.x + imessage_tail_inset - 4) * c.scale, (r.y + 33) * c.scale, pose.opacity);
+        c.animate();
+        return height;
+    }
     const u = statusProgress(f, group);
     if (u >= 1) {
         if (group) |g| _ = s.arrival_times.remove(g.key);
         return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
     }
-    const height = if (group) |g| toolHeight(f, g) else activity_height * u;
+    const height = if (group) |g| toolHeight(f, g) else nowRowHeight(f) * u;
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
     defer c.layer.clip = clip;
@@ -2251,6 +2584,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
 }
 
 fn nowLine(f: *b.Frame, r: b.R) !f32 {
+    if (f.s.bot_active) return botTypingBubble(f, r);
     const head = rect(r.x, r.y, r.w, activity_height);
     try liveStatus(f, head, true, null);
     return head.h;
@@ -5154,8 +5488,14 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     if (i >= total) return 14;
     const cur = s.segments.items[i];
     if (f.s.bot_active) {
-        if (i + 1 < total and b.same(entries[cur.start].Kind, entries[s.segments.items[i + 1].start].Kind)) return 5;
-        return 16;
+        const cur_speaker = botSpeaker(entries[cur.start]);
+        if (i + 1 < total) {
+            const next_start = s.segments.items[i + 1].start;
+            if (cur_speaker != .none and next_start < entries.len and botSpeaker(entries[next_start]) == cur_speaker and !botHasTimestampBreak(entries, next_start)) {
+                return 4;
+            }
+        }
+        return 14;
     }
     if (i + 1 < total) {
         const next = s.segments.items[i + 1];
@@ -5283,8 +5623,9 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         const key = segment.key;
         arrival_key = key;
         if (f.s.bot_active) {
-            if (segment.live or inputEntry(e)) arrival_key = null;
-            h = try botBubble(f, segment, r, true);
+            // Bot user & incoming bubbles own their iMessage launch/spring arrival poses inside botBubble.
+            if (!b.same(e.Status, "scheduled") and !b.same(e.Status, "triggered")) arrival_key = null;
+            h = try botBubble(f, segment, i, r, true);
         } else if (segment.kind == .turn) {
             if (segment.live) {
                 arrival_key = null;
@@ -6217,7 +6558,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
                 const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
                     activity_height + semanticGap(f, s, i, total)
                 else if (s.show_now and i >= recovery_end and i < now_end)
-                    activity_slot
+                    nowRowHeight(f) + 14
                 else
                     44;
                 s.list.updateItemHeight(idx, snapHeight(sc, est) + row_top);
@@ -6299,7 +6640,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
     if (g.kind == .turn) return snapHeight(c.scale, 32 + gap);
     if (g.start >= f.store.timeline.len) return null;
     const entry = f.store.timeline[g.start];
-    if (f.s.bot_active) return snapHeight(c.scale, try botBubble(f, g, rect(0, 0, width, 0), false) + gap);
+    if (f.s.bot_active) return snapHeight(c.scale, try botBubble(f, g, seg_idx, rect(0, 0, width, 0), false) + gap);
     if (inputEntry(entry)) {
         return snapHeight(c.scale, (try measureUserBubbleHeight(f, width, g.key, entry)) + gap);
     }
@@ -6642,7 +6983,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
         const now_i = recovery_end;
         const now_idx = now_i + hist_off;
         const row_top: f32 = if (now_idx == 0) top_pad else 0;
-        const now_h = activity_height * statusProgress(f, null);
+        const now_h = nowRowHeight(f) * statusProgress(f, null);
         const content_h = snapHeight(c.scale, now_h + 14);
         const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, async_end, recovery_end, now_end, queue_end);
         try s.row_heights.put(f.s.allocator, nk, content_h);
@@ -7217,4 +7558,56 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
         y += eh;
         painted += 1;
     }
+}
+
+test "Bot iMessage bubble geometry keeps short messages oblong and clusters tails on the last message only" {
+    const t = std.testing;
+    const font: f32 = 14;
+    const single_h = font * imessage_line_ratio + 2 * imessage_pady;
+    const min_w = imessageMinBubbleWidth(font);
+    try t.expect(single_h <= 34);
+    try t.expect(min_w >= 52);
+    try t.expect(min_w >= single_h * 1.5);
+
+    const solo: BotCluster = .{};
+    try t.expect(solo.hasTail());
+    const solo_r = solo.radii(true, min_w, single_h);
+    for (solo_r) |rad| try t.expect(rad < single_h * 0.48);
+
+    const first_out: BotCluster = .{ .prev_same = false, .next_same = true };
+    const mid_out: BotCluster = .{ .prev_same = true, .next_same = true };
+    const last_out: BotCluster = .{ .prev_same = true, .next_same = false };
+    try t.expect(!first_out.hasTail());
+    try t.expect(!mid_out.hasTail());
+    try t.expect(last_out.hasTail());
+    try t.expectEqual(imessage_stack_radius, first_out.radii(true, 160, single_h)[2]);
+    try t.expectEqual(imessage_stack_radius, mid_out.radii(true, 160, single_h)[1]);
+    try t.expectEqual(imessage_stack_radius, mid_out.radii(true, 160, single_h)[2]);
+    try t.expectEqual(imessage_stack_radius, last_out.radii(true, 160, single_h)[1]);
+    try t.expect(last_out.radii(true, 160, single_h)[2] > imessage_stack_radius);
+
+    // Incoming cluster tightens the left-side corners (TL=0, BL=3).
+    try t.expectEqual(imessage_stack_radius, first_out.radii(false, 160, single_h)[3]);
+    try t.expectEqual(imessage_stack_radius, last_out.radii(false, 160, single_h)[0]);
+
+    // Incoming Bot bubbles spring-pop smoothly from bottom-left and settle at 320ms.
+    const compact_start = botIncomingPose(0, single_h).?;
+    try t.expectApproxEqAbs(@as(f32, 0.76), compact_start.scale, 0.001);
+    try t.expectApproxEqAbs(@as(f32, 18.0), compact_start.dy, 0.001);
+    try t.expect(compact_start.opacity < 0.2);
+    const compact_mid = botIncomingPose(0.18, single_h).?;
+    try t.expect(compact_mid.scale > 0.98 and compact_mid.opacity == 1.0);
+    try t.expect(botIncomingPose(0.32, single_h) == null);
+
+    const tall_start = botIncomingPose(0, 240).?;
+    try t.expectApproxEqAbs(@as(f32, 0.89), tall_start.scale, 0.001);
+    try t.expect(botIncomingPose(0.32, 240) == null);
+
+    const typing_start = botTypingPopPose(0);
+    try t.expectApproxEqAbs(@as(f32, 0.62), typing_start.scale, 0.001);
+    try t.expectEqual(@as(f32, 0), typing_start.opacity);
+    const typing_end = botTypingPopPose(1);
+    try t.expectApproxEqAbs(@as(f32, 1.0), typing_end.scale, 0.001);
+    try t.expectApproxEqAbs(@as(f32, 0.0), typing_end.dy, 0.001);
+    try t.expectApproxEqAbs(@as(f32, 1.0), typing_end.opacity, 0.001);
 }

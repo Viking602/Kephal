@@ -50,9 +50,6 @@ pub const Job = struct {
     request: Str,
     approval: ?wire.BotApproval = null,
     decision: ?bool = null,
-    live: std.ArrayList(u8) = .empty,
-    last_emit: ?std.Io.Timestamp = null,
-    live_id: Str,
     cancel: std.atomic.Value(bool) = .init(false),
 
     pub fn checkLocked(j: *Job) !void {
@@ -65,21 +62,6 @@ pub const Job = struct {
         try verify(temp.allocator(), d, saved);
     }
 
-    fn onText(ctx: *anyopaque, text: Str) void {
-        const j: *Job = @ptrCast(@alignCast(ctx));
-        const now = std.Io.Clock.awake.now(io());
-        if (j.last_emit) |last| if (last.durationTo(now).toMilliseconds() < 125) return;
-        const d = j.daemon;
-        d.actor_mu.lockUncancelable(io());
-        defer d.actor_mu.unlock(io());
-        if (j.cancel.load(.acquire) or d.stopping.load(.acquire)) return;
-        j.live.clearRetainingCapacity();
-        j.live.appendSlice(d.allocator, text) catch return;
-        j.last_emit = now;
-        _ = d.store.emitEvent("BotProgress", "bot", "", j.message_id, 0, null) catch return;
-        d.event_cv.broadcast(io());
-    }
-
     // Every return path reacquires actor_mu before the worker publishes a result.
     pub fn generate(j: *Job, system: Str, prompt: Str, exchanges: []const llm.Exchange, tools: bool) !llm.Result {
         const d = j.daemon;
@@ -89,18 +71,18 @@ pub const Job = struct {
         try j.checkLocked();
         const snap = try Snapshot.capture(ar, d);
         d.actor_mu.unlock(io());
+        // Bot replies are delivered as complete iMessage-style messages (no token streaming to UI).
+        // Upstream SSE transport is preserved for provider compatibility and responsive cancellation.
         const response = snap.generate(ar, d, j.bot, .{
             .instructions = system,
             .prompt = prompt,
             .effort = j.bot.effort,
             .tools = tools,
             .exchanges = exchanges,
-            .observer = .{ .ctx = j, .on_text = onText },
+            .observer = null,
             .cancel = &j.cancel,
         });
         d.actor_mu.lockUncancelable(io());
-        j.live.clearRetainingCapacity();
-        j.last_emit = null;
         try j.checkLocked();
         return (try response).clone(j.arena.allocator());
     }
@@ -137,7 +119,6 @@ pub const Job = struct {
         _ = j.engine.jobs.remove(j.bot.id);
         j.engine.resumeQueued(d) catch |err| std.log.warn("Bot queue: {s}", .{@errorName(err)});
         if (j.engine.timer != null) j.engine.alarm.signal(io());
-        j.live.deinit(d.allocator);
         j.arena.deinit();
         d.allocator.destroy(j);
         _ = d.active_bot_jobs.fetchSub(1, .acq_rel);
@@ -202,8 +183,7 @@ pub const Engine = struct {
         state.busy = true;
         state.active_message = j.message_id;
         if (j.decision == null) state.approval = j.approval;
-        if (j.live.items.len == 0) return null;
-        return .{ .id = j.live_id, .turn_id = j.message_id, .role = "assistant", .status = "running", .content = j.live.items };
+        return null;
     }
 
     pub fn decide(self: *Engine, d: *Daemon, bot_id: Str, approval_id: Str, decision: Str) !void {
@@ -231,8 +211,7 @@ pub const Engine = struct {
         const bot = try store.load(ar, &d.store, bot_id);
         const job = try a.create(Job);
         errdefer a.destroy(job);
-        const live_id = try std.mem.concat(ar, u8, &.{ rows[0].id, "/live" });
-        job.* = .{ .engine = self, .daemon = d, .arena = arena, .bot = bot, .message_id = rows[0].id, .request = rows[0].content, .live_id = live_id };
+        job.* = .{ .engine = self, .daemon = d, .arena = arena, .bot = bot, .message_id = rows[0].id, .request = rows[0].content };
         try self.jobs.put(a, bot.id, job);
         errdefer _ = self.jobs.remove(bot.id);
         try store.exec(&d.store, "UPDATE bot_messages SET role='user' WHERE id=?", &.{job.message_id});

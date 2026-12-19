@@ -113,6 +113,8 @@ pub const Part = enum {
     kephal_orbit_orb,
     kephal_star_halo,
     kephal_star,
+    imessage_tail_out,
+    imessage_tail_in,
     pub fn svg(part: Part) []const u8 {
         return switch (part) {
             .sparkles_big_fill => fill(dSparkBig, ""),
@@ -185,6 +187,10 @@ pub const Part = enum {
             .kephal_orbit_orb => kephalOrbitOrbSvg,
             .kephal_star_halo => kephalStarHaloSvg,
             .kephal_star => fill(brand.kephalV6SmStarPath, kephalStarXform),
+            // Authentic Apple iMessage curved speech-bubble tails (24x24 viewBox mapped to 18x18 DIP).
+            // Straight vertical tangent along x=16 (outgoing) / x=8 (incoming) joins flush with R=16.5 DIP bubble corners.
+            .imessage_tail_out => fill("M16 2C16 11.4 17.9 18.8 23.2 22.7C23.8 23.1 23.5 23.9 22.7 23.9C16.8 23.9 11.4 22.6 6.5 20.1L5 18.5L10.5 2Z", ""),
+            .imessage_tail_in => fill("M8 2C8 11.4 6.1 18.8 0.8 22.7C0.2 23.1 0.5 23.9 1.3 23.9C7.2 23.9 12.6 22.6 17.5 20.1L19 18.5L13.5 2Z", ""),
         };
     }
 };
