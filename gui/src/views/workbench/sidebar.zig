@@ -1909,7 +1909,7 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
 
     const icons = [_]w.IconId{ .plus, .message_square, .layers, .terminal, .git_fork, .folder, .sparkles, .bot };
     const keys = [_]u64{ b.id("new.thread"), b.id("sidebar.toggle"), b.id("side.board"), b.id("rail.cli"), b.id("side.dag"), w.childId(b.id("side.utility"), 1), w.childId(b.id("side.utility"), 2), b.id("side.bot") };
-    const tips = [_][]const u8{ if (s.surface.usesSessions()) s.tr("New terminal", "新建终端") else s.tr("New session", "新建会话"), s.tr("Show sidebar", "展开侧栏"), s.tr("Task Board", "任务看板"), s.tr("Terminal", "终端"), s.tr("DAG Studio", "DAG 编排"), s.tr("Workspace", "工作区"), s.tr("Subagents", "子智能体"), s.tr("Bots", "Bot 助手") };
+    const tips = [_][]const u8{ if (s.surface.usesSessions()) s.tr("New terminal", "新建终端") else s.tr("New session", "新建会话"), s.tr("Show sidebar", "展开侧栏"), s.tr("Task Board", "任务看板"), s.tr("Terminal", "终端"), s.tr("DAG Studio", "DAG 编排"), s.tr("File explorer", "文件浏览器"), s.tr("Subagents", "子智能体"), s.tr("Bots", "Bot 助手") };
     const well_h = 9 + 33 * b.num(icons.len);
     try c.border(rect(well_x, top, 40, well_h), 11, c.palette.sidebar_control, c.palette.border_subtle, 1);
     for (icons, keys, tips, 0..) |icon, key, tip, i| {
@@ -1920,7 +1920,7 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
             2 => s.mode == .board,
             3 => s.mode == .chat and s.surface.usesSessions(),
             4 => s.mode == .dag,
-            5 => if (s.bot_active) s.bot_details_visible else s.workspace_open,
+            5 => s.file_explorer_open,
             6 => s.subagent_drawer.open,
             7 => s.bot_active,
             else => false,
@@ -1940,7 +1940,7 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
             2 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .board }),
             3 => try f.emit(.{ .set_surface = if (active) .desktop else .cli }),
             4 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .dag }),
-            5 => try f.emit(.toggle_workspace_pane),
+            5 => try f.emit(.toggle_file_explorer),
             7 => {
                 if (s.surface.usesSessions()) try f.emit(.{ .set_surface = .desktop });
                 if (s.bots.state.bots.len == 0) try f.emit(.{ .bot_panel = .create }) else {
@@ -2672,17 +2672,17 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const has_changes = f.s.changes.files > 0;
     const has_subagents = b.subagent_card.countForThread(f) > 0;
     const icons = [_]w.IconId{ .search, .folder, .sparkles };
-    const tips = [_][]const u8{ f.s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"), f.s.tr("Workspace (Ctrl+\\)", "工作区 (Ctrl+\\)"), f.s.tr("Subagents", "子智能体") };
+    const tips = [_][]const u8{ f.s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"), f.s.tr("File explorer", "文件浏览器"), f.s.tr("Subagents", "子智能体") };
     const util_start_x = area.right() - 10 - right_group_w;
     if (utility) for (icons, 0..) |icon, i| {
         const slot = rect(util_start_x + 34 * b.num(i), dock_y + 6, 32, 32);
         const id = w.childId(b.id("side.utility"), i);
-        const active = (i == 0 and f.s.palette_open) or (i == 1 and f.s.workspace_open) or (i == 2 and f.s.subagent_drawer.open);
+        const active = (i == 0 and f.s.palette_open) or (i == 1 and f.s.file_explorer_open) or (i == 2 and f.s.subagent_drawer.open);
         const dot = (i == 1 and has_changes) or (i == 2 and has_subagents);
         const v = try utilityIconButton(c, id, slot, icon, active, dot, tips[i]);
         if (v.clicked) switch (i) {
             0 => try f.emit(.open_command_palette),
-            1 => try f.emit(.toggle_workspace_pane),
+            1 => try f.emit(.toggle_file_explorer),
             else => {
                 const next = !f.s.subagent_drawer.open;
                 f.s.subagent_drawer.setOpen(next);

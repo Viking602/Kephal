@@ -90,6 +90,18 @@ fn isNonOAuthAccount(id: []const u8, account: b.p.AccountInfo) bool {
         eql(m, "none") or eql(m, "unknown");
 }
 
+fn hasQuotaData(q: Provider) bool {
+    if (std.mem.trim(u8, q.balance, " \t\r\n").len > 0) return true;
+    if (std.mem.trim(u8, q.balance_sub, " \t\r\n").len > 0) return true;
+    if (std.mem.trim(u8, q.@"error", " \t\r\n").len > 0) return true;
+    const info = q.quota orelse return false;
+    if (buckets(q).len > 0) return true;
+    if (info.unlimited) return true;
+    if (std.mem.trim(u8, info.credits, " \t\r\n").len > 0) return true;
+    if (std.mem.trim(u8, info.note, " \t\r\n").len > 0) return true;
+    return info.reset_credits > 0;
+}
+
 fn runtimeProvider(f: *b.Frame, id: []const u8) !?Provider {
     const rt = for (f.s.runtimes) |rt| {
         if (b.same(models.runtimeID(rt), id)) break rt;
@@ -106,6 +118,7 @@ fn runtimeProvider(f: *b.Frame, id: []const u8) !?Provider {
     row.provider_id = id;
     row.provider_name = b.fallback(row.provider_name, rt.Name);
     row.quota = mergeQuota(rt.Quota, row.quota);
+    if (!hasQuotaData(row)) return null;
     const plan = b.fallback(std.mem.trim(u8, row.plan, " \t\r\n"), std.mem.trim(u8, account.plan, " \t\r\n"));
     row.plan = try planName(f.c.temp(), plan);
     if (row.plan.len == 0 and (account.auth_method.len > 0 or account.logged_in or row.quota != null))
@@ -134,7 +147,10 @@ pub fn providers(f: *b.Frame) ![]const Provider {
     for (f.s.quotas) |q| {
         if (isBalance(q)) {
             if (std.mem.trim(u8, q.balance, " \t\r\n").len == 0 or q.@"error".len > 0) continue;
-        } else if (isBuiltin(q.provider_id)) continue;
+        } else {
+            if (isBuiltin(q.provider_id)) continue;
+            if (!hasQuotaData(q)) continue;
+        }
         var row = q;
         const index = for (configs, 0..) |cfg, i| {
             if (eql(cfg.id, q.provider_id)) break i;
@@ -1060,16 +1076,17 @@ test "quota snapshot merges runtime and provider data in display order and local
     };
     s.quotas = &.{
         .{ .provider_id = "balance", .kind = "balance", .balance = "$10" },
-        .{ .provider_id = "z-extra" },
-        .{ .provider_id = "another" },
-        .{ .provider_id = "dim" },
+        .{ .provider_id = "z-extra", .quota = .{ .credits = "$1" } },
+        .{ .provider_id = "another", .quota = .{ .credits = "$2" } },
+        .{ .provider_id = "dim", .quota = .{ .buckets = &.{weekly} } },
         .{ .provider_id = "agy", .quota = .{ .credits = "$5" } },
-        .{ .provider_id = "disabled" },
-        .{ .provider_id = "opencode" },
-        .{ .provider_id = "a-extra" },
+        .{ .provider_id = "disabled", .quota = .{ .credits = "$3" } },
+        .{ .provider_id = "opencode", .quota = .{ .buckets = &.{weekly} } },
+        .{ .provider_id = "a-extra", .quota = .{ .credits = "$4" } },
+        .{ .provider_id = "empty-custom" },
         .{ .provider_id = "bad", .kind = "balance", .balance = "$1", .@"error" = "offline" },
         .{ .provider_id = "empty", .kind = "balance", .balance = "  " },
-        .{ .provider_id = "claude" },
+        .{ .provider_id = "claude", .quota = .{ .buckets = &.{weekly} } },
         .{ .provider_id = "codex", .plan = "pro", .quota = .{ .credits = "46446" } },
     };
     var f = b.Frame{ .c = tester.ctx, .s = &s, .store = &store, .snap = .{} };
@@ -1077,6 +1094,7 @@ test "quota snapshot merges runtime and provider data in display order and local
     const ids = [_][]const u8{ "codex", "claude", "agy", "dim", "pi", "opencode", "another", "a-extra", "z-extra", "balance" };
     try t.expectEqual(ids.len, rows.len);
     for (ids, rows) |id, q| try t.expectEqualStrings(id, q.provider_id);
+    try t.expectEqualStrings("Pi", name(rows[4]));
     try t.expectEqualStrings("OpenCode Go", name(rows[5]));
     try t.expectEqualStrings("Google 账号", rows[2].plan);
     const codex = rows[0];
@@ -1109,16 +1127,17 @@ test "quota snapshot merges runtime and provider data in display order and local
     for ([_][]const u8{ "Claude and GPT models", "Claude + GPT Models", "Claude & GPT Models" }) |group|
         try t.expectEqualStrings("Claude and GPT models · 5h", try bucketLabel(&f, rows[2], .{ .group = group, .label = "5h" }));
 
-    // Non-OAuth logins (auth_token, api_key, custom endpoint) are hidden from quota snapshot.
+    // Runtimes with no quota data (empty buckets/credits/balance) are hidden from quota snapshot,
+    // while OAuth runtimes with actual quota windows stay visible.
     s.quotas = &.{};
     s.runtimes = &.{
-        .{ .ID = "agy", .Available = true, .Account = .{ .logged_in = true, .auth_method = "google" } },
+        .{ .ID = "agy", .Available = true, .Account = .{ .logged_in = true, .auth_method = "google" }, .Quota = .{ .buckets = &.{weekly} } },
         .{ .ID = "claude", .Available = true, .Account = .{ .logged_in = true, .auth_method = "auth_token", .endpoint = "http://127.0.0.1:3425" } },
         .{ .ID = "codex", .Available = true, .Account = .{ .logged_in = true, .auth_method = "api_key" } },
         .{ .ID = "dim", .Available = true, .Account = .{ .logged_in = true, .auth_method = "oauth", .endpoint = "https://relay.example.com" } },
+        .{ .ID = "pi", .Available = true, .Account = .{ .logged_in = true, .auth_method = "openai" } },
     };
-    const oauth_only = try providers(&f);
-    try t.expectEqual(@as(usize, 2), oauth_only.len);
-    try t.expectEqualStrings("agy", oauth_only[0].provider_id);
-    try t.expectEqualStrings("dim", oauth_only[1].provider_id);
+    const with_data = try providers(&f);
+    try t.expectEqual(@as(usize, 1), with_data.len);
+    try t.expectEqualStrings("agy", with_data[0].provider_id);
 }

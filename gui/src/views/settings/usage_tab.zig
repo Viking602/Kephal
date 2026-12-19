@@ -145,11 +145,11 @@ fn isNonOAuthAccount(runtime_id: m.Str, account: m.protocol.AccountInfo) bool {
     const endpoint = std.mem.trim(u8, account.endpoint, " \t\r\n");
     if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return true;
     for ([_]m.Str{
-        "auth_token",       "api_key",        "apikey",
-        "openai_api_key",   "anthropic_api_key", "gemini-api-key",
-        "gemini_api_key",   "custom_providers",  "custom_provider",
-        "codex_bridge",     "bearer",            "token",
-        "none",             "unknown",
+        "auth_token",     "api_key",           "apikey",
+        "openai_api_key", "anthropic_api_key", "gemini-api-key",
+        "gemini_api_key", "custom_providers",  "custom_provider",
+        "codex_bridge",   "bearer",            "token",
+        "none",           "unknown",
     }) |blocked| {
         if (std.ascii.eqlIgnoreCase(method, blocked)) return true;
     }
@@ -177,13 +177,9 @@ fn cockpitCards(allocator: std.mem.Allocator, data: *const m.SettingsData) ![]co
         } else try cards.append(allocator, .{ .builtin = false, .provider = provider });
     }
 
-    for (cards.items) |card| {
-        if (card.hasData()) break;
-    } else return cards.items;
-
     var visible: usize = 0;
     for (cards.items) |card| {
-        if (card.builtin and !card.hasData()) continue;
+        if (!card.hasData()) continue;
         cards.items[visible] = card;
         visible += 1;
     }
