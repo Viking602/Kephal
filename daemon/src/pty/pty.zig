@@ -1512,15 +1512,96 @@ fn searchWindowsPathAlloc(a: Allocator, exe_name: []const u8) ?[]u8 {
 }
 
 /// Resolve a bare executable name through PATH. Hosts such as NixOS keep shells
-/// outside /bin and /usr/bin, so the fixed candidate paths alone miss them.
+/// Search PATH plus augmented Homebrew / user-local / Nix / Guix profile directories.
+/// Needed on macOS (Homebrew) and NixOS/Guix where shells and CLI tools live outside /bin and /usr/bin.
 fn searchPathAlloc(a: Allocator, exe_name: []const u8) !?[]u8 {
     if (is_windows) return searchWindowsPathAlloc(a, exe_name);
-    const path_env = std.mem.span(std.c.getenv("PATH") orelse return null);
-    var dirs: std.ArrayList([]const u8) = .empty;
-    defer dirs.deinit(a);
-    var it = std.mem.tokenizeScalar(u8, path_env, ':');
-    while (it.next()) |dir| try dirs.append(a, dir);
-    return discover.resolveInDirsAlloc(a, exe_name, dirs.items, null);
+    const path_env = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "";
+    const dirs = try buildUnixPathEntriesAlloc(a, path_env, homeDir(), unixUserName());
+    defer {
+        for (dirs) |d| a.free(d);
+        a.free(dirs);
+    }
+    return discover.resolveInDirsAlloc(a, exe_name, dirs, null);
+}
+
+fn unixUserName() []const u8 {
+    if (is_windows) return "";
+    if (std.c.getenv("USER")) |u| {
+        const s = std.mem.span(u);
+        if (s.len > 0) return s;
+    }
+    if (std.c.getenv("LOGNAME")) |u| {
+        const s = std.mem.span(u);
+        if (s.len > 0) return s;
+    }
+    return "";
+}
+
+fn appendUniqueUnixDir(a: Allocator, list: *std.ArrayList([]u8), dir: []const u8) !void {
+    const trimmed = std.mem.trimEnd(u8, dir, "/");
+    const norm = if (trimmed.len == 0 and dir.len > 0) "/" else trimmed;
+    if (norm.len == 0) return;
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, norm)) return;
+    }
+    try list.append(a, try a.dupe(u8, norm));
+}
+
+fn buildUnixPathEntriesAlloc(a: Allocator, existing: []const u8, home: []const u8, user: []const u8) ![][]u8 {
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (list.items) |d| a.free(d);
+        list.deinit(a);
+    }
+    var it = std.mem.tokenizeScalar(u8, existing, ':');
+    while (it.next()) |dir| try appendUniqueUnixDir(a, &list, dir);
+
+    const extras_static = [_][]const u8{
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+    };
+    for (extras_static) |dir| try appendUniqueUnixDir(a, &list, dir);
+
+    const clean_home = std.mem.trimEnd(u8, home, "/");
+    if (clean_home.len > 0) {
+        const home_suffixes = [_][]const u8{
+            "/.local/bin",
+            "/.cargo/bin",
+            "/.bun/bin",
+            "/.npm-global/bin",
+        };
+        for (home_suffixes) |suf| {
+            const full = try std.fmt.allocPrint(a, "{s}{s}", .{ clean_home, suf });
+            defer a.free(full);
+            try appendUniqueUnixDir(a, &list, full);
+        }
+    }
+
+    // Nix & Guix system and per-user profile directories (Issue #52).
+    for ([_][]const u8{
+        "/run/current-system/sw/bin",
+        "/nix/var/nix/profiles/default/bin",
+    }) |dir| try appendUniqueUnixDir(a, &list, dir);
+    if (clean_home.len > 0) {
+        const nix_user = try std.fmt.allocPrint(a, "{s}/.nix-profile/bin", .{clean_home});
+        defer a.free(nix_user);
+        try appendUniqueUnixDir(a, &list, nix_user);
+    }
+    if (user.len > 0 and std.mem.indexOfScalar(u8, user, '/') == null and !std.mem.eql(u8, user, ".") and !std.mem.eql(u8, user, "..")) {
+        const per_user = try std.fmt.allocPrint(a, "/etc/profiles/per-user/{s}/bin", .{user});
+        defer a.free(per_user);
+        try appendUniqueUnixDir(a, &list, per_user);
+    }
+    try appendUniqueUnixDir(a, &list, "/run/current-system/profile/bin");
+    if (clean_home.len > 0) {
+        const guix_user = try std.fmt.allocPrint(a, "{s}/.guix-profile/bin", .{clean_home});
+        defer a.free(guix_user);
+        try appendUniqueUnixDir(a, &list, guix_user);
+    }
+
+    return list.toOwnedSlice(a);
 }
 
 fn defaultShellAlloc(a: Allocator) ![]u8 {
@@ -1575,26 +1656,16 @@ fn pathExists(path: []const u8) bool {
 fn buildAugmentedPathZ(a: Allocator) !?[:0]u8 {
     if (is_windows) return null;
     const existing = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin:/usr/sbin:/sbin";
-    const home = homeDir();
+    const dirs = try buildUnixPathEntriesAlloc(a, existing, homeDir(), unixUserName());
+    defer {
+        for (dirs) |d| a.free(d);
+        a.free(dirs);
+    }
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
-    try out.appendSlice(a, existing);
-
-    const extras_static = [_][]const u8{ "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin" };
-    for (extras_static) |dir| {
-        if (std.mem.indexOf(u8, out.items, dir) == null) {
-            try out.append(a, ':');
-            try out.appendSlice(a, dir);
-        }
-    }
-    const home_suffixes = [_][]const u8{ "/.local/bin", "/.cargo/bin", "/.bun/bin", "/.npm-global/bin" };
-    for (home_suffixes) |suf| {
-        const full = try std.fmt.allocPrint(a, "{s}{s}", .{ home, suf });
-        defer a.free(full);
-        if (std.mem.indexOf(u8, out.items, full) == null) {
-            try out.append(a, ':');
-            try out.appendSlice(a, full);
-        }
+    for (dirs, 0..) |dir, i| {
+        if (i > 0) try out.append(a, ':');
+        try out.appendSlice(a, dir);
     }
     return try a.dupeSentinel(u8, out.items, 0);
 }
@@ -3678,4 +3749,51 @@ test "buildWindowsCommandLineForBinAlloc uses native flags for Nushell, PowerShe
     defer a.free(bash_sibling);
     try std.testing.expect(std.mem.indexOf(u8, bash_sibling, dima_posix) != null);
     try std.testing.expect(std.mem.indexOf(u8, bash_sibling, ".cmd") == null);
+}
+
+test "buildUnixPathEntriesAlloc preserves PATH and Homebrew order and appends Nix/Guix profiles" {
+    const a = std.testing.allocator;
+    const dirs = try buildUnixPathEntriesAlloc(a, "/custom/bin:/usr/bin:/bin", "/home/alice", "alice");
+    defer {
+        for (dirs) |d| a.free(d);
+        a.free(dirs);
+    }
+    // Existing PATH entries stay first in order.
+    try std.testing.expectEqualStrings("/custom/bin", dirs[0]);
+    try std.testing.expectEqualStrings("/usr/bin", dirs[1]);
+    try std.testing.expectEqualStrings("/bin", dirs[2]);
+    // Homebrew dirs stay next in original order.
+    try std.testing.expectEqualStrings("/opt/homebrew/bin", dirs[3]);
+    try std.testing.expectEqualStrings("/opt/homebrew/sbin", dirs[4]);
+    try std.testing.expectEqualStrings("/usr/local/bin", dirs[5]);
+    // All Nix & Guix profile dirs are included.
+    const expected_nix_guix = [_][]const u8{
+        "/run/current-system/sw/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/home/alice/.nix-profile/bin",
+        "/etc/profiles/per-user/alice/bin",
+        "/run/current-system/profile/bin",
+        "/home/alice/.guix-profile/bin",
+    };
+    for (expected_nix_guix) |want| {
+        var found = false;
+        for (dirs) |d| if (std.mem.eql(u8, d, want)) {
+            found = true;
+            break;
+        };
+        try std.testing.expect(found);
+    }
+
+    // Empty USER skips /etc/profiles/per-user/... and existing entries are not duplicated.
+    const dedup = try buildUnixPathEntriesAlloc(a, "/run/current-system/sw/bin:/usr/bin", "/home/bob", "");
+    defer {
+        for (dedup) |d| a.free(d);
+        a.free(dedup);
+    }
+    var sw_count: usize = 0;
+    for (dedup) |d| {
+        if (std.mem.eql(u8, d, "/run/current-system/sw/bin")) sw_count += 1;
+        try std.testing.expect(!std.mem.startsWith(u8, d, "/etc/profiles/per-user/"));
+    }
+    try std.testing.expectEqual(@as(usize, 1), sw_count);
 }
