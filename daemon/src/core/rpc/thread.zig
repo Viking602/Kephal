@@ -15,11 +15,10 @@ pub const methods = [_]rpc.Method{
 /// Parent fields that the branch does not inherit. The runtime session fields go so that
 /// the branch never resumes or writes the session (or Codex rollout) of the parent.
 const dropped_fields = [_][]const u8{
-    "ProviderID",       "RuntimeSessions", "RuntimeSessionSeqs", "PendingHandoffFrom",
-    "HandoffSummary",   "ContextWindow",   "ContextWindowSeq",   "Draft",
-    "DraftDelegations", "InstanceID",      "Epoch",              "TaskID",
-    "Role",             "ArchivedAt",      "ArchiveMode",        "ArchiveBytes",
-    "NativeEvicted",
+    "ProviderID",     "RuntimeSessions", "RuntimeSessionSeqs", "RuntimeSessionTokens", "PendingHandoffFrom",
+    "HandoffSummary", "ContextWindow",   "ContextWindowSeq",   "Draft",                "DraftDelegations",
+    "InstanceID",     "Epoch",           "TaskID",             "Role",                 "ArchivedAt",
+    "ArchiveMode",    "ArchiveBytes",    "NativeEvicted",
 };
 
 /// Use Latest to copy the complete persisted timeline, including rows the GUI hasn't

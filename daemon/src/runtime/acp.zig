@@ -123,6 +123,15 @@ pub const AcpAdapter = struct {
                 if (getObj(upd, "usage")) |uobj| {
                     if (extractUsageEvent(uobj)) |uev| sink.emit(uev);
                 }
+                if (getObj(upd, "usageMetadata")) |mobj| {
+                    if (extractUsageEvent(mobj)) |uev| sink.emit(uev);
+                }
+                if (getObj(upd, "_meta")) |meta| {
+                    if (extractUsageEvent(meta)) |uev| sink.emit(uev);
+                    if (getObj(meta, "usage")) |mu| {
+                        if (extractUsageEvent(mu)) |uev| sink.emit(uev);
+                    }
+                }
             }
         } else if (std.mem.eql(u8, method, "session/request_permission")) {
             const tc = getObj(params, "toolCall");
@@ -639,12 +648,12 @@ fn getIntAny(m: std.json.ObjectMap, keys: []const []const u8) i64 {
 
 /// Extract a normalized `.usage` TurnEvent from an ACP `usage_update` or `session/prompt` `result.usage` object.
 pub fn extractUsageEvent(u: std.json.ObjectMap) ?core.TurnEvent {
-    const raw_in = getIntAny(u, &.{ "inputTokens", "input_tokens", "promptTokens", "prompt_tokens" });
-    const raw_out = getIntAny(u, &.{ "outputTokens", "output_tokens", "completionTokens", "completion_tokens" });
-    const thought = getIntAny(u, &.{ "thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens" });
-    const cache_read = getIntAny(u, &.{ "cachedReadTokens", "cacheReadTokens", "cache_read_tokens", "cachedInputTokens", "cached_input_tokens", "cache_read_input_tokens" });
+    const raw_in = getIntAny(u, &.{ "inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "promptTokenCount" });
+    const raw_out = getIntAny(u, &.{ "outputTokens", "output_tokens", "completionTokens", "completion_tokens", "candidatesTokenCount" });
+    const thought = getIntAny(u, &.{ "thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens", "thoughtsTokenCount" });
+    const cache_read = getIntAny(u, &.{ "cachedReadTokens", "cacheReadTokens", "cache_read_tokens", "cachedInputTokens", "cached_input_tokens", "cache_read_input_tokens", "cachedContentTokenCount" });
     const cache_write = getIntAny(u, &.{ "cachedWriteTokens", "cacheWriteTokens", "cache_write_tokens", "cache_creation_input_tokens" });
-    const raw_total = getIntAny(u, &.{ "totalTokens", "total_tokens" });
+    const raw_total = getIntAny(u, &.{ "totalTokens", "total_tokens", "totalTokenCount" });
     const ctx_tok = getIntAny(u, &.{ "used", "contextTokens", "context_tokens" });
     const ctx_win = getIntAny(u, &.{ "size", "contextWindow", "context_window", "maxContextTokens", "max_context_tokens" });
 
@@ -851,6 +860,43 @@ test "ACP tool rows keep a name from name or kind and carry rawInput as the entr
     // The title wins when present; a late rawInput still reaches the entry.
     try std.testing.expectEqualStrings("Read main.zig", seen[3].title);
     try std.testing.expectEqualStrings("{\"path\":\"main.zig\"}", seen[3].text);
+}
+
+test "ACP usage_update extracts Gemini usageMetadata and _meta cache counters" {
+    const a = std.testing.allocator;
+    var adapter = try AcpAdapter.init(a, "agy");
+    defer adapter.deinit();
+    const Rec = struct {
+        in_tok: i64 = 0,
+        out_tok: i64 = 0,
+        cr_tok: i64 = 0,
+        ctx_tok: i64 = 0,
+        cache_known: bool = false,
+    };
+    var rec: Rec = .{};
+    const sink: core.TurnSink = .{
+        .ctx = &rec,
+        .emit_fn = struct {
+            fn f(ctx: *anyopaque, ev: core.TurnEvent) void {
+                const r: *Rec = @ptrCast(@alignCast(ctx));
+                if (ev.kind != .usage) return;
+                if (ev.input_tokens > 0) r.in_tok = ev.input_tokens;
+                if (ev.output_tokens > 0) r.out_tok = ev.output_tokens;
+                if (ev.cache_read_tokens > 0) r.cr_tok = ev.cache_read_tokens;
+                if (ev.context_tokens > 0) r.ctx_tok = ev.context_tokens;
+                if (ev.cache_known) r.cache_known = true;
+            }
+        }.f,
+    };
+    try adapter.handleAcpLine(
+        "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":350000,\"size\":1048576,\"_meta\":{\"usage\":{\"promptTokenCount\":350000,\"cachedContentTokenCount\":340000,\"candidatesTokenCount\":1200,\"totalTokenCount\":351200}}}}}",
+        sink,
+    );
+    try std.testing.expectEqual(@as(i64, 350000), rec.ctx_tok);
+    try std.testing.expectEqual(@as(i64, 10000), rec.in_tok);
+    try std.testing.expectEqual(@as(i64, 340000), rec.cr_tok);
+    try std.testing.expectEqual(@as(i64, 1200), rec.out_tok);
+    try std.testing.expect(rec.cache_known);
 }
 
 /// The ACP `mcpServers` array for session/new: the three Kephal MCP bridges as stdio servers.

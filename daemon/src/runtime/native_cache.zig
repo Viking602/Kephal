@@ -182,7 +182,7 @@ fn markEvicted(a: Allocator, st: *Store, thread_id: []const u8, rt: []const u8, 
     const ar = parsed.arena.allocator();
     const obj = &parsed.value.object;
     if (std.ascii.eqlIgnoreCase(str(obj.*, "Runtime"), rt)) try obj.put(ar, "ProviderID", .{ .string = "" });
-    inline for (.{ "RuntimeSessions", "RuntimeSessionSeqs" }) |field| {
+    inline for (.{ "RuntimeSessions", "RuntimeSessionSeqs", "RuntimeSessionTokens" }) |field| {
         if (obj.getPtr(field)) |v| if (v.* == .object) {
             var keys: std.ArrayList([]const u8) = .empty;
             for (v.object.keys()) |k| if (std.ascii.eqlIgnoreCase(k, rt)) try keys.append(ar, k);

@@ -1309,3 +1309,63 @@ test "seam: thread.delete of a subagent parent keeps the child; a deleted child 
     try std.testing.expect(w.has("\"Done\":true"));
     try std.testing.expect(w.has("\"TimedOut\":false"));
 }
+
+// -- tool.thread_history_search / tool.thread_history_read -------------------
+
+test "bridge thread_history_search and thread_history_read retrieve omitted history with pagination" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, test_tmp.path("b1-thread-history"));
+    defer env.destroy();
+    const tid = try env.createThread(env.project_id, "HistThread");
+    defer a.free(tid);
+
+    {
+        env.d.actor_mu.lockUncancelable(io());
+        defer env.d.actor_mu.unlock(io());
+        try env.d.store.upsertTimelineEntry("h1", tid, "r1", 1, "{\"ID\":\"h1\",\"RunID\":\"r1\",\"Runtime\":\"codex\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"Design rate limiter in token_bucket.zig with burst 64\"}");
+        try env.d.store.upsertTimelineEntry("h2", tid, "r1", 2, "{\"ID\":\"h2\",\"RunID\":\"r1\",\"Runtime\":\"codex\",\"Seq\":2,\"Kind\":\"thinking\",\"Text\":\"secret thinking token_bucket.zig should not appear\"}");
+        try env.d.store.upsertTimelineEntry("h3", tid, "r1", 3, "{\"ID\":\"h3\",\"RunID\":\"r1\",\"Runtime\":\"codex\",\"Seq\":3,\"Kind\":\"tool\",\"Title\":\"bash zig build test\",\"Status\":\"failed\",\"OutputTail\":\"FAIL token_bucket_test: expected 64 got 32\"}");
+        try env.d.store.upsertTimelineEntry("h4", tid, "r1", 4, "{\"ID\":\"h4\",\"RunID\":\"r1\",\"Runtime\":\"codex\",\"Seq\":4,\"Kind\":\"assistant\",\"Text\":\"Patched burst ceiling to 64 and verified tests pass.\"}");
+    }
+
+    var b = env.bridge(.workspace, tid);
+    defer b.deinit();
+
+    // 1. Search by keyword finds seq 1 and seq 3, excludes thinking (seq 2).
+    const sr = try callTool(&b, "thread_history_search", "{\"query\":\"token_bucket\"}");
+    defer sr.deinit(a);
+    try std.testing.expect(!sr.is_error);
+    try std.testing.expect(sr.has("\"seq\":1"));
+    try std.testing.expect(sr.has("\"seq\":3"));
+    try std.testing.expect(!sr.has("secret thinking"));
+
+    // 2. Read specific seqs [3, 4] returns full tool OutputTail and assistant reply.
+    const rd = try callTool(&b, "thread_history_read", "{\"seqs\":[3,4]}");
+    defer rd.deinit(a);
+    try std.testing.expect(!rd.is_error);
+    try std.testing.expect(rd.has("expected 64 got 32"));
+    try std.testing.expect(rd.has("Patched burst ceiling to 64"));
+
+    // 3. Paging with small max_chars_per_item returns next_offset for continuation.
+    const long_text = try a.alloc(u8, 600);
+    defer a.free(long_text);
+    @memset(long_text, 'A');
+    @memcpy(long_text[588..600], "TAIL_END_999");
+    const h5 = try std.fmt.allocPrint(a, "{{\"ID\":\"h5\",\"RunID\":\"r2\",\"Runtime\":\"pi\",\"Seq\":5,\"Kind\":\"assistant\",\"Text\":\"{s}\"}}", .{long_text});
+    defer a.free(h5);
+    {
+        env.d.actor_mu.lockUncancelable(io());
+        defer env.d.actor_mu.unlock(io());
+        try env.d.store.upsertTimelineEntry("h5", tid, "r2", 5, h5);
+    }
+    const p1 = try callTool(&b, "thread_history_read", "{\"seqs\":[5],\"max_chars_per_item\":256,\"offset\":0}");
+    defer p1.deinit(a);
+    try std.testing.expect(!p1.is_error);
+    try std.testing.expect(p1.has("\"next_offset\":256"));
+    try std.testing.expect(!p1.has("TAIL_END_999"));
+
+    const p2 = try callTool(&b, "thread_history_read", "{\"seqs\":[5],\"max_chars_per_item\":400,\"offset\":256}");
+    defer p2.deinit(a);
+    try std.testing.expect(!p2.is_error);
+    try std.testing.expect(p2.has("TAIL_END_999"));
+}

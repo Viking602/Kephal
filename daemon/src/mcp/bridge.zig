@@ -28,6 +28,7 @@ const workspace_instructions =
     \\- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] or bulleted option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
     \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel for cross-agent delegation.
     \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
+    \\- Use thread_history_search and thread_history_read only when a session handoff omitted an earlier detail you specifically need (never dump full history).
     \\- When desktop GUI inspection/control or embedded web browsing is needed, use the sibling `kephal_computer` or `kephal_browser` MCP servers proactively rather than asking the user to click manually or synthesizing desktop keystrokes from the shell.
 ;
 
@@ -105,6 +106,20 @@ const workspace_tools = [_]ToolSpec{
     .{ .name = "subagent_followup", .ipc_method = "tool.subagent_followup", .description = "Send a follow-up prompt to a delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"id\",\"prompt\"]}" },
     .{ .name = "subagent_cancel", .ipc_method = "tool.subagent_cancel", .description = "Cancel a running delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}" },
     .{ .name = "thread_list", .ipc_method = "tool.thread_list", .description = "List this session, sibling sessions in the same project, and claimed files.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
+    .{
+        .name = "thread_history_search",
+        .ipc_method = "tool.thread_history_search",
+        .description = "Search omitted earlier messages or tool outputs in the current thread by keyword (returns matching seq numbers and short snippets).",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Keywords or identifier to search in this thread's history\"},\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"input\",\"assistant\",\"tool\",\"steer\",\"plan\",\"changes\",\"task\"]}},\"limit\":{\"type\":\"integer\",\"description\":\"Max matches to return (default 8, max 20)\"}},\"required\":[\"query\"]}",
+        .read_only = true,
+    },
+    .{
+        .name = "thread_history_read",
+        .ipc_method = "tool.thread_history_read",
+        .description = "Read specific historical entries from the current thread by seq list or seq range with per-item truncation and offset paging.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"seqs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"description\":\"Specific timeline seq numbers to read\"},\"seq_start\":{\"type\":\"integer\",\"description\":\"Inclusive start seq (used when seqs is omitted)\"},\"seq_end\":{\"type\":\"integer\",\"description\":\"Inclusive end seq (used when seqs is omitted)\"},\"max_chars_per_item\":{\"type\":\"integer\",\"description\":\"Max bytes per entry (default 3000, max 8000)\"},\"offset\":{\"type\":\"integer\",\"description\":\"Byte offset within each entry for paging long outputs (default 0)\"}}}",
+        .read_only = true,
+    },
     .{ .name = "session_claim_files", .ipc_method = "tool.session_claim_files", .description = "Reserve project-relative file or directory paths before editing in a shared project.", .input_schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"note\":{\"type\":\"string\"}},\"required\":[\"paths\"]}" },
     .{ .name = "session_release_files", .ipc_method = "tool.session_release_files", .description = "Release previously claimed file or directory paths.", .input_schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}" },
     .{ .name = "message_send", .ipc_method = "tool.message_send", .description = "Send a direct message to a sibling session or task handoff participant.", .input_schema = "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}" },
