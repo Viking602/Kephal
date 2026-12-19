@@ -17,6 +17,24 @@ pub const OAuthProviderStatus = struct {
     email: []u8 = &.{},
     expires_at: i64 = 0,
     auth_type: []u8 = &.{},
+    needs_relogin: bool = false,
+    status: []u8 = &.{},
+    status_message: []u8 = &.{},
+
+    pub fn isExpired(self: *const OAuthProviderStatus) bool {
+        if (self.needs_relogin) return true;
+        if (std.ascii.eqlIgnoreCase(self.auth_type, "needs_auth")) return true;
+        if (std.ascii.eqlIgnoreCase(self.status, "expired") or
+            std.ascii.eqlIgnoreCase(self.status, "needs_auth") or
+            std.ascii.eqlIgnoreCase(self.status, "verification_required") or
+            std.ascii.eqlIgnoreCase(self.status, "invalid"))
+            return true;
+        return false;
+    }
+
+    pub fn isUsable(self: *const OAuthProviderStatus) bool {
+        return self.connected and !self.isExpired();
+    }
 
     pub fn deinit(self: *OAuthProviderStatus, a: Allocator) void {
         if (self.credential_id.len > 0) a.free(self.credential_id);
@@ -24,6 +42,8 @@ pub const OAuthProviderStatus = struct {
         if (self.name.len > 0) a.free(self.name);
         if (self.email.len > 0) a.free(self.email);
         if (self.auth_type.len > 0) a.free(self.auth_type);
+        if (self.status.len > 0) a.free(self.status);
+        if (self.status_message.len > 0) a.free(self.status_message);
         self.* = .{};
     }
 };
@@ -35,7 +55,34 @@ pub const AccountInfo = struct {
     plan: []u8 = &.{},
     workspace: []u8 = &.{},
     endpoint: []u8 = &.{},
+    status: []u8 = &.{},
+    needs_relogin: bool = false,
+    status_message: []u8 = &.{},
+    expires_at: i64 = 0,
+    checked_at: i64 = 0,
     oauth_providers: []OAuthProviderStatus = &.{},
+
+    pub fn isExpired(self: *const AccountInfo) bool {
+        if (self.needs_relogin) return true;
+        if (std.ascii.eqlIgnoreCase(self.status, "expired") or
+            std.ascii.eqlIgnoreCase(self.status, "verification_required") or
+            std.ascii.eqlIgnoreCase(self.status, "needs_auth") or
+            std.ascii.eqlIgnoreCase(self.status, "invalid"))
+            return true;
+        return false;
+    }
+
+    pub fn isUsable(self: *const AccountInfo) bool {
+        return self.logged_in and !self.isExpired();
+    }
+
+    pub fn markExpired(self: *AccountInfo, a: Allocator, status_code: []const u8, msg: []const u8) !void {
+        self.logged_in = false;
+        self.needs_relogin = true;
+        try replaceOwned(a, &self.status, if (status_code.len > 0) status_code else "expired");
+        if (msg.len > 0) try replaceOwned(a, &self.status_message, msg);
+        if (self.checked_at == 0) self.checked_at = nowUnixSeconds();
+    }
 
     pub fn deinit(self: *AccountInfo, a: Allocator) void {
         if (self.auth_method.len > 0) a.free(self.auth_method);
@@ -43,6 +90,8 @@ pub const AccountInfo = struct {
         if (self.plan.len > 0) a.free(self.plan);
         if (self.workspace.len > 0) a.free(self.workspace);
         if (self.endpoint.len > 0) a.free(self.endpoint);
+        if (self.status.len > 0) a.free(self.status);
+        if (self.status_message.len > 0) a.free(self.status_message);
         for (self.oauth_providers) |*op| op.deinit(a);
         if (self.oauth_providers.len > 0) a.free(self.oauth_providers);
         self.* = .{};
@@ -59,6 +108,11 @@ pub const AccountInfo = struct {
         if (self.plan.len > 0) try rb.fieldString(a, &f, "plan", self.plan);
         if (self.workspace.len > 0) try rb.fieldString(a, &f, "workspace", self.workspace);
         if (self.endpoint.len > 0) try rb.fieldString(a, &f, "endpoint", self.endpoint);
+        if (self.status.len > 0) try rb.fieldString(a, &f, "status", self.status);
+        if (self.needs_relogin) try rb.fieldBool(a, &f, "needs_relogin", true);
+        if (self.status_message.len > 0) try rb.fieldString(a, &f, "status_message", self.status_message);
+        if (self.expires_at > 0) try rb.fieldInt(a, &f, "expires_at", self.expires_at);
+        if (self.checked_at > 0) try rb.fieldInt(a, &f, "checked_at", self.checked_at);
         if (self.oauth_providers.len > 0) {
             try rb.fieldKey(a, &f, "oauth_providers");
             try rb.beginArray(a);
@@ -74,6 +128,9 @@ pub const AccountInfo = struct {
                 if (op.email.len > 0) try rb.fieldString(a, &of, "email", op.email);
                 if (op.expires_at > 0) try rb.fieldInt(a, &of, "expires_at", op.expires_at);
                 if (op.auth_type.len > 0) try rb.fieldString(a, &of, "auth_type", op.auth_type);
+                if (op.needs_relogin) try rb.fieldBool(a, &of, "needs_relogin", true);
+                if (op.status.len > 0) try rb.fieldString(a, &of, "status", op.status);
+                if (op.status_message.len > 0) try rb.fieldString(a, &of, "status_message", op.status_message);
                 try rb.endObject(a);
             }
             try rb.endArray(a);
@@ -215,6 +272,137 @@ pub const CliRunResult = struct {
 };
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
+
+fn nowUnixSeconds() i64 {
+    return std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+}
+
+fn normalizeUnixSeconds(raw: i64) i64 {
+    return if (raw >= 1_000_000_000_000) @divTrunc(raw, 1000) else raw;
+}
+
+pub fn looksLikeVerificationRequired(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for ([_][]const u8{
+        "verification required",
+        "verify your account",
+        "account verification",
+        "validation_required",
+    }) |needle| {
+        if (containsIgnoreCase(text, needle)) return true;
+    }
+    return false;
+}
+
+pub fn looksLikeExpiredSession(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for ([_][]const u8{
+        "invalid_grant",
+        "refresh_token_reused",
+        "invalid refresh token",
+        "refresh token expired",
+        "refresh token revoked",
+        "failed to refresh token",
+        "unable to refresh",
+        "could not refresh",
+        "token expired",
+        "token has expired",
+        "oauth token has expired",
+        "access token expired",
+        "session expired",
+        "session has expired",
+        "credentials expired",
+        "credentials have expired",
+        "token revoked",
+        "has been revoked",
+        "account_deactivated",
+        "account deactivated",
+        "account suspended",
+        "re-authenticate",
+        "reauthenticate",
+        "sign in again",
+        "log in again",
+        "expired_token",
+        "invalid_token",
+        "auth_expired",
+        "401 unauthorized",
+        "http 401",
+        "status 401",
+        "error 401",
+        "authentication_error",
+        "authentication failed",
+        "invalid api key",
+        "invalid_api_key",
+    }) |needle| {
+        if (containsIgnoreCase(text, needle)) return true;
+    }
+    return false;
+}
+
+pub fn looksLikeAuthFailure(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (looksLikeVerificationRequired(text) or looksLikeExpiredSession(text)) return true;
+    for ([_][]const u8{
+        "unauthenticated",
+        "not authenticated",
+        "authentication required",
+        "unauthorized",
+        "not logged in",
+        "not signed in",
+        "login required",
+        "please log in",
+        "please login",
+        "no valid credentials",
+        "needs_auth",
+        "invalid credentials",
+    }) |needle| {
+        if (containsIgnoreCase(text, needle)) return true;
+    }
+    return false;
+}
+
+fn parseJwtExp(a: Allocator, token: []const u8) i64 {
+    const trimmed = std.mem.trim(u8, token, " \t\r\n");
+    var parts = std.mem.splitScalar(u8, trimmed, '.');
+    _ = parts.next() orelse return 0;
+    const payload_b64 = parts.next() orelse return 0;
+    if (payload_b64.len == 0) return 0;
+    const decoded_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(payload_b64) catch return 0;
+    const payload = a.alloc(u8, decoded_len) catch return 0;
+    defer a.free(payload);
+    std.base64.url_safe_no_pad.Decoder.decode(payload, payload_b64) catch return 0;
+    const ExpClaim = struct { exp: ?i64 = null };
+    const parsed = std.json.parseFromSlice(ExpClaim, a, payload, .{ .ignore_unknown_fields = true }) catch return 0;
+    defer parsed.deinit();
+    return normalizeUnixSeconds(parsed.value.exp orelse 0);
+}
+
+fn extractJsonRpcErrorAlloc(a: Allocator, root: std.json.ObjectMap) ?[]u8 {
+    const ev = root.get("error") orelse return null;
+    switch (ev) {
+        .string => |s| {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            return if (t.len > 0) a.dupe(u8, t) catch null else null;
+        },
+        .object => |eo| {
+            const msg = if (eo.get("message")) |mv| (if (mv == .string) std.mem.trim(u8, mv.string, " \t\r\n") else "") else "";
+            const code = if (eo.get("code")) |cv| (jsonInt(cv) orelse 0) else 0;
+            const data_s = if (eo.get("data")) |dv| switch (dv) {
+                .string => |s| std.mem.trim(u8, s, " \t\r\n"),
+                .object => |dob| if (dob.get("message")) |dm| (if (dm == .string) std.mem.trim(u8, dm.string, " \t\r\n") else "") else "",
+                else => "",
+            } else "";
+            if (msg.len > 0 and data_s.len > 0 and !containsIgnoreCase(msg, data_s)) {
+                return std.fmt.allocPrint(a, "{s}: {s}", .{ msg, data_s }) catch null;
+            }
+            if (msg.len > 0) return a.dupe(u8, msg) catch null;
+            if (data_s.len > 0) return a.dupe(u8, data_s) catch null;
+            if (code == 401 or code == -32001) return a.dupe(u8, "HTTP 401 Unauthorized") catch null;
+            return null;
+        },
+        else => return null,
+    }
+}
 
 fn getEnvTrimmed(env: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
     const v = env.get(key) orelse return null;
@@ -383,6 +571,7 @@ const OpenAIJwtClaims = struct {
     email: []u8 = &.{},
     plan: []u8 = &.{},
     workspace: []u8 = &.{},
+    exp: i64 = 0,
 
     fn deinit(self: *OpenAIJwtClaims, a: Allocator) void {
         if (self.email.len > 0) a.free(self.email);
@@ -419,6 +608,7 @@ pub fn parseOpenAIJwtClaimsAlloc(a: Allocator, token: []const u8) !OpenAIJwtClai
     };
     const Claims = struct {
         email: ?[]const u8 = null,
+        exp: ?i64 = null,
         @"https://api.openai.com/auth": ?AuthClaim = null,
         @"https://api.openai.com/profile": ?ProfileClaim = null,
     };
@@ -426,6 +616,7 @@ pub fn parseOpenAIJwtClaimsAlloc(a: Allocator, token: []const u8) !OpenAIJwtClai
     const parsed = std.json.parseFromSlice(Claims, a, payload, .{ .ignore_unknown_fields = true }) catch return out;
     defer parsed.deinit();
 
+    out.exp = normalizeUnixSeconds(parsed.value.exp orelse 0);
     const raw_email = blk: {
         const e1 = std.mem.trim(u8, optStr(parsed.value.email), " \t\r\n");
         if (e1.len > 0) break :blk e1;
@@ -466,6 +657,7 @@ pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
     const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
 
+    const now_s = nowUnixSeconds();
     if (parsed.value.tokens) |tok| {
         const id_tok = optStr(tok.id_token);
         const acc_tok = optStr(tok.access_token);
@@ -479,7 +671,12 @@ pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
             var acc_claims = try parseOpenAIJwtClaimsAlloc(a, acc_tok);
             defer acc_claims.deinit(a);
 
-            var acc: AccountInfo = .{ .logged_in = true };
+            const exp_s = if (acc_claims.exp > 0) acc_claims.exp else id_claims.exp;
+            var acc: AccountInfo = .{
+                .logged_in = true,
+                .expires_at = exp_s,
+                .checked_at = now_s,
+            };
             errdefer acc.deinit(a);
             const raw_mode = std.mem.trim(u8, optStr(parsed.value.auth_mode), " \t\r\n");
             if (raw_mode.len > 0) {
@@ -495,6 +692,11 @@ pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
             try setIfEmpty(a, &acc.plan, acc_claims.plan);
             try setIfEmpty(a, &acc.workspace, id_claims.workspace);
             try setIfEmpty(a, &acc.workspace, acc_claims.workspace);
+            if (!has_ref and exp_s > 0 and exp_s <= now_s + 30) {
+                try acc.markExpired(a, "expired", "Codex OAuth token has expired. Sign in again.");
+            } else {
+                try replaceOwned(a, &acc.status, "valid");
+            }
             return acc;
         }
     }
@@ -502,6 +704,8 @@ pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
         return .{
             .logged_in = true,
             .auth_method = try a.dupe(u8, "api_key"),
+            .status = try a.dupe(u8, "valid"),
+            .checked_at = now_s,
         };
     }
     return null;
@@ -708,11 +912,52 @@ pub fn parseCodexRateLimitsResultAlloc(a: Allocator, result_obj: std.json.Object
     };
 }
 
-fn probeCodexRateLimitsAlloc(
+const CodexAppServerProbe = struct {
+    quota: ?QuotaInfo = null,
+    auth_failed: bool = false,
+    auth_error: []u8 = &.{},
+
+    fn deinit(self: *CodexAppServerProbe, a: Allocator) void {
+        if (self.quota) |*q| q.deinit(a);
+        if (self.auth_error.len > 0) a.free(self.auth_error);
+        self.* = .{};
+    }
+};
+
+pub fn inspectCodexAppServerResponseAlloc(a: Allocator, id_num: i64, root: std.json.ObjectMap, out: *CodexAppServerProbe) void {
+    if (extractJsonRpcErrorAlloc(a, root)) |err_msg| {
+        defer a.free(err_msg);
+        if (looksLikeAuthFailure(err_msg)) {
+            out.auth_failed = true;
+            if (out.auth_error.len == 0) out.auth_error = a.dupe(u8, err_msg) catch &.{};
+        }
+        return;
+    }
+    const rv = root.get("result") orelse return;
+    if (rv != .object) return;
+    if (id_num == 2) {
+        if (out.quota == null) {
+            out.quota = parseCodexRateLimitsResultAlloc(a, rv.object) catch null;
+        }
+    } else if (id_num == 3) {
+        // `account/read`: `{ "account": null, "requiresOpenaiAuth": true }` means Codex rejects the stored session.
+        const req_auth = if (rv.object.get("requiresOpenaiAuth")) |v| (v == .bool and v.bool) else false;
+        const has_acc = if (rv.object.get("account")) |v| (v != .null) else true;
+        if (req_auth and !has_acc) {
+            out.auth_failed = true;
+            if (out.auth_error.len == 0) {
+                out.auth_error = a.dupe(u8, "Codex session expired or not authenticated. Sign in again.") catch &.{};
+            }
+        }
+    }
+}
+
+fn probeCodexAppServerAlloc(
     a: Allocator,
     cli_path: []const u8,
     env: *const std.process.Environ.Map,
-) ?QuotaInfo {
+) CodexAppServerProbe {
+    var out: CodexAppServerProbe = .{};
     const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var arena = std.heap.ArenaAllocator.init(a);
@@ -724,16 +969,16 @@ fn probeCodexRateLimitsAlloc(
     const ext = std.fs.path.extension(cli_path);
     var argv_list: std.ArrayList([]const u8) = .empty;
     if (is_windows and (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))) {
-        batch_env = env.clone(a) catch return null;
-        const quoted = std.fmt.allocPrint(temp, "\"{s}\"", .{cli_path}) catch return null;
-        batch_env.?.put("KEPHAL_PROBE_CLI", quoted) catch return null;
-        const system = std.unicode.wtf16LeToWtf8Alloc(temp, std.os.windows.getSystemDirectoryWtf16Le()) catch return null;
-        const cmd = std.fs.path.join(temp, &.{ system, "cmd.exe" }) catch return null;
-        argv_list.appendSlice(temp, &.{ cmd, "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%" }) catch return null;
+        batch_env = env.clone(a) catch return out;
+        const quoted = std.fmt.allocPrint(temp, "\"{s}\"", .{cli_path}) catch return out;
+        batch_env.?.put("KEPHAL_PROBE_CLI", quoted) catch return out;
+        const system = std.unicode.wtf16LeToWtf8Alloc(temp, std.os.windows.getSystemDirectoryWtf16Le()) catch return out;
+        const cmd = std.fs.path.join(temp, &.{ system, "cmd.exe" }) catch return out;
+        argv_list.appendSlice(temp, &.{ cmd, "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%" }) catch return out;
     } else {
-        argv_list.append(temp, cli_path) catch return null;
+        argv_list.append(temp, cli_path) catch return out;
     }
-    argv_list.appendSlice(temp, &.{ "app-server", "--listen", "stdio://" }) catch return null;
+    argv_list.appendSlice(temp, &.{ "app-server", "--listen", "stdio://" }) catch return out;
 
     var child = std.process.spawn(io, .{
         .argv = argv_list.items,
@@ -742,7 +987,7 @@ fn probeCodexRateLimitsAlloc(
         .stdout = .pipe,
         .stderr = .ignore,
         .create_no_window = true,
-    }) catch return null;
+    }) catch return out;
 
     const WatchCtx = struct {
         done: std.atomic.Value(bool) = .init(false),
@@ -765,15 +1010,17 @@ fn probeCodexRateLimitsAlloc(
     }
 
     const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
-    const req2 = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
+    const req2 = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n";
 
-    var stdin_file = child.stdin orelse return null;
-    var stdout_file = child.stdout orelse return null;
-    stdin_file.writeStreamingAll(io, req1) catch return null;
+    var stdin_file = child.stdin orelse return out;
+    var stdout_file = child.stdout orelse return out;
+    stdin_file.writeStreamingAll(io, req1) catch return out;
 
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(a);
     var sent_req2 = false;
+    var got_id2 = false;
+    var got_id3 = false;
     var read_chunk: [4096]u8 = undefined;
 
     while (true) {
@@ -784,8 +1031,6 @@ fn probeCodexRateLimitsAlloc(
 
         while (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
             const line = std.mem.trim(u8, line_buf.items[0..nl], " \t\r");
-            var found_quota: ?QuotaInfo = null;
-            var got_id2 = false;
             if (line.len > 0 and line[0] == '{') {
                 if (std.json.parseFromSlice(std.json.Value, a, line, .{})) |parsed| {
                     defer parsed.deinit();
@@ -795,11 +1040,10 @@ fn probeCodexRateLimitsAlloc(
                             if (id_num == 1 and !sent_req2) {
                                 sent_req2 = true;
                                 stdin_file.writeStreamingAll(io, req2) catch {};
-                            } else if (id_num == 2) {
-                                got_id2 = true;
-                                if (parsed.value.object.get("result")) |rv| if (rv == .object) {
-                                    found_quota = parseCodexRateLimitsResultAlloc(a, rv.object) catch null;
-                                };
+                            } else if (id_num == 2 or id_num == 3) {
+                                inspectCodexAppServerResponseAlloc(a, id_num, parsed.value.object, &out);
+                                if (id_num == 2) got_id2 = true;
+                                if (id_num == 3) got_id3 = true;
                             }
                         }
                     }
@@ -808,10 +1052,10 @@ fn probeCodexRateLimitsAlloc(
             const rest = line_buf.items.len - (nl + 1);
             if (rest > 0) std.mem.copyForwards(u8, line_buf.items[0..rest], line_buf.items[nl + 1 ..]);
             line_buf.items.len = rest;
-            if (got_id2) return found_quota;
+            if (got_id2 and got_id3) return out;
         }
     }
-    return null;
+    return out;
 }
 
 fn probeCodexStatusAlloc(
@@ -820,6 +1064,7 @@ fn probeCodexStatusAlloc(
     env: *const std.process.Environ.Map,
     allow_cli: bool,
 ) !StatusProbeResult {
+    const now_s = nowUnixSeconds();
     var acc_opt = try readCodexLocalAccountAlloc(a, env);
     errdefer if (acc_opt) |*acc| acc.deinit(a);
     // Fallback for OS-keyring-only Codex login stores (`codex login status`).
@@ -839,16 +1084,59 @@ fn probeCodexStatusAlloc(
                 acc_opt = .{
                     .logged_in = true,
                     .auth_method = try a.dupe(u8, method),
+                    .status = try a.dupe(u8, "valid"),
+                    .checked_at = now_s,
                 };
+            } else if (looksLikeExpiredSession(combined)) {
+                var expired_acc: AccountInfo = .{
+                    .logged_in = false,
+                    .auth_method = try a.dupe(u8, "chatgpt"),
+                    .checked_at = now_s,
+                };
+                errdefer expired_acc.deinit(a);
+                try expired_acc.markExpired(a, "expired", "Codex session expired. Sign in again.");
+                acc_opt = expired_acc;
             }
         } else |_| {}
     }
-    if (acc_opt) |acc| {
-        const want_quota = allow_cli and cli_path.len > 0 and acc.logged_in and !std.ascii.eqlIgnoreCase(acc.auth_method, "api_key");
-        const quota = if (want_quota) probeCodexRateLimitsAlloc(a, cli_path, env) else null;
-        return .{ .account = acc, .quota = quota };
+    if (acc_opt) |*acc| {
+        acc.checked_at = now_s;
+        if (acc.isUsable() and allow_cli and cli_path.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "api_key")) {
+            var live = probeCodexAppServerAlloc(a, cli_path, env);
+            defer live.deinit(a);
+            if (live.auth_failed) {
+                const msg = if (live.auth_error.len > 0) live.auth_error else "Codex session expired or unauthorized. Sign in again.";
+                try acc.markExpired(a, "expired", msg);
+                const res_acc = acc.*;
+                acc_opt = null;
+                return .{ .account = res_acc, .quota = null };
+            }
+            if (live.quota) |q| {
+                live.quota = null;
+                const res_acc = acc.*;
+                acc_opt = null;
+                return .{ .account = res_acc, .quota = q };
+            }
+            // If app-server returned no quota and no explicit error, verify with fast `codex login status`.
+            if (runCliAlloc(a, cli_path, &.{ "login", "status" }, 3_000, env, null)) |run_val| {
+                var run = run_val;
+                defer run.deinit(a);
+                const combined = try std.fmt.allocPrint(a, "{s}\n{s}", .{ run.stdout, run.stderr });
+                defer a.free(combined);
+                if (containsIgnoreCase(combined, "not logged in") or looksLikeAuthFailure(combined)) {
+                    try acc.markExpired(a, "expired", "Codex login is no longer valid. Sign in again.");
+                }
+            } else |_| {}
+        }
+        const res_acc = acc.*;
+        acc_opt = null;
+        return .{ .account = res_acc };
     }
-    return .{ .account = .{ .logged_in = false } };
+    return .{ .account = .{
+        .logged_in = false,
+        .status = try a.dupe(u8, "signed_out"),
+        .checked_at = now_s,
+    } };
 }
 
 // ── 2. Claude Code Auth ──────────────────────────────────────────────────────
@@ -973,6 +1261,41 @@ fn enrichClaudeAccountFromFiles(a: Allocator, acc: *AccountInfo, home: ?[]const 
     try setIfEmpty(a, &acc.workspace, optStr(oa.organizationName));
 }
 
+const ClaudeCredsMeta = struct {
+    has_creds: bool = false,
+    has_refresh: bool = false,
+    expires_at: i64 = 0,
+};
+
+fn readClaudeCredentialsMeta(a: Allocator, home: ?[]const u8) ClaudeCredsMeta {
+    const h = home orelse return .{};
+    const p = std.fs.path.join(a, &.{ h, ".claude", ".credentials.json" }) catch return .{};
+    defer a.free(p);
+    const raw = readFileLimitedAlloc(a, p, 256 << 10) orelse return .{};
+    defer a.free(raw);
+    const OAuthCred = struct {
+        accessToken: ?[]const u8 = null,
+        refreshToken: ?[]const u8 = null,
+        expiresAt: ?i64 = null,
+    };
+    const Doc = struct {
+        claudeAiOauth: ?OAuthCred = null,
+    };
+    const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return .{};
+    defer parsed.deinit();
+    const oa = parsed.value.claudeAiOauth orelse return .{};
+    const acc_tok = std.mem.trim(u8, optStr(oa.accessToken), " \t\r\n");
+    const ref_tok = std.mem.trim(u8, optStr(oa.refreshToken), " \t\r\n");
+    if (acc_tok.len == 0 and ref_tok.len == 0) return .{};
+    const raw_exp = normalizeUnixSeconds(oa.expiresAt orelse 0);
+    const exp_s = if (raw_exp > 0) raw_exp else parseJwtExp(a, acc_tok);
+    return .{
+        .has_creds = true,
+        .has_refresh = ref_tok.len > 0,
+        .expires_at = exp_s,
+    };
+}
+
 fn probeClaudeStatusAlloc(
     a: Allocator,
     cli_path: []const u8,
@@ -980,14 +1303,19 @@ fn probeClaudeStatusAlloc(
     settings: ?std.json.Value,
     allow_cli: bool,
 ) !StatusProbeResult {
+    const now_s = nowUnixSeconds();
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "claude", &.{ "CLAUDECODE", "CODEX_THREAD_ID" });
     defer env.deinit();
     if (env.get("DISABLE_AUTOUPDATER") == null) try env.put("DISABLE_AUTOUPDATER", "1");
 
     var json_out: []u8 = &.{};
     defer if (json_out.len > 0) a.free(json_out);
+    var json_err: []u8 = &.{};
+    defer if (json_err.len > 0) a.free(json_err);
     var text_out: []u8 = &.{};
     defer if (text_out.len > 0) a.free(text_out);
+    var text_err: []u8 = &.{};
+    defer if (text_err.len > 0) a.free(text_err);
 
     if (allow_cli and cli_path.len > 0) {
         const CliJob = struct {
@@ -996,12 +1324,15 @@ fn probeClaudeStatusAlloc(
             flag: []const u8,
             env: *const std.process.Environ.Map,
             out: []u8 = &.{},
+            err_out: []u8 = &.{},
 
             fn run(self: *@This()) void {
                 if (runCliAlloc(self.a, self.path, &.{ "auth", "status", self.flag }, 4_000, self.env, null)) |r_val| {
                     var r = r_val;
                     self.out = r.stdout;
+                    self.err_out = r.stderr;
                     r.stdout = &.{};
+                    r.stderr = &.{};
                     r.deinit(self.a);
                 } else |_| {}
             }
@@ -1012,14 +1343,20 @@ fn probeClaudeStatusAlloc(
         j_json.run();
         if (t) |th| th.join() else j_text.run();
         json_out = j_json.out;
+        json_err = j_json.err_out;
         text_out = j_text.out;
+        text_err = j_text.err_out;
     }
 
     var acc = (try parseClaudeAuthJsonAlloc(a, json_out)) orelse AccountInfo{};
     errdefer acc.deinit(a);
+    acc.checked_at = now_s;
     try mergeClaudeAuthText(a, &acc, text_out);
 
     const home = homeDirFromEnv(&env);
+    const creds = readClaudeCredentialsMeta(a, home);
+    if (creds.expires_at > 0) acc.expires_at = creds.expires_at;
+
     if (acc.endpoint.len == 0) {
         if (getEnvTrimmed(&env, "ANTHROPIC_BASE_URL")) |u| {
             try replaceOwned(a, &acc.endpoint, u);
@@ -1049,10 +1386,34 @@ fn probeClaudeStatusAlloc(
             }
         }
     }
+    const had_prior_method = acc.auth_method.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "none");
+    const cli_expired = looksLikeExpiredSession(json_out) or looksLikeExpiredSession(json_err) or
+        looksLikeExpiredSession(text_out) or looksLikeExpiredSession(text_err);
+
     if (acc.logged_in) {
         try enrichClaudeAccountFromFiles(a, &acc, home);
-    } else if (acc.auth_method.len == 0) {
-        try replaceOwned(a, &acc.auth_method, "none");
+        const oauth_method = std.ascii.eqlIgnoreCase(acc.auth_method, "claudeai") or
+            std.ascii.eqlIgnoreCase(acc.auth_method, "oauth") or
+            std.ascii.eqlIgnoreCase(acc.auth_method, "oauth_token") or
+            acc.auth_method.len == 0;
+        if (oauth_method and creds.has_creds and !creds.has_refresh and creds.expires_at > 0 and creds.expires_at <= now_s + 30) {
+            try acc.markExpired(a, "expired", "Claude Code OAuth token has expired. Sign in again.");
+        } else {
+            try replaceOwned(a, &acc.status, "valid");
+        }
+    } else {
+        // Check whether a previously signed-in Claude OAuth account expired / was invalidated.
+        try enrichClaudeAccountFromFiles(a, &acc, home);
+        const creds_expired = creds.has_creds and (!creds.has_refresh and creds.expires_at > 0 and creds.expires_at <= now_s + 30);
+        if (cli_expired or creds_expired or (allow_cli and (creds.has_creds or acc.email.len > 0 or had_prior_method))) {
+            if (acc.auth_method.len == 0 or std.ascii.eqlIgnoreCase(acc.auth_method, "none")) {
+                try replaceOwned(a, &acc.auth_method, "claudeai");
+            }
+            try acc.markExpired(a, "expired", "Claude Code session expired or invalidated. Sign in again.");
+        } else {
+            if (acc.auth_method.len == 0) try replaceOwned(a, &acc.auth_method, "none");
+            try replaceOwned(a, &acc.status, "signed_out");
+        }
     }
     return .{ .account = acc };
 }
@@ -1329,7 +1690,7 @@ fn readDisplayEmailFileAlloc(a: Allocator, path: []const u8) ?[]u8 {
 }
 
 fn enrichAgyAccountFromDisplayCache(a: Allocator, acc: *AccountInfo, data_dir: []const u8, real_home: ?[]const u8) !void {
-    if (!acc.logged_in or acc.email.len > 0) return;
+    if ((!acc.logged_in and !acc.needs_relogin) or acc.email.len > 0) return;
     if (data_dir.len > 0 and !std.mem.eql(u8, data_dir, ":memory:")) {
         const p = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "display_account.json" });
         defer a.free(p);
@@ -1417,7 +1778,7 @@ fn enrichAgyAccountFromLoginStatus(
     timeout_ms: i64,
     data_dir: []const u8,
 ) !void {
-    if (!acc.logged_in or cli_path.len == 0) return;
+    if ((!acc.logged_in and !acc.needs_relogin) or cli_path.len == 0) return;
     const run_val = runCliAlloc(a, cli_path, &.{ "login", "--status" }, @min(timeout_ms, 3_500), cli_env, cwd) catch return;
     var run = run_val;
     defer run.deinit(a);
@@ -1427,7 +1788,7 @@ fn enrichAgyAccountFromLoginStatus(
         parseAgyLoginStatusEmail(run.stderr);
     if (email.len > 0) {
         try replaceOwned(a, &acc.email, email);
-        saveAgyDisplayEmail(a, data_dir, email);
+        if (acc.logged_in) saveAgyDisplayEmail(a, data_dir, email);
     }
 }
 
@@ -1531,6 +1892,48 @@ pub fn prepareAgyProbeHomeAlloc(a: Allocator, data_dir: []const u8, real_home: ?
     return .{ .dir = probe_home, .is_temp = is_temp };
 }
 
+fn hasAgyLocalToken(a: Allocator, real_home: ?[]const u8) bool {
+    const home = real_home orelse return false;
+    const tok_p = std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli", "antigravity-oauth-token" }) catch return false;
+    defer a.free(tok_p);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (std.Io.Dir.cwd().statFile(io, tok_p, .{})) |_| return true else |_| return false;
+}
+
+pub fn classifyAgyCliFailureAlloc(
+    a: Allocator,
+    stdout: []const u8,
+    stderr: []const u8,
+    has_local_creds: bool,
+) !?AccountInfo {
+    const now_s = nowUnixSeconds();
+    if (looksLikeAgyVerificationRequired(stdout, stderr)) {
+        var acc: AccountInfo = .{
+            .logged_in = false,
+            .auth_method = try a.dupe(u8, "google"),
+            .checked_at = now_s,
+        };
+        errdefer acc.deinit(a);
+        try acc.markExpired(a, "verification_required", "AGY requires account verification (HTTP 403). Sign in again to complete verification.");
+        return acc;
+    }
+    if (looksLikeAgyUnauthenticated(stdout, stderr) or looksLikeAuthFailure(stdout) or looksLikeAuthFailure(stderr)) {
+        var acc: AccountInfo = .{
+            .logged_in = false,
+            .auth_method = try a.dupe(u8, "google"),
+            .checked_at = now_s,
+        };
+        errdefer acc.deinit(a);
+        if (has_local_creds or looksLikeExpiredSession(stdout) or looksLikeExpiredSession(stderr)) {
+            try acc.markExpired(a, "expired", "AGY session expired or revoked. Sign in again.");
+        } else {
+            try replaceOwned(a, &acc.status, "signed_out");
+        }
+        return acc;
+    }
+    return null;
+}
+
 fn probeAgyStatusAlloc(
     a: Allocator,
     cli_path: []const u8,
@@ -1540,9 +1943,11 @@ fn probeAgyStatusAlloc(
     timeout_ms: i64,
     allow_cli: bool,
 ) !StatusProbeResult {
+    const now_s = nowUnixSeconds();
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "agy", &.{"CLOUD_CODE_URL"});
     defer env.deinit();
     const real_home = homeDirFromEnv(&env);
+    const has_token_file = hasAgyLocalToken(a, real_home);
 
     if (allow_cli and cli_path.len > 0) {
         const probe_home = try prepareAgyProbeHomeAlloc(a, data_dir, real_home);
@@ -1570,6 +1975,8 @@ fn probeAgyStatusAlloc(
             if (run.stdout.len > 0) {
                 var parsed = try parseAgyUsageJsonAlloc(a, run.stdout);
                 if (parsed.account != null) {
+                    parsed.account.?.checked_at = now_s;
+                    try replaceOwned(a, &parsed.account.?.status, "valid");
                     _ = try enrichAgyAccountFromSettings(a, &parsed.account.?, &env);
                     try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &parsed.account.?, timeout_ms, data_dir);
                     try enrichAgyAccountFromDisplayCache(a, &parsed.account.?, data_dir, real_home);
@@ -1577,39 +1984,63 @@ fn probeAgyStatusAlloc(
                 }
                 parsed.deinit(a);
             }
-            if (looksLikeAgyVerificationRequired(run.stdout, run.stderr)) {
-                var acc: AccountInfo = .{
-                    .logged_in = true,
-                    .auth_method = try a.dupe(u8, "google"),
-                };
+            if (try classifyAgyCliFailureAlloc(a, run.stdout, run.stderr, has_token_file)) |failed_acc| {
+                var acc = failed_acc;
                 errdefer acc.deinit(a);
-                _ = try enrichAgyAccountFromSettings(a, &acc, &env);
-                try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &acc, timeout_ms, data_dir);
-                try enrichAgyAccountFromDisplayCache(a, &acc, data_dir, real_home);
-                return .{
-                    .account = acc,
-                    .quota = .{ .note = try a.dupe(u8, "AGY requires account verification (HTTP 403). Run `agy` in a terminal to complete verification in your browser.") },
-                };
+                const had_settings = try enrichAgyAccountFromSettings(a, &acc, &env);
+                if (!acc.needs_relogin and (had_settings or acc.email.len > 0)) {
+                    try acc.markExpired(a, "expired", "AGY session expired or revoked. Sign in again.");
+                }
+                if (acc.needs_relogin) {
+                    try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &acc, timeout_ms, data_dir);
+                    try enrichAgyAccountFromDisplayCache(a, &acc, data_dir, real_home);
+                }
+                return .{ .account = acc };
             }
-            if (looksLikeAgyUnauthenticated(run.stdout, run.stderr)) {
-                var acc: AccountInfo = .{
-                    .logged_in = false,
-                    .auth_method = try a.dupe(u8, "google"),
-                };
-                errdefer acc.deinit(a);
-                _ = try enrichAgyAccountFromSettings(a, &acc, &env);
-                return .{
-                    .account = acc,
-                    .quota = .{ .note = try a.dupe(u8, "AGY is not signed in. Run `agy` in a terminal to sign in.") },
-                };
+            // Unrecognized non-zero `usage --json` failure: verify with fast `agy login --status`
+            // rather than blindly assuming local settings/token files are still valid.
+            if (run.exit_code != 0) {
+                if (runCliAlloc(a, cli_path, &.{ "login", "--status" }, @min(timeout_ms, 3_500), &cli_env, cwd)) |st_val| {
+                    var st = st_val;
+                    defer st.deinit(a);
+                    if (try classifyAgyCliFailureAlloc(a, st.stdout, st.stderr, has_token_file)) |failed_acc| {
+                        var acc = failed_acc;
+                        errdefer acc.deinit(a);
+                        const had_settings = try enrichAgyAccountFromSettings(a, &acc, &env);
+                        if (!acc.needs_relogin and (had_settings or acc.email.len > 0)) {
+                            try acc.markExpired(a, "expired", "AGY session expired or revoked. Sign in again.");
+                        }
+                        if (acc.needs_relogin) try enrichAgyAccountFromDisplayCache(a, &acc, data_dir, real_home);
+                        return .{ .account = acc };
+                    }
+                    const st_email = if (parseAgyLoginStatusEmail(st.stdout).len > 0)
+                        parseAgyLoginStatusEmail(st.stdout)
+                    else
+                        parseAgyLoginStatusEmail(st.stderr);
+                    if (st.exit_code == 0 and st_email.len > 0) {
+                        var acc: AccountInfo = .{
+                            .logged_in = true,
+                            .auth_method = try a.dupe(u8, "google"),
+                            .status = try a.dupe(u8, "valid"),
+                            .checked_at = now_s,
+                        };
+                        errdefer acc.deinit(a);
+                        try replaceOwned(a, &acc.email, st_email);
+                        saveAgyDisplayEmail(a, data_dir, st_email);
+                        _ = try enrichAgyAccountFromSettings(a, &acc, &env);
+                        return .{ .account = acc };
+                    }
+                } else |_| {}
             }
         } else |_| {}
     }
 
-    // Fallback: non-secret settings.json / oauth token presence check when CLI usage probe did not complete.
+    // Fallback: non-secret settings.json / oauth token presence check when CLI probe did not run or timed out.
     var acc: AccountInfo = .{
         .logged_in = true,
         .auth_method = try a.dupe(u8, "google"),
+        .status = try a.dupe(u8, "valid"),
+        .checked_at = now_s,
     };
     errdefer acc.deinit(a);
     const has_settings = try enrichAgyAccountFromSettings(a, &acc, &env);
@@ -1617,17 +2048,17 @@ fn probeAgyStatusAlloc(
         try enrichAgyAccountFromDisplayCache(a, &acc, data_dir, real_home);
         return .{ .account = acc };
     }
-    if (real_home) |home| {
-        const tok_p = try std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli", "antigravity-oauth-token" });
-        defer a.free(tok_p);
-        const io = std.Io.Threaded.global_single_threaded.io();
-        if (std.Io.Dir.cwd().statFile(io, tok_p, .{})) |_| {
-            try enrichAgyAccountFromDisplayCache(a, &acc, data_dir, real_home);
-            return .{ .account = acc };
-        } else |_| {}
+    if (has_token_file) {
+        try enrichAgyAccountFromDisplayCache(a, &acc, data_dir, real_home);
+        return .{ .account = acc };
     }
     acc.deinit(a);
-    return .{};
+    return .{ .account = .{
+        .logged_in = false,
+        .auth_method = try a.dupe(u8, "google"),
+        .status = try a.dupe(u8, "signed_out"),
+        .checked_at = now_s,
+    } };
 }
 
 // ── 4. Pi Auth ───────────────────────────────────────────────────────────────
@@ -1758,11 +2189,52 @@ fn piLogoutKeyAlloc(a: Allocator, dir: []const u8, provider: []const u8) !?[]u8 
     return null;
 }
 
+pub fn canonicalOAuthProviderId(runtime_id: []const u8, raw: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(runtime_id, "pi")) return canonicalPiOAuthId(raw);
+    return std.mem.trim(u8, raw, " \t\r\n");
+}
+
+fn jsonBoolField(obj: std.json.ObjectMap, key: []const u8) bool {
+    const v = obj.get(key) orelse return false;
+    return v == .bool and v.bool;
+}
+
+fn jsonTrimmedStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const v = obj.get(key) orelse return "";
+    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
+}
+
+fn jsonExpiryUnix(obj: std.json.ObjectMap) i64 {
+    for ([_][]const u8{ "expires", "expiresAt", "expires_at" }) |k| {
+        if (obj.get(k)) |ev| {
+            const raw: i64 = switch (ev) {
+                .integer => |n| n,
+                .float => |fl| @intFromFloat(fl),
+                else => 0,
+            };
+            if (raw > 0) return normalizeUnixSeconds(raw);
+        }
+    }
+    return 0;
+}
+
+fn isExpiredStatusString(raw: []const u8) bool {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return false;
+    return std.ascii.eqlIgnoreCase(s, "needs_auth") or
+        std.ascii.eqlIgnoreCase(s, "expired") or
+        std.ascii.eqlIgnoreCase(s, "revoked") or
+        std.ascii.eqlIgnoreCase(s, "invalid") or
+        std.ascii.eqlIgnoreCase(s, "unauthenticated") or
+        std.ascii.eqlIgnoreCase(s, "error");
+}
+
 fn probePiStatusAlloc(
     a: Allocator,
     base_env: *const std.process.Environ.Map,
     settings: ?std.json.Value,
 ) !StatusProbeResult {
+    const now_s = nowUnixSeconds();
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "pi", &.{});
     defer env.deinit();
 
@@ -1770,12 +2242,15 @@ fn probePiStatusAlloc(
         id: []u8,
         email: []u8 = &.{},
         expires_at: i64 = 0,
+        expired: bool = false,
+        status_message: []u8 = &.{},
     };
     var oauth_hits: std.ArrayList(OAuthHit) = .empty;
     defer {
         for (oauth_hits.items) |h| {
             a.free(h.id);
             if (h.email.len > 0) a.free(h.email);
+            if (h.status_message.len > 0) a.free(h.status_message);
         }
         oauth_hits.deinit(a);
     }
@@ -1803,11 +2278,21 @@ fn probePiStatusAlloc(
                     while (it.next()) |kv| {
                         if (kv.value_ptr.* != .object) continue;
                         const obj = kv.value_ptr.object;
-                        const ctype = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+                        const ctype = jsonTrimmedStr(obj, "type");
                         if (std.mem.eql(u8, ctype, "oauth")) {
-                            const acc_tok = if (obj.get("access")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
-                            const ref_tok = if (obj.get("refresh")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
-                            if (acc_tok.len == 0 and ref_tok.len == 0) continue;
+                            const acc_tok = jsonTrimmedStr(obj, "access");
+                            const ref_tok = jsonTrimmedStr(obj, "refresh");
+                            const needs_flag = jsonBoolField(obj, "needs_auth") or jsonBoolField(obj, "needsAuth");
+                            const st_str = jsonTrimmedStr(obj, "status");
+                            const err_str = blk: {
+                                const e1 = jsonTrimmedStr(obj, "error");
+                                if (e1.len > 0) break :blk e1;
+                                const e2 = jsonTrimmedStr(obj, "last_error");
+                                if (e2.len > 0) break :blk e2;
+                                break :blk jsonTrimmedStr(obj, "lastError");
+                            };
+                            const explicit_expired = needs_flag or isExpiredStatusString(st_str) or err_str.len > 0;
+                            if (acc_tok.len == 0 and ref_tok.len == 0 and !explicit_expired) continue;
 
                             const canon = canonicalPiOAuthId(kv.key_ptr.*);
                             const dup = for (oauth_hits.items) |h| {
@@ -1815,27 +2300,35 @@ fn probePiStatusAlloc(
                             } else false;
                             if (dup) continue;
 
-                            var exp_s: i64 = 0;
-                            if (obj.get("expires")) |ev| {
-                                const raw_exp: i64 = switch (ev) {
-                                    .integer => |n| n,
-                                    .float => |fl| @intFromFloat(fl),
-                                    else => 0,
-                                };
-                                exp_s = if (raw_exp >= 1_000_000_000_000) @divTrunc(raw_exp, 1000) else raw_exp;
-                            }
+                            var exp_s = jsonExpiryUnix(obj);
+                            if (exp_s == 0 and acc_tok.len > 0) exp_s = parseJwtExp(a, acc_tok);
+                            const time_expired = ref_tok.len == 0 and exp_s > 0 and exp_s <= now_s + 30;
+                            const is_expired = explicit_expired or time_expired;
+
                             var hit_email: []u8 = &.{};
-                            if (obj.get("email")) |ev| if (ev == .string) {
-                                const tr = std.mem.trim(u8, ev.string, " \t\r\n");
-                                if (tr.len > 0) hit_email = try a.dupe(u8, tr);
-                            };
+                            const raw_email = jsonTrimmedStr(obj, "email");
+                            if (raw_email.len > 0) hit_email = try a.dupe(u8, raw_email);
                             errdefer if (hit_email.len > 0) a.free(hit_email);
+
+                            var hit_msg: []u8 = &.{};
+                            if (is_expired) {
+                                const msg_src = if (err_str.len > 0) err_str else "OAuth token expired. Sign in again.";
+                                hit_msg = try a.dupe(u8, msg_src);
+                            }
+                            errdefer if (hit_msg.len > 0) a.free(hit_msg);
+
                             const id_copy = try a.alloc(u8, canon.len);
                             for (canon, id_copy) |ch, *dst| dst.* = std.ascii.toLower(ch);
                             errdefer a.free(id_copy);
-                            try oauth_hits.append(a, .{ .id = id_copy, .email = hit_email, .expires_at = exp_s });
+                            try oauth_hits.append(a, .{
+                                .id = id_copy,
+                                .email = hit_email,
+                                .expires_at = exp_s,
+                                .expired = is_expired,
+                                .status_message = hit_msg,
+                            });
                         } else if (std.mem.eql(u8, ctype, "api_key")) {
-                            const key_tok = if (obj.get("key")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
+                            const key_tok = jsonTrimmedStr(obj, "key");
                             if (key_tok.len > 0) try addUniqueLower(a, &key_providers, &seen_keys, kv.key_ptr.*);
                         }
                     }
@@ -1856,6 +2349,12 @@ fn probePiStatusAlloc(
         for (list.items) |*item| item.deinit(a);
         list.deinit(a);
     }
+    var usable_oauth: usize = 0;
+    var expired_oauth: usize = 0;
+    for (oauth_hits.items) |h| {
+        if (h.expired) expired_oauth += 1 else usable_oauth += 1;
+    }
+
     for (pi_builtin_oauth_providers) |spec| {
         var entry = OAuthProviderStatus{
             .id = try a.dupe(u8, spec.id),
@@ -1866,9 +2365,18 @@ fn probePiStatusAlloc(
         errdefer entry.deinit(a);
         for (oauth_hits.items) |h| {
             if (std.ascii.eqlIgnoreCase(h.id, spec.id)) {
-                entry.connected = true;
                 entry.expires_at = h.expires_at;
                 if (h.email.len > 0) entry.email = try a.dupe(u8, h.email);
+                if (h.expired) {
+                    entry.connected = false;
+                    entry.needs_relogin = true;
+                    try replaceOwned(a, &entry.auth_type, "needs_auth");
+                    try replaceOwned(a, &entry.status, "expired");
+                    if (h.status_message.len > 0) entry.status_message = try a.dupe(u8, h.status_message);
+                } else {
+                    entry.connected = true;
+                    try replaceOwned(a, &entry.status, "valid");
+                }
                 break;
             }
         }
@@ -1882,30 +2390,43 @@ fn probePiStatusAlloc(
         var extra = OAuthProviderStatus{
             .id = try a.dupe(u8, h.id),
             .name = try a.dupe(u8, piOAuthDisplayName(h.id)),
-            .connected = true,
+            .connected = !h.expired,
             .expires_at = h.expires_at,
-            .auth_type = try a.dupe(u8, "oauth"),
+            .auth_type = try a.dupe(u8, if (h.expired) "needs_auth" else "oauth"),
+            .needs_relogin = h.expired,
+            .status = try a.dupe(u8, if (h.expired) "expired" else "valid"),
         };
         errdefer extra.deinit(a);
         if (h.email.len > 0) extra.email = try a.dupe(u8, h.email);
+        if (h.expired and h.status_message.len > 0) extra.status_message = try a.dupe(u8, h.status_message);
         try list.append(a, extra);
     }
 
-    const total = oauth_hits.items.len + key_providers.items.len;
-    const method = if (oauth_hits.items.len > 0 and key_providers.items.len > 0)
+    const total = usable_oauth + key_providers.items.len;
+    const method = if (usable_oauth > 0 and key_providers.items.len > 0)
         "oauth+api_key"
-    else if (oauth_hits.items.len > 0)
+    else if (usable_oauth > 0 or expired_oauth > 0)
         "oauth"
     else if (key_providers.items.len > 0)
         "api_key"
     else
         "pi";
 
-    return .{ .account = .{
+    var acc: AccountInfo = .{
         .logged_in = total > 0,
         .auth_method = try a.dupe(u8, method),
+        .checked_at = now_s,
         .oauth_providers = try list.toOwnedSlice(a),
-    } };
+    };
+    errdefer acc.deinit(a);
+    if (total > 0) {
+        try replaceOwned(a, &acc.status, "valid");
+    } else if (expired_oauth > 0) {
+        try acc.markExpired(a, "expired", "Pi OAuth credentials expired. Sign in again.");
+    } else {
+        try replaceOwned(a, &acc.status, "signed_out");
+    }
+    return .{ .account = acc };
 }
 
 // ── 5. DimAgent Auth ─────────────────────────────────────────────────────────
@@ -1915,6 +2436,20 @@ pub fn parseDimAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const root = parsed.value.object;
+    const now_s = nowUnixSeconds();
+
+    var state_str: []const u8 = "";
+    var state_subject: []const u8 = "";
+    var state_error: []const u8 = "";
+    if (root.get("dimAccountState")) |v| if (v == .object) {
+        state_str = jsonTrimmedStr(v.object, "state");
+        state_error = jsonTrimmedStr(v.object, "error");
+        if (state_error.len == 0) state_error = jsonTrimmedStr(v.object, "message");
+        if (v.object.get("identity")) |iv| if (iv == .object) {
+            state_subject = jsonTrimmedStr(iv.object, "subject");
+        };
+    };
+    const state_expired = isExpiredStatusString(state_str);
 
     // Preferred native Dim OAuth (`nextApiOauth`), then `openaiCodex`, then any other OAuth entry.
     const preferred = [_]struct { key: []const u8, plan: []const u8 }{
@@ -1923,45 +2458,78 @@ pub fn parseDimAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
     };
     for (preferred) |pref| {
         if (root.get(pref.key)) |v| if (v == .object) {
-            if (try extractDimOAuthEntryAlloc(a, v.object, pref.plan)) |acc| return acc;
+            if (try extractDimOAuthEntryAlloc(a, v.object, pref.plan, state_expired and std.mem.eql(u8, pref.key, "nextApiOauth"), state_error, now_s)) |acc| {
+                return acc;
+            }
         };
     }
     var it = root.iterator();
     while (it.next()) |kv| {
         if (std.mem.eql(u8, kv.key_ptr.*, "dimAccountState")) continue;
         if (kv.value_ptr.* != .object) continue;
-        if (try extractDimOAuthEntryAlloc(a, kv.value_ptr.object, kv.key_ptr.*)) |acc| return acc;
+        if (try extractDimOAuthEntryAlloc(a, kv.value_ptr.object, kv.key_ptr.*, state_expired, state_error, now_s)) |acc| return acc;
     }
-    if (root.get("dimAccountState")) |v| if (v == .object) {
-        const st = if (v.object.get("state")) |sv| (if (sv == .string) sv.string else "") else "";
-        if (std.ascii.eqlIgnoreCase(st, "authenticated")) {
-            var acc: AccountInfo = .{
-                .logged_in = true,
-                .auth_method = try a.dupe(u8, "oauth"),
-                .plan = try a.dupe(u8, "Dim OAuth"),
-            };
-            errdefer acc.deinit(a);
-            if (v.object.get("identity")) |iv| if (iv == .object) {
-                if (iv.object.get("subject")) |sub| if (sub == .string) {
-                    try setIfEmpty(a, &acc.workspace, sub.string);
-                };
-            };
-            return acc;
-        }
-    };
+    if (std.ascii.eqlIgnoreCase(state_str, "authenticated")) {
+        var acc: AccountInfo = .{
+            .logged_in = true,
+            .auth_method = try a.dupe(u8, "oauth"),
+            .plan = try a.dupe(u8, "Dim OAuth"),
+            .status = try a.dupe(u8, "valid"),
+            .checked_at = now_s,
+        };
+        errdefer acc.deinit(a);
+        try setIfEmpty(a, &acc.workspace, state_subject);
+        return acc;
+    }
+    if (state_expired) {
+        var acc: AccountInfo = .{
+            .logged_in = false,
+            .auth_method = try a.dupe(u8, "oauth"),
+            .plan = try a.dupe(u8, "Dim OAuth"),
+            .checked_at = now_s,
+        };
+        errdefer acc.deinit(a);
+        try setIfEmpty(a, &acc.workspace, state_subject);
+        try acc.markExpired(a, "expired", if (state_error.len > 0) state_error else "DimAgent session expired. Sign in again.");
+        return acc;
+    }
     return null;
 }
 
-fn extractDimOAuthEntryAlloc(a: Allocator, obj: std.json.ObjectMap, plan_name: []const u8) !?AccountInfo {
-    const ctype = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+fn extractDimOAuthEntryAlloc(
+    a: Allocator,
+    obj: std.json.ObjectMap,
+    plan_name: []const u8,
+    state_expired: bool,
+    state_error: []const u8,
+    now_s: i64,
+) !?AccountInfo {
+    const ctype = jsonTrimmedStr(obj, "type");
     if (!std.ascii.eqlIgnoreCase(ctype, "oauth")) return null;
-    const access = if (obj.get("access")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
-    const refresh = if (obj.get("refresh")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
-    if (access.len == 0 and refresh.len == 0) return null;
+    const access = jsonTrimmedStr(obj, "access");
+    const refresh = jsonTrimmedStr(obj, "refresh");
+    const needs_flag = jsonBoolField(obj, "needs_auth") or jsonBoolField(obj, "needsAuth");
+    const st_str = jsonTrimmedStr(obj, "status");
+    const err_str = blk: {
+        const e1 = jsonTrimmedStr(obj, "error");
+        if (e1.len > 0) break :blk e1;
+        const e2 = jsonTrimmedStr(obj, "lastError");
+        if (e2.len > 0) break :blk e2;
+        break :blk jsonTrimmedStr(obj, "last_error");
+    };
+    const explicit_expired = state_expired or needs_flag or isExpiredStatusString(st_str) or err_str.len > 0;
+    if (access.len == 0 and refresh.len == 0 and !explicit_expired) return null;
+
+    var exp_s = jsonExpiryUnix(obj);
+    if (exp_s == 0 and access.len > 0) exp_s = parseJwtExp(a, access);
+    const time_expired = refresh.len == 0 and exp_s > 0 and exp_s <= now_s + 30;
+    const is_expired = explicit_expired or time_expired;
 
     var acc: AccountInfo = .{
-        .logged_in = true,
+        .logged_in = !is_expired,
         .auth_method = try a.dupe(u8, "oauth"),
+        .expires_at = exp_s,
+        .checked_at = now_s,
     };
     errdefer acc.deinit(a);
     if (obj.get("email")) |v| if (v == .string) try setIfEmpty(a, &acc.email, v.string);
@@ -1974,6 +2542,12 @@ fn extractDimOAuthEntryAlloc(a: Allocator, obj: std.json.ObjectMap, plan_name: [
     };
     if (obj.get("relayBaseUrl")) |v| if (v == .string) try setIfEmpty(a, &acc.endpoint, v.string);
     try setIfEmpty(a, &acc.plan, plan_name);
+    if (is_expired) {
+        const msg = if (err_str.len > 0) err_str else if (state_error.len > 0) state_error else "DimAgent session expired. Sign in again.";
+        try acc.markExpired(a, "expired", msg);
+    } else {
+        try replaceOwned(a, &acc.status, "valid");
+    }
     return acc;
 }
 
@@ -1985,6 +2559,7 @@ fn probeDimStatusAlloc(
     data_dir: []const u8,
     _: bool,
 ) !StatusProbeResult {
+    const now_s = nowUnixSeconds();
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "dim", &.{});
     defer env.deinit();
 
@@ -2030,9 +2605,15 @@ fn probeDimStatusAlloc(
         return .{ .account = .{
             .logged_in = true,
             .auth_method = try a.dupe(u8, "api_key"),
+            .status = try a.dupe(u8, "valid"),
+            .checked_at = now_s,
         } };
     }
-    return .{ .account = .{ .logged_in = false } };
+    return .{ .account = .{
+        .logged_in = false,
+        .status = try a.dupe(u8, "signed_out"),
+        .checked_at = now_s,
+    } };
 }
 
 // ── Public dispatcher ────────────────────────────────────────────────────────
@@ -2045,7 +2626,10 @@ fn parseOpenCodeAccounts(a: Allocator, raw: []const u8) !AccountInfo {
         id: []const u8 = "",
         method: []const u8 = "",
         label: []const u8 = "",
-        status: ?struct { status: []const u8 = "" } = null,
+        status: ?struct {
+            status: []const u8 = "",
+            message: []const u8 = "",
+        } = null,
     };
     const Integration = struct { id: []const u8, connections: []const Connection = &.{} };
     const parsed = try std.json.parseFromSlice([]const Integration, a, raw, .{ .ignore_unknown_fields = true });
@@ -2055,8 +2639,10 @@ fn parseOpenCodeAccounts(a: Allocator, raw: []const u8) !AccountInfo {
         for (list.items) |*op| op.deinit(a);
         list.deinit(a);
     }
-    var acc: AccountInfo = .{};
+    const now_s = nowUnixSeconds();
+    var acc: AccountInfo = .{ .checked_at = now_s };
     errdefer acc.deinit(a);
+    var any_expired = false;
     for (shared.protocol.opencode_oauth) |spec| {
         const start = list.items.len;
         for (parsed.value) |integration| {
@@ -2065,12 +2651,23 @@ fn parseOpenCodeAccounts(a: Allocator, raw: []const u8) !AccountInfo {
                 if (!std.mem.eql(u8, conn.type, "credential") or !std.mem.eql(u8, conn.method, "oauth")) continue;
                 if (!std.mem.startsWith(u8, conn.id, "cred_") or !isValidProviderToken(conn.id)) continue;
                 const op = try list.addOne(a);
-                const expired = if (conn.status) |status| std.mem.eql(u8, status.status, "needs_auth") else false;
-                op.* = .{ .connected = !expired };
+                const status_s = if (conn.status) |st| std.mem.trim(u8, st.status, " \t\r\n") else "";
+                const status_msg = if (conn.status) |st| std.mem.trim(u8, st.message, " \t\r\n") else "";
+                const expired = isExpiredStatusString(status_s);
+                op.* = .{
+                    .connected = !expired,
+                    .needs_relogin = expired,
+                };
                 op.credential_id = try a.dupe(u8, conn.id);
                 op.email = try a.dupe(u8, conn.label);
                 op.auth_type = try a.dupe(u8, if (expired) "needs_auth" else "oauth");
-                if (!expired) acc.logged_in = true;
+                op.status = try a.dupe(u8, if (expired) "expired" else "valid");
+                if (expired) {
+                    any_expired = true;
+                    op.status_message = try a.dupe(u8, if (status_msg.len > 0) status_msg else "OpenCode OAuth credential expired. Sign in again.");
+                } else {
+                    acc.logged_in = true;
+                }
             }
         }
         if (list.items.len == start) try list.append(a, .{});
@@ -2079,7 +2676,15 @@ fn parseOpenCodeAccounts(a: Allocator, raw: []const u8) !AccountInfo {
             op.name = try a.dupe(u8, spec.name);
         }
     }
-    if (acc.logged_in) acc.auth_method = try a.dupe(u8, "oauth");
+    if (acc.logged_in) {
+        acc.auth_method = try a.dupe(u8, "oauth");
+        try replaceOwned(a, &acc.status, "valid");
+    } else if (any_expired) {
+        acc.auth_method = try a.dupe(u8, "oauth");
+        try acc.markExpired(a, "expired", "OpenCode OAuth account expired. Sign in again.");
+    } else {
+        try replaceOwned(a, &acc.status, "signed_out");
+    }
     acc.oauth_providers = try list.toOwnedSlice(a);
     return acc;
 }
@@ -2493,9 +3098,9 @@ pub const RuntimeAuthManager = struct {
             try @import("discover.zig").requireOpenCode2(temp, cli_exe, &env);
             if (is_logout) {
                 const acc = try openCodeAccountAlloc(temp, cli_exe, &env, 5000);
-                // Never remove an API key from the OAuth account card.
+                // Never remove an API key from the OAuth account card; allow signing out expired OAuth creds too.
                 for (acc.oauth_providers) |op| {
-                    if (op.connected and std.mem.eql(u8, op.id, provider) and std.mem.eql(u8, op.credential_id, credential)) break;
+                    if ((op.connected or op.needs_relogin) and std.mem.eql(u8, op.id, provider) and std.mem.eql(u8, op.credential_id, credential)) break;
                 } else return error.NotFound;
             }
             const argv = try @import("discover.zig").fixedCliArgv(temp, cli_exe, auth_args, &env);
@@ -3091,6 +3696,159 @@ test "RuntimeAuthManager statusJsonAlloc omits succeeded/cancelled jobs and hide
     const json2 = try mgr.statusJsonAlloc(a);
     defer a.free(json2);
     try testing.expect(std.mem.indexOf(u8, json2, "\"codex\"") == null);
+}
+
+test "parseCodexAuthJsonAlloc flags expired JWT without refresh token as needs_relogin while preserving identity" {
+    const a = testing.allocator;
+    const payload = "{\"email\":\"expired@codex.test\",\"exp\":1000000000,\"https://api.openai.com/auth\":{\"chatgpt_plan_type\":\"pro\"}}";
+    var b64_buf: [256]u8 = undefined;
+    const b64 = std.base64.url_safe_no_pad.Encoder.encode(&b64_buf, payload);
+    const raw = try std.fmt.allocPrint(a, "{{\"auth_mode\":\"chatgpt\",\"tokens\":{{\"access_token\":\"hdr.{s}.sig\"}}}}", .{b64});
+    defer a.free(raw);
+
+    var acc = (try parseCodexAuthJsonAlloc(a, raw)).?;
+    defer acc.deinit(a);
+    try testing.expect(!acc.logged_in);
+    try testing.expect(acc.needs_relogin);
+    try testing.expect(acc.isExpired());
+    try testing.expect(!acc.isUsable());
+    try testing.expectEqualStrings("expired", acc.status);
+    try testing.expectEqualStrings("expired@codex.test", acc.email);
+    try testing.expectEqualStrings("Pro", acc.plan);
+    try testing.expectEqual(@as(i64, 1000000000), acc.expires_at);
+
+    const json = try acc.toJsonAlloc(a);
+    defer a.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"needs_relogin\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"status\":\"expired\"") != null);
+}
+
+test "inspectCodexAppServerResponseAlloc marks 401 and account/read null as auth failure" {
+    const a = testing.allocator;
+    {
+        var out: CodexAppServerProbe = .{};
+        defer out.deinit(a);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":401,\"message\":\"HTTP 401 Unauthorized: token expired\"}}", .{});
+        defer parsed.deinit();
+        inspectCodexAppServerResponseAlloc(a, 2, parsed.value.object, &out);
+        try testing.expect(out.auth_failed);
+        try testing.expect(containsIgnoreCase(out.auth_error, "401"));
+    }
+    {
+        var out: CodexAppServerProbe = .{};
+        defer out.deinit(a);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"account\":null,\"requiresOpenaiAuth\":true}}", .{});
+        defer parsed.deinit();
+        inspectCodexAppServerResponseAlloc(a, 3, parsed.value.object, &out);
+        try testing.expect(out.auth_failed);
+    }
+}
+
+test "classifyAgyCliFailureAlloc marks verification_required and expired local creds as needs_relogin and not logged_in" {
+    const a = testing.allocator;
+    {
+        var acc = (try classifyAgyCliFailureAlloc(a, "", "HTTP 403 Account verification required", true)).?;
+        defer acc.deinit(a);
+        try testing.expect(!acc.logged_in);
+        try testing.expect(acc.needs_relogin);
+        try testing.expectEqualStrings("verification_required", acc.status);
+    }
+    {
+        var acc = (try classifyAgyCliFailureAlloc(a, "", "Unauthenticated: token revoked", true)).?;
+        defer acc.deinit(a);
+        try testing.expect(!acc.logged_in);
+        try testing.expect(acc.needs_relogin);
+        try testing.expectEqualStrings("expired", acc.status);
+    }
+    {
+        var acc = (try classifyAgyCliFailureAlloc(a, "Not signed in.", "", false)).?;
+        defer acc.deinit(a);
+        try testing.expect(!acc.logged_in);
+        try testing.expect(!acc.needs_relogin);
+        try testing.expectEqualStrings("signed_out", acc.status);
+    }
+}
+
+test "probePiStatusAlloc marks expired OAuth providers as needs_relogin while preserving valid ones" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".pi/agent");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".pi/agent/auth.json",
+        .data =
+        \\{
+        \\  "anthropic": {"type":"oauth","access":"old-tok","expires":1000000000,"email":"anth@pi.test"},
+        \\  "openai-codex": {"type":"oauth","access":"ok-tok","refresh":"ok-ref","expires":1900000000}
+        \\}
+        ,
+    });
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(home);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", home);
+
+    var res = try probePiStatusAlloc(a, &env, null);
+    defer res.deinit(a);
+    const acc = res.account.?;
+    try testing.expect(acc.logged_in);
+    try testing.expect(!acc.needs_relogin);
+    var saw_expired_anth = false;
+    var saw_valid_codex = false;
+    for (acc.oauth_providers) |op| {
+        if (std.mem.eql(u8, op.id, "anthropic")) {
+            saw_expired_anth = !op.connected and op.needs_relogin and std.mem.eql(u8, op.auth_type, "needs_auth") and std.mem.eql(u8, op.status, "expired");
+        }
+        if (std.mem.eql(u8, op.id, "openai-codex")) {
+            saw_valid_codex = op.connected and !op.needs_relogin;
+        }
+    }
+    try testing.expect(saw_expired_anth and saw_valid_codex);
+
+    // When all Pi OAuth providers are expired, the account itself becomes needs_relogin and logged_in=false.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".pi/agent/auth.json",
+        .data =
+        \\{"anthropic": {"type":"oauth","access":"old-tok","expires":1000000000}}
+        ,
+    });
+    var res_all = try probePiStatusAlloc(a, &env, null);
+    defer res_all.deinit(a);
+    try testing.expect(!res_all.account.?.logged_in);
+    try testing.expect(res_all.account.?.needs_relogin);
+    try testing.expectEqualStrings("expired", res_all.account.?.status);
+}
+
+test "parseDimAuthJsonAlloc and parseOpenCodeAccounts mark expired sessions as needs_relogin" {
+    const a = testing.allocator;
+    {
+        var dim = (try parseDimAuthJsonAlloc(a,
+            \\{"nextApiOauth":{"type":"oauth","access":"tok","expires":1000000000,"email":"user@dim.dev"},"dimAccountState":{"state":"expired"}}
+        )).?;
+        defer dim.deinit(a);
+        try testing.expect(!dim.logged_in);
+        try testing.expect(dim.needs_relogin);
+        try testing.expectEqualStrings("expired", dim.status);
+        try testing.expectEqualStrings("user@dim.dev", dim.email);
+    }
+    {
+        var oc = try parseOpenCodeAccounts(a,
+            \\[{"id":"openai","connections":[{"type":"credential","id":"cred_1","method":"oauth","label":"me@openai.test","status":{"status":"needs_auth"}}]}]
+        );
+        defer oc.deinit(a);
+        try testing.expect(!oc.logged_in);
+        try testing.expect(oc.needs_relogin);
+        try testing.expectEqualStrings("expired", oc.status);
+        var found_openai_expired = false;
+        for (oc.oauth_providers) |op| {
+            if (std.mem.eql(u8, op.id, "openai")) {
+                found_openai_expired = !op.connected and op.needs_relogin and std.mem.eql(u8, op.status, "expired");
+            }
+        }
+        try testing.expect(found_openai_expired);
+    }
 }
 
 test "detachLegacyCodexAuthHardlinks unlinks stale Codex auth hardlinks without touching host auth.json or standalone files" {

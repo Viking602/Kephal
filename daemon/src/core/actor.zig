@@ -1444,6 +1444,24 @@ pub const Daemon = struct {
     /// Records the session under `RuntimeSessions[run_runtime]` and only updates the
     /// thread's active `ProviderID` if the user has not switched the thread to another agent.
     pub fn updateThreadProviderIdLocked(self: *Daemon, thread_id: []const u8, run_runtime: []const u8, provider_id: []const u8, last_active: []const u8) void {
+        self.updateThreadSessionProgressLocked(thread_id, run_runtime, provider_id, last_active, 0, 0, 0, true);
+    }
+
+    /// Update a thread's bound session ID, synced timeline watermark (`RuntimeSessionSeqs`),
+    /// last reported context occupancy (`RuntimeSessionTokens`), and `ContextWindow` while
+    /// `actor_mu` is held. Pass `advance_handoff = false` for pure control commands so a
+    /// pending cross-agent handoff is preserved for the next real user message.
+    pub fn updateThreadSessionProgressLocked(
+        self: *Daemon,
+        thread_id: []const u8,
+        run_runtime: []const u8,
+        provider_id: []const u8,
+        last_active: []const u8,
+        synced_seq: i64,
+        context_tokens: i64,
+        context_window: i64,
+        advance_handoff: bool,
+    ) void {
         const a = self.allocator;
         const raw = (self.store.getThreadJsonAlloc(thread_id) catch return) orelse return;
         defer a.free(raw);
@@ -1456,18 +1474,39 @@ pub const Daemon = struct {
         const target_rt = if (run_runtime.len > 0) run_runtime else cur_rt;
         const matches_active = target_rt.len == 0 or cur_rt.len == 0 or std.ascii.eqlIgnoreCase(cur_rt, target_rt);
         if (matches_active) {
-            parsed.value.object.put(arena, "ProviderID", .{ .string = pid_dup }) catch return;
-            // A new native session replaces an evicted one (Go clears these after the run).
             if (provider_id.len > 0) {
+                parsed.value.object.put(arena, "ProviderID", .{ .string = pid_dup }) catch return;
+                // A new native session replaces an evicted one (Go clears these after the run).
                 _ = parsed.value.object.orderedRemove("NativeEvicted");
                 _ = parsed.value.object.orderedRemove("HandoffSummary");
             }
+            if (advance_handoff) {
+                _ = parsed.value.object.orderedRemove("PendingHandoffFrom");
+            }
+            if (context_window > 0) {
+                parsed.value.object.put(arena, "ContextWindow", .{ .integer = context_window }) catch {};
+                if (synced_seq > 0) {
+                    parsed.value.object.put(arena, "ContextWindowSeq", .{ .integer = synced_seq }) catch {};
+                }
+            }
         }
         if (target_rt.len > 0) {
-            var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
             const rt_dup = arena.dupe(u8, target_rt) catch return;
-            rs.put(arena, rt_dup, .{ .string = pid_dup }) catch {};
-            parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs }) catch {};
+            if (provider_id.len > 0) {
+                var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
+                rs.put(arena, rt_dup, .{ .string = pid_dup }) catch {};
+                parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs }) catch {};
+            }
+            if (advance_handoff and synced_seq > 0) {
+                var seqs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessionSeqs")) |v| (if (v == .object) v.object else .empty) else .empty;
+                seqs.put(arena, rt_dup, .{ .integer = synced_seq }) catch {};
+                parsed.value.object.put(arena, "RuntimeSessionSeqs", .{ .object = seqs }) catch {};
+            }
+            if (context_tokens > 0) {
+                var toks: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessionTokens")) |v| (if (v == .object) v.object else .empty) else .empty;
+                toks.put(arena, rt_dup, .{ .integer = context_tokens }) catch {};
+                parsed.value.object.put(arena, "RuntimeSessionTokens", .{ .object = toks }) catch {};
+            }
         }
         if (last_active.len > 0) {
             parsed.value.object.put(arena, "LastActiveAt", .{ .string = arena.dupe(u8, last_active) catch return }) catch return;
@@ -1701,6 +1740,31 @@ pub const Daemon = struct {
             saveProbeMapJson(a, self.data_dir, self.probe_json);
             return reply;
         }
+    }
+
+    /// Silently refreshes runtime & custom-provider quotas in daemon RAM without
+    /// holding `actor_mu` across network/CLI I/O, then broadcasts `QuotaUpdated`
+    /// so connected GUI windows sync cached quotas without auto-fetching on click.
+    pub fn refreshBackgroundQuotas(self: *Daemon) void {
+        if (self.stopping.load(.acquire) or std.mem.eql(u8, self.data_dir, ":memory:")) return;
+        const a = self.allocator;
+        if (self.probeRuntimes("", false, false)) |probe_res| {
+            a.free(probe_res);
+        } else |_| {}
+        if (self.stopping.load(.acquire)) return;
+        if (self.snapshotSettingsJsonAlloc()) |settings_snap| {
+            defer a.free(settings_snap);
+            if (providers_mod.fetchProviderQuotasJsonAlloc(a, self.data_dir, settings_snap, true)) |q_res| {
+                a.free(q_res);
+            } else |_| {}
+        } else |_| {}
+        if (self.stopping.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        if (self.stopping.load(.acquire)) return;
+        _ = self.store.emitEvent("QuotaUpdated", "quota", "", "", 0, null) catch 0;
+        self.event_cv.broadcast(io);
     }
 
     fn normalizeOsPathAlloc(a: Allocator, raw: []const u8) ![]u8 {
@@ -2359,6 +2423,7 @@ pub const Daemon = struct {
             const settings_snap = try self.snapshotSettingsJsonAlloc();
             defer a.free(settings_snap);
             var force = false;
+            var cached_only = false;
             const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
             if (trimmed.len > 0 and trimmed[0] == '{') {
                 if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
@@ -2367,10 +2432,13 @@ pub const Daemon = struct {
                         if (parsed.value.object.get("force")) |fv| if (fv == .bool) {
                             force = fv.bool;
                         };
+                        if (parsed.value.object.get("cached_only")) |cv| if (cv == .bool) {
+                            cached_only = cv.bool;
+                        };
                     }
                 } else |_| {}
             }
-            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAlloc(a, self.data_dir, settings_snap, force) };
+            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAllocMode(a, self.data_dir, settings_snap, force, cached_only) };
         }
         if (std.mem.eql(u8, method, "sandbox.config.get")) {
             var draft_cfg: ?[]u8 = null;
@@ -2677,7 +2745,7 @@ pub const Daemon = struct {
                 }
             }
             if (is_v2 and known_revs != null) {
-                const segs = try self.store.buildSnapshotV2SegmentsAlloc(thread_id, after_seq, known_revs.?);
+                const segs = try self.store.buildSnapshotV2SegmentsAlloc(thread_id, after_seq, cursor, known_revs.?);
                 return .{ .codec = .raw_segments, .body = segs };
             }
             const json_snap = try self.store.buildSnapshotV1JsonAlloc(thread_id, after_seq, cursor);
@@ -3213,8 +3281,21 @@ pub const Daemon = struct {
                     const prev_pid = jsonGetStr(parsed.value.object, "ProviderID");
                     var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
                     if (prev_pid.len > 0 and prev_rt.len > 0) {
-                        try rs.put(arena, try arena.dupe(u8, prev_rt), .{ .string = try arena.dupe(u8, prev_pid) });
+                        const prev_rt_dup = try arena.dupe(u8, prev_rt);
+                        try rs.put(arena, prev_rt_dup, .{ .string = try arena.dupe(u8, prev_pid) });
                         try parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs });
+                        // Seed departure watermark if not yet recorded (handles pre-existing sessions).
+                        var seqs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessionSeqs")) |v| (if (v == .object) v.object else .empty) else .empty;
+                        if (seqs.get(prev_rt) == null) {
+                            const max_seq = self.store.nextTimelineSeq(p.value.ThreadID) - 1;
+                            if (max_seq > 0) {
+                                try seqs.put(arena, prev_rt_dup, .{ .integer = max_seq });
+                                try parsed.value.object.put(arena, "RuntimeSessionSeqs", .{ .object = seqs });
+                            }
+                        }
+                    }
+                    if (prev_rt.len > 0) {
+                        try parsed.value.object.put(arena, "PendingHandoffFrom", .{ .string = try arena.dupe(u8, prev_rt) });
                     }
                     const restored = jsonGetStr(rs, next_rt);
                     try parsed.value.object.put(arena, "ProviderID", .{ .string = try arena.dupe(u8, restored) });

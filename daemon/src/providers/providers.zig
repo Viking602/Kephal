@@ -3740,6 +3740,13 @@ fn fetchProviderQuotaEntryJsonAlloc(
 
 /// Fetches live quota/balance telemetry for enabled custom model providers (60s cache unless `force`).
 pub fn fetchProviderQuotasJsonAlloc(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8, force: bool) ![]u8 {
+    return fetchProviderQuotasJsonAllocMode(a, data_dir, settings_wrapper_json, force, false);
+}
+
+/// Fetches quota/balance telemetry for enabled custom model providers.
+/// When `cached_only` is true and a cache entry exists for the current settings,
+/// returns the cached snapshot immediately from RAM without network I/O.
+pub fn fetchProviderQuotasJsonAllocMode(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8, force: bool, cached_only: bool) ![]u8 {
     if (std.mem.eql(u8, data_dir, ":memory:")) {
         return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
     }
@@ -3752,7 +3759,7 @@ pub fn fetchProviderQuotasJsonAlloc(a: Allocator, data_dir: []const u8, settings
         g_quota_cache.mu.lockUncancelable(io);
         defer g_quota_cache.mu.unlock(io);
         if (g_quota_cache.json) |cached| {
-            if (g_quota_cache.cfg_hash == cfg_hash and (now_ms - g_quota_cache.cached_at_ms) < 60_000) {
+            if (g_quota_cache.cfg_hash == cfg_hash and (cached_only or (now_ms - g_quota_cache.cached_at_ms) < 60_000)) {
                 return a.dupe(u8, cached);
             }
         }

@@ -295,6 +295,8 @@ pub fn main(init: std.process.Init) !void {
         subs.attach(d);
         const storage_bg = try @import("core/rpc/storage.zig").Background.start(a, d);
         defer storage_bg.stop(a);
+        const quota_bg = try @import("core/rpc/providers.zig").QuotaPoller.start(a, d);
+        defer quota_bg.stop(a);
         // Go WarmProbes: sync the local Magpie gateway once after start.
         const magpie_th = @import("core/rpc/providers.zig").startStartupSync(d);
         defer if (magpie_th) |t| t.join();
