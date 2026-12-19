@@ -432,6 +432,26 @@ pub fn tokenizeLine(allocator: Allocator, language: Language, line: []const u8, 
     return result;
 }
 
+/// Advances `state` across `line` without allocating any token slice.
+pub fn advanceLineState(language: Language, line: []const u8, state: *LineState) void {
+    if (language == .plain) {
+        state.* = .{};
+        return;
+    }
+    var scan = Scanner{ .line = line, .lang = language, .st = state.*, .indent = skipSpace(line, 0) };
+    if (language == .markdown) scan.prepareFence();
+    if (scan.st.carry == .yaml_scalar and line.len != 0) {
+        const indent = scan.indent;
+        if (indent < line.len and indent <= scan.st.carry.yaml_scalar) scan.st.carry = .normal;
+    }
+    while (scan.pos < line.len) {
+        const start = scan.pos;
+        _ = scan.next();
+        std.debug.assert(scan.pos > start);
+    }
+    state.* = scan.st;
+}
+
 /// Appends tokens with line-relative offsets. On failure, state and list contents are preserved.
 pub fn tokenizeLineInto(allocator: Allocator, language: Language, line: []const u8, state: *LineState, tokens: *std.ArrayList(Token)) !void {
     const old_len = tokens.items.len;
@@ -1564,4 +1584,23 @@ test "LineState survives empty lines and tokenizeLineInto reuses the caller's li
     try std.testing.expectEqual(@as(usize, 0), tokens.items[1].start);
     try std.testing.expectEqual(TokenKind.comment, tokens.items[1].kind);
     try std.testing.expect(state.carry == .normal);
+}
+
+test "advanceLineState matches tokenizeLine state across multiline constructs with zero allocations" {
+    const samples = [_]struct { lang: Language, lines: []const []const u8 }{
+        .{ .lang = .rust, .lines = &.{ "/* outer /* nested", "still comment */", "still outer */ let s = r#\"raw", "end\"#;" } },
+        .{ .lang = .python, .lines = &.{ "x = \"\"\"hello", "multiline", "\"\"\" + 1" } },
+        .{ .lang = .markdown, .lines = &.{ "```go", "/* block", "comment */", "```", "plain" } },
+        .{ .lang = .yaml, .lines = &.{ "desc: |", "  line 1", "  line 2", "next: true" } },
+    };
+    for (samples) |case| {
+        var st_tok: LineState = .{};
+        var st_adv: LineState = .{};
+        for (case.lines) |line| {
+            const toks = try tokenizeLine(std.testing.allocator, case.lang, line, &st_tok);
+            std.testing.allocator.free(toks);
+            advanceLineState(case.lang, line, &st_adv);
+            try std.testing.expect(std.meta.eql(st_tok, st_adv));
+        }
+    }
 }

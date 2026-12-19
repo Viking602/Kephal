@@ -532,6 +532,71 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
     }
 }
 
+/// Translucent Liquid Glass header bar for the main stage (regular Chat & Bot headers).
+/// When `live_glass` is true and transparency is enabled, emits a quarter-resolution
+/// (`down=4`, `blur >= 8px`) retained `backdropGlassLens` so scrolled messages frost
+/// smoothly behind the header while keeping GPU cost flat (0 blur passes at rest or
+/// when only the composer/bottom updates, and ~1/16th pixel area during scroll),
+/// paired with a luminous inner edge catchlight, crisp 1px bottom divider hairline,
+/// and a soft 7px downward scroll-lip shadow (`conv-scroll-lip`).
+pub fn paintIslandHeaderGlass(c: *C, r: Rect, scroll_y: f64, live_glass: bool) !void {
+    if (r.isEmpty()) return;
+    const p = c.palette;
+    const base = islandTint(p, .stage).rgb;
+    const tint_rgb = p.toolbar;
+
+    if (p.glass_level <= 0.005) {
+        try c.box(r, 0, alpha(base, 1));
+    } else if (live_glass) {
+        const q = c.pixels(r);
+        // Theme-matched translucent tint (using `p.toolbar`, matching the Workspace right-island
+        // header and top command bar) without white-bleaching tone lift so the theme's own
+        // atmospheric wash (e.g. FireFly mint/warm parchment) shines faithfully through the glass.
+        const tint_a: f32 = if (p.preset == .graphite)
+            (if (p.dark) @as(f32, 0.36) else 0.34)
+        else if (p.dark)
+            0.28
+        else
+            0.24;
+        const fill = alpha(tint_rgb, theme.glassTint(tint_a, p.glass_level));
+        var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.56, clear);
+        // Guarantee physical blur >= 8px so Scene.backdrop always runs at quarter-resolution
+        // (down=4, 1/16th pixels) across 100%..200% DPI without GPU spikes during scroll.
+        lens.blur = @max(@as(f32, 8.0), theme.glassBlur(5.5, p.glass_level) * c.scale);
+        lens.lens[0] = @min(lens.lens[0], 10 * c.scale);
+        lens.lens[1] = lens.lens[0] * 0.65;
+        lens.lens[2] = 0;
+        // Preserve authentic theme luminance & chroma (no white-out lift in light mode).
+        lens.tone = if (p.dark) .{ 0.02, 0.98, 1.0, 1.14 } else .{ 0.0, 1.0, 1.0, 1.12 };
+        try c.scene.backdropGlassLens(q, 0, lens);
+    } else {
+        try c.box(r, 0, alpha(tint_rgb, theme.glassTint(if (p.dark) 0.38 else 0.44, p.glass_level)));
+    }
+
+    if (p.glass_level > 0.005 and r.h > 2) {
+        const lip_glint = scaleGlassSheen(alpha(white, if (p.dark) 0.06 else 0.26), p.glass_level);
+        if (lip_glint[3] > 0.001) {
+            try c.box(ui.rect(r.x, r.bottom() - 2, r.w, 1), 0, lip_glint);
+        }
+    }
+    const scroll_k: f32 = if (scroll_y > 1.0) @floatCast(std.math.clamp((scroll_y - 1.0) / 14.0, 0.0, 1.0)) else 0;
+    const divider = if (scroll_k > 0.01)
+        theme.mix(p.border_subtle, p.border, 0.35 * scroll_k)
+    else
+        p.border_subtle;
+    try c.box(ui.rect(r.x, r.bottom() - 1, r.w, 1), 0, divider);
+
+    if (scroll_k > 0.01) {
+        const lip_col = if (p.dark) ink(0, 0.24 * scroll_k) else ink(0x141a24, 0.055 * scroll_k);
+        if (lip_col[3] > 0.001) {
+            try linear(c, ui.rect(r.x, r.bottom(), r.w, 7), 0, 180, &.{
+                stop(0, lip_col),
+                stop(1, clear),
+            });
+        }
+    }
+}
+
 pub fn floatingDockGlassTint(p: Palette, elevated: bool) Color {
     return switch (p.preset) {
         .spring_missive => if (p.dark) (if (elevated) ink(0x1c233a, 0.30) else ink(0x181e32, 0.22)) else alpha(white, if (elevated) 0.26 else 0.16),

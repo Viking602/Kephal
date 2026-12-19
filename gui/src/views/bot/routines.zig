@@ -84,7 +84,7 @@ pub const Form = struct {
         return f.kind == .after or f.kind == .every;
     }
 
-    fn choice(f: *const Form) Routine {
+    fn choice(f: *Form) Routine {
         const text = std.mem.trim(u8, f.when.text(), " \t");
         return .{
             .id = f.target,

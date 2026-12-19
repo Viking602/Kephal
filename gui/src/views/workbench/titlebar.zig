@@ -61,9 +61,9 @@ fn glassChoiceTrackColors(p: b.ui.theme.Palette) b.ui.glass.ChoiceTrack {
 }
 
 fn monoTextWidth(c: *b.C, label: []const u8, px: f32, weight: w.FontWeight) !f32 {
-    var line = try c.text.layoutLines(c.temp(), label, .{ .px = px * c.scale, .weight = weight, .mono = true }, 0, .none, false);
-    defer line.deinit();
-    return @ceil(line.metrics.width / c.scale);
+    if (label.len == 0) return 0;
+    const m = try c.text.measure(label, .{ .px = px * c.scale, .weight = weight, .mono = true }, 0);
+    return @ceil(m.width / c.scale);
 }
 
 fn paintBrand(c: *b.C, x: f32, bar: b.R) !f32 {

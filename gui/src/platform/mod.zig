@@ -118,7 +118,9 @@ pub fn updateIme(window: *Window, target: ?ImeTarget) void {
 }
 
 /// Global ceiling on interactive and animation frame pacing across all displays.
-pub const max_frame_hz: u32 = 240;
+/// 250 Hz keeps 240/165/160/144/120 Hz monitors at native refresh while giving 500 Hz
+/// monitors an exact 2:1 VBlank divisor without beat-frequency judder.
+pub const max_frame_hz: u32 = 250;
 /// Ceiling for wheel / trackpad scroll inertia (120 Hz keeps motion silky while halving DWM overhead).
 pub const scroll_frame_hz: u32 = 120;
 /// Ceiling for continuous ambient / streaming animations (stream pacer, shimmer, spinners).
@@ -220,7 +222,16 @@ pub fn currentPid() u32 {
 /// Ask the system C allocator to return unused dirty pages to the OS after
 /// releasing caches or entering an idle/background state.
 pub fn reclaimAllocatorMemory() void {
-    if (builtin.os.tag == .macos or builtin.os.tag == .linux) impl.reclaimAllocatorMemory();
+    if (builtin.os.tag == .windows or builtin.os.tag == .macos or builtin.os.tag == .linux) impl.reclaimAllocatorMemory();
+}
+
+/// Aggressively trim process residency when the window is minimized, occluded, or hidden.
+pub fn reclaimBackgroundMemory() void {
+    if (builtin.os.tag == .windows) {
+        impl.reclaimBackgroundMemory();
+    } else if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
+        impl.reclaimAllocatorMemory();
+    }
 }
 
 pub fn systemPrefersDark() bool {

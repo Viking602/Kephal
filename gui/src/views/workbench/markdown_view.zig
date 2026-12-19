@@ -10,6 +10,137 @@ const syntax = b.rich.syntax;
 const mermaid = @import("mermaid_view.zig");
 const alpha = b.ui.theme.withAlpha;
 
+const DocScanMeta = struct {
+    src_len: usize = 0,
+    head_hash: u64 = 0,
+    has_details: bool = false,
+    has_pictures: bool = false,
+    has_directives: bool = false,
+};
+
+const DocBlockLayoutConfig = struct {
+    width_q: i32,
+    base_q: i32,
+    line_h_q: i32,
+    scale_q: u16,
+    font_sig: u32,
+    theme_sig: u64,
+    trim_trailing_gap: bool,
+};
+
+const DocBlockLayout = struct {
+    cfg: DocBlockLayoutConfig,
+    doc_sig: u64 = 0,
+    settled_blocks: usize = 0,
+    settled_src_end: usize = 0,
+    settled_prefix_sig: u64 = 0,
+    settled_last_kind: md.BlockKind = .paragraph,
+    offsets: std.ArrayList(f32) = .empty,
+    has_dynamic: bool = false,
+    touched: u64 = 0,
+
+    fn deinit(self: *DocBlockLayout, a: std.mem.Allocator) void {
+        self.offsets.deinit(a);
+    }
+
+    fn matchesPrefix(self: *const DocBlockLayout, cfg: DocBlockLayoutConfig, doc: *const md.Document, max_settled: usize) bool {
+        if (!std.meta.eql(self.cfg, cfg)) return false;
+        if (self.settled_blocks == 0 or self.settled_blocks > max_settled) return false;
+        if (self.offsets.items.len < self.settled_blocks + 1) return false;
+        const last_block = doc.blocks[self.settled_blocks - 1];
+        if (last_block.source.end != self.settled_src_end or last_block.kind != self.settled_last_kind) return false;
+        if (self.settled_src_end > doc.source.len) return false;
+        return prefixSignature(doc.source[0..self.settled_src_end]) == self.settled_prefix_sig;
+    }
+};
+
+fn docLayoutSig(doc: *const md.Document) u64 {
+    const src = doc.source;
+    var h = std.hash.Wyhash.init(0x0b10c451);
+    const blocks_ptr: usize = @intFromPtr(doc.blocks.ptr);
+    h.update(std.mem.asBytes(&blocks_ptr));
+    h.update(std.mem.asBytes(&src.len));
+    h.update(std.mem.asBytes(&doc.blocks.len));
+    h.update(std.mem.asBytes(&doc.spans.len));
+    if (src.len <= 96) {
+        h.update(src);
+    } else {
+        h.update(src[0..32]);
+        const mid = (src.len / 2) - 16;
+        h.update(src[mid..][0..32]);
+        h.update(src[src.len - 32 ..]);
+    }
+    return h.final();
+}
+
+const CachedCodeLine = struct {
+    start: usize,
+    end: usize,
+    tokens: []const syntax.Token,
+};
+
+const StreamingCodeState = struct {
+    arena: std.heap.ArenaAllocator,
+    lang: syntax.Language = .plain,
+    settled_bytes: usize = 0,
+    prefix_hash: u64 = 0,
+    line_state: syntax.LineState = .{},
+    lines: std.ArrayList(CachedCodeLine) = .empty,
+    flow: *inline_flow.StreamingFlow,
+    layout_line_builds: usize = 0,
+    touched: u64 = 0,
+
+    fn create(a: std.mem.Allocator) !*StreamingCodeState {
+        const self = try a.create(StreamingCodeState);
+        errdefer a.destroy(self);
+        const flow = try inline_flow.StreamingFlow.create(a, 19);
+        self.* = .{
+            .arena = std.heap.ArenaAllocator.init(a),
+            .flow = flow,
+        };
+        return self;
+    }
+    fn ensureUniqueFlow(self: *StreamingCodeState, a: std.mem.Allocator) !void {
+        if (self.flow.refs <= 1) return;
+        const fresh = try inline_flow.StreamingFlow.create(a, self.flow.line);
+        self.flow.release();
+        self.flow = fresh;
+    }
+    fn reset(self: *StreamingCodeState, a: std.mem.Allocator, lang: syntax.Language) !void {
+        _ = self.arena.reset(.retain_capacity);
+        self.lines.clearRetainingCapacity();
+        self.lang = lang;
+        self.settled_bytes = 0;
+        self.prefix_hash = 0;
+        self.line_state = .{};
+        try self.ensureUniqueFlow(a);
+        self.flow.resetLayout(null, 19);
+    }
+    fn destroy(self: *StreamingCodeState, a: std.mem.Allocator) void {
+        self.flow.release();
+        self.lines.deinit(a);
+        self.arena.deinit();
+        a.destroy(self);
+    }
+};
+
+fn prefixSignature(bytes: []const u8) u64 {
+    if (bytes.len <= 64) return std.hash.Wyhash.hash(0x51a9c0de, bytes);
+    var h = std.hash.Wyhash.init(0x51a9c0de);
+    h.update(bytes[0..32]);
+    h.update(bytes[bytes.len - 32 ..]);
+    h.update(std.mem.asBytes(&bytes.len));
+    return h.final();
+}
+
+fn scanSliceFlags(slice: []const u8) struct { details: bool, pictures: bool, directives: bool } {
+    return .{
+        .details = std.ascii.findIgnoreCase(slice, "<details") != null,
+        .pictures = std.ascii.findIgnoreCase(slice, "<picture") != null or std.ascii.findIgnoreCase(slice, "<img") != null,
+        .directives = std.ascii.findIgnoreCase(slice, ":codex-") != null or std.ascii.findIgnoreCase(slice, ":file-citation") != null,
+    };
+}
+
 /// Optional lifetime for diagram choices across virtualized rows. A custom host can
 /// install a one-shot wake callback (deadline in UiContext.now seconds).
 pub const MarkdownState = struct {
@@ -17,14 +148,33 @@ pub const MarkdownState = struct {
     details_open: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     mermaid_requested: std.AutoHashMapUnmanaged(u64, void) = .empty,
     fragments: std.AutoHashMapUnmanaged(u64, *md.Document) = .empty,
-    flow_cache: std.AutoHashMapUnmanaged(u64, inline_flow.CachedFlow) = .empty,
+    flow_cache: std.AutoHashMapUnmanaged(u64, *inline_flow.CachedFlow) = .empty,
+    doc_scans: std.AutoHashMapUnmanaged(u64, DocScanMeta) = .empty,
+    doc_layouts: std.AutoHashMapUnmanaged(u64, DocBlockLayout) = .empty,
+    code_tokens: std.AutoHashMapUnmanaged(u64, *StreamingCodeState) = .empty,
+    prose_streams: std.AutoHashMapUnmanaged(u64, *inline_flow.StreamingProseCache) = .empty,
     streaming_key: ?u64 = null,
     wake_at: ?*const fn (*b.C, f64) void = null,
 
     pub fn clearFlowCache(self: *MarkdownState) void {
         var it = self.flow_cache.valueIterator();
-        while (it.next()) |cf| cf.deinit();
+        while (it.next()) |cf| cf.*.release();
         self.flow_cache.clearRetainingCapacity();
+    }
+    fn clearDocLayouts(self: *MarkdownState, allocator: std.mem.Allocator) void {
+        var it = self.doc_layouts.valueIterator();
+        while (it.next()) |dl| dl.deinit(allocator);
+        self.doc_layouts.clearRetainingCapacity();
+    }
+    fn clearCodeTokens(self: *MarkdownState, allocator: std.mem.Allocator) void {
+        var it = self.code_tokens.valueIterator();
+        while (it.next()) |st| st.*.destroy(allocator);
+        self.code_tokens.clearRetainingCapacity();
+    }
+    fn clearProseStreams(self: *MarkdownState) void {
+        var it = self.prose_streams.valueIterator();
+        while (it.next()) |ps| ps.*.destroy();
+        self.prose_streams.clearRetainingCapacity();
     }
     pub fn trimStaleFlows(self: *MarkdownState, current_serial: u64, max_age: u64) void {
         var victims: [64]u64 = undefined;
@@ -32,7 +182,7 @@ pub const MarkdownState = struct {
             var removed: usize = 0;
             var it = self.flow_cache.iterator();
             while (it.next()) |kv| {
-                if (current_serial -| kv.value_ptr.touched > max_age) {
+                if (current_serial -| kv.value_ptr.*.touched > max_age) {
                     victims[removed] = kv.key_ptr.*;
                     removed += 1;
                     if (removed == victims.len) break;
@@ -41,8 +191,7 @@ pub const MarkdownState = struct {
             if (removed == 0) break;
             for (victims[0..removed]) |vk| {
                 if (self.flow_cache.fetchRemove(vk)) |gone| {
-                    var cf = gone.value;
-                    cf.deinit();
+                    gone.value.release();
                 }
             }
         }
@@ -54,16 +203,54 @@ pub const MarkdownState = struct {
             allocator.destroy(ptr.*);
         }
         self.fragments.clearRetainingCapacity();
+        self.doc_scans.clearRetainingCapacity();
+        self.clearDocLayouts(allocator);
+        self.clearCodeTokens(allocator);
+        self.clearProseStreams();
         self.clearFlowCache();
     }
     pub fn deinit(self: *MarkdownState, allocator: std.mem.Allocator) void {
         self.clearFragments(allocator);
         self.fragments.deinit(allocator);
         self.flow_cache.deinit(allocator);
+        self.doc_scans.deinit(allocator);
+        self.doc_layouts.deinit(allocator);
+        self.code_tokens.deinit(allocator);
+        self.prose_streams.deinit(allocator);
         self.source_blocks.deinit(allocator);
         self.details_open.deinit(allocator);
         self.mermaid_requested.deinit(allocator);
         self.* = .{};
+    }
+
+    fn docScan(self: *MarkdownState, allocator: std.mem.Allocator, key: u64, src: []const u8) DocScanMeta {
+        const head_len = @min(src.len, 32);
+        const head_hash = std.hash.Wyhash.hash(0x2d0c5ca4, src[0..head_len]);
+        if (self.doc_scans.getPtr(key)) |meta| {
+            if (meta.src_len == src.len and meta.head_hash == head_hash) return meta.*;
+            if (src.len > meta.src_len and meta.src_len >= 32 and meta.head_hash == head_hash) {
+                const tail_start = meta.src_len -| 16;
+                const flags = scanSliceFlags(src[tail_start..]);
+                meta.src_len = src.len;
+                meta.has_details = meta.has_details or flags.details;
+                meta.has_pictures = meta.has_pictures or flags.pictures;
+                meta.has_directives = meta.has_directives or flags.directives;
+                return meta.*;
+            }
+        }
+        const flags = scanSliceFlags(src);
+        const next = DocScanMeta{
+            .src_len = src.len,
+            .head_hash = head_hash,
+            .has_details = flags.details,
+            .has_pictures = flags.pictures,
+            .has_directives = flags.directives,
+        };
+        if (self.doc_scans.count() >= 512 and !self.doc_scans.contains(key)) {
+            self.doc_scans.clearRetainingCapacity();
+        }
+        self.doc_scans.put(allocator, key, next) catch {};
+        return next;
     }
 };
 
@@ -98,43 +285,57 @@ fn makeFlowCacheKey(c: *const b.C, area_w: f32, line: f32, content_hash: u64, pr
     };
 }
 
-fn lookupCachedFlow(state: ?*MarkdownState, cache_id: u64, ck: inline_flow.CacheKey, serial: u64) ?*const inline_flow.CachedFlow {
+fn lookupCachedFlow(c: *b.C, state: ?*MarkdownState, cache_id: u64, ck: inline_flow.CacheKey, serial: u64) ?*inline_flow.CachedFlow {
     const s = state orelse return null;
-    if (s.flow_cache.getPtr(cache_id)) |entry| {
+    if (s.flow_cache.get(cache_id)) |entry| {
         if (std.meta.eql(entry.key, ck)) {
             entry.touched = serial;
+            if (c.profiler.enabled) c.profiler.current_work.flow_hits +|= 1;
             return entry;
         }
     }
+    if (c.profiler.enabled) c.profiler.current_work.flow_misses +|= 1;
     return null;
 }
 
-fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_id: u64, flow: *const Flow, ck: inline_flow.CacheKey, serial: u64) !?*const inline_flow.CachedFlow {
+fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_id: u64, flow: *const Flow, ck: inline_flow.CacheKey, serial: u64) !?*inline_flow.CachedFlow {
     const s = state orelse return null;
-    const max_cached_flows: usize = 1024;
-    while (s.flow_cache.count() >= max_cached_flows and !s.flow_cache.contains(cache_id)) {
-        // Evict the least-recently-used off-screen block.
-        var oldest_key: ?u64 = null;
-        var oldest_touched: u64 = std.math.maxInt(u64);
-        var it = s.flow_cache.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.touched != serial and kv.value_ptr.touched < oldest_touched) {
-                oldest_touched = kv.value_ptr.touched;
-                oldest_key = kv.key_ptr.*;
+    const max_cached_flows: usize = 2048;
+    if (s.flow_cache.count() >= max_cached_flows and !s.flow_cache.contains(cache_id)) {
+        // Batch-evict the oldest quarter of off-screen entries in one scan so
+        // large tables and long transcripts stay amortized O(1) instead of O(N^2).
+        const target_evict: usize = 256;
+        var min_t: u64 = std.math.maxInt(u64);
+        var max_t: u64 = 0;
+        var it0 = s.flow_cache.valueIterator();
+        while (it0.next()) |cf| {
+            if (cf.*.touched == serial) continue;
+            min_t = @min(min_t, cf.*.touched);
+            max_t = @max(max_t, cf.*.touched);
+        }
+        if (min_t <= max_t) {
+            const cutoff = min_t + (max_t - min_t) / 2;
+            var victims: [target_evict]u64 = undefined;
+            var count: usize = 0;
+            var it1 = s.flow_cache.iterator();
+            while (it1.next()) |kv| {
+                if (kv.value_ptr.*.touched != serial and kv.value_ptr.*.touched <= cutoff) {
+                    victims[count] = kv.key_ptr.*;
+                    count += 1;
+                    if (count == victims.len) break;
+                }
+            }
+            for (victims[0..count]) |vk| {
+                if (s.flow_cache.fetchRemove(vk)) |gone| gone.value.release();
             }
         }
-        const victim = oldest_key orelse break;
-        if (s.flow_cache.fetchRemove(victim)) |gone| {
-            var cf = gone.value;
-            cf.deinit();
-        }
     }
-    var next = try flow.toCached(allocator, ck, serial);
-    errdefer next.deinit();
+    const next = try flow.toCached(allocator, ck, serial);
+    errdefer next.release();
     const slot = try s.flow_cache.getOrPut(allocator, cache_id);
-    if (slot.found_existing) slot.value_ptr.deinit();
+    if (slot.found_existing) slot.value_ptr.*.release();
     slot.value_ptr.* = next;
-    return slot.value_ptr;
+    return next;
 }
 const rect = b.rect;
 const Ink = b.w.Color;
@@ -159,6 +360,14 @@ pub const ProseOptions = struct {
         const pos = opts.offset + block_source_end;
         const orig_end = if (opts.projection) |proj| proj.original(pos) else pos;
         return orig_end <= track.settledPrefix();
+    }
+
+    fn blockCanCache(opts: ProseOptions, block_source_end: usize, is_last: bool) bool {
+        // Never insert the actively growing last block into `flow_cache` (even during
+        // `measureLiveTail` where `reveal == null`): it changes every frame and would
+        // churn the allocator and evict settled blocks.
+        if (opts.streaming and is_last) return false;
+        return opts.blockSettled(block_source_end);
     }
 };
 
@@ -457,13 +666,187 @@ fn mermaidLine(flow: *Flow, line: []const u8) !void {
     }
 }
 const PreparedCode = union(enum) {
-    cached: *const inline_flow.CachedFlow,
+    cached: *inline_flow.CachedFlow,
+    streaming: struct {
+        flow: *inline_flow.StreamingFlow,
+        tail: ?Flow = null,
+        tail_byte_offset: usize = 0,
+        src: []const u8,
+        source_base: usize = 0,
+        reveal: ?*const @import("stream_pacer.zig").StreamReveal = null,
+        projection: ?*const inline_flow.Projection = null,
+        height: f32 = 0,
+    },
     live: Flow,
 };
 
-fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool, state: ?*MarkdownState, opts: ProseOptions, start: usize, source_end: usize) !PreparedCode {
+fn emitCoalescedTokens(flow: *Flow, c: *b.C, line: []const u8, tokens: []const syntax.Token, style: Style) !void {
+    if (tokens.len == 0) return;
+    var seg_start: usize = tokens[0].start;
+    var seg_end: usize = tokens[0].start + tokens[0].len;
+    var seg_ink = tokenInk(c, tokens[0].kind);
+    for (tokens[1..]) |tok| {
+        const ink = tokenInk(c, tok.kind);
+        if (tok.start == seg_end and std.meta.eql(ink, seg_ink)) {
+            seg_end = tok.start + tok.len;
+        } else {
+            try flow.run(line[seg_start..seg_end], style, seg_ink);
+            seg_start = tok.start;
+            seg_end = tok.start + tok.len;
+            seg_ink = ink;
+        }
+    }
+    try flow.run(line[seg_start..seg_end], style, seg_ink);
+}
+
+fn populateCodeFlow(
+    flow: *Flow,
+    f: *b.Frame,
+    src: []const u8,
+    lang: []const u8,
+) !void {
     const c = f.c;
-    const can_cache = state != null and opts.blockSettled(source_end);
+    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    if (std.ascii.eqlIgnoreCase(lang, "mermaid")) {
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            try mermaidLine(flow, line);
+            try flow.run(raw[line.len..], style, c.palette.text);
+            if (lines.index != null) try flow.run("\n", style, c.palette.text);
+        }
+        return;
+    }
+    const lang_id = syntax.normalizeLanguage(lang);
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    var ls: syntax.LineState = .{};
+    var scratch_toks: std.ArrayList(syntax.Token) = .empty;
+    defer scratch_toks.deinit(c.temp());
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        scratch_toks.clearRetainingCapacity();
+        try syntax.tokenizeLineInto(c.temp(), lang_id, line, &ls, &scratch_toks);
+        try emitCoalescedTokens(flow, c, line, scratch_toks.items, style);
+        try flow.run(raw[line.len..], style, c.palette.text);
+        if (lines.index != null) try flow.run("\n", style, c.palette.text);
+    }
+}
+
+fn makeStreamingLayoutKey(c: *const b.C, area_w: f32, line: f32, prose: Ink) inline_flow.StreamingLayoutKey {
+    const sans, const mono = c.text.fontKeys();
+    return .{
+        .width_q = @intFromFloat(@round(@max(0, area_w) * 4)),
+        .line_q = @intFromFloat(@round(@max(0, line) * 4)),
+        .scale_q = @intFromFloat(std.math.clamp(@round(c.scale * 16), 1, 65535)),
+        .font_sig = (@as(u32, sans) << 16) | mono,
+        .theme_sig = themeSignature(c, prose),
+    };
+}
+
+fn prepareStreamingCode(
+    f: *b.Frame,
+    key: u64,
+    area: b.R,
+    src: []const u8,
+    lang: []const u8,
+    draw: bool,
+    ms: *MarkdownState,
+    opts: ProseOptions,
+    start: usize,
+) !?PreparedCode {
+    if (std.ascii.eqlIgnoreCase(lang, "mermaid")) return null;
+    const last_nl = std.mem.lastIndexOfScalar(u8, src, '\n') orelse return null;
+    const c = f.c;
+    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    const lang_id = syntax.normalizeLanguage(lang);
+    const settled_end = last_nl + 1;
+    const cache_id = b.keyId(key, "code.stream");
+    const entry = ms.code_tokens.get(cache_id) orelse blk: {
+        if (ms.code_tokens.count() >= 16) ms.clearCodeTokens(f.s.allocator);
+        const created = try StreamingCodeState.create(f.s.allocator);
+        errdefer created.destroy(f.s.allocator);
+        try ms.code_tokens.put(f.s.allocator, cache_id, created);
+        break :blk created;
+    };
+    entry.touched = c.serial;
+    // Release prior frame's FrameShapes refs before mutating `entry.flow` in place.
+    f.s.timeline.shapes.begin(c.serial);
+    const prefix_matches = entry.lang == lang_id and
+        entry.settled_bytes <= settled_end and
+        (entry.settled_bytes == 0 or entry.prefix_hash == prefixSignature(src[0..entry.settled_bytes]));
+    if (!prefix_matches) try entry.reset(f.s.allocator, lang_id);
+    if (entry.settled_bytes < settled_end) {
+        var scratch_toks: std.ArrayList(syntax.Token) = .empty;
+        defer scratch_toks.deinit(c.temp());
+        const arena_a = entry.arena.allocator();
+        var pos = entry.settled_bytes;
+        while (pos < settled_end) {
+            const nl = std.mem.indexOfScalarPos(u8, src, pos, '\n') orelse settled_end;
+            const raw = src[pos..nl];
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            scratch_toks.clearRetainingCapacity();
+            try syntax.tokenizeLineInto(c.temp(), lang_id, line, &entry.line_state, &scratch_toks);
+            const duped = try arena_a.dupe(syntax.Token, scratch_toks.items);
+            try entry.lines.append(f.s.allocator, .{ .start = pos, .end = nl, .tokens = duped });
+            pos = nl + 1;
+        }
+        entry.settled_bytes = settled_end;
+        entry.prefix_hash = prefixSignature(src[0..settled_end]);
+    }
+
+    const lk = makeStreamingLayoutKey(c, area.w, 19, c.palette.text);
+    const layout_matches = if (entry.flow.layout_key) |prev_lk| std.meta.eql(prev_lk, lk) else false;
+    if (!layout_matches) {
+        try entry.ensureUniqueFlow(f.s.allocator);
+        entry.flow.resetLayout(lk, 19);
+    }
+    if (entry.flow.laid_lines < entry.lines.items.len) {
+        try entry.ensureUniqueFlow(f.s.allocator);
+        if (entry.flow.layout_key == null) entry.flow.layout_key = lk;
+        for (entry.lines.items[entry.flow.laid_lines..]) |cl| {
+            const raw = src[cl.start..cl.end];
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            var line_flow = Flow.init(f, key, rect(0, 0, area.w, 0), 19, false);
+            line_flow.capture = true;
+            line_flow.source_cursor = 0;
+            try emitCoalescedTokens(&line_flow, c, line, cl.tokens, style);
+            try line_flow.layout(false);
+            try entry.flow.appendLineFlow(&line_flow, cl.start);
+            entry.layout_line_builds += 1;
+        }
+    }
+
+    const raw_tail = src[settled_end..];
+    var tail_opt: ?Flow = null;
+    var tail_h: f32 = 0;
+    if (raw_tail.len > 0) {
+        var tail_ls = entry.line_state;
+        const tail_line = std.mem.trimEnd(u8, raw_tail, "\r");
+        const tail_tokens = try syntax.tokenizeLine(c.temp(), lang_id, tail_line, &tail_ls);
+        var tail_flow = Flow.init(f, key, rect(0, entry.flow.height, area.w, 0), 19, draw);
+        tail_flow.capture = draw;
+        tail_flow.source_cursor = 0;
+        try emitCoalescedTokens(&tail_flow, c, tail_line, tail_tokens, style);
+        try tail_flow.layout(false);
+        tail_h = tail_flow.height;
+        tail_opt = tail_flow;
+    }
+
+    return .{ .streaming = .{
+        .flow = entry.flow,
+        .tail = tail_opt,
+        .tail_byte_offset = settled_end,
+        .src = src,
+        .source_base = opts.offset + start,
+        .reveal = if (draw) opts.reveal else null,
+        .projection = opts.projection,
+        .height = entry.flow.height + tail_h,
+    } };
+}
+
+fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool, state: ?*MarkdownState, opts: ProseOptions, start: usize, source_end: usize, block_closed: bool) !PreparedCode {
+    const c = f.c;
+    const can_cache = state != null and block_closed and opts.blockSettled(source_end);
     if (can_cache) {
         var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
         h.update(lang);
@@ -471,48 +854,30 @@ fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []co
         h.update(src);
         const ck = makeFlowCacheKey(c, area.w, 19, h.final(), c.palette.text);
         const cache_id = b.keyId(key, "code.body");
-        if (lookupCachedFlow(state, cache_id, ck, c.serial)) |cached| {
+        if (lookupCachedFlow(c, state, cache_id, ck, c.serial)) |cached| {
             return .{ .cached = cached };
         }
         var flow = Flow.init(f, key, rect(0, 0, area.w, 0), 19, false);
         flow.capture = true;
-        const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
-        var lines = std.mem.splitScalar(u8, src, '\n');
-        var ls: syntax.LineState = .{};
-        while (lines.next()) |raw| {
-            const line = std.mem.trimEnd(u8, raw, "\r");
-            if (std.ascii.eqlIgnoreCase(lang, "mermaid")) {
-                try mermaidLine(&flow, line);
-            } else {
-                const tokens = try syntax.tokenizeLine(c.temp(), syntax.normalizeLanguage(lang), line, &ls);
-                for (tokens) |token| try flow.run(line[token.start..][0..token.len], style, tokenInk(c, token.kind));
-            }
-            try flow.run(raw[line.len..], style, c.palette.text);
-            if (lines.index != null) try flow.run("\n", style, c.palette.text);
-        }
+        try populateCodeFlow(&flow, f, src, lang);
         try flow.layout(true);
         if (try storeCachedFlow(state, f.s.allocator, cache_id, &flow, ck, c.serial)) |cached| {
+            if (state) |ms| if (ms.code_tokens.fetchRemove(b.keyId(key, "code.stream"))) |gone| {
+                gone.value.destroy(f.s.allocator);
+            };
             return .{ .cached = cached };
         }
         return .{ .live = flow };
     }
+    if (state) |ms| {
+        if (try prepareStreamingCode(f, key, area, src, lang, draw, ms, opts, start)) |prepared| {
+            return prepared;
+        }
+    }
     var flow = Flow.init(f, key, area, 19, draw);
     opts.bind(&flow, start);
     flow.stream_context = .code;
-    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
-    var lines = std.mem.splitScalar(u8, src, '\n');
-    var ls: syntax.LineState = .{};
-    while (lines.next()) |raw| {
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        if (std.ascii.eqlIgnoreCase(lang, "mermaid")) {
-            try mermaidLine(&flow, line);
-        } else {
-            const tokens = try syntax.tokenizeLine(c.temp(), syntax.normalizeLanguage(lang), line, &ls);
-            for (tokens) |token| try flow.run(line[token.start..][0..token.len], style, tokenInk(c, token.kind));
-        }
-        try flow.run(raw[line.len..], style, c.palette.text);
-        if (lines.index != null) try flow.run("\n", style, c.palette.text);
-    }
+    try populateCodeFlow(&flow, f, src, lang);
     try flow.layout(true);
     return .{ .live = flow };
 }
@@ -546,7 +911,7 @@ fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R
             h.update(doc.text(cell.text));
             const ck = makeFlowCacheKey(c, cell_w, 13 * 1.64, h.final(), prose);
             cell_keys[idx] = ck;
-            if (lookupCachedFlow(state, cell_id, ck, c.serial)) |cf| {
+            if (lookupCachedFlow(c, state, cell_id, ck, c.serial)) |cf| {
                 heights[cell.row] = @max(heights[cell.row], cf.height + 10);
                 continue;
             }
@@ -587,7 +952,7 @@ fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R
             if (inner.w < 20) try c.scene.pushClip(c.pixels(col), 0);
             defer if (inner.w < 20) c.scene.popClip() catch unreachable;
             if (can_cache) {
-                if (lookupCachedFlow(state, cell_sel_id, cell_keys[index], c.serial)) |cf| {
+                if (lookupCachedFlow(c, state, cell_sel_id, cell_keys[index], c.serial)) |cf| {
                     _ = try cf.paint(f, key, cell_sel_id, inner, true);
                     continue;
                 }
@@ -820,9 +1185,10 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     else if (bmp_tex != null)
         bmp_h
     else blk: {
-        prepared_code = try prepareCodeBody(f, key, code_area, src, lang, draw, state, opts, block.raw_code.range.start, block.source.end);
+        prepared_code = try prepareCodeBody(f, key, code_area, src, lang, draw, state, opts, block.raw_code.range.start, block.source.end, block.closed);
         break :blk hybrid_banner_h + switch (prepared_code.?) {
             .cached => |cf| cf.height,
+            .streaming => |sf| sf.height,
             .live => |*lf| lf.height,
         };
     };
@@ -931,6 +1297,17 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
         }
         if (prepared_code) |*pc| switch (pc.*) {
             .cached => |cf| _ = try cf.paint(f, key, b.keyId(key, "text"), code_area, true),
+            .streaming => |*sf| try sf.flow.paintWithTail(
+                f,
+                b.keyId(key, "text"),
+                code_area,
+                sf.src,
+                if (sf.tail) |*tf| tf else null,
+                sf.tail_byte_offset,
+                sf.source_base,
+                sf.reveal,
+                sf.projection,
+            ),
             .live => |*lf| try lf.paint(),
         };
     }
@@ -950,7 +1327,7 @@ fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area
     const body = area.inset(.{ .left = 17, .right = 14, .top = 35 });
     const line_h = size * opts.line_height;
     const can_cache = state != null and opts.blockSettled(block.source.end) and block.spans.len() > 0;
-    var cached_cf: ?*const inline_flow.CachedFlow = null;
+    var cached_cf: ?*inline_flow.CachedFlow = null;
     var live_flow: ?Flow = null;
     var body_h: f32 = 0;
     if (block.spans.len() > 0) {
@@ -959,7 +1336,7 @@ fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area
             ch.update(std.mem.asBytes(&size));
             ch.update(doc.source[block.source.start..@min(doc.source.len, block.source.end)]);
             const ck = makeFlowCacheKey(c, body.w, line_h, ch.final(), prose);
-            if (lookupCachedFlow(state, key, ck, c.serial)) |cf| {
+            if (lookupCachedFlow(c, state, key, ck, c.serial)) |cf| {
                 cached_cf = cf;
                 body_h = cf.height;
             } else {
@@ -1362,7 +1739,13 @@ fn fragmentDocument(f: *b.Frame, key: u64, source: []const u8, state: ?*Markdown
 fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*MarkdownState, mapping: ?*inline_flow.Projection) !*const md.Document {
     const a = f.c.temp();
     var src = doc.source;
-    const pic_norm = try normalizePictures(a, src, f.c.palette.dark, mapping);
+    const scan: DocScanMeta = if (state) |ms|
+        ms.docScan(f.s.allocator, key, src)
+    else blk: {
+        const fl = scanSliceFlags(src);
+        break :blk .{ .src_len = src.len, .has_details = fl.details, .has_pictures = fl.pictures, .has_directives = fl.directives };
+    };
+    const pic_norm = if (scan.has_pictures) try normalizePictures(a, src, f.c.palette.dark, mapping) else src;
     const rewrote_html = !b.same(pic_norm, src);
     if (rewrote_html) src = pic_norm;
 
@@ -1377,7 +1760,7 @@ fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*Mark
         const len = std.unicode.utf8ByteSequenceLength(src[lead]) catch 1;
         if (len > limit - lead) limit = lead;
     }
-    const has_directive = std.ascii.findIgnoreCase(src, ":codex-") != null or std.ascii.findIgnoreCase(src, ":file-citation") != null;
+    const has_directive = scan.has_directives or (rewrote_html and (std.ascii.findIgnoreCase(src, ":codex-") != null or std.ascii.findIgnoreCase(src, ":file-citation") != null));
     if (!rewrote_html and !streaming and !has_directive and limit == src.len) return doc;
 
     const working_doc = if (rewrote_html)
@@ -1385,6 +1768,45 @@ fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*Mark
     else
         doc;
     if (!streaming and !has_directive and limit == src.len) return working_doc;
+
+    // Fast path for live streaming without directives: only the trailing block
+    // can end in a partial `[label](url` link, so skip scanning settled blocks.
+    if (streaming and !has_directive) {
+        if (working_doc.blocks.len > 0) {
+            const last_block = working_doc.blocks[working_doc.blocks.len - 1];
+            if (last_block.kind != .code_block and last_block.kind != .frontmatter) {
+                const end = @min(limit, last_block.source.end);
+                if (end == limit) {
+                    var i = last_block.source.start;
+                    while (i < end) {
+                        const ch = src[i];
+                        if (ch == '\\') {
+                            i += 2;
+                            continue;
+                        }
+                        if (ch == '\x60') {
+                            var n = i + 1;
+                            while (n < end and src[n] == ch) n += 1;
+                            if (std.mem.indexOfPos(u8, src[0..end], n, src[i..n])) |j| i = j + n - i else i = n;
+                            continue;
+                        }
+                        if (ch == '[') {
+                            const close = std.mem.indexOfScalarPos(u8, src[0..end], i + 1, ']');
+                            if (close == null or close.? + 1 == end or
+                                (src[close.? + 1] == '(' and std.mem.indexOfScalarPos(u8, src[0..end], close.? + 2, ')') == null))
+                            {
+                                limit = if (i > 0 and src[i - 1] == '!') i - 1 else i;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if (limit == src.len) return working_doc;
+        return fragmentDocument(f, b.keyId(key, "directive-projection"), src[0..limit], state);
+    }
 
     var buf: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
@@ -1768,58 +2190,230 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
     opts.streaming = (state != null and state.?.streaming_key == key) or
         if (f.s.timeline.streams.getPtr(key)) |pacer| pacer.revision != null or pacer.pacing else false;
     // Handle collapsible <details>/<summary> GFM blocks cleanly before normal block rendering.
-    if (try splitDetailsSegments(f.c.temp(), raw.source)) |segs| {
-        const c = f.c;
-        const gap = base * 0.55;
-        var y: f32 = 0;
-        for (segs, 0..) |seg, si| {
-            const last_seg = si + 1 == segs.len;
-            const skey = b.w.childId(b.keyId(key, "details.seg"), si);
-            var sub_opts = opts;
-            sub_opts.trim_trailing_gap = opts.trim_trailing_gap and last_seg;
-            if (seg.body.len != 0) sub_opts.offset += @intFromPtr(seg.body.ptr) - @intFromPtr(raw.source.ptr);
-            if (!seg.is_details) {
-                const sub = try fragmentDocument(f, skey, seg.body, state);
-                y += try paintBlocks(f, skey, sub, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, sub_opts);
-            } else {
-                const head_id = b.w.childId(skey, b.id("details"));
-                const mem = try c.memory(head_id);
-                var is_open = if (state) |s| s.details_open.get(head_id) orelse seg.default_open else if (mem.index == 0) seg.default_open else mem.index == 2;
-                if (activated(c, head_id)) is_open = !is_open;
-                if (draw) {
-                    if (state) |s| {
-                        try s.details_open.put(f.s.allocator, head_id, is_open);
-                    } else mem.index = if (is_open) 2 else 1;
-                }
-                const header_h: f32 = 34;
-                var body_h: f32 = 0;
-                const sub_doc: ?*md.Document = if (is_open and seg.body.len > 0) blk: {
-                    const sd = try fragmentDocument(f, skey, seg.body, state);
-                    body_h = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), false, state, base, prose, sub_opts);
-                    break :blk sd;
-                } else null;
-                const total_h = header_h + (if (is_open and body_h > 0) body_h + 14 else 0);
-                if (draw) {
-                    const card = rect(r.x, r.y + y, r.w, total_h);
-                    try c.border(card, 10, c.palette.surface, c.palette.border_subtle, 1);
-                    const head_r = rect(card.x + 1, card.y + 1, card.w - 2, header_h - 1);
-                    const hit = try c.control(head_id, head_r, true);
-                    if (hit.hovered or hit.focused) try c.box(head_r, 9, c.palette.surface_hover);
-                    try b.live_shimmer.paintChevron(c, rect(head_r.x + 10, head_r.y + 11, 12, 12), if (is_open) 1 else 0);
-                    try c.labelWeight(rect(head_r.x + 28, head_r.y, @max(0, head_r.w - 38), head_r.h), seg.summary, 13, .medium, c.palette.text, false);
-                    if (is_open) {
-                        if (sub_doc) |sd| {
-                            try c.box(rect(card.x + 10, card.y + header_h, card.w - 20, 1), 0, c.palette.border_subtle);
-                            _ = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), true, state, base, prose, sub_opts);
+    const may_have_details = if (state) |ms| ms.docScan(f.s.allocator, key, raw.source).has_details else true;
+    if (may_have_details) {
+        if (try splitDetailsSegments(f.c.temp(), raw.source)) |segs| {
+            const c = f.c;
+            const gap = base * 0.55;
+            var y: f32 = 0;
+            for (segs, 0..) |seg, si| {
+                const last_seg = si + 1 == segs.len;
+                const skey = b.w.childId(b.keyId(key, "details.seg"), si);
+                var sub_opts = opts;
+                sub_opts.trim_trailing_gap = opts.trim_trailing_gap and last_seg;
+                if (seg.body.len != 0) sub_opts.offset += @intFromPtr(seg.body.ptr) - @intFromPtr(raw.source.ptr);
+                if (!seg.is_details) {
+                    const sub = try fragmentDocument(f, skey, seg.body, state);
+                    y += try paintBlocks(f, skey, sub, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, sub_opts);
+                } else {
+                    const head_id = b.w.childId(skey, b.id("details"));
+                    const mem = try c.memory(head_id);
+                    var is_open = if (state) |s| s.details_open.get(head_id) orelse seg.default_open else if (mem.index == 0) seg.default_open else mem.index == 2;
+                    if (activated(c, head_id)) is_open = !is_open;
+                    if (draw) {
+                        if (state) |s| {
+                            try s.details_open.put(f.s.allocator, head_id, is_open);
+                        } else mem.index = if (is_open) 2 else 1;
+                    }
+                    const header_h: f32 = 34;
+                    var body_h: f32 = 0;
+                    const sub_doc: ?*md.Document = if (is_open and seg.body.len > 0) blk: {
+                        const sd = try fragmentDocument(f, skey, seg.body, state);
+                        body_h = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), false, state, base, prose, sub_opts);
+                        break :blk sd;
+                    } else null;
+                    const total_h = header_h + (if (is_open and body_h > 0) body_h + 14 else 0);
+                    if (draw) {
+                        const card = rect(r.x, r.y + y, r.w, total_h);
+                        try c.border(card, 10, c.palette.surface, c.palette.border_subtle, 1);
+                        const head_r = rect(card.x + 1, card.y + 1, card.w - 2, header_h - 1);
+                        const hit = try c.control(head_id, head_r, true);
+                        if (hit.hovered or hit.focused) try c.box(head_r, 9, c.palette.surface_hover);
+                        try b.live_shimmer.paintChevron(c, rect(head_r.x + 10, head_r.y + 11, 12, 12), if (is_open) 1 else 0);
+                        try c.labelWeight(rect(head_r.x + 28, head_r.y, @max(0, head_r.w - 38), head_r.h), seg.summary, 13, .medium, c.palette.text, false);
+                        if (is_open) {
+                            if (sub_doc) |sd| {
+                                try c.box(rect(card.x + 10, card.y + header_h, card.w - 20, 1), 0, c.palette.border_subtle);
+                                _ = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), true, state, base, prose, sub_opts);
+                            }
                         }
                     }
+                    y += total_h + if (opts.trim_trailing_gap and last_seg) @as(f32, 0) else gap;
                 }
-                y += total_h + if (opts.trim_trailing_gap and last_seg) @as(f32, 0) else gap;
             }
+            return y;
         }
-        return y;
     }
     return paintBlocks(f, key, raw, r, draw, state, base, prose, opts);
+}
+
+const BlockPaintResult = struct {
+    height: f32,
+    has_dynamic: bool = false,
+};
+
+fn paintSingleBlock(
+    f: *b.Frame,
+    key: u64,
+    doc: *const md.Document,
+    block: md.Block,
+    i: usize,
+    r: b.R,
+    y_start: f32,
+    draw: bool,
+    state: ?*MarkdownState,
+    base: f32,
+    prose: Ink,
+    opts: ProseOptions,
+) !BlockPaintResult {
+    const c = f.c;
+    const gap = base * 0.55;
+    const last = i + 1 == doc.blocks.len;
+    const trim_last = opts.trim_trailing_gap and last;
+    const block_key = b.w.childId(key, i);
+    var y = y_start;
+    var has_dynamic = false;
+    switch (block.kind) {
+        .code_block => {
+            if (block.is_mermaid) has_dynamic = true;
+            y += (try codeCard(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, opts)) + if (trim_last) @as(f32, 0) else gap;
+        },
+        .alert => y += (try callout(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, opts)) + if (trim_last) @as(f32, 0) else gap,
+        .thematic_break => {
+            if (draw) try c.box(rect(r.x, r.y + y + 7, r.w, 1), 0, c.palette.border);
+            y += 16;
+        },
+        .table => {
+            y += try table(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, prose, opts);
+            if (!trim_last) y += gap;
+        },
+        .frontmatter => {
+            for (block.fields.slice(doc.fields), 0..) |field, j| {
+                var flow = Flow.init(f, b.w.childId(block_key, j), rect(r.x, r.y + y, r.w, 0), 20, draw);
+                opts.bind(&flow, field.key.range.start);
+                try flow.run(doc.text(field.key), .{ .mono = true, .tnum = true, .size = 12.5 }, c.palette.accent);
+                try flow.run("  ", .{}, c.palette.text);
+                flow.source_cursor = opts.offset + field.value.range.start;
+                try flow.run(doc.text(field.value), .{ .size = 13 }, c.palette.text_muted);
+                try flow.layout(false);
+                try flow.paint();
+                y += flow.height;
+            }
+        },
+        else => {
+            const heading = block.kind == .heading;
+            const list = block.kind == .list_item;
+            const level = std.math.clamp(block.level, 1, 6) - 1;
+            const size = if (heading) base * ([_]f32{ 1.35, 1.22, 1.11, 1.05, 1, 1 })[level] else base;
+            if (heading and i > 0) y += base * ([_]f32{ 0.95, 0.85, 0.72, 0.62, 0.55, 0.55 })[level];
+            const depth = if (list) @min(b.num(block.indent_depth) * 18, r.w * 0.4) else 0;
+            const gutter: f32 = if (list) (if (block.ordered and block.task == .none) @as(f32, 22) else 16) else if (block.kind == .blockquote) 15 else 0;
+            const indent = depth + gutter;
+            const flow_area = rect(r.x + indent, r.y + y, @max(0, r.w - indent), 0);
+            const line_h = size * opts.line_height;
+            const weight: b.w.FontWeight = if (!heading) .regular else if (level == 0) b.weight(650) else b.weight(620);
+            const trail = if (heading) base * ([_]f32{ 0.45, 0.40, 0.34, 0.30, 0.28, 0.28 })[level] else if (list) base * 0.35 else gap;
+            const images = if (block.kind == .paragraph or list or block.kind == .blockquote) try collectImages(f, block_key, doc, block) else BlockImages{};
+            const show_text = images.gallery.items.len == 0 or images.has_text;
+            y += if (show_text) text_block: {
+                if (state) |ms| if (opts.blockCanCache(block.source.end, last)) {
+                    if (ms.prose_streams.fetchRemove(block_key)) |gone| gone.value.destroy();
+                    var bh = std.hash.Wyhash.init(0xbf10c4);
+                    bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
+                    bh.update(std.mem.asBytes(&size));
+                    const src_end = @min(doc.source.len, block.source.end);
+                    const src_start = @min(src_end, block.source.start);
+                    bh.update(doc.source[src_start..src_end]);
+                    const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
+                    const cached = lookupCachedFlow(c, state, block_key, ck, c.serial) orelse blk: {
+                        var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
+                        flow.capture = true;
+                        try spans(&flow, doc, block.spans, size, weight, prose, opts);
+                        try flow.layout(false);
+                        break :blk try storeCachedFlow(state, f.s.allocator, block_key, &flow, ck, c.serial);
+                    };
+                    if (cached) |cf| {
+                        const block_bounds = rect(r.x, r.y + y, r.w, cf.height);
+                        const visible = !block_bounds.intersect(c.layer.clip).isEmpty();
+                        if (draw and (visible or selectionActive(c))) {
+                            if (visible and list) try listMarker(c, block, r.x + depth, flow_area.y + cf.first_baseline, size);
+                            if (visible and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, cf.height), 1.5, c.palette.border_strong);
+                            _ = try cf.paint(f, block_key, b.keyId(block_key, "text"), flow_area, true);
+                        }
+                        break :text_block cf.height;
+                    }
+                };
+                var flow = Flow.init(f, block_key, flow_area, line_h, draw);
+                opts.bind(&flow, block.source.start);
+                try spans(&flow, doc, block.spans, size, weight, prose, opts);
+                if (state) |ms| {
+                    const prose_cache = ms.prose_streams.get(block_key) orelse blk: {
+                        if (ms.prose_streams.count() >= 8) ms.clearProseStreams();
+                        const created = try inline_flow.StreamingProseCache.create(f.s.allocator);
+                        errdefer created.destroy();
+                        try ms.prose_streams.put(f.s.allocator, block_key, created);
+                        break :blk created;
+                    };
+                    prose_cache.touched = c.serial;
+                    const lk = makeStreamingLayoutKey(c, flow_area.w, line_h, prose);
+                    try flow.layoutWithStreamingCache(prose_cache, lk);
+                } else {
+                    try flow.layout(false);
+                }
+                if (draw and list) try listMarker(c, block, r.x + depth, flow.first_baseline, size);
+                if (draw and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, flow.height), 1.5, c.palette.border_strong);
+                try flow.paint();
+                break :text_block flow.height;
+            } else 0;
+            if (images.gallery.items.len != 0) {
+                has_dynamic = true;
+                if (draw and !show_text and list) try listMarker(c, block, r.x + depth, flow_area.y + size, size);
+                const image_area = rect(flow_area.x, r.y + y, flow_area.w, 0);
+                const ih = try imageGroup(f, images.gallery.items, image_area, draw);
+                if (draw and block.kind == .blockquote) try c.box(rect(r.x, image_area.y, 3, ih), 1.5, c.palette.border_strong);
+                y += ih;
+            }
+            if (!trim_last) y += trail;
+        },
+    }
+    return .{ .height = y - y_start, .has_dynamic = has_dynamic };
+}
+
+fn makeDocBlockLayoutConfig(c: *const b.C, area_w: f32, base: f32, line_h: f32, prose: Ink, trim_trailing_gap: bool) DocBlockLayoutConfig {
+    const sans, const mono = c.text.fontKeys();
+    return .{
+        .width_q = @intFromFloat(@round(@max(0, area_w) * 4)),
+        .base_q = @intFromFloat(@round(@max(0, base) * 4)),
+        .line_h_q = @intFromFloat(@round(@max(0, line_h) * 16)),
+        .scale_q = @intFromFloat(std.math.clamp(@round(c.scale * 16), 1, 65535)),
+        .font_sig = (@as(u32, sans) << 16) | mono,
+        .theme_sig = themeSignature(c, prose),
+        .trim_trailing_gap = trim_trailing_gap,
+    };
+}
+
+fn firstVisibleBlock(offsets: []const f32, clip_top: f32) usize {
+    const n = offsets.len - 1;
+    var lo: usize = 0;
+    var hi: usize = n;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (offsets[mid + 1] <= clip_top) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
+fn commitSettledPrefixMeta(entry: *DocBlockLayout, doc: *const md.Document, settled_n: usize) void {
+    entry.settled_blocks = settled_n;
+    if (settled_n > 0) {
+        const b_last = doc.blocks[settled_n - 1];
+        entry.settled_src_end = @min(doc.source.len, b_last.source.end);
+        entry.settled_last_kind = b_last.kind;
+        entry.settled_prefix_sig = prefixSignature(doc.source[0..entry.settled_src_end]);
+    } else {
+        entry.settled_src_end = 0;
+        entry.settled_prefix_sig = 0;
+    }
 }
 
 fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink, options: ProseOptions) !f32 {
@@ -1828,97 +2422,157 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
     const doc = try displayDocument(f, key, raw, state, if (draw and opts.reveal != null) &mapping else null);
     if (mapping.pictures.items.len + mapping.directives.items.len != 0) opts.projection = &mapping;
     const c = f.c;
-    const gap = base * 0.55;
+
+    // Cache block Y prefix sums for both settled long documents (>= 16 blocks)
+    // and actively streaming replies (>= 8 blocks):
+    // - Settled: O(1) measure + O(log B) viewport skip.
+    // - Streaming: O(1) settled-prefix jump in measureLiveTail + O(log B) offscreen block skip in paint!
+    const settled_threshold: usize = 16;
+    const stream_threshold: usize = 8;
+    if (state) |ms| {
+        const use_settled = !opts.streaming and opts.reveal == null and doc.blocks.len >= settled_threshold;
+        const use_streaming = opts.streaming and doc.blocks.len >= stream_threshold;
+        if (use_settled or use_streaming) {
+            const cfg = makeDocBlockLayoutConfig(c, r.w, base, opts.line_height, prose, opts.trim_trailing_gap);
+            const cur_doc_sig = if (use_settled) docLayoutSig(doc) else 0;
+            // While streaming, keep the last 2 blocks unfrozen so growing tails,
+            // setext-heading lookahead, and trailing-gap trimming stay 100% live.
+            var safe_settled: usize = if (use_settled) doc.blocks.len else doc.blocks.len -| 2;
+            if (use_streaming and safe_settled > 0) {
+                var k: usize = 0;
+                while (k < safe_settled) : (k += 1) {
+                    const blk_k = doc.blocks[k];
+                    if (blk_k.kind == .code_block and !blk_k.closed) break;
+                }
+                safe_settled = k;
+            }
+
+            if (ms.doc_layouts.getPtr(key)) |cached| {
+                // Fast path A: fully settled document exact match.
+                if (use_settled and std.meta.eql(cached.cfg, cfg) and
+                    cached.settled_blocks == doc.blocks.len and
+                    cached.doc_sig == cur_doc_sig and
+                    cached.offsets.items.len == doc.blocks.len + 1)
+                {
+                    cached.touched = c.serial;
+                    if (!draw and !cached.has_dynamic) {
+                        return cached.offsets.items[doc.blocks.len];
+                    }
+                    if (draw and !selectionActive(c)) {
+                        const total = cached.offsets.items[doc.blocks.len];
+                        const clip_top = c.layer.clip.y - r.y - 48.0;
+                        const clip_bot = c.layer.clip.bottom() - r.y + 48.0;
+                        if (clip_bot <= 0 or clip_top >= total) return total;
+                        const start_idx = firstVisibleBlock(cached.offsets.items, clip_top);
+                        var idx = start_idx;
+                        while (idx < doc.blocks.len) : (idx += 1) {
+                            const start_y = cached.offsets.items[idx];
+                            if (start_y >= clip_bot) break;
+                            const expected_h = cached.offsets.items[idx + 1] - start_y;
+                            const res = try paintSingleBlock(f, key, doc, doc.blocks[idx], idx, r, start_y, true, state, base, prose, opts);
+                            if (res.has_dynamic) cached.has_dynamic = true;
+                            const delta = res.height - expected_h;
+                            if (@abs(delta) > 0.25) {
+                                for (cached.offsets.items[idx + 1 ..]) |*off| off.* += delta;
+                            }
+                        }
+                        return cached.offsets.items[doc.blocks.len];
+                    }
+                }
+
+                // Fast path B: incremental settled-prefix reuse during streaming!
+                if (use_streaming and cached.matchesPrefix(cfg, doc, safe_settled)) {
+                    cached.touched = c.serial;
+                    const valid_settled = cached.settled_blocks;
+                    if (!draw and !cached.has_dynamic) {
+                        // O(1) jump over all settled prefix blocks; measure only the 1..2 live tail blocks.
+                        cached.offsets.shrinkRetainingCapacity(valid_settled + 1);
+                        var y = cached.offsets.items[valid_settled];
+                        var i = valid_settled;
+                        while (i < doc.blocks.len) : (i += 1) {
+                            const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, false, state, base, prose, opts);
+                            y += res.height;
+                            if (res.has_dynamic) cached.has_dynamic = true;
+                            if (i < safe_settled) {
+                                try cached.offsets.append(f.s.allocator, y);
+                            }
+                        }
+                        if (safe_settled > valid_settled) {
+                            commitSettledPrefixMeta(cached, doc, safe_settled);
+                        }
+                        return y;
+                    }
+                    if (draw and !selectionActive(c)) {
+                        const prefix_offsets = cached.offsets.items[0 .. valid_settled + 1];
+                        const clip_top = c.layer.clip.y - r.y - 48.0;
+                        const clip_bot = c.layer.clip.bottom() - r.y + 48.0;
+                        const start_idx = if (clip_top >= prefix_offsets[valid_settled])
+                            valid_settled
+                        else
+                            firstVisibleBlock(prefix_offsets, clip_top);
+                        var idx = start_idx;
+                        while (idx < valid_settled) : (idx += 1) {
+                            const start_y = cached.offsets.items[idx];
+                            if (start_y >= clip_bot) break;
+                            const expected_h = cached.offsets.items[idx + 1] - start_y;
+                            const res = try paintSingleBlock(f, key, doc, doc.blocks[idx], idx, r, start_y, true, state, base, prose, opts);
+                            if (res.has_dynamic) cached.has_dynamic = true;
+                            const delta = res.height - expected_h;
+                            if (@abs(delta) > 0.25) {
+                                for (cached.offsets.items[idx + 1 .. valid_settled + 1]) |*off| off.* += delta;
+                            }
+                        }
+                        cached.offsets.shrinkRetainingCapacity(valid_settled + 1);
+                        var y = cached.offsets.items[valid_settled];
+                        var i = valid_settled;
+                        while (i < doc.blocks.len) : (i += 1) {
+                            const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, true, state, base, prose, opts);
+                            y += res.height;
+                            if (res.has_dynamic) cached.has_dynamic = true;
+                            if (i < safe_settled) {
+                                try cached.offsets.append(f.s.allocator, y);
+                            }
+                        }
+                        if (safe_settled > valid_settled) {
+                            commitSettledPrefixMeta(cached, doc, safe_settled);
+                        }
+                        return y;
+                    }
+                }
+            }
+
+            // Cold pass: record prefix-sum block offsets for `0 ..< safe_settled`.
+            if (ms.doc_layouts.count() >= 64 and !ms.doc_layouts.contains(key)) {
+                ms.clearDocLayouts(f.s.allocator);
+            }
+            const slot = try ms.doc_layouts.getOrPut(f.s.allocator, key);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = .{ .cfg = cfg };
+            }
+            const entry = slot.value_ptr;
+            entry.cfg = cfg;
+            entry.doc_sig = cur_doc_sig;
+            entry.has_dynamic = false;
+            entry.touched = c.serial;
+            entry.offsets.clearRetainingCapacity();
+            try entry.offsets.ensureTotalCapacity(f.s.allocator, safe_settled + 1);
+            entry.offsets.appendAssumeCapacity(0);
+            var y: f32 = 0;
+            for (doc.blocks, 0..) |block, i| {
+                const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw, state, base, prose, opts);
+                y += res.height;
+                if (res.has_dynamic) entry.has_dynamic = true;
+                if (i < safe_settled) entry.offsets.appendAssumeCapacity(y);
+            }
+            commitSettledPrefixMeta(entry, doc, safe_settled);
+            return y;
+        }
+    }
+
     var y: f32 = 0;
     for (doc.blocks, 0..) |block, i| {
-        const last = i + 1 == doc.blocks.len;
-        const trim_last = opts.trim_trailing_gap and last;
-        const block_key = b.w.childId(key, i);
-        switch (block.kind) {
-            .code_block => y += (try codeCard(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, opts)) + if (trim_last) @as(f32, 0) else gap,
-            .alert => y += (try callout(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, opts)) + if (trim_last) @as(f32, 0) else gap,
-            .thematic_break => {
-                if (draw) try c.box(rect(r.x, r.y + y + 7, r.w, 1), 0, c.palette.border);
-                y += 16;
-            },
-            .table => {
-                y += try table(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, prose, opts);
-                if (!trim_last) y += gap;
-            },
-            .frontmatter => {
-                for (block.fields.slice(doc.fields), 0..) |field, j| {
-                    var flow = Flow.init(f, b.w.childId(block_key, j), rect(r.x, r.y + y, r.w, 0), 20, draw);
-                    opts.bind(&flow, field.key.range.start);
-                    try flow.run(doc.text(field.key), .{ .mono = true, .tnum = true, .size = 12.5 }, c.palette.accent);
-                    try flow.run("  ", .{}, c.palette.text);
-                    flow.source_cursor = opts.offset + field.value.range.start;
-                    try flow.run(doc.text(field.value), .{ .size = 13 }, c.palette.text_muted);
-                    try flow.layout(false);
-                    try flow.paint();
-                    y += flow.height;
-                }
-            },
-            else => {
-                const heading = block.kind == .heading;
-                const list = block.kind == .list_item;
-                const level = std.math.clamp(block.level, 1, 6) - 1;
-                const size = if (heading) base * ([_]f32{ 1.35, 1.22, 1.11, 1.05, 1, 1 })[level] else base;
-                if (heading and i > 0) y += base * ([_]f32{ 0.95, 0.85, 0.72, 0.62, 0.55, 0.55 })[level];
-                const depth = if (list) @min(b.num(block.indent_depth) * 18, r.w * 0.4) else 0;
-                const gutter: f32 = if (list) (if (block.ordered and block.task == .none) @as(f32, 22) else 16) else if (block.kind == .blockquote) 15 else 0;
-                const indent = depth + gutter;
-                const flow_area = rect(r.x + indent, r.y + y, @max(0, r.w - indent), 0);
-                const line_h = size * opts.line_height;
-                const weight: b.w.FontWeight = if (!heading) .regular else if (level == 0) b.weight(650) else b.weight(620);
-                const trail = if (heading) base * ([_]f32{ 0.45, 0.40, 0.34, 0.30, 0.28, 0.28 })[level] else if (list) base * 0.35 else gap;
-                const images = if (block.kind == .paragraph or list or block.kind == .blockquote) try collectImages(f, block_key, doc, block) else BlockImages{};
-                const show_text = images.gallery.items.len == 0 or images.has_text;
-                y += if (show_text) text_block: {
-                    if (state != null and opts.blockSettled(block.source.end)) {
-                        var bh = std.hash.Wyhash.init(0xbf10c4);
-                        bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
-                        bh.update(std.mem.asBytes(&size));
-                        const src_end = @min(doc.source.len, block.source.end);
-                        const src_start = @min(src_end, block.source.start);
-                        bh.update(doc.source[src_start..src_end]);
-                        const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
-                        const cached = lookupCachedFlow(state, block_key, ck, c.serial) orelse blk: {
-                            var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
-                            flow.capture = true;
-                            try spans(&flow, doc, block.spans, size, weight, prose, opts);
-                            try flow.layout(false);
-                            break :blk try storeCachedFlow(state, f.s.allocator, block_key, &flow, ck, c.serial);
-                        };
-                        if (cached) |cf| {
-                            const block_bounds = rect(r.x, r.y + y, r.w, cf.height);
-                            const visible = !block_bounds.intersect(c.layer.clip).isEmpty();
-                            if (draw and (visible or selectionActive(c))) {
-                                if (visible and list) try listMarker(c, block, r.x + depth, flow_area.y + cf.first_baseline, size);
-                                if (visible and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, cf.height), 1.5, c.palette.border_strong);
-                                _ = try cf.paint(f, block_key, b.keyId(block_key, "text"), flow_area, true);
-                            }
-                            break :text_block cf.height;
-                        }
-                    }
-                    var flow = Flow.init(f, block_key, flow_area, line_h, draw);
-                    opts.bind(&flow, block.source.start);
-                    try spans(&flow, doc, block.spans, size, weight, prose, opts);
-                    try flow.layout(false);
-                    if (draw and list) try listMarker(c, block, r.x + depth, flow.first_baseline, size);
-                    if (draw and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, flow.height), 1.5, c.palette.border_strong);
-                    try flow.paint();
-                    break :text_block flow.height;
-                } else 0;
-                if (images.gallery.items.len != 0) {
-                    if (draw and !show_text and list) try listMarker(c, block, r.x + depth, flow_area.y + size, size);
-                    const image_area = rect(flow_area.x, r.y + y, flow_area.w, 0);
-                    const ih = try imageGroup(f, images.gallery.items, image_area, draw);
-                    if (draw and block.kind == .blockquote) try c.box(rect(r.x, image_area.y, 3, ih), 1.5, c.palette.border_strong);
-                    y += ih;
-                }
-                if (!trim_last) y += trail;
-            },
-        }
+        const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw, state, base, prose, opts);
+        y += res.height;
     }
     return y;
 }
@@ -1966,4 +2620,301 @@ test "MarkdownState flow_cache hits across vertical scroll and preserves selecti
     try std.testing.expectEqual(h1, fixture.last_h);
     try std.testing.expectEqual(cached_count, fixture.md_state.flow_cache.count());
     try std.testing.expectEqual(blocks1, t.ctx.selection.state.blocks.items.len);
+}
+
+test "streaming code block incrementally caches completed lines and cleans up on settle" {
+    const a = std.testing.allocator;
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        md_state: MarkdownState = .{},
+        reveal: @import("stream_pacer.zig").StreamReveal = .{},
+        streaming: bool = true,
+        last_h: f32 = 0,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            self.md_state.streaming_key = if (self.streaming) 777 else null;
+            self.last_h = try paintProse(&frame, 777, &self.doc, rect(12, 8, 520, 0), true, &self.md_state, 15, c.palette.text, .{
+                .reveal = if (self.streaming) &self.reveal else null,
+                .streaming = self.streaming,
+            });
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "test"),
+        .doc = md.Document.init(a),
+    };
+    defer fixture.md_state.deinit(a);
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+    const t = try b.ui.tester.Tester.init(a, 600, 500, true);
+    defer t.deinit();
+    t.setView(Test.draw, &fixture);
+
+    try fixture.doc.feed("```zig\nconst a: usize = 1;\nconst b = 2;");
+    try t.frame();
+    try std.testing.expectEqual(@as(usize, 1), fixture.md_state.code_tokens.count());
+    var it = fixture.md_state.code_tokens.valueIterator();
+    const st_ptr = it.next().?.*;
+    try std.testing.expectEqual(@as(usize, 1), st_ptr.lines.items.len);
+    try std.testing.expectEqual(@as(usize, 1), st_ptr.layout_line_builds);
+
+    // Append more lines: prefix is reused and only newly closed lines are tokenized & laid out.
+    try fixture.doc.feed("\nconst c = a + b;\nconst d");
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(@as(usize, 3), st_ptr.lines.items.len);
+    try std.testing.expectEqual(@as(usize, 3), st_ptr.layout_line_builds);
+
+    // Stream 10 more lines one by one: each line is laid out exactly once (O(1) per frame).
+    for (0..10) |li| {
+        var line_buf: [64]u8 = undefined;
+        const chunk = try std.fmt.bufPrint(&line_buf, " = {d};\nconst v_{d}", .{ li, li });
+        try fixture.doc.feed(chunk);
+        t.ctx.requestFrame();
+        try t.frame();
+    }
+    try std.testing.expectEqual(@as(usize, 13), st_ptr.lines.items.len);
+    try std.testing.expectEqual(@as(usize, 13), st_ptr.layout_line_builds);
+    const stream_h_before_close = fixture.last_h;
+
+    // Close fence and settle: cached flow replaces the streaming code token cache with exact height parity.
+    try fixture.doc.feed(" = 99;\n```\n");
+    fixture.streaming = false;
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(@as(usize, 0), fixture.md_state.code_tokens.count());
+    try std.testing.expect(fixture.md_state.flow_cache.count() >= 1);
+    try std.testing.expectEqual(stream_h_before_close, fixture.last_h);
+}
+
+test "long Markdown document skips off-screen blocks via O(log B) prefix-sum cache" {
+    const a = std.testing.allocator;
+    var md_src: std.ArrayList(u8) = .empty;
+    defer md_src.deinit(a);
+    var line_buf: [128]u8 = undefined;
+    for (0..300) |i| {
+        const chunk = if (i % 30 == 0)
+            try std.fmt.bufPrint(&line_buf, "## Section {d}\n\n", .{i / 30})
+        else
+            try std.fmt.bufPrint(&line_buf, "- List item number {d} with `inline_code` and prose.\n", .{i});
+        try md_src.appendSlice(a, chunk);
+    }
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        md_state: MarkdownState = .{},
+        scroll_y: f32 = 0,
+        last_h: f32 = 0,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            self.last_h = try paintWithState(&frame, 888, &self.doc, rect(12, self.scroll_y, 560, 0), true, &self.md_state);
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "test"),
+        .doc = try md.parse(a, md_src.items),
+    };
+    defer fixture.md_state.deinit(a);
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+
+    const t = try b.ui.tester.Tester.init(a, 620, 500, true);
+    defer t.deinit();
+    t.ctx.profiler.setEnabled(true);
+    t.setView(Test.draw, &fixture);
+
+    // Frame 1 (cold): builds block prefix sums across all 300 blocks.
+    try t.frame();
+    const full_h = fixture.last_h;
+    try std.testing.expect(full_h > 4000);
+    try std.testing.expectEqual(@as(usize, 1), fixture.md_state.doc_layouts.count());
+
+    // Frame 2 (warm, scrolled into the middle): skips off-screen blocks, only touching ~20 visible ones.
+    fixture.scroll_y = -2000;
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(full_h, fixture.last_h);
+    const work = t.ctx.profiler.snapshot(8333).last_work;
+    try std.testing.expect(work.flow_hits > 0 and work.flow_hits < 45);
+    try std.testing.expectEqual(@as(u32, 0), work.flow_misses);
+
+    // Measure-only pass returns the exact height in O(1) without touching flow_cache.
+    var frame = b.Frame{ .c = t.ctx, .s = &fixture.work, .store = &fixture.store, .snap = .{} };
+    const measured_h = try paintWithState(&frame, 888, &fixture.doc, rect(12, 0, 560, 0), false, &fixture.md_state);
+    try std.testing.expectEqual(full_h, measured_h);
+}
+
+test "wrapped file link pill renders as one unified pill with one icon and one control in both live and cached flows" {
+    const a = std.testing.allocator;
+    const src =
+        \\| 路径 |
+        \\|---|
+        \\| [Kephal-Setup-windows-amd64.exe](file:///D:/code/Akivili/dist/Kephal-Setup-windows-amd64.exe) |
+        \\
+        \\运行 [Kephal-Setup-windows-amd64.exe](file:///D:/code/Akivili/dist/Kephal-Setup-windows-amd64.exe) 覆盖安装
+    ;
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        md_state: MarkdownState = .{},
+        use_cache: bool = false,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            _ = try paintWithState(&frame, 0xf11e01, &self.doc, rect(12, 12, 160, 0), true, if (self.use_cache) &self.md_state else null);
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "test"),
+        .doc = try md.parse(a, src),
+    };
+    defer fixture.md_state.deinit(a);
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+
+    const t = try b.ui.tester.Tester.init(a, 220, 400, true);
+    defer t.deinit();
+    t.setView(Test.draw, &fixture);
+
+    // Verify both live Flow.paint (use_cache = false) and CachedFlow.paint (use_cache = true).
+    for ([_]bool{ false, true }) |cached| {
+        fixture.use_cache = cached;
+        t.ctx.requestFrame();
+        try t.frame();
+
+        // Count interactive controls registered for the 2 file links (1 in table + 1 in prose).
+        // Before the fix, each wrapped file link registered 2 separate controls, 2 borders, and 2 icons.
+        var link_controls: usize = 0;
+        var tall_controls: usize = 0;
+        for (t.ctx.layout.regions.items) |reg| {
+            if (!reg.selectable and reg.focusable) {
+                link_controls += 1;
+                // A 2-line unified pill spans > 1.5x single-line height (> 32 DIP).
+                if (reg.rect.h > 32) tall_controls += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), link_controls);
+        try std.testing.expectEqual(@as(usize, 2), tall_controls);
+
+        // Count pill border quads (classes == 4, radii[0] == 5, uv[0] == 0.8) emitted to the scene.
+        var pill_borders: usize = 0;
+        for (t.ctx.scene.items.items) |item| {
+            if (item.classes == 4 and @abs(item.i.radii[0] - 5.0 * t.ctx.scale) < 0.05 and @abs(item.i.uv[0] - 0.8 * t.ctx.scale) < 0.05) {
+                pill_borders += 1;
+                try std.testing.expect(item.i.rect[3] > 32.0 * t.ctx.scale);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), pill_borders);
+
+        // Count file icon quads (15x15 atlas icon rects inside the pill).
+        var icon_items: usize = 0;
+        for (t.ctx.scene.items.items) |item| {
+            if (item.classes != 4 and @abs(item.i.rect[2] - 15.0 * t.ctx.scale) < 0.5 and @abs(item.i.rect[3] - 15.0 * t.ctx.scale) < 0.5) {
+                icon_items += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), icon_items);
+    }
+}
+
+test "streaming Markdown skips settled off-screen blocks, never pollutes flow_cache, and reuses StreamingProseCache" {
+    const a = std.testing.allocator;
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        md_state: MarkdownState = .{},
+        reveal: @import("stream_pacer.zig").StreamReveal = .{},
+        streaming: bool = true,
+        scroll_y: f32 = 0,
+        last_measure_h: f32 = 0,
+        last_paint_h: f32 = 0,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            self.md_state.streaming_key = if (self.streaming) 0x57ea99 else null;
+            // Measure pass (like measureLiveTail, draw=false, reveal=null)
+            self.last_measure_h = try paintProse(&frame, 0x57ea99, &self.doc, rect(12, 0, 560, 0), false, &self.md_state, 15, c.palette.text, .{});
+            // Paint pass (like row(), draw=true, reveal=active)
+            const sy = -@max(0.0, self.last_measure_h - 420.0);
+            self.scroll_y = sy;
+            self.last_paint_h = try paintProse(&frame, 0x57ea99, &self.doc, rect(12, sy, 560, 0), true, &self.md_state, 15, c.palette.text, .{
+                .reveal = if (self.streaming) &self.reveal else null,
+            });
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "test"),
+        .doc = md.Document.init(a),
+    };
+    defer fixture.md_state.deinit(a);
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+
+    var line_buf: [128]u8 = undefined;
+    for (0..36) |i| {
+        const s = try std.fmt.bufPrint(&line_buf, "Settled streaming paragraph #{d} with `code_{d}` and **bold** content.\n\n", .{ i, i });
+        try fixture.doc.feed(s);
+    }
+    try fixture.doc.feed("Active trailing paragraph ");
+
+    const t = try b.ui.tester.Tester.init(a, 620, 480, true);
+    defer t.deinit();
+    t.ctx.profiler.setEnabled(true);
+    t.setView(Test.draw, &fixture);
+
+    // Cold frame establishes prefix offsets for blocks 0..<35.
+    try t.frame();
+    const flows_after_cold = fixture.md_state.flow_cache.count();
+    try std.testing.expectEqual(@as(usize, 1), fixture.md_state.doc_layouts.count());
+    try std.testing.expectEqual(fixture.last_measure_h, fixture.last_paint_h);
+
+    // Append 12 chunks to the active tail paragraph (turns it into a multi-line paragraph).
+    var ps_ptr: ?*inline_flow.StreamingProseCache = null;
+    for (0..12) |step| {
+        const before_len = fixture.doc.source.len;
+        const chunk = try std.fmt.bufPrint(&line_buf, "chunk-{d} streaming prose with **emphasis** and 中文内容 to wrap multiple lines cleanly; ", .{step});
+        try fixture.doc.feed(chunk);
+        fixture.reveal.append(before_len, fixture.doc.source.len, t.ctx.now + @as(f64, @floatFromInt(step + 1)) * 0.02);
+        t.ctx.requestFrame();
+        try t.frame();
+        if (ps_ptr == null) {
+            var it = fixture.md_state.prose_streams.valueIterator();
+            if (it.next()) |p| ps_ptr = p.*;
+        }
+    }
+
+    // 1) Actively growing tail block NEVER polluted flow_cache during measureLiveTail!
+    try std.testing.expectEqual(flows_after_cold, fixture.md_state.flow_cache.count());
+    // 2) Settled offscreen blocks were skipped during streaming (far fewer than 36 * 2 = 72 hits).
+    const last_work = t.ctx.profiler.snapshot(8333).last_work;
+    try std.testing.expect(last_work.flow_hits < 18);
+    // 3) StreamingProseCache froze prefix rows and avoided quadratic row rebuilds.
+    try std.testing.expect(ps_ptr != null and ps_ptr.?.frozen_rows.items.len >= 2);
+    // 4) Exact height parity against an uncached full render.
+    var verify_frame = b.Frame{ .c = t.ctx, .s = &fixture.work, .store = &fixture.store, .snap = .{} };
+    const uncached_h = try paintProse(&verify_frame, 0x999999, &fixture.doc, rect(12, 0, 560, 0), false, null, 15, t.ctx.palette.text, .{});
+    try std.testing.expectEqual(uncached_h, fixture.last_measure_h);
+    try std.testing.expectEqual(uncached_h, fixture.last_paint_h);
+
+    // 5) Settling destroys StreamingProseCache cleanly and promotes the final paragraph to flow_cache.
+    fixture.streaming = false;
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(@as(usize, 0), fixture.md_state.prose_streams.count());
+    try std.testing.expectEqual(uncached_h, fixture.last_paint_h);
 }

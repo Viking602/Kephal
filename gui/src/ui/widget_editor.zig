@@ -427,12 +427,16 @@ pub const ContentMetrics = struct {
 };
 pub fn measureContent(c: *C, e: *const Editor, o: Options, inner_width_dip: f32) ContentMetrics {
     const composition = e.composition();
-    const document = e.text();
-    const display = if (composition) |p|
-        std.mem.concat(c.temp(), u8, &.{ document[0..p.range.start], p.preedit, document[p.range.end..] }) catch document
+    const p = e.parts();
+    const document = if (p[1].len == 0)
+        p[0]
+    else
+        std.mem.concat(c.temp(), u8, &.{ p[0], p[1] }) catch p[0];
+    const display = if (composition) |comp|
+        std.mem.concat(c.temp(), u8, &.{ document[0..comp.range.start], comp.preedit, document[comp.range.end..] }) catch document
     else
         document;
-    const exclude: ?[2]usize = if (composition) |p| .{ p.range.start, p.range.start + p.preedit.len } else null;
+    const exclude: ?[2]usize = if (composition) |comp| .{ comp.range.start, comp.range.start + comp.preedit.len } else null;
     var pl = projectedEditorLayout(c, display, o, @max(1, inner_width_dip) * c.scale, true, exclude) catch return .{ .lines = 1, .line_height = @ceil(o.font.px * 1.4) };
     defer pl.layout.deinit();
     return .{ .lines = pl.layout.lines.items.len, .line_height = @max(1, pl.layout.line_height / c.scale) };

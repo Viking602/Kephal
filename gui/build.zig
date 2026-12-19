@@ -437,6 +437,26 @@ pub fn build(b: *std.Build) void {
         desktop_solo.setEnvironmentVariable(key, private_home);
     }
 
+    // Automated CPU + live-GPU performance benchmark suite
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/perf_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    inline for (.{ "core", "rich", "app", "ui", "workbench", "workspace", "unicode" }) |m| {
+        bench_mod.addImport(m, app_mod.import_table.get(m).?);
+    }
+    bench_mod.addImport("shared", shared.module("shared"));
+    bench_mod.addImport("gpu", gpu_mod);
+    const bench_exe = b.addExecutable(.{ .name = "kephal-perf-bench", .root_module = bench_mod });
+    const run_bench = b.addRunArtifact(bench_exe);
+    run_bench.stdio = .inherit;
+    if (lib_path) |path| {
+        run_bench.setEnvironmentVariable(if (os_tag == .windows) "PATH" else "DYLD_LIBRARY_PATH", path);
+    }
+    b.step("perf-bench", "Run automated CPU and live-GPU performance benchmarks").dependOn(&run_bench.step);
+
     // Live GPU smoke test step (available on Windows and macOS)
     const smoke_step = b.step("smoke-test", "Run live GPU desktop smoke test");
     if (os_tag == .windows or os_tag == .macos) {

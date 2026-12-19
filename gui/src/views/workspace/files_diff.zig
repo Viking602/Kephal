@@ -190,7 +190,9 @@ pub const DiffView = struct {
     patch: ?rich.diff.Patch = null,
     // Both layouts index the same immutable rows. Context can have different
     // lexical state on either side (e.g. adding a multiline comment opener).
-    syntax: []const RowSyntax = &.{},
+    // Tokenized lazily per file when first painted.
+    syntax: []RowSyntax = &.{},
+    tokenized: []bool = &.{},
     counts: []const Delta = &.{},
     scroll: f32 = 0,
     scroll_anim: SmoothScroll = .{},
@@ -223,7 +225,8 @@ pub const DiffView = struct {
         for (patch.files, names) |file, *name| name.* = filePath(file);
         return names;
     }
-    /// Parsing and intra-line matching happen once per incoming patch.
+    /// Parsing and intra-line matching happen once per incoming patch; syntax
+    /// highlighting is deferred lazily per file until first painted.
     pub fn setPatch(self: *DiffView, bytes: []const u8) !void {
         const a = self.allocator;
         const owned = try a.dupe(u8, bytes);
@@ -234,39 +237,73 @@ pub const DiffView = struct {
         errdefer a.free(counts);
         const arena = patch.arena.allocator();
         const syntax = try arena.alloc(RowSyntax, patch.unified_rows.len);
-        var tokens: std.ArrayList(rich.syntax.Token) = .empty;
-        defer tokens.deinit(a);
+        @memset(syntax, .{});
+        const tokenized = try arena.alloc(bool, patch.files.len);
+        @memset(tokenized, false);
         for (patch.files, counts) |file, *count| {
             count.* = .{};
-            const language = rich.syntax.normalizeLanguage(filePath(file));
-            var before: rich.syntax.LineState = .{};
-            var after: rich.syntax.LineState = .{};
             for (file.unified.start..file.unified.start + file.unified.len) |i| {
-                const row = patch.unified_rows[i];
-                syntax[i] = .{};
-                if (row.kind == .hunk) {
-                    before = .{};
-                    after = .{};
-                    continue;
+                switch (patch.unified_rows[i].kind) {
+                    .add => count.added += 1,
+                    .del => count.removed += 1,
+                    else => {},
                 }
-                const shared = row.kind == .context and std.meta.eql(before, after);
-                if (row.kind != .add) {
-                    tokens.clearRetainingCapacity();
-                    try rich.syntax.tokenizeLineInto(a, language, row.text, &before, &tokens);
-                    syntax[i].before = try arena.dupe(rich.syntax.Token, tokens.items);
-                } else count.added += 1;
-                if (shared) {
-                    after = before;
-                    syntax[i].after = syntax[i].before;
-                } else if (row.kind != .del) {
-                    tokens.clearRetainingCapacity();
-                    try rich.syntax.tokenizeLineInto(a, language, row.text, &after, &tokens);
-                    syntax[i].after = try arena.dupe(rich.syntax.Token, tokens.items);
-                } else count.removed += 1;
             }
         }
+        const saved_num_digits = self.num_digits;
+        const saved_sign_digits = self.sign_digits;
         self.deinit();
-        self.* = .{ .allocator = a, .raw = owned, .patch = patch, .counts = counts, .syntax = syntax };
+        self.* = .{
+            .allocator = a,
+            .raw = owned,
+            .patch = patch,
+            .counts = counts,
+            .syntax = syntax,
+            .tokenized = tokenized,
+            .num_digits = saved_num_digits,
+            .sign_digits = saved_sign_digits,
+        };
+    }
+
+    pub fn ensureFileSyntax(self: *DiffView, file_index: usize) !void {
+        const patch = &(self.patch orelse return);
+        if (file_index >= patch.files.len or self.tokenized[file_index]) return;
+        const file = patch.files[file_index];
+        const language = rich.syntax.normalizeLanguage(filePath(file));
+        if (language == .plain) {
+            self.tokenized[file_index] = true;
+            return;
+        }
+        const a = self.allocator;
+        const arena = patch.arena.allocator();
+        var tokens: std.ArrayList(rich.syntax.Token) = .empty;
+        defer tokens.deinit(a);
+        var before: rich.syntax.LineState = .{};
+        var after: rich.syntax.LineState = .{};
+        for (file.unified.start..file.unified.start + file.unified.len) |i| {
+            const row = patch.unified_rows[i];
+            self.syntax[i] = .{};
+            if (row.kind == .hunk) {
+                before = .{};
+                after = .{};
+                continue;
+            }
+            const shared = row.kind == .context and std.meta.eql(before, after);
+            if (row.kind != .add) {
+                tokens.clearRetainingCapacity();
+                try rich.syntax.tokenizeLineInto(a, language, row.text, &before, &tokens);
+                self.syntax[i].before = try arena.dupe(rich.syntax.Token, tokens.items);
+            }
+            if (shared) {
+                after = before;
+                self.syntax[i].after = self.syntax[i].before;
+            } else if (row.kind != .del) {
+                tokens.clearRetainingCapacity();
+                try rich.syntax.tokenizeLineInto(a, language, row.text, &after, &tokens);
+                self.syntax[i].after = try arena.dupe(rich.syntax.Token, tokens.items);
+            }
+        }
+        self.tokenized[file_index] = true;
     }
 };
 
@@ -276,6 +313,10 @@ const Navigation = struct {
     duration: f64 = 0,
 
     bounds: Rect = .{},
+    pub fn isActive(nav: *const Navigation, now: f64, detail: bool) bool {
+        if (nav.detail != detail) return nav.detail != null;
+        return nav.duration > 0 and (now - nav.start) < nav.duration;
+    }
     fn sample(nav: *Navigation, c: *C, r: Rect, detail: bool) f32 {
         if (nav.bounds.w != r.w or nav.bounds.h != r.h) {
             nav.detail = null;
@@ -703,7 +744,7 @@ pub const State = struct {
         self.editor.scroll_y = n(start) * row_h;
     }
     pub fn dirty(self: *const State) bool {
-        return !std.mem.eql(u8, self.baseline, self.editor.text());
+        return !self.editor.eqlText(self.baseline);
     }
     /// Use for a synchronous in-memory save. An asynchronous host should pass
     /// its acknowledged snapshot and digest to acceptSave instead.
@@ -794,20 +835,42 @@ pub const State = struct {
         self.tree_cache_sig = sig;
     }
     fn visible(self: *const State, path: []const u8) bool {
-        const query = std.mem.trim(u8, self.filter.text(), " \t");
-        if (query.len != 0) return std.ascii.findIgnoreCase(path, query) != null;
+        const p = self.filter.parts();
+        if (p[0].len + p[1].len != 0) {
+            var stack: [256]u8 = undefined;
+            const raw: []const u8 = if (p[1].len == 0)
+                p[0]
+            else if (p[0].len + p[1].len <= stack.len) blk: {
+                @memcpy(stack[0..p[0].len], p[0]);
+                @memcpy(stack[p[0].len .. p[0].len + p[1].len], p[1]);
+                break :blk stack[0 .. p[0].len + p[1].len];
+            } else p[0];
+            const query = std.mem.trim(u8, raw, " \t");
+            if (query.len != 0) return std.ascii.findIgnoreCase(path, query) != null;
+        }
         for (path, 0..) |ch, i| if ((ch == '/' or ch == '\\') and self.collapsed.contains(path[0..i])) return false;
         return true;
     }
-    fn line(self: *const State, i: usize) []const u8 {
-        return self.editor.text()[self.editor.lineStart(i)..self.editor.lineEnd(i)];
+    fn line(self: *const State, a: Allocator, i: usize) ![]const u8 {
+        return self.editor.lineSlice(i, a);
     }
-    fn checkpoint(self: *State, row: usize) !rich.syntax.LineState {
-        var carry: rich.syntax.LineState = if (self.states.items.len == 0) .{} else self.states.items[self.states.items.len - 1];
-        while (self.states.items.len < row) {
-            const tokens = try rich.syntax.tokenizeLine(self.allocator, self.language, self.line(self.states.items.len), &carry);
-            self.allocator.free(tokens);
-            try self.states.append(self.allocator, carry);
+    fn checkpointBounded(self: *State, c: *C, row: usize) !rich.syntax.LineState {
+        const max_lines_per_frame: usize = 8192;
+        const target = @min(row, self.states.items.len + max_lines_per_frame);
+        if (target > self.states.items.len) {
+            try self.states.ensureTotalCapacity(self.allocator, target);
+            var scratch: std.ArrayList(u8) = .empty;
+            defer scratch.deinit(c.temp());
+            var carry: rich.syntax.LineState = if (self.states.items.len == 0) .{} else self.states.items[self.states.items.len - 1];
+            while (self.states.items.len < target) {
+                const ln = try self.editor.lineSliceInto(self.states.items.len, &scratch, c.temp());
+                rich.syntax.advanceLineState(self.language, ln, &carry);
+                self.states.appendAssumeCapacity(carry);
+            }
+        }
+        if (self.states.items.len < row) {
+            c.requestFrame();
+            return .{};
         }
         return if (row == 0) .{} else self.states.items[row - 1];
     }
@@ -1170,7 +1233,13 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
         try s.ensureTreeCache(c.temp());
         const nodes = s.tree_visible.items;
         if (nodes.len == 0) {
-            try c.label(list, if (s.filter.text().len == 0) tr(s.ui_language, "No files", "暂无文件") else tr(s.ui_language, "No matching files", "没有匹配的文件"), 12, p.text_subtle, true);
+            const empty_label = if (s.filter.text().len != 0)
+                tr(s.ui_language, "No matching files", "没有匹配的文件")
+            else if (s.files_refreshing)
+                tr(s.ui_language, "Loading files…", "正在加载文件…")
+            else
+                tr(s.ui_language, "No files", "暂无文件");
+            try c.label(list, empty_label, 12, p.text_subtle, true);
         } else {
             const row_pitch: f32 = 30;
             const range = visibleRowsSmooth(c, list, ids.tree, nodes.len, row_pitch, &s.tree_scroll, &s.tree_scroll_anim);
@@ -1404,7 +1473,7 @@ fn editKey(c: *C, s: *State, code: w.Key, mods: w.Mods, sink: Sink) !bool {
 fn placeCaret(c: *C, s: *State, r: Rect, p: core.geometry.Vec2, clicks: usize, extend: bool) !void {
     const e = &s.editor;
     const target: usize = @intFromFloat(std.math.clamp(@floor((p.y - r.y + e.scroll_y) / row_h), 0, n(e.lineCount() - 1)));
-    var l = try shape(c, s.line(target));
+    var l = try shape(c, try s.line(c.temp(), target));
     defer l.deinit();
     const offset = e.lineStart(target) + l.caretIndexForX(0, (p.x - r.x - gutter + s.horizontal) * c.scale);
     e.click(offset, clicks, extend);
@@ -1486,7 +1555,7 @@ fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !bool {
         const i = e.offsetToLine(e.caret);
         const y = n(i) * row_h;
         e.scroll_y = std.math.clamp(e.scroll_y, @max(0, y + row_h - r.h), @max(y, y + row_h - r.h));
-        var l = try shape(c, s.line(i));
+        var l = try shape(c, try s.line(c.temp(), i));
         defer l.deinit();
         const x = l.xForCaretIndex(0, e.caret - e.lineStart(i)) / c.scale;
         s.horizontal = std.math.clamp(s.horizontal, @max(0, x - @max(0, r.w - gutter - 3)), x);
@@ -1538,10 +1607,10 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
         const sel_range = e.selectionRange();
         const has_sel = e.hasSelection();
         const caret_line: ?usize = if (editor_focused) e.offsetToLine(e.caret) else null;
-        var carry = try s.checkpoint(rows.first);
+        var carry = try s.checkpointBounded(c, rows.first);
         for (rows.first..rows.last) |i| {
             const y = r.y + rows.offset + n(i - rows.first) * row_h;
-            const bytes = s.line(i);
+            const bytes = try s.line(c.temp(), i);
             const start = e.lineStart(i);
             const line_has_sel = has_sel and sel_range.end > start and sel_range.start <= e.lineEnd(i);
             const line_has_caret = caret_line != null and caret_line.? == i;
@@ -2113,6 +2182,7 @@ pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool
         try c.label(r, if (file.binary) tr(lang, "Binary file changed", "二进制文件已更改") else tr(lang, "No text changes", "没有文本更改"), 13, p.text_subtle, true);
         return;
     }
+    try view.ensureFileSyntax(file_index);
     const span = if (split) file.split else file.unified;
     const rows = visibleRowsSmooth(c, r, id, span.len, row_h, &view.scroll, &view.scroll_anim);
     const scroll_changed = view.painted_scroll != null and view.painted_scroll.? != rows.snapped;
@@ -2708,4 +2778,42 @@ test "file tree toolbar refresh button emits refresh_files and disables without 
     try tester.click(btn.x + btn.w / 2, btn.y + btn.h / 2);
     try tester.frame();
     try t.expectEqual(@as(usize, 1), host.refreshes);
+}
+
+test "DiffView setPatch defers syntax tokenization per file until requested" {
+    const t = std.testing;
+    var view = DiffView.init(t.allocator);
+    defer view.deinit();
+    const patch_bytes =
+        \\diff --git a/a.zig b/a.zig
+        \\--- a/a.zig
+        \\+++ b/a.zig
+        \\@@ -1,2 +1,2 @@
+        \\-const a = 1;
+        \\+const a = 2;
+        \\ return a;
+        \\diff --git a/b.rs b/b.rs
+        \\--- a/b.rs
+        \\+++ b/b.rs
+        \\@@ -1,2 +1,2 @@
+        \\-let b = 1;
+        \\+let b = 2;
+        \\ b
+        \\
+    ;
+    try view.setPatch(patch_bytes);
+    try t.expectEqual(@as(usize, 2), view.tokenized.len);
+    try t.expect(!view.tokenized[0]);
+    try t.expect(!view.tokenized[1]);
+    try t.expectEqual(@as(usize, 1), view.counts[0].added);
+    try t.expectEqual(@as(usize, 1), view.counts[0].removed);
+    try t.expectEqual(@as(usize, 1), view.counts[1].added);
+    try t.expectEqual(@as(usize, 1), view.counts[1].removed);
+
+    try view.ensureFileSyntax(1);
+    try t.expect(!view.tokenized[0]);
+    try t.expect(view.tokenized[1]);
+    const patch = view.patch.?;
+    const file1 = patch.files[1];
+    try t.expect(view.syntax[file1.unified.start + 1].before.len > 0);
 }

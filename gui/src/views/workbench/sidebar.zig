@@ -140,7 +140,7 @@ pub const State = struct {
     }
 
     fn railVisible(s: *const State) bool {
-        return s.mode == .rail or (s.compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
+        return s.mode == .rail or (s.compact and !s.expand_in_compact and !s.search_open and s.search.textLen() == 0);
     }
 
     pub fn toggle(s: *State) void {
@@ -1063,9 +1063,8 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             // The branch itself can use all space left after the project name.
             var name_w = avail_w;
             if (show_branch and name_full_w + 2 + 6 + 76 > avail_w) {
-                var bline = try c.text.layoutLines(c.temp(), branch, .{ .px = 11 * c.scale, .weight = .regular, .mono = true }, 0, .none, false);
-                defer bline.deinit();
-                const reserve = @min(76, @ceil(bline.metrics.width / c.scale) + 2);
+                const bm = try c.text.measure(branch, .{ .px = 11 * c.scale, .weight = .regular, .mono = true }, 0);
+                const reserve = @min(76, @ceil(bm.width / c.scale) + 2);
                 name_w = @max(36, avail_w - reserve - 6);
             }
             try paintHighlightedLabel(c, rect(text_x, hdr_r.y, name_w, hdr_r.h), name, query, 13.5, .medium, c.palette.text);
@@ -1162,11 +1161,14 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             const rel_time = if (duration.len == 0 and !waiting) try formatRelativeTime(f, t.LastActiveAt) else "";
             const trail_text = b.fallback(badge, b.fallback(duration, rel_time));
             const trail_weight: w.FontWeight = if (waiting) .medium else .regular;
-            var trail_layout = try c.text.layoutLines(c.temp(), trail_text, .{ .px = 11 * c.scale, .weight = trail_weight, .tnum = true }, 0, .none, false);
-            defer trail_layout.deinit();
+            var trail_ref: ?b.ui.text.LayoutRef = if (trail_text.len > 0)
+                try c.text.layoutLinesReadOnly(c.temp(), trail_text, .{ .px = 11 * c.scale, .weight = trail_weight, .tnum = true }, 0, .none, false)
+            else
+                null;
+            defer if (trail_ref) |*tr| tr.deinit();
             // Time and hover actions share a slot. Swapping them must not
             // reflow the title or move its ellipsis.
-            const info_w: f32 = if (trail_text.len > 0) @ceil(trail_layout.metrics.width / c.scale) + 12 else 20;
+            const info_w: f32 = if (trail_ref) |*tr| @ceil(tr.get().metrics.width / c.scale) + 12 else 20;
             const trail_w = if (t.Archived) info_w else @max(48, info_w);
 
             const title_first = c.scene.items.items.len;
@@ -1219,6 +1221,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
                     .nebula => if (c.palette.dark) b.ui.theme.hex(0xC4B5FD) else b.ui.theme.withAlpha(c.palette.primary, 0.90),
                     .spring_missive, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => b.ui.theme.withAlpha(c.palette.run_accent, 0.88),
                 };
+                const trail_layout = trail_ref.?.get();
                 try trail_layout.emitGlyphs(c.scene, (tile.right() - 6) * c.scale - trail_layout.metrics.width, (tile.y + tile.h / 2) * c.scale - trail_layout.line_height / 2, trail_color);
             } else if (s.seen.get(key) != hash(t.LastActiveAt)) {
                 try c.box(rect(tile.right() - 14, tile.y + (tile.h - 6) / 2, 6, 6), 3, c.palette.accent);
@@ -2007,8 +2010,9 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
 
         try c.icon(.folder, rect(trigger_r.x + 7, trigger_r.y + (trigger_r.h - 14.5) / 2, 14.5, 14.5), if (filtered) c.palette.accent else c.palette.text_subtle);
         const count_str = try std.fmt.allocPrint(c.temp(), "{d}", .{active_projects});
-        var cnt_line = try c.text.layoutLines(c.temp(), count_str, .{ .px = 11.5 * c.scale, .weight = .regular, .tnum = true }, 0, .none, false);
-        defer cnt_line.deinit();
+        var cnt_ref = try c.text.layoutLinesReadOnly(c.temp(), count_str, .{ .px = 11.5 * c.scale, .weight = .regular, .tnum = true }, 0, .none, false);
+        defer cnt_ref.deinit();
+        const cnt_line = cnt_ref.get();
         const cnt_w = @ceil(cnt_line.metrics.width / c.scale);
         const chev_x = trigger_r.right() - 18.5;
         const cnt_x = chev_x - 5 - cnt_w;

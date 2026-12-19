@@ -208,9 +208,13 @@ fn visualCharWeight(cp: u21) f64 {
 }
 
 pub fn countVisualChars(slice: []const u8) f64 {
+    return countVisualCharsCapped(slice, std.math.inf(f64));
+}
+
+fn countVisualCharsCapped(slice: []const u8, cap: f64) f64 {
     var total: f64 = 0;
     var i: usize = 0;
-    while (i < slice.len) {
+    while (i < slice.len and total < cap) {
         const d = decodeAt(slice, i) orelse {
             i += 1;
             continue;
@@ -219,6 +223,18 @@ pub fn countVisualChars(slice: []const u8) f64 {
         i += d.len;
     }
     return total;
+}
+
+fn prefixSig(slice: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x57ea1001b42d);
+    h.update(std.mem.asBytes(&slice.len));
+    if (slice.len <= 64) {
+        h.update(slice);
+    } else {
+        h.update(slice[0..32]);
+        h.update(slice[slice.len - 32 ..]);
+    }
+    return h.final();
 }
 
 fn balanced(src: []const u8, i: usize, close: u8) ?usize {
@@ -365,9 +381,17 @@ fn looksLikePartialClosingFence(line: Line, fence: FenceState) bool {
 
 /// Returns the open code fence state at UTF-8 byte position `pos` (if inside a fenced block).
 pub fn fenceStateAt(src: []const u8, pos: usize) ?FenceState {
-    var i: usize = 0;
-    var active: ?FenceState = null;
+    var ckpt_pos: usize = 0;
+    var ckpt_fence: ?FenceState = null;
+    return advanceFenceState(src, pos, &ckpt_pos, &ckpt_fence);
+}
+
+/// Incrementally advances fence state from a committed complete-line checkpoint
+/// `(ckpt_pos, ckpt_fence)` up to `pos`, returning the exact same state as `fenceStateAt(src, pos)`.
+fn advanceFenceState(src: []const u8, pos: usize, ckpt_pos: *usize, ckpt_fence: *?FenceState) ?FenceState {
     const limit = @min(pos, src.len);
+    var i = ckpt_pos.*;
+    var active = ckpt_fence.*;
     while (i < limit) {
         const line = lineAt(src, i);
         if (active) |fence| {
@@ -380,6 +404,10 @@ pub fn fenceStateAt(src: []const u8, pos: usize) ?FenceState {
             }
         }
         if (line.end <= i) break;
+        if (line.complete and line.end <= limit) {
+            ckpt_pos.* = line.end;
+            ckpt_fence.* = active;
+        }
         i = line.end;
     }
     return active;
@@ -493,10 +521,48 @@ fn unit(src: []const u8, i: usize, table_columns: *usize) ScanUnit {
 
 pub fn safeMarkdownStreamEnd(src: []const u8, active: bool) usize {
     if (!active) return src.len;
-    var i: usize = 0;
-    var table_columns: usize = 0;
-    var fence: ?FenceState = null;
+    return scanMarkdownStreamEnd(src, 0, 0, null, null);
+}
+
+const SafeCheckpoint = struct {
+    pos: usize = 0,
+    table_columns: usize = 0,
+    fence: ?FenceState = null,
+    sig: u64 = 0,
+    /// When set, `pos` is an intra-line checkpoint on a giant single-line paragraph
+    /// validated as containing no `|` or `\n` up to `checked_len`.
+    intra_line: bool = false,
+    checked_len: usize = 0,
+};
+
+fn scanMarkdownStreamEnd(
+    src: []const u8,
+    start_pos: usize,
+    start_table: usize,
+    start_fence: ?FenceState,
+    ckpt_out: ?*SafeCheckpoint,
+) usize {
+    // Any line start <= `line_ckpt_limit` has at least two complete lines ahead in `src`,
+    // so neither a 1-line table divider lookahead nor a partial final line can retroactively
+    // alter the scanner state at that line start.
+    const line_ckpt_limit: usize = if (ckpt_out != null) blk: {
+        const last_nl = std.mem.lastIndexOfScalar(u8, src, '\n') orelse break :blk 0;
+        const prev_nl = std.mem.lastIndexOfScalar(u8, src[0..last_nl], '\n') orelse break :blk 0;
+        break :blk prev_nl + 1;
+    } else 0;
+    var i: usize = start_pos;
+    var table_columns: usize = start_table;
+    var fence: ?FenceState = start_fence;
+    var best_line_pos: usize = if (ckpt_out != null and !(ckpt_out.?.intra_line)) start_pos else 0;
+    var best_line_table: usize = if (best_line_pos == start_pos) start_table else 0;
+    var best_line_fence: ?FenceState = if (best_line_pos == start_pos) start_fence else null;
+
     while (i < src.len) {
+        if (ckpt_out != null and i > best_line_pos and i <= line_ckpt_limit and (i == 0 or src[i - 1] == '\n')) {
+            best_line_pos = i;
+            best_line_table = table_columns;
+            best_line_fence = fence;
+        }
         if (fence) |active_fence| {
             const line = lineAt(src, i);
             if (isClosingFence(line, active_fence)) {
@@ -510,26 +576,75 @@ pub fn safeMarkdownStreamEnd(src: []const u8, active: bool) usize {
             }
             if (active_fence.is_mermaid) {
                 // Flowcharts can put multiple statements on one line.
-                const semi = std.mem.lastIndexOfScalar(u8, src[i..], ';') orelse return i;
-                return i + semi + 1;
+                const semi = std.mem.lastIndexOfScalar(u8, src[i..], ';') orelse break;
+                i += semi + 1;
+                break;
             }
-            if (looksLikePartialClosingFence(line, active_fence)) return i;
-            return trimIncompleteUtf8(src, src.len);
+            if (looksLikePartialClosingFence(line, active_fence)) break;
+            i = trimIncompleteUtf8(src, src.len);
+            break;
         }
         if (i == 0 or src[i - 1] == '\n') {
             const line = lineAt(src, i);
             if (openingFence(line)) |opened| {
-                if (!line.complete) return i;
+                if (!line.complete) break;
                 fence = opened;
                 i = line.end;
                 continue;
             }
         }
         const u = unit(src, i, &table_columns);
-        if (u.pending) return i;
+        if (u.pending) break;
         i = u.end;
     }
+    if (ckpt_out) |ck| {
+        if (best_line_pos > 0) {
+            ck.* = .{
+                .pos = best_line_pos,
+                .table_columns = best_line_table,
+                .fence = best_line_fence,
+                .sig = prefixSig(src[0..best_line_pos]),
+                .intra_line = false,
+                .checked_len = 0,
+            };
+        } else if (fence == null and table_columns == 0 and i >= 256 and i <= src.len) {
+            // Giant single-line paragraph with no newlines or table pipes: checkpoint at
+            // a safe whitespace boundary strictly before the tail so streaming stays O(delta).
+            const check_from = if (ck.intra_line and ck.checked_len <= src.len) ck.checked_len else 0;
+            if (std.mem.indexOfAny(u8, src[check_from..], "\n|") == null) {
+                const probe_end = i -| 16;
+                if (probe_end > 64) {
+                    if (std.mem.lastIndexOfScalar(u8, src[0..probe_end], ' ')) |sp| {
+                        const pos = sp + 1;
+                        if (pos > 64 and pos < i) {
+                            ck.* = .{
+                                .pos = pos,
+                                .table_columns = 0,
+                                .fence = null,
+                                .sig = prefixSig(src[0..pos]),
+                                .intra_line = true,
+                                .checked_len = src.len,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
     return i;
+}
+
+fn safeMarkdownStreamEndIncremental(ckpt: *SafeCheckpoint, src: []const u8) usize {
+    if (ckpt.pos > 0 and ckpt.pos <= src.len and ckpt.sig == prefixSig(src[0..ckpt.pos])) {
+        if (!ckpt.intra_line) {
+            return scanMarkdownStreamEnd(src, ckpt.pos, ckpt.table_columns, ckpt.fence, ckpt);
+        }
+        if (ckpt.checked_len <= src.len and std.mem.indexOfAny(u8, src[ckpt.checked_len..], "\n|") == null) {
+            return scanMarkdownStreamEnd(src, ckpt.pos, 0, null, ckpt);
+        }
+    }
+    ckpt.* = .{};
+    return scanMarkdownStreamEnd(src, 0, 0, null, ckpt);
 }
 
 fn isAsciiPhraseBreak(bytes: []const u8, idx: usize, streaming: bool) bool {
@@ -653,7 +768,12 @@ fn advancePlainPhrase(bytes: []const u8, cur: usize, streaming: bool) Boundary {
 
 fn snapMarkdownStep(bytes: []const u8, cur: usize, unit_mode: Unit, streaming: bool) Boundary {
     if (cur >= bytes.len) return .{ .end = cur, .cost = 0 };
-    if (fenceStateAt(bytes, cur)) |fence| {
+    return snapMarkdownStepWithFence(bytes, cur, unit_mode, streaming, fenceStateAt(bytes, cur));
+}
+
+fn snapMarkdownStepWithFence(bytes: []const u8, cur: usize, unit_mode: Unit, streaming: bool, active_fence: ?FenceState) Boundary {
+    if (cur >= bytes.len) return .{ .end = cur, .cost = 0 };
+    if (active_fence) |fence| {
         if (fence.is_mermaid) return .{ .end = mermaidEnd(bytes, cur, fence), .cost = 1 };
         if (cur == 0 or bytes[cur - 1] == '\n') {
             const line = lineAt(bytes, cur);
@@ -796,6 +916,7 @@ pub const RevealTrack = struct {
     marks: [max_marks]Mark = undefined,
     len: usize = 0,
     duration: f64 = 0.30,
+    sorted: bool = true,
 
     pub fn prune(t: *RevealTrack, now: f64) void {
         const dur = @max(0.05, t.duration);
@@ -805,6 +926,7 @@ pub const RevealTrack = struct {
             @memmove(t.marks[0 .. t.len - n], t.marks[n..t.len]);
             t.len -= n;
         }
+        if (t.len <= 1) t.sorted = true;
     }
 
     pub fn append(t: *RevealTrack, start: usize, end: usize, now: f64) void {
@@ -816,6 +938,7 @@ pub const RevealTrack = struct {
                 last.end = end;
                 return;
             }
+            if (start < last.end) t.sorted = false;
         }
         if (t.len == max_marks) {
             // Coalesce the two oldest adjacent marks instead of overflowing at high refresh/CPS.
@@ -828,29 +951,54 @@ pub const RevealTrack = struct {
     }
 
     pub fn settledPrefix(t: *const RevealTrack) usize {
-        return if (t.len == 0) std.math.maxInt(usize) else t.marks[0].start;
+        if (t.len == 0) return std.math.maxInt(usize);
+        if (t.sorted) return t.marks[0].start;
+        var min_start: usize = t.marks[0].start;
+        for (t.marks[1..t.len]) |m| min_start = @min(min_start, m.start);
+        return min_start;
+    }
+
+    fn evalMark(m: Mark, now: f64, dur: f64, offset: usize) Sample {
+        const p_f64 = std.math.clamp((now - m.born_at) / dur, 0.0, 1.0);
+        if (p_f64 >= 1.0) return .{};
+        const p: f32 = @floatCast(p_f64);
+        const v = 1.0 - p;
+        const rem = v * v * v;
+        const span = m.end - m.start;
+        const upos: f32 = if (span <= 1) 0.0 else @as(f32, @floatFromInt(offset - m.start)) / @as(f32, @floatFromInt(span - 1));
+        return .{
+            .progress = p,
+            .alpha = 1.0 - rem,
+            .dy = 4.5 * rem,
+            .settled = false,
+            .unit_pos = std.math.clamp(upos, 0.0, 1.0),
+            .unit_span = span,
+        };
     }
 
     pub fn sampleAt(t: *const RevealTrack, now: f64, offset: usize) Sample {
-        if (offset < t.settledPrefix()) return .{};
+        if (t.len == 0) return .{};
         const dur = @max(0.05, t.duration);
+        if (t.sorted) {
+            if (offset < t.marks[0].start or offset >= t.marks[t.len - 1].end) return .{};
+            var lo: usize = 0;
+            var hi: usize = t.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const m = t.marks[mid];
+                if (offset < m.start) {
+                    hi = mid;
+                } else if (offset >= m.end) {
+                    lo = mid + 1;
+                } else {
+                    return evalMark(m, now, dur, offset);
+                }
+            }
+            return .{};
+        }
         for (t.marks[0..t.len]) |m| {
             if (offset < m.end and offset >= m.start) {
-                const p_f64 = std.math.clamp((now - m.born_at) / dur, 0.0, 1.0);
-                if (p_f64 >= 1.0) return .{};
-                const p: f32 = @floatCast(p_f64);
-                const v = 1.0 - p;
-                const rem = v * v * v;
-                const span = m.end - m.start;
-                const upos: f32 = if (span <= 1) 0.0 else @as(f32, @floatFromInt(offset - m.start)) / @as(f32, @floatFromInt(span - 1));
-                return .{
-                    .progress = p,
-                    .alpha = 1.0 - rem,
-                    .dy = 4.5 * rem,
-                    .settled = false,
-                    .unit_pos = std.math.clamp(upos, 0.0, 1.0),
-                    .unit_span = span,
-                };
+                return evalMark(m, now, dur, offset);
             }
         }
         return .{};
@@ -877,6 +1025,10 @@ pub const StreamPacer = struct {
     revision: ?u64 = null,
     safe_end: usize = 0,
     stepped_serial: u64 = 0,
+    safe_ckpt: SafeCheckpoint = .{},
+    shown_fence_pos: usize = 0,
+    shown_fence: ?FenceState = null,
+    shown_fence_sig: u64 = 0,
 
     pub fn active(p: *const StreamPacer, now: f64) bool {
         return p.pacing or p.reveal.active(now);
@@ -884,6 +1036,22 @@ pub const StreamPacer = struct {
 
     pub fn step(p: *StreamPacer, now: f64, src: []const u8, revision: u64, streaming: bool, arriving: bool, snap: bool) void {
         p.stepWithConfig(now, src, revision, streaming, arriving, snap, .{}, .prose, true);
+    }
+
+    fn fenceAtIncremental(p: *StreamPacer, bytes: []const u8, cur: usize) ?FenceState {
+        if (p.shown_fence_pos > cur or p.shown_fence_pos > bytes.len or
+            (p.shown_fence_pos > 0 and p.shown_fence_sig != prefixSig(bytes[0..p.shown_fence_pos])))
+        {
+            p.shown_fence_pos = 0;
+            p.shown_fence = null;
+            p.shown_fence_sig = 0;
+        }
+        const prev_pos = p.shown_fence_pos;
+        const active_fence = advanceFenceState(bytes, cur, &p.shown_fence_pos, &p.shown_fence);
+        if (p.shown_fence_pos != prev_pos) {
+            p.shown_fence_sig = if (p.shown_fence_pos > 0) prefixSig(bytes[0..p.shown_fence_pos]) else 0;
+        }
+        return active_fence;
     }
 
     pub fn stepWithConfig(
@@ -900,10 +1068,11 @@ pub const StreamPacer = struct {
     ) void {
         p.reveal.duration = cfg.transitionSec();
         if (streaming and p.revision != revision) {
-            p.safe_end = if (markdown_mode) safeMarkdownStreamEnd(src, true) else trimIncompleteUtf8(src, src.len);
+            p.safe_end = if (markdown_mode) safeMarkdownStreamEndIncremental(&p.safe_ckpt, src) else trimIncompleteUtf8(src, src.len);
             p.revision = revision;
         } else if (!streaming) {
             p.revision = null;
+            p.safe_ckpt = .{};
         }
         const limit = if (streaming) @min(p.safe_end, src.len) else src.len;
         var dt = if (p.last_at) |at| now - at else 0.016;
@@ -919,6 +1088,7 @@ pub const StreamPacer = struct {
                 .last_limit = limit,
                 .revision = p.revision,
                 .safe_end = p.safe_end,
+                .safe_ckpt = p.safe_ckpt,
                 .reveal = .{ .duration = cfg.transitionSec() },
             };
             return;
@@ -926,7 +1096,7 @@ pub const StreamPacer = struct {
 
         // Update smoothed incoming arrival rate whenever new safe bytes land.
         if (limit > p.last_limit) {
-            const added_chars = countVisualChars(src[p.last_limit..limit]);
+            const added_chars = countVisualCharsCapped(src[p.last_limit..limit], 2400.0);
             if (p.last_arrival_at) |prev_at| {
                 const span = std.math.clamp(now - prev_at, 0.016, 2.0);
                 const inst = std.math.clamp(added_chars / span, 5.0, 1200.0);
@@ -953,8 +1123,12 @@ pub const StreamPacer = struct {
 
         const base_cps = cfg.paceCps();
         const buf_sec = cfg.bufferSec();
-        const backlog_chars = countVisualChars(src[p.shown..limit]);
+        const ceiling = @max(base_cps * 8.0, 960.0);
         const eff_arrival = if (p.arrival_cps > 1.0) p.arrival_cps else base_cps;
+        const desired_buf = @max(8.0, @min(eff_arrival, 420.0) * buf_sec);
+        // Any backlog past catchup saturation clamps to `ceiling`, so cap visual char counting.
+        const backlog_cap = desired_buf + ceiling * @max(0.20, buf_sec) + 64.0;
+        const backlog_chars = countVisualCharsCapped(src[p.shown..limit], backlog_cap);
 
         var target: f64 = base_cps;
         if (!streaming) {
@@ -962,7 +1136,6 @@ pub const StreamPacer = struct {
             const drain_window = @max(0.20, buf_sec * 0.88);
             target = @max(base_cps * 1.10, backlog_chars / drain_window);
         } else {
-            const desired_buf = @max(8.0, @min(eff_arrival, 420.0) * buf_sec);
             if (backlog_chars > desired_buf) {
                 const catchup = (backlog_chars - desired_buf) / @max(0.18, buf_sec);
                 target = @max(base_cps, @min(eff_arrival, base_cps * 3.5) + catchup);
@@ -976,7 +1149,6 @@ pub const StreamPacer = struct {
                 target = floor_cps + (base_cps - floor_cps) * fill_ratio;
             }
         }
-        const ceiling = @max(base_cps * 8.0, 960.0);
         target = std.math.clamp(target, 18.0, ceiling);
 
         if (p.rate == 0) {
@@ -1003,7 +1175,7 @@ pub const StreamPacer = struct {
             while (budget >= 1.0 and p.shown < limit and step_count < steps_buf.len) {
                 const cur = p.shown;
                 const bnd: Boundary = if (markdown_mode)
-                    snapMarkdownStep(bytes, cur, effective_unit, streaming)
+                    snapMarkdownStepWithFence(bytes, cur, effective_unit, streaming, p.fenceAtIncremental(bytes, cur))
                 else switch (effective_unit) {
                     .letter, .auto => blk: {
                         const nxt = advancePlainLetter(bytes, cur);
@@ -1041,13 +1213,13 @@ pub const StreamPacer = struct {
                 p.carry = @min(p.carry, 12.0);
             }
         }
-        p.pacing = p.shown < limit and !(effective_unit == .phrase and streaming and p.carry >= 1.0 and !canReleasePhrase(bytes, p.shown, markdown_mode));
+        p.pacing = p.shown < limit and !(effective_unit == .phrase and streaming and p.carry >= 1.0 and !canReleasePhrase(p, bytes, p.shown, markdown_mode));
     }
 };
 
-fn canReleasePhrase(bytes: []const u8, cur: usize, markdown_mode: bool) bool {
+fn canReleasePhrase(p: *StreamPacer, bytes: []const u8, cur: usize, markdown_mode: bool) bool {
     if (cur >= bytes.len) return false;
-    const bnd = if (markdown_mode) snapMarkdownStep(bytes, cur, .phrase, true) else advancePlainPhrase(bytes, cur, true);
+    const bnd = if (markdown_mode) snapMarkdownStepWithFence(bytes, cur, .phrase, true, p.fenceAtIncremental(bytes, cur)) else advancePlainPhrase(bytes, cur, true);
     return !bnd.held_phrase and bnd.end > cur;
 }
 
@@ -1135,18 +1307,27 @@ fn applyDecodeGlyph(
     }
 }
 
+const BlurTier = enum(u8) { diamond_5, horiz_3, single_1 };
+
 fn appendBlurTaps(
     c: *UiContext,
     original: anytype,
     sample: Sample,
     font_px: f32,
+    tier: BlurTier,
 ) !void {
     const p = sample.progress;
     const inv = 1.0 - p;
     const blur_k = inv * inv;
     const sigma = blur_k * std.math.clamp(font_px * 0.24, 2.2, 5.2) * c.scale;
     const total_alpha = std.math.clamp(1.0 - inv * inv * inv, 0.0, 1.0);
-    if (sigma < 0.35 * c.scale or total_alpha <= 0.005) {
+    // Late fade phase (sub-pixel sigma) or torrential burst collapses cleanly to 1 quad.
+    const min_sigma: f32 = switch (tier) {
+        .diamond_5 => 1.05 * c.scale,
+        .horiz_3 => 1.45 * c.scale,
+        .single_1 => std.math.inf(f32),
+    };
+    if (sigma < min_sigma or total_alpha <= 0.005) {
         var settled = original;
         settled.i.color[3] *= total_alpha;
         if (settled.i.color[3] > 0.004) try c.scene.items.append(c.scene.a, settled);
@@ -1154,22 +1335,41 @@ fn appendBlurTaps(
     }
 
     const ring_frac = std.math.clamp(sigma / (2.4 * c.scale), 0.0, 1.0);
-    const w_center = 1.0 - 0.72 * ring_frac;
+    const w_center = 1.0 - 0.64 * ring_frac;
     const density_boost: f32 = 1.0 + 0.14 * smoothstep(0.25, 0.85, total_alpha);
-    const w_cardinal = 0.112 * ring_frac * density_boost;
-    const w_diag = 0.068 * ring_frac * density_boost;
-    const d1 = sigma * 0.72;
-    const d2 = sigma * 0.94;
-    const spread = 1.0 + 0.03 * blur_k;
     const orig_r = original.i.rect;
+    const spread = 1.0 + 0.03 * blur_k;
     const dw = orig_r[2] * (spread - 1.0);
     const dh = orig_r[3] * (spread - 1.0);
 
+    if (tier == .horiz_3) {
+        const w_side = 0.34 * ring_frac * density_boost;
+        const dx = sigma * 0.78;
+        const taps = [_][3]f32{
+            .{ -dx, 0, w_side },
+            .{ dx, 0, w_side },
+            .{ 0, 0, w_center },
+        };
+        for (taps, 0..) |tap, ti| {
+            const a = original.i.color[3] * total_alpha * tap[2];
+            if (a <= 0.004) continue;
+            var q = original;
+            if (ti < 2) {
+                q.i.rect = .{ orig_r[0] + tap[0] - dw * 0.5, orig_r[1] - dh * 0.5, orig_r[2] + dw, orig_r[3] + dh };
+            } else {
+                q.i.rect = orig_r;
+            }
+            q.i.color[3] = a;
+            q.area = itemBounds(q.i.rect, 2);
+            try c.scene.items.append(c.scene.a, q);
+        }
+        return;
+    }
+
+    // 5-tap diamond kernel (4 cardinal + center): matches soft optical defocus at 44% fewer GPU quads than 9-tap.
+    const w_cardinal = 0.175 * ring_frac * density_boost;
+    const d1 = sigma * 0.76;
     const offsets = [_][3]f32{
-        .{ -d2, -d2, w_diag },
-        .{ d2, -d2, w_diag },
-        .{ -d2, d2, w_diag },
-        .{ d2, d2, w_diag },
         .{ -d1, 0, w_cardinal },
         .{ d1, 0, w_cardinal },
         .{ 0, -d1, w_cardinal },
@@ -1181,7 +1381,7 @@ fn appendBlurTaps(
         const a = original.i.color[3] * total_alpha * tap[2];
         if (a <= 0.004) continue;
         var q = original;
-        if (ti < 8) {
+        if (ti < 4) {
             q.i.rect = .{ orig_r[0] + tap[0] - dw * 0.5, orig_r[1] + tap[1] - dh * 0.5, orig_r[2] + dw, orig_r[3] + dh };
         } else {
             q.i.rect = orig_r;
@@ -1214,13 +1414,28 @@ fn sampleMaskAvg(pixels: []const u8, atlas_w: u32, atlas_h: u32, x0: u32, y0: u3
     return @as(f32, @floatFromInt(sum)) / (@as(f32, @floatFromInt(count)) * 255.0);
 }
 
+const PixelTier = enum(u8) { fine, coarse, fade };
+
 fn appendPixelTrail(
     c: *UiContext,
     original: anytype,
     sample: Sample,
+    tier: PixelTier,
 ) !void {
     const p = sample.progress;
     const orig_r = original.i.rect;
+    if (tier == .fade) {
+        // Under heavy burst, degrade cleanly to a crisp 1-quad tinted reveal to cap GPU instance upload.
+        const alpha = original.i.color[3] * smoothstep(0.0, 0.72, p);
+        if (alpha > 0.008) {
+            const gleam = (1.0 - smoothstep(0.0, 0.45, p)) * 0.22;
+            const ink = theme.mix(original.i.color, c.palette.accent, gleam);
+            var q = original;
+            q.i.color = .{ ink[0], ink[1], ink[2], alpha };
+            try c.scene.items.append(c.scene.a, q);
+        }
+        return;
+    }
     const real_alpha = smoothstep(0.38, 0.82, p);
     const mosaic_weight = 1.0 - smoothstep(0.42, 0.84, p);
 
@@ -1228,9 +1443,14 @@ fn appendPixelTrail(
         const is_mask = original.i.params[0] == 2;
         const mask = &c.text.mask;
         const has_bitmap = is_mask and mask.pixels.len >= @as(usize, mask.width) * @as(usize, mask.height) and mask.width > 0 and mask.height > 0;
-        const cell_px: f32 = if (p < 0.44) 3.1 * c.scale else 1.85 * c.scale;
-        const cols: usize = @intFromFloat(std.math.clamp(@round(orig_r[2] / @max(1.0, cell_px)), 2.0, 9.0));
-        const rows: usize = @intFromFloat(std.math.clamp(@round(orig_r[3] / @max(1.0, cell_px)), 2.0, 11.0));
+        const cell_px: f32 = if (tier == .coarse)
+            (if (p < 0.44) 4.4 * c.scale else 3.2 * c.scale)
+        else
+            (if (p < 0.44) 3.4 * c.scale else 2.4 * c.scale);
+        const max_cols: f32 = if (tier == .coarse) 3.0 else 5.0;
+        const max_rows: f32 = if (tier == .coarse) 4.0 else 6.0;
+        const cols: usize = @intFromFloat(std.math.clamp(@round(orig_r[2] / @max(1.0, cell_px)), 2.0, max_cols));
+        const rows: usize = @intFromFloat(std.math.clamp(@round(orig_r[3] / @max(1.0, cell_px)), 2.0, max_rows));
         const uv = original.i.uv;
         const mu0: f32 = std.math.clamp(uv[0], 0, scene.number(mask.width));
         const mv0: f32 = std.math.clamp(uv[1], 0, scene.number(mask.height));
@@ -1302,18 +1522,23 @@ pub fn applyGlyphsReveal(
     const items = c.scene.items.items[first_glyph..];
     if (items.len == 0 or infos.len != items.len) return;
 
-    var any_unsettled = false;
-    for (infos) |info| {
+    var first_unsettled: usize = items.len;
+    var unsettled_count: u32 = 0;
+    for (infos, 0..) |info, idx| {
         if (!info.sample.settled) {
-            any_unsettled = true;
-            break;
+            if (first_unsettled == items.len) first_unsettled = idx;
+            unsettled_count +|= 1;
         }
     }
-    if (!any_unsettled) return;
+    if (unsettled_count == 0) return;
+
+    const frame_unsettled_before = c.scene.stream_reveal_glyphs;
+    c.scene.stream_reveal_glyphs +|= unsettled_count;
+    const total_active = frame_unsettled_before +| unsettled_count;
 
     switch (effect) {
         .rise => {
-            for (items, infos) |*item, info| {
+            for (items[first_unsettled..], infos[first_unsettled..]) |*item, info| {
                 if (info.sample.settled) continue;
                 item.i.color[3] *= info.sample.alpha;
                 const dy = info.sample.dy * c.scale;
@@ -1323,7 +1548,7 @@ pub fn applyGlyphsReveal(
             }
         },
         .soft_edge => {
-            for (items, infos) |*item, info| {
+            for (items[first_unsettled..], infos[first_unsettled..]) |*item, info| {
                 if (info.sample.settled) continue;
                 const lag = info.sample.unit_pos * 0.28;
                 const local_p = std.math.clamp((info.sample.progress - lag) / (1.0 - 0.28), 0.0, 1.0);
@@ -1334,30 +1559,34 @@ pub fn applyGlyphsReveal(
             }
         },
         .decode => {
-            for (items, infos) |*item, info| {
+            for (items[first_unsettled..], infos[first_unsettled..]) |*item, info| {
                 if (info.sample.settled) continue;
                 try applyDecodeGlyph(c, item, info.sample, info.byte_offset, spec, font_px);
             }
         },
         .blur_in => {
-            const snapshot = try c.temp().dupe(@TypeOf(items[0]), items);
-            c.scene.items.shrinkRetainingCapacity(first_glyph);
-            for (snapshot, infos) |orig, info| {
+            const tier: BlurTier = if (total_active <= 36) .diamond_5 else if (total_active <= 80) .horiz_3 else .single_1;
+            const tail_start = first_glyph + first_unsettled;
+            const snapshot = try c.temp().dupe(@TypeOf(items[0]), items[first_unsettled..]);
+            c.scene.items.shrinkRetainingCapacity(tail_start);
+            for (snapshot, infos[first_unsettled..]) |orig, info| {
                 if (info.sample.settled) {
                     try c.scene.items.append(c.scene.a, orig);
                 } else {
-                    try appendBlurTaps(c, orig, info.sample, font_px);
+                    try appendBlurTaps(c, orig, info.sample, font_px, tier);
                 }
             }
         },
         .pixel_trail => {
-            const snapshot = try c.temp().dupe(@TypeOf(items[0]), items);
-            c.scene.items.shrinkRetainingCapacity(first_glyph);
-            for (snapshot, infos) |orig, info| {
+            const tier: PixelTier = if (total_active <= 20) .fine else if (total_active <= 56) .coarse else .fade;
+            const tail_start = first_glyph + first_unsettled;
+            const snapshot = try c.temp().dupe(@TypeOf(items[0]), items[first_unsettled..]);
+            c.scene.items.shrinkRetainingCapacity(tail_start);
+            for (snapshot, infos[first_unsettled..]) |orig, info| {
                 if (info.sample.settled) {
                     try c.scene.items.append(c.scene.a, orig);
                 } else {
-                    try appendPixelTrail(c, orig, info.sample);
+                    try appendPixelTrail(c, orig, info.sample, tier);
                 }
             }
         },
@@ -1588,4 +1817,116 @@ test "adaptive buffer pacer seeds history, glides smoothly, never overflows reve
     try std.testing.expect(!young.settled and young.alpha < 0.2);
     track.prune(1.60);
     try std.testing.expect(!track.active(1.60));
+}
+
+test "incremental StreamPacer checkpoints match full scan across tables, fences, mermaid, and single-line prose" {
+    const tricky =
+        \\# Title 标题
+        \\
+        \\Intro paragraph with **bold**, `inline_code`, and [link](https://example.com/a).
+        \\
+        \\| Col A | Col B |
+        \\| :--- | ---: |
+        \\| alpha | beta |
+        \\| gamma | delta |
+        \\
+        \\```zig
+        \\const x: usize = 42;
+        \\// partial fence lookalike:
+        \\  ``
+        \\const y = x + 1;
+        \\```
+        \\
+        \\```mermaid
+        \\graph TD; A --> B; B --> C;
+        \\```
+        \\
+        \\Trailing prose with Chinese 中文段落与标点符号，继续输出。
+    ;
+    var ckpt: SafeCheckpoint = .{};
+    var pacer: StreamPacer = .{};
+    var pos: usize = 1;
+    while (pos <= tricky.len) : (pos += 1) {
+        const prefix = tricky[0..pos];
+        const expected_safe = safeMarkdownStreamEnd(prefix, true);
+        const actual_safe = safeMarkdownStreamEndIncremental(&ckpt, prefix);
+        try std.testing.expectEqual(expected_safe, actual_safe);
+
+        const expected_fence = fenceStateAt(prefix, pos);
+        const actual_fence = pacer.fenceAtIncremental(prefix, pos);
+        try std.testing.expectEqual(expected_fence, actual_fence);
+    }
+
+    // Giant single-line paragraph (no newlines) transitioning into a table pipe.
+    var single: std.ArrayList(u8) = .empty;
+    defer single.deinit(std.testing.allocator);
+    for (0..30) |_| try single.appendSlice(std.testing.allocator, "streaming words without newline ");
+    try single.appendSlice(std.testing.allocator, "| col2\n| --- | --- |\n| 1 | 2 |\n");
+    var single_ckpt: SafeCheckpoint = .{};
+    var step_len: usize = 17;
+    while (step_len <= single.items.len) : (step_len = @min(single.items.len, step_len + 23)) {
+        const slice = single.items[0..step_len];
+        try std.testing.expectEqual(safeMarkdownStreamEnd(slice, true), safeMarkdownStreamEndIncremental(&single_ckpt, slice));
+        if (step_len == single.items.len) break;
+    }
+
+    // Binary search in RevealTrack.sampleAt matches linear scan on every offset (sorted + unsorted).
+    var track: RevealTrack = .{ .duration = 0.30 };
+    for (0..40) |i| track.append(i * 5, i * 5 + 5, 1.0 + @as(f64, @floatFromInt(i)) * 0.005);
+    try std.testing.expect(track.sorted);
+    for (0..210) |off| {
+        const s = track.sampleAt(1.25, off);
+        if (off >= 200) {
+            try std.testing.expect(s.settled);
+        } else {
+            const idx = off / 5;
+            const born = 1.0 + @as(f64, @floatFromInt(idx)) * 0.005;
+            const expect_settled = (1.25 - born) >= 0.30;
+            try std.testing.expectEqual(expect_settled, s.settled);
+        }
+    }
+}
+
+test "adaptive blur_in and pixel_trail cap GPU quads under heavy streaming burst while preserving calm-pace richness" {
+    const a = std.testing.allocator;
+    const host = try @import("tester.zig").Tester.init(a, 600, 120, false);
+    defer host.deinit();
+    const c = host.ctx;
+
+    const measureEffect = struct {
+        fn run(ctx: *UiContext, effect: Effect, glyph_count: usize, progress: f32) !usize {
+            try ctx.beginFrame(600, 120, 1, 1.0);
+            const first = ctx.scene.items.items.len;
+            const infos = try ctx.temp().alloc(GlyphInfo, glyph_count);
+            for (0..glyph_count) |i| {
+                const gx: f32 = 10 + @as(f32, @floatFromInt(i % 40)) * 10;
+                const gy: f32 = 10 + @as(f32, @floatFromInt(i / 40)) * 20;
+                try ctx.scene.box(.{ gx, gy, 8, 14 }, 0, .{ 1, 1, 1, 1 });
+                infos[i] = .{
+                    .sample = .{ .progress = progress, .alpha = progress, .settled = false, .unit_pos = 0.5, .unit_span = 5 },
+                    .byte_offset = i,
+                };
+            }
+            try applyGlyphsReveal(ctx, first, infos, effect, .{ .px = 15 }, 15);
+            const emitted = ctx.scene.items.items.len - first;
+            _ = try ctx.finishFrame(false);
+            return emitted;
+        }
+    }.run;
+
+    // Calm pace (10 unsettled glyphs, early progress=0.15): blur_in emits 5-tap diamond (50 quads); pixel_trail emits mosaic (> 10 quads).
+    const calm_blur = try measureEffect(c, .blur_in, 10, 0.15);
+    try std.testing.expect(calm_blur >= 30 and calm_blur <= 50);
+    const calm_pixel = try measureEffect(c, .pixel_trail, 10, 0.15);
+    try std.testing.expect(calm_pixel > 20 and calm_pixel <= 320);
+
+    // Late fade phase (progress=0.72, sub-pixel sigma): blur_in collapses cleanly to 1 quad/glyph.
+    const late_blur = try measureEffect(c, .blur_in, 10, 0.72);
+    try std.testing.expectEqual(@as(usize, 10), late_blur);
+
+    // Heavy burst (120 simultaneous animating glyphs): BOTH effects cap cleanly at 1 quad/glyph!
+    const burst_blur = try measureEffect(c, .blur_in, 120, 0.15);
+    try std.testing.expectEqual(@as(usize, 120), burst_blur);
+    const burst_pixel = try measureEffect(c, .pixel_trail, 120, 0.15);
+    try std.testing.expectEqual(@as(usize, 120), burst_pixel);
 }

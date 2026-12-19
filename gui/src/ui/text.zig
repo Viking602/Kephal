@@ -20,6 +20,7 @@ pub const FontSpec = struct {
 };
 const Key = struct { face: u16, glyph: u32, size_64: u32, synth: bool, oblique: bool, phase: u3 = 0 };
 const Coverage = struct { base: u16, cp: u21, weight: FontWeight, italic: bool, mono: bool };
+const CoverageEntry = struct { face: u16, glyph: u32 };
 pub const Glyph = struct { face_idx: u16, glyph_id: u32, rect: [4]u32, bearing: [2]f32, advance: f32, scale: f32, is_color: bool };
 const Atlas = struct {
     pixels: []u8 = &.{},
@@ -141,14 +142,17 @@ pub const Engine = struct {
     lib: ft.FT_Library,
     fonts: *catalog.Catalog,
     faces: *std.ArrayList(catalog.Face),
-    coverage: std.AutoHashMapUnmanaged(Coverage, u16) = .empty,
-    shapes: [256][4]?*ShapeData = @splat(@splat(null)),
+    coverage: std.AutoHashMapUnmanaged(Coverage, CoverageEntry) = .empty,
+    shapes: [512][4]?*ShapeData = @splat(@splat(null)),
     shape_clock: u64 = 0,
-    layouts: [32][4]?*CachedLayout = @splat(@splat(null)),
+    layouts: [512][4]?*CachedLayout = @splat(@splat(null)),
+    inline_layouts: [64][4]?*CachedLayout = @splat(@splat(null)),
     layout_clock: u64 = 0,
     buffer: *hb.hb_buffer_t,
     inline_bytes: std.ArrayList(u8) = .empty,
     inline_styles: std.ArrayList(Style) = .empty,
+    scratch_shape_styles: std.ArrayList(ShapeStyle) = .empty,
+    scratch_color_runs: std.ArrayList(ColorRun) = .empty,
     scratch_levels: std.ArrayList(u8) = .empty,
     scratch_stops: std.ArrayList(Stop) = .empty,
     scratch_cells: std.ArrayList(Cell) = .empty,
@@ -158,6 +162,10 @@ pub const Engine = struct {
     mask: Atlas = .{ .bpp = 1 },
     color: Atlas = .{ .width = 512, .height = 512, .bpp = 4 },
     version: u64 = 0,
+    shape_hits: u32 = 0,
+    shape_misses: u32 = 0,
+    layout_hits: u32 = 0,
+    layout_misses: u32 = 0,
     preferred_sans: ?u16 = null,
     preferred_mono: ?u16 = null,
     pub fn familyIndex(e: *const Engine, name: []const u8) ?u16 {
@@ -184,8 +192,14 @@ pub const Engine = struct {
             if (slot.*) |entry| entry.evict();
             slot.* = null;
         };
+        for (&e.inline_layouts) |*bucket| for (bucket) |*slot| {
+            if (slot.*) |entry| entry.evict();
+            slot.* = null;
+        };
         e.inline_bytes.clearAndFree(e.a);
         e.inline_styles.clearAndFree(e.a);
+        e.scratch_shape_styles.clearAndFree(e.a);
+        e.scratch_color_runs.clearAndFree(e.a);
         e.scratch_levels.clearAndFree(e.a);
         e.scratch_stops.clearAndFree(e.a);
         e.scratch_cells.clearAndFree(e.a);
@@ -202,22 +216,28 @@ pub const Engine = struct {
     fn choose(e: *Engine, cp: u21, spec: FontSpec) Key {
         const base = e.fontKeys()[@intFromBool(spec.mono)];
         const lookup: Coverage = .{ .base = base, .cp = cp, .weight = spec.weight, .italic = spec.italic, .mono = spec.mono };
-        const idx = e.coverage.get(lookup) orelse blk: {
+        const cov = e.coverage.get(lookup) orelse blk: {
             var idx = e.fonts.variant(base, spec.weight, spec.italic, spec.mono);
-            if (ft.FT_Get_Char_Index(e.faces.items[idx].ptr, cp) == 0)
-                idx = e.fonts.fallback(cp, spec.weight, spec.italic, e.faces.items[base].name()) orelse idx;
+            var glyph_id = ft.FT_Get_Char_Index(e.faces.items[idx].ptr, cp);
+            if (glyph_id == 0) {
+                if (e.fonts.fallback(cp, spec.weight, spec.italic, e.faces.items[base].name())) |fb| {
+                    idx = fb;
+                    glyph_id = ft.FT_Get_Char_Index(e.faces.items[idx].ptr, cp);
+                }
+            }
+            const entry = CoverageEntry{ .face = idx, .glyph = glyph_id };
             if (e.coverage.count() >= 32768) e.coverage.clearRetainingCapacity();
-            e.coverage.put(e.a, lookup, idx) catch {};
-            break :blk idx;
+            e.coverage.put(e.a, lookup, entry) catch {};
+            break :blk entry;
         };
-        const face = e.faces.items[idx];
+        const face = e.faces.items[cov.face];
         // 12.5 DIP at 125% is 15.625 px. Keep FreeType's 26.6 precision
         // for native fonts so zooming does not change the run's advances.
         const size_64: u32 = if (face.native != null)
             @intFromFloat(std.math.clamp(@round(spec.px * 64), 16, 65535 * 16))
         else
             @as(u32, @intFromFloat(std.math.clamp(@round(spec.px * 4), 1, 65535))) * 16;
-        return .{ .face = idx, .glyph = ft.FT_Get_Char_Index(face.ptr, cp), .size_64 = size_64, .synth = catalog.numeric(spec.weight) >= 600 and face.actual_weight < 600, .oblique = spec.italic and !face.italic() };
+        return .{ .face = cov.face, .glyph = cov.glyph, .size_64 = size_64, .synth = catalog.numeric(spec.weight) >= 600 and face.actual_weight < 600, .oblique = spec.italic and !face.italic() };
     }
     fn setSize(face: ft.FT_Face, size_64: u32) !f32 {
         if (ft.FT_Set_Char_Size(face, 0, @intCast(size_64), 72, 72) == 0) return 1;
@@ -532,12 +552,53 @@ pub const Engine = struct {
         if (e.inline_styles.items.len == 0) return e.shapeSingleLine("", spans[0].spec);
         return e.shaped(e.inline_bytes.items, e.inline_styles.items, null);
     }
+    fn attachColors(e: *Engine, data: *ShapeData, owned_data: bool, has_color: bool, color_runs: []const ColorRun) !ShapedLine {
+        errdefer if (owned_data) data.release();
+        if (!has_color) return if (owned_data) data.line(null) else data.retainWithColors(null);
+        const overlay: *ColorOverlay = blk: {
+            if (data.last_colors) |existing| {
+                if (existing.matches(color_runs)) break :blk existing.retain();
+            }
+            const created = try ColorOverlay.create(e.a, color_runs);
+            if (data.last_colors) |old| old.release();
+            data.last_colors = created.retain();
+            break :blk created;
+        };
+        return if (owned_data) data.line(overlay) else data.retainWithColors(overlay);
+    }
+
     fn shaped(e: *Engine, bytes: []const u8, styles: []const Style, levels: ?[]const u8) !ShapedLine {
         if (bytes.len > std.math.maxInt(c_int)) return error.LineTooLong;
-        var hash = std.hash.Wyhash.init(0);
-        hash.update(bytes);
+        e.scratch_shape_styles.clearRetainingCapacity();
+        e.scratch_color_runs.clearRetainingCapacity();
+        var has_color = false;
         for (styles) |style| {
             if (!std.math.isFinite(style.spec.px) or style.spec.px <= 0) return error.FontSize;
+            const ss = ShapeStyle{
+                .end = style.end,
+                .spec = style.spec,
+                .placeholder_advance = style.placeholder_advance,
+                .no_break = style.no_break,
+                .keep_trailing = style.keep_trailing,
+                .break_before = style.break_before,
+            };
+            if (e.scratch_shape_styles.items.len > 0 and e.scratch_shape_styles.items[e.scratch_shape_styles.items.len - 1].canMerge(ss)) {
+                e.scratch_shape_styles.items[e.scratch_shape_styles.items.len - 1].end = ss.end;
+            } else {
+                try e.scratch_shape_styles.append(e.a, ss);
+            }
+            if (style.color != null) has_color = true;
+            if (e.scratch_color_runs.items.len > 0 and std.meta.eql(e.scratch_color_runs.items[e.scratch_color_runs.items.len - 1].color, style.color)) {
+                e.scratch_color_runs.items[e.scratch_color_runs.items.len - 1].end = style.end;
+            } else {
+                try e.scratch_color_runs.append(e.a, .{ .end = style.end, .color = style.color });
+            }
+        }
+        const shape_styles = e.scratch_shape_styles.items;
+        const color_runs = e.scratch_color_runs.items;
+        var hash = std.hash.Wyhash.init(0);
+        hash.update(bytes);
+        for (shape_styles) |style| {
             hash.update(std.mem.asBytes(&style.spec.px));
             hash.update(&.{
                 @backingInt(style.spec.weight),
@@ -550,7 +611,6 @@ pub const Engine = struct {
                 @intFromBool(style.break_before),
             });
             hash.update(std.mem.asBytes(&style.end));
-            if (style.color) |color| hash.update(std.mem.asBytes(&color));
             if (style.placeholder_advance != 0) hash.update(std.mem.asBytes(&style.placeholder_advance));
         }
         const prefs = e.fontKeys();
@@ -567,15 +627,17 @@ pub const Engine = struct {
             };
             if (d.hash == h and std.meta.eql(d.prefs, prefs) and std.mem.eql(u8, d.text, bytes) and
                 d.context_levels == (levels != null) and (levels == null or std.mem.eql(u8, levels.?, d.levels)) and
-                stylesEqual(d.styles, styles))
+                shapeStylesEqual(d.styles, shape_styles))
             {
                 d.used = e.shape_clock;
-                return d.retain();
+                e.shape_hits +|= 1;
+                return e.attachColors(d, false, has_color, color_runs);
             }
             if (replace.*) |old| if (d.used < old.used) {
                 replace = slot;
             };
         }
+        e.shape_misses +|= 1;
 
         var it = unicode.graphemes(bytes) catch {
             var tmp = std.heap.ArenaAllocator.init(e.a);
@@ -606,9 +668,9 @@ pub const Engine = struct {
         var next_break = unicode.line.next(bytes, 0).end;
         var at: usize = 0;
         while (it.next()) |cluster| {
-            while (at >= styles[style_idx].end) style_idx += 1;
-            const style = styles[style_idx];
-            const span_start = if (style_idx == 0) 0 else styles[style_idx - 1].end;
+            while (at >= shape_styles[style_idx].end) style_idx += 1;
+            const style = shape_styles[style_idx];
+            const span_start = if (style_idx == 0) 0 else shape_styles[style_idx - 1].end;
             if (style.break_before and at == span_start and e.scratch_stops.items.len > 0) {
                 e.scratch_stops.items[e.scratch_stops.items.len - 1].legal = true;
             }
@@ -660,8 +722,8 @@ pub const Engine = struct {
         // Start with the paragraph font even if every glyph needs a
         // fallback. A Chinese-only line and a mixed line share the baseline.
         if (e.scratch_runs.items.len == 0 or builtin.os.tag == .windows)
-            try e.fontMetrics(&metrics, e.choose('M', styles[0].spec));
-        for (e.scratch_runs.items) |run| try e.shapeSegment(&metrics, bytes, styles, run);
+            try e.fontMetrics(&metrics, e.choose('M', shape_styles[0].spec));
+        for (e.scratch_runs.items) |run| try e.shapeSegment(&metrics, bytes, run);
         metrics.line_height = @max(metrics.line_height, metrics.ascent + metrics.descent);
         const data = try packShapeData(e.a, .{
             .hash = h,
@@ -670,7 +732,7 @@ pub const Engine = struct {
             .context_levels = levels != null,
             .metrics = metrics,
             .text = bytes,
-            .styles = styles,
+            .styles = shape_styles,
             .levels = scratch_levels,
             .cells = e.scratch_cells.items,
             .stops = e.scratch_stops.items,
@@ -679,9 +741,9 @@ pub const Engine = struct {
         if (data.backing.len <= 64 * 1024) {
             if (replace.*) |old| old.release();
             replace.* = data;
-            return data.retain();
+            return e.attachColors(data, false, has_color, color_runs);
         }
-        return data.line();
+        return e.attachColors(data, true, has_color, color_runs);
     }
     const ShapeMetrics = struct {
         width: f32 = 0,
@@ -705,7 +767,7 @@ pub const Engine = struct {
         d.descent = @max(d.descent, -num(m.descender) * scale / 64);
         d.line_height = @max(d.line_height, num(m.height) * scale / 64);
     }
-    fn shapeSegment(e: *Engine, d: *ShapeMetrics, text_bytes: []const u8, styles: []const Style, r: Run) !void {
+    fn shapeSegment(e: *Engine, d: *ShapeMetrics, text_bytes: []const u8, r: Run) !void {
         if (r.style.placeholder_advance > 0) {
             try e.fontMetrics(d, e.choose('M', r.style.spec));
             const stops = e.scratch_stops.items[r.first..r.end];
@@ -727,7 +789,7 @@ pub const Engine = struct {
                 .cp = scalar(text_bytes[from..]),
                 .g = g,
                 .x = d.width,
-                .color = r.style.color,
+                .color = null,
             });
             d.width += g.advance;
             for (stops) |*stop| {
@@ -792,7 +854,6 @@ pub const Engine = struct {
             while (j < count and infos[j].cluster == cluster) j += 1;
             const limit = if (rtl) upper else if (j < count) infos[j].cluster else end;
             upper = cluster;
-            const ink = styleColorAt(styles, cluster);
             const first = e.scratch_cells.items.len;
             const x = d.width;
             for (i..j) |n| {
@@ -807,7 +868,7 @@ pub const Engine = struct {
                 g.advance = if (fixed_hinted and hb_adv > 0 and g.advance > 0) g.advance else hb_adv;
                 g.bearing[0] += offset;
                 g.bearing[1] += num(pos[n].y_offset) * unit;
-                try e.scratch_cells.append(e.a, .{ .start = cluster, .end = limit, .cp = scalar(text_bytes[cluster..]), .g = g, .x = d.width, .color = ink });
+                try e.scratch_cells.append(e.a, .{ .start = cluster, .end = limit, .cp = scalar(text_bytes[cluster..]), .g = g, .x = d.width, .color = null });
                 d.width += g.advance;
             }
             const lo = stopAt(stops, cluster);
@@ -837,8 +898,7 @@ pub const Engine = struct {
             i = j;
         }
     }
-    pub fn layoutLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
-        if (bytes.len > 4096) return e.wrapLines(a, bytes, spec, max_width, wrap, ellipsis);
+    fn lookupOrInsertLayout(e: *Engine, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !*CachedLayout {
         const sans, const mono = e.fontKeys();
         const key = LayoutKey{ .spec = spec, .width = max_width, .wrap = wrap, .ellipsis = ellipsis, .sans = sans, .mono = mono };
         var digest = std.hash.Wyhash.init(0);
@@ -857,12 +917,14 @@ pub const Engine = struct {
             };
             if (entry.hash == h and std.meta.eql(entry.key, key) and std.mem.eql(u8, entry.text, bytes)) {
                 entry.used = e.layout_clock;
-                return entry.take(a);
+                e.layout_hits +|= 1;
+                return entry;
             }
             if (replace.*) |old| if (entry.used < old.used) {
                 replace = slot;
             };
         }
+        e.layout_misses +|= 1;
         const entry = try e.a.create(CachedLayout);
         errdefer e.a.destroy(entry);
         const text_copy = try e.a.dupe(u8, bytes);
@@ -870,11 +932,25 @@ pub const Engine = struct {
         var canonical = try e.wrapLines(e.a, bytes, spec, max_width, wrap, ellipsis);
         errdefer canonical.deinit();
         entry.* = .{ .key = key, .hash = h, .text = text_copy, .used = e.layout_clock, .canonical = canonical, .scratch = .{ .a = e.a, .metrics = canonical.metrics, .line_height = canonical.line_height } };
-        errdefer entry.scratch.deinit();
-        const result = try entry.take(a);
         if (replace.*) |old| old.evict();
         replace.* = entry;
-        return result;
+        return entry;
+    }
+
+    pub fn layoutLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
+        if (bytes.len > 16384) return e.wrapLines(a, bytes, spec, max_width, wrap, ellipsis);
+        const entry = try e.lookupOrInsertLayout(bytes, spec, max_width, wrap, ellipsis);
+        return entry.take(a);
+    }
+
+    /// Borrow a cached layout without copying cells, lines, or stops.
+    /// Ideal for read-only painting and measurement; survives cache eviction until `deinit()`.
+    pub fn layoutLinesReadOnly(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !LayoutRef {
+        if (bytes.len > 16384) {
+            return .{ .owned = try e.wrapLines(a, bytes, spec, max_width, wrap, ellipsis) };
+        }
+        const entry = try e.lookupOrInsertLayout(bytes, spec, max_width, wrap, ellipsis);
+        return entry.borrow();
     }
 
     fn wrapLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
@@ -916,7 +992,7 @@ pub const Engine = struct {
                     last = wrapEnd(para, first, available, wrap, truncated);
                 const lo = if (first < stops.len) stops[first].from else 0;
                 var hi = if (last > first) stops[last - 1].to else lo;
-                var line = if (lo == 0 and hi == para.data.text.len) para.data.retain() else try e.shaped(para.data.text[lo..hi], &.{.{ .end = hi - lo, .spec = spec }}, para.data.levels[lo..hi]);
+                var line = if (lo == 0 and hi == para.data.text.len) para.retain() else try e.shaped(para.data.text[lo..hi], &.{.{ .end = hi - lo, .spec = spec }}, para.data.levels[lo..hi]);
                 defer line.deinit();
                 // Joining and kerning can change at the actual line edge.
                 while ((wrap != .none or truncated) and line.width > available and last > first + @as(usize, @intFromBool(!truncated))) {
@@ -944,16 +1020,13 @@ pub const Engine = struct {
     /// Multi-span wrapped paragraph layout with support for inline object
     /// placeholders and mixed ink/weight spans.
     pub fn layoutInlineLines(e: *Engine, a: A, spans: []const InlineSpan, base_spec: FontSpec, max_width: f32, wrap: Wrap) !Layout {
-        var tmp = std.heap.ArenaAllocator.init(e.a);
-        defer tmp.deinit();
-        const ta = tmp.allocator();
-        var bytes_list: std.ArrayList(u8) = .empty;
-        var styles_list: std.ArrayList(Style) = .empty;
+        e.inline_bytes.clearRetainingCapacity();
+        e.inline_styles.clearRetainingCapacity();
         for (spans) |span| {
             if (span.text.len == 0) continue;
-            try bytes_list.appendSlice(ta, span.text);
-            try styles_list.append(ta, .{
-                .end = bytes_list.items.len,
+            try e.inline_bytes.appendSlice(e.a, span.text);
+            try e.inline_styles.append(e.a, .{
+                .end = e.inline_bytes.items.len,
                 .spec = span.spec,
                 .color = span.color,
                 .placeholder_advance = span.placeholder_advance,
@@ -962,9 +1035,80 @@ pub const Engine = struct {
                 .break_before = span.break_before,
             });
         }
-        if (bytes_list.items.len == 0) return e.layoutLines(a, "", base_spec, max_width, wrap, false);
-        const bytes = bytes_list.items;
-        const styles = styles_list.items;
+        if (e.inline_bytes.items.len == 0) return e.layoutLines(a, "", base_spec, max_width, wrap, false);
+        const bytes = e.inline_bytes.items;
+        const styles = e.inline_styles.items;
+        if (bytes.len <= 16384 and styles.len <= 256) {
+            const sans, const mono = e.fontKeys();
+            const key = LayoutKey{ .spec = base_spec, .width = max_width, .wrap = wrap, .ellipsis = false, .sans = sans, .mono = mono };
+            var digest = std.hash.Wyhash.init(0x1f3a5b7c);
+            digest.update(bytes);
+            digest.update(std.mem.asBytes(&[2]f32{ base_spec.px, max_width }));
+            digest.update(std.mem.asBytes(&[2]u16{ key.sans, key.mono }));
+            digest.update(&.{ @backingInt(base_spec.weight), @intFromBool(base_spec.mono), @intFromBool(base_spec.italic), @intFromBool(base_spec.tnum), @intFromBool(base_spec.liga), @backingInt(wrap) });
+            for (styles) |st| {
+                digest.update(std.mem.asBytes(&st.end));
+                digest.update(std.mem.asBytes(&st.spec.px));
+                digest.update(&.{
+                    @backingInt(st.spec.weight),
+                    @intFromBool(st.spec.italic),
+                    @intFromBool(st.spec.mono),
+                    @intFromBool(st.spec.tnum),
+                    @intFromBool(st.spec.liga),
+                    @intFromBool(st.no_break),
+                    @intFromBool(st.keep_trailing),
+                    @intFromBool(st.break_before),
+                });
+                if (st.color) |col| digest.update(std.mem.asBytes(&col));
+                if (st.placeholder_advance != 0) digest.update(std.mem.asBytes(&st.placeholder_advance));
+            }
+            const h = digest.final();
+            const bucket = &e.inline_layouts[h % e.inline_layouts.len];
+            e.layout_clock +%= 1;
+            var replace = &bucket[0];
+            for (bucket) |*slot| {
+                const entry = slot.* orelse {
+                    replace = slot;
+                    continue;
+                };
+                if (entry.hash == h and std.meta.eql(entry.key, key) and std.mem.eql(u8, entry.text, bytes) and stylesEqual(entry.styles, styles)) {
+                    entry.used = e.layout_clock;
+                    e.layout_hits +|= 1;
+                    return entry.take(a);
+                }
+                if (replace.*) |old| if (entry.used < old.used) {
+                    replace = slot;
+                };
+            }
+            e.layout_misses +|= 1;
+            const entry = try e.a.create(CachedLayout);
+            errdefer e.a.destroy(entry);
+            const text_copy = try e.a.dupe(u8, bytes);
+            errdefer e.a.free(text_copy);
+            const styles_copy = try e.a.dupe(Style, styles);
+            errdefer e.a.free(styles_copy);
+            var canonical = try e.wrapInlineLines(e.a, text_copy, styles_copy, base_spec, max_width, wrap);
+            errdefer canonical.deinit();
+            entry.* = .{
+                .key = key,
+                .hash = h,
+                .text = text_copy,
+                .styles = styles_copy,
+                .used = e.layout_clock,
+                .canonical = canonical,
+                .scratch = .{ .a = e.a, .metrics = canonical.metrics, .line_height = canonical.line_height },
+            };
+            if (replace.*) |old| old.evict();
+            replace.* = entry;
+            return entry.take(a);
+        }
+        return e.wrapInlineLines(a, bytes, styles, base_spec, max_width, wrap);
+    }
+
+    fn wrapInlineLines(e: *Engine, a: A, bytes: []const u8, styles: []const Style, base_spec: FontSpec, max_width: f32, wrap: Wrap) !Layout {
+        var tmp = std.heap.ArenaAllocator.init(e.a);
+        defer tmp.deinit();
+        const ta = tmp.allocator();
 
         var out = Layout{ .a = a, .metrics = .{ .ascent = 0, .descent = 0 }, .line_height = 0 };
         errdefer out.deinit();
@@ -997,7 +1141,7 @@ pub const Engine = struct {
                 const lo = if (first < stops.len) stops[first].from else 0;
                 var hi = if (last > first) stops[last - 1].to else lo;
                 var line = if (lo == 0 and hi == para.data.text.len)
-                    para.data.retain()
+                    para.retain()
                 else blk: {
                     const sub = try sliceStyles(ta, para_styles, lo, hi, base_spec);
                     break :blk try e.shaped(para.data.text[lo..hi], sub, para.data.levels[lo..hi]);
@@ -1046,9 +1190,9 @@ pub const Engine = struct {
                 .line_count = 1,
             };
         }
-        var l = try e.layoutLines(e.a, bytes, spec, max_width, .word, false);
+        var l = try e.layoutLinesReadOnly(e.a, bytes, spec, max_width, .word, false);
         defer l.deinit();
-        return l.metrics;
+        return l.get().metrics;
     }
 };
 pub const Wrap = enum { none, word, character };
@@ -1071,6 +1215,70 @@ const Style = struct {
     keep_trailing: bool = false,
     break_before: bool = false,
 };
+const ShapeStyle = struct {
+    end: usize,
+    spec: FontSpec,
+    placeholder_advance: f32 = 0,
+    no_break: bool = false,
+    keep_trailing: bool = false,
+    break_before: bool = false,
+
+    fn canMerge(a: ShapeStyle, b: ShapeStyle) bool {
+        return a.placeholder_advance == 0 and b.placeholder_advance == 0 and
+            !a.no_break and !b.no_break and
+            !a.keep_trailing and !b.keep_trailing and
+            !b.break_before and
+            std.meta.eql(a.spec, b.spec);
+    }
+};
+const ColorRun = struct {
+    end: usize,
+    color: ?scene.Vec4 = null,
+};
+const ColorOverlay = struct {
+    a: A,
+    refs: usize = 1,
+    runs: []ColorRun,
+
+    fn create(a: A, runs: []const ColorRun) !*ColorOverlay {
+        const copy = try a.dupe(ColorRun, runs);
+        errdefer a.free(copy);
+        const self = try a.create(ColorOverlay);
+        self.* = .{ .a = a, .runs = copy };
+        return self;
+    }
+    fn retain(o: *ColorOverlay) *ColorOverlay {
+        o.refs += 1;
+        return o;
+    }
+    fn release(o: *ColorOverlay) void {
+        o.refs -= 1;
+        if (o.refs == 0) {
+            if (o.runs.len > 0) o.a.free(o.runs);
+            o.a.destroy(o);
+        }
+    }
+    fn matches(o: *const ColorOverlay, runs: []const ColorRun) bool {
+        if (o.runs.len != runs.len) return false;
+        for (o.runs, runs) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+    fn colorAt(o: *const ColorOverlay, byte: usize) ?scene.Vec4 {
+        if (o.runs.len == 0) return null;
+        var lo: usize = 0;
+        var hi = o.runs.len - 1;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (byte < o.runs[mid].end) hi = mid else lo = mid + 1;
+        }
+        return o.runs[lo].color;
+    }
+};
+fn shapeStylesEqual(a: []const ShapeStyle, b: []const ShapeStyle) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
+    return true;
+}
 fn sliceStyles(a: A, styles: []const Style, from: usize, to: usize, fallback_spec: FontSpec) ![]Style {
     if (to <= from) {
         const single = try a.alloc(Style, 1);
@@ -1149,7 +1357,7 @@ fn xAt(stops: []const Stop, cells: []const Cell, byte: usize) f32 {
     const stop = stops[i];
     return stop.bounds(cells)[@intFromBool((byte >= stop.to) != stop.rtl)];
 }
-const Run = struct { key: Key, level: u8, script: hb.hb_script_t, first: usize, end: usize, style: Style };
+const Run = struct { key: Key, level: u8, script: hb.hb_script_t, first: usize, end: usize, style: ShapeStyle };
 fn weakScript(script: hb.hb_script_t) bool {
     return script == hb.HB_SCRIPT_COMMON or script == hb.HB_SCRIPT_INHERITED or script == hb.HB_SCRIPT_UNKNOWN;
 }
@@ -1204,17 +1412,7 @@ fn hardBreak(cp: u21) bool {
         else => false,
     };
 }
-const shape_align = @max(@alignOf(Style), @max(@alignOf(Cell), @alignOf(Stop)));
-
-fn styleColorAt(styles: []const Style, byte: usize) ?scene.Vec4 {
-    var lo: usize = 0;
-    var hi = styles.len - 1;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (byte < styles[mid].end) hi = mid else lo = mid + 1;
-    }
-    return styles[lo].color;
-}
+const shape_align = @max(@alignOf(ShapeStyle), @max(@alignOf(Cell), @alignOf(Stop)));
 
 const PackShapeInput = struct {
     hash: u64,
@@ -1223,7 +1421,7 @@ const PackShapeInput = struct {
     context_levels: bool,
     metrics: Engine.ShapeMetrics,
     text: []const u8,
-    styles: []const Style,
+    styles: []const ShapeStyle,
     levels: []const u8,
     cells: []const Cell,
     stops: []const Stop,
@@ -1231,7 +1429,7 @@ const PackShapeInput = struct {
 
 fn packShapeData(a: A, in: PackShapeInput) !*ShapeData {
     const style_off: usize = 0;
-    const cell_off = std.mem.alignForward(usize, style_off + in.styles.len * @sizeOf(Style), @alignOf(Cell));
+    const cell_off = std.mem.alignForward(usize, style_off + in.styles.len * @sizeOf(ShapeStyle), @alignOf(Cell));
     const stop_off = std.mem.alignForward(usize, cell_off + in.cells.len * @sizeOf(Cell), @alignOf(Stop));
     const text_off = stop_off + in.stops.len * @sizeOf(Stop);
     const level_off = text_off + in.text.len;
@@ -1239,7 +1437,7 @@ fn packShapeData(a: A, in: PackShapeInput) !*ShapeData {
     const backing: []align(shape_align) u8 = if (total > 0) try a.alignedAlloc(u8, .fromByteUnits(shape_align), total) else &.{};
     errdefer if (backing.len > 0) a.free(backing);
     const data = try a.create(ShapeData);
-    const styles_dst: []Style = if (in.styles.len > 0) @as([*]Style, @ptrCast(@alignCast(backing.ptr + style_off)))[0..in.styles.len] else &.{};
+    const styles_dst: []ShapeStyle = if (in.styles.len > 0) @as([*]ShapeStyle, @ptrCast(@alignCast(backing.ptr + style_off)))[0..in.styles.len] else &.{};
     const cells_dst: []Cell = if (in.cells.len > 0) @as([*]Cell, @ptrCast(@alignCast(backing.ptr + cell_off)))[0..in.cells.len] else &.{};
     const stops_dst: []Stop = if (in.stops.len > 0) @as([*]Stop, @ptrCast(@alignCast(backing.ptr + stop_off)))[0..in.stops.len] else &.{};
     const text_dst: []u8 = if (in.text.len > 0) backing[text_off..][0..in.text.len] else &.{};
@@ -1276,7 +1474,7 @@ const ShapeData = struct {
     hash: u64 = 0,
     used: u64 = 0,
     text: []const u8 = "",
-    styles: []const Style = &.{},
+    styles: []const ShapeStyle = &.{},
     levels: []const u8 = &.{},
     context_levels: bool,
     prefs: [2]u16,
@@ -1286,16 +1484,21 @@ const ShapeData = struct {
     line_height: f32 = 0,
     cells: []Cell = &.{},
     stops: []Stop = &.{},
-    fn line(d: *ShapeData) ShapedLine {
-        return .{ .data = d, .width = d.width, .ascent = d.ascent, .descent = d.descent, .line_height = d.line_height };
+    last_colors: ?*ColorOverlay = null,
+    fn line(d: *ShapeData, colors: ?*ColorOverlay) ShapedLine {
+        return .{ .data = d, .colors = colors, .width = d.width, .ascent = d.ascent, .descent = d.descent, .line_height = d.line_height };
+    }
+    fn retainWithColors(d: *ShapeData, colors: ?*ColorOverlay) ShapedLine {
+        d.refs += 1;
+        return d.line(colors);
     }
     fn retain(d: *ShapeData) ShapedLine {
-        d.refs += 1;
-        return d.line();
+        return d.retainWithColors(null);
     }
     fn release(d: *ShapeData) void {
         d.refs -= 1;
         if (d.refs == 0) {
+            if (d.last_colors) |ov| ov.release();
             if (d.backing.len > 0) d.a.free(d.backing);
             d.a.destroy(d);
         }
@@ -1304,20 +1507,28 @@ const ShapeData = struct {
 pub const ShapedRun = ShapedLine;
 pub const ShapedLine = struct {
     data: *ShapeData,
+    colors: ?*ColorOverlay = null,
     width: f32,
     ascent: f32,
     descent: f32,
     line_height: f32,
     pub fn retain(l: ShapedLine) ShapedLine {
-        return l.data.retain();
+        return l.data.retainWithColors(if (l.colors) |ov| ov.retain() else null);
     }
     pub fn deinit(l: *ShapedLine) void {
+        if (l.colors) |ov| ov.release();
         l.data.release();
         l.* = undefined;
     }
     pub fn emit(l: ShapedLine, s: *scene.Scene, x: f32, baseline: f32, color: scene.Vec4) !void {
         // Masks already encode the fractional positions relative to the run.
-        for (l.data.cells) |c| try emitGlyph(s, c.g, @round(x) + c.x, @round(baseline), c.color orelse color);
+        const rx = @round(x);
+        const rb = @round(baseline);
+        if (l.colors) |ov| {
+            for (l.data.cells) |c| try emitGlyph(s, c.g, rx + c.x, rb, ov.colorAt(c.start) orelse color);
+        } else {
+            for (l.data.cells) |c| try emitGlyph(s, c.g, rx + c.x, rb, color);
+        }
     }
     pub fn byteOffsetAtX(l: ShapedLine, x: f32) usize {
         return offsetAt(l.data.stops, l.data.cells, x, 0);
@@ -1385,20 +1596,27 @@ const CachedLayout = struct {
     key: LayoutKey,
     hash: u64,
     text: []const u8,
+    styles: []const Style = &.{},
     used: u64,
     canonical: Layout,
     scratch: Layout,
     leased: bool = false,
+    read_refs: usize = 0,
     retired: bool = false,
 
     fn evict(entry: *CachedLayout) void {
         entry.retired = true;
-        if (entry.leased) return;
+        if (entry.leased or entry.read_refs > 0) return;
         const a = entry.canonical.a;
         entry.canonical.deinit();
         entry.scratch.deinit();
+        if (entry.styles.len > 0) a.free(entry.styles);
         a.free(entry.text);
         a.destroy(entry);
+    }
+    fn borrow(entry: *CachedLayout) LayoutRef {
+        entry.read_refs += 1;
+        return .{ .entry = entry };
     }
     fn take(entry: *CachedLayout, a: A) !Layout {
         // Layout callers may adjust tracking, tab stops and glyph positions.
@@ -1420,6 +1638,25 @@ const CachedLayout = struct {
             copy.owner = entry;
         }
         return copy;
+    }
+};
+
+pub const LayoutRef = struct {
+    entry: ?*CachedLayout = null,
+    owned: ?Layout = null,
+
+    pub fn get(r: *const LayoutRef) *const Layout {
+        if (r.entry) |entry| return &entry.canonical;
+        return &r.owned.?;
+    }
+    pub fn deinit(r: *LayoutRef) void {
+        if (r.entry) |entry| {
+            entry.read_refs -= 1;
+            if (entry.retired and !entry.leased and entry.read_refs == 0) entry.evict();
+        } else if (r.owned) |*owned| {
+            owned.deinit();
+        }
+        r.* = .{};
     }
 };
 
@@ -1454,6 +1691,7 @@ pub const Layout = struct {
         try l.stops.ensureUnusedCapacity(l.a, d.stops.len);
         for (d.cells) |cell| {
             var c = cell;
+            if (shaped.colors) |ov| c.color = ov.colorAt(cell.start);
             c.start += from;
             c.end += from;
             l.cells.appendAssumeCapacity(c);
@@ -1965,4 +2203,64 @@ test "layoutInlineLines reserves placeholder advance without drawing glyphs and 
         if (@abs(it.i.color[2] - blue[2]) < 0.02 and @abs(it.i.color[0] - blue[0]) < 0.02) blue_glyphs += 1;
     }
     try std.testing.expect(blue_glyphs >= 8);
+}
+
+test "color-only span changes share ShapeData without re-shaping" {
+    const a = std.testing.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    const spec = FontSpec{ .px = 14, .mono = true };
+    const red: scene.Vec4 = .{ 1, 0, 0, 1 };
+    const green: scene.Vec4 = .{ 0, 1, 0, 1 };
+    const blue: scene.Vec4 = .{ 0, 0, 1, 1 };
+    var plain = try e.shapeSingleLine("const x = 42;", spec);
+    defer plain.deinit();
+    var dark = try e.shapeInline(&.{
+        .{ .text = "const", .spec = spec, .color = red },
+        .{ .text = " x = ", .spec = spec },
+        .{ .text = "42;", .spec = spec, .color = green },
+    });
+    defer dark.deinit();
+    var light = try e.shapeInline(&.{
+        .{ .text = "const", .spec = spec, .color = blue },
+        .{ .text = " x = ", .spec = spec },
+        .{ .text = "42;", .spec = spec, .color = red },
+    });
+    defer light.deinit();
+    try std.testing.expect(plain.data == dark.data);
+    try std.testing.expect(dark.data == light.data);
+    var out = scene.Scene.init(a, 400, 40, .{ 0, 0, 0, 1 });
+    defer out.deinit();
+    try light.emit(&out, 0, 20, .{ 1, 1, 1, 1 });
+    try std.testing.expect(out.items.items.len > 0);
+    try std.testing.expectApproxEqAbs(blue[2], out.items.items[0].i.color[2], 0.01);
+}
+
+test "layoutLinesReadOnly and layoutInlineLines hit cache without allocations and survive trimShapeCache" {
+    const a = std.testing.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    const bytes = "read-only borrowed layout survives eviction without copying";
+    var first = try e.layoutLinesReadOnly(a, bytes, .{ .px = 14 }, 120, .word, false);
+    const addr = first.get().cells.items.ptr;
+    const count = first.get().lines.items.len;
+    try std.testing.expect(count > 1);
+    var second = try e.layoutLinesReadOnly(std.testing.failing_allocator, bytes, .{ .px = 14 }, 120, .word, false);
+    try std.testing.expectEqual(addr, second.get().cells.items.ptr);
+    e.trimShapeCache();
+    try std.testing.expectEqual(count, first.get().lines.items.len);
+    first.deinit();
+    second.deinit();
+
+    const spec = FontSpec{ .px = 14 };
+    const spans = [_]InlineSpan{
+        .{ .text = "Hello ", .spec = spec },
+        .{ .text = "world", .spec = .{ .px = 14, .weight = .bold }, .color = .{ 0.2, 0.5, 0.9, 1 } },
+    };
+    var in1 = try e.layoutInlineLines(a, &spans, spec, 200, .word);
+    const in_ptr = in1.cells.items.ptr;
+    in1.deinit();
+    var in2 = try e.layoutInlineLines(std.testing.failing_allocator, &spans, spec, 200, .word);
+    defer in2.deinit();
+    try std.testing.expectEqual(in_ptr, in2.cells.items.ptr);
 }

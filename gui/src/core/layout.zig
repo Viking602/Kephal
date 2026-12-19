@@ -462,6 +462,8 @@ pub const HitRegion = struct {
     opaque_hit: bool = true,
     cursor: CursorKind = .default,
     focusable: bool = false,
+    selectable: bool = false,
+    layer_tag: u16 = 0,
     document_index: usize = 0,
     subtree_end: usize = 0,
 
@@ -549,14 +551,26 @@ pub const Engine = struct {
     }
 
     /// Returns the foremost region that accepts pointer hits.
+    /// Interactive controls in the same layer win over overlapping read-only
+    /// selectable text without requiring O(N^2) insertion reordering at paint time.
     pub fn hitTest(self: *const Engine, x: f32, y: f32) ?HitRegion {
+        var matched_selectable: ?HitRegion = null;
         var i = self.regions.items.len;
         while (i > 0) {
             i -= 1;
             const region = self.regions.items[i];
-            if (region.opaque_hit and region.matches(x, y)) return region;
+            if (!region.opaque_hit) continue;
+            if (matched_selectable) |sel| {
+                if (region.layer_tag != sel.layer_tag) return sel;
+                if (!region.selectable and region.cursor != .default and region.matches(x, y)) return region;
+                continue;
+            }
+            if (region.matches(x, y)) {
+                if (!region.selectable) return region;
+                matched_selectable = region;
+            }
         }
-        return null;
+        return matched_selectable;
     }
 
     /// Writes all overlapping regions front-to-back, including pass-through

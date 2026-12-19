@@ -19,8 +19,8 @@ const Answer = struct {
     editor: ?Editor = null,
     custom_tween: b.core.motion.Tween = .init(0, 0, 0, .disclosureOpen),
     custom_serial: u64 = 0,
-    fn text(self: *const Answer) []const u8 {
-        return if (self.custom and self.editor != null) t.trim(self.editor.?.text()) else "";
+    fn text(self: *Answer) []const u8 {
+        return if (self.custom) if (self.editor) |*ed| t.trim(ed.text()) else "" else "";
     }
     fn customOpen(self: *Answer, c: *b.C) f32 {
         const target: f64 = if (self.custom) 1.0 else 0.0;

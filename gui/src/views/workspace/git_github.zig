@@ -837,7 +837,17 @@ pub const State = struct {
             };
             if (!state_ok) return false;
         }
-        const query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n");
+        const p = s.hub_search.parts();
+        if (p[0].len + p[1].len == 0) return true;
+        var stack: [256]u8 = undefined;
+        const raw: []const u8 = if (p[1].len == 0)
+            p[0]
+        else if (p[0].len + p[1].len <= stack.len) blk: {
+            @memcpy(stack[0..p[0].len], p[0]);
+            @memcpy(stack[p[0].len .. p[0].len + p[1].len], p[1]);
+            break :blk stack[0 .. p[0].len + p[1].len];
+        } else p[0];
+        const query = std.mem.trim(u8, raw, " \t\r\n");
         if (query.len == 0) return true;
         return std.ascii.findIgnoreCase(item.title, query) != null or
             std.ascii.findIgnoreCase(item.author, query) != null or

@@ -43,8 +43,12 @@ const Change = struct {
 pub const EditorCore = struct {
     allocator: Allocator,
     options: Options,
-    buffer: Bytes = .empty,
+    gap_buf: []u8 = &.{},
+    gap_start: usize = 0,
+    gap_end: usize = 0,
     line_starts: std.ArrayList(usize) = .empty,
+    line_delta_at: usize = 1,
+    line_delta: isize = 0,
     anchor: usize = 0,
     caret: usize = 0,
     scroll_y: f32 = 0,
@@ -74,12 +78,209 @@ pub const EditorCore = struct {
         self.preedit.deinit(self.allocator);
         self.preview_line.deinit(self.allocator);
         self.line_starts.deinit(self.allocator);
-        self.buffer.deinit(self.allocator);
+        if (self.gap_buf.len > 0) self.allocator.free(self.gap_buf);
         self.* = undefined;
     }
 
-    pub fn text(self: *const EditorCore) []const u8 {
-        return self.buffer.items;
+    /// Logical UTF-8 byte length of the committed document in O(1) without moving the gap.
+    pub inline fn textLen(self: *const EditorCore) usize {
+        return self.gap_buf.len - (self.gap_end - self.gap_start);
+    }
+
+    pub inline fn byteAt(self: *const EditorCore, offset: usize) u8 {
+        return if (offset < self.gap_start)
+            self.gap_buf[offset]
+        else
+            self.gap_buf[offset + (self.gap_end - self.gap_start)];
+    }
+
+    /// Returns the committed document as up to two contiguous slices around the gap
+    /// without mutating or collapsing the gap buffer.
+    pub fn parts(self: *const EditorCore) [2][]const u8 {
+        return .{ self.gap_buf[0..self.gap_start], self.gap_buf[self.gap_end..] };
+    }
+
+    /// Returns logical byte range `[start, end)` as up to two slices without moving the gap.
+    pub fn rangeParts(self: *const EditorCore, start: usize, end: usize) [2][]const u8 {
+        if (start >= end) return .{ "", "" };
+        if (end <= self.gap_start) return .{ self.gap_buf[start..end], "" };
+        if (start >= self.gap_start) {
+            const shift = self.gap_end - self.gap_start;
+            return .{ self.gap_buf[start + shift .. end + shift], "" };
+        }
+        return .{
+            self.gap_buf[start..self.gap_start],
+            self.gap_buf[self.gap_end .. self.gap_end + (end - self.gap_start)],
+        };
+    }
+
+    /// Compares the committed document against `other` without collapsing the gap.
+    pub fn eqlText(self: *const EditorCore, other: []const u8) bool {
+        if (other.len != self.textLen()) return false;
+        const p = self.parts();
+        return std.mem.eql(u8, other[0..p[0].len], p[0]) and std.mem.eql(u8, other[p[0].len..], p[1]);
+    }
+
+    /// Copies logical range `[range.start, range.end)` into caller-owned memory without moving the gap.
+    pub fn dupeRange(self: *const EditorCore, range: Range, allocator: Allocator) ![]u8 {
+        const p = self.rangeParts(range.start, range.end);
+        const out = try allocator.alloc(u8, p[0].len + p[1].len);
+        if (p[0].len > 0) @memcpy(out[0..p[0].len], p[0]);
+        if (p[1].len > 0) @memcpy(out[p[0].len..], p[1]);
+        return out;
+    }
+
+    /// Returns a zero-copy slice of logical `line` when it does not straddle the gap,
+    /// or joins both halves into `scratch` when the active cursor line straddles the gap.
+    pub fn lineSliceInto(self: *const EditorCore, line: usize, scratch: *std.ArrayList(u8), a: Allocator) ![]const u8 {
+        const p = self.rangeParts(self.lineStart(line), self.lineEnd(line));
+        if (p[1].len == 0) return p[0];
+        scratch.clearRetainingCapacity();
+        try scratch.ensureTotalCapacity(a, p[0].len + p[1].len);
+        scratch.appendSliceAssumeCapacity(p[0]);
+        scratch.appendSliceAssumeCapacity(p[1]);
+        return scratch.items;
+    }
+
+    /// Returns a zero-copy slice of logical `line` when it does not straddle the gap,
+    /// or allocates a contiguous copy in `a` (for example a per-frame arena) when it does.
+    pub fn lineSlice(self: *const EditorCore, line: usize, a: Allocator) ![]const u8 {
+        const p = self.rangeParts(self.lineStart(line), self.lineEnd(line));
+        if (p[1].len == 0) return p[0];
+        const out = try a.alloc(u8, p[0].len + p[1].len);
+        @memcpy(out[0..p[0].len], p[0]);
+        @memcpy(out[p[0].len..], p[1]);
+        return out;
+    }
+
+    fn moveGap(self: *EditorCore, pos: usize) void {
+        if (pos == self.gap_start) return;
+        if (pos < self.gap_start) {
+            const dist = self.gap_start - pos;
+            std.mem.copyBackwards(u8, self.gap_buf[self.gap_end - dist .. self.gap_end], self.gap_buf[pos..self.gap_start]);
+            self.gap_start = pos;
+            self.gap_end -= dist;
+        } else {
+            const dist = pos - self.gap_start;
+            std.mem.copyForwards(u8, self.gap_buf[self.gap_start .. self.gap_start + dist], self.gap_buf[self.gap_end .. self.gap_end + dist]);
+            self.gap_start = pos;
+            self.gap_end += dist;
+        }
+    }
+
+    /// Materializes a contiguous view of the committed document. Callers that only
+    /// inspect individual lines or compare equality should prefer `lineSlice`/`eqlText`/`parts`.
+    pub fn text(self: *EditorCore) []const u8 {
+        if (self.gap_end != self.gap_buf.len) self.moveGap(self.textLen());
+        return self.gap_buf[0..self.gap_start];
+    }
+
+    const LineView = struct {
+        bytes: []const u8,
+        start: usize,
+        heap: ?[]u8 = null,
+
+        fn deinit(self: LineView, a: Allocator) void {
+            if (self.heap) |h| a.free(h);
+        }
+    };
+
+    fn borrowLine(self: *const EditorCore, line: usize, stack: []u8) LineView {
+        const ls = self.lineStart(line);
+        const le = self.lineEnd(line);
+        const p = self.rangeParts(ls, le);
+        if (p[1].len == 0) return .{ .bytes = p[0], .start = ls };
+        const total = p[0].len + p[1].len;
+        if (total <= stack.len) {
+            @memcpy(stack[0..p[0].len], p[0]);
+            @memcpy(stack[p[0].len..total], p[1]);
+            return .{ .bytes = stack[0..total], .start = ls };
+        }
+        if (self.allocator.alloc(u8, total)) |heap| {
+            @memcpy(heap[0..p[0].len], p[0]);
+            @memcpy(heap[p[0].len..total], p[1]);
+            return .{ .bytes = heap, .start = ls, .heap = heap };
+        } else |_| {
+            return .{ .bytes = p[0], .start = ls };
+        }
+    }
+
+    fn scalarAt(self: *const EditorCore, offset: usize) u21 {
+        const total = self.textLen();
+        if (offset >= total) return 0;
+        var b4: [4]u8 = undefined;
+        const n = @min(@as(usize, 4), total - offset);
+        for (0..n) |i| b4[i] = self.byteAt(offset + i);
+        return unicode.nextScalar(b4[0..n]).cp;
+    }
+
+    fn scalarStartAt(self: *const EditorCore, byte: usize) usize {
+        var at = byte;
+        while (at != 0 and self.byteAt(at) & 0xc0 == 0x80) at -= 1;
+        return at;
+    }
+
+    fn boundaryAt(self: *const EditorCore, offset: usize) usize {
+        const total = self.textLen();
+        if (offset >= total) return total;
+        if (offset == 0) return 0;
+        if (self.byteAt(offset - 1) < 0x80 and self.byteAt(offset) < 0x80) return offset;
+        const line = self.offsetToLine(offset);
+        var stack: [1024]u8 = undefined;
+        const lv = self.borrowLine(line, &stack);
+        defer lv.deinit(self.allocator);
+        return lv.start + boundary(lv.bytes, offset - lv.start);
+    }
+
+    fn prevAt(self: *const EditorCore, offset: usize) usize {
+        if (offset == 0) return 0;
+        const prev_b = self.byteAt(offset - 1);
+        if (prev_b == '\n') return offset - 1;
+        const total = self.textLen();
+        if (prev_b < 0x80 and (offset >= total or self.byteAt(offset) < 0x80)) return offset - 1;
+        return self.boundaryAt(offset - 1);
+    }
+
+    fn nextAt(self: *const EditorCore, offset: usize) usize {
+        const total = self.textLen();
+        if (offset >= total) return total;
+        const cur_b = self.byteAt(offset);
+        if (cur_b == '\n') return offset + 1;
+        if (cur_b < 0x80 and (offset + 1 == total or self.byteAt(offset + 1) < 0x80)) return offset + 1;
+        const line = self.offsetToLine(offset);
+        var stack: [1024]u8 = undefined;
+        const lv = self.borrowLine(line, &stack);
+        defer lv.deinit(self.allocator);
+        return lv.start + next(lv.bytes, offset - lv.start);
+    }
+
+    fn wordAtOffset(self: *const EditorCore, at: usize) Range {
+        const total = self.textLen();
+        if (at >= total) return .{ .start = total, .end = total };
+        if (self.byteAt(at) == '\n') return .{ .start = at, .end = at + 1 };
+        const line = self.offsetToLine(at);
+        var stack: [1024]u8 = undefined;
+        const lv = self.borrowLine(line, &stack);
+        defer lv.deinit(self.allocator);
+        const rel = wordAt(lv.bytes, at - lv.start);
+        return .{ .start = lv.start + rel.start, .end = lv.start + rel.end };
+    }
+
+    fn wordLeftAt(self: *const EditorCore, offset: usize) usize {
+        var at = offset;
+        while (at != 0) {
+            const before = self.prevAt(at);
+            if (!unicode.isWhitespace(self.scalarAt(before))) return self.wordAtOffset(before).start;
+            at = before;
+        }
+        return at;
+    }
+
+    fn wordRightAt(self: *const EditorCore, offset: usize) usize {
+        const total = self.textLen();
+        var at = offset;
+        while (at < total and unicode.isWhitespace(self.scalarAt(at))) at = self.nextAt(at);
+        return if (at < total) self.wordAtOffset(at).end else at;
     }
 
     /// Loads a document, normalizes CR/CRLF to LF, and resets history and caret.
@@ -87,7 +288,7 @@ pub const EditorCore = struct {
     pub fn setText(self: *EditorCore, input: []const u8) !void {
         const normalized = try self.normalize(input);
         defer self.allocator.free(normalized);
-        const range: Range = .{ .start = 0, .end = self.buffer.items.len };
+        const range: Range = .{ .start = 0, .end = self.textLen() };
         try self.reserveReplacement(range, normalized);
         self.applyReplacement(range, normalized);
         self.discardHistoryFrom(0);
@@ -106,8 +307,8 @@ pub const EditorCore = struct {
     }
 
     pub fn setSelection(self: *EditorCore, anchor: usize, caret: usize) void {
-        const start = boundary(self.text(), anchor);
-        self.selectBoundaries(start, if (caret == anchor) start else boundary(self.text(), caret));
+        const start = self.boundaryAt(anchor);
+        self.selectBoundaries(start, if (caret == anchor) start else self.boundaryAt(caret));
     }
 
     fn selectBoundaries(self: *EditorCore, anchor: usize, caret: usize) void {
@@ -123,37 +324,85 @@ pub const EditorCore = struct {
         return self.anchor != self.caret;
     }
 
-    pub fn selectedText(self: *const EditorCore) []const u8 {
+    pub fn selectedText(self: *EditorCore) []const u8 {
         const range = self.selectionRange();
-        return self.text()[range.start..range.end];
+        if (range.start == range.end) return "";
+        if (range.end <= self.gap_start) return self.gap_buf[range.start..range.end];
+        if (range.start >= self.gap_start) {
+            const shift = self.gap_end - self.gap_start;
+            return self.gap_buf[range.start + shift .. range.end + shift];
+        }
+        self.moveGap(range.end);
+        return self.gap_buf[range.start..range.end];
     }
 
     pub fn selectAll(self: *EditorCore) void {
-        self.setSelection(0, self.text().len);
+        self.setSelection(0, self.textLen());
     }
 
     pub fn lineCount(self: *const EditorCore) usize {
         return self.line_starts.items.len;
     }
 
+    fn rawLineStart(self: *const EditorCore, line: usize) usize {
+        const base = self.line_starts.items[line];
+        if (line >= self.line_delta_at and self.line_delta != 0) {
+            return @intCast(@as(isize, @intCast(base)) + self.line_delta);
+        }
+        return base;
+    }
+
+    fn flushLineDelta(self: *EditorCore) void {
+        if (self.line_delta != 0) {
+            for (self.line_starts.items[self.line_delta_at..]) |*off| {
+                off.* = @intCast(@as(isize, @intCast(off.*)) + self.line_delta);
+            }
+            self.line_delta = 0;
+        }
+        self.line_delta_at = self.line_starts.items.len;
+    }
+
+    fn moveLineDelta(self: *EditorCore, target: usize) void {
+        const clamped = @min(target, self.line_starts.items.len);
+        if (self.line_delta == 0) {
+            self.line_delta_at = clamped;
+            return;
+        }
+        if (clamped > self.line_delta_at) {
+            for (self.line_starts.items[self.line_delta_at..clamped]) |*off| {
+                off.* = @intCast(@as(isize, @intCast(off.*)) + self.line_delta);
+            }
+            self.line_delta_at = clamped;
+        } else if (clamped < self.line_delta_at) {
+            if (self.line_delta > 0 and self.line_starts.items[clamped] < @as(usize, @intCast(self.line_delta))) {
+                self.flushLineDelta();
+                self.line_delta_at = clamped;
+                return;
+            }
+            for (self.line_starts.items[clamped..self.line_delta_at]) |*off| {
+                off.* = @intCast(@as(isize, @intCast(off.*)) - self.line_delta);
+            }
+            self.line_delta_at = clamped;
+        }
+    }
+
     pub fn offsetToLine(self: *const EditorCore, offset: usize) usize {
-        const starts = self.line_starts.items;
         var lo: usize = 0;
-        var hi = starts.len;
+        var hi = self.line_starts.items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (starts[mid] <= offset) lo = mid + 1 else hi = mid;
+            if (self.rawLineStart(mid) <= offset) lo = mid + 1 else hi = mid;
         }
         return lo - 1;
     }
 
     pub fn lineStart(self: *const EditorCore, line: usize) usize {
-        return self.line_starts.items[@min(line, self.lineCount() - 1)];
+        return self.rawLineStart(@min(line, self.lineCount() - 1));
     }
 
     pub fn lineEnd(self: *const EditorCore, line: usize) usize {
-        if (line >= self.lineCount() - 1) return self.text().len;
-        return self.line_starts.items[line + 1] - 1;
+        if (line >= self.lineCount() - 1) return self.textLen();
+        return self.rawLineStart(line + 1) - 1;
     }
 
     const Normalized = struct { bytes: []u8, caret: usize };
@@ -231,16 +480,36 @@ pub const EditorCore = struct {
     fn reserveReplacement(self: *EditorCore, range: Range, added: []const u8) !void {
         const removed_starts = self.offsetToLine(range.end) - self.offsetToLine(range.start);
         try self.line_starts.ensureTotalCapacity(self.allocator, self.lineCount() - removed_starts + std.mem.countScalar(u8, added, '\n'));
-        try self.buffer.ensureTotalCapacity(self.allocator, self.text().len - (range.end - range.start) + added.len);
+        const removed_len = range.end - range.start;
+        const cur_gap = self.gap_end - self.gap_start;
+        if (cur_gap + removed_len < added.len) {
+            const cur_len = self.textLen();
+            const needed_len = cur_len - removed_len + added.len;
+            const extra_gap = @max(@as(usize, 64), @min(@as(usize, 64 * 1024), needed_len / 4));
+            const new_cap = needed_len + extra_gap;
+            const new_buf = try self.allocator.alloc(u8, new_cap);
+            const suffix_len = self.gap_buf.len - self.gap_end;
+            const new_gap_end = new_cap - suffix_len;
+            if (self.gap_start > 0) @memcpy(new_buf[0..self.gap_start], self.gap_buf[0..self.gap_start]);
+            if (suffix_len > 0) @memcpy(new_buf[new_gap_end..], self.gap_buf[self.gap_end..]);
+            if (self.gap_buf.len > 0) self.allocator.free(self.gap_buf);
+            self.gap_buf = new_buf;
+            self.gap_end = new_gap_end;
+        }
     }
 
     fn applyReplacement(self: *EditorCore, range: Range, added: []const u8) void {
         const first = self.offsetToLine(range.start) + 1;
         const past = self.offsetToLine(range.end) + 1;
         const removed_len = range.end - range.start;
-        self.buffer.replaceRangeAssumeCapacity(range.start, removed_len, added);
-        self.line_starts.replaceRangeAssumeCapacity(first, past - first, &.{});
-        for (self.line_starts.items[first..]) |*offset| offset.* = offset.* - removed_len + added.len;
+        self.moveGap(range.start);
+        self.gap_end += removed_len;
+        if (added.len > 0) {
+            @memcpy(self.gap_buf[self.gap_start .. self.gap_start + added.len], added);
+            self.gap_start += added.len;
+        }
+        self.moveLineDelta(past);
+        if (past > first) self.line_starts.replaceRangeAssumeCapacity(first, past - first, &.{});
         const count = std.mem.countScalar(u8, added, '\n');
         if (count > 0) {
             const new_starts = self.line_starts.addManyAtAssumeCapacity(first, count);
@@ -251,6 +520,9 @@ pub const EditorCore = struct {
                 at += 1;
             }
         }
+        self.line_delta_at = first + count;
+        self.line_delta += @as(isize, @intCast(added.len)) - @as(isize, @intCast(removed_len));
+        if (self.line_delta == 0) self.line_delta_at = self.line_starts.items.len;
     }
 
     fn discardHistoryFrom(self: *EditorCore, at: usize) void {
@@ -278,7 +550,7 @@ pub const EditorCore = struct {
                 const change = &self.history.items[self.history_cursor - 1];
                 try change.inserted.appendSlice(self.allocator, added);
             } else {
-                const removed = try self.allocator.dupe(u8, self.text()[range.start..range.end]);
+                const removed = try self.dupeRange(range, self.allocator);
                 errdefer self.allocator.free(removed);
                 try self.history.ensureTotalCapacity(self.allocator, @min(limit, self.history_cursor + 1));
                 self.discardHistoryFrom(self.history_cursor);
@@ -305,8 +577,8 @@ pub const EditorCore = struct {
         // Inserting a base before a mark or deleting a separator can join both
         // sides. Keep byte-exact undo data and place the caret after the join.
         const inserted_end = range.start + added.len;
-        const floor = boundary(self.text(), inserted_end);
-        self.caret = if (floor == inserted_end) floor else next(self.text(), floor);
+        const floor = self.boundaryAt(inserted_end);
+        self.caret = if (floor == inserted_end) floor else self.nextAt(floor);
         self.anchor = self.caret;
         if (limit != 0) self.history.items[self.history_cursor - 1].after = .{ .anchor = self.anchor, .caret = self.caret };
         self.preferred_column = null;
@@ -324,31 +596,31 @@ pub const EditorCore = struct {
 
     pub fn backspace(self: *EditorCore) !void {
         var range = self.selectionRange();
-        if (!self.hasSelection()) range.start = previous(self.text(), range.start);
+        if (!self.hasSelection()) range.start = self.prevAt(range.start);
         try self.replace(range, "", .atomic);
     }
 
     pub fn deleteForward(self: *EditorCore) !void {
         var range = self.selectionRange();
-        if (!self.hasSelection()) range.end = next(self.text(), range.end);
+        if (!self.hasSelection()) range.end = self.nextAt(range.end);
         try self.replace(range, "", .atomic);
     }
 
     pub fn deleteWordBack(self: *EditorCore) !void {
         var range = self.selectionRange();
-        if (!self.hasSelection()) range.start = wordLeft(self.text(), range.start);
+        if (!self.hasSelection()) range.start = self.wordLeftAt(range.start);
         try self.replace(range, "", .atomic);
     }
 
     pub fn deleteWordForward(self: *EditorCore) !void {
         var range = self.selectionRange();
-        if (!self.hasSelection()) range.end = wordRight(self.text(), range.end);
+        if (!self.hasSelection()) range.end = self.wordRightAt(range.end);
         try self.replace(range, "", .atomic);
     }
 
     /// The caller owns the returned UTF-8 bytes and frees them with allocator.
     pub fn copy(self: *const EditorCore, allocator: Allocator) ![]u8 {
-        return allocator.dupe(u8, self.selectedText());
+        return self.dupeRange(self.selectionRange(), allocator);
     }
 
     /// Copies into caller-owned storage and atomically deletes the selection.
@@ -398,19 +670,19 @@ pub const EditorCore = struct {
     }
 
     pub fn moveLeft(self: *EditorCore, extend: bool) void {
-        self.go(if (!extend and self.hasSelection()) self.selectionRange().start else previous(self.text(), self.caret), extend);
+        self.go(if (!extend and self.hasSelection()) self.selectionRange().start else self.prevAt(self.caret), extend);
     }
 
     pub fn moveRight(self: *EditorCore, extend: bool) void {
-        self.go(if (!extend and self.hasSelection()) self.selectionRange().end else next(self.text(), self.caret), extend);
+        self.go(if (!extend and self.hasSelection()) self.selectionRange().end else self.nextAt(self.caret), extend);
     }
 
     pub fn moveWordLeft(self: *EditorCore, extend: bool) void {
-        self.go(if (!extend and self.hasSelection()) self.selectionRange().start else wordLeft(self.text(), self.caret), extend);
+        self.go(if (!extend and self.hasSelection()) self.selectionRange().start else self.wordLeftAt(self.caret), extend);
     }
 
     pub fn moveWordRight(self: *EditorCore, extend: bool) void {
-        self.go(if (!extend and self.hasSelection()) self.selectionRange().end else wordRight(self.text(), self.caret), extend);
+        self.go(if (!extend and self.hasSelection()) self.selectionRange().end else self.wordRightAt(self.caret), extend);
     }
 
     pub fn moveLineStart(self: *EditorCore, extend: bool) void {
@@ -426,7 +698,7 @@ pub const EditorCore = struct {
     }
 
     pub fn moveDocEnd(self: *EditorCore, extend: bool) void {
-        self.go(self.text().len, extend);
+        self.go(self.textLen(), extend);
     }
 
     /// The vertical movement methods use this width. visualMetrics also sets it.
@@ -437,51 +709,64 @@ pub const EditorCore = struct {
         self.wrap_columns = columns;
     }
 
-    fn rowFrom(self: *const EditorCore, start: usize, hard_end: usize) Range {
-        var rows = Rows.init(self.text()[0..hard_end], start, self.wrap_columns, self.options.tab_width);
-        return rows.nextRow();
+    fn rowFromInLine(self: *const EditorCore, line_bytes: []const u8, line_start: usize, start: usize) Range {
+        var rows = Rows.init(line_bytes, start - line_start, self.wrap_columns, self.options.tab_width);
+        const rel = rows.nextRow();
+        return .{ .start = line_start + rel.start, .end = line_start + rel.end };
     }
 
     const LocatedRow = struct { row: Range, prior: ?Range };
 
-    fn locateRow(self: *const EditorCore, line: usize, offset: usize, upstream: bool) LocatedRow {
-        const end = self.lineEnd(line);
-        var rows = Rows.init(self.text()[0..end], self.lineStart(line), self.wrap_columns, self.options.tab_width);
+    fn locateRowInLine(self: *const EditorCore, line_bytes: []const u8, line_start: usize, offset: usize, upstream: bool) LocatedRow {
+        const rel_end = line_bytes.len;
+        const rel_off = offset - line_start;
+        var rows = Rows.init(line_bytes, 0, self.wrap_columns, self.options.tab_width);
         var row = rows.nextRow();
         var prior: ?Range = null;
-        while (row.end < end and (row.end < offset or (row.end == offset and !upstream))) {
-            prior = row;
+        while (row.end < rel_end and (row.end < rel_off or (row.end == rel_off and !upstream))) {
+            prior = .{ .start = line_start + row.start, .end = line_start + row.end };
             row = rows.nextRow();
         }
-        return .{ .row = row, .prior = prior };
+        return .{
+            .row = .{ .start = line_start + row.start, .end = line_start + row.end },
+            .prior = prior,
+        };
     }
 
     fn vertical(self: *EditorCore, down: bool, extend: bool) void {
         const line = self.offsetToLine(self.caret);
-        const current = self.locateRow(line, self.caret, self.upstream_affinity);
+        var cur_stack: [1024]u8 = undefined;
+        const cur_lv = self.borrowLine(line, &cur_stack);
+        defer cur_lv.deinit(self.allocator);
+        const current = self.locateRowInLine(cur_lv.bytes, cur_lv.start, self.caret, self.upstream_affinity);
         var target_line = line;
+        var tgt_stack: [1024]u8 = undefined;
+        var tgt_lv: ?LineView = null;
+        defer if (tgt_lv) |lv| lv.deinit(self.allocator);
         const target = target: {
             if (down) {
-                if (current.row.end < self.lineEnd(line)) break :target self.rowFrom(current.row.end, self.lineEnd(line));
+                if (current.row.end < self.lineEnd(line)) break :target self.rowFromInLine(cur_lv.bytes, cur_lv.start, current.row.end);
                 if (line + 1 >= self.lineCount()) return;
                 target_line = line + 1;
-                break :target self.rowFrom(self.lineStart(target_line), self.lineEnd(target_line));
+                tgt_lv = self.borrowLine(target_line, &tgt_stack);
+                break :target self.rowFromInLine(tgt_lv.?.bytes, tgt_lv.?.start, tgt_lv.?.start);
             }
             if (current.prior) |prior| break :target prior;
             if (line == 0) return;
             target_line = line - 1;
-            break :target self.locateRow(target_line, self.lineEnd(target_line), false).row;
+            tgt_lv = self.borrowLine(target_line, &tgt_stack);
+            break :target self.locateRowInLine(tgt_lv.?.bytes, tgt_lv.?.start, self.lineEnd(target_line), false).row;
         };
-        const source = self.text();
         const preferred = self.preferred_column orelse p: {
-            var clusters = trustedGraphemes(source[0..self.caret], current.row.start);
+            var clusters = trustedGraphemes(cur_lv.bytes[0 .. self.caret - cur_lv.start], current.row.start - cur_lv.start);
             var col: usize = 0;
             while (clusters.next()) |cluster| col +|= cellWidth(cluster, col, self.options.tab_width);
             break :p col;
         };
+        const t_lv = tgt_lv orelse cur_lv;
         var offset = target.start;
         var column: usize = 0;
-        var clusters = trustedGraphemes(source[0..target.end], offset);
+        var clusters = trustedGraphemes(t_lv.bytes[0 .. target.end - t_lv.start], offset - t_lv.start);
         while (clusters.next()) |cluster| {
             const width = cellWidth(cluster, column, self.options.tab_width);
             if (width > preferred - column) break;
@@ -503,13 +788,14 @@ pub const EditorCore = struct {
 
     /// Double click selects a lexical segment. Triple click includes the line break.
     pub fn click(self: *EditorCore, offset: usize, clicks: usize, extend: bool) void {
-        var at = boundary(self.text(), offset);
+        const total = self.textLen();
+        var at = self.boundaryAt(offset);
         if (clicks >= 3) {
             const line = self.offsetToLine(at);
-            self.setSelection(self.lineStart(line), if (line + 1 < self.lineCount()) self.lineStart(line + 1) else self.text().len);
-        } else if (clicks == 2 and self.text().len != 0) {
-            if (at == self.text().len) at = previous(self.text(), at);
-            const segment = wordAt(self.text(), at);
+            self.setSelection(self.lineStart(line), if (line + 1 < self.lineCount()) self.lineStart(line + 1) else total);
+        } else if (clicks == 2 and total != 0) {
+            if (at == total) at = self.prevAt(at);
+            const segment = self.wordAtOffset(at);
             self.setSelection(segment.start, segment.end);
         } else self.go(at, extend);
     }
@@ -527,14 +813,18 @@ pub const EditorCore = struct {
         const normalized = norm.bytes;
         errdefer self.allocator.free(normalized);
         const range = self.ime_range orelse self.selectionRange();
-        const before = self.text()[self.lineStart(self.offsetToLine(range.start))..range.start];
-        const after = self.text()[range.end..self.lineEnd(self.offsetToLine(range.end))];
-        try self.preview_line.ensureTotalCapacity(self.allocator, before.len + normalized.len + after.len);
+        const before_p = self.rangeParts(self.lineStart(self.offsetToLine(range.start)), range.start);
+        const after_p = self.rangeParts(range.end, self.lineEnd(self.offsetToLine(range.end)));
+        const before_len = before_p[0].len + before_p[1].len;
+        const after_len = after_p[0].len + after_p[1].len;
+        try self.preview_line.ensureTotalCapacity(self.allocator, before_len + normalized.len + after_len);
         if (self.ime_range == null) self.imeStart();
         self.preview_line.clearRetainingCapacity();
-        self.preview_line.appendSliceAssumeCapacity(before);
+        self.preview_line.appendSliceAssumeCapacity(before_p[0]);
+        self.preview_line.appendSliceAssumeCapacity(before_p[1]);
         self.preview_line.appendSliceAssumeCapacity(normalized);
-        self.preview_line.appendSliceAssumeCapacity(after);
+        self.preview_line.appendSliceAssumeCapacity(after_p[0]);
+        self.preview_line.appendSliceAssumeCapacity(after_p[1]);
         self.preedit.deinit(self.allocator);
         self.preedit = Bytes.fromOwnedSlice(normalized);
         self.preedit_caret = norm.caret;
@@ -554,32 +844,49 @@ pub const EditorCore = struct {
         self.preedit_caret = 0;
     }
 
-    pub fn activeTrigger(self: *const EditorCore) ?Trigger {
+    fn triggerBoundaryAt(self: *const EditorCore, offset: usize) bool {
+        if (offset == 0) return true;
+        const prior = self.scalarAt(self.prevAt(offset));
+        return wordClass(prior) == .space or prior == '(' or prior == '[' or prior == '{';
+    }
+
+    pub fn activeTrigger(self: *EditorCore) ?Trigger {
         if (self.ime_range != null or self.hasSelection()) return null;
-        const source = self.text();
+        const total = self.textLen();
         var start = self.caret;
         while (start != 0) {
-            const before = scalarStart(source, start - 1);
-            const cp = scalar(source, before);
-            if (cp == '/' and triggerBoundary(source, before)) break;
+            const before = self.scalarStartAt(start - 1);
+            const cp = self.scalarAt(before);
+            if (cp == '/' and self.triggerBoundaryAt(before)) break;
             if (!isQueryChar(cp) and cp != '/' and cp != '\\') break;
             start = before;
         }
         if (start == 0) return null;
         const marker = start - 1;
-        const kind: TriggerKind = switch (source[marker]) {
+        const kind: TriggerKind = switch (self.byteAt(marker)) {
             '@' => .mention,
             '/' => .slash,
             else => return null,
         };
-        if (!triggerBoundary(source, marker) or boundary(source, marker) != marker) return null;
+        if (!self.triggerBoundaryAt(marker) or self.boundaryAt(marker) != marker) return null;
         var end = self.caret;
-        while (end < source.len) {
-            const cp = scalar(source, end);
+        while (end < total) {
+            const cp = self.scalarAt(end);
             if (!isQueryChar(cp) and !(kind == .mention and (cp == '/' or cp == '\\'))) break;
-            end = next(source, end);
+            end = self.nextAt(end);
         }
-        return .{ .kind = kind, .query = source[start..self.caret], .range = .{ .start = marker, .end = end } };
+        const query: []const u8 = if (start == self.caret)
+            ""
+        else if (self.caret <= self.gap_start)
+            self.gap_buf[start..self.caret]
+        else if (start >= self.gap_start) blk: {
+            const shift = self.gap_end - self.gap_start;
+            break :blk self.gap_buf[start + shift .. self.caret + shift];
+        } else blk: {
+            self.moveGap(self.caret);
+            break :blk self.gap_buf[start..self.caret];
+        };
+        return .{ .kind = kind, .query = query, .range = .{ .start = marker, .end = end } };
     }
 
     /// Measures the composed document in terminal-style display cells. A wrap
@@ -597,12 +904,17 @@ pub const EditorCore = struct {
             }
         } else {
             var line: usize = 0;
+            var stack: [1024]u8 = undefined;
             if (self.composition()) |ime| {
                 flow.caret = ime.range.start + ime.caret_utf8_offset;
                 flow.upstream = false;
                 const first = self.offsetToLine(ime.range.start);
                 const last = self.offsetToLine(ime.range.end);
-                while (line < first) : (line += 1) flow.addLine(self.text()[self.lineStart(line)..self.lineEnd(line)]);
+                while (line < first) : (line += 1) {
+                    const lv = self.borrowLine(line, &stack);
+                    defer lv.deinit(self.allocator);
+                    flow.addLine(lv.bytes);
+                }
                 if (self.preview_line.items.len != 0) {
                     var lines = std.mem.splitScalar(u8, self.preview_line.items, '\n');
                     while (lines.next()) |part| flow.addLine(part);
@@ -611,21 +923,40 @@ pub const EditorCore = struct {
                     // Join the surviving fragments for measurement without allocating.
                     const start = self.lineStart(first);
                     const end = self.lineEnd(last);
-                    const removed = ime.range.end - ime.range.start;
-                    if (removed == 0 or ime.range.start == start) {
-                        flow.addLine(self.text()[start + removed .. end]);
-                    } else if (ime.range.end == end) {
-                        flow.addLine(self.text()[start..ime.range.start]);
+                    const pre = self.rangeParts(start, ime.range.start);
+                    const suf = self.rangeParts(ime.range.end, end);
+                    const joined_len = pre[0].len + pre[1].len + suf[0].len + suf[1].len;
+                    if (joined_len <= stack.len) {
+                        var pos: usize = 0;
+                        for ([_][]const u8{ pre[0], pre[1], suf[0], suf[1] }) |seg| {
+                            if (seg.len > 0) {
+                                @memcpy(stack[pos .. pos + seg.len], seg);
+                                pos += seg.len;
+                            }
+                        }
+                        flow.addLine(stack[0..pos]);
                     } else {
-                        const prefix_and_selection = self.buffer.items[start..ime.range.end];
-                        std.mem.rotate(u8, prefix_and_selection, ime.range.start - start);
-                        defer std.mem.rotate(u8, prefix_and_selection, removed);
-                        flow.addLine(self.text()[start + removed .. end]);
+                        const removed = ime.range.end - ime.range.start;
+                        const flat = self.text();
+                        if (removed == 0 or ime.range.start == start) {
+                            flow.addLine(flat[start + removed .. end]);
+                        } else if (ime.range.end == end) {
+                            flow.addLine(flat[start..ime.range.start]);
+                        } else {
+                            const prefix_and_selection = self.gap_buf[start..ime.range.end];
+                            std.mem.rotate(u8, prefix_and_selection, ime.range.start - start);
+                            defer std.mem.rotate(u8, prefix_and_selection, removed);
+                            flow.addLine(self.gap_buf[start + removed .. end]);
+                        }
                     }
                 }
                 line = last + 1;
             }
-            while (line < self.lineCount()) : (line += 1) flow.addLine(self.text()[self.lineStart(line)..self.lineEnd(line)]);
+            while (line < self.lineCount()) : (line += 1) {
+                const lv = self.borrowLine(line, &stack);
+                defer lv.deinit(self.allocator);
+                flow.addLine(lv.bytes);
+            }
         }
         const lines = flow.rows;
         const caret_row = flow.caret_row.?;
@@ -868,7 +1199,10 @@ test "scalar boundaries, line cache, selection and clipboard round trip" {
     defer e.deinit();
     try e.setText("a中🙂\r\n二\r");
     try std.testing.expectEqualStrings("a中🙂\n二\n", e.text());
-    try std.testing.expectEqualSlices(usize, &.{ 0, 9, 13 }, e.line_starts.items);
+    try std.testing.expectEqual(@as(usize, 3), e.lineCount());
+    try std.testing.expectEqual(@as(usize, 0), e.lineStart(0));
+    try std.testing.expectEqual(@as(usize, 9), e.lineStart(1));
+    try std.testing.expectEqual(@as(usize, 13), e.lineStart(2));
     try std.testing.expectEqual(@as(usize, 1), e.offsetToLine(12));
     e.setSelection(3, 7);
     try std.testing.expectEqualStrings("中", e.selectedText());
@@ -878,7 +1212,10 @@ test "scalar boundaries, line cache, selection and clipboard round trip" {
     const copied = try e.cut(a);
     defer a.free(copied);
     try std.testing.expectEqualStrings("🙂", copied);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 5, 9 }, e.line_starts.items);
+    try std.testing.expectEqual(@as(usize, 3), e.lineCount());
+    try std.testing.expectEqual(@as(usize, 0), e.lineStart(0));
+    try std.testing.expectEqual(@as(usize, 5), e.lineStart(1));
+    try std.testing.expectEqual(@as(usize, 9), e.lineStart(2));
     try e.paste(copied);
     e.moveLeft(false);
     try e.backspace();
@@ -887,7 +1224,11 @@ test "scalar boundaries, line cache, selection and clipboard round trip" {
     e.setSelection(1, 5);
     try e.insertText("X\nY\n");
     try std.testing.expectEqualStrings("aX\nY\n\n", e.text());
-    try std.testing.expectEqualSlices(usize, &.{ 0, 3, 5, 6 }, e.line_starts.items);
+    try std.testing.expectEqual(@as(usize, 4), e.lineCount());
+    try std.testing.expectEqual(@as(usize, 0), e.lineStart(0));
+    try std.testing.expectEqual(@as(usize, 3), e.lineStart(1));
+    try std.testing.expectEqual(@as(usize, 5), e.lineStart(2));
+    try std.testing.expectEqual(@as(usize, 6), e.lineStart(3));
     e.selectAll();
     try e.paste(e.selectedText());
     try std.testing.expectEqualStrings("aX\nY\n\n", e.text());
@@ -1364,4 +1705,92 @@ test "malformed UTF-8 is sanitized cleanly across document, clipboard, IME, curs
         try std.testing.expect(try e.undo());
         try std.testing.expect(try e.redo());
     }
+}
+
+test "lazy line_delta matches direct newline scan across 20k lines and jumping edits" {
+    const a = std.testing.allocator;
+    var e = try EditorCore.init(a, .{});
+    defer e.deinit();
+
+    var seed: std.ArrayList(u8) = .empty;
+    defer seed.deinit(a);
+    for (0..20_000) |_| try seed.appendSlice(a, "alpha beta\n");
+    try e.setText(seed.items);
+    try std.testing.expectEqual(@as(usize, 20_001), e.lineCount());
+
+    // Repeated typing on line 3 (O(1) lazy delta accumulation).
+    e.setSelection(e.lineStart(3) + 2, e.lineStart(3) + 2);
+    for (0..25) |_| try e.insertText("XYZ");
+    // Jump forward to line 10,000 and insert multiple lines.
+    e.setSelection(e.lineStart(10_000), e.lineStart(10_000));
+    try e.insertText("L1\nL2\nL3");
+    // Jump back to line 0 (tests underflow flush guard when line_delta > lineStart(0)).
+    e.setSelection(0, 0);
+    try e.insertText("HEAD ");
+    // Delete across lines near the end.
+    e.setSelection(e.lineStart(19_990), e.lineStart(19_995) + 3);
+    try e.backspace();
+
+    const buf = e.text();
+    var expected: std.ArrayList(usize) = .empty;
+    defer expected.deinit(a);
+    try expected.append(a, 0);
+    for (buf, 0..) |ch, i| {
+        if (ch == '\n') try expected.append(a, i + 1);
+    }
+    try std.testing.expectEqual(expected.items.len, e.lineCount());
+    for (expected.items, 0..) |start, line_idx| {
+        try std.testing.expectEqual(start, e.lineStart(line_idx));
+        try std.testing.expectEqual(line_idx, e.offsetToLine(start));
+    }
+}
+
+test "Gap Buffer supports O(1) head edits on 200k-line documents without collapsing gap during line reads or equality checks" {
+    const a = std.testing.allocator;
+    var e = try EditorCore.init(a, .{});
+    defer e.deinit();
+
+    // Build a ~200,000-line (~4.4 MB) document.
+    const unit = "const value: usize = 42;\n";
+    const lines_n: usize = 200_000;
+    const raw = try a.alloc(u8, unit.len * lines_n);
+    defer a.free(raw);
+    for (0..lines_n) |i| @memcpy(raw[i * unit.len ..][0..unit.len], unit);
+
+    try e.setText(raw);
+    try std.testing.expectEqual(lines_n + 1, e.lineCount());
+    try std.testing.expect(e.eqlText(raw));
+
+    // Type 256 characters + newlines at byte 0 (worst case for a flat ArrayList).
+    e.setSelection(0, 0);
+    for (0..64) |_| {
+        try e.insertText("abcd");
+    }
+    try e.insertNewline();
+    // Gap must stay right at the edit site (~257), never collapsed to the 4.4 MB tail.
+    try std.testing.expect(e.gap_start == 257);
+    try std.testing.expect(e.gap_end > e.gap_start);
+    try std.testing.expect(!e.eqlText(raw));
+    try std.testing.expectEqual(lines_n + 2, e.lineCount());
+
+    // Zero-collapse line reads work on line 0 (before gap), line 1 (after gap), and last line.
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(a);
+    const l0 = try e.lineSliceInto(0, &scratch, a);
+    try std.testing.expectEqual(@as(usize, 256), l0.len);
+    try std.testing.expect(std.mem.startsWith(u8, l0, "abcdabcd"));
+    const l1 = try e.lineSliceInto(1, &scratch, a);
+    try std.testing.expectEqualStrings("const value: usize = 42;", l1);
+    const l_last = try e.lineSliceInto(lines_n, &scratch, a);
+    try std.testing.expectEqualStrings("const value: usize = 42;", l_last);
+    // Gap STILL remained at byte 257 after eqlText and lineSliceInto!
+    try std.testing.expectEqual(@as(usize, 257), e.gap_start);
+
+    // Undo/redo restore exact equality.
+    try std.testing.expect(try e.undo()); // undo newline
+    try std.testing.expect(try e.undo()); // undo coalesced typing burst
+    try std.testing.expect(e.eqlText(raw));
+    try std.testing.expect(try e.redo());
+    try std.testing.expect(try e.redo());
+    try std.testing.expectEqual(lines_n + 2, e.lineCount());
 }
