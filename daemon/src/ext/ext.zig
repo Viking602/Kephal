@@ -733,10 +733,7 @@ pub fn parseFrontmatter(a: Allocator, raw: []const u8) !Frontmatter {
 
 // ── ExtensionSettings JSON Load / Parse / Serialize ──────────────────────────
 
-pub fn jsonString(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+pub const jsonString = @import("shared").fields.string;
 
 pub fn jsonBool(obj: std.json.ObjectMap, key: []const u8, default_val: bool) bool {
     const v = obj.get(key) orelse return default_val;

@@ -63,17 +63,7 @@ pub const OwnedAttachment = struct {
     }
 };
 
-pub fn inferMimeType(path: []const u8) []const u8 {
-    const ext = std.fs.path.extension(path);
-    if (std.ascii.eqlIgnoreCase(ext, ".png")) return "image/png";
-    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
-    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
-    if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
-    if (std.ascii.eqlIgnoreCase(ext, ".bmp")) return "image/bmp";
-    if (std.ascii.eqlIgnoreCase(ext, ".svg")) return "image/svg+xml";
-    if (std.ascii.eqlIgnoreCase(ext, ".pdf")) return "application/pdf";
-    return "";
-}
+pub const inferMimeType = @import("shared").attachment.inferMimeType;
 
 /// Returns the native vision MIME type accepted by Codex/Pi/Claude (`image/png|jpeg|gif|webp`),
 /// or empty string if the attachment is not a supported native image.
@@ -143,6 +133,9 @@ pub const TurnEvent = struct {
     text: []const u8 = "",
     status: []const u8 = "",
     replace: bool = false,
+    /// True for out-of-band/background tool activity (e.g. Codex `subAgentActivity`)
+    /// that must never split an actively streaming assistant/reasoning message.
+    background: bool = false,
     exit_code: ?i32 = null,
     input_tokens: i64 = 0,
     output_tokens: i64 = 0,

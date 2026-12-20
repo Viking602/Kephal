@@ -737,15 +737,7 @@ fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
     }
 }
 
-pub fn taskPipelineStage(state_name: []const u8) i32 {
-    if (std.ascii.eqlIgnoreCase(state_name, "queued")) return 0;
-    if (std.ascii.eqlIgnoreCase(state_name, "implementing")) return 1;
-    if (std.ascii.eqlIgnoreCase(state_name, "verifying")) return 2;
-    if (std.ascii.eqlIgnoreCase(state_name, "reviewing")) return 3;
-    if (std.ascii.eqlIgnoreCase(state_name, "ready")) return 4;
-    if (std.ascii.eqlIgnoreCase(state_name, "accepted")) return 5;
-    return -1;
-}
+pub const taskPipelineStage = p.taskPipelineStage;
 
 fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
     const b = &s.board;

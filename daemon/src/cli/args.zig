@@ -679,10 +679,7 @@ pub fn sleepMs(ms: u64) void {
     tio.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch {};
 }
 
-fn nowMs() i64 {
-    const tio = io();
-    return std.Io.Clock.awake.now(tio).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// Waits until a daemon answers ping on data_dir. Returns its info, or null at the deadline.
 pub fn waitReady(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64, not_pid: i64) ?PingInfo {

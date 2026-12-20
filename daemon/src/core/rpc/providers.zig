@@ -22,9 +22,7 @@ pub const methods = [_]rpc.Method{
     .{ .method = "providers.oauth.cancel", .handle = oauthCancel },
 };
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// A settings provider: id and base URL.
 const SettingsProvider = struct { id: []const u8 = "", base_url: []const u8 = "" };
@@ -109,15 +107,30 @@ fn testConnection(ctx: *const rpc.Ctx) ![]u8 {
     const started = nowMs();
     const result: catalog.TestResult = if (catalog.isMagpieProvider(p.provider_id, p.api))
         magpie.testResult(magpie.probe(ar, p.base_url, "custom", false, p.api_key, p.headers, 12_000))
-    else
-        catalog.testResultFromFetch(fetchWithAuth(ar, ctx.daemon, .{
+    else if (catalog.normalizeApi(p.api) == .jev) blk: {
+        const fp: catalog.FetchParams = .{
             .provider_id = p.provider_id,
             .api = p.api,
             .base_url = p.base_url,
             .auth_mode = p.auth_mode,
             .api_key = p.api_key,
             .headers = p.headers,
-        }), @max(1, nowMs() - started));
+        };
+        const fetched = fetchWithAuth(ar, ctx.daemon, fp);
+        if (fetched.err.len == 0) break :blk catalog.testResultFromFetch(fetched, @max(1, nowMs() - started));
+        if (fetched.status == 404 or fetched.status == 405 or fetched.status == 0) {
+            const probed = catalog.probeJevSystemOne(ar, fp, p.test_model, @max(1, nowMs() - started));
+            if (probed.ok or fetched.status == 404 or fetched.status == 405) break :blk probed;
+        }
+        break :blk catalog.testResultFromFetch(fetched, @max(1, nowMs() - started));
+    } else catalog.testResultFromFetch(fetchWithAuth(ar, ctx.daemon, .{
+        .provider_id = p.provider_id,
+        .api = p.api,
+        .base_url = p.base_url,
+        .auth_mode = p.auth_mode,
+        .api_key = p.api_key,
+        .headers = p.headers,
+    }), @max(1, nowMs() - started));
     return std.json.Stringify.valueAlloc(ctx.a, result, .{});
 }
 

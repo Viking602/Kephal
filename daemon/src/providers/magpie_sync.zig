@@ -36,10 +36,7 @@ const StoredModel = struct {
     agents: ?[]const []const u8 = null,
 };
 
-fn str(o: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = o.get(key) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
-}
+const str = @import("shared").fields.trimmedString;
 
 fn boolOr(o: std.json.ObjectMap, key: []const u8, default: bool) bool {
     const v = o.get(key) orelse return default;

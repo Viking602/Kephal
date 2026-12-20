@@ -1,10 +1,23 @@
 //! A bounded Mermaid parser. All strings borrow the fence and layout is frame-local.
 const std = @import("std");
-const b = @import("mod.zig");
-const rect = b.rect;
-const Point = b.Point;
-const Ink = b.w.Color;
-const alpha = b.ui.theme.withAlpha;
+const widgets = @import("widgets.zig");
+const C = widgets.UiContext;
+const R = widgets.Rect;
+const Point = @import("core").geometry.Vec2;
+const rect = widgets.rect;
+const Ink = widgets.Color;
+const alpha = @import("theme.zig").withAlpha;
+const num = @import("scene.zig").number;
+const keyId = std.hash.Wyhash.hash;
+
+fn same(a: []const u8, other: []const u8) bool {
+    return std.mem.eql(u8, a, other);
+}
+
+fn textWidth(c: *C, bytes: []const u8, px: f32, weight: widgets.FontWeight) !f32 {
+    if (bytes.len == 0) return 0;
+    return @ceil((try c.text.measure(bytes, .{ .px = px * c.scale, .weight = weight }, 0)).width / c.scale);
+}
 
 const Direction = enum { TD, TB, LR, RL, BT };
 const Shape = enum { rectangle, rounded, pill, diamond, circle };
@@ -15,10 +28,10 @@ const Node = struct {
     shape: Shape = .rectangle,
     group: ?usize,
     rank: usize = 0,
-    box: b.R = .{},
+    box: R = .{},
 };
 const Edge = struct { from: usize, to: usize, stroke: Stroke, label: []const u8 = "", back: bool = false, outer_lane: ?usize = null };
-const Group = struct { title: []const u8, bounds: b.R = .{} };
+const Group = struct { title: []const u8, bounds: R = .{} };
 
 fn trim(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \r\t");
@@ -82,7 +95,7 @@ const Diagram = struct {
     sequence: bool = false,
 
     fn intern(d: *Diagram, id: []const u8) !usize {
-        for (d.nodes[0..d.n], 0..) |*node, i| if (b.same(node.id, id)) {
+        for (d.nodes[0..d.n], 0..) |*node, i| if (same(node.id, id)) {
             if (node.group == null) node.group = d.group;
             return i;
         };
@@ -124,12 +137,12 @@ const Diagram = struct {
             d.g += 1;
             return;
         }
-        if (b.same(line, "end")) {
+        if (same(line, "end")) {
             if (d.group == null) return error.Invalid;
             d.group = null;
             return;
         }
-        if (b.same(line, "subgraph")) return error.Invalid;
+        if (same(line, "subgraph")) return error.Invalid;
         var from = try d.flowNode(&c);
         while (c.rest.len > 0) {
             var label: []const u8 = "";
@@ -190,12 +203,12 @@ const Diagram = struct {
                 if (part.len == 0) continue;
                 if (!header) {
                     header = true;
-                    if (b.same(part, "sequenceDiagram")) {
+                    if (same(part, "sequenceDiagram")) {
                         d.sequence = true;
                     } else {
                         var words = std.mem.tokenizeAny(u8, part, " \t");
                         const kind = words.next() orelse return error.Invalid;
-                        if (!b.same(kind, "graph") and !b.same(kind, "flowchart")) return error.Invalid;
+                        if (!same(kind, "graph") and !same(kind, "flowchart")) return error.Invalid;
                         d.direction = std.meta.stringToEnum(Direction, words.next() orelse return error.Invalid) orelse return error.Invalid;
                         if (words.next() != null) return error.Invalid;
                     }
@@ -245,12 +258,12 @@ const Diagram = struct {
     fn horizontal(d: *const Diagram) bool {
         return d.direction == .LR or d.direction == .RL;
     }
-    fn layout(d: *Diagram, c: *b.C) !b.R {
+    fn layout(d: *Diagram, c: *C) !R {
         var node_w: f32 = 0;
         var node_h: f32 = 0;
         var gap: f32 = 52;
         for (d.nodes[0..d.n]) |*node| {
-            const tw = @min(260, try b.textWidth(c, node.title, 13, .semibold));
+            const tw = @min(260, try textWidth(c, node.title, 13, .semibold));
             var w = @max(78, tw + 26);
             var h: f32 = 38;
             switch (node.shape) {
@@ -269,13 +282,13 @@ const Diagram = struct {
             node_h = @max(node_h, h);
         }
         for (d.edges[0..d.e]) |e| if (e.label.len != 0) {
-            const label_w = @min(240, try b.textWidth(c, e.label, 12, .regular)) + 24;
+            const label_w = @min(240, try textWidth(c, e.label, 12, .regular)) + 24;
             if (d.sequence or !d.horizontal()) node_w = @max(node_w, label_w) else gap = @max(gap, label_w);
         };
         if (d.sequence) {
-            for (d.nodes[0..d.n], 0..) |*node, i| node.box.x = 12 + (node_w - node.box.w) / 2 + b.num(i) * (node_w + 24);
+            for (d.nodes[0..d.n], 0..) |*node, i| node.box.x = 12 + (node_w - node.box.w) / 2 + num(i) * (node_w + 24);
             for (d.nodes[0..d.n]) |*node| node.box.y = 12;
-            return rect(0, 0, b.num(d.n) * (node_w + 24), 68 + b.num(d.e) * 54);
+            return rect(0, 0, num(d.n) * (node_w + 24), 68 + num(d.e) * 54);
         }
         const horiz = d.horizontal();
         const reversed = d.direction == .RL or d.direction == .BT;
@@ -295,8 +308,8 @@ const Diagram = struct {
             };
             var slots = @as([128]usize, @splat(0));
             for (d.nodes[0..d.n]) |*node| if (node.group == group) {
-                const major = b.num(if (reversed) max_rank - node.rank else node.rank);
-                const cross = b.num(lanes + slots[node.rank]) + b.num(group_width - layer_counts[node.rank]) / 2;
+                const major = num(if (reversed) max_rank - node.rank else node.rank);
+                const cross = num(lanes + slots[node.rank]) + num(group_width - layer_counts[node.rank]) / 2;
                 slots[node.rank] += 1;
                 node.box.x = 18 + (if (horiz) major else cross) * step_x + (node_w - node.box.w) / 2;
                 node.box.y = 32 + (if (horiz) cross else major) * step_y + (node_h - node.box.h) / 2;
@@ -309,20 +322,20 @@ const Diagram = struct {
             e.outer_lane = outer_lanes;
             outer_lanes += 1;
         };
-        const extra = b.num(outer_lanes) * 26;
-        return rect(0, 0, (if (horiz) @as(f32, 0) else extra) + 36 + node_w + b.num(if (horiz) max_rank else lanes - 1) * step_x, (if (horiz) extra else 0) + 48 + node_h + b.num(if (horiz) lanes - 1 else max_rank) * step_y);
+        const extra = num(outer_lanes) * 26;
+        return rect(0, 0, (if (horiz) @as(f32, 0) else extra) + 36 + node_w + num(if (horiz) max_rank else lanes - 1) * step_x, (if (horiz) extra else 0) + 48 + node_h + num(if (horiz) lanes - 1 else max_rank) * step_y);
     }
 };
 
 const Canvas = struct {
-    c: *b.C,
+    c: *C,
     x: f32,
     y: f32,
     k: f32,
-    fn box(v: Canvas, r: b.R) b.R {
+    fn box(v: Canvas, r: R) R {
         return rect(v.x + r.x * v.k, v.y + r.y * v.k, r.w * v.k, r.h * v.k);
     }
-    fn label(v: Canvas, r: b.R, title: []const u8, size: f32, bold: bool) !void {
+    fn label(v: Canvas, r: R, title: []const u8, size: f32, bold: bool) !void {
         try v.c.labelStyled(v.box(r), title, .{ .px = size * v.k, .weight = if (bold) .semibold else .regular, .align_x = .center });
     }
     fn segment(v: Canvas, a: Point, z: Point, width: f32, ink: Ink) !void {
@@ -379,11 +392,11 @@ const Canvas = struct {
 fn pt(x: f32, y: f32) Point {
     return .{ .x = x, .y = y };
 }
-fn center(r: b.R) Point {
+fn center(r: R) Point {
     return pt(r.x + r.w / 2, r.y + r.h / 2);
 }
 
-fn render(d: *const Diagram, v: Canvas, extent: b.R) !void {
+fn render(d: *const Diagram, v: Canvas, extent: R) !void {
     const c = v.c;
     for (d.groups[0..d.g]) |g| {
         if (g.bounds.isEmpty()) continue;
@@ -405,7 +418,7 @@ fn render(d: *const Diagram, v: Canvas, extent: b.R) !void {
         var dx: f32 = 0;
         var dy: f32 = 0;
         if (d.sequence) {
-            from.y = 84 + b.num(i) * 54;
+            from.y = 84 + num(i) * 54;
             to.y = from.y;
             dx = if (to.x >= from.x) 1 else -1;
             if (e.from == e.to) {
@@ -429,7 +442,7 @@ fn render(d: *const Diagram, v: Canvas, extent: b.R) !void {
             }
             middle = pt((from.x + to.x) / 2, (from.y + to.y) / 2);
             if (e.outer_lane) |lane| {
-                const offset = 13 + b.num(lane) * 26;
+                const offset = 13 + num(lane) * 26;
                 const out = pt(from.x + dx * 12, from.y + dy * 12);
                 const dest = pt(to.x - dx * 12, to.y - dy * 12);
                 const p1 = if (d.horizontal()) pt(out.x, extent.h - offset) else pt(extent.w - offset, out.y);
@@ -447,7 +460,7 @@ fn render(d: *const Diagram, v: Canvas, extent: b.R) !void {
         }
         if (e.stroke != .plain) try v.arrow(to, dx, dy, ink);
         if (e.label.len != 0) {
-            const w = @min(extent.w, @min(240, try b.textWidth(c, e.label, 12, .regular)) + 14);
+            const w = @min(extent.w, @min(240, try textWidth(c, e.label, 12, .regular)) + 14);
             const pill = rect(std.math.clamp(middle.x - w / 2, 0, extent.w - w), middle.y - 9, w, 18);
             if (!d.sequence) try c.border(v.box(pill), 9 * v.k, c.palette.surface, c.palette.border_subtle, v.k);
             try v.label(pill, e.label, 12, false);
@@ -499,17 +512,17 @@ pub fn detectDiagramKind(src: []const u8) DiagramKind {
         if (line.len == 0 or starts(line, "%%")) continue;
         var words = std.mem.tokenizeAny(u8, line, " \t");
         const first = words.next() orelse return .unknown;
-        if (b.same(first, "flowchart") or b.same(first, "graph")) return .flowchart;
-        if (b.same(first, "sequenceDiagram")) return .sequence;
-        if (b.same(first, "pie")) return .pie;
-        if (b.same(first, "gantt")) return .gantt;
-        if (b.same(first, "classDiagram") or b.same(first, "classDiagram-v2")) return .class_diagram;
-        if (b.same(first, "stateDiagram") or b.same(first, "stateDiagram-v2")) return .state_diagram;
-        if (b.same(first, "erDiagram")) return .er_diagram;
-        if (b.same(first, "mindmap")) return .mindmap;
-        if (b.same(first, "timeline")) return .timeline;
-        if (b.same(first, "gitGraph")) return .git_graph;
-        if (b.same(first, "quadrantChart")) return .quadrant;
+        if (same(first, "flowchart") or same(first, "graph")) return .flowchart;
+        if (same(first, "sequenceDiagram")) return .sequence;
+        if (same(first, "pie")) return .pie;
+        if (same(first, "gantt")) return .gantt;
+        if (same(first, "classDiagram") or same(first, "classDiagram-v2")) return .class_diagram;
+        if (same(first, "stateDiagram") or same(first, "stateDiagram-v2")) return .state_diagram;
+        if (same(first, "erDiagram")) return .er_diagram;
+        if (same(first, "mindmap")) return .mindmap;
+        if (same(first, "timeline")) return .timeline;
+        if (same(first, "gitGraph")) return .git_graph;
+        if (same(first, "quadrantChart")) return .quadrant;
         return .unknown;
     }
     return .unknown;
@@ -535,7 +548,7 @@ pub fn repairStreamingSource(a: std.mem.Allocator, src: []const u8) ![]const u8 
     for (kept_lines.items, 0..) |line, idx| {
         const is_last = idx + 1 == kept_lines.items.len;
         const t = trim(line);
-        if (starts(t, "subgraph ")) open_subgraphs += 1 else if (b.same(t, "end") and open_subgraphs > 0) open_subgraphs -= 1;
+        if (starts(t, "subgraph ")) open_subgraphs += 1 else if (same(t, "end") and open_subgraphs > 0) open_subgraphs -= 1;
 
         if (is_last and idx > 0) {
             // Drop trailing incomplete arrow such as `A -->` or `A -.->` or `A ==>`
@@ -583,7 +596,7 @@ pub fn repairStreamingSource(a: std.mem.Allocator, src: []const u8) ![]const u8 
             }
             if (sp > 0) {
                 const top_content = trim(line[opener_pos[sp - 1] + 1 ..]);
-                if (top_content.len > 0 and !b.same(top_content, "\"")) {
+                if (top_content.len > 0 and !same(top_content, "\"")) {
                     var k = sp;
                     while (k > 0) {
                         k -= 1;
@@ -607,15 +620,15 @@ pub fn repairStreamingSource(a: std.mem.Allocator, src: []const u8) ![]const u8 
 /// Borrows source until draw returns, with no persistent renderer resources.
 pub const Layout = struct {
     diagram: Diagram,
-    extent: b.R,
+    extent: R,
     source: []const u8,
-    pub fn prepare(self: *Layout, c: *b.C, source: []const u8) !bool {
+    pub fn prepare(self: *Layout, c: *C, source: []const u8) !bool {
         self.diagram = .{};
         self.diagram.parse(source, null) catch return false;
         self.source = source;
         return self.arrange(c);
     }
-    pub fn prepareLive(self: *Layout, c: *b.C, source: []const u8) !bool {
+    pub fn prepareLive(self: *Layout, c: *C, source: []const u8) !bool {
         const end = std.mem.findLastAny(u8, source, "\n;") orelse return false;
         var valid_end: usize = 0;
         self.diagram = .{};
@@ -632,24 +645,24 @@ pub const Layout = struct {
         if (self.diagram.group == null) return self.source;
         return std.mem.concat(a, u8, &.{ self.source, "\nend" });
     }
-    fn arrange(self: *Layout, c: *b.C) !bool {
+    fn arrange(self: *Layout, c: *C) !bool {
         if (!self.diagram.sequence) self.diagram.assignRanks();
         self.extent = try self.diagram.layout(c);
         return true;
     }
-    pub fn prepareStreaming(self: *Layout, c: *b.C, source: []const u8, streaming: bool) !bool {
+    pub fn prepareStreaming(self: *Layout, c: *C, source: []const u8, streaming: bool) !bool {
         if (try self.prepare(c, source)) return true;
         if (!streaming) return false;
         const repaired = try repairStreamingSource(c.temp(), source);
-        if (repaired.len == 0 or b.same(repaired, source)) return false;
+        if (repaired.len == 0 or same(repaired, source)) return false;
         return self.prepare(c, repaired);
     }
     pub fn height(self: *const Layout, width: f32) f32 {
         return self.extent.h * @min(1, @max(0, width) / self.extent.w);
     }
-    pub fn drawCard(self: *Layout, c: *b.C, area: b.R, key: u64, live: bool) !void {
+    pub fn drawCard(self: *Layout, c: *C, area: R, key: u64, live: bool) !void {
         if (area.intersect(c.layer.clip).isEmpty()) return;
-        const motion = b.keyId(key, "mermaid.motion");
+        const motion = keyId(key, "mermaid.motion");
         if (!live) {
             const prior = c.state.getPtr(motion) orelse return self.draw(c, area);
             if (!prior.flag) return self.draw(c, area);
@@ -662,12 +675,12 @@ pub const Layout = struct {
         const mid = self.extent.w / 2;
         for (self.diagram.groups[0..self.diagram.g]) |*g| g.bounds = .{};
         for (self.diagram.nodes[0..self.diagram.n]) |*node| {
-            const id = b.keyId(motion, node.id);
+            const id = keyId(motion, node.id);
             const target = center(node.box);
             const x = (target.x - mid) * fit;
             const y = target.y * fit;
-            const px = try c.tween(b.w.childId(id, 0), x, 0.18, .softEase);
-            const py = try c.tween(b.w.childId(id, 1), y, 0.18, .softEase);
+            const px = try c.tween(widgets.childId(id, 0), x, 0.18, .softEase);
+            const py = try c.tween(widgets.childId(id, 1), y, 0.18, .softEase);
             moving = moving or px != x or py != y;
             node.box.x = mid + px / scale - node.box.w / 2;
             node.box.y = py / scale - node.box.h / 2;
@@ -676,20 +689,27 @@ pub const Layout = struct {
         (try c.memory(motion)).flag = live or moving;
         try self.drawAt(c, area, scale);
     }
-    pub fn draw(self: *const Layout, c: *b.C, area: b.R) !void {
+    pub fn zoomed(self: *const Layout, c: *C, area: R) !void {
+        if (area.isEmpty()) return;
+        const scale = @min(area.w / self.extent.w, area.h / self.extent.h);
+        try c.scene.pushClip(c.pixels(area), 0);
+        defer c.scene.popClip() catch unreachable;
+        try render(&self.diagram, .{ .c = c, .x = area.x + (area.w - self.extent.w * scale) / 2, .y = area.y + (area.h - self.extent.h * scale) / 2, .k = scale }, self.extent);
+    }
+    pub fn draw(self: *const Layout, c: *C, area: R) !void {
         const h = self.height(area.w);
         const clip = rect(area.x, area.y, area.w, h);
         if (clip.intersect(c.layer.clip).isEmpty()) return;
         try self.drawAt(c, clip, h / self.extent.h);
     }
-    fn drawAt(self: *const Layout, c: *b.C, area: b.R, scale: f32) !void {
+    fn drawAt(self: *const Layout, c: *C, area: R, scale: f32) !void {
         try c.scene.pushClip(c.pixels(area), 0);
         defer c.scene.popClip() catch unreachable;
         try render(&self.diagram, .{ .c = c, .x = area.x + (area.w - self.extent.w * scale) / 2, .y = area.y, .k = scale }, self.extent);
     }
 };
 /// Returns null for an unsupported or incomplete diagram without emitting any primitives.
-pub fn paint(c: *b.C, source: []const u8, area: b.R, draw: bool) !?f32 {
+pub fn paint(c: *C, source: []const u8, area: R, draw: bool) !?f32 {
     var layout: Layout = undefined;
     if (!try layout.prepare(c, source)) return null;
     if (draw) try layout.draw(c, area);
@@ -698,7 +718,7 @@ pub fn paint(c: *b.C, source: []const u8, area: b.R, draw: bool) !?f32 {
 
 test "live Mermaid keeps the valid prefix and moves an existing branch smoothly" {
     const t = std.testing;
-    const c = try b.C.init(t.allocator, null);
+    const c = try C.init(t.allocator, null);
     defer c.deinit();
     var layout: Layout = undefined;
     const first = "graph TD\nA --> B\n";
@@ -729,7 +749,7 @@ test "live Mermaid keeps the valid prefix and moves an existing branch smoothly"
 
 test "live Mermaid handles inline edges, unfinished subgraphs and sequence messages" {
     const t = std.testing;
-    const c = try b.C.init(t.allocator, null);
+    const c = try C.init(t.allocator, null);
     defer c.deinit();
     try c.beginFrame(800, 600, 1, 0);
     var layout: Layout = undefined;

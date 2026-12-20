@@ -1,3 +1,4 @@
+pub const model_policy = @import("model_policy.zig");
 pub const time = @import("shared").time;
 pub const http = @import("http.zig");
 pub const attachment = @import("shared").attachment;
@@ -20,5 +21,6 @@ pub const AppStore = store.AppStore;
 test {
     _ = http;
     _ = i18n;
+    _ = model_policy;
     _ = @import("app_tests.zig");
 }

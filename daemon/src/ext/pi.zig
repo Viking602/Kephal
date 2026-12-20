@@ -354,10 +354,7 @@ const Packument = struct {
     unpacked_size: i64 = 0,
 };
 
-fn jStr(o: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = o.get(key) orelse return "";
-    return if (v == .string) trim(v.string) else "";
-}
+const jStr = @import("shared").fields.trimmedString;
 
 fn jObj(o: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
     const v = o.get(key) orelse return null;
@@ -924,9 +921,7 @@ const Cache = struct {
 };
 var cache: Cache = .{};
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(getIo()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// Drops cached registry answers (tests and forced refreshes).
 pub fn clearCache() void {
@@ -1101,16 +1096,7 @@ fn annotateInstalled(a: Allocator, pkgs: []MarketPackage, installed: []const ext
     }
 }
 
-fn rfc3339Alloc(a: Allocator, secs: i64) ![]u8 {
-    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(secs, 0)) };
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
-    const ds = es.getDaySeconds();
-    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        yd.year,              md.month.numeric(),      @as(u32, md.day_index) + 1,
-        ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-    });
-}
+const rfc3339Alloc = @import("shared").time.rfc3339Alloc;
 
 /// Queries the npm registry for Pi packages (`keywords:pi-package`). Each card gets a
 /// metadata compatibility report and its local install status. Memory comes from `a`.

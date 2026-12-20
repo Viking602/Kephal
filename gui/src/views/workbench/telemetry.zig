@@ -493,39 +493,7 @@ pub fn formatCompactContext(a: A, n: i64) ![]const u8 {
 
 // Daemon timestamps use RFC 3339, including fractional seconds and zone offsets.
 fn timestampMs(raw: []const u8) ?i64 {
-    if (raw.len < 20 or raw[4] != '-' or raw[7] != '-' or raw[10] != 'T' or raw[13] != ':' or raw[16] != ':') return null;
-    const year = std.fmt.parseUnsigned(u16, raw[0..4], 10) catch return null;
-    const month = std.fmt.parseUnsigned(u8, raw[5..7], 10) catch return null;
-    const day = std.fmt.parseUnsigned(u8, raw[8..10], 10) catch return null;
-    if (year <= 1 or month == 0 or month > 12 or day == 0 or day > std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month)))) return null;
-    const h = std.fmt.parseUnsigned(u8, raw[11..13], 10) catch return null;
-    const m = std.fmt.parseUnsigned(u8, raw[14..16], 10) catch return null;
-    const sec = std.fmt.parseUnsigned(u8, raw[17..19], 10) catch return null;
-    if (h > 23 or m > 59 or sec > 59) return null;
-    var pos: usize = 19;
-    var fraction: i64 = 0;
-    if (raw[pos] == '.') {
-        pos += 1;
-        var scale: i64 = 100;
-        while (pos < raw.len and std.ascii.isDigit(raw[pos])) : (pos += 1) {
-            fraction += (raw[pos] - '0') * scale;
-            scale = @divTrunc(scale, 10);
-        }
-    }
-    const zone = raw[pos..];
-    var offset: i64 = 0;
-    if (!b.same(zone, "Z")) {
-        if (zone.len != 6 or (zone[0] != '+' and zone[0] != '-') or zone[3] != ':') return null;
-        const oh = std.fmt.parseUnsigned(u8, zone[1..3], 10) catch return null;
-        const om = std.fmt.parseUnsigned(u8, zone[4..6], 10) catch return null;
-        if (oh > 23 or om > 59) return null;
-        offset = @as(i64, oh) * 3600 + @as(i64, om) * 60;
-        if (zone[0] == '-') offset = -offset;
-    }
-    const y = @as(i64, year) - @intFromBool(month <= 2);
-    const mo = @as(i64, month) + (if (month <= 2) @as(i64, 9) else -3);
-    const days = 365 * y + @divFloor(y, 4) - @divFloor(y, 100) + @divFloor(y, 400) + @divFloor(153 * mo + 2, 5) + day - 719469;
-    return (days * 86400 + @as(i64, h) * 3600 + @as(i64, m) * 60 + sec - offset) * 1000 + fraction;
+    return (b.app.time.parse(raw, .{}) orelse return null).milliseconds();
 }
 
 fn contextColor(p: b.ui.theme.Palette, pct: f32) Color {

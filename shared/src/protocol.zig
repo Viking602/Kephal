@@ -243,6 +243,24 @@ pub const StorageConfig = struct {
     disable_native_cache_gc: bool = false,
 };
 
+/// Opt-in System One (Jev) integration switches. Every consumer requires both an
+/// enabled `api = "jev"` provider in `model_providers` AND its explicit toggle.
+pub const JevConfig = struct {
+    provider_id: String = "",
+    model: String = "",
+    dag_judge_enabled: bool = false,
+    handoff_prune_enabled: bool = false,
+    bot_approval_enabled: bool = false,
+};
+
+pub fn isJevApi(raw: String) bool {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(t, "jev") or
+        std.ascii.eqlIgnoreCase(t, "systemone") or
+        std.ascii.eqlIgnoreCase(t, "jev-systemone") or
+        std.ascii.eqlIgnoreCase(t, "typesafe-jev");
+}
+
 /// Small receipt for settings.patch, runtimes.save and providers.save/delete.
 pub const SettingsChange = struct {
     probe: bool = false,

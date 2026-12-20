@@ -292,6 +292,14 @@ pub const Approval = struct {
     ExpiresAt: String = "",
 };
 
+pub fn taskPipelineStage(state_name: String) i32 {
+    const stages = [_]String{ "queued", "implementing", "verifying", "reviewing", "ready", "accepted" };
+    for (stages, 0..) |stage, index| {
+        if (std.ascii.eqlIgnoreCase(state_name, stage)) return @intCast(index);
+    }
+    return -1;
+}
+
 pub const Task = struct {
     ID: String = "",
     Title: String = "",
@@ -341,12 +349,30 @@ pub fn canonicalRuntimeId(raw: String) String {
 /// Canonical agents eligible for third-party custom providers: every agent except `agy`.
 pub const custom_provider_agents = [_]String{ "codex", "claude", "dim", "pi", "opencode" };
 
+pub const isJevApi = wire.isJevApi;
+
+/// True iff at least one enabled Jev (System One) provider with a valid base URL is configured.
+pub fn hasConfiguredJevProvider(providers: ?[]const ProviderConfig) bool {
+    for (providers orelse &.{}) |prov| {
+        if (!prov.enabled) continue;
+        if (!isJevApi(prov.api)) continue;
+        if (std.mem.trim(u8, prov.base_url, " \t\r\n").len > 0) return true;
+    }
+    return false;
+}
+
+pub fn defaultProviderAgents(api: String) []const String {
+    return if (isJevApi(api)) &.{} else &custom_provider_agents;
+}
+
 /// The runtimes that a custom provider serves. Enabled settings can arrive
 /// before runtime discovery; third-party custom providers default to every
-/// built-in agent except `agy`.
+/// built-in agent except `agy`. System One (Jev) providers do not serve chat agents.
 pub fn providerAgents(provider: ProviderConfig) []const String {
+    const defaults = defaultProviderAgents(provider.api);
+    if (defaults.len == 0) return defaults;
     if (provider.agents) |agents| if (agents.len > 0) return agents;
-    return &custom_provider_agents;
+    return defaults;
 }
 
 pub const RuntimeInfo = struct {
@@ -381,14 +407,7 @@ pub const OAuthProviderEntry = struct {
     status_message: String = "",
 
     pub fn isExpired(self: OAuthProviderEntry) bool {
-        if (self.needs_relogin) return true;
-        if (std.ascii.eqlIgnoreCase(self.auth_type, "needs_auth")) return true;
-        if (std.ascii.eqlIgnoreCase(self.status, "expired") or
-            std.ascii.eqlIgnoreCase(self.status, "needs_auth") or
-            std.ascii.eqlIgnoreCase(self.status, "verification_required") or
-            std.ascii.eqlIgnoreCase(self.status, "invalid"))
-            return true;
-        return false;
+        return @import("shared").account.isExpired(self.needs_relogin, self.status, self.auth_type);
     }
 
     pub fn isUsable(self: OAuthProviderEntry) bool {
@@ -415,13 +434,7 @@ pub const AccountInfo = struct {
     }
 
     pub fn isExpired(self: AccountInfo) bool {
-        if (self.needs_relogin) return true;
-        if (std.ascii.eqlIgnoreCase(self.status, "expired") or
-            std.ascii.eqlIgnoreCase(self.status, "verification_required") or
-            std.ascii.eqlIgnoreCase(self.status, "needs_auth") or
-            std.ascii.eqlIgnoreCase(self.status, "invalid"))
-            return true;
-        return false;
+        return @import("shared").account.isExpired(self.needs_relogin, self.status, "");
     }
 
     pub fn isUsable(self: AccountInfo) bool {
@@ -699,7 +712,10 @@ pub const Settings = struct {
     cli_terminal: CliTerminal = .{},
     storage: StorageConfig = .{},
     sandbox: SandboxConfig = .{},
+    jev: JevConfig = .{},
 };
+
+pub const JevConfig = wire.JevConfig;
 
 pub const RuntimeConfig = wire.RuntimeConfig;
 

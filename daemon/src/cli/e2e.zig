@@ -215,9 +215,7 @@ pub const Env = struct {
     }
 };
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// True when haystack contains needle. Prints both on a miss, so a failed test shows the output.
 pub fn contains(haystack: []const u8, needle: []const u8) bool {

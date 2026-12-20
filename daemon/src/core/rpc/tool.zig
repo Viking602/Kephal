@@ -92,10 +92,7 @@ fn store(ctx: *const rpc.Ctx) *Store {
     return &ctx.daemon.store;
 }
 
-fn getStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const getStr = @import("shared").fields.string;
 
 fn getInt(obj: std.json.ObjectMap, key: []const u8) i64 {
     const v = obj.get(key) orelse return 0;
@@ -435,141 +432,7 @@ fn saveAskLocked(d: *Daemon, a: Allocator, row: AskRow, state: []const u8, decis
     d.broadcastDelta(seq, .{ .approvals = true }, row.thread_id, .approval_upsert, json);
 }
 
-fn getOptBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const v = obj.get(key) orelse return null;
-    return if (v == .bool) v.bool else null;
-}
-
-const NormalizedAskQuestion = struct {
-    id: []u8,
-    header: []u8,
-    question: []u8,
-};
-
-const NormalizedAskSummary = struct {
-    json: []u8,
-    questions: []NormalizedAskQuestion,
-
-    fn deinit(self: *const NormalizedAskSummary, a: Allocator) void {
-        a.free(self.json);
-        for (self.questions) |q| {
-            a.free(q.id);
-            a.free(q.header);
-            a.free(q.question);
-        }
-        a.free(self.questions);
-    }
-};
-
-/// Validate and normalize ask_user questions into Kephal's canonical Ask Card
-/// summary JSON `{"questions":[...]}` (matching Go internal/app/ask_user.go).
-/// Accepts both structured `{label|title|value, description}` and plain string
-/// options, defaults `id` to `q1..qN`, and defaults `isOther` to `true`.
-fn normalizeAskSummaryAlloc(a: Allocator, questions: ?std.json.Value) !NormalizedAskSummary {
-    const qs = questions orelse return error.InvalidParams;
-    if (qs != .array or qs.array.items.len == 0) return error.InvalidParams;
-
-    var rb: RawBuilder = .{};
-    errdefer rb.deinit(a);
-    var meta: std.ArrayList(NormalizedAskQuestion) = .empty;
-    errdefer {
-        for (meta.items) |q| {
-            a.free(q.id);
-            a.free(q.header);
-            a.free(q.question);
-        }
-        meta.deinit(a);
-    }
-
-    try rb.appendRaw(a, "{\"questions\":[");
-    var first_q = true;
-    const max_questions: usize = 8;
-    const max_options: usize = 12;
-
-    for (qs.array.items) |q| {
-        if (meta.items.len >= max_questions) break;
-        if (q != .object) return error.InvalidParams;
-        const qo = q.object;
-        const q_text = std.mem.trim(u8, getStr(qo, "question"), " \t\r\n");
-        if (q_text.len == 0) return error.InvalidParams;
-
-        const raw_id = std.mem.trim(u8, getStr(qo, "id"), " \t\r\n");
-        const qid = if (raw_id.len > 0)
-            try a.dupe(u8, raw_id)
-        else
-            try std.fmt.allocPrint(a, "q{d}", .{meta.items.len + 1});
-        errdefer a.free(qid);
-
-        const header_trim = std.mem.trim(u8, getStr(qo, "header"), " \t\r\n");
-        const header_copy = try a.dupe(u8, header_trim);
-        errdefer a.free(header_copy);
-        const q_copy = try a.dupe(u8, q_text);
-        errdefer a.free(q_copy);
-
-        const multi = (getOptBool(qo, "multi_select") orelse false) or
-            (getOptBool(qo, "multiSelect") orelse false) or
-            (getOptBool(qo, "is_multi_select") orelse false) or
-            (getOptBool(qo, "isMultiSelect") orelse false);
-        const secret = (getOptBool(qo, "secret") orelse false) or
-            (getOptBool(qo, "isSecret") orelse false);
-        var allow_other = getOptBool(qo, "allow_custom") orelse
-            getOptBool(qo, "isOther") orelse
-            getOptBool(qo, "is_other") orelse true;
-
-        var opt_buf: RawBuilder = .{};
-        defer opt_buf.deinit(a);
-        var opt_count: usize = 0;
-        if (qo.get("options")) |ov| {
-            if (ov == .array) {
-                try opt_buf.beginArray(a);
-                for (ov.array.items) |opt| {
-                    if (opt_count >= max_options) break;
-                    var lbl: []const u8 = "";
-                    var desc: []const u8 = "";
-                    if (opt == .string) {
-                        lbl = std.mem.trim(u8, opt.string, " \t\r\n");
-                    } else if (opt == .object) {
-                        lbl = std.mem.trim(u8, getStr(opt.object, "label"), " \t\r\n");
-                        if (lbl.len == 0) lbl = std.mem.trim(u8, getStr(opt.object, "title"), " \t\r\n");
-                        if (lbl.len == 0) lbl = std.mem.trim(u8, getStr(opt.object, "value"), " \t\r\n");
-                        desc = std.mem.trim(u8, getStr(opt.object, "description"), " \t\r\n");
-                    }
-                    if (lbl.len == 0) continue;
-                    if (opt_count > 0) try opt_buf.appendByte(a, ',');
-                    var of = true;
-                    try opt_buf.beginObject(a);
-                    try opt_buf.fieldString(a, &of, "label", lbl);
-                    if (desc.len > 0) try opt_buf.fieldString(a, &of, "description", desc);
-                    try opt_buf.endObject(a);
-                    opt_count += 1;
-                }
-                try opt_buf.endArray(a);
-            }
-        }
-        if (opt_count == 0) allow_other = true;
-
-        if (!first_q) try rb.appendByte(a, ',') else first_q = false;
-        var qf = true;
-        try rb.beginObject(a);
-        try rb.fieldString(a, &qf, "id", qid);
-        if (header_trim.len > 0) try rb.fieldString(a, &qf, "header", header_trim);
-        try rb.fieldString(a, &qf, "question", q_text);
-        try rb.fieldBool(a, &qf, "isOther", allow_other);
-        if (multi) try rb.fieldBool(a, &qf, "multiSelect", true);
-        if (secret) try rb.fieldBool(a, &qf, "isSecret", true);
-        if (opt_count > 0) try rb.fieldRaw(a, &qf, "options", opt_buf.bytes());
-        try rb.endObject(a);
-
-        try meta.append(a, .{ .id = qid, .header = header_copy, .question = q_copy });
-    }
-
-    if (meta.items.len == 0) return error.InvalidParams;
-    try rb.appendRaw(a, "]}");
-    return .{
-        .json = try rb.buf.toOwnedSlice(a),
-        .questions = try meta.toOwnedSlice(a),
-    };
-}
+const ask_questions = @import("../../runtime/ask_questions.zig");
 
 /// Show structured questions to the person as a card and wait for the answer.
 /// Result Status: "answered" (Answers maps question ID to the chosen values),
@@ -584,8 +447,8 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
     const p = try ctx.parse(P);
     defer p.deinit();
     try requireThread(p.value.ThreadID);
-    const norm = try normalizeAskSummaryAlloc(a, p.value.questions);
-    defer norm.deinit(a);
+    const norm = try ask_questions.normalize(a, p.value.questions, .rpc);
+    defer a.free(norm.json);
     const summary = norm.json;
     const wait_s = clampWait(p.value.timeout_seconds, max_wait_seconds);
 
@@ -683,7 +546,7 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
         try rb.beginArray(a);
         var first_d = true;
         const amap = parsed_answers.?.value.object;
-        for (norm.questions) |nq| {
+        for (norm.questions()) |nq| {
             if (!first_d) try rb.appendByte(a, ',') else first_d = false;
             var df = true;
             try rb.beginObject(a);
@@ -1083,16 +946,6 @@ const HistoryTimelineRow = struct {
     Status: []const u8 = "",
 };
 
-fn indexOfIgnoreCaseAscii(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0) return 0;
-    if (haystack.len < needle.len) return null;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
-    }
-    return null;
-}
-
 fn entryBodyForHistoryAlloc(a: Allocator, row: HistoryTimelineRow) ![]u8 {
     const text_t = std.mem.trim(u8, row.Text, " \t\r\n");
     const head_t = std.mem.trim(u8, row.OutputHead, " \t\r\n");
@@ -1227,17 +1080,17 @@ fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
 
             var score: usize = 0;
             var first_pos: ?usize = null;
-            if (indexOfIgnoreCaseAscii(body, query)) |pos| {
+            if (std.ascii.findIgnoreCase(body, query)) |pos| {
                 score += 4;
                 first_pos = pos;
-            } else if (indexOfIgnoreCaseAscii(row.Title, query) != null) {
+            } else if (std.ascii.findIgnoreCase(row.Title, query) != null) {
                 score += 4;
             }
             for (q_tokens.items) |qt| {
-                if (indexOfIgnoreCaseAscii(body, qt)) |pos| {
+                if (std.ascii.findIgnoreCase(body, qt)) |pos| {
                     score += 1;
                     if (first_pos == null) first_pos = pos;
-                } else if (indexOfIgnoreCaseAscii(row.Title, qt) != null) {
+                } else if (std.ascii.findIgnoreCase(row.Title, qt) != null) {
                     score += 1;
                 }
             }

@@ -35,10 +35,7 @@ fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-fn getStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const getStr = @import("shared").fields.string;
 
 fn getInt(obj: std.json.ObjectMap, key: []const u8) i64 {
     const v = obj.get(key) orelse return 0;

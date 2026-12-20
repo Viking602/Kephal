@@ -12,6 +12,7 @@ const relay_tab = @import("relay_tab.zig");
 const sandbox_projects = @import("sandbox_projects.zig");
 pub const providerId = studio.providerId;
 pub const modelId = studio.modelId;
+pub const startNewProvider = studio.startNewProvider;
 pub const projectButtons = sandbox_projects.projectButtons;
 const matches = @import("settings_modal.zig").matches;
 const Pane = l.Pane;

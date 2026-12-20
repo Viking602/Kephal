@@ -8,6 +8,7 @@ pub const glass = @import("glass.zig");
 pub const kubai_motion = @import("kubai_motion.zig");
 pub const stream_text = @import("stream_text.zig");
 pub const effort_slider = @import("effort_slider.zig");
+pub const mermaid = @import("mermaid.zig");
 pub const widgets = @import("widgets.zig");
 pub const tester = @import("tester.zig");
 pub const gpu = @import("gpu");
@@ -15,5 +16,6 @@ pub const gpu = @import("gpu");
 test {
     _ = platform;
     _ = stream_text;
+    _ = mermaid;
     _ = kubai_motion;
 }

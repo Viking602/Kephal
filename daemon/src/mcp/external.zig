@@ -59,9 +59,7 @@ fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 fn nowSec() i64 {
     return std.Io.Clock.real.now(io()).toSeconds();
@@ -1316,10 +1314,7 @@ fn resolveCwd(a: Allocator, override: []const u8, fallback: []const u8) ![]const
     return args.absPath(a, cwd);
 }
 
-fn strOf(m: ObjectMap, key: []const u8) []const u8 {
-    const v = m.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const strOf = @import("shared").fields.string;
 
 fn objOf(m: ObjectMap, key: []const u8) ?ObjectMap {
     const v = m.get(key) orelse return null;

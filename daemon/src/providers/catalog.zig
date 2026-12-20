@@ -12,7 +12,7 @@ pub const request_timeout_ms: u32 = 12_000;
 const max_body_bytes: usize = 4 << 20;
 const max_pages: usize = 50;
 
-pub const Api = enum { openai_responses, openai_completions, google, anthropic, magpie, multi };
+pub const Api = enum { openai_responses, openai_completions, google, anthropic, magpie, multi, jev };
 
 fn anyEql(s: []const u8, opts: []const []const u8) bool {
     for (opts) |o| if (std.mem.eql(u8, s, o)) return true;
@@ -29,6 +29,7 @@ pub fn normalizeApi(raw: []const u8) Api {
     if (anyEql(low, &.{ "anthropic", "anthropic-messages", "claude" })) return .anthropic;
     if (anyEql(low, &.{ "magpie", "magpie-gateway" })) return .magpie;
     if (anyEql(low, &.{ "multi", "multi-protocol", "opencode-go", "opencode_go", "opencode" })) return .multi;
+    if (anyEql(low, &.{ "jev", "systemone", "jev-systemone", "typesafe-jev" })) return .jev;
     return .openai_completions;
 }
 
@@ -117,6 +118,24 @@ pub fn magpieRoot(raw: []const u8) []const u8 {
     return p;
 }
 
+/// Strip System One endpoint suffixes (`/v1/systemone`, `/systemone`, `/v1/decisions`,
+/// `/decisions`, `/v1/models`, `/models`, `/v1`) to obtain the canonical Jev root path/URL.
+pub fn jevRoot(raw: []const u8) []const u8 {
+    const p = trimSlashes(std.mem.trim(u8, raw, " \t\r\n"));
+    for ([_][]const u8{
+        "/v1/systemone",
+        "/systemone",
+        "/v1/decisions",
+        "/decisions",
+        "/v1/models",
+        "/models",
+        "/v1",
+    }) |suf| {
+        if (endsWithFold(p, suf)) return trimSlashes(p[0 .. p.len - suf.len]);
+    }
+    return p;
+}
+
 pub fn isOpenCodeGoPath(path: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(path, "/inference/go") or std.ascii.startsWithIgnoreCase(path, "/zen/go");
 }
@@ -125,45 +144,65 @@ pub fn isOpenCodeHost(host: []const u8) bool {
     return hostUnder(host, "opencode.ai");
 }
 
-/// Go domain.OpenCodeGoRootURL for a path: strip protocol suffixes, map "/zen/go" to "/inference/go".
-pub fn openCodeGoRootAlloc(a: Allocator, raw: []const u8) ![]u8 {
+/// Usage queries keep the legacy path for failover. Model discovery and
+/// routing also map the legacy Go path to the current endpoint.
+pub fn stripOpenCodeGoSuffixes(raw: []const u8) []const u8 {
     var u = trimSlashes(std.mem.trim(u8, raw, " \t\r\n"));
-    for ([_][]const u8{
-        "/openai/v1/chat/completions", "/openai/v1/responses", "/openai/v1/models", "/openai/v1", "/openai",
-        "/anthropic/v1/messages",      "/anthropic/v1/models", "/anthropic/v1",     "/anthropic",
-        "/google/v1beta/models",       "/google/v1beta",       "/google",           "/v1/chat/completions",
-        "/v1/responses",               "/v1/messages",         "/v1/models",        "/v1beta",
-        "/v1",
-    }) |suf| {
-        if (endsWithFold(u, suf)) {
-            u = trimSlashes(u[0 .. u.len - suf.len]);
-            break;
-        }
+    while (true) {
+        for ([_][]const u8{
+            "/openai/v1/chat/completions", "/openai/v1/responses", "/openai/v1/models",    "/openai/v1",    "/openai",
+            "/anthropic/v1/messages",      "/anthropic/v1/models", "/anthropic/v1",        "/anthropic",    "/google/v1beta/models",
+            "/google/v1beta",              "/google",              "/v1/chat/completions", "/v1/responses", "/v1/messages",
+            "/v1/models",                  "/google/v1",           "/v1/usage",            "/v1beta",       "/v1",
+        }) |suf| {
+            if (endsWithFold(u, suf)) {
+                u = trimSlashes(u[0 .. u.len - suf.len]);
+                break;
+            }
+        } else return u;
     }
+}
+
+pub fn openCodeGoRootAlloc(a: Allocator, raw: []const u8) ![]u8 {
+    const u = stripOpenCodeGoSuffixes(raw);
     if (endsWithFold(u, "/zen/go")) return std.fmt.allocPrint(a, "{s}/inference/go", .{u[0 .. u.len - "/zen/go".len]});
     return a.dupe(u8, u);
 }
 
-/// The OpenAI-compatible base URL of a multi-protocol provider (Go DeriveMultiProtocolURLs).
-fn multiOpenAiBaseAlloc(a: Allocator, u: Url) ![]u8 {
+const MultiPaths = struct {
+    completions: []const u8,
+    anthropic: []const u8,
+    dim: bool = true,
+};
+
+/// Paths relative to the origin, shared by model discovery and routing.
+pub fn multiPaths(u: Url) ?MultiPaths {
     const h = u.host;
-    const o = u.origin;
-    if (hostIs(h, "api.deepseek.com") or hostIs(h, "api.minimaxi.com") or hostIs(h, "api.minimax.io") or
-        hostIs(h, "api.siliconflow.cn") or hostIs(h, "api.siliconflow.com"))
-        return std.fmt.allocPrint(a, "{s}/v1", .{o});
-    if (hostIs(h, "openrouter.ai") or hostIs(h, "www.openrouter.ai")) return std.fmt.allocPrint(a, "{s}/api/v1", .{o});
+    if (hostIs(h, "api.deepseek.com") or hostIs(h, "api.minimaxi.com") or hostIs(h, "api.minimax.io"))
+        return .{ .completions = "/v1", .anthropic = "/anthropic" };
+    if (hostIs(h, "api.siliconflow.cn") or hostIs(h, "api.siliconflow.com"))
+        return .{ .completions = "/v1", .anthropic = "" };
+    if (hostIs(h, "openrouter.ai") or hostIs(h, "www.openrouter.ai"))
+        return .{ .completions = "/api/v1", .anthropic = "/api" };
     if (hostIs(h, "open.bigmodel.cn") or hostIs(h, "api.z.ai")) {
         const coding = std.ascii.findIgnoreCase(u.path, "/coding") != null;
-        return std.fmt.allocPrint(a, "{s}{s}", .{ o, if (coding) "/api/coding/paas/v4" else "/api/paas/v4" });
+        return .{ .completions = if (coding) "/api/coding/paas/v4" else "/api/paas/v4", .anthropic = "/api/anthropic" };
     }
     if ((hostIs(h, "api.kimi.com") or hostIs(h, "api.kimi.ai")) and std.ascii.findIgnoreCase(u.path, "/coding") != null)
-        return std.fmt.allocPrint(a, "{s}/coding/v1", .{o});
-    if (hostIs(h, "dashscope.aliyuncs.com") or hostUnder(h, "dashscope.aliyuncs.com") or hostUnder(h, "maas.aliyuncs.com"))
-        return std.fmt.allocPrint(a, "{s}/compatible-mode/v1", .{o});
-    // Generic relay (New API / One API): OpenAI at <root>/v1.
-    var root = magpieRoot(u.path);
-    if (endsWithFold(root, "/anthropic")) root = trimSlashes(root[0 .. root.len - "/anthropic".len]);
-    return std.fmt.allocPrint(a, "{s}{s}/v1", .{ o, root });
+        return .{ .completions = "/coding/v1", .anthropic = "/coding" };
+    if (hostUnder(h, "dashscope.aliyuncs.com") or hostUnder(h, "maas.aliyuncs.com"))
+        return .{ .completions = "/compatible-mode/v1", .anthropic = "/apps/anthropic", .dim = false };
+    return null;
+}
+
+pub fn multiRoot(path: []const u8) []const u8 {
+    const root = magpieRoot(path);
+    return if (endsWithFold(root, "/anthropic")) trimSlashes(root[0 .. root.len - "/anthropic".len]) else root;
+}
+
+fn multiOpenAiBaseAlloc(a: Allocator, u: Url) ![]u8 {
+    if (multiPaths(u)) |paths| return std.mem.concat(a, u8, &.{ u.origin, paths.completions });
+    return std.fmt.allocPrint(a, "{s}{s}/v1", .{ u.origin, multiRoot(u.path) });
 }
 
 /// Resolves an environment reference ($NAME, braced $NAME, or env:NAME) to its
@@ -216,21 +255,21 @@ fn containsAny(low: []const u8, kws: []const []const u8) bool {
 pub fn inferReasoning(low: []const u8) bool {
     if (low.len == 0) return false;
     return containsAny(low, &.{
-        "gpt-5",          "gpt-6",         "o1",              "o3",             "o4",              "codex",         "reasoner",
-        "deepseek-r1",    "deepseek-v4",   "r1-",             "thinking",       "qwq",             "qwen3",         "qwen-3",
-        "qwen4",          "qwen-4",        "claude-3-7",      "claude-3.7",     "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
-        "claude-opus-5",  "claude-sonnet-5", "claude-haiku-5", "gemini-2.5",    "gemini-3",        "gemini-4",      "grok-3-mini",
-        "grok-4",         "glm-4.7",       "glm-5",           "kimi-k2",        "kimi-k3",         "kimi-for-coding", "minimax-m2",
-        "minimax-m1",     "minimax-m3",    "minimax-m4",      "mimo-v2",
+        "gpt-5",         "gpt-6",           "o1",             "o3",         "o4",              "codex",           "reasoner",
+        "deepseek-r1",   "deepseek-v4",     "r1-",            "thinking",   "qwq",             "qwen3",           "qwen-3",
+        "qwen4",         "qwen-4",          "claude-3-7",     "claude-3.7", "claude-sonnet-4", "claude-opus-4",   "claude-haiku-4",
+        "claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "gemini-2.5", "gemini-3",        "gemini-4",        "grok-3-mini",
+        "grok-4",        "glm-4.7",         "glm-5",          "kimi-k2",    "kimi-k3",         "kimi-for-coding", "minimax-m2",
+        "minimax-m1",    "minimax-m3",      "minimax-m4",     "mimo-v2",
     });
 }
 
 pub fn inferVision(low: []const u8) bool {
     if (low.len == 0) return false;
     return containsAny(low, &.{
-        "gpt-4o",  "gpt-4.1", "gpt-5",  "gpt-6",         "o3",     "o4",  "codex", "claude-", "sonnet",  "opus",
-        "haiku",   "gemini-", "grok-4", "grok-2-vision", "vision", "-vl", "vl-",   "pixtral", "llama-4", "llama4",
-        "glm-4v",  "glm-4.5v", "kimi-vl", "qvq",         "doubao-1-5-vision",
+        "gpt-4o", "gpt-4.1",  "gpt-5",   "gpt-6",         "o3",                "o4",  "codex", "claude-", "sonnet",  "opus",
+        "haiku",  "gemini-",  "grok-4",  "grok-2-vision", "vision",            "-vl", "vl-",   "pixtral", "llama-4", "llama4",
+        "glm-4v", "glm-4.5v", "kimi-vl", "qvq",           "doubao-1-5-vision",
     });
 }
 
@@ -259,13 +298,14 @@ pub fn inferContextWindow(low: []const u8) i64 {
 
 fn isNonChatUtility(low: []const u8) bool {
     return containsAny(low, &.{
-        "embedding", "embed-", "whisper", "tts-", "dall-e", "gpt-image", "moderation", "rerank", "babbage", "davinci",
+        "embedding",  "embed-",   "whisper",       "tts-", "dall-e", "gpt-image", "moderation", "rerank", "babbage", "davinci",
         "transcribe", "realtime", "audio-preview",
     });
 }
 
-fn isNonChatType(raw: []const u8) bool {
+fn isNonChatType(raw: []const u8, allow_decision: bool) bool {
     const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (allow_decision and (std.ascii.eqlIgnoreCase(t, "decision") or std.ascii.eqlIgnoreCase(t, "systemone"))) return false;
     for ([_][]const u8{ "embedding", "embeddings", "decision", "audio", "image", "moderation", "rerank" }) |k| {
         if (std.ascii.eqlIgnoreCase(t, k)) return true;
     }
@@ -389,10 +429,7 @@ fn obj(v: ?std.json.Value) ?std.json.ObjectMap {
     const x = v orelse return null;
     return if (x == .object) x.object else null;
 }
-fn str(o: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = o.get(key) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
-}
+const str = @import("shared").fields.trimmedString;
 fn int(o: ?std.json.ObjectMap, key: []const u8) i64 {
     const m = o orelse return 0;
     const v = m.get(key) orelse return 0;
@@ -472,10 +509,11 @@ fn addTier(ar: Allocator, list: *std.ArrayList(ServiceTierOption), raw_id: []con
     try list.append(ar, .{ .tier = t, .name = nm, .description = std.mem.trim(u8, desc, " \t\r\n") });
 }
 
-fn parseDataModel(ar: Allocator, c: *Collector, m: std.json.ObjectMap) !void {
+fn parseDataModel(ar: Allocator, c: *Collector, api: Api, m: std.json.ObjectMap) !void {
+    const is_jev = api == .jev;
     const kind = str(m, "kind");
-    if (kind.len > 0 and !std.ascii.eqlIgnoreCase(kind, "chat")) return;
-    if (isNonChatType(str(m, "type"))) return;
+    if (kind.len > 0 and !std.ascii.eqlIgnoreCase(kind, "chat") and !(is_jev and (std.ascii.eqlIgnoreCase(kind, "decision") or std.ascii.eqlIgnoreCase(kind, "systemone")))) return;
+    if (isNonChatType(str(m, "type"), is_jev)) return;
     var name = str(m, "magpie_label");
     if (name.len == 0) name = str(m, "display_name");
     if (name.len == 0) name = str(m, "name");
@@ -627,7 +665,7 @@ pub fn parsePage(ar: Allocator, c: *Collector, api: Api, body: []const u8) !void
     }
     const data = root.object.get("data");
     if (data != null and data.? == .array and data.?.array.items.len > 0) {
-        for (data.?.array.items) |it| if (it == .object) try parseDataModel(ar, c, it.object);
+        for (data.?.array.items) |it| if (it == .object) try parseDataModel(ar, c, api, it.object);
         return;
     }
     const models = root.object.get("models") orelse return;
@@ -636,7 +674,8 @@ pub fn parsePage(ar: Allocator, c: *Collector, api: Api, body: []const u8) !void
         if (it != .object) continue;
         var id = str(it.object, "id");
         if (id.len == 0) id = str(it.object, "name");
-        try c.add(.{ .id = id, .name = str(it.object, "name") });
+        const ctx_win = int(it.object, "context_window");
+        try c.add(.{ .id = id, .name = str(it.object, "name"), .context_window = ctx_win });
     }
 }
 
@@ -755,6 +794,9 @@ fn fetchModelsInner(ar: Allocator, p: FetchParams) !FetchResult {
                 endpoint = try std.fmt.allocPrint(ar, "{s}/models", .{try multiOpenAiBaseAlloc(ar, u)});
             }
         },
+        .jev => {
+            endpoint = try std.fmt.allocPrint(ar, "{s}{s}/v1/models", .{ u.origin, jevRoot(u.path) });
+        },
         .openai_responses, .openai_completions => {},
     }
 
@@ -771,6 +813,15 @@ fn fetchModelsInner(ar: Allocator, p: FetchParams) !FetchResult {
                 if (next.status >= 200 and next.status < 300) {
                     resp = next;
                     use_bearer = true;
+                }
+            } else |_| {}
+        }
+        // Local OpenJev / MuDe servers may omit /v1/models and expose model info on /health.
+        if (api == .jev and pages == 0 and (resp.status == 404 or resp.status == 405)) {
+            const health_url = try std.fmt.allocPrint(ar, "{s}{s}/health", .{ u.origin, jevRoot(u.path) });
+            if (doRequest(ar, p, api, oauth, api_key, health_url, u, false)) |hr| {
+                if (hr.status >= 200 and hr.status < 300) {
+                    if (try parseJevHealthModel(ar, &c, hr.body)) break;
                 }
             } else |_| {}
         }
@@ -864,6 +915,92 @@ pub const TestResult = struct {
     @"error": []const u8 = "",
 };
 
+fn parseJevHealthModel(ar: Allocator, c: *Collector, body: []const u8) !bool {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, ar, body, .{}) catch return false;
+    if (root != .object) return false;
+    const ready = boolOpt(root.object, "ready") orelse true;
+    const mid = str(root.object, "model");
+    if (!ready and mid.len == 0) return false;
+    const resolved_id = if (mid.len > 0) mid else "mude-1.0";
+    var ctx_win = int(root.object, "max_input_tokens");
+    if (ctx_win <= 0) ctx_win = int(root.object, "context_window");
+    if (ctx_win <= 0) ctx_win = 32_000;
+    try c.add(.{
+        .id = resolved_id,
+        .name = resolved_id,
+        .context_window = ctx_win,
+        .reasoning = false,
+        .tools = false,
+    });
+    return true;
+}
+
+/// Connectivity test for Jev System One providers (`POST <root>/v1/systemone` fallback when
+/// `/v1/models` and `/health` are not exposed by the upstream gateway).
+pub fn probeJevSystemOne(ar: Allocator, p: FetchParams, test_model: []const u8, latency_ms: i64) TestResult {
+    const base_url = trimSlashes(std.mem.trim(u8, p.base_url, " \t\r\n"));
+    if (base_url.len == 0) return .{ .latency_ms = latency_ms, .@"error" = "Base URL is required." };
+    const u = Url.parse(base_url) orelse return .{ .latency_ms = latency_ms, .@"error" = "Base URL must be a valid http:// or https:// URL." };
+    const api_key = resolveKeyRefAlloc(ar, p.api_key) catch return .{ .latency_ms = latency_ms, .@"error" = "Out of memory." };
+    const url = std.fmt.allocPrint(ar, "{s}{s}/v1/systemone", .{ u.origin, jevRoot(u.path) }) catch return .{ .latency_ms = latency_ms, .@"error" = "Out of memory." };
+    const model_name = blk: {
+        const trimmed = std.mem.trim(u8, test_model, " \t\r\n");
+        if (trimmed.len > 0) break :blk trimmed;
+        break :blk "jev-latest";
+    };
+    const payload = std.json.Stringify.valueAlloc(ar, .{
+        .model = model_name,
+        .state = "Kephal System One connectivity check.",
+        .questions = .{
+            .reachable = .{
+                .type = "noul",
+                .instructions = "Is this connectivity check payload valid?",
+            },
+        },
+    }, .{}) catch return .{ .latency_ms = latency_ms, .@"error" = "Out of memory." };
+
+    var headers: std.ArrayList(http.HeaderKV) = .empty;
+    headers.append(ar, .{ .name = "Accept", .value = "application/json" }) catch return .{ .latency_ms = latency_ms, .@"error" = "Out of memory." };
+    headers.append(ar, .{ .name = "Content-Type", .value = "application/json" }) catch return .{ .latency_ms = latency_ms, .@"error" = "Out of memory." };
+    if (api_key.len > 0) {
+        const auth = std.fmt.allocPrint(ar, "Bearer {s}", .{api_key}) catch return .{ .latency_ms = latency_ms, .@"error" = "Out of memory." };
+        headers.append(ar, .{ .name = "Authorization", .value = auth }) catch return .{ .latency_ms = latency_ms, .@"error" = "Out of memory." };
+    }
+    appendCustomHeaders(ar, &headers, p.headers) catch return .{ .latency_ms = latency_ms, .@"error" = "Out of memory." };
+
+    const resp = http.fetch(ar, .{
+        .method = "POST",
+        .url = url,
+        .headers = headers.items,
+        .body = payload,
+        .timeout_ms = request_timeout_ms,
+        .max_body_bytes = max_body_bytes,
+    }) catch |e| return .{ .latency_ms = latency_ms, .@"error" = std.fmt.allocPrint(ar, "request failed: {s}", .{@errorName(e)}) catch "request failed" };
+
+    if (resp.status < 200 or resp.status >= 300) {
+        var msg = std.mem.trim(u8, resp.body, " \t\r\n");
+        if (msg.len > 220) msg = std.fmt.allocPrint(ar, "{s}…", .{msg[0..220]}) catch msg;
+        const err_str = if (msg.len == 0)
+            std.fmt.allocPrint(ar, "HTTP {d}", .{resp.status}) catch "HTTP error"
+        else
+            std.fmt.allocPrint(ar, "HTTP {d}: {s}", .{ resp.status, msg }) catch "HTTP error";
+        return .{ .latency_ms = latency_ms, .@"error" = err_str };
+    }
+
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, ar, resp.body, .{}) catch
+        return .{ .latency_ms = latency_ms, .@"error" = "Invalid System One JSON response." };
+    if (parsed != .object or parsed.object.get("answers") == null) {
+        return .{ .latency_ms = latency_ms, .@"error" = "Endpoint did not return a System One answers object." };
+    }
+    const resp_model = str(parsed.object, "model");
+    return .{
+        .ok = true,
+        .latency_ms = latency_ms,
+        .model_count = 1,
+        .sample_model = if (resp_model.len > 0) resp_model else model_name,
+    };
+}
+
 pub fn testResultFromFetch(r: FetchResult, latency_ms: i64) TestResult {
     if (r.err.len > 0) return .{ .latency_ms = latency_ms, .@"error" = r.err };
     return .{
@@ -881,6 +1018,12 @@ test "provider URL helpers follow the Go rules" {
     try std.testing.expectEqualStrings("/api", anthropicSdkRoot("/api/v1/messages/"));
     try std.testing.expectEqualStrings("", anthropicSdkRoot("/v1"));
     try std.testing.expectEqualStrings("/gw", magpieRoot("/gw/v1"));
+    try std.testing.expectEqualStrings("", jevRoot("/v1/systemone/"));
+    try std.testing.expectEqualStrings("/proxy", jevRoot("/proxy/v1/systemone"));
+    try std.testing.expectEqualStrings("", jevRoot("/v1"));
+    try std.testing.expect(normalizeApi("jev") == .jev);
+    try std.testing.expect(normalizeApi("SystemOne") == .jev);
+    try std.testing.expect(normalizeApi("jev-systemone") == .jev);
     const r1 = try openCodeGoRootAlloc(a, "/zen/go/v1/chat/completions");
     defer a.free(r1);
     try std.testing.expectEqualStrings("/inference/go", r1);
@@ -940,4 +1083,19 @@ test "model parsing infers capabilities and filters utility models" {
     try std.testing.expectEqual(@as(usize, 1), gc.all.items.len);
     try std.testing.expectEqualStrings("gemini-2.5-pro", gc.all.items[0].id);
     try std.testing.expectEqual(@as(i64, 65_536), gc.all.items[0].max_tokens);
+
+    // Decision models are dropped from non-Jev chat catalogs, but preserved for Jev providers.
+    var chat_c: Collector = .{ .ar = ar };
+    try parsePage(ar, &chat_c, .openai_completions,
+        \\{"data":[{"id":"jev-1.16.0","name":"Jev 1.16","type":"decision","limit":{"context":262144}}]}
+    );
+    try std.testing.expectEqual(@as(usize, 0), chat_c.all.items.len);
+
+    var jev_c: Collector = .{ .ar = ar };
+    try parsePage(ar, &jev_c, .jev,
+        \\{"data":[{"id":"jev-1.16.0","name":"Jev 1.16","type":"decision","limit":{"context":262144}},{"id":"text-embedding-3","type":"embedding"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), jev_c.all.items.len);
+    try std.testing.expectEqualStrings("jev-1.16.0", jev_c.all.items[0].id);
+    try std.testing.expectEqual(@as(i64, 262_144), jev_c.all.items[0].context_window);
 }

@@ -10,6 +10,48 @@ const header_len: usize = 4 + 4 * 4;
 pub const max_snapshot_bytes: usize = 4 << 20;
 const max_file_bytes: usize = 8 << 20;
 
+const SaveJob = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    dst_path: []u8,
+    payload: ?[]u8,
+    done: std.atomic.Value(bool) = .init(false),
+    ok: std.atomic.Value(bool) = .init(false),
+
+    fn destroy(job: *SaveJob) void {
+        const a = job.a;
+        a.free(job.dst_path);
+        if (job.payload) |p| a.free(p);
+        a.destroy(job);
+    }
+};
+
+fn writePayloadAtomically(io: std.Io, dst_path: []const u8, payload: ?[]const u8) bool {
+    const buf = payload orelse {
+        std.Io.Dir.cwd().deleteFile(io, dst_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return false,
+        };
+        return true;
+    };
+    // The bootstrap snapshot includes runtime environment and provider settings.
+    var tmp = std.Io.Dir.cwd().createFileAtomic(io, dst_path, .{
+        .make_path = true,
+        .replace = true,
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+    }) catch return false;
+    defer tmp.deinit(io);
+    tmp.file.writeStreamingAll(io, buf) catch return false;
+    tmp.replace(io) catch return false;
+    return true;
+}
+
+fn saveWorker(job: *SaveJob) void {
+    const ok = writePayloadAtomically(job.io, job.dst_path, job.payload);
+    job.ok.store(ok, .monotonic);
+    job.done.store(true, .release);
+}
+
 pub const Cache = struct {
     thread_id: ?[]u8 = null,
     snapshot_json: ?[]u8 = null,
@@ -18,8 +60,39 @@ pub const Cache = struct {
     dirty: bool = false,
     flushed_live: bool = false,
     last_save_at: f64 = -1000,
+    save_thread: ?std.Thread = null,
+    save_job: ?*SaveJob = null,
+
+    pub fn isSaving(self: *const Cache) bool {
+        return self.save_thread != null;
+    }
+
+    pub fn pollFinished(self: *Cache) void {
+        const job = self.save_job orelse return;
+        if (!job.done.load(.acquire)) return;
+        if (self.save_thread) |th| {
+            th.join();
+            self.save_thread = null;
+        }
+        if (!job.ok.load(.monotonic)) self.dirty = true;
+        job.destroy();
+        self.save_job = null;
+    }
+
+    pub fn waitPending(self: *Cache) void {
+        if (self.save_thread) |th| {
+            th.join();
+            self.save_thread = null;
+        }
+        if (self.save_job) |job| {
+            if (!job.ok.load(.monotonic)) self.dirty = true;
+            job.destroy();
+            self.save_job = null;
+        }
+    }
 
     pub fn deinit(self: *Cache, a: std.mem.Allocator) void {
+        self.waitPending();
         if (self.thread_id) |b| a.free(b);
         if (self.snapshot_json) |b| a.free(b);
         if (self.settings_json) |b| a.free(b);
@@ -72,26 +145,15 @@ pub const Cache = struct {
         self.dirty = true;
     }
 
-    pub fn save(self: *Cache, a: std.mem.Allocator, io: std.Io, dir: []const u8) void {
-        if (!self.dirty or dir.len == 0) return;
+    fn encodePayloadAlloc(self: *const Cache, a: std.mem.Allocator) error{ OutOfMemory, TooLarge }!?[]u8 {
         const thread = self.thread_id orelse "";
         const snap = self.snapshot_json orelse "";
         const settings = self.settings_json orelse "";
         const probe = self.probe_json orelse "";
-        if (snap.len == 0 and settings.len == 0 and probe.len == 0) {
-            const dst_path = std.fs.path.join(a, &.{ dir, "ui-bootstrap-cache.bin" }) catch return;
-            defer a.free(dst_path);
-            std.Io.Dir.cwd().deleteFile(io, dst_path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return,
-            };
-            self.dirty = false;
-            return;
-        }
+        if (snap.len == 0 and settings.len == 0 and probe.len == 0) return null;
         const total = header_len + thread.len + snap.len + settings.len + probe.len;
-        if (total > max_file_bytes) return;
-        const buf = a.alloc(u8, total) catch return;
-        defer a.free(buf);
+        if (total > max_file_bytes) return error.TooLarge;
+        const buf = try a.alloc(u8, total);
         @memcpy(buf[0..4], &magic);
         std.mem.writeInt(u32, buf[4..8], @intCast(thread.len), .little);
         std.mem.writeInt(u32, buf[8..12], @intCast(snap.len), .little);
@@ -104,18 +166,46 @@ pub const Cache = struct {
                 pos += part.len;
             }
         }
+        return buf;
+    }
+
+    /// Write `ui-bootstrap-cache.bin` on a background thread so NTFS atomic
+    /// creation, write, rename, and AV scans never stall the GUI render thread.
+    /// Returns true if a background write was launched.
+    pub fn saveAsync(self: *Cache, a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+        self.pollFinished();
+        if (self.save_thread != null or !self.dirty or dir.len == 0) return false;
+        const payload = self.encodePayloadAlloc(a) catch return false;
+        errdefer if (payload) |p| a.free(p);
+        const dst_path = std.fs.path.join(a, &.{ dir, "ui-bootstrap-cache.bin" }) catch return false;
+        errdefer a.free(dst_path);
+        const job = a.create(SaveJob) catch return false;
+        job.* = .{
+            .a = a,
+            .io = io,
+            .dst_path = dst_path,
+            .payload = payload,
+        };
+        const th = std.Thread.spawn(.{}, saveWorker, .{job}) catch {
+            job.destroy();
+            return false;
+        };
+        self.save_job = job;
+        self.save_thread = th;
+        self.dirty = false;
+        return true;
+    }
+
+    pub fn save(self: *Cache, a: std.mem.Allocator, io: std.Io, dir: []const u8) void {
+        self.waitPending();
+        if (!self.dirty or dir.len == 0) return;
+        const payload = self.encodePayloadAlloc(a) catch return;
+        defer if (payload) |p| a.free(p);
         const dst_path = std.fs.path.join(a, &.{ dir, "ui-bootstrap-cache.bin" }) catch return;
         defer a.free(dst_path);
-        // The bootstrap snapshot includes runtime environment and provider settings.
-        var tmp = std.Io.Dir.cwd().createFileAtomic(io, dst_path, .{
-            .make_path = true,
-            .replace = true,
-            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
-        }) catch return;
-        defer tmp.deinit(io);
-        tmp.file.writeStreamingAll(io, buf) catch return;
-        tmp.replace(io) catch return;
-        self.dirty = false;
+        if (writePayloadAtomically(io, dst_path, payload)) {
+            self.dirty = false;
+        }
     }
 };
 
@@ -165,4 +255,35 @@ pub fn load(a: std.mem.Allocator, io: std.Io, dir: []const u8) ?Loaded {
         .settings_json = settings_json,
         .probe_json = probe_json,
     };
+}
+
+test "saveAsync writes and deletes bootstrap cache off-thread without leaks" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+
+    var bc: Cache = .{};
+    defer bc.deinit(a);
+    bc.updateSnapshot(a, "thr-async", "{\"CutoffSeq\":42}");
+    bc.updateSettings(a, "{\"Theme\":\"firefly\"}");
+    try t.expect(bc.saveAsync(a, t.io, dir));
+    bc.waitPending();
+    try t.expect(!bc.dirty);
+
+    const loaded = load(a, t.io, dir) orelse return error.ExpectedAsyncCache;
+    defer loaded.deinit(a);
+    try t.expectEqualStrings("thr-async", loaded.thread_id);
+    try t.expectEqualStrings("{\"CutoffSeq\":42}", loaded.snapshot_json);
+    try t.expectEqualStrings("{\"Theme\":\"firefly\"}", loaded.settings_json);
+
+    // Clearing all sections and saving asynchronously deletes the stale file.
+    var bc2: Cache = .{};
+    defer bc2.deinit(a);
+    bc2.dirty = true;
+    try t.expect(bc2.saveAsync(a, t.io, dir));
+    bc2.waitPending();
+    try t.expect(load(a, t.io, dir) == null);
 }

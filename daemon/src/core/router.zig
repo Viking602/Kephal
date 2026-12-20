@@ -160,7 +160,18 @@ pub const Subsystems = struct {
             return try self.browser.stateJsonAlloc();
         }
         if (std.mem.eql(u8, method, "browser.ensure")) {
-            self.browser.ensureRunning() catch {};
+            const P = struct { force: bool = false };
+            const has_body = params_json.len > 0 and !std.mem.eql(u8, params_json, "null");
+            const force = if (has_body) blk: {
+                const p = shared.protocol.parse(P, a, params_json) catch break :blk false;
+                defer p.deinit();
+                break :blk p.value.force;
+            } else false;
+            if (force) {
+                self.browser.restartEngine() catch {};
+            } else {
+                self.browser.ensureRunning() catch {};
+            }
             return try self.browser.stateJsonAlloc();
         }
         if (std.mem.eql(u8, method, "browser.open")) {
@@ -260,7 +271,8 @@ pub const Subsystems = struct {
             const P = struct { BaseURL: []const u8 = "", Payload: []const u8 = "{}" };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
-            return try judge.evaluateJsonAlloc(a, p.value.BaseURL, p.value.Payload);
+            const settings = if (self.daemon) |d| d.settings_json else "";
+            return try judge.evaluateWithSettingsAlloc(a, settings, p.value.BaseURL, p.value.Payload);
         }
         return null;
     }

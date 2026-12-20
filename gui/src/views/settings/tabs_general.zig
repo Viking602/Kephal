@@ -117,6 +117,7 @@ fn appearance(p: *Pane) !void {
     try previews.streamingTextSection(p);
 
     try titleGeneration(p);
+    try @import("model_studio.zig").paintJevIntegrationSection(p, "general.jev", true);
     try notifications(p);
     if (s.data.supports_tray) {
         try p.section(s.local("System tray", "系统托盘"));

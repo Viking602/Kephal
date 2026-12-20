@@ -434,6 +434,72 @@ pub const PageSlide = struct {
     }
 };
 
+/// Direction-aware view transition (horizontal slide + gentle scale + opacity settle).
+/// Respects reduce_motion, instant_transition, and paused(), and settles cleanly to 0 FPS at rest.
+pub const ViewTransition = struct {
+    first: usize,
+    clips: usize,
+    dx: f32,
+    scale: f32,
+    opacity: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+
+    pub fn begin(
+        c: *w.UiContext,
+        key: u64,
+        selection: usize,
+        bounds: Rect,
+        distance: f32,
+        duration_forward: f64,
+        duration_back: f64,
+    ) !ViewTransition {
+        const mem = try c.memory(key);
+        if (!mem.flag) {
+            mem.flag = true;
+            mem.index = selection;
+            mem.scalar = 0;
+            mem.tween = .init(1, 1, 0, .disclosureOpen);
+        } else if (mem.index != selection) {
+            const forward = selection > mem.index;
+            mem.scalar = if (forward) 1 else -1;
+            mem.index = selection;
+            if (c.scheduler.reduce_motion or c.instant_transition) {
+                mem.tween = .init(1, 1, 0, .disclosureOpen);
+            } else {
+                mem.tween = .init(
+                    0,
+                    1,
+                    if (forward) duration_forward else duration_back,
+                    if (forward) .disclosureOpen else .softEase,
+                );
+            }
+        }
+        const tw = &mem.tween.?;
+        if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(c.dt)) c.animate();
+        const p: f32 = @floatCast(std.math.clamp(tw.value, 0.0, 1.0));
+        const active = p < 0.999 and mem.scalar != 0;
+        const opacity: f32 = if (!active) 1.0 else std.math.clamp(0.30 + 0.70 * (p / 0.72), 0.30, 1.0);
+        const sc: f32 = if (!active) 1.0 else (0.986 + 0.014 * p);
+        const dx: f32 = if (!active) 0.0 else (1.0 - p) * mem.scalar * distance * c.scale;
+        return .{
+            .first = c.scene.items.items.len,
+            .clips = c.scene.clips.items.len,
+            .dx = dx,
+            .scale = sc,
+            .opacity = opacity,
+            .pivot_x = (bounds.x + bounds.w * 0.5) * c.scale,
+            .pivot_y = (bounds.y + bounds.h * 0.5) * c.scale,
+        };
+    }
+
+    pub fn finish(t: ViewTransition, c: *w.UiContext) void {
+        if (t.dx != 0 or t.scale != 1 or t.opacity != 1) {
+            c.scene.applyPoseAndOpacity(t.first, t.clips, t.dx, 0, t.scale, t.scale, t.pivot_x, t.pivot_y, t.opacity);
+        }
+    }
+};
+
 pub const Pane = struct {
     f: *m.Frame,
     view: Rect,
@@ -632,6 +698,20 @@ pub const Pane = struct {
         if (r.intersect(p.view).isEmpty()) return null;
         const res = try w.switchToggle(p.f.c, key, rect(r.right() - 32, r.y + (r.h - 18) / 2, 32, 18), value);
         return if (res.changed) res.checked else null;
+    }
+    pub fn toggleAtEnabled(p: *Pane, key: u64, r: Rect, value: bool, enabled: bool) !?bool {
+        if (r.intersect(p.view).isEmpty()) return null;
+        if (enabled) return p.toggleAt(key, r, value);
+        const c = p.f.c;
+        const pal = c.palette;
+        const sw = rect(r.right() - 32, r.y + (r.h - 18) / 2, 32, 18);
+        _ = try c.control(key, sw, false);
+        const track = ui.theme.withAlpha(pal.border_strong, if (pal.dark) 0.35 else 0.45);
+        const thumb = ui.theme.withAlpha(pal.text_subtle, if (pal.dark) 0.45 else 0.55);
+        try c.border(sw, 9, track, pal.border_subtle, 1 / c.scale);
+        const tx = if (value) sw.right() - 16 else sw.x + 2;
+        try c.box(rect(tx, sw.y + 2, 14, 14), 7, thumb);
+        return null;
     }
     pub fn percent(p: *Pane, key: u64, text: m.Str, value: i32) !?u8 {
         const r = try p.field(text);

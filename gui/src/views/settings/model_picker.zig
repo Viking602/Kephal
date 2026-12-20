@@ -18,10 +18,11 @@ const w = ui.widgets;
 const Rect = w.Rect;
 const rect = w.rect;
 const Str = m.Str;
+const policy = @import("app").model_policy;
 
-pub const runtime_order = [_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" };
-pub const codex_oauth_shared_agents = [_]Str{ "dim", "pi", "opencode" };
-pub const custom_provider_agents = [_]Str{ "codex", "claude", "dim", "pi", "opencode" };
+pub const runtime_order = policy.runtime_order;
+pub const codex_oauth_shared_agents = policy.codex_oauth_shared_agents;
+pub const custom_provider_agents = m.protocol.custom_provider_agents;
 
 pub const PickerState = struct {
     active_key: u64 = 0,
@@ -170,9 +171,7 @@ pub const Catalog = struct {
     }
 };
 
-fn runtimeID(rt: m.protocol.RuntimeInfo) Str {
-    return m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name));
-}
+const runtimeID = policy.runtimeID;
 
 pub fn runtimeName(id: Str) Str {
     for ([_][2]Str{
@@ -188,33 +187,15 @@ pub fn runtimeName(id: Str) Str {
     return id;
 }
 
-fn isOpenCodeGoId(id: Str) bool {
-    return std.ascii.eqlIgnoreCase(id, "opencode-go") or
-        std.ascii.eqlIgnoreCase(id, "opencode_go") or
-        std.ascii.eqlIgnoreCase(id, "opencodego");
-}
+const isOpenCodeGoId = policy.isOpenCodeGoId;
 
-fn isOpenCodeGoProvider(p: m.protocol.ProviderConfig) bool {
-    return isOpenCodeGoId(p.id) or
-        std.ascii.eqlIgnoreCase(p.name, "OpenCode Go") or
-        std.ascii.findIgnoreCase(p.base_url, "opencode.ai/zen/go") != null;
-}
+const isOpenCodeGoProvider = policy.isOpenCodeGoProvider;
 
 fn isOpenCodeGoProviderId(s: *const m.SettingsState, provider_id: Str) bool {
-    if (provider_id.len == 0) return false;
-    if (isOpenCodeGoId(provider_id)) return true;
-    for (s.data.settings.model_providers orelse &.{}) |p| {
-        if (m.equal(p.id, provider_id)) return isOpenCodeGoProvider(p);
-    }
-    return false;
+    return policy.isOpenCodeGoProviderId(s.data.settings.model_providers orelse &.{}, provider_id);
 }
 
-fn opencodeInstalled(runtimes: []const m.protocol.RuntimeInfo) bool {
-    for (runtimes) |rt| {
-        if (m.equal(runtimeID(rt), "opencode") and rt.Available) return true;
-    }
-    return false;
-}
+const opencodeInstalled = policy.opencodeInstalled;
 
 fn providerDisplayName(s: *const m.SettingsState, provider_id: Str) Str {
     for (s.data.settings.model_providers orelse &.{}) |p| {
@@ -224,109 +205,30 @@ fn providerDisplayName(s: *const m.SettingsState, provider_id: Str) Str {
     return provider_id;
 }
 
-fn providerAgents(p: m.protocol.ProviderConfig) []const Str {
-    if (p.agents) |agents| if (agents.len > 0) return agents;
-    return &custom_provider_agents;
-}
+const providerAgents = m.protocol.providerAgents;
 
-fn providerAllowsRuntime(p: m.protocol.ProviderConfig, runtime: Str) bool {
-    if (runtime.len == 0 or m.equal(runtime, "agy")) return false;
-    for (providerAgents(p)) |ag| {
-        if (m.equal(m.protocol.canonicalRuntimeId(ag), runtime)) return true;
-    }
-    return false;
-}
+const providerAllowsRuntime = policy.providerAllowsRuntime;
 
-fn modelAllowsRuntime(model: m.protocol.CustomModelEntry, runtime: Str) bool {
-    if (model.agents) |agents| if (agents.len > 0) {
-        for (agents) |ag| {
-            if (m.equal(m.protocol.canonicalRuntimeId(ag), runtime)) return true;
-        }
-        return false;
-    };
-    return true;
-}
+const modelAllowsRuntime = policy.modelAllowsRuntime;
 
-fn officialAccount(runtime_id: Str, account: m.protocol.AccountInfo) bool {
-    if (!account.isUsable()) return false;
-    const method = std.mem.trim(u8, account.auth_method, " \r\n\t");
-    const endpoint = std.mem.trim(u8, account.endpoint, " \r\n\t");
-    if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return false;
-    for ([_]Str{
-        "custom_providers", "custom_provider",   "codex_bridge",
-        "auth_token",       "api_key",           "apikey",
-        "openai_api_key",   "anthropic_api_key", "gemini-api-key",
-        "gemini_api_key",   "bearer",            "token",
-        "none",             "unknown",
-    }) |blocked| {
-        if (std.ascii.eqlIgnoreCase(method, blocked)) return false;
-    }
-    return true;
-}
+const officialAccount = policy.officialAccount;
 
-fn providerConfigExpired(s: *const m.SettingsState, provider_id: Str) bool {
-    if (provider_id.len == 0) return false;
-    for (s.data.settings.model_providers orelse &.{}) |p| {
-        if (m.equal(p.id, provider_id)) return m.protocol.providerOAuthExpired(p, s.data.provider_oauth);
-    }
-    for (s.data.provider_oauth) |st| {
-        if (m.equal(st.provider_id, provider_id)) return st.isExpired();
-    }
-    return false;
-}
-
-fn runtimeModelUsable(s: *const m.SettingsState, rt_id: Str, rt: m.protocol.RuntimeInfo, mi: m.protocol.ModelInfo) bool {
-    if (mi.custom_provider_id.len > 0) return !providerConfigExpired(s, mi.custom_provider_id);
-    const acc = rt.Account orelse return true;
-    if (m.equal(rt_id, "opencode")) {
-        return rt.Available and !m.protocol.modelBelongsToExpiredOAuthProvider(rt_id, mi.id, acc);
-    }
-    if (!rt.Available or acc.isExpired() or !officialAccount(rt_id, acc)) return false;
-    if (m.equal(rt_id, "pi") and m.protocol.modelBelongsToExpiredOAuthProvider(rt_id, mi.id, acc)) return false;
-    return true;
+fn accounts(s: *const m.SettingsState) policy.Accounts {
+    return .{ .runtimes = s.data.runtimes, .providers = s.data.settings.model_providers orelse &.{}, .oauth = s.data.provider_oauth };
 }
 
 fn currentChoiceExpired(s: *const m.SettingsState, rt_id: Str, model_id: Str) bool {
+    const state = accounts(s);
     const parts = splitQualified(model_id);
-    if (m.equal(parts.prefix, "openai-codex")) {
-        if (m.equal(rt_id, "pi")) {
-            if (findRuntime(s.data.runtimes, "pi")) |pi_rt| if (pi_rt.Account) |acc| {
-                if (m.protocol.modelBelongsToExpiredOAuthProvider("pi", model_id, acc)) return true;
-                for (acc.oauth_providers orelse &.{}) |op| {
-                    if (m.equal(op.id, "openai-codex") and op.isUsable()) return false;
-                }
-            };
-        }
-        if (findRuntime(s.data.runtimes, "codex")) |codex_rt| {
-            if (codex_rt.Account) |acc| return acc.isExpired() or !officialAccount("codex", acc);
-        }
-        return false;
-    }
-    if (parts.prefix.len > 0 and !m.equal(parts.prefix, rt_id)) {
-        if (providerConfigExpired(s, parts.prefix)) return true;
-    }
-    if (findRuntime(s.data.runtimes, rt_id)) |rt| {
-        const acc = rt.Account orelse return false;
-        if (m.equal(rt_id, "opencode")) return m.protocol.modelBelongsToExpiredOAuthProvider(rt_id, model_id, acc);
-        if (m.equal(rt_id, "pi")) return acc.isExpired() or m.protocol.modelBelongsToExpiredOAuthProvider(rt_id, model_id, acc);
-        return acc.isExpired();
-    }
-    return false;
+    if (parts.prefix.len > 0 and !m.equal(parts.prefix, "openai-codex") and !m.equal(parts.prefix, rt_id) and state.providerExpired(parts.prefix)) return true;
+    return state.runtimeExpired(rt_id, model_id);
 }
 
-fn isSharedCodexTarget(runtime: Str) bool {
-    for (codex_oauth_shared_agents) |ag| {
-        if (m.equal(runtime, ag)) return true;
-    }
-    return false;
-}
+const isSharedCodexTarget = policy.isSharedCodexTarget;
 
-fn dedupeKey(a: std.mem.Allocator, provider: Str, model_id: Str) !Str {
-    if (provider.len == 0) return model_id;
-    return std.fmt.allocPrint(a, "{s}\x00{s}", .{ provider, model_id });
-}
+const dedupeKey = policy.dedupeKey;
 
-fn defaultCrossRuntimeForProvider(s: *const m.SettingsState, p: m.protocol.ProviderConfig, model: m.protocol.CustomModelEntry, preferred: Str, oc_installed: bool) Str {
+fn defaultCrossRuntimeForProvider(s: *const m.SettingsState, p: m.protocol.ProviderConfig, model: m.protocol.CustomModelEntry, preferred: Str, oc_installed: bool) ?Str {
     const agents = providerAgents(p);
     if (preferred.len > 0 and !m.equal(preferred, "agy")) {
         for (agents) |ag| {
@@ -352,7 +254,7 @@ fn defaultCrossRuntimeForProvider(s: *const m.SettingsState, p: m.protocol.Provi
         const rt = m.protocol.canonicalRuntimeId(ag);
         if (rt.len > 0 and !m.equal(rt, "agy") and modelAllowsRuntime(model, rt)) return rt;
     }
-    return "codex";
+    return null;
 }
 
 fn splitQualified(model_id: Str) struct { prefix: Str, rest: Str } {
@@ -364,12 +266,7 @@ fn splitQualified(model_id: Str) struct { prefix: Str, rest: Str } {
     return .{ .prefix = "", .rest = model_id };
 }
 
-fn findRuntime(runtimes: []const m.protocol.RuntimeInfo, id: Str) ?m.protocol.RuntimeInfo {
-    for (runtimes) |rt| {
-        if (m.equal(runtimeID(rt), id)) return rt;
-    }
-    return null;
-}
+const findRuntime = policy.findRuntime;
 
 /// Builds the full standard Model Picker catalog for Settings.
 /// - When `opts.scoped_runtime` is set (Agents -> Default model): shows that agent's native
@@ -410,7 +307,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
                 const models = rt.Models orelse &.{};
                 var def_m: ?m.protocol.ModelInfo = null;
                 for (models) |mi| {
-                    if (!runtimeModelUsable(s, rt_id, rt, mi)) continue;
+                    if (!accounts(s).usable(rt, mi)) continue;
                     if (mi.is_default and mi.custom_provider_id.len == 0) {
                         def_m = mi;
                         break;
@@ -436,7 +333,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
                 if (mi.id.len == 0) continue;
                 const custom = mi.custom_provider_id;
                 if (custom.len > 0 and m.equal(rt_id, "agy")) continue;
-                if (!runtimeModelUsable(s, rt_id, rt, mi)) continue;
+                if (!accounts(s).usable(rt, mi)) continue;
                 const g = if (custom.len == 0)
                     own_group
                 else if (oc_installed and m.equal(rt_id, "opencode") and isOpenCodeGoProviderId(s, custom))
@@ -571,7 +468,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
             if (mi.id.len == 0) continue;
             const custom = mi.custom_provider_id;
             if (custom.len > 0 and m.equal(rt_id, "agy")) continue;
-            if (!runtimeModelUsable(s, rt_id, rt, mi)) continue;
+            if (!accounts(s).usable(rt, mi)) continue;
             const g = if (custom.len == 0)
                 try cat.ensureGroup(rt_id, false, runtimeName(rt_id))
             else if (oc_installed and isOpenCodeGoProviderId(s, custom))
@@ -610,7 +507,7 @@ pub fn buildCatalog(s: *const m.SettingsState, a: std.mem.Allocator, opts: Optio
             if (seen.contains(q_key) or seen.contains(b_key)) continue;
             try seen.put(a, q_key, {});
             try seen.put(a, b_key, {});
-            const target_rt = defaultCrossRuntimeForProvider(s, p, cm, current.provider, oc_installed);
+            const target_rt = defaultCrossRuntimeForProvider(s, p, cm, current.provider, oc_installed) orelse continue;
             const g = grp_opt orelse blk: {
                 const grp = if (merge_into_opencode)
                     try cat.ensureGroup("opencode", false, runtimeName("opencode"))
@@ -1639,4 +1536,12 @@ test "settings model picker hides models from expired accounts and expired OAuth
     try t.expect(cross_cat.find(.{ .provider = "opencode-go", .model = "opencode-go/qwen4-max" }, "") == null);
     try t.expect(cross_cat.find(.{ .provider = "pi", .model = "anthropic/claude-opus-4-6" }, "") == null);
     try t.expect(cross_cat.find(.{ .provider = "pi", .model = "xai/grok-4" }, "") != null);
+}
+
+test "cross-runtime picker does not assign a default runtime to a provider without agents" {
+    const t = std.testing;
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    const provider: m.protocol.ProviderConfig = .{ .id = "jev", .api = "jev" };
+    try t.expect(defaultCrossRuntimeForProvider(&state, provider, .{ .id = "judge" }, "codex", true) == null);
 }

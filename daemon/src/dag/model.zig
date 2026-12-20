@@ -94,11 +94,18 @@ pub const Plugin = struct {
 /// gui/src/views/studio/dag_canvas.zig fn kind).
 pub const Exec = enum { agent, shell, judge, human };
 
+pub fn isJevRunner(raw: []const u8) bool {
+    const r = std.mem.trim(u8, raw, " \t\r\n");
+    const eq = std.ascii.eqlIgnoreCase;
+    return eq(r, "jev") or eq(r, "systemone") or eq(r, "jev-systemone") or
+        eq(r, "mude-1.0") or eq(r, "openjev-9b") or eq(r, "openjev");
+}
+
 pub fn execOf(n: Node) Exec {
     const eq = std.ascii.eqlIgnoreCase;
     if (eq(n.kind, "human_gate") or eq(n.kind, "gate") or eq(n.kind, "human") or eq(n.runner, "human")) return .human;
     if (eq(n.kind, "shell") or eq(n.kind, "exec") or eq(n.runner, "shell") or eq(n.runner, "exec")) return .shell;
-    if (eq(n.kind, "judge") or eq(n.kind, "evaluator")) return .judge;
+    if (eq(n.kind, "judge") or eq(n.kind, "evaluator") or eq(n.kind, "jev") or isJevRunner(n.runner)) return .judge;
     return .agent;
 }
 
@@ -128,6 +135,9 @@ test "execOf follows the GUI kind rule" {
     try std.testing.expectEqual(Exec.human, execOf(.{ .kind = "agent", .runner = "human" }));
     try std.testing.expectEqual(Exec.shell, execOf(.{ .kind = "shell", .runner = "shell" }));
     try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "judge", .runner = "claude" }));
+    try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "jev", .runner = "jev" }));
+    try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "agent", .runner = "mude-1.0" }));
+    try std.testing.expect(isJevRunner("jev") and isJevRunner("openjev-9b") and !isJevRunner("claude"));
     try std.testing.expectEqual(Exec.agent, execOf(.{ .kind = "agent", .runner = "codex" }));
 }
 

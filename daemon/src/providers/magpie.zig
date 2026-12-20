@@ -105,9 +105,7 @@ fn requestHeaders(ar: Allocator, token: []const u8, extra: ?std.json.ArrayHashMa
     return h.toOwnedSlice(ar);
 }
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// Probes a gateway read-only: /api/hello, /v1/models, then the cached quota list.
 /// ar is an arena: the status lives in it.
