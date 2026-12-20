@@ -28,6 +28,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Also validate changes confined to scripts and published CSV files.
+      - name: Check HTTP benchmark results
+        run: python3 scripts/test_http_results.py
+
       - name: Compute affected monorepo areas
         id: filter
         shell: bash
@@ -110,10 +114,6 @@ jobs:
         working-directory: shared
         shell: bash
         run: zig build test test-h3 --test-timeout 120s --summary all
-
-      - name: Check HTTP benchmark results
-        if: runner.os == 'Linux'
-        run: python3 scripts/test_http_results.py
 
       - name: Test installer
         working-directory: installer

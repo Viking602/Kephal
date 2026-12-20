@@ -90,6 +90,7 @@ pub const PipeConn = struct {
     handle: Handle,
     read_ev: Handle,
     write_ev: Handle,
+    stopped: std.atomic.Value(bool) = .init(false),
 
     pub fn init(handle: Handle) !PipeConn {
         const rev = CreateEventW(null, 1, 0, null) orelse return error.EventCreationFailed;
@@ -99,7 +100,7 @@ pub const PipeConn = struct {
     }
 
     pub fn readSome(self: *PipeConn, buf: []u8) !usize {
-        if (buf.len == 0) return 0;
+        if (buf.len == 0 or self.stopped.load(.acquire)) return 0;
         _ = ResetEvent(self.read_ev);
         var ov: Overlapped = .{ .event = self.read_ev };
         var done: u32 = 0;
@@ -108,6 +109,9 @@ pub const PipeConn = struct {
             const err = GetLastError();
             if (err == 109 or err == 233 or err == 995) return 0; // BROKEN_PIPE / NOT_CONNECTED / ABORTED
             if (err != 997) return error.IoReadFailed;
+            // Cancellation may have raced the gap between the check and ReadFile.
+            // Always wait for completion before releasing the stack OVERLAPPED.
+            if (self.stopped.load(.acquire)) _ = CancelIoEx(self.handle, &ov);
             if (WaitForSingleObject(self.read_ev, 0xFFFF_FFFF) != 0) return error.IoReadFailed;
             if (GetOverlappedResult(self.handle, &ov, &done, 0) == 0) {
                 const oerr = GetLastError();
@@ -121,15 +125,7 @@ pub const PipeConn = struct {
     pub fn readExact(self: *PipeConn, buf: []u8) !void {
         var pos: usize = 0;
         while (pos < buf.len) {
-            _ = ResetEvent(self.read_ev);
-            var ov: Overlapped = .{ .event = self.read_ev };
-            var done: u32 = 0;
-            const chunk: u32 = @intCast(@min(buf.len - pos, 1 << 20));
-            if (ReadFile(self.handle, buf[pos..].ptr, chunk, &done, &ov) == 0) {
-                if (GetLastError() != 997) return error.IoReadFailed;
-                if (WaitForSingleObject(self.read_ev, 0xFFFF_FFFF) != 0) return error.IoReadFailed;
-                if (GetOverlappedResult(self.handle, &ov, &done, 0) == 0) return error.IoReadFailed;
-            }
+            const done = try self.readSome(buf[pos..]);
             if (done == 0) return error.EndOfStream;
             pos += done;
         }
@@ -138,12 +134,14 @@ pub const PipeConn = struct {
     pub fn writeAll(self: *PipeConn, buf: []const u8) !void {
         var pos: usize = 0;
         while (pos < buf.len) {
+            if (self.stopped.load(.acquire)) return error.BrokenPipe;
             _ = ResetEvent(self.write_ev);
             var ov: Overlapped = .{ .event = self.write_ev };
             var done: u32 = 0;
             const chunk: u32 = @intCast(@min(buf.len - pos, 1 << 20));
             if (WriteFile(self.handle, buf[pos..].ptr, chunk, &done, &ov) == 0) {
                 if (GetLastError() != 997) return error.IoWriteFailed;
+                if (self.stopped.load(.acquire)) _ = CancelIoEx(self.handle, &ov);
                 if (WaitForSingleObject(self.write_ev, 0xFFFF_FFFF) != 0) return error.IoWriteFailed;
                 if (GetOverlappedResult(self.handle, &ov, &done, 0) == 0) return error.IoWriteFailed;
             }
@@ -153,6 +151,7 @@ pub const PipeConn = struct {
     }
 
     pub fn cancelIo(self: *PipeConn) void {
+        self.stopped.store(true, .release);
         _ = CancelIoEx(self.handle, null);
     }
 

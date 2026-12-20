@@ -168,8 +168,6 @@ async def run(folder, exe, args):
         peer = args.quic_peer if protocol == "quic" else "websockets" if protocol in ("ws", "wss") else "caddy"
         # One physical connection, without HTTP/1.1 pipelining.
         cases = [(n, size) for size in args.payload for n in args.width if protocol != "http1" or n == 1]
-        if not cases:
-            continue
         # Give each raw QUIC pair a fresh UDP socket. Late resets from
         # clients of the previous run must not disturb a new handshake.
         groups = [[case] for case in cases] if protocol == "quic" else [cases]
@@ -258,7 +256,7 @@ def main():
         cli.error("For POST choose HTTP protocols, e.g. --protocols http1 http2 http3")
     if not 0 <= args.timeout_ms <= 2**31 - 1 or (args.timeout_ms and any(p in ("ws", "wss", "quic") for p in args.protocols)):
         cli.error("Use --timeout-ms only for HTTP, between 0 and 2147483647")
-    if args.protocols == ["http1"] and 1 not in args.width:
+    if "http1" in args.protocols and 1 not in args.width:
         cli.error("HTTP/1.1 uses width 1 on a single connection")
     if "quic" in args.protocols and os.name == "nt" and not args.openssl_dir:
         cli.error("For direct QUIC on Windows specify --openssl-dir containing the x64 DLLs")

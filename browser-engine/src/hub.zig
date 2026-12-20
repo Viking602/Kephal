@@ -140,6 +140,17 @@ const ClientConn = struct {
     }
 };
 
+test "Hub.add preserves the caller's reference on map allocation failure" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var hub = Hub.init(failing.allocator(), std.testing.io);
+    defer hub.deinit();
+    var ch: ConnHandle = .{ .a = std.testing.allocator, .conn = undefined };
+    try std.testing.expectError(error.OutOfMemory, hub.add(1, &ch));
+    try std.testing.expectEqual(@as(u32, 1), ch.refs.load(.acquire));
+    try std.testing.expect(!ch.shut_down.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), hub.clients.count());
+}
+
 pub const Hub = struct {
     a: Allocator,
     io: std.Io,
@@ -167,21 +178,17 @@ pub const Hub = struct {
     /// Takes ownership of one reference on `ch` on success.
     pub fn add(self: *Hub, id: u64, ch: *ConnHandle) !void {
         const c = try self.a.create(ClientConn);
+        errdefer self.a.destroy(c);
         c.* = .{ .a = self.a, .io = self.io, .hub = self, .id = id, .ch = ch };
-        const th = std.Thread.spawn(.{}, ClientConn.writeLoop, .{c}) catch |err| {
-            self.a.destroy(c);
-            return err;
+        const prev = blk: {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            // Once the writer owns a reference, publishing the client must be infallible.
+            try self.clients.ensureUnusedCapacity(self.a, 1);
+            const th = try std.Thread.spawn(.{}, ClientConn.writeLoop, .{c});
+            th.detach();
+            break :blk self.clients.fetchPutAssumeCapacity(id, c);
         };
-        th.detach();
-
-        self.mu.lockUncancelable(self.io);
-        const prev = self.clients.fetchPut(self.a, id, c) catch |err| {
-            self.mu.unlock(self.io);
-            c.close();
-            c.release();
-            return err;
-        };
-        self.mu.unlock(self.io);
         if (prev) |kv| {
             kv.value.close();
             kv.value.release();
