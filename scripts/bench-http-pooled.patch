@@ -1,0 +1,203 @@
+diff --git a/daemon/src/net/http.zig b/daemon/src/net/http.zig
+index ea89f21..f679d7d 100644
+--- a/daemon/src/net/http.zig
++++ b/daemon/src/net/http.zig
+@@ -118,6 +118,7 @@ const curl = if (!is_windows) struct {
+     pub const CURLOPT_XFERINFOFUNCTION: c_int = 20219;
+
+     pub extern "c" fn curl_easy_init() ?*CURL;
++    pub extern "c" fn curl_easy_reset(handle: *CURL) void;
+     pub extern "c" fn curl_easy_cleanup(handle: *CURL) void;
+     pub extern "c" fn curl_easy_setopt(handle: *CURL, option: c_int, ...) c_int;
+     pub extern "c" fn curl_easy_perform(handle: *CURL) c_int;
+@@ -189,10 +190,52 @@ pub fn fetchStream(a: Allocator, opts: RequestOptions, sink: StreamSink) !u16 {
+     return r.status;
+ }
+
++const CurlHandlePool = if (!is_windows) struct {
++    const max_idle = 8;
++    var mu: std.Io.Mutex = .init;
++    var idle: [max_idle]*curl.CURL = undefined;
++    var count: usize = 0;
++
++    fn acquire() ?*curl.CURL {
++        const io = std.Io.Threaded.global_single_threaded.io();
++        mu.lockUncancelable(io);
++        if (count > 0) {
++            count -= 1;
++            const h = idle[count];
++            mu.unlock(io);
++            curl.curl_easy_reset(h);
++            return h;
++        }
++        mu.unlock(io);
++        return curl.curl_easy_init();
++    }
++
++    fn release(h: *curl.CURL, reusable: bool) void {
++        if (!reusable) {
++            curl.curl_easy_cleanup(h);
++            return;
++        }
++        // Reset before parking so no request pointers outlive the call while
++        // preserving libcurl's internal TCP/HTTP2 connection and TLS session cache.
++        curl.curl_easy_reset(h);
++        const io = std.Io.Threaded.global_single_threaded.io();
++        mu.lockUncancelable(io);
++        if (count < max_idle) {
++            idle[count] = h;
++            count += 1;
++            mu.unlock(io);
++            return;
++        }
++        mu.unlock(io);
++        curl.curl_easy_cleanup(h);
++    }
++} else struct {};
++
+ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
+     if (is_windows) return error.UnsupportedPlatform;
+-    const h = curl.curl_easy_init() orelse return error.HttpInitFailed;
+-    defer curl.curl_easy_cleanup(h);
++    const h = CurlHandlePool.acquire() orelse return error.HttpInitFailed;
++    var reusable = false;
++    defer CurlHandlePool.release(h, reusable);
+
+     const url_z = try a.dupeSentinel(u8, opts.url, 0);
+     defer a.free(url_z);
+@@ -285,6 +328,7 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
+     var code: c_long = 0;
+     _ = curl.curl_easy_getinfo(h, curl.CURLINFO_RESPONSE_CODE, &code);
+     if (choice == .via and code == 407) return error.ProxyAuthFailed;
++    reusable = true;
+     return .{
+         .status = @intCast(@max(0, @min(code, 999))),
+         .body = try body_col.list.toOwnedSlice(a),
+@@ -314,6 +358,10 @@ const winhttp = if (is_windows) struct {
+     pub extern "winhttp" fn WinHttpWebSocketClose(HINTERNET, u16, ?*const anyopaque, u32) callconv(.winapi) u32;
+
+     pub const OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114;
++    pub const OPTION_ENABLE_HTTP_PROTOCOL: u32 = 133;
++    pub const PROTOCOL_FLAG_HTTP2: u32 = 0x1;
++    pub const OPTION_DISABLE_FEATURE: u32 = 63;
++    pub const DISABLE_REDIRECTS: u32 = 0x00000002;
+     pub const WS_BINARY_MESSAGE: u32 = 0;
+     pub const WS_BINARY_FRAGMENT: u32 = 1;
+     pub const WS_UTF8_MESSAGE: u32 = 2;
+@@ -362,6 +410,80 @@ fn winHttpAccess(a: Allocator, choice: ProxyChoice, is_https: bool) error{Unsupp
+     };
+ }
+
++/// Persistent WinHTTP session pool keyed by `(access_type, proxy_utf8)`.
++/// WinHTTP stores its TCP keep-alive, HTTP/2 multiplexing, and TLS 1.3 session
++/// ticket caches on the `WinHttpOpen` session handle; reusing one thread-safe
++/// session per proxy configuration eliminates ~450-900 ms cold TLS handshakes on
++/// repeated HTTPS requests (e.g. Jev `/v1/systemone`, quotas, model fetches).
++const WinHttpSessionPool = if (is_windows) struct {
++    const max_slots = 4;
++    const Slot = struct {
++        used: bool = false,
++        access_type: u32 = 0,
++        proxy_buf: [256]u8 = @splat(0),
++        proxy_len: usize = 0,
++        handle: winhttp.HINTERNET = undefined,
++    };
++    const Acquired = struct {
++        handle: winhttp.HINTERNET,
++        pooled: bool,
++    };
++
++    var mu: std.Io.Mutex = .init;
++    var slots: [max_slots]Slot = @splat(.{});
++
++    fn openSession(ua: [*:0]const u16, access_type: u32, proxy_ptr: ?[*:0]const u16) ?winhttp.HINTERNET {
++        const sess = winhttp.WinHttpOpen(ua, access_type, proxy_ptr, null, 0) orelse return null;
++        var http2: u32 = winhttp.PROTOCOL_FLAG_HTTP2;
++        _ = winhttp.WinHttpSetOption(sess, winhttp.OPTION_ENABLE_HTTP_PROTOCOL, &http2, @sizeOf(u32));
++        _ = winhttp.WinHttpSetTimeouts(sess, 30_000, 30_000, 30_000, 30_000);
++        return sess;
++    }
++
++    fn acquire(ua: [*:0]const u16, access_type: u32, proxy_utf8: []const u8, proxy_ptr: ?[*:0]const u16) ?Acquired {
++        const cacheable = proxy_utf8.len <= 256;
++        const io = std.Io.Threaded.global_single_threaded.io();
++        if (cacheable) {
++            mu.lockUncancelable(io);
++            for (&slots) |*s| {
++                if (s.used and s.access_type == access_type and s.proxy_len == proxy_utf8.len and
++                    std.mem.eql(u8, s.proxy_buf[0..s.proxy_len], proxy_utf8))
++                {
++                    const h = s.handle;
++                    mu.unlock(io);
++                    return .{ .handle = h, .pooled = true };
++                }
++            }
++            mu.unlock(io);
++        }
++        const fresh = openSession(ua, access_type, proxy_ptr) orelse return null;
++        if (!cacheable) return .{ .handle = fresh, .pooled = false };
++
++        mu.lockUncancelable(io);
++        defer mu.unlock(io);
++        for (&slots) |*s| {
++            if (s.used and s.access_type == access_type and s.proxy_len == proxy_utf8.len and
++                std.mem.eql(u8, s.proxy_buf[0..s.proxy_len], proxy_utf8))
++            {
++                // Another thread filled the same slot concurrently.
++                _ = winhttp.WinHttpCloseHandle(fresh);
++                return .{ .handle = s.handle, .pooled = true };
++            }
++        }
++        for (&slots) |*s| {
++            if (!s.used) {
++                s.used = true;
++                s.access_type = access_type;
++                @memcpy(s.proxy_buf[0..proxy_utf8.len], proxy_utf8);
++                s.proxy_len = proxy_utf8.len;
++                s.handle = fresh;
++                return .{ .handle = fresh, .pooled = true };
++            }
++        }
++        return .{ .handle = fresh, .pooled = false };
++    }
++} else struct {};
++
+ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
+     if (!is_windows) return error.UnsupportedPlatform;
+     const uri = try std.Uri.parse(opts.url);
+@@ -389,11 +511,16 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
+     defer if (access.name) |p| a.free(p);
+     const access_type = access.access_type;
+     const proxy_ptr: ?[*:0]const u16 = if (access.name) |p| p.ptr else null;
+-    const sess = winhttp.WinHttpOpen(ua.ptr, access_type, proxy_ptr, null, 0) orelse return error.HttpInitFailed;
+-    defer _ = winhttp.WinHttpCloseHandle(sess);
+-    const t: i32 = @intCast(opts.timeout_ms);
+-    const recv_t: i32 = if (opts.idle_timeout_ms > 0) @intCast(@min(opts.idle_timeout_ms, opts.timeout_ms)) else t;
+-    _ = winhttp.WinHttpSetTimeouts(sess, t, t, t, recv_t);
++    const proxy_key_owned: ?[]u8 = if (access.name) |p|
++        (std.unicode.utf16LeToUtf8Alloc(a, p) catch null)
++    else
++        null;
++    defer if (proxy_key_owned) |pk| a.free(pk);
++    const acquired = WinHttpSessionPool.acquire(ua.ptr, access_type, proxy_key_owned orelse "", proxy_ptr) orelse return error.HttpInitFailed;
++    const sess = acquired.handle;
++    defer if (!acquired.pooled) {
++        _ = winhttp.WinHttpCloseHandle(sess);
++    };
+
+     const host_w = try std.unicode.utf8ToUtf16LeAllocZ(a, host_str);
+     defer a.free(host_w);
+@@ -406,6 +533,13 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
+     defer a.free(path_w);
+     const req = winhttp.WinHttpOpenRequest(conn, meth_w.ptr, path_w.ptr, null, null, null, if (is_https) 0x00800000 else 0) orelse return error.HttpRequestFailed;
+     defer _ = winhttp.WinHttpCloseHandle(req);
++    const t: i32 = @intCast(opts.timeout_ms);
++    const recv_t: i32 = if (opts.idle_timeout_ms > 0) @intCast(@min(opts.idle_timeout_ms, opts.timeout_ms)) else t;
++    _ = winhttp.WinHttpSetTimeouts(req, t, t, t, recv_t);
++    if (!opts.follow_redirects) {
++        var dis: u32 = winhttp.DISABLE_REDIRECTS;
++        _ = winhttp.WinHttpSetOption(req, winhttp.OPTION_DISABLE_FEATURE, &dis, @sizeOf(u32));
++    }
+
+     for (opts.headers) |hdr| {
+         const line = try std.fmt.allocPrint(a, "{s}: {s}\r\n", .{ hdr.name, hdr.value });
