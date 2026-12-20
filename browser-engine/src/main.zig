@@ -123,4 +123,5 @@ test {
     _ = shm;
     _ = cef_types;
     _ = server;
+    _ = hub;
 }
