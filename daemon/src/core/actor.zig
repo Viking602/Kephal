@@ -1713,17 +1713,20 @@ pub const Daemon = struct {
 
     const jsonGetStr = @import("shared").fields.string;
 
-    fn normalizePermissionMode(mode: []const u8) ?[]const u8 {
-        const s = std.mem.trim(u8, mode, " \t\r\n");
-        if (s.len == 0) return "";
-        if (std.ascii.eqlIgnoreCase(s, "full-access") or std.ascii.eqlIgnoreCase(s, "bypass") or
-            std.ascii.eqlIgnoreCase(s, "bypasspermissions") or std.ascii.eqlIgnoreCase(s, "yolo")) return "full-access";
-        if (std.ascii.eqlIgnoreCase(s, "auto") or std.ascii.eqlIgnoreCase(s, "auto-review")) return "auto";
-        if (std.ascii.eqlIgnoreCase(s, "auto-accept-edits") or std.ascii.eqlIgnoreCase(s, "acceptedits") or
-            std.ascii.eqlIgnoreCase(s, "accept-edits") or std.ascii.eqlIgnoreCase(s, "auto_edit")) return "auto-accept-edits";
-        if (std.ascii.eqlIgnoreCase(s, "approval-required") or std.ascii.eqlIgnoreCase(s, "default") or
-            std.ascii.eqlIgnoreCase(s, "ask") or std.ascii.eqlIgnoreCase(s, "supervised") or std.ascii.eqlIgnoreCase(s, "plan")) return "approval-required";
-        return null;
+    /// A grant to one runtime is not a grant to another. A switch without
+    /// an explicit choice always starts supervised, even on a resumed session.
+    fn permissionChange(runtime: []const u8, switching: bool, requested: ?[]const u8) !?[]const u8 {
+        if (!switching and requested == null) return null;
+        const mode = rt_preview.parseMode(requested orelse "") orelse return error.InvalidPermissionMode;
+        const supervised = "approval-required";
+        if (mode.len == 0) return supervised;
+        if (!switching) return mode;
+        // Codex and Pi treat auto as full access and have no edit-only
+        // approval branch. Dim's workspace-write preset is not edit-only.
+        const binary = std.mem.eql(u8, runtime, "codex") or std.mem.eql(u8, runtime, "pi");
+        if (binary and std.mem.eql(u8, mode, "auto")) return supervised;
+        if ((binary or std.mem.eql(u8, runtime, "dim")) and std.mem.eql(u8, mode, "auto-accept-edits")) return supervised;
+        return mode;
     }
 
     const normalizeEffortLevel = config_store.runtimes.normalizeEffortLevel;
@@ -3277,7 +3280,7 @@ pub const Daemon = struct {
             // Go rejects non-empty ProviderID on thread.create (must resume existing session instead)
             if (raw_prov.len > 0) return error.InvalidParams;
 
-            const norm_perm_in = normalizePermissionMode(raw_perm) orelse return error.InvalidParams;
+            const norm_perm_in = rt_preview.parseMode(raw_perm) orelse return error.InvalidParams;
             const norm_eff_in = normalizeEffortLevel(raw_effort) orelse return error.InvalidParams;
             const norm_tier_in = normalizeServiceTier(raw_tier) orelse return error.InvalidParams;
             const norm_ws_in = normalizeWorkspaceMode(raw_ws) orelse return error.InvalidParams;
@@ -3299,7 +3302,7 @@ pub const Daemon = struct {
             const final_title = if (raw_title.len > 0) raw_title else if (proj_name.len > 0) proj_name else "New thread";
             const final_model = if (raw_model.len > 0) raw_model else cfg.model;
             const final_perm: []const u8 = if (norm_perm_in.len > 0) norm_perm_in else blk: {
-                const cfg_m = normalizePermissionMode(cfg.mode) orelse "";
+                const cfg_m = rt_preview.parseMode(cfg.mode) orelse "";
                 break :blk if (cfg_m.len > 0) cfg_m else "full-access";
             };
             const requested_effort = if (norm_eff_in.len > 0) norm_eff_in else effort_levels.inherited(cfg.model, final_model, cfg.effort);
@@ -3467,32 +3470,35 @@ pub const Daemon = struct {
             const arena = parsed.arena.allocator();
             const prev_model = jsonGetStr(parsed.value.object, "Model");
             const prev_effort = jsonGetStr(parsed.value.object, "Effort");
-            if (p.value.Runtime) |next_rt| {
-                const prev_rt = jsonGetStr(parsed.value.object, "Runtime");
-                if (next_rt.len > 0 and !std.mem.eql(u8, prev_rt, next_rt)) {
-                    const prev_pid = jsonGetStr(parsed.value.object, "ProviderID");
-                    var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
-                    if (prev_pid.len > 0 and prev_rt.len > 0) {
-                        const prev_rt_dup = try arena.dupe(u8, prev_rt);
-                        try rs.put(arena, prev_rt_dup, .{ .string = try arena.dupe(u8, prev_pid) });
-                        try parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs });
-                        // Seed departure watermark if not yet recorded (handles pre-existing sessions).
-                        var seqs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessionSeqs")) |v| (if (v == .object) v.object else .empty) else .empty;
-                        if (seqs.get(prev_rt) == null) {
-                            const max_seq = self.store.nextTimelineSeq(p.value.ThreadID) - 1;
-                            if (max_seq > 0) {
-                                try seqs.put(arena, prev_rt_dup, .{ .integer = max_seq });
-                                try parsed.value.object.put(arena, "RuntimeSessionSeqs", .{ .object = seqs });
-                            }
+            const prev_rt = jsonGetStr(parsed.value.object, "Runtime");
+            const requested_rt = std.mem.trim(u8, p.value.Runtime orelse "", " \t\r\n");
+            const next_rt = if (requested_rt.len == 0) prev_rt else requested_rt;
+            const switching = !std.mem.eql(u8, prev_rt, next_rt);
+            if (switching and discover.findSpec(next_rt) == null) return error.InvalidRuntimeId;
+            const permission = try permissionChange(next_rt, switching, p.value.PermissionMode);
+            if (switching) {
+                const prev_pid = jsonGetStr(parsed.value.object, "ProviderID");
+                var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
+                if (prev_pid.len > 0 and prev_rt.len > 0) {
+                    const prev_rt_dup = try arena.dupe(u8, prev_rt);
+                    try rs.put(arena, prev_rt_dup, .{ .string = try arena.dupe(u8, prev_pid) });
+                    try parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs });
+                    // Seed departure watermark if not yet recorded (handles pre-existing sessions).
+                    var seqs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessionSeqs")) |v| (if (v == .object) v.object else .empty) else .empty;
+                    if (seqs.get(prev_rt) == null) {
+                        const max_seq = self.store.nextTimelineSeq(p.value.ThreadID) - 1;
+                        if (max_seq > 0) {
+                            try seqs.put(arena, prev_rt_dup, .{ .integer = max_seq });
+                            try parsed.value.object.put(arena, "RuntimeSessionSeqs", .{ .object = seqs });
                         }
                     }
-                    if (prev_rt.len > 0) {
-                        try parsed.value.object.put(arena, "PendingHandoffFrom", .{ .string = try arena.dupe(u8, prev_rt) });
-                    }
-                    const restored = jsonGetStr(rs, next_rt);
-                    try parsed.value.object.put(arena, "ProviderID", .{ .string = try arena.dupe(u8, restored) });
-                    try parsed.value.object.put(arena, "Runtime", .{ .string = try arena.dupe(u8, next_rt) });
                 }
+                if (prev_rt.len > 0) {
+                    try parsed.value.object.put(arena, "PendingHandoffFrom", .{ .string = try arena.dupe(u8, prev_rt) });
+                }
+                const restored = jsonGetStr(rs, next_rt);
+                try parsed.value.object.put(arena, "ProviderID", .{ .string = try arena.dupe(u8, restored) });
+                try parsed.value.object.put(arena, "Runtime", .{ .string = try arena.dupe(u8, next_rt) });
             }
             if (p.value.Model) |v| try parsed.value.object.put(arena, "Model", .{ .string = try arena.dupe(u8, v) });
             const model = jsonGetStr(parsed.value.object, "Model");
@@ -3508,7 +3514,7 @@ pub const Daemon = struct {
                     try parsed.value.object.put(arena, "ModelEfforts", .{ .object = saved });
                 }
             }
-            if (p.value.PermissionMode) |v| try parsed.value.object.put(arena, "PermissionMode", .{ .string = try arena.dupe(u8, v) });
+            if (permission) |v| try parsed.value.object.put(arena, "PermissionMode", .{ .string = v });
             if (p.value.ServiceTier) |v| try parsed.value.object.put(arena, "ServiceTier", .{ .string = try arena.dupe(u8, v) });
             const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
             try self.store.updateThreadJson(p.value.ThreadID, updated);
@@ -6104,6 +6110,61 @@ test "run.reorder atomically updates arbitrary queued priority order and preserv
     try std.testing.expectEqualStrings("r-q1", fifo.items[1]);
     try std.testing.expectEqualStrings("r-q2", fifo.items[2]);
     try std.testing.expectEqualStrings("r-q4", fifo.items[3]);
+}
+
+test "thread.config and thread.mode scope permission mode to the target runtime" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0", "release:1:1", "/tmp/kephal");
+    defer d.deinit();
+    try d.store.upsertProject("p1", "/tmp/permission-switch", "{\"ID\":\"p1\",\"Path\":\"/tmp/permission-switch\"}");
+    const original =
+        \\{"ID":"t1","ProjectID":"p1","Runtime":"codex","Model":"m","PermissionMode":"full-access","ProviderID":"session-1"}
+    ;
+    try d.store.upsertThread("t1", "p1", "/tmp/permission-switch", 1, "hot", "", original, original);
+
+    // Do not change the provider binding or grant on rejected requests.
+    try std.testing.expectError(error.InvalidPermissionMode, d.dispatchRpc("thread.mode", "", "{\"ThreadID\":\"t1\",\"Runtime\":\"claude\",\"PermissionMode\":\"unsafe-typo\"}", false));
+    try std.testing.expectError(error.InvalidRuntimeId, d.dispatchRpc("thread.config", "", "{\"ThreadID\":\"t1\",\"Runtime\":\"unknown\"}", false));
+    const saved = (try d.store.getThreadJsonAlloc("t1")).?;
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(original, saved);
+
+    const Case = struct {
+        runtime: []const u8,
+        mode: ?[]const u8 = null,
+        want: []const u8 = "approval-required",
+    };
+    for ([_]Case{
+        .{ .runtime = "codex", .want = "full-access" }, // model-only
+        .{ .runtime = "claude" },
+        .{ .runtime = "claude", .mode = "acceptEdits", .want = "auto-accept-edits" },
+        .{ .runtime = "codex" }, // restores the session, not the old grant
+        .{ .runtime = "claude", .mode = " AUTO-REVIEW ", .want = "auto" },
+        .{ .runtime = "codex", .mode = "auto" },
+        .{ .runtime = "agy", .mode = "auto_edit", .want = "auto-accept-edits" },
+        .{ .runtime = "pi", .mode = "auto-accept-edits" },
+        .{ .runtime = "opencode", .mode = "auto", .want = "auto" },
+        .{ .runtime = "dim", .mode = "accept-edits" },
+        .{ .runtime = "claude", .mode = "bypassPermissions", .want = "full-access" },
+        .{ .runtime = "codex", .mode = "plan" },
+        .{ .runtime = "opencode", .mode = "yolo", .want = "full-access" },
+        .{ .runtime = "pi", .mode = "" },
+    }, 0..) |case, i| {
+        const params = try std.json.Stringify.valueAlloc(a, .{
+            .ThreadID = "t1",
+            .Runtime = case.runtime,
+            .Model = "new-model",
+            .PermissionMode = case.mode,
+        }, .{ .emit_null_optional_fields = false });
+        defer a.free(params);
+        const res = try d.dispatchRpc(if (i % 2 == 0) "thread.config" else "thread.mode", "", params, false);
+        defer res.deinit(a);
+        const t = try shared.protocol.parse(shared.protocol.Thread, a, res.body);
+        defer t.deinit();
+        try std.testing.expectEqualStrings(case.runtime, t.value.Runtime);
+        try std.testing.expectEqualStrings(case.want, t.value.PermissionMode);
+        if (std.mem.eql(u8, case.runtime, "codex")) try std.testing.expectEqualStrings("session-1", t.value.ProviderID);
+    }
 }
 
 test "switching session agent only applies to future turns and preserves historical run/entry runtimes" {
