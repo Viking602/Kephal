@@ -265,21 +265,36 @@ fn isBackgroundMethod(method: []const u8) bool {
     const bg = [_][]const u8{
         "probe",
         "providers.quotas",
+        "providers.fetch_models",
+        "providers.test_connection",
+        "providers.detect_magpie",
+        "codex.quota.reset",
         "computer.status",
         "computer.list_tools",
         "computer.check_update",
         "extensions.market",
         "extensions.pi_market.search",
+        "extensions.pi_market.check_compat",
+        "extensions.plugin.install_pi",
+        "extensions.plugin.update_pi",
+        "extensions.probe_mcp",
+        "extensions.test_hook",
+        "board.generate",
+        "board.sync_github",
+        "project.clone",
         "sandbox.test",
+        "storage.maintain",
         "bot.models.test",
         "thread.generate_title",
+        "updater.check",
+        "updater.download",
     };
     for (bg) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
 }
 
-fn isWorkspaceReadMethod(method: []const u8) bool {
-    const reads = [_][]const u8{
+fn isWorkspaceMethod(method: []const u8) bool {
+    const methods = [_][]const u8{
         "changes",
         "diff",
         "file",
@@ -287,6 +302,8 @@ fn isWorkspaceReadMethod(method: []const u8) bool {
         "git.log",
         "git.commit.detail",
         "git.commit.diff",
+        "git.sync",
+        "git.action",
         "runtime.commands",
         "browser.status",
         "browser.bookmarks",
@@ -294,7 +311,7 @@ fn isWorkspaceReadMethod(method: []const u8) bool {
         "browser.downloads",
         "browser.site_data",
     };
-    for (reads) |name| if (std.mem.eql(u8, method, name)) return true;
+    for (methods) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
 }
 
@@ -304,14 +321,22 @@ fn isCoalescableWorkspaceRead(method: []const u8) bool {
         std.mem.eql(u8, method, "git.log");
 }
 
-fn isGitHubRead(method: []const u8) bool {
-    for ([_][]const u8{ "github.pr.list", "github.issue.list", "github.pr.detail", "github.issue.detail", "github.prs", "github.issues", "github.pr.get", "github.issue.get" }) |name| {
-        if (std.mem.eql(u8, method, name)) return true;
-    }
-    return false;
+fn isGitHubMethod(method: []const u8) bool {
+    return std.mem.startsWith(u8, method, "github.");
 }
 
 const Lane = enum { fg, snapshot, query, workspace, bg, github, input };
+
+fn classifyLane(method: []const u8, params_json: []const u8, streaming: bool) Lane {
+    if (streaming) return .fg;
+    if (std.mem.eql(u8, method, "snapshot")) return .snapshot;
+    if (isTerminalInputMethod(method)) return .input;
+    if (isFastQuery(method, params_json)) return .query;
+    if (isWorkspaceMethod(method)) return .workspace;
+    if (isGitHubMethod(method)) return .github;
+    if (isBackgroundMethod(method)) return .bg;
+    return .fg;
+}
 
 const PollRetry = struct {
     next_ms: ?i64 = null,
@@ -341,6 +366,40 @@ test "offline polls give restart a grace period, then wake an idle desktop with 
     }
 }
 
+test "Issue #61: slow network, maintenance, git, and GitHub RPCs stay off Lane.fg so run.send never stalls" {
+    for ([_][]const u8{ "run.send", "run.steer", "run.cancel", "thread.create", "thread.config" }) |fg_rpc| {
+        try std.testing.expectEqual(Lane.fg, classifyLane(fg_rpc, "{}", false));
+    }
+    for ([_][]const u8{
+        "providers.fetch_models",
+        "providers.test_connection",
+        "providers.detect_magpie",
+        "codex.quota.reset",
+        "board.generate",
+        "board.sync_github",
+        "extensions.probe_mcp",
+        "extensions.pi_market.check_compat",
+        "extensions.plugin.install_pi",
+        "extensions.plugin.update_pi",
+        "extensions.test_hook",
+        "project.clone",
+        "storage.maintain",
+        "updater.check",
+        "updater.download",
+    }) |bg_rpc| {
+        try std.testing.expectEqual(Lane.bg, classifyLane(bg_rpc, "{}", false));
+    }
+    for ([_][]const u8{ "changes", "git.sync", "git.action", "git.log" }) |ws_rpc| {
+        try std.testing.expectEqual(Lane.workspace, classifyLane(ws_rpc, "{}", false));
+    }
+    for ([_][]const u8{ "github.pr.list", "github.pr.merge", "github.issue.comment", "github.pr.check_log" }) |gh_rpc| {
+        try std.testing.expectEqual(Lane.github, classifyLane(gh_rpc, "{}", false));
+    }
+    try std.testing.expectEqual(Lane.snapshot, classifyLane("snapshot", "{}", false));
+    try std.testing.expectEqual(Lane.query, classifyLane("providers.quotas", "{\"cached_only\":true}", false));
+    try std.testing.expectEqual(Lane.bg, classifyLane("providers.quotas", "{\"force\":true}", false));
+}
+
 test "CachedOnly probes route to the fast query lane while live probes stay on the background lane" {
     try std.testing.expect(isFastQuery("files", "{\"ProjectID\":\"p1\"}"));
     try std.testing.expect(isFastQuery("thread.markers", "{\"ThreadID\":\"t1\"}"));
@@ -357,18 +416,22 @@ test "CachedOnly probes route to the fast query lane while live probes stay on t
 }
 
 test "workspace git reads stay off fg and coalesce redundant queued refreshes" {
-    try std.testing.expect(isWorkspaceReadMethod("changes"));
-    try std.testing.expect(isWorkspaceReadMethod("git.branches"));
-    try std.testing.expect(isWorkspaceReadMethod("git.log"));
-    try std.testing.expect(isWorkspaceReadMethod("diff"));
-    try std.testing.expect(isWorkspaceReadMethod("file"));
-    try std.testing.expect(isWorkspaceReadMethod("runtime.commands"));
-    try std.testing.expect(!isWorkspaceReadMethod("snapshot"));
-    try std.testing.expect(!isWorkspaceReadMethod("run.send"));
-    try std.testing.expect(!isWorkspaceReadMethod("file.save"));
+    try std.testing.expect(isWorkspaceMethod("changes"));
+    try std.testing.expect(isWorkspaceMethod("git.branches"));
+    try std.testing.expect(isWorkspaceMethod("git.log"));
+    try std.testing.expect(isWorkspaceMethod("git.sync"));
+    try std.testing.expect(isWorkspaceMethod("git.action"));
+    try std.testing.expect(isWorkspaceMethod("diff"));
+    try std.testing.expect(isWorkspaceMethod("file"));
+    try std.testing.expect(isWorkspaceMethod("runtime.commands"));
+    try std.testing.expect(!isWorkspaceMethod("snapshot"));
+    try std.testing.expect(!isWorkspaceMethod("run.send"));
+    try std.testing.expect(!isWorkspaceMethod("file.save"));
     try std.testing.expect(isCoalescableWorkspaceRead("changes"));
     try std.testing.expect(isCoalescableWorkspaceRead("git.branches"));
     try std.testing.expect(isCoalescableWorkspaceRead("git.log"));
+    try std.testing.expect(!isCoalescableWorkspaceRead("git.sync"));
+    try std.testing.expect(!isCoalescableWorkspaceRead("git.action"));
     try std.testing.expect(!isCoalescableWorkspaceRead("file"));
     try std.testing.expect(!isCoalescableWorkspaceRead("diff"));
 
@@ -547,30 +610,44 @@ pub const AsyncWorker = struct {
                 &self.pending;
             if (lane.removeSelectionRead(method)) |old| old.deinit();
             lane.push(node);
-        } else if (self.snapshot_thread != null and !streaming and std.mem.eql(u8, method, "snapshot")) {
-            self.snapshot_pending.push(node);
-        } else if (self.input_thread != null and !streaming and isTerminalInputMethod(method)) {
-            self.input_pending.push(node);
-        } else if (self.query_thread != null and !streaming and isFastQuery(method, params_json)) {
-            self.query_pending.push(node);
-        } else if (self.bg_thread != null and !streaming and isWorkspaceReadMethod(method)) {
-            // Isolate git/diff/file/command/browser reads onto their own lane so
-            // slow subprocesses (`changes`, `git.log`, `git.branches`) never stall
-            // interactive mutations (`Lane.fg`) or thread switches (`Lane.snapshot`).
-            if (self.workspace_thread == null) self.workspace_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.workspace });
-            if (isCoalescableWorkspaceRead(method)) {
-                while (self.workspace_pending.removeQueuedMethod(method)) |old| old.deinit();
-            }
-            self.workspace_pending.push(node);
-        } else if (self.bg_thread != null and !streaming and isGitHubRead(method)) {
-            // Start only when a GitHub pane is used. Remote reads must not wait
-            // for quota checks, title generation or computer updates.
-            if (self.github_thread == null) self.github_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.github });
-            self.github_pending.push(node);
-        } else if (self.bg_thread != null and !streaming and isBackgroundMethod(method)) {
-            self.bg_pending.push(node);
-        } else {
-            self.pending.push(node);
+        } else switch (classifyLane(method, params_json, streaming)) {
+            .snapshot => {
+                if (self.snapshot_thread != null) self.snapshot_pending.push(node) else self.pending.push(node);
+            },
+            .input => {
+                if (self.input_thread != null) self.input_pending.push(node) else self.pending.push(node);
+            },
+            .query => {
+                if (self.query_thread != null) self.query_pending.push(node) else self.pending.push(node);
+            },
+            .workspace => {
+                if (self.bg_thread != null) {
+                    // Isolate git/diff/file/command/browser RPCs onto their own lane so
+                    // slow subprocesses (`changes`, `git.sync`, `git.action`, `git.log`)
+                    // never head-of-line block interactive mutations (`run.send` on `Lane.fg`).
+                    if (self.workspace_thread == null) self.workspace_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.workspace });
+                    if (isCoalescableWorkspaceRead(method)) {
+                        while (self.workspace_pending.removeQueuedMethod(method)) |old| old.deinit();
+                    }
+                    self.workspace_pending.push(node);
+                } else {
+                    self.pending.push(node);
+                }
+            },
+            .github => {
+                if (self.bg_thread != null) {
+                    // Start only when a GitHub pane is used. Remote reads and mutations must
+                    // not wait behind background jobs or block `run.send` on `Lane.fg`.
+                    if (self.github_thread == null) self.github_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.github });
+                    self.github_pending.push(node);
+                } else {
+                    self.pending.push(node);
+                }
+            },
+            .bg => {
+                if (self.bg_thread != null) self.bg_pending.push(node) else self.pending.push(node);
+            },
+            .fg => self.pending.push(node),
         }
         self.cv.broadcast(io);
         return node.ticket;

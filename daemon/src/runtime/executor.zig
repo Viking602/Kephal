@@ -100,7 +100,7 @@ pub fn formatIsoNowAlloc(a: Allocator) ![]u8 {
     return a.dupe(u8, s);
 }
 
-fn formatIsoNowBuf(buf: *[32]u8) []const u8 {
+pub fn formatIsoNowBuf(buf: *[32]u8) []const u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
     const secs_i64 = std.Io.Clock.real.now(io).toSeconds();
     const secs: u64 = if (secs_i64 > 0) @intCast(secs_i64) else 0;
@@ -4919,6 +4919,13 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
 
     // Acquire cross-process thread + session lock BEFORE spawning any runtime subprocess.
     var lock_guard: ?thread_lock.TurnLockGuard = null;
+    defer {
+        // Always release OS cross-process locks BEFORE releasing the thread lease and
+        // draining the next queued run — even on early OOM / finalization error paths.
+        if (lock_guard) |*g| g.release();
+        lock_guard = null;
+        daemon.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+    }
     {
         var attempts: usize = 0;
         while (attempts < 60) : (attempts += 1) {
@@ -4953,143 +4960,146 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             sink.outcome.error_message = a.dupe(u8, "Another writer holds the exclusive lock for this thread or Codex session.") catch &.{};
         }
     }
-    defer if (lock_guard) |*g| g.release();
 
     if (!sink.outcome.cancelled and !sink.outcome.failed) {
-        const exe = blk: {
+        const exe_opt: ?[]u8 = blk: {
             const io = std.Io.Threaded.global_single_threaded.io();
             daemon.actor_mu.lockUncancelable(io);
             const pcopy = a.dupe(u8, daemon.probe_json) catch "";
             daemon.actor_mu.unlock(io);
             defer if (pcopy.len > 0) a.free(pcopy);
-            break :blk resolveRuntimeExeAlloc(a, daemon.data_dir, pcopy, rt) catch a.dupe(u8, rt) catch return;
+            break :blk resolveRuntimeExeAlloc(a, daemon.data_dir, pcopy, rt) catch a.dupe(u8, rt) catch null;
         };
-        defer a.free(exe);
+        if (exe_opt) |exe| {
+            defer a.free(exe);
 
-        // OS sandbox of the agent CLI (Go applySandboxToSpec). Backend "none" keeps the host.
-        var sb = agent_sandbox.prepare(a, daemon, spec.thread_id, rt, exe, spec.cwd);
-        defer sb.deinit();
-        if (sb.warning.len > 0) std.log.warn("sandbox: runtime={s} thread={s}: {s}", .{ rt, spec.thread_id, sb.warning });
-        spec.sandbox = &sb;
-        defer spec.sandbox = null;
+            // OS sandbox of the agent CLI (Go applySandboxToSpec). Backend "none" keeps the host.
+            var sb = agent_sandbox.prepare(a, daemon, spec.thread_id, rt, exe, spec.cwd);
+            defer sb.deinit();
+            if (sb.warning.len > 0) std.log.warn("sandbox: runtime={s} thread={s}: {s}", .{ rt, spec.thread_id, sb.warning });
+            spec.sandbox = &sb;
+            defer spec.sandbox = null;
 
-        // The expanded prompt is private to this runtime call. Keep the
-        // original titled reference for the timeline, retries and Run.Input.
-        // Resolve the 4-layer handoff plan (full / delta / auto-downgrade on parked overflow).
-        const original = spec.prompt;
-        const saved_provider_id = spec.provider_id;
-        const hplan = session_handoff.resolvePlan(a, daemon, spec);
-        spec.handoff_plan = hplan;
-        if (hplan.downgraded_from_parked) {
-            spec.provider_id = @constCast("");
-        }
-        defer spec.provider_id = saved_provider_id;
-
-        var expanded: ?[]u8 = null;
-        spec.raw_prompt = original;
-        if (std.mem.eql(u8, rt, "codex")) {
-            // Codex tries native `thread/inject_items` inside runCodexLive and falls back
-            // to inline `<session_handoff>` if unsupported, so only expand `【...】` refs here.
-            expanded = expandLinkedReferencesAlloc(a, daemon, spec) catch null;
-            if (expanded) |prompt| spec.prompt = prompt;
-        } else {
-            expanded = buildTurnPromptAlloc(a, daemon, spec) catch null;
-            if (expanded) |prompt| spec.prompt = prompt;
-        }
-        if (contextPlan(rt, spec.provider_id, spec.branch) != .prompt_handoff) {
-            if (@import("native_cache.zig").resumePromptAlloc(a, daemon, spec) catch null) |resumed| {
-                if (expanded) |prompt| a.free(prompt);
-                expanded = resumed;
-                spec.prompt = resumed;
+            // The expanded prompt is private to this runtime call. Keep the
+            // original titled reference for the timeline, retries and Run.Input.
+            // Resolve the 4-layer handoff plan (full / delta / auto-downgrade on parked overflow).
+            const original = spec.prompt;
+            const saved_provider_id = spec.provider_id;
+            const hplan = session_handoff.resolvePlan(a, daemon, spec);
+            spec.handoff_plan = hplan;
+            if (hplan.downgraded_from_parked) {
+                spec.provider_id = @constCast("");
             }
-        }
-        const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
-        if (appendInteractiveAskContextAlloc(a, rt, spec.role, spec.thread_id, has_workspace_mcp, spec.prompt) catch null) |with_ask| {
-            if (expanded) |prompt| a.free(prompt);
-            expanded = with_ask;
-            spec.prompt = with_ask;
-        }
-        if (has_workspace_mcp) {
-            if (daemon.snapshotSettingsJsonAlloc()) |settings_snap| {
-                defer daemon.allocator.free(settings_snap);
-                if (cua.extractConfigAlloc(a, settings_snap)) |cua_ex| {
-                    defer cua_ex.deinit(a);
-                    if (cua_ex.cfg.enabled) {
-                        const drv_opt = cua.resolveDriverBinaryAlloc(a, cua_ex.cfg.driver_path) catch null;
-                        defer if (drv_opt) |dp| a.free(dp);
-                        if (appendComputerUseContextAlloc(
-                            a,
-                            rt,
-                            spec.role,
-                            spec.permission_mode,
-                            spec.thread_id,
-                            has_workspace_mcp,
-                            cua_ex.cfg.enabled,
-                            drv_opt != null,
-                            spec.prompt,
-                        ) catch null) |with_cua| {
-                            if (expanded) |prompt| a.free(prompt);
-                            expanded = with_cua;
-                            spec.prompt = with_cua;
-                        }
-                    }
-                } else |_| {}
-            } else |_| {}
-        }
-        defer if (expanded) |prompt| {
-            spec.prompt = original;
-            a.free(prompt);
-        };
+            defer spec.provider_id = saved_provider_id;
 
-        const run_err: ?anyerror = blk: {
-            if (sb.err.len > 0) {
-                sink.outcome.error_message = a.dupe(u8, sb.err) catch &.{};
-                break :blk error.SandboxUnavailable;
-            }
+            var expanded: ?[]u8 = null;
+            spec.raw_prompt = original;
             if (std.mem.eql(u8, rt, "codex")) {
-                runCodexLive(a, daemon, spec, exe, &sink, &lock_guard.?) catch |err| break :blk err;
-            } else if (std.mem.eql(u8, rt, "agy")) {
-                runAgyLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
-            } else if (std.mem.eql(u8, rt, "claude")) {
-                runClaudeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
-            } else if (std.mem.eql(u8, rt, "pi")) {
-                runPiLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
-            } else if (std.mem.eql(u8, rt, opencode.runtime_id)) {
-                runOpenCodeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
-            } else if (std.mem.eql(u8, rt, "dim")) {
-                runDimLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+                // Codex tries native `thread/inject_items` inside runCodexLive and falls back
+                // to inline `<session_handoff>` if unsupported, so only expand `【...】` refs here.
+                expanded = expandLinkedReferencesAlloc(a, daemon, spec) catch null;
+                if (expanded) |prompt| spec.prompt = prompt;
             } else {
-                sink.outcome.failed = true;
-                sink.outcome.error_message = std.fmt.allocPrint(a, "Runtime '{s}' live runner is not active on this host yet.", .{rt}) catch &.{};
+                expanded = buildTurnPromptAlloc(a, daemon, spec) catch null;
+                if (expanded) |prompt| spec.prompt = prompt;
             }
-            break :blk null;
-        };
+            if (contextPlan(rt, spec.provider_id, spec.branch) != .prompt_handoff) {
+                if (@import("native_cache.zig").resumePromptAlloc(a, daemon, spec) catch null) |resumed| {
+                    if (expanded) |prompt| a.free(prompt);
+                    expanded = resumed;
+                    spec.prompt = resumed;
+                }
+            }
+            const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+            if (appendInteractiveAskContextAlloc(a, rt, spec.role, spec.thread_id, has_workspace_mcp, spec.prompt) catch null) |with_ask| {
+                if (expanded) |prompt| a.free(prompt);
+                expanded = with_ask;
+                spec.prompt = with_ask;
+            }
+            if (has_workspace_mcp) {
+                if (daemon.snapshotSettingsJsonAlloc()) |settings_snap| {
+                    defer daemon.allocator.free(settings_snap);
+                    if (cua.extractConfigAlloc(a, settings_snap)) |cua_ex| {
+                        defer cua_ex.deinit(a);
+                        if (cua_ex.cfg.enabled) {
+                            const drv_opt = cua.resolveDriverBinaryAlloc(a, cua_ex.cfg.driver_path) catch null;
+                            defer if (drv_opt) |dp| a.free(dp);
+                            if (appendComputerUseContextAlloc(
+                                a,
+                                rt,
+                                spec.role,
+                                spec.permission_mode,
+                                spec.thread_id,
+                                has_workspace_mcp,
+                                cua_ex.cfg.enabled,
+                                drv_opt != null,
+                                spec.prompt,
+                            ) catch null) |with_cua| {
+                                if (expanded) |prompt| a.free(prompt);
+                                expanded = with_cua;
+                                spec.prompt = with_cua;
+                            }
+                        }
+                    } else |_| {}
+                } else |_| {}
+            }
+            defer if (expanded) |prompt| {
+                spec.prompt = original;
+                a.free(prompt);
+            };
 
-        if (daemon.isRunCancelled(spec.run_id)) {
-            sink.finishReasoningIfOpen();
-            sink.finishAssistantIfOpen();
-            sink.finishOpenTools("interrupted");
-            sink.outcome.cancelled = true;
-            sink.outcome.failed = false;
-        } else if (run_err) |err| {
-            sink.finishReasoningIfOpen();
-            sink.finishAssistantIfOpen();
-            sink.finishOpenTools("failed");
-            sink.outcome.failed = true;
-            if (sink.outcome.error_message.len == 0) {
-                sink.outcome.error_message = std.fmt.allocPrint(a, "Failed to run {s} ({s}): {s}", .{ rt, exe, @errorName(err) }) catch &.{};
-            }
-        } else if (!sink.outcome.completed and !sink.outcome.failed) {
-            if (sink.outcome.text_bytes > 0) {
-                LiveSink.onEvent(&sink, .{ .kind = .completed });
-            } else {
+            const run_err: ?anyerror = blk: {
+                if (sb.err.len > 0) {
+                    sink.outcome.error_message = a.dupe(u8, sb.err) catch &.{};
+                    break :blk error.SandboxUnavailable;
+                }
+                if (std.mem.eql(u8, rt, "codex")) {
+                    runCodexLive(a, daemon, spec, exe, &sink, &lock_guard.?) catch |err| break :blk err;
+                } else if (std.mem.eql(u8, rt, "agy")) {
+                    runAgyLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+                } else if (std.mem.eql(u8, rt, "claude")) {
+                    runClaudeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+                } else if (std.mem.eql(u8, rt, "pi")) {
+                    runPiLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+                } else if (std.mem.eql(u8, rt, opencode.runtime_id)) {
+                    runOpenCodeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+                } else if (std.mem.eql(u8, rt, "dim")) {
+                    runDimLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+                } else {
+                    sink.outcome.failed = true;
+                    sink.outcome.error_message = std.fmt.allocPrint(a, "Runtime '{s}' live runner is not active on this host yet.", .{rt}) catch &.{};
+                }
+                break :blk null;
+            };
+
+            if (daemon.isRunCancelled(spec.run_id)) {
                 sink.finishReasoningIfOpen();
+                sink.finishAssistantIfOpen();
+                sink.finishOpenTools("interrupted");
+                sink.outcome.cancelled = true;
+                sink.outcome.failed = false;
+            } else if (run_err) |err| {
+                sink.finishReasoningIfOpen();
+                sink.finishAssistantIfOpen();
                 sink.finishOpenTools("failed");
                 sink.outcome.failed = true;
                 if (sink.outcome.error_message.len == 0) {
-                    sink.outcome.error_message = std.fmt.allocPrint(a, "{s} exited before returning a response.", .{rt}) catch &.{};
+                    sink.outcome.error_message = std.fmt.allocPrint(a, "Failed to run {s} ({s}): {s}", .{ rt, exe, @errorName(err) }) catch &.{};
+                }
+            } else if (!sink.outcome.completed and !sink.outcome.failed) {
+                if (sink.outcome.text_bytes > 0) {
+                    LiveSink.onEvent(&sink, .{ .kind = .completed });
+                } else {
+                    sink.finishReasoningIfOpen();
+                    sink.finishOpenTools("failed");
+                    sink.outcome.failed = true;
+                    if (sink.outcome.error_message.len == 0) {
+                        sink.outcome.error_message = std.fmt.allocPrint(a, "{s} exited before returning a response.", .{rt}) catch &.{};
+                    }
                 }
             }
+        } else {
+            sink.outcome.failed = true;
         }
     }
 
@@ -5109,15 +5119,17 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         sink.upsertEntry(eid, seq, "result", final_state, msg, final_state, ts, ts, null);
     }
 
-    // Persist final Run state + bound ProviderID on thread + emit RunFinished (fenced by writer epoch!)
+    // Persist final Run state + bound ProviderID on thread + emit RunFinished (fenced by writer epoch!).
+    // Never early-return from finalization: on OOM while assembling full Run JSON, fall back to a
+    // stack-formatted terminal JSON so SQLite, RunFinished events, and queue draining always complete.
     {
         const io = std.Io.Threaded.global_single_threaded.io();
         daemon.actor_mu.lockUncancelable(io);
         defer daemon.actor_mu.unlock(io);
 
         if (daemon.isCurrentWriterLocked(spec.thread_id, spec.run_id, spec.epoch)) {
-            const finished_at = formatIsoNowAlloc(a) catch a.dupe(u8, "") catch return;
-            defer a.free(finished_at);
+            var finished_buf: [32]u8 = undefined;
+            const finished_at = formatIsoNowBuf(&finished_buf);
 
             const effective_bound_sid = if (sink.outcome.bound_session_id.len > 0)
                 sink.outcome.bound_session_id
@@ -5130,25 +5142,56 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 sink.outcome.tool_events > 0);
             var rrb: shared.json_raw.RawBuilder = .{};
             defer rrb.deinit(a);
-            var rf = true;
-            rrb.beginObject(a) catch return;
-            rrb.fieldString(a, &rf, "ID", spec.run_id) catch return;
-            rrb.fieldString(a, &rf, "ThreadID", spec.thread_id) catch return;
-            rrb.fieldString(a, &rf, "Kind", "agent") catch return;
-            rrb.fieldString(a, &rf, "Runtime", rt) catch return;
-            if (spec.model.len > 0) rrb.fieldString(a, &rf, "Model", spec.model) catch return;
-            rrb.fieldString(a, &rf, "Input", spec.prompt) catch return;
-            rrb.fieldString(a, &rf, "ProviderID", if (persist_bound_session) effective_bound_sid else spec.provider_id) catch return;
-            rrb.fieldString(a, &rf, "WriterID", spec.writer_id) catch return;
-            rrb.fieldString(a, &rf, "Detail", sink.outcome.error_message) catch return;
-            rrb.fieldString(a, &rf, "State", final_state) catch return;
-            rrb.fieldInt(a, &rf, "Epoch", @as(i64, @intCast(spec.epoch))) catch return;
-            rrb.fieldString(a, &rf, "CreatedAt", spec.created_at) catch return;
-            rrb.fieldString(a, &rf, "StartedAt", spec.started_at) catch return;
-            rrb.fieldString(a, &rf, "FinishedAt", finished_at) catch return;
-            rrb.endObject(a) catch return;
+            const build_res = (struct {
+                fn build(
+                    alloc: Allocator,
+                    b: *shared.json_raw.RawBuilder,
+                    sp: *const LiveTurnSpec,
+                    runtime_name: []const u8,
+                    bound_sid: []const u8,
+                    err_msg: []const u8,
+                    state: []const u8,
+                    fin_at: []const u8,
+                ) !void {
+                    var rf = true;
+                    try b.beginObject(alloc);
+                    try b.fieldString(alloc, &rf, "ID", sp.run_id);
+                    try b.fieldString(alloc, &rf, "ThreadID", sp.thread_id);
+                    try b.fieldString(alloc, &rf, "Kind", "agent");
+                    try b.fieldString(alloc, &rf, "Runtime", runtime_name);
+                    if (sp.model.len > 0) try b.fieldString(alloc, &rf, "Model", sp.model);
+                    try b.fieldString(alloc, &rf, "Input", sp.prompt);
+                    try b.fieldString(alloc, &rf, "ProviderID", bound_sid);
+                    try b.fieldString(alloc, &rf, "WriterID", sp.writer_id);
+                    try b.fieldString(alloc, &rf, "Detail", err_msg);
+                    try b.fieldString(alloc, &rf, "State", state);
+                    try b.fieldInt(alloc, &rf, "Epoch", @as(i64, @intCast(sp.epoch)));
+                    try b.fieldString(alloc, &rf, "CreatedAt", sp.created_at);
+                    try b.fieldString(alloc, &rf, "StartedAt", sp.started_at);
+                    try b.fieldString(alloc, &rf, "FinishedAt", fin_at);
+                    try b.endObject(alloc);
+                }
+            }).build(
+                a,
+                &rrb,
+                spec,
+                rt,
+                if (persist_bound_session) effective_bound_sid else spec.provider_id,
+                sink.outcome.error_message,
+                final_state,
+                finished_at,
+            );
+            var fallback_buf: [512]u8 = undefined;
+            const final_run_json: []const u8 = if (build_res) |_|
+                rrb.bytes()
+            else |_|
+                std.fmt.bufPrint(
+                    &fallback_buf,
+                    "{{\"ID\":{f},\"ThreadID\":{f},\"Kind\":\"agent\",\"State\":\"{s}\",\"Detail\":\"Internal turn finalization error\",\"FinishedAt\":\"{s}\"}}",
+                    .{ std.json.fmt(spec.run_id, .{}), std.json.fmt(spec.thread_id, .{}), final_state, finished_at },
+                ) catch "{\"State\":\"failed\",\"Detail\":\"Internal turn finalization error\"}";
 
-            daemon.store.updateRunJson(spec.run_id, final_state, rrb.bytes()) catch {};
+            daemon.store.updateRunJson(spec.run_id, final_state, final_run_json) catch {};
             if (sink.usage_has_data) {
                 const day_key = if (finished_at.len >= 10) finished_at[0..10] else "";
                 daemon.store.upsertRunUsage(
@@ -5195,15 +5238,9 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 }
             }
             daemon.event_cv.broadcast(io);
-            daemon.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, spec.thread_id, .run_upsert, rrb.bytes());
+            daemon.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, spec.thread_id, .run_upsert, final_run_json);
         }
     }
-
-    // Release OS cross-process locks AFTER child has completely exited and DB finalized,
-    // THEN release thread lease and start the next queued run (if any).
-    if (lock_guard) |*g| g.release();
-    lock_guard = null;
-    daemon.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
 }
 
 /// Legacy single-command subprocess turn helper (retained for unit tests).

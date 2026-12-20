@@ -703,6 +703,7 @@ pub const AppStore = struct {
                 self.timeline_cutoff = y.CutoffSeq;
                 self.snapshot.?.value.CutoffSeq = y.CutoffSeq;
                 next.deinit();
+                if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
                 return;
             }
             if (run_count != self.active_runs.len) {
@@ -730,6 +731,7 @@ pub const AppStore = struct {
         try self.rebuildActiveRuns(self.snapshot.?.value.Runs orelse &.{});
         self.timeline_pending = false;
         self.timeline_cutoff = self.snapshot.?.value.CutoffSeq;
+        if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
         self.timeline = self.timeline_rows.items;
         self.has_older = plan.next_has_older;
         self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
@@ -792,6 +794,7 @@ pub const AppStore = struct {
                 self.timeline_cutoff = delta.cutoff_seq;
                 self.snapshot.?.value.CutoffSeq = delta.cutoff_seq;
                 self.snapshot.?.value.BrowserRevision = delta.browser_rev;
+                if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
                 return;
             }
             if (run_count != self.active_runs.len) {
@@ -898,6 +901,7 @@ pub const AppStore = struct {
         }
         self.timeline_pending = false;
         self.timeline_cutoff = delta.cutoff_seq;
+        if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
         self.timeline = self.timeline_rows.items;
         self.has_older = plan.next_has_older;
         self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
@@ -911,7 +915,17 @@ pub const AppStore = struct {
 
     pub fn applyEvent(self: *AppStore, ev: p.DaemonEvent) void {
         if (ev.seq <= self.event_cursor) return;
+        // Detect pruned/dropped event sequences: even when the current event kind
+        // is normally ignored (`BotChanged`, `ComputerDisplaysChanged`, `StorageMaintained`),
+        // a skipped sequence means an earlier run/timeline transition may have been lost.
+        const gap = self.event_cursor > 0 and ev.seq > self.event_cursor + 1;
         self.event_cursor = ev.seq;
+        if (gap) {
+            self.timeline_cutoff = 0;
+            self.known_revs = @splat(0);
+            self.refresh_snapshot = true;
+            self.mark(.{ .sidebar = true, .chat = true, .workspace = true });
+        }
         if (same(ev.kind, "ComputerDisplaysChanged")) {
             if (same(ev.thread_id, self.active_thread)) self.refresh_displays = true;
             return;
@@ -972,10 +986,16 @@ pub const AppStore = struct {
     // run immediately, then reconcile the timeline and queue with a snapshot.
     fn acceptSentRun(self: *AppStore, json: []const u8) !void {
         self.refresh_snapshot = true;
+        self.known_revs[1] = 0;
+        self.known_revs[2] = 0;
         const snap = if (self.snapshot) |*s| s else return;
         if (self.explicitly_offline) return;
         const run = try std.json.parseFromSliceLeaky(p.Run, self.sent_run_arena.allocator(), json, p.parse_options);
-        if (!active(run.State) or run.ID.len == 0 or run.ThreadID.len == 0) return;
+        if (run.ID.len == 0 or run.ThreadID.len == 0) return;
+        if (!active(run.State)) {
+            self.mark(.{ .sidebar = true, .chat = true });
+            return;
+        }
         for (snap.value.Runs orelse &.{}) |known| {
             if (same(known.ID, run.ID)) return;
         }
@@ -984,7 +1004,6 @@ pub const AppStore = struct {
         }
         try self.active_runs_buf.append(self.allocator, run);
         self.active_runs = self.active_runs_buf.items;
-        self.known_revs[2] = 0;
         self.mark(.{ .sidebar = true, .chat = true });
     }
 
@@ -1011,7 +1030,10 @@ pub const AppStore = struct {
             .connection => |err| {
                 self.setOnline(err == null);
                 self.last_error = err;
-                if (err == null and item.recovery_poll) self.refresh_snapshot = true;
+                if (err == null and item.recovery_poll) {
+                    self.known_revs = @splat(0);
+                    self.refresh_snapshot = true;
+                }
                 self.retry_on_poll = false;
                 self.retry_settings_on_poll = false;
             },
@@ -1020,7 +1042,21 @@ pub const AppStore = struct {
                 self.retry_on_poll = false;
                 self.retry_settings_on_poll = false;
                 self.setOnline(true);
-                for (batch.value orelse &.{}) |ev| self.applyEvent(ev);
+                const events = batch.value orelse &.{};
+                if (events.len > 0) {
+                    var max_seq: i64 = 0;
+                    for (events) |ev| max_seq = @max(max_seq, ev.seq);
+                    // A restarted/recreated daemon database can emit sequences lower than
+                    // our cursor; reset cursors and force a full snapshot resync.
+                    if (max_seq > 0 and max_seq < self.event_cursor) {
+                        self.event_cursor = 0;
+                        self.timeline_cutoff = 0;
+                        self.known_revs = @splat(0);
+                        self.refresh_snapshot = true;
+                        self.mark(.{ .sidebar = true, .chat = true, .workspace = true });
+                    }
+                    for (events) |ev| self.applyEvent(ev);
+                }
             },
             .rpc => |outcome| {
                 const result = try outcome;
@@ -1061,7 +1097,7 @@ pub const AppStore = struct {
                             } else try result.decode(p.Snapshot, self.allocator);
                             try self.applySnapshot(parsed, scope.value.ThreadID);
                         }
-                        if (!was_online) self.refresh_snapshot = false;
+                        if (!was_online and self.event_cursor <= self.timeline_cutoff) self.refresh_snapshot = false;
                     } else if (self.snapshot) |*snap| {
                         if (scope.value.Before != self.oldest_seq or !self.has_older) return;
                         // parse_options owns all strings. Decode directly into the
@@ -1112,6 +1148,8 @@ pub const AppStore = struct {
                         if (spec[2] == p.ConnectInfo) {
                             if (self.daemon_pid != null and result.peer_pid != null and self.daemon_pid != result.peer_pid) {
                                 self.known_revs = @splat(0);
+                                self.timeline_cutoff = 0;
+                                self.event_cursor = 0;
                                 self.refresh_snapshot = true;
                             }
                             self.daemon_pid = result.peer_pid;
@@ -1591,4 +1629,65 @@ test "v2 RawSegments snapshots hydrate 6 domains, skip untouched domains on stre
     try std.testing.expectEqual(@as(usize, 0), store.snapshot.?.value.Threads.?.len);
     store.setOnline(false);
     try std.testing.expectEqual([6]u64{ 0, 0, 0, 0, 0, 0 }, store.known_revs);
+}
+
+test "Issue #61: event gaps, sequence rollbacks, queued sends, and lagging snapshots always reconcile" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    store.setOnline(true);
+    try store.select("p1", "t1");
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":10,"Runs":[{"ID":"r1","ThreadID":"t1","State":"running"}],"Timeline":[{"ID":"e1","Seq":1,"Kind":"input","Text":"hi"}]}
+    ), "t1");
+    store.event_cursor = 10;
+    store.known_revs = .{ 1, 2, 3, 4, 5, 6 };
+    store.refresh_snapshot = false;
+
+    // 1. Queued send acknowledgement clears threads/runs revs and marks dirty for immediate snapshot reconciliation.
+    const rev_before_q = store.dirty_chat;
+    try store.acceptSentRun("{\"ID\":\"q1\",\"ThreadID\":\"t1\",\"State\":\"queued\"}");
+    try std.testing.expect(store.refresh_snapshot);
+    try std.testing.expectEqual(@as(u64, 0), store.known_revs[1]);
+    try std.testing.expectEqual(@as(u64, 0), store.known_revs[2]);
+    try std.testing.expect(store.dirty_chat != rev_before_q);
+
+    // 2. Event sequence gap on an ignored event (`BotChanged`) still invalidates cursors/revs and requests full snapshot.
+    store.known_revs = .{ 1, 2, 3, 4, 5, 6 };
+    store.timeline_cutoff = 10;
+    store.refresh_snapshot = false;
+    store.applyEvent(.{ .seq = 15, .kind = "BotChanged", .thread_id = "t1" });
+    try std.testing.expectEqual(@as(i64, 15), store.event_cursor);
+    try std.testing.expectEqual(@as(i64, 0), store.timeline_cutoff);
+    try std.testing.expectEqual([6]u64{ 0, 0, 0, 0, 0, 0 }, store.known_revs);
+    try std.testing.expect(store.refresh_snapshot);
+
+    // 3. Snapshot whose CutoffSeq trails already-observed event_cursor keeps refresh_snapshot = true to catch up.
+    store.refresh_snapshot = false;
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":12,"Runs":[{"ID":"r1","ThreadID":"t1","State":"running"}],"Timeline":[{"ID":"e1","Seq":1,"Kind":"input","Text":"hi"}]}
+    ), "t1");
+    try std.testing.expectEqual(@as(i64, 12), store.timeline_cutoff);
+    try std.testing.expect(store.refresh_snapshot);
+
+    // Snapshot caught up to event_cursor does not re-request unnecessarily.
+    store.refresh_snapshot = false;
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":15,"Runs":[{"ID":"r1","ThreadID":"t1","State":"running"}],"Timeline":[{"ID":"e1","Seq":1,"Kind":"input","Text":"hi"}]}
+    ), "t1");
+    try std.testing.expect(!store.refresh_snapshot);
+
+    // 4. Event sequence rollback (e.g. restarted daemon with fresh DB) resets cursors/revs and forces full snapshot.
+    store.known_revs = .{ 9, 9, 9, 9, 9, 9 };
+    store.refresh_snapshot = false;
+    const rb_batch = try p.parse(?[]const p.DaemonEvent, a, "[{\"seq\":2,\"kind\":\"RunStarted\",\"thread_id\":\"t1\",\"run_id\":\"r2\"}]");
+    defer rb_batch.deinit();
+    try store.consumeCompletion(&.{
+        .allocator = a,
+        .outcome = .{ .events = rb_batch },
+    });
+    try std.testing.expectEqual(@as(i64, 2), store.event_cursor);
+    try std.testing.expectEqual(@as(i64, 0), store.timeline_cutoff);
+    try std.testing.expectEqual([6]u64{ 0, 0, 0, 0, 0, 0 }, store.known_revs);
+    try std.testing.expect(store.refresh_snapshot);
 }

@@ -1737,6 +1737,17 @@ pub const Store = struct {
     pub fn changedTimelineEntriesAlloc(self: *Store, thread_id: []const u8, cursor: i64) !?[]u8 {
         if (thread_id.len == 0) return null;
         {
+            const sql = "SELECT COALESCE(MIN(seq), 0) FROM events";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+            defer _ = sqlite.sqlite3_finalize(stmt.?);
+            if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return error.SqliteStepFailed;
+            const min_seq = sqlite.sqlite3_column_int64(stmt.?, 0);
+            // If maintenance pruned events at or right after `cursor + 1`, the event log
+            // no longer proves which timeline entries changed — force a full page.
+            if ((min_seq == 0 and cursor > 0) or min_seq > cursor + 1) return null;
+        }
+        {
             const sql = "SELECT EXISTS(SELECT 1 FROM events WHERE seq>? AND (thread_id=? OR thread_id='') AND entry_seq IS NULL AND kind NOT IN ('DraftSaved','QuotaUpdated'))";
             var stmt: ?*sqlite.Stmt = null;
             if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
@@ -2776,4 +2787,41 @@ test "nav markers persist StartedAt across cold archive, warm chunks, hot rows, 
     defer parsed3.deinit();
     try std.testing.expectEqual(@as(usize, 4), parsed3.value.len);
     try std.testing.expectEqualStrings("2026-12-19T15:00:00Z", parsed3.value[3].StartedAt);
+}
+
+test "Issue #61: changedTimelineEntriesAlloc falls back to full page when events after cursor were pruned" {
+    const a = std.testing.allocator;
+    var st = try Store.open(a, ":memory:");
+    defer st.close();
+
+    try st.upsertProject("p1", "/repo", "{\"ID\":\"p1\",\"Name\":\"Kephal\",\"Path\":\"/repo\"}");
+    try st.upsertThread("t1", "p1", "/repo", 1, "hot", "", "{\"ID\":\"t1\",\"ProjectID\":\"p1\"}", "{\"ID\":\"t1\",\"ProjectID\":\"p1\"}");
+
+    const s1 = try st.upsertTimelineEntryWithEvent("e1", "t1", "r1", 1, "{\"ID\":\"e1\",\"ThreadID\":\"t1\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"one\"}", "EntryUpdated", "test", 1);
+    const s2 = try st.upsertTimelineEntryWithEvent("e2", "t1", "r1", 2, "{\"ID\":\"e2\",\"ThreadID\":\"t1\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"two\"}", "EntryUpdated", "test", 1);
+    const s3 = try st.upsertTimelineEntryWithEvent("e3", "t1", "r1", 3, "{\"ID\":\"e3\",\"ThreadID\":\"t1\",\"Seq\":3,\"Kind\":\"assistant\",\"Text\":\"three\"}", "EntryUpdated", "test", 1);
+    try std.testing.expect(s1 < s2 and s2 < s3);
+
+    // Before pruning: cursor=s1 yields a valid delta containing e2 and e3.
+    const delta_ok = (try st.changedTimelineEntriesAlloc("t1", s1)) orelse return error.ExpectedDelta;
+    defer a.free(delta_ok);
+    try std.testing.expect(std.mem.indexOf(u8, delta_ok, "\"e2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, delta_ok, "\"e3\"") != null);
+
+    // Prune events up through s2 (leaving min(seq) == s3 > s1 + 1).
+    try sqlite.exec(st.db, "DELETE FROM events WHERE seq <= 2;");
+
+    // Cursor s1 can no longer trust delta (s2 was pruned) -> returns null and full snapshot page!
+    try std.testing.expect((try st.changedTimelineEntriesAlloc("t1", s1)) == null);
+    const snap = try st.buildSnapshotV1JsonAlloc("t1", 0, s1);
+    defer a.free(snap);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "\"TimelineDelta\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "\"e1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "\"e2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "\"e3\"") != null);
+
+    // Cursor s2 still has contiguous events from s2 + 1 == s3 -> delta remains valid.
+    const delta_s2 = (try st.changedTimelineEntriesAlloc("t1", s2)) orelse return error.ExpectedDelta;
+    defer a.free(delta_s2);
+    try std.testing.expect(std.mem.indexOf(u8, delta_s2, "\"e3\"") != null);
 }
