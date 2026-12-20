@@ -76,7 +76,7 @@ pub fn send(self: *Offload, io: Io, socket: net.Socket, peer: *const net.IpAddre
 
     try io.checkCancel();
     var control: [net.cmsg.space(2)]u8 align(net.cmsg_align) = @splat(0);
-    const cmsg: *posix.cmsghdr = @ptrCast(&control);
+    const cmsg: *align(net.cmsg_align) posix.cmsghdr = @ptrCast(&control);
     cmsg.* = .{ .len = net.cmsg.len(2), .level = linux.IPPROTO.UDP, .type = linux.UDP.SEGMENT };
     std.mem.writeInt(u16, net.cmsg.data(cmsg)[0..2], @intCast(first), endian);
     var address: Io.Threaded.PosixAddress = undefined;
@@ -158,7 +158,7 @@ pub fn receive(self: *Offload, io: Io, socket: net.Socket, peer: *const net.IpAd
 test "GRO separates a short final datagram without copying" {
     var state: Offload = .{};
     var control: [net.cmsg.space(4)]u8 align(net.cmsg_align) = @splat(0);
-    const cmsg: *posix.cmsghdr = @ptrCast(&control);
+    const cmsg: *align(net.cmsg_align) posix.cmsghdr = @ptrCast(&control);
     cmsg.* = .{ .len = net.cmsg.len(4), .level = linux.IPPROTO.UDP, .type = linux.UDP.GRO };
     std.mem.writeInt(u32, net.cmsg.data(cmsg)[0..4], 3, endian);
     var bytes = "abcdefg".*;
