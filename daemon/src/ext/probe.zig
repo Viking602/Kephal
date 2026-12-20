@@ -36,9 +36,7 @@ pub const ProbeResult = struct {
     @"error": []const u8 = "",
 };
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// The result of one JSON-RPC request: `result` or an error text.
 const RpcReply = union(enum) { result: std.json.Value, failure: []const u8 };

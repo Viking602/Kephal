@@ -100,10 +100,7 @@ pub fn configFromSettings(settings: ?std.json.Value, runtime_id: []const u8) Con
     };
 }
 
-fn strField(o: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = o.get(key) orelse return "";
-    return if (v == .string) trim(v.string) else "";
-}
+const strField = @import("shared").fields.trimmedString;
 
 const Args = std.ArrayList([]const u8);
 
@@ -148,7 +145,7 @@ pub fn formatCommandAlloc(a: Allocator, exe: []const u8, args: []const []const u
     return out.toOwnedSlice(a);
 }
 
-fn isDimAppServerPath(path: []const u8) bool {
+pub fn isDimAppServerPath(path: []const u8) bool {
     var base = std.fs.path.basename(path);
     if (std.ascii.endsWithIgnoreCase(base, ".exe")) base = base[0 .. base.len - 4];
     return std.ascii.eqlIgnoreCase(base, "dim-app-server");

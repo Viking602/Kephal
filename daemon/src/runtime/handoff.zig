@@ -13,6 +13,7 @@ const std = @import("std");
 const shared = @import("shared");
 const Daemon = @import("../core/actor.zig").Daemon;
 const catalog = @import("../providers/catalog.zig");
+const judge = @import("../judge/judge.zig");
 const executor = @import("executor.zig");
 const LiveTurnSpec = executor.LiveTurnSpec;
 const Allocator = std.mem.Allocator;
@@ -57,6 +58,7 @@ pub const BuildOptions = struct {
     has_history_mcp: bool = true,
     milestone_summary: []const u8 = "",
     branch: []const u8 = "",
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 const HandoffEntry = struct {
@@ -125,6 +127,9 @@ pub const HandoffBundle = struct {
     messages: []SelectedMsg,
     omitted_block: []u8,
     total_omitted: usize,
+    jev_pruned: bool = false,
+    jev_kept: usize = 0,
+    jev_dropped: usize = 0,
 
     pub fn deinit(self: *HandoffBundle, a: Allocator) void {
         a.free(self.source_name);
@@ -228,10 +233,7 @@ fn canonicalRuntimeName(rt: []const u8) []const u8 {
     return if (rt.len > 0) rt else "Agent";
 }
 
-fn jsonGetStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const jsonGetStr = @import("shared").fields.string;
 
 fn jsonGetInt(obj: std.json.ObjectMap, key: []const u8) i64 {
     const v = obj.get(key) orelse return 0;
@@ -567,17 +569,7 @@ fn isAgyWarningText(raw: []const u8) bool {
     for ([_][]const u8{
         "quota", "rate limit", "capacity", "overloaded", "exhausted", "limit reached", "temporarily unavailable",
     }) |kw| {
-        if (containsIgnoreCaseAscii(rest, kw)) return true;
-    }
-    return false;
-}
-
-fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        if (std.ascii.findIgnoreCase(rest, kw) != null) return true;
     }
     return false;
 }
@@ -588,14 +580,14 @@ fn isCommandToolTitle(title: []const u8) bool {
     for ([_][]const u8{ "bash", "shell", "powershell", "pwsh", "run_command", "exec", "cmd", "terminal", "sh ", "$ " }) |kw| {
         if (t.len >= kw.len and std.ascii.eqlIgnoreCase(t[0..kw.len], kw)) return true;
     }
-    if (containsIgnoreCaseAscii(t, "run_command") or containsIgnoreCaseAscii(t, "exec_command")) return true;
+    if (std.ascii.findIgnoreCase(t, "run_command") != null or std.ascii.findIgnoreCase(t, "exec_command") != null) return true;
     return false;
 }
 
 fn isFailedStatus(status: []const u8, detail: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(status, "failed") or std.ascii.eqlIgnoreCase(status, "error")) return true;
-    if (containsIgnoreCaseAscii(detail, "exit code: 1") or containsIgnoreCaseAscii(detail, "exited with code 1") or
-        containsIgnoreCaseAscii(detail, "FAIL ") or containsIgnoreCaseAscii(detail, "error:"))
+    if (std.ascii.findIgnoreCase(detail, "exit code: 1") != null or std.ascii.findIgnoreCase(detail, "exited with code 1") != null or
+        std.ascii.findIgnoreCase(detail, "FAIL ") != null or std.ascii.findIgnoreCase(detail, "error:") != null)
     {
         return true;
     }
@@ -673,10 +665,10 @@ fn scoreItemRelevance(item: *const TimelineItem, terms: []const QueryTerm) u32 {
     for (terms) |t| {
         var matched = false;
         if (t.text[0] < 0x80) {
-            if (containsIgnoreCaseAscii(item.text, t.text)) matched = true;
+            if (std.ascii.findIgnoreCase(item.text, t.text) != null) matched = true;
             if (!matched) {
                 for (item.tools.items) |tl| {
-                    if (containsIgnoreCaseAscii(tl, t.text)) {
+                    if (std.ascii.findIgnoreCase(tl, t.text) != null) {
                         matched = true;
                         break;
                     }
@@ -755,6 +747,135 @@ fn formatSummaryLineAlloc(a: Allocator, item: *const TimelineItem, escape_agy: b
         try lb.print(a, " [{s}]", .{item.note});
     }
     return lb.toOwnedSlice(a);
+}
+
+const max_jev_candidates: usize = 24;
+const jev_keep_threshold: f64 = 0.65;
+const jev_drop_threshold: f64 = 0.35;
+const jev_handoff_timeout_ms: u32 = 4_000;
+
+/// Opt-in System One (Jev) context-pruning evaluator.
+/// Runs ONE parallel `/v1/systemone` request with a `noul` question per non-P0
+/// candidate historical turn, returning calibrated relevance probabilities `[0..1]`.
+/// Returns `null` immediately (0 overhead) unless BOTH an enabled Jev provider is
+/// configured AND `settings.jev.handoff_prune_enabled == true`.
+fn evaluateJevPruneScoresAlloc(
+    a: Allocator,
+    settings_json: []const u8,
+    user_prompt: []const u8,
+    source_name: []const u8,
+    target_name: []const u8,
+    mode: Mode,
+    items: []const TimelineItem,
+    locked_p0: []const bool,
+    cancel: ?*const std.atomic.Value(bool),
+) !?[]?f64 {
+    if (settings_json.len < 2 or items.len <= 4) return null;
+    if (cancel) |flag| if (flag.load(.acquire)) return null;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    const cfg = judge.resolveConfig(ar, settings_json);
+    if (!cfg.canUseForHandoff()) return null;
+    const prov = cfg.provider.?;
+
+    // Collect non-P0 candidate indices (up to max_jev_candidates, preferring newest + lexically matched).
+    const terms = extractQueryTermsAlloc(ar, user_prompt) catch &.{};
+    const Cand = struct { idx: usize, priority: u32 };
+    var cands: std.ArrayList(Cand) = .empty;
+    for (items, 0..) |*it, idx| {
+        if (locked_p0[idx]) continue;
+        const lex = scoreItemRelevance(it, terms);
+        const recency: u32 = if (idx + recent_window_messages >= items.len) 4 else 0;
+        try cands.append(ar, .{ .idx = idx, .priority = lex * 2 + recency });
+    }
+    if (cands.items.len < 2) return null;
+    if (cands.items.len > max_jev_candidates) {
+        std.mem.sort(Cand, cands.items, {}, struct {
+            fn less(_: void, lhs: Cand, rhs: Cand) bool {
+                if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
+                return lhs.idx > rhs.idx;
+            }
+        }.less);
+        cands.items.len = max_jev_candidates;
+        std.mem.sort(Cand, cands.items, {}, struct {
+            fn less(_: void, lhs: Cand, rhs: Cand) bool {
+                return lhs.idx < rhs.idx;
+            }
+        }.less);
+    }
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    var f = true;
+    try rb.beginObject(ar);
+    try rb.fieldString(ar, &f, "model", prov.model);
+    try rb.fieldKey(ar, &f, "state");
+    try rb.beginObject(ar);
+    var sf = true;
+    try rb.fieldString(ar, &sf, "source_agent", source_name);
+    try rb.fieldString(ar, &sf, "target_agent", target_name);
+    try rb.fieldString(ar, &sf, "handoff_mode", @tagName(mode));
+    try rb.fieldString(ar, &sf, "new_user_prompt", truncateUtf8(std.mem.trim(u8, user_prompt, " \t\r\n"), 1400));
+    try rb.fieldKey(ar, &sf, "candidate_turns");
+    try rb.beginArray(ar);
+    for (cands.items, 0..) |cand, ci| {
+        if (ci > 0) try rb.appendByte(ar, ',');
+        const it = &items[cand.idx];
+        const excerpt = try compactSingleLineAlloc(ar, it.text, 260);
+        const tid = try std.fmt.allocPrint(ar, "t{d}", .{cand.idx});
+        var cf = true;
+        try rb.beginObject(ar);
+        try rb.fieldString(ar, &cf, "id", tid);
+        try rb.fieldInt(ar, &cf, "seq", it.seq);
+        try rb.fieldString(ar, &cf, "role", it.role);
+        try rb.fieldString(ar, &cf, "excerpt", excerpt);
+        try rb.endObject(ar);
+    }
+    try rb.endArray(ar);
+    try rb.endObject(ar);
+
+    try rb.fieldKey(ar, &f, "questions");
+    try rb.beginObject(ar);
+    var qf = true;
+    for (cands.items) |cand| {
+        const it = &items[cand.idx];
+        const qkey = try std.fmt.allocPrint(ar, "keep_{d}", .{cand.idx});
+        const instr = try std.fmt.allocPrint(
+            ar,
+            "Is historical turn t{d} (seq={d}, {s}) relevant or necessary context for the target agent to handle new_user_prompt accurately (e.g. constraints, bugs, decisions, architecture, or active subtasks), rather than unrelated or superseded chatter?",
+            .{ cand.idx, it.seq, it.role },
+        );
+        try rb.fieldKey(ar, &qf, qkey);
+        try rb.beginObject(ar);
+        var qof = true;
+        try rb.fieldString(ar, &qof, "type", "noul");
+        try rb.fieldString(ar, &qof, "instructions", instr);
+        try rb.endObject(ar);
+    }
+    try rb.endObject(ar);
+    try rb.endObject(ar);
+
+    const resp = judge.decideWithCancel(ar, prov, rb.buf.items, jev_handoff_timeout_ms, cancel) catch return null;
+    if (resp.answers.count() == 0) return null;
+
+    const scores = try a.alloc(?f64, items.len);
+    @memset(scores, null);
+    var any_scored = false;
+    for (cands.items) |cand| {
+        const qkey = try std.fmt.allocPrint(ar, "keep_{d}", .{cand.idx});
+        if (resp.answers.get(qkey)) |ans| {
+            if (ans.noul) |prob| {
+                scores[cand.idx] = std.math.clamp(prob, 0.0, 1.0);
+                any_scored = true;
+            }
+        }
+    }
+    if (!any_scored) {
+        a.free(scores);
+        return null;
+    }
+    return scores;
 }
 
 /// Build the structured four-layer `HandoffBundle` from Kephal's persisted SQLite timeline
@@ -1143,9 +1264,84 @@ pub fn buildHandoffBundleAlloc(
         verbatim_tokens += estimateTokens(it.text) + 12 + it.tools.items.len * 8 + it.tool_notes.items.len * 45;
     }
 
-    if (verbatim_tokens <= conv_budget) {
+    // Identify protected P0 anchors before optional Jev context-pruning evaluation.
+    const locked_p0 = try a.alloc(bool, n);
+    defer a.free(locked_p0);
+    @memset(locked_p0, false);
+    const last_idx = n - 1;
+    locked_p0[last_idx] = true;
+    if (!items.items[last_idx].is_user and last_idx > 0) {
+        var k = last_idx;
+        while (k > 0) {
+            k -= 1;
+            if (items.items[k].is_user) {
+                locked_p0[k] = true;
+                break;
+            }
+        }
+    }
+    if (!is_delta) {
+        for (items.items, 0..) |it, idx| {
+            if (it.is_user) {
+                locked_p0[idx] = true;
+                break;
+            }
+        }
+    }
+    {
+        var steer_kept: usize = 0;
+        var idx = n;
+        while (idx > 0 and steer_kept < 4) {
+            idx -= 1;
+            if (items.items[idx].is_steer or items.items[idx].is_decision) {
+                locked_p0[idx] = true;
+                steer_kept += 1;
+            }
+        }
+    }
+
+    // Optional opt-in System One (Jev) context-pruning judgment on agent handoff.
+    const jev_scores: ?[]?f64 = if (settings_snap) |snap|
+        try evaluateJevPruneScoresAlloc(a, snap, user_part, source_name, target_name, opts.mode, items.items, locked_p0, opts.cancel)
+    else
+        null;
+    defer if (jev_scores) |sc| a.free(sc);
+
+    var jev_pruned = false;
+    var jev_kept: usize = 0;
+    var jev_dropped: usize = 0;
+    var jev_has_drops = false;
+    if (jev_scores) |scores| {
+        jev_pruned = true;
+        for (scores) |maybe_p| {
+            if (maybe_p) |prob| {
+                if (prob < jev_drop_threshold) {
+                    jev_dropped += 1;
+                    jev_has_drops = true;
+                } else {
+                    jev_kept += 1;
+                }
+            }
+        }
+    }
+
+    if (verbatim_tokens <= conv_budget and !jev_has_drops) {
         const recent_detail_floor = if (n > 4) n - 4 else 0;
         for (items.items, 0..) |*it, idx| {
+            const res = try formatItemBodyAlloc(a, it, std.math.maxInt(usize), idx >= recent_detail_floor, escape_agy);
+            slot_body[idx] = res.body;
+            slot_state[idx] = .full;
+            slot_trunc[idx] = false;
+        }
+    } else if (verbatim_tokens <= conv_budget and jev_has_drops) {
+        // Jev actively pruned irrelevant turns even when raw length fit the budget:
+        // keep P0 anchors and Jev-approved turns verbatim, and move Jev-dropped turns to Layer 3.
+        const recent_detail_floor = if (n > 4) n - 4 else 0;
+        const scores = jev_scores.?;
+        for (items.items, 0..) |*it, idx| {
+            if (!locked_p0[idx]) {
+                if (scores[idx]) |prob| if (prob < jev_drop_threshold) continue;
+            }
             const res = try formatItemBodyAlloc(a, it, std.math.maxInt(usize), idx >= recent_detail_floor, escape_agy);
             slot_body[idx] = res.body;
             slot_state[idx] = .full;
@@ -1187,7 +1383,6 @@ pub fn buildHandoffBundleAlloc(
         };
 
         // P0-1: Latest turn (always force the newest item + preceding user message so continuity never breaks).
-        const last_idx = n - 1;
         try PlaceHelper.tryPlaceFull(a, items.items, slot_state, slot_body, slot_trunc, &remaining, last_idx, max_recent_msg_tokens, true, escape_agy, true);
         if (!items.items[last_idx].is_user and last_idx > 0) {
             var k = last_idx;
@@ -1223,7 +1418,31 @@ pub fn buildHandoffBundleAlloc(
             }
         }
 
-        // P1: Query-relevance boost for earlier turns matching the new user message!
+        // P1: Query-relevance boost (Jev semantic relevance + lexical match fallback).
+        if (remaining > 300) {
+            if (jev_scores) |scores| {
+                const JevScored = struct { idx: usize, prob: f64 };
+                var j_scored: std.ArrayList(JevScored) = .empty;
+                defer j_scored.deinit(a);
+                for (items.items, 0..) |_, idx| {
+                    if (slot_state[idx] == .full) continue;
+                    if (scores[idx]) |prob| {
+                        if (prob >= jev_keep_threshold) try j_scored.append(a, .{ .idx = idx, .prob = prob });
+                    }
+                }
+                std.mem.sort(JevScored, j_scored.items, {}, struct {
+                    fn lessThan(_: void, lhs: JevScored, rhs: JevScored) bool {
+                        if (lhs.prob != rhs.prob) return lhs.prob > rhs.prob;
+                        return lhs.idx > rhs.idx;
+                    }
+                }.lessThan);
+                const promote_n = @min(j_scored.items.len, max_relevance_promoted + 2);
+                for (j_scored.items[0..promote_n]) |sc| {
+                    if (remaining < 200) break;
+                    try PlaceHelper.tryPlaceFull(a, items.items, slot_state, slot_body, slot_trunc, &remaining, sc.idx, max_promoted_msg_tokens, sc.idx >= detail_start, escape_agy, false);
+                }
+            }
+        }
         if (recent_start > 0 and remaining > 300) {
             const terms = try extractQueryTermsAlloc(a, user_part);
             defer a.free(terms);
@@ -1233,6 +1452,9 @@ pub fn buildHandoffBundleAlloc(
                 defer scored.deinit(a);
                 for (items.items[0..recent_start], 0..) |*it, idx| {
                     if (slot_state[idx] == .full) continue;
+                    if (jev_scores) |scores| {
+                        if (scores[idx]) |prob| if (prob < jev_drop_threshold) continue;
+                    }
                     const sc = scoreItemRelevance(it, terms);
                     if (sc >= 2) try scored.append(a, .{ .idx = idx, .score = sc });
                 }
@@ -1251,22 +1473,28 @@ pub fn buildHandoffBundleAlloc(
             }
         }
 
-        // P2: Recent window high-fidelity (newest to oldest).
+        // P2: Recent window high-fidelity (newest to oldest; skip turns Jev marked irrelevant).
         {
             var idx = n;
             while (idx > recent_start) {
                 idx -= 1;
                 if (slot_state[idx] == .full) continue;
+                if (jev_scores) |scores| {
+                    if (scores[idx]) |prob| if (prob < jev_drop_threshold) continue;
+                }
                 try PlaceHelper.tryPlaceFull(a, items.items, slot_state, slot_body, slot_trunc, &remaining, idx, max_recent_msg_tokens, idx >= detail_start, escape_agy, false);
             }
         }
 
-        // P3: Earlier summary lines (newest to oldest with remaining budget).
+        // P3: Earlier summary lines (newest to oldest; skip turns Jev pruned into Layer 3).
         {
             var idx = n;
             while (idx > 0 and remaining >= 32) {
                 idx -= 1;
                 if (slot_state[idx] != .none) continue;
+                if (jev_scores) |scores| {
+                    if (scores[idx]) |prob| if (prob < jev_drop_threshold) continue;
+                }
                 const line = try formatSummaryLineAlloc(a, &items.items[idx], escape_agy);
                 const cost = estimateTokens(line) + 8;
                 if (cost > remaining) {
@@ -1374,6 +1602,9 @@ pub fn buildHandoffBundleAlloc(
         .messages = try sel_list.toOwnedSlice(a),
         .omitted_block = omitted_block,
         .total_omitted = total_omitted,
+        .jev_pruned = jev_pruned,
+        .jev_kept = jev_kept,
+        .jev_dropped = jev_dropped,
     };
 }
 
@@ -1527,6 +1758,116 @@ fn appendCodexMessageItem(
 }
 
 /// High-level convenience: build inline handoff prompt string using explicit `BuildOptions`.
+/// Background future that builds the 4-layer `HandoffBundle` (including any
+/// opt-in Jev `/v1/systemone` relevance scoring) concurrently with target agent
+/// subprocess spawn and protocol handshake (`initialize`, `session/new`,
+/// `thread/start`, `get_state`, `opencode serve` startup).
+pub const Prefetch = struct {
+    a: Allocator,
+    daemon: *Daemon,
+    spec: *const LiveTurnSpec,
+    query_prompt: []u8,
+    opts: BuildOptions,
+    cancel_flag: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    done: bool = false,
+    result: ?HandoffBundle = null,
+
+    pub const AwaitResult = union(enum) {
+        hit: *const HandoffBundle,
+        empty,
+        mismatch,
+    };
+
+    pub fn start(
+        a: Allocator,
+        daemon: *Daemon,
+        spec: *const LiveTurnSpec,
+        query_prompt: []const u8,
+        opts: BuildOptions,
+    ) ?*Prefetch {
+        if (opts.mode == .none) return null;
+        const self = a.create(Prefetch) catch return null;
+        const qcopy = a.dupe(u8, query_prompt) catch {
+            a.destroy(self);
+            return null;
+        };
+        self.* = .{
+            .a = a,
+            .daemon = daemon,
+            .spec = spec,
+            .query_prompt = qcopy,
+            .opts = opts,
+        };
+        self.thread = std.Thread.spawn(.{}, workerMain, .{self}) catch {
+            // Fall back cleanly to synchronous path if OS thread spawn fails.
+            a.free(qcopy);
+            a.destroy(self);
+            return null;
+        };
+        return self;
+    }
+
+    fn workerMain(self: *Prefetch) void {
+        var run_opts = self.opts;
+        run_opts.cancel = &self.cancel_flag;
+        self.result = buildHandoffBundleAlloc(self.a, self.daemon, self.spec, self.query_prompt, run_opts) catch null;
+    }
+
+    /// Wait for the background handoff build once (subsequent calls are O(1) cache hits).
+    pub fn awaitMatching(self: *Prefetch, want_mode: Mode, want_after_seq: i64) AwaitResult {
+        if (!self.done) {
+            if (self.thread) |th| {
+                th.join();
+                self.thread = null;
+            }
+            self.done = true;
+        }
+        if (self.opts.mode != want_mode) return .mismatch;
+        if (want_mode == .delta and self.opts.after_seq != want_after_seq) return .mismatch;
+        if (self.result) |*b| return .{ .hit = b };
+        return .empty;
+    }
+
+    pub fn cancel(self: *Prefetch) void {
+        self.cancel_flag.store(true, .release);
+    }
+
+    pub fn deinit(self: *Prefetch) void {
+        self.cancel_flag.store(true, .release);
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        if (self.result) |*b| {
+            b.deinit(self.a);
+            self.result = null;
+        }
+        self.a.free(self.query_prompt);
+        const alloc = self.a;
+        alloc.destroy(self);
+    }
+};
+
+pub fn buildCodexInjectItemsFromSpecAlloc(
+    a: Allocator,
+    daemon: *Daemon,
+    spec: *const LiveTurnSpec,
+    latest_user_prompt: []const u8,
+    opts: BuildOptions,
+) !?[]u8 {
+    if (spec.handoff_prefetch) |pf| {
+        switch (pf.awaitMatching(opts.mode, opts.after_seq)) {
+            .hit => |bundle| return try renderCodexInjectItemsJsonAlloc(a, bundle),
+            .empty => return null,
+            .mismatch => {},
+        }
+    }
+    var bundle = (try buildHandoffBundleAlloc(a, daemon, spec, latest_user_prompt, opts)) orelse return null;
+    defer bundle.deinit(a);
+    return try renderCodexInjectItemsJsonAlloc(a, &bundle);
+}
+
 pub fn buildInlineHandoffAlloc(
     a: Allocator,
     daemon: *Daemon,
@@ -1534,6 +1875,13 @@ pub fn buildInlineHandoffAlloc(
     latest_user_prompt: []const u8,
     opts: BuildOptions,
 ) !?[]u8 {
+    if (spec.handoff_prefetch) |pf| {
+        switch (pf.awaitMatching(opts.mode, opts.after_seq)) {
+            .hit => |bundle| return try renderInlinePromptAlloc(a, bundle, spec.runtime, latest_user_prompt),
+            .empty => return null,
+            .mismatch => {},
+        }
+    }
     var bundle = (try buildHandoffBundleAlloc(a, daemon, spec, latest_user_prompt, opts)) orelse return null;
     defer bundle.deinit(a);
     return try renderInlinePromptAlloc(a, &bundle, spec.runtime, latest_user_prompt);
@@ -1679,4 +2027,122 @@ test "buildHandoffBundleAlloc promotes query-relevant earlier turn, uses delta m
     defer parsed_inject.deinit();
     try std.testing.expect(parsed_inject.value == .array);
     try std.testing.expect(parsed_inject.value.array.items.len >= 2);
+}
+
+test "buildHandoffBundleAlloc uses opt-in Jev System One pruning when configured and enabled" {
+    const http = @import("../net/http.zig");
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-handoff-jev");
+    defer d.deinit();
+
+    const JevPruneMock = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            _ = req;
+            // Mark index 2 (relevant constraint) high (0.95) and indices 3,4 (off-topic lunch chatter) low (0.05).
+            http.LoopbackServer.writeResponse(std.heap.c_allocator, fd, 200, "application/json",
+                \\{"model":"jev-1.16.0","answers":{
+                \\  "keep_1":{"type":"noul","noul":0.85},
+                \\  "keep_2":{"type":"noul","noul":0.95},
+                \\  "keep_3":{"type":"noul","noul":0.05},
+                \\  "keep_4":{"type":"noul","noul":0.04}
+                \\},"usage":{"input_tokens":80,"output_tokens":0}}
+            );
+        }
+    };
+    var mock = JevPruneMock{};
+    const srv = try http.LoopbackServer.start(std.heap.c_allocator, &mock, JevPruneMock.handle);
+    defer srv.stop();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/h-jev\",\"Name\":\"HJev\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+
+    const tc = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"JevPrune\",\"Runtime\":\"codex\"}}", .{parsed_p.value.ID});
+    defer a.free(tc);
+    const t = try d.dispatchRpc("thread.create", "", tc, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+    const tid = parsed_t.value.ID;
+
+    try d.store.upsertTimelineEntry("j1", tid, "r1", 1, "{\"ID\":\"j1\",\"RunID\":\"r1\",\"Runtime\":\"codex\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"Main goal: optimize database pool\"}");
+    try d.store.upsertTimelineEntry("j2", tid, "r1", 2, "{\"ID\":\"j2\",\"RunID\":\"r1\",\"Runtime\":\"codex\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"Starting DB pool optimization.\"}");
+    try d.store.upsertTimelineEntry("j3", tid, "r2", 3, "{\"ID\":\"j3\",\"RunID\":\"r2\",\"Runtime\":\"codex\",\"Seq\":3,\"Kind\":\"input\",\"Text\":\"Keep max connections strictly <= 32\"}");
+    try d.store.upsertTimelineEntry("j4", tid, "r3", 4, "{\"ID\":\"j4\",\"RunID\":\"r3\",\"Runtime\":\"codex\",\"Seq\":4,\"Kind\":\"input\",\"Text\":\"Unrelated off-topic note about lunch menu\"}");
+    try d.store.upsertTimelineEntry("j5", tid, "r3", 5, "{\"ID\":\"j5\",\"RunID\":\"r3\",\"Runtime\":\"codex\",\"Seq\":5,\"Kind\":\"assistant\",\"Text\":\"Lunch menu noted: ramen.\"}");
+    try d.store.upsertTimelineEntry("j6", tid, "r4", 6, "{\"ID\":\"j6\",\"RunID\":\"r4\",\"Runtime\":\"codex\",\"Seq\":6,\"Kind\":\"input\",\"Text\":\"Verify pool drain timeout\"}");
+    try d.store.upsertTimelineEntry("j7", tid, "r4", 7, "{\"ID\":\"j7\",\"RunID\":\"r4\",\"Runtime\":\"codex\",\"Seq\":7,\"Kind\":\"assistant\",\"Text\":\"Drain timeout verified.\"}");
+
+    const spec: LiveTurnSpec = .{
+        .run_id = @constCast("r-now"),
+        .thread_id = @constCast(tid),
+        .writer_id = @constCast("w1"),
+        .epoch = 1,
+        .runtime = @constCast("claude"),
+        .model = @constCast("claude-sonnet-4-6"),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast("/tmp/h-jev"),
+        .prompt = @constCast("Tune the pool connection cap"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+
+    // 1. Jev provider configured, but handoff_prune_enabled = false -> 0 Jev calls, lunch chatter stays verbatim.
+    const cfg_off = try std.fmt.allocPrint(a,
+        \\{{"jev":{{"handoff_prune_enabled":false}},"model_providers":[{{"id":"typesafe-jev","api":"jev","base_url":"http://127.0.0.1:{d}","enabled":true,"models":[{{"id":"jev-1.16.0","enabled":true}}]}}]}}
+    , .{srv.port});
+    defer a.free(cfg_off);
+    const s_off = try d.dispatchRpc("settings.save", "", cfg_off, false);
+    defer s_off.deinit(a);
+
+    var b_off = (try buildHandoffBundleAlloc(a, d, &spec, spec.prompt, .{ .mode = .full, .target_context_window = 200_000 })) orelse return error.MissingBundle;
+    defer b_off.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.acquire));
+    try std.testing.expect(!b_off.jev_pruned);
+
+    // 2. Enable handoff_prune_enabled = true -> Jev prunes off-topic turns (indices 3,4) while keeping P0 & high-relevance turns!
+    const s_on = try d.dispatchRpc("settings.patch", "", "{\"jev\":{\"handoff_prune_enabled\":true}}", false);
+    defer s_on.deinit(a);
+
+    var b_on = (try buildHandoffBundleAlloc(a, d, &spec, spec.prompt, .{ .mode = .full, .target_context_window = 200_000 })) orelse return error.MissingBundle;
+    defer b_on.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), mock.calls.load(.acquire));
+    try std.testing.expect(b_on.jev_pruned);
+    try std.testing.expectEqual(@as(usize, 2), b_on.jev_dropped);
+    const rendered = try renderInlinePromptAlloc(a, &b_on, "claude", spec.prompt);
+    defer a.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Keep max connections strictly <= 32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Lunch menu noted: ramen.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "thread_history_search") != null);
+
+    // 3. Prefetch overlaps Jev scoring with target startup and serves both Codex inject_items
+    //    and inline fallback from the single prefetched bundle (mock.calls increments by exactly 1!).
+    const pf_opts: BuildOptions = .{ .mode = .full, .target_context_window = 200_000 };
+    var spec_pf = spec;
+    spec_pf.handoff_prefetch = Prefetch.start(a, d, &spec_pf, spec_pf.prompt, pf_opts);
+    defer if (spec_pf.handoff_prefetch) |pf| {
+        pf.deinit();
+        spec_pf.handoff_prefetch = null;
+    };
+    try std.testing.expect(spec_pf.handoff_prefetch != null);
+
+    const inj = (try buildCodexInjectItemsFromSpecAlloc(a, d, &spec_pf, spec_pf.prompt, pf_opts)) orelse return error.MissingInjectItems;
+    defer a.free(inj);
+    try std.testing.expect(std.mem.indexOf(u8, inj, "Keep max connections strictly <= 32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inj, "Lunch menu noted: ramen.") == null);
+
+    const inl = (try buildInlineHandoffAlloc(a, d, &spec_pf, spec_pf.prompt, pf_opts)) orelse return error.MissingInline;
+    defer a.free(inl);
+    try std.testing.expect(std.mem.indexOf(u8, inl, "Keep max connections strictly <= 32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inl, "Lunch menu noted: ramen.") == null);
+
+    // Strictly ONE extra Jev call across BOTH consumers (1 from step 2 + 1 from Prefetch = 2 total).
+    try std.testing.expectEqual(@as(usize, 2), mock.calls.load(.acquire));
 }

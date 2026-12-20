@@ -58,6 +58,26 @@ const Fake = struct {
         if (std.mem.eql(u8, t, "/e401/v1/models")) return http.LoopbackServer.writeResponse(a, fd, 401, json, "{\"error\":\"invalid key\"}");
         if (std.mem.eql(u8, t, "/e500/v1/models")) return http.LoopbackServer.writeResponse(a, fd, 500, "text/plain", e500_body);
         if (std.mem.eql(u8, t, "/badjson/v1/models")) return http.LoopbackServer.writeResponse(a, fd, 200, json, "{not json");
+        // Jev (TypeSafe cloud style: /v1/models returns decision models with Bearer auth).
+        if (std.mem.eql(u8, t, "/jev-cloud/v1/models")) {
+            if (!std.mem.eql(u8, req.header("Authorization") orelse "", "Bearer jv_live_ok"))
+                return http.LoopbackServer.writeResponse(a, fd, 401, json, "{\"error\":\"unauthorized\"}");
+            return http.LoopbackServer.writeResponse(a, fd, 200, json,
+                \\{"data":[{"id":"jev-1.16.0","name":"Jev 1.16","type":"decision","limit":{"context":262144}},{"id":"jev-latest","name":"Jev Latest","type":"decision","limit":{"context":64000}}]}
+            );
+        }
+        // Local OpenJev / MuDe style: no /v1/models (404), exposes /health + /v1/systemone.
+        if (std.mem.eql(u8, t, "/jev-local/health")) {
+            return http.LoopbackServer.writeResponse(a, fd, 200, json,
+                \\{"ready":true,"model":"mude-1.0","max_input_tokens":32768}
+            );
+        }
+        // Minimal System One relay: only POST /v1/systemone exists.
+        if (std.mem.eql(u8, t, "/jev-only/v1/systemone")) {
+            return http.LoopbackServer.writeResponse(a, fd, 200, json,
+                \\{"model":"jev-1.16.0","answers":{"reachable":{"type":"noul","noul":0.99}},"usage":{"input_tokens":12,"output_tokens":0}}
+            );
+        }
         http.LoopbackServer.writeResponse(a, fd, 404, json, "{}");
     }
 };
@@ -509,4 +529,39 @@ test "Magpie auto-sync runs at daemon start and on forced runtime probes" {
     const r = try d.dispatchRpc("probe", "", "{\"Runtime\":\"dim\",\"Force\":true}", false);
     r.deinit(a);
     try std.testing.expect(T.hasMagpie(d));
+}
+
+test "providers.fetch_models and test_connection support Jev cloud /v1/models, local /health, and /v1/systemone fallback" {
+    const a = std.testing.allocator;
+    var e = try Env.create(a);
+    defer e.deinit(a);
+    const port = e.srv.port;
+
+    // 1. TypeSafe Jev cloud (/v1/models preserves type="decision" models, strips /v1/systemone suffix).
+    const cloud = try e.call(a, "providers.fetch_models", "{{\"api\":\"jev\",\"base_url\":\"http://127.0.0.1:{d}/jev-cloud/v1/systemone\",\"api_key\":\"jv_live_ok\"}}", .{port});
+    defer a.free(cloud);
+    const cr = try Gui.parse(Gui.FetchResult, a, cloud);
+    defer cr.deinit();
+    try std.testing.expectEqualStrings("", cr.value.@"error");
+    try std.testing.expectEqual(@as(usize, 2), cr.value.models.?.len);
+    try std.testing.expectEqualStrings("jev-1.16.0", cr.value.models.?[0].id);
+    try std.testing.expectEqual(@as(i64, 262_144), cr.value.models.?[0].context_window);
+
+    // 2. Local OpenJev / MuDe fallback to /health when /v1/models returns 404.
+    const local = try e.call(a, "providers.fetch_models", "{{\"api\":\"jev\",\"base_url\":\"http://127.0.0.1:{d}/jev-local\"}}", .{port});
+    defer a.free(local);
+    const lr = try Gui.parse(Gui.FetchResult, a, local);
+    defer lr.deinit();
+    try std.testing.expectEqualStrings("", lr.value.@"error");
+    try std.testing.expectEqual(@as(usize, 1), lr.value.models.?.len);
+    try std.testing.expectEqualStrings("mude-1.0", lr.value.models.?[0].id);
+    try std.testing.expectEqual(@as(i64, 32_768), lr.value.models.?[0].context_window);
+
+    // 3. Minimal System One relay without /v1/models or /health passes test_connection via POST /v1/systemone.
+    const probe = try e.call(a, "providers.test_connection", "{{\"api\":\"jev\",\"base_url\":\"http://127.0.0.1:{d}/jev-only\",\"test_model\":\"jev-1.16.0\"}}", .{port});
+    defer a.free(probe);
+    const pr = try Gui.parse(Gui.TestResult, a, probe);
+    defer pr.deinit();
+    try std.testing.expect(pr.value.ok);
+    try std.testing.expectEqualStrings("jev-1.16.0", pr.value.sample_model);
 }

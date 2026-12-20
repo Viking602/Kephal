@@ -131,6 +131,7 @@ pub fn save(d: anytype, method: Str, raw: Str) ![]u8 {
                 .{ "updater", wire.UpdaterConfig },
                 .{ "storage", wire.StorageConfig },
                 .{ "proxy", wire.ProxyConfig },
+                .{ "jev", wire.JevConfig },
             }) |pair| {
                 if (same(key, pair[0])) {
                     try merge(a, &root, key, value);

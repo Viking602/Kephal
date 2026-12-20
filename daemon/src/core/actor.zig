@@ -526,6 +526,30 @@ pub const Daemon = struct {
         }
     }
 
+    pub fn getActivePid(self: *Daemon, run_id: []const u8) ?std.process.Child.Id {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(io);
+        defer self.pid_mu.unlock(io);
+        return self.active_pids.get(run_id);
+    }
+
+    pub fn isRunSteerInFlight(self: *Daemon, run_id: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(io);
+        defer self.pid_mu.unlock(io);
+        const ctrl = self.active_controls.getPtr(run_id) orelse return false;
+        if (ctrl.agy_in_flight) |cnt| {
+            if (cnt.load(.acquire) > 1) return true;
+        }
+        if (ctrl.steer_split) |flag| {
+            if (flag.load(.acquire)) return true;
+        }
+        if (ctrl.dim_inbox) |box| {
+            if (box.hasPending()) return true;
+        }
+        return false;
+    }
+
     pub fn isRunCancelled(self: *Daemon, run_id: []const u8) bool {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pid_mu.lockUncancelable(io);
@@ -871,6 +895,81 @@ pub const Daemon = struct {
         }
     }
 
+    fn sendControlInterruptLocked(self: *Daemon, run_id: []const u8) bool {
+        const ctrl = self.active_controls.getPtr(run_id) orelse return false;
+        switch (ctrl.kind) {
+            .codex => if (ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0) {
+                const rpc_id = ctrl.next_rpc_id;
+                ctrl.next_rpc_id += 1;
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.allocator);
+                var f = true;
+                if (rb.beginObject(self.allocator)) |_| {
+                    rb.fieldString(self.allocator, &f, "jsonrpc", "2.0") catch {};
+                    rb.fieldInt(self.allocator, &f, "id", rpc_id) catch {};
+                    rb.fieldString(self.allocator, &f, "method", "turn/interrupt") catch {};
+                    rb.fieldKey(self.allocator, &f, "params") catch {};
+                    var pf = true;
+                    rb.beginObject(self.allocator) catch {};
+                    rb.fieldString(self.allocator, &pf, "threadId", ctrl.codex_thread_id) catch {};
+                    rb.fieldString(self.allocator, &pf, "turnId", ctrl.codex_turn_id) catch {};
+                    rb.endObject(self.allocator) catch {};
+                    rb.endObject(self.allocator) catch {};
+                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch return false;
+                    return true;
+                } else |_| {}
+            },
+            .agy => if (ctrl.codex_thread_id.len > 0) {
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.allocator);
+                var f = true;
+                if (rb.beginObject(self.allocator)) |_| {
+                    rb.fieldString(self.allocator, &f, "jsonrpc", "2.0") catch {};
+                    rb.fieldString(self.allocator, &f, "method", "session/cancel") catch {};
+                    rb.fieldKey(self.allocator, &f, "params") catch {};
+                    var pf = true;
+                    rb.beginObject(self.allocator) catch {};
+                    rb.fieldString(self.allocator, &pf, "sessionId", ctrl.codex_thread_id) catch {};
+                    rb.endObject(self.allocator) catch {};
+                    rb.endObject(self.allocator) catch {};
+                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch return false;
+                    return true;
+                } else |_| {}
+            },
+            .claude => {
+                const rpc_id = ctrl.next_rpc_id;
+                ctrl.next_rpc_id += 1;
+                var int_buf: [160]u8 = undefined;
+                if (std.fmt.bufPrint(
+                    &int_buf,
+                    "{{\"type\":\"control_request\",\"request_id\":\"cancel-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}",
+                    .{rpc_id},
+                )) |int_line| {
+                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, int_line) catch return false;
+                    return true;
+                } else |_| {}
+            },
+            .pi => {
+                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"clear_queue\"}") catch {};
+                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"abort\"}") catch return false;
+                return true;
+            },
+            // The Dim turn loop polls the cancel / watchdog flag and stops the session itself.
+            .dim => return true,
+        }
+        return false;
+    }
+
+    /// Gracefully ask an active runtime to stop its current turn on stdin without
+    /// marking the run user-cancelled (`cancelled_runs`) or terminating the OS process.
+    /// Used by `TurnStallWatchdog` so already-completed replies settle as `completed`.
+    pub fn sendGracefulTurnInterrupt(self: *Daemon, run_id: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(io);
+        defer self.pid_mu.unlock(io);
+        return self.sendControlInterruptLocked(run_id);
+    }
+
     pub fn cancelActiveRun(self: *Daemon, run_id: []const u8) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pid_mu.lockUncancelable(io);
@@ -881,64 +980,7 @@ pub const Daemon = struct {
             } else |_| {}
         }
         // Gracefully signal runtime interrupt/cancel on the live stdin before terminating OS process.
-        if (self.active_controls.getPtr(run_id)) |ctrl| {
-            switch (ctrl.kind) {
-                .codex => if (ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0) {
-                    const rpc_id = ctrl.next_rpc_id;
-                    ctrl.next_rpc_id += 1;
-                    var rb: shared.json_raw.RawBuilder = .{};
-                    defer rb.deinit(self.allocator);
-                    var f = true;
-                    if (rb.beginObject(self.allocator)) |_| {
-                        rb.fieldString(self.allocator, &f, "jsonrpc", "2.0") catch {};
-                        rb.fieldInt(self.allocator, &f, "id", rpc_id) catch {};
-                        rb.fieldString(self.allocator, &f, "method", "turn/interrupt") catch {};
-                        rb.fieldKey(self.allocator, &f, "params") catch {};
-                        var pf = true;
-                        rb.beginObject(self.allocator) catch {};
-                        rb.fieldString(self.allocator, &pf, "threadId", ctrl.codex_thread_id) catch {};
-                        rb.fieldString(self.allocator, &pf, "turnId", ctrl.codex_turn_id) catch {};
-                        rb.endObject(self.allocator) catch {};
-                        rb.endObject(self.allocator) catch {};
-                        executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch {};
-                    } else |_| {}
-                },
-                .agy => if (ctrl.codex_thread_id.len > 0) {
-                    var rb: shared.json_raw.RawBuilder = .{};
-                    defer rb.deinit(self.allocator);
-                    var f = true;
-                    if (rb.beginObject(self.allocator)) |_| {
-                        rb.fieldString(self.allocator, &f, "jsonrpc", "2.0") catch {};
-                        rb.fieldString(self.allocator, &f, "method", "session/cancel") catch {};
-                        rb.fieldKey(self.allocator, &f, "params") catch {};
-                        var pf = true;
-                        rb.beginObject(self.allocator) catch {};
-                        rb.fieldString(self.allocator, &pf, "sessionId", ctrl.codex_thread_id) catch {};
-                        rb.endObject(self.allocator) catch {};
-                        rb.endObject(self.allocator) catch {};
-                        executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch {};
-                    } else |_| {}
-                },
-                .claude => {
-                    const rpc_id = ctrl.next_rpc_id;
-                    ctrl.next_rpc_id += 1;
-                    var int_buf: [160]u8 = undefined;
-                    if (std.fmt.bufPrint(
-                        &int_buf,
-                        "{{\"type\":\"control_request\",\"request_id\":\"cancel-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}",
-                        .{rpc_id},
-                    )) |int_line| {
-                        executor.writeJsonLine(ctrl.io, ctrl.stdin_f, int_line) catch {};
-                    } else |_| {}
-                },
-                .pi => {
-                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"clear_queue\"}") catch {};
-                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"abort\"}") catch {};
-                },
-                // The Dim turn loop polls the cancel flag and stops the session itself.
-                .dim => {},
-            }
-        }
+        _ = self.sendControlInterruptLocked(run_id);
         if (self.active_pids.get(run_id)) |pid| {
             thread_lock.terminateChild(pid, false);
         }
@@ -949,6 +991,22 @@ pub const Daemon = struct {
     pub fn isBotRunLocked(self: *Daemon, thread_id: []const u8) bool {
         const lease = self.thread_leases.get(thread_id) orelse return false;
         return lease.bot_dispatch;
+    }
+
+    pub fn isBotRun(self: *Daemon, thread_id: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        return self.isBotRunLocked(thread_id);
+    }
+
+    pub fn hasWatchdogExternalBlocker(self: *Daemon, thread_id: []const u8, run_id: []const u8, exclude_card_id: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        if (self.store.hasPendingApprovalForThreadOrRun(thread_id, run_id, exclude_card_id)) return true;
+        if (self.store.hasActiveChildTaskForThread(thread_id)) return true;
+        return false;
     }
 
     fn releaseThreadLeaseLocked(self: *Daemon, thread_id: []const u8, run_id: []const u8, epoch: u64) bool {
@@ -1653,10 +1711,7 @@ pub const Daemon = struct {
         self.store.updateThreadJson(thread_id, updated) catch {};
     }
 
-    fn jsonGetStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-        const v = obj.get(key) orelse return "";
-        return if (v == .string) v.string else "";
-    }
+    const jsonGetStr = @import("shared").fields.string;
 
     fn normalizePermissionMode(mode: []const u8) ?[]const u8 {
         const s = std.mem.trim(u8, mode, " \t\r\n");
@@ -6271,4 +6326,129 @@ test "Issue #61: runLiveTurnThread always releases lock and lease and drains que
     const r2_raw = (try d.store.getRunJsonAlloc("r-queued-2")).?;
     defer a.free(r2_raw);
     try std.testing.expect(std.mem.indexOf(u8, r2_raw, "\"State\":\"completed\"") != null);
+}
+
+test "sendGracefulTurnInterrupt signals Codex, AGY, Claude, and Pi without setting cancelled_runs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    // 1. Codex -> turn/interrupt
+    {
+        var f = try tmp.dir.createFile(io, "codex_int.jsonl", .{ .read = true, .truncate = true });
+        defer f.close(io);
+        d.registerCodexControl("r-codex", "t1", 1, io, &f, "ct-1");
+        defer d.unregisterCodexControl("r-codex");
+        d.updateCodexTurnId("r-codex", "turn-9");
+        try std.testing.expect(d.sendGracefulTurnInterrupt("r-codex"));
+        try std.testing.expect(!d.isRunCancelled("r-codex"));
+        const raw = try tmp.dir.readFileAlloc(io, "codex_int.jsonl", a, .limited(4096));
+        defer a.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"method\":\"turn/interrupt\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"turnId\":\"turn-9\"") != null);
+    }
+
+    // 2. AGY -> session/cancel
+    {
+        var f = try tmp.dir.createFile(io, "agy_int.jsonl", .{ .read = true, .truncate = true });
+        defer f.close(io);
+        var in_flight: std.atomic.Value(i32) = .init(1);
+        var split: std.atomic.Value(bool) = .init(false);
+        d.registerAgyControl("r-agy", "t2", 1, io, &f, "agy-sid-1", &in_flight, &split);
+        defer d.unregisterCodexControl("r-agy");
+        try std.testing.expect(!d.isRunSteerInFlight("r-agy"));
+        in_flight.store(2, .release);
+        try std.testing.expect(d.isRunSteerInFlight("r-agy"));
+        in_flight.store(1, .release);
+        try std.testing.expect(d.sendGracefulTurnInterrupt("r-agy"));
+        try std.testing.expect(!d.isRunCancelled("r-agy"));
+        const raw = try tmp.dir.readFileAlloc(io, "agy_int.jsonl", a, .limited(4096));
+        defer a.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"method\":\"session/cancel\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"sessionId\":\"agy-sid-1\"") != null);
+    }
+
+    // 3. Claude -> control_request interrupt
+    {
+        var f = try tmp.dir.createFile(io, "claude_int.jsonl", .{ .read = true, .truncate = true });
+        defer f.close(io);
+        var in_flight: std.atomic.Value(i32) = .init(1);
+        var split: std.atomic.Value(bool) = .init(false);
+        d.registerClaudeControl("r-claude", "t3", 1, io, &f, &in_flight, &split);
+        defer d.unregisterCodexControl("r-claude");
+        try std.testing.expect(d.sendGracefulTurnInterrupt("r-claude"));
+        try std.testing.expect(!d.isRunCancelled("r-claude"));
+        const raw = try tmp.dir.readFileAlloc(io, "claude_int.jsonl", a, .limited(4096));
+        defer a.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"subtype\":\"interrupt\"") != null);
+    }
+
+    // 4. Pi -> abort
+    {
+        var f = try tmp.dir.createFile(io, "pi_int.jsonl", .{ .read = true, .truncate = true });
+        defer f.close(io);
+        var split: std.atomic.Value(bool) = .init(false);
+        d.registerPiControl("r-pi", "t4", 1, io, &f, &split);
+        defer d.unregisterCodexControl("r-pi");
+        try std.testing.expect(d.sendGracefulTurnInterrupt("r-pi"));
+        try std.testing.expect(!d.isRunCancelled("r-pi"));
+        const raw = try tmp.dir.readFileAlloc(io, "pi_int.jsonl", a, .limited(4096));
+        defer a.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"type\":\"abort\"") != null);
+    }
+}
+
+test "hasWatchdogExternalBlocker detects pending approvals (excluding self card) and active child tasks" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const proj = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/wd-blocker\",\"Name\":\"WdBlocker\"}", false);
+    defer proj.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, proj.body);
+    defer pp.deinit();
+
+    const tc_parent = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Parent\",\"Runtime\":\"agy\"}}", .{pp.value.ID});
+    defer a.free(tc_parent);
+    const tp = try d.dispatchRpc("thread.create", "", tc_parent, false);
+    defer tp.deinit(a);
+    const parent = try shared.protocol.parse(shared.protocol.Thread, a, tp.body);
+    defer parent.deinit();
+
+    const tc_worker = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Worker\",\"Runtime\":\"codex\"}}", .{pp.value.ID});
+    defer a.free(tc_worker);
+    const tw = try d.dispatchRpc("thread.create", "", tc_worker, false);
+    defer tw.deinit(a);
+    const worker = try shared.protocol.parse(shared.protocol.Thread, a, tw.body);
+    defer worker.deinit();
+
+    const run_json = try std.fmt.allocPrint(a, "{{\"ID\":\"r-parent\",\"ThreadID\":\"{s}\",\"State\":\"running\"}}", .{parent.value.ID});
+    defer a.free(run_json);
+    try d.store.upsertRun("r-parent", parent.value.ID, "running", 1, run_json, run_json);
+
+    try std.testing.expect(!d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", ""));
+
+    // Watchdog's own pending card is excluded when passing its ID, while other cards block.
+    const wd_card = try std.fmt.allocPrint(a, "{{\"ID\":\"wd-card-1\",\"ThreadID\":\"{s}\",\"RunID\":\"r-parent\",\"State\":\"pending\"}}", .{parent.value.ID});
+    defer a.free(wd_card);
+    try d.store.upsertApproval("wd-card-1", "r-parent", "pending", wd_card);
+    try std.testing.expect(d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", ""));
+    try std.testing.expect(!d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", "wd-card-1"));
+
+    const ask_card = try std.fmt.allocPrint(a, "{{\"ID\":\"ask-card-2\",\"ThreadID\":\"{s}\",\"RunID\":\"r-parent\",\"State\":\"pending\"}}", .{parent.value.ID});
+    defer a.free(ask_card);
+    try d.store.upsertApproval("ask-card-2", "r-parent", "pending", ask_card);
+    try std.testing.expect(d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", "wd-card-1"));
+    try d.store.upsertApproval("ask-card-2", "r-parent", "resolved", ask_card);
+    try std.testing.expect(!d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", "wd-card-1"));
+
+    // Active delegated child task blocks watchdog until it finishes.
+    try d.store.insertTask("task-sub-1", parent.value.ID, worker.value.ID, worker.value.ID, "{\"ID\":\"task-sub-1\",\"State\":\"implementing\"}");
+    try std.testing.expect(d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", "wd-card-1"));
+    try d.store.updateTaskJson("task-sub-1", "{\"ID\":\"task-sub-1\",\"State\":\"completed\"}");
+    try std.testing.expect(!d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", "wd-card-1"));
 }

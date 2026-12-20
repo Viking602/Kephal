@@ -538,10 +538,7 @@ pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, en
     return res;
 }
 
-fn jsonStrField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
-}
+const jsonStrField = @import("shared").fields.trimmedString;
 
 fn jsonIntField(obj: std.json.ObjectMap, key: []const u8) i64 {
     const v = obj.get(key) orelse return 0;
@@ -550,16 +547,6 @@ fn jsonIntField(obj: std.json.ObjectMap, key: []const u8) i64 {
         .float => |n| @intFromFloat(n),
         else => 0,
     };
-}
-
-fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
 }
 
 fn normalizeEffortToken(raw: []const u8) []const u8 {
@@ -681,14 +668,14 @@ const agy_default_planners = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", 
 const agy_default_executors = [_][]const u8{ "gemini-4-hydrogen", "claude-sonnet-5-5" };
 
 fn isAgyOrchestratorId(id: []const u8) bool {
-    return containsIgnoreCaseAscii(id, "orchestrator");
+    return std.ascii.findIgnoreCase(id, "orchestrator") != null;
 }
 
 fn inferAgyContextWindow(id: []const u8) i64 {
-    if (containsIgnoreCaseAscii(id, "gemini") or containsIgnoreCaseAscii(id, "orchestrator") or containsIgnoreCaseAscii(id, "1m")) {
+    if (std.ascii.findIgnoreCase(id, "gemini") != null or std.ascii.findIgnoreCase(id, "orchestrator") != null or std.ascii.findIgnoreCase(id, "1m") != null) {
         return 1_048_576;
     }
-    if (containsIgnoreCaseAscii(id, "claude")) return 200_000;
+    if (std.ascii.findIgnoreCase(id, "claude") != null) return 200_000;
     return 1_048_576;
 }
 
@@ -1597,9 +1584,9 @@ fn formatClaudeModelNameAlloc(a: Allocator, value: []const u8, display_name: []c
 }
 
 fn inferClaudeContextWindow(value: []const u8, resolved: []const u8, desc: []const u8) i64 {
-    if (containsIgnoreCaseAscii(value, "[1m]") or containsIgnoreCaseAscii(value, "1m") or
-        containsIgnoreCaseAscii(resolved, "[1m]") or containsIgnoreCaseAscii(resolved, "1m") or
-        containsIgnoreCaseAscii(desc, "1m context"))
+    if (std.ascii.findIgnoreCase(value, "[1m]") != null or std.ascii.findIgnoreCase(value, "1m") != null or
+        std.ascii.findIgnoreCase(resolved, "[1m]") != null or std.ascii.findIgnoreCase(resolved, "1m") != null or
+        std.ascii.findIgnoreCase(desc, "1m context") != null)
     {
         return 1_000_000;
     }
@@ -1844,7 +1831,7 @@ pub fn parseDimModelsQueryAlloc(a: Allocator, line: []const u8) ![]u8 {
             mid;
         const raw_name = jsonStrField(mobj, "name");
         const base_name = if (raw_name.len > 0) raw_name else mid;
-        const disp_name = if (prov_name.len > 0 and !containsIgnoreCaseAscii(base_name, prov_name))
+        const disp_name = if (prov_name.len > 0 and std.ascii.findIgnoreCase(base_name, prov_name) == null)
             try std.fmt.allocPrint(t, "{s} \xc2\xb7 {s}", .{ prov_name, base_name })
         else
             base_name;
@@ -2331,15 +2318,9 @@ fn findTopLevelJsonObjectValue(json: []const u8, target_key: []const u8) ?[]cons
     return null;
 }
 
-fn jsonBoolFieldOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const v = obj.get(key) orelse return null;
-    return if (v == .bool) v.bool else null;
-}
+const jsonBoolFieldOpt = @import("shared").fields.optionalBool;
 
-fn jsonStringField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
-}
+const jsonStringField = @import("shared").fields.trimmedString;
 
 fn loadProviderCatalogMeta(
     ar: Allocator,

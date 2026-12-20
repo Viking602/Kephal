@@ -22,14 +22,7 @@ pub const OAuthProviderStatus = struct {
     status_message: []u8 = &.{},
 
     pub fn isExpired(self: *const OAuthProviderStatus) bool {
-        if (self.needs_relogin) return true;
-        if (std.ascii.eqlIgnoreCase(self.auth_type, "needs_auth")) return true;
-        if (std.ascii.eqlIgnoreCase(self.status, "expired") or
-            std.ascii.eqlIgnoreCase(self.status, "needs_auth") or
-            std.ascii.eqlIgnoreCase(self.status, "verification_required") or
-            std.ascii.eqlIgnoreCase(self.status, "invalid"))
-            return true;
-        return false;
+        return @import("shared").account.isExpired(self.needs_relogin, self.status, self.auth_type);
     }
 
     pub fn isUsable(self: *const OAuthProviderStatus) bool {
@@ -63,13 +56,7 @@ pub const AccountInfo = struct {
     oauth_providers: []OAuthProviderStatus = &.{},
 
     pub fn isExpired(self: *const AccountInfo) bool {
-        if (self.needs_relogin) return true;
-        if (std.ascii.eqlIgnoreCase(self.status, "expired") or
-            std.ascii.eqlIgnoreCase(self.status, "verification_required") or
-            std.ascii.eqlIgnoreCase(self.status, "needs_auth") or
-            std.ascii.eqlIgnoreCase(self.status, "invalid"))
-            return true;
-        return false;
+        return @import("shared").account.isExpired(self.needs_relogin, self.status, "");
     }
 
     pub fn isUsable(self: *const AccountInfo) bool {
@@ -528,18 +515,8 @@ test "Windows AGY status probes suppress the updater without changing the parent
     try std.testing.expectEqualStrings("false", parent.get("AGY_CLI_DISABLE_AUTO_UPDATE").?);
 }
 
-fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0) return 0;
-    if (needle.len > haystack.len) return null;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
-    }
-    return null;
-}
-
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    return indexOfIgnoreCase(haystack, needle) != null;
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 fn optStr(s: ?[]const u8) []const u8 {
@@ -1422,43 +1399,7 @@ fn probeClaudeStatusAlloc(
 
 /// Parse an RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into Unix seconds.
 pub fn parseRfc3339Unix(raw: []const u8) i64 {
-    const s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len < 20) return 0;
-    if (s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != 't' and s[10] != ' ') or s[13] != ':' or s[16] != ':') return 0;
-    const year = std.fmt.parseInt(i64, s[0..4], 10) catch return 0;
-    const month = std.fmt.parseInt(i64, s[5..7], 10) catch return 0;
-    const day = std.fmt.parseInt(i64, s[8..10], 10) catch return 0;
-    const hour = std.fmt.parseInt(i64, s[11..13], 10) catch return 0;
-    const min = std.fmt.parseInt(i64, s[14..16], 10) catch return 0;
-    const sec = std.fmt.parseInt(i64, s[17..19], 10) catch return 0;
-    if (month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or min > 59 or sec > 60) return 0;
-
-    var pos: usize = 19;
-    if (pos < s.len and s[pos] == '.') {
-        pos += 1;
-        while (pos < s.len and std.ascii.isDigit(s[pos])) : (pos += 1) {}
-    }
-    var tz_offset: i64 = 0;
-    if (pos < s.len) {
-        if (s[pos] == 'Z' or s[pos] == 'z') {
-            tz_offset = 0;
-        } else if ((s[pos] == '+' or s[pos] == '-') and pos + 6 <= s.len and s[pos + 3] == ':') {
-            const sign: i64 = if (s[pos] == '+') 1 else -1;
-            const oh = std.fmt.parseInt(i64, s[pos + 1 .. pos + 3], 10) catch return 0;
-            const om = std.fmt.parseInt(i64, s[pos + 4 .. pos + 6], 10) catch return 0;
-            tz_offset = sign * (oh * 3600 + om * 60);
-        } else return 0;
-    }
-
-    // Howard Hinnant's days-from-civil algorithm (days since 1970-01-01).
-    const y = year - @as(i64, if (month <= 2) 1 else 0);
-    const era = @divFloor(y, 400);
-    const yoe: u64 = @intCast(y - era * 400);
-    const m_adj: u64 = @intCast(if (month > 2) month - 3 else month + 9);
-    const doy: u64 = (153 * m_adj + 2) / 5 + @as(u64, @intCast(day)) - 1;
-    const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    const days: i64 = era * 146097 + @as(i64, @intCast(doe)) - 719468;
-    return days * 86400 + hour * 3600 + min * 60 + sec - tz_offset;
+    return (@import("shared").time.parse(std.mem.trim(u8, raw, " \t\r\n"), .{ .allow_space = true, .allow_leap_second = true }) orelse return 0).seconds;
 }
 
 fn stripGlogLinesAlloc(a: Allocator, raw: []const u8) ![]u8 {
@@ -2199,10 +2140,7 @@ fn jsonBoolField(obj: std.json.ObjectMap, key: []const u8) bool {
     return v == .bool and v.bool;
 }
 
-fn jsonTrimmedStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
-}
+const jsonTrimmedStr = @import("shared").fields.trimmedString;
 
 fn jsonExpiryUnix(obj: std.json.ObjectMap) i64 {
     for ([_][]const u8{ "expires", "expiresAt", "expires_at" }) |k| {
@@ -2859,7 +2797,7 @@ pub fn parseAuthOutputHints(text: []const u8) ParsedAuthHints {
         if (out.code.len == 0) {
             const lower_markers = [_][]const u8{ "enter code:", "user code:", "code:" };
             for (lower_markers) |mk| {
-                if (indexOfIgnoreCase(line, mk)) |mi| {
+                if (std.ascii.findIgnoreCase(line, mk)) |mi| {
                     const tail = std.mem.trimStart(u8, line[mi + mk.len ..], " \t");
                     var cend: usize = 0;
                     while (cend < tail.len) : (cend += 1) {

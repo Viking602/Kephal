@@ -1113,9 +1113,7 @@ fn formatForegroundCommand(cmdline: []const u8, out_buf: []u8) []const u8 {
     return out_buf[0..n];
 }
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 extern "c" fn gethostname(name: [*]u8, namelen: usize) c_int;
 extern "c" fn tcgetpgrp(fd: std.c.fd_t) std.c.pid_t;

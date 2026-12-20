@@ -1157,3 +1157,60 @@ test "seam: thread.delete of a finished DAG node thread keeps the DAG history an
     try std.testing.expectEqualStrings("", att2.thread_id);
     try std.testing.expectEqualStrings("", att2.run_id);
 }
+
+test "DAG Jev judge node requires configured provider + opt-in toggle and routes via /v1/systemone" {
+    const http = @import("../net/http.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+
+    const JevMock = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            const auth = req.header("Authorization") orelse "";
+            if (!std.mem.eql(u8, auth, "Bearer jv_dag_key")) {
+                return http.LoopbackServer.writeResponse(std.heap.c_allocator, fd, 401, "application/json", "{\"error\":\"bad key\"}");
+            }
+            http.LoopbackServer.writeResponse(std.heap.c_allocator, fd, 200, "application/json",
+                \\{"model":"jev-1.16.0","answers":{"route":{"type":"choice","choice":"accepted","probabilities":{"accepted":0.95,"retry":0.05},"confidence":0.95}},"usage":{"input_tokens":64,"output_tokens":0}}
+            );
+        }
+    };
+    var mock = JevMock{};
+    const srv = try http.LoopbackServer.start(std.heap.c_allocator, &mock, JevMock.handle);
+    defer srv.stop();
+
+    try e.saveWorkflow(
+        \\{"id":"jev-flow","nodes":[
+        \\  {"id":"j1","kind":"judge","runner":"jev","model":"typesafe-jev/jev-1.16.0","prompt":"Should this PR be accepted?","outputs":["accepted","retry"]},
+        \\  {"id":"ok_node","kind":"shell","runner":"shell","prompt":"echo accepted","outputs":["done"]}
+        \\],"edges":[{"from":"j1","fromPort":"accepted","to":"ok_node","label":"All checks pass"}]}
+    );
+
+    // 1. Provider configured & enabled, but dag_judge_enabled is FALSE -> fails cleanly without calling Jev.
+    const cfg_off = try std.fmt.allocPrint(a,
+        \\{{"jev":{{"dag_judge_enabled":false}},"model_providers":[{{"id":"typesafe-jev","api":"jev","base_url":"http://127.0.0.1:{d}","api_key":"jv_dag_key","enabled":true,"models":[{{"id":"jev-1.16.0","enabled":true}}]}}]}}
+    , .{srv.port});
+    defer a.free(cfg_off);
+    a.free(try e.call("settings.save", cfg_off));
+    const r0 = try e.start("jev-flow");
+    defer r0.deinit();
+    const s0 = try e.wait(r0.run().id, 15);
+    defer s0.deinit();
+    try std.testing.expectEqualStrings("failed", s0.run().state);
+    try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.acquire));
+
+    // 2. Opt-in dag_judge_enabled = TRUE -> calls /v1/systemone and routes cleanly to `accepted` -> `ok_node`.
+    a.free(try e.call("settings.patch", "{\"jev\":{\"dag_judge_enabled\":true}}"));
+    const r1 = try e.start("jev-flow");
+    defer r1.deinit();
+    const s1 = try e.wait(r1.run().id, 15);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("completed", s1.run().state);
+    try std.testing.expectEqual(@as(usize, 1), mock.calls.load(.acquire));
+}

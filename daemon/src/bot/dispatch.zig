@@ -25,10 +25,7 @@ fn eq(left: Str, right: Str) bool {
     return std.mem.eql(u8, left, right);
 }
 
-fn string(object: std.json.ObjectMap, name: Str) Str {
-    const v = object.get(name) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const string = @import("shared").fields.string;
 
 fn query(d: *Daemon, statement: Str, binds: []const Str) !*sqlite.Stmt {
     var ptr: ?*sqlite.Stmt = null;

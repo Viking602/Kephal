@@ -44,6 +44,12 @@ pub const Inbox = struct {
         self.items.clearRetainingCapacity();
     }
 
+    pub fn hasPending(self: *Inbox) bool {
+        self.mu.lockUncancelable(io());
+        defer self.mu.unlock(io());
+        return self.items.items.len > 0;
+    }
+
     pub fn deinit(self: *Inbox) void {
         for (self.items.items) |t| self.a.free(t);
         self.items.deinit(self.a);

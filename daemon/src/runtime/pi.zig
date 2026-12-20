@@ -537,10 +537,7 @@ fn getObj(m: std.json.ObjectMap, k: []const u8) ?std.json.ObjectMap {
     const v = m.get(k) orelse return null;
     return if (v == .object) v.object else null;
 }
-fn getStr(m: std.json.ObjectMap, k: []const u8) []const u8 {
-    const v = m.get(k) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const getStr = @import("shared").fields.string;
 fn getInt(m: std.json.ObjectMap, k: []const u8) i64 {
     const v = m.get(k) orelse return 0;
     return if (v == .integer) v.integer else 0;

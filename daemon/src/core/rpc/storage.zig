@@ -20,9 +20,7 @@ fn nowSecs() i64 {
     return std.Io.Clock.real.now(io()).toSeconds();
 }
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// Runs one pass. The caller holds actor_mu. Emits ThreadUpdated for each archived
 /// thread and for each thread whose native session was evicted.

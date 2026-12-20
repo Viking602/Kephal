@@ -650,6 +650,68 @@
     "KeyPlaceholder": "magpie (local) or sk-magpie-..."
   },
   {
+    "ID": "typesafe-jev",
+    "Name": "TypeSafe AI (Jev)",
+    "Category": "decision",
+    "API": "jev",
+    "BaseURL": "https://api.typesafe.ai",
+    "ProtocolURLs": null,
+    "DefaultAgents": [],
+    "DefaultModels": [
+      {
+        "id": "jev-latest",
+        "name": "Jev Latest",
+        "enabled": true,
+        "context_window": 64000
+      },
+      {
+        "id": "jev-1.16.0",
+        "name": "Jev 1.16 (LTS)",
+        "enabled": true,
+        "context_window": 262144,
+        "input_images": true
+      },
+      {
+        "id": "jev-1.14.0",
+        "name": "Jev 1.14",
+        "enabled": true,
+        "context_window": 64000,
+        "input_images": true
+      },
+      {
+        "id": "jev-1.13.0",
+        "name": "Jev 1.13",
+        "enabled": true,
+        "context_window": 64000
+      }
+    ],
+    "KeyPlaceholder": "jv_live_..."
+  },
+  {
+    "ID": "openjev",
+    "Name": "OpenJev / MuDe (Local)",
+    "Category": "local",
+    "API": "jev",
+    "BaseURL": "http://127.0.0.1:8790",
+    "ProtocolURLs": null,
+    "DefaultAgents": [],
+    "DefaultModels": [
+      {
+        "id": "mude-1.0",
+        "name": "MuDe 1.0",
+        "enabled": true,
+        "context_window": 32000
+      },
+      {
+        "id": "openjev-9b",
+        "name": "OpenJev 9B",
+        "enabled": true,
+        "context_window": 32000
+      }
+    ],
+    "KeyPlaceholder": "optional (local)"
+  },
+  {
     "ID": "custom-anthropic",
     "Name": "Custom Anthropic Compatible",
     "Category": "local",

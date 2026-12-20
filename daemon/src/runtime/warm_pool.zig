@@ -225,9 +225,7 @@ pub const IdleReaper = struct {
     }
 };
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// Allocate a new WarmEntry on the global allocator (safe to outlive per-turn arenas).
 pub fn createEntry(key: []const u8, child: std.process.Child, stderr_file: ?std.Io.File) !*WarmEntry {
