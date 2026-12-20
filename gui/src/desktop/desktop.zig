@@ -300,14 +300,16 @@ pub const Desktop = struct {
     fn syncBootstrapSnapshot(d: *Desktop) void {
         if (!d.bootstrap.dirty or d.store.timeline_pending or d.store.bootstrap_hydrated) return;
         const snap = d.store.snapshot orelse return;
-        if (serializeBootstrapSnapshotAlloc(d.a, snap.value) catch null) |json_bytes| {
-            defer d.a.free(json_bytes);
-            d.bootstrap.updateSnapshot(d.a, d.store.active_thread, json_bytes);
-        } else {
-            // Never retain an outdated snapshot from an earlier session when the
-            // current live snapshot cannot fit within the bootstrap cache budget.
-            d.bootstrap.clearSnapshot(d.a);
-        }
+        if (serializeBootstrapSnapshotAlloc(d.a, snap.value)) |maybe_json| {
+            if (maybe_json) |json_bytes| {
+                defer d.a.free(json_bytes);
+                d.bootstrap.updateSnapshot(d.a, d.store.active_thread, json_bytes);
+            } else {
+                // Never retain an outdated snapshot from an earlier session when the
+                // current live snapshot cannot fit within the bootstrap cache budget.
+                d.bootstrap.clearSnapshot(d.a);
+            }
+        } else |_| {}
     }
     pub fn flushBootstrapCache(d: *Desktop) void {
         if (!d.config.persist or d.config.dir.len == 0) return;
@@ -2458,6 +2460,21 @@ test "serializeBootstrapSnapshotAlloc trims oversized timelines to compact recen
     try t.expect(tl.len >= 1 and tl.len <= 48);
     try t.expectEqualStrings("e-60", tl[tl.len - 1].ID);
     try t.expectEqualStrings("compact latest message", tl[tl.len - 1].Text);
+
+    // Clearing the only stored section in a snapshot-only cache removes the stale disk file on save.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var bc: bootstrap_cache.Cache = .{};
+    defer bc.deinit(a);
+    bc.updateSnapshot(a, "t1", encoded);
+    bc.save(a, t.io, dir);
+    const loaded1 = bootstrap_cache.load(a, t.io, dir) orelse return error.ExpectedSavedCache;
+    loaded1.deinit(a);
+    bc.clearSnapshot(a);
+    bc.save(a, t.io, dir);
+    try t.expect(bootstrap_cache.load(a, t.io, dir) == null);
 }
 
 /// The project of a DAG run started from the GUI. The sidebar scope wins over the

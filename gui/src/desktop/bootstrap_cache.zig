@@ -78,7 +78,16 @@ pub const Cache = struct {
         const snap = self.snapshot_json orelse "";
         const settings = self.settings_json orelse "";
         const probe = self.probe_json orelse "";
-        if (snap.len == 0 and settings.len == 0 and probe.len == 0) return;
+        if (snap.len == 0 and settings.len == 0 and probe.len == 0) {
+            const dst_path = std.fs.path.join(a, &.{ dir, "ui-bootstrap-cache.bin" }) catch return;
+            defer a.free(dst_path);
+            std.Io.Dir.cwd().deleteFile(io, dst_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return,
+            };
+            self.dirty = false;
+            return;
+        }
         const total = header_len + thread.len + snap.len + settings.len + probe.len;
         if (total > max_file_bytes) return;
         const buf = a.alloc(u8, total) catch return;
