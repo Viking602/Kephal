@@ -517,20 +517,21 @@ pub const ProviderProxy = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        if (!self.providers.contains(id)) try self.providers.ensureUnusedCapacity(a, 1);
         if (self.providers.fetchRemove(id)) |old| old.value.deinit(a);
-        try self.providers.put(a, id_c, .{ .id = id_c, .base_url = url_c, .api_key = key_c, .headers = hdrs_c });
+        self.providers.putAssumeCapacity(id_c, .{ .id = id_c, .base_url = url_c, .api_key = key_c, .headers = hdrs_c });
     }
 
-    fn snapshotProviderAlloc(self: *ProviderProxy, a: Allocator, pid: []const u8) ?ProviderConfig {
+    fn snapshotProviderAlloc(self: *ProviderProxy, a: Allocator, pid: []const u8) !?ProviderConfig {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         const prov = self.providers.get(pid) orelse return null;
-        const id_c = a.dupe(u8, prov.id) catch return null;
+        const id_c = try a.dupe(u8, prov.id);
         errdefer a.free(id_c);
-        const url_c = a.dupe(u8, prov.base_url) catch return null;
+        const url_c = try a.dupe(u8, prov.base_url);
         errdefer a.free(url_c);
-        const key_c = a.dupe(u8, prov.api_key) catch return null;
+        const key_c = try a.dupe(u8, prov.api_key);
         errdefer a.free(key_c);
         var hdrs_c: []EnvPair = &.{};
         var copied: usize = 0;
@@ -542,11 +543,11 @@ pub const ProviderProxy = struct {
             if (hdrs_c.len > 0) a.free(hdrs_c);
         }
         if (prov.headers.len > 0) {
-            hdrs_c = a.alloc(EnvPair, prov.headers.len) catch return null;
+            hdrs_c = try a.alloc(EnvPair, prov.headers.len);
             for (prov.headers) |h| {
-                const k = a.dupe(u8, h.key) catch return null;
+                const k = try a.dupe(u8, h.key);
                 errdefer a.free(k);
-                const v = a.dupe(u8, h.value) catch return null;
+                const v = try a.dupe(u8, h.value);
                 hdrs_c[copied] = .{ .key = k, .value = v };
                 copied += 1;
             }
@@ -616,7 +617,10 @@ pub const ProviderProxy = struct {
         // so Claude Code can execute OpenAI-compatible third-party custom providers seamlessly.
         if (std.mem.startsWith(u8, req.target, "/_kephal/anthropic-openai/")) {
             const target_info = parseBridgeTarget(req.target["/_kephal/anthropic-openai/".len..]);
-            const prov = self.snapshotProviderAlloc(a, target_info.pid) orelse {
+            const prov = (self.snapshotProviderAlloc(a, target_info.pid) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 500, "application/json", "{\"error\":\"out of memory\"}");
+                return;
+            }) orelse {
                 http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"unknown provider\"}");
                 return;
             };
@@ -665,7 +669,10 @@ pub const ProviderProxy = struct {
         // so Codex can also execute Anthropic-protocol third-party custom providers.
         if (std.mem.startsWith(u8, req.target, "/_kephal/codex-anthropic/")) {
             const target_info = parseBridgeTarget(req.target["/_kephal/codex-anthropic/".len..]);
-            const prov = self.snapshotProviderAlloc(a, target_info.pid) orelse {
+            const prov = (self.snapshotProviderAlloc(a, target_info.pid) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 500, "application/json", "{\"error\":\"out of memory\"}");
+                return;
+            }) orelse {
                 http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"unknown provider\"}");
                 return;
             };
@@ -717,7 +724,10 @@ pub const ProviderProxy = struct {
         }
         if (std.mem.startsWith(u8, req.target, "/_kephal/codex-chat/")) {
             const target_info = parseBridgeTarget(req.target["/_kephal/codex-chat/".len..]);
-            const prov = self.snapshotProviderAlloc(a, target_info.pid) orelse {
+            const prov = (self.snapshotProviderAlloc(a, target_info.pid) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 500, "application/json", "{\"error\":\"out of memory\"}");
+                return;
+            }) orelse {
                 http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"unknown provider\"}");
                 return;
             };
@@ -4868,6 +4878,16 @@ test "Issue #59: OpenCode Go routes inject x-opencode-session for Claude, Codex,
         try std.testing.expectEqual(@as(u16, 200), r2.status);
         try std.testing.expectEqualStrings("ses_codex-99", up.last_session[0..up.last_session_len]);
         try std.testing.expectEqualStrings("org-42", up.last_org[0..up.last_org_len]);
+
+        // Verify snapshotProviderAlloc cleans up all partial allocations on any OOM point.
+        const OomCheck = struct {
+            fn run(alloc: Allocator, p: *ProviderProxy) !void {
+                if (try p.snapshotProviderAlloc(alloc, "opencode-go")) |snap| {
+                    defer snap.deinit(alloc);
+                }
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, OomCheck.run, .{proxy});
     }
 }
 
