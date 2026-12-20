@@ -504,7 +504,7 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         const m = markers[hi];
         const ty = tickY(rail, hi, markers.len);
         const time_lbl = if (m.started_at_us) |us|
-            try b.chat.formatLocalTimestamp(c.temp(), us, f.s.now_unix)
+            try b.chat.formatLocalTimestamp(c.temp(), us)
         else
             "";
         const pop_w: f32 = 248;
@@ -565,18 +565,18 @@ test "navigator tooltip carries consistent local timestamps for unloaded and loa
     const ts_run_fb = b.chat.timestamp("2026-12-19T15:01:02Z").?;
     const now_unix = @divFloor(b.chat.timestamp("2026-12-19T15:16:27Z").?, 1_000_000);
 
-    // Distinct local strings separate day-before-yesterday, yesterday, and today.
-    const lbl_prev2 = try b.chat.formatLocalTimestamp(a, ts_prev2, now_unix);
+    // Distinct full local timestamps (`YYYY-MM-DD HH:MM:SS`) separate day-before-yesterday, yesterday, and today.
+    const lbl_prev2 = try b.chat.formatLocalTimestamp(a, ts_prev2);
     defer a.free(lbl_prev2);
-    const lbl_prev1 = try b.chat.formatLocalTimestamp(a, ts_prev1, now_unix);
+    const lbl_prev1 = try b.chat.formatLocalTimestamp(a, ts_prev1);
     defer a.free(lbl_prev1);
-    const lbl_today = try b.chat.formatLocalTimestamp(a, ts_today, now_unix);
+    const lbl_today = try b.chat.formatLocalTimestamp(a, ts_today);
     defer a.free(lbl_today);
     try t.expect(!std.mem.eql(u8, lbl_prev2, lbl_prev1));
     try t.expect(!std.mem.eql(u8, lbl_prev1, lbl_today));
-    try t.expectEqual(@as(usize, 11), lbl_prev2.len); // MM-DD HH:MM
-    try t.expectEqual(@as(usize, 11), lbl_prev1.len); // MM-DD HH:MM
-    try t.expectEqual(@as(usize, 8), lbl_today.len); // HH:MM:SS
+    try t.expectEqual(@as(usize, 19), lbl_prev2.len); // YYYY-MM-DD HH:MM:SS
+    try t.expectEqual(@as(usize, 19), lbl_prev1.len); // YYYY-MM-DD HH:MM:SS
+    try t.expectEqual(@as(usize, 19), lbl_today.len); // YYYY-MM-DD HH:MM:SS
 
     const c = try b.C.init(a, null);
     defer c.deinit();

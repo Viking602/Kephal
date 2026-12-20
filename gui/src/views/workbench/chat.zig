@@ -1445,7 +1445,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
             const time_op = try c.tween(b.keyId(key, "user.time.fade"), if (show_time) 1 else 0, 0.14, .easeOut);
             if ((show_time and time_op < 0.999) or (!show_time and time_op > 0.001)) f.s.timeline.live_row_painted = true;
             if (time_op > 0.01) {
-                const sent_label = try formatLocalTimestamp(c.temp(), us, f.s.now_unix);
+                const sent_label = try formatLocalTimestamp(c.temp(), us);
                 if (sent_label.len > 0) {
                     const tw = 2 + try b.tnumWidth(c, sent_label, 11.5, .regular);
                     const time_right = bubble.right() - 2;
@@ -1485,7 +1485,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
         if (branch) |h| try paintMessageAction(f, h, branch_r, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), op);
         if (edit) |h| try paintMessageAction(f, h, edit_r, .pencil, f.s.tr("Edit and resend in a new branch", "编辑并在新分支中重新发送"), op);
         if (sent_us) |us| {
-            const sent_label = try formatLocalTimestamp(c.temp(), us, f.s.now_unix);
+            const sent_label = try formatLocalTimestamp(c.temp(), us);
             if (sent_label.len > 0) {
                 const action_left = if (branchable) edit_r.x else copy_r.x;
                 const time_right = action_left - 8;
@@ -2902,15 +2902,12 @@ fn turnLine(f: *b.Frame, g: Segment, r: b.R, rt: []const u8, seconds: ?i64, prog
             const left_end = x + (if (g.expandable) @as(f32, 20) else @as(f32, 8));
             const right_pad: f32 = if (!g.live and g.subagents.total > 0) 8 else 2;
             const avail_w = right_edge - right_pad - left_end;
-            const compact = try formatLocalTimestamp(c.temp(), us, f.s.now_unix);
-            if (compact.len > 0 and avail_w > 0) {
-                const prefixed = try std.fmt.allocPrint(c.temp(), "{s} {s}", .{ f.s.tr("Started", "开始于"), compact });
-                const prefixed_w = 2 + try b.tnumWidth(c, prefixed, 11.5, .regular);
-                const label_text = if (prefixed_w <= avail_w) prefixed else compact;
-                const tw = if (prefixed_w <= avail_w) prefixed_w else 2 + try b.tnumWidth(c, compact, 11.5, .regular);
+            const time_label = try formatLocalTimestamp(c.temp(), us);
+            if (time_label.len > 0 and avail_w > 0) {
+                const tw = 2 + try b.tnumWidth(c, time_label, 11.5, .regular);
                 if (tw <= avail_w) {
                     const ink = b.ui.theme.withAlpha(p.text_subtle, p.text_subtle[3] * time_op);
-                    try b.composer.drawTnumLabel(c, rect(right_edge - right_pad - tw, r.y, tw, 26), label_text, 11.5, .regular, false, ink);
+                    try b.composer.drawTnumLabel(c, rect(right_edge - right_pad - tw, r.y, tw, 26), time_label, 11.5, .regular, false, ink);
                 }
             }
         }
@@ -4627,36 +4624,18 @@ fn formatLocalHHMM(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) });
 }
 
-/// Format a microsecond UTC timestamp in local time for hover-revealed turn/message timestamps.
-/// Same day: `HH:MM:SS`; same year: `MM-DD HH:MM`; older year: `YYYY-MM-DD HH:MM`.
-pub fn formatLocalTimestamp(a: std.mem.Allocator, us: i64, now_unix: i64) ![]const u8 {
+/// Format a microsecond UTC timestamp in local time (`YYYY-MM-DD HH:MM:SS`)
+/// for hover-revealed turn/message and navigator timestamps.
+pub fn formatLocalTimestamp(a: std.mem.Allocator, us: i64) ![]const u8 {
     const secs = @divFloor(us, 1_000_000);
     const t = clockAt(secs) orelse return "";
-    if (now_unix > 0) {
-        if (clockAt(now_unix)) |today| {
-            if (today.year == t.year and today.yday == t.yday) {
-                return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}:{d:0>2}", .{
-                    @as(u8, @intCast(t.hour)),
-                    @as(u8, @intCast(t.min)),
-                    @as(u8, @intCast(t.sec)),
-                });
-            }
-            if (today.year == t.year) {
-                return std.fmt.allocPrint(a, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
-                    @as(u8, @intCast(t.mon + 1)),
-                    @as(u8, @intCast(t.mday)),
-                    @as(u8, @intCast(t.hour)),
-                    @as(u8, @intCast(t.min)),
-                });
-            }
-        }
-    }
-    return std.fmt.allocPrint(a, "{d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+    return std.fmt.allocPrint(a, "{d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
         t.year + 1900,
         @as(u8, @intCast(t.mon + 1)),
         @as(u8, @intCast(t.mday)),
         @as(u8, @intCast(t.hour)),
         @as(u8, @intCast(t.min)),
+        @as(u8, @intCast(t.sec)),
     });
 }
 
@@ -7879,21 +7858,26 @@ test "hovering turn header shows right-aligned start time and hovering user bubb
     const a = t.allocator;
     const ts_same_day = timestamp("2026-12-19T14:58:56Z").?;
     const now_same_day = @divFloor(timestamp("2026-12-19T15:05:00Z").?, 1_000_000);
-    const same_day_str = try formatLocalTimestamp(a, ts_same_day, now_same_day);
+    const same_day_str = try formatLocalTimestamp(a, ts_same_day);
     defer a.free(same_day_str);
-    try t.expectEqual(@as(usize, 8), same_day_str.len); // HH:MM:SS
-    try t.expectEqual(@as(u8, ':'), same_day_str[2]);
-    try t.expectEqual(@as(u8, ':'), same_day_str[5]);
+    try t.expectEqual(@as(usize, 19), same_day_str.len); // YYYY-MM-DD HH:MM:SS
+    try t.expectEqual(@as(u8, '-'), same_day_str[4]);
+    try t.expectEqual(@as(u8, '-'), same_day_str[7]);
+    try t.expectEqual(@as(u8, ' '), same_day_str[10]);
+    try t.expectEqual(@as(u8, ':'), same_day_str[13]);
+    try t.expectEqual(@as(u8, ':'), same_day_str[16]);
 
     const ts_prev_day = timestamp("2026-12-18T14:58:56Z").?;
-    const prev_day_str = try formatLocalTimestamp(a, ts_prev_day, now_same_day);
+    const prev_day_str = try formatLocalTimestamp(a, ts_prev_day);
     defer a.free(prev_day_str);
-    try t.expectEqual(@as(usize, 11), prev_day_str.len); // MM-DD HH:MM
+    try t.expectEqual(@as(usize, 19), prev_day_str.len); // YYYY-MM-DD HH:MM:SS
+    try t.expect(!std.mem.eql(u8, same_day_str, prev_day_str));
 
     const ts_prev_year = timestamp("2025-12-18T14:58:56Z").?;
-    const prev_year_str = try formatLocalTimestamp(a, ts_prev_year, now_same_day);
+    const prev_year_str = try formatLocalTimestamp(a, ts_prev_year);
     defer a.free(prev_year_str);
-    try t.expectEqual(@as(usize, 16), prev_year_str.len); // YYYY-MM-DD HH:MM
+    try t.expectEqual(@as(usize, 19), prev_year_str.len); // YYYY-MM-DD HH:MM:SS
+    try t.expect(!std.mem.eql(u8, prev_day_str, prev_year_str));
 
     const c = try b.C.init(a, null);
     defer c.deinit();
