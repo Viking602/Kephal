@@ -818,15 +818,21 @@ pub fn waitFor(io: Io, done: *Io.Event, req: Request, end: ?Io.Timestamp) !void 
     }
 }
 
+pub fn isToken(value: Str) bool {
+    if (value.len == 0) return false;
+    for (value) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_\x60|~", c) == null) return false;
+    return true;
+}
+
+pub fn isFieldValue(value: Str) bool {
+    for (value) |ch| if ((ch < 32 and ch != '\t') or ch == 127) return false;
+    return true;
+}
+
 pub fn checkHeaders(headers: []const Header) !void {
     if (headers.len > 128) return error.InvalidHeader;
     for (headers, 0..) |h, i| {
-        if (h.name.len == 0) return error.InvalidHeader;
-        for (h.name) |ch| {
-            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_\x60|~", ch) == null)
-                return error.InvalidHeader;
-        }
-        for (h.value) |ch| if ((ch < 32 and ch != '\t') or ch == 127) return error.InvalidHeader;
+        if (!isToken(h.name) or !isFieldValue(h.value)) return error.InvalidHeader;
         for ([_]Str{ "Host", "Content-Length", "Connection", "Transfer-Encoding", "Accept-Encoding", "Proxy-Authorization", "Proxy-Connection", "Expect", "Upgrade", "Trailer", "TE" }) |name|
             if (std.ascii.eqlIgnoreCase(h.name, name)) return error.InvalidHeader;
         for (headers[0..i]) |prev| if (std.ascii.eqlIgnoreCase(h.name, prev.name)) return error.InvalidHeader;

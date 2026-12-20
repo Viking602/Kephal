@@ -276,13 +276,19 @@ pub const HttpRequest = struct {
     headers_raw: []const u8,
     body: []const u8,
 
+    fn field(line: Str) ?HeaderKV {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+        const name = line[0..colon];
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (!Client.isToken(name) or !Client.isFieldValue(value)) return null;
+        return .{ .name = name, .value = value };
+    }
+
     pub fn header(self: HttpRequest, name: []const u8) ?[]const u8 {
         var it = std.mem.splitSequence(u8, self.headers_raw, "\r\n");
         while (it.next()) |line| {
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), name)) {
-                return std.mem.trim(u8, line[colon + 1 ..], " \t");
-            }
+            const h = field(line) orelse continue;
+            if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
         }
         return null;
     }
@@ -439,39 +445,87 @@ pub const LoopbackServer = struct {
         return stream.read(io, &data) catch 0;
     }
 
+    // Only offsets survive a body read. Growing the request buffer may move
+    // the request line and headers before a provider looks up its token.
+    const Head = struct {
+        method_end: usize,
+        target_end: usize,
+        headers_start: usize,
+        content_len: usize,
+    };
+
+    fn parseHead(head: Str) !Head {
+        const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
+        var parts = std.mem.splitScalar(u8, head[0..line_end], ' ');
+        const method = parts.next() orelse return error.InvalidRequest;
+        const target = parts.next() orelse return error.InvalidRequest;
+        const version = parts.next() orelse return error.InvalidRequest;
+        if (!Client.isToken(method) or target.len == 0 or parts.next() != null or
+            (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0"))) return error.InvalidRequest;
+        for (target) |ch| if (ch <= 32 or ch == 127) return error.InvalidRequest;
+
+        // With no fields, the first CRLF belongs to the final CRLF pair.
+        const fields_start = if (line_end == head.len) line_end else line_end + 2;
+        var content_len: ?usize = null;
+        var it = std.mem.splitSequence(u8, head[fields_start..], "\r\n");
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            const h = HttpRequest.field(line) orelse return error.InvalidHeader;
+            // This single-request server accepts only fixed-length bodies.
+            if (std.ascii.eqlIgnoreCase(h.name, "Transfer-Encoding")) return error.UnsupportedFraming;
+            if (std.ascii.eqlIgnoreCase(h.name, "Content-Length")) {
+                if (content_len != null or h.value.len == 0) return error.InvalidContentLength;
+                for (h.value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidContentLength;
+                content_len = std.fmt.parseInt(usize, h.value, 10) catch return error.InvalidContentLength;
+            }
+        }
+        return .{
+            .method_end = method.len,
+            .target_end = method.len + 1 + target.len,
+            .headers_start = fields_start,
+            .content_len = content_len orelse 0,
+        };
+    }
+
     fn handleOne(a: Allocator, stream: std.Io.net.Stream, ctx: *anyopaque, handler: HandlerFn, read_timeout_ms: u32) void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         var tmp: [4096]u8 = undefined;
         var header_end: ?usize = null;
-        while (header_end == null and buf.items.len < 65536) {
-            const n = readSome(stream, &tmp, read_timeout_ms);
-            if (n == 0) return;
+        const fd = stream.socket.handle;
+        const limit = 64 << 10;
+        while (header_end == null and buf.items.len < limit) {
+            const n = readSome(stream, tmp[0..@min(tmp.len, limit - buf.items.len)], read_timeout_ms);
+            if (n == 0) {
+                if (buf.items.len > 0) writeResponse(a, fd, 400, "text/plain", "Incomplete request headers");
+                return;
+            }
+            const from = buf.items.len -| 3;
             buf.appendSlice(a, tmp[0..n]) catch return;
-            header_end = std.mem.indexOf(u8, buf.items, "\r\n\r\n");
+            header_end = std.mem.indexOfPos(u8, buf.items, from, "\r\n\r\n");
         }
-        const hend = header_end orelse return;
-        const first_crlf = std.mem.indexOf(u8, buf.items[0..hend], "\r\n") orelse return;
-        const headers_start = first_crlf + 2;
-        const tmp_req: HttpRequest = .{ .method = "", .target = "", .headers_raw = buf.items[headers_start..hend], .body = "" };
-        const content_len = if (tmp_req.header("Content-Length")) |cl| std.fmt.parseInt(usize, cl, 10) catch return else 0;
+        const hend = header_end orelse return writeResponse(a, fd, 431, "text/plain", "Request headers too large");
+        const head = parseHead(buf.items[0..hend]) catch |err| return writeResponse(a, fd, 400, "text/plain", switch (err) {
+            error.UnsupportedFraming => "Transfer-Encoding is unsupported, use Content-Length",
+            error.InvalidContentLength => "Invalid Content-Length",
+            else => "Malformed request line or headers",
+        });
         const body_start = hend + 4;
-        if (content_len > (32 << 20) - body_start) return;
-        const end = body_start + content_len;
+        if (head.content_len > (32 << 20) - body_start) return writeResponse(a, fd, 413, "text/plain", "Request body too large");
+        const end = body_start + head.content_len;
         // Growing the body can move buf. Construct all borrowed slices only
         // after the final allocation and never dispatch a partial upload.
         while (buf.items.len < end) {
             const need = @min(tmp.len, end - buf.items.len);
             const dest = buf.addManyAsSlice(a, need) catch return;
             const n = readSome(stream, dest, read_timeout_ms);
-            if (n == 0) return;
+            if (n == 0) return writeResponse(a, fd, 400, "text/plain", "Incomplete request body");
             buf.items.len -= need - n;
         }
-        var parts = std.mem.splitScalar(u8, buf.items[0..first_crlf], ' ');
         handler(ctx, .{
-            .method = parts.next() orelse return,
-            .target = parts.next() orelse return,
-            .headers_raw = buf.items[headers_start..hend],
+            .method = buf.items[0..head.method_end],
+            .target = buf.items[head.method_end + 1 .. head.target_end],
+            .headers_raw = buf.items[head.headers_start..hend],
             .body = buf.items[body_start..end],
         }, stream.socket.handle);
     }
@@ -488,7 +542,9 @@ pub const LoopbackServer = struct {
     }
 
     pub fn writeResponse(a: Allocator, cfd: std.c.fd_t, status: u16, content_type: []const u8, body: []const u8) void {
-        const hdr = std.fmt.allocPrint(a, "HTTP/1.1 {d} OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len }) catch return;
+        const code = std.math.cast(u10, status) orelse return;
+        const reason = @as(std.http.Status, @fromBackingInt(@intCast(code))).phrase() orelse "";
+        const hdr = std.fmt.allocPrint(a, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, reason, content_type, body.len }) catch return;
         defer a.free(hdr);
         writeRaw(cfd, &.{ hdr, body }) catch return;
     }

@@ -136,11 +136,7 @@ fn upgrade(ws: *WebSocket, tcp: *Client.Connection, options: Options, uri: std.U
     return ws;
 }
 
-fn token(value: Str) bool {
-    if (value.len == 0) return false;
-    for (value) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_" ++ "\x60" ++ "|~", c) == null) return false;
-    return true;
-}
+const token = Client.isToken;
 
 fn contains(list: Str, needle: Str, insensitive: bool) bool {
     var items = std.mem.splitScalar(u8, list, ',');
