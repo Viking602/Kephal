@@ -100,6 +100,16 @@ const provider_presets = [_]PresetSpec{
     .{ .id = "vllm", .name = "vLLM (Self-hosted)", .name_zh = "vLLM (自部署)", .category = .local, .api = "openai-completions", .base_url = "http://127.0.0.1:8000/v1" },
     .{ .id = "newapi", .name = "New API / One API", .name_zh = "New API / One API 中转", .category = .local, .api = "multi", .base_url = "https://your-relay.example.com/v1" },
     .{ .id = "magpie", .name = "Magpie (Local Gateway)", .name_zh = "Magpie (本地网关)", .category = .local, .api = "multi", .base_url = "http://127.0.0.1:3425" },
+    .{ .id = "typesafe-jev", .name = "TypeSafe AI (Jev)", .name_zh = "TypeSafe AI (Jev 决策)", .category = .cloud, .api = "jev", .base_url = "https://api.typesafe.ai", .models = &.{
+        .{ .id = "jev-latest", .name = "Jev Latest", .enabled = true, .context_window = 64_000 },
+        .{ .id = "jev-1.16.0", .name = "Jev 1.16 (LTS)", .enabled = true, .context_window = 262_144, .input_images = true },
+        .{ .id = "jev-1.14.0", .name = "Jev 1.14", .enabled = true, .context_window = 64_000, .input_images = true },
+        .{ .id = "jev-1.13.0", .name = "Jev 1.13", .enabled = true, .context_window = 64_000 },
+    } },
+    .{ .id = "openjev", .name = "OpenJev / MuDe (Local)", .name_zh = "OpenJev / MuDe (本地)", .category = .local, .api = "jev", .base_url = "http://127.0.0.1:8790", .models = &.{
+        .{ .id = "mude-1.0", .name = "MuDe 1.0", .enabled = true, .context_window = 32_000 },
+        .{ .id = "openjev-9b", .name = "OpenJev 9B", .enabled = true, .context_window = 32_000 },
+    } },
 };
 
 // MyGo exposes one DeepSeek provider in the directory. Its Anthropic route
@@ -358,6 +368,7 @@ fn agentMiniChip(c: *w.UiContext, x: f32, y: f32, max_w: f32, rid: m.Str) !f32 {
 
 fn normalizeDisplayApi(raw: m.Str) m.Str {
     if (m.equal(raw, "magpie")) return "multi";
+    if (pcol.isJevApi(raw)) return "jev";
     return m.fallback(raw, "openai-responses");
 }
 
@@ -366,6 +377,7 @@ fn protocolShortLabel(s: *const m.SettingsState, api: m.Str) m.Str {
     if (m.equal(api, "openai-completions")) return "OpenAI";
     if (m.equal(api, "anthropic-messages")) return "Anthropic";
     if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return "Gemini";
+    if (pcol.isJevApi(api)) return "Jev";
     if (m.equal(api, "multi") or m.equal(api, "magpie")) return s.local("Multi-protocol", "多协议");
     return m.fallback(api, s.local("Custom", "自定义"));
 }
@@ -375,6 +387,7 @@ fn protocolDisplayLabel(s: *const m.SettingsState, api: m.Str) m.Str {
     if (m.equal(api, "openai-completions")) return s.local("OpenAI Chat Completions", "OpenAI 兼容协议 (Completions)");
     if (m.equal(api, "anthropic-messages")) return s.local("Anthropic Messages", "Anthropic 消息协议 (Messages)");
     if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return s.local("Google Gemini", "Google Gemini 协议");
+    if (pcol.isJevApi(api)) return s.local("Jev (System One)", "Jev 决策协议 (System One)");
     if (m.equal(api, "multi") or m.equal(api, "magpie")) return s.local("Multi-protocol (Auto)", "多协议 (自动路由)");
     return m.fallback(api, s.local("Custom", "自定义协议"));
 }
@@ -500,24 +513,10 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
 }
 
 fn opencodeInstalled(data: *const m.SettingsData) bool {
-    const rt = g.runtime(data, "opencode") orelse return false;
-    return rt.Available;
+    return @import("app").model_policy.opencodeInstalled(data.runtimes);
 }
 
-fn isOpenCodeGoId(raw: m.Str) bool {
-    const t = std.mem.trim(u8, raw, " \t\r\n");
-    return std.ascii.eqlIgnoreCase(t, "opencode-go") or std.ascii.startsWithIgnoreCase(t, "opencode-go-");
-}
-
-fn isOpenCodeGoUrl(raw: m.Str) bool {
-    const u = std.mem.trim(u8, raw, " \t\r\n");
-    if (u.len == 0) return false;
-    return matches(u, "/inference/go") or matches(u, "/zen/go");
-}
-
-fn isOpenCodeGoConfig(cfg: pcol.ProviderConfig) bool {
-    return isOpenCodeGoId(cfg.id) or isOpenCodeGoUrl(cfg.base_url);
-}
+const isOpenCodeGoConfig = @import("app").model_policy.isOpenCodeGoProvider;
 
 /// Primary OpenCode Go custom provider merged into built-in `opencode` when OpenCode CLI is installed.
 fn mergedOpenCodeGoConfig(data: *const m.SettingsData) ?pcol.ProviderConfig {
@@ -553,7 +552,7 @@ const Provider = struct {
     }
 };
 
-fn startNewProvider(f: *m.Frame) !void {
+pub fn startNewProvider(f: *m.Frame) !void {
     const s = f.s;
     const saved = s.data.settings.model_providers orelse &.{};
     while (true) {
@@ -573,6 +572,7 @@ fn startNewProvider(f: *m.Frame) !void {
             s.provider_fetch_show_all = false;
             s.provider_editing_model = null;
             s.model_scroll = .{};
+            s.pages[@backingInt(m.SettingsTab.model_providers)].offset = 0;
             break;
         }
     }
@@ -948,10 +948,10 @@ fn ensureModelsArena(s: *m.SettingsState) std.mem.Allocator {
 }
 
 /// Canonical agents eligible for third-party custom providers: every agent except `agy`.
-pub const custom_provider_agents = [_]m.Str{ "codex", "claude", "dim", "pi", "opencode" };
+pub const custom_provider_agents = pcol.custom_provider_agents;
 
 /// Agents permitted to reuse shared Codex OAuth sessions (ONLY Codex OAuth may be shared; never `agy`).
-pub const codex_oauth_shared_agents = [_]m.Str{ "dim", "pi", "opencode" };
+pub const codex_oauth_shared_agents = @import("app").model_policy.codex_oauth_shared_agents;
 
 fn isAgyId(raw: m.Str) bool {
     return m.equal(pcol.canonicalRuntimeId(raw), "agy");
@@ -1153,20 +1153,37 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
         }
         var x = bar.x;
         const pills_right = search_r.x - 14;
-        for (labels, std.enums.values(PresetCategory)) |label, cat| {
+        var pill_rects: [labels.len]?w.Rect = @splat(null);
+        var pill_hits: [labels.len]w.Interaction = @splat(.{});
+        for (labels, std.enums.values(PresetCategory), 0..) |label, cat, ci| {
             const width = @min(@max(0, pills_right - x), 24 + try textWidth(c, label, 11.5, .medium));
             if (width < 28) break;
             const pill = rect(x, bar.y + 2, width, 30);
             x += width + 8;
             if (pill.intersect(p.view).isEmpty()) continue;
-            const hit = try c.control(w.childId(filter_key, @backingInt(cat)), pill, true);
-            if (hit.clicked) {
+            pill_rects[ci] = pill;
+            pill_hits[ci] = try c.control(w.childId(filter_key, @backingInt(cat)), pill, true);
+            if (pill_hits[ci].clicked) {
                 category = cat;
                 (try c.memory(filter_key)).index = @backingInt(cat);
                 c.requestFrame();
             }
-            const active = category == cat;
-            try c.border(pill, pill.h / 2, if (active) pal.accent_surface else if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (active) alpha(pal.accent, 0.55) else if (hit.hovered) ui.glass.glassHoverBorder(pal) else pal.border_subtle, 1 / c.scale);
+        }
+        for (labels, 0..) |_, ci| {
+            const pill = pill_rects[ci] orelse continue;
+            if (@backingInt(category) == ci) continue;
+            const hit = pill_hits[ci];
+            try c.border(pill, pill.h / 2, if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (hit.hovered) ui.glass.glassHoverBorder(pal) else pal.border_subtle, 1 / c.scale);
+        }
+        if (pill_rects[@backingInt(category)]) |sel_pill| {
+            var ep = try c.elasticPillFor(w.childId(filter_key, 99), @backingInt(category), rect(sel_pill.x - p.body.x, sel_pill.y - p.start, sel_pill.w, sel_pill.h), true, 0.08, c.focus_visible);
+            ep.x += p.body.x;
+            ep.y += p.start;
+            if (!ep.intersect(p.view).isEmpty()) try c.border(ep, ep.h / 2, pal.accent_surface, alpha(pal.accent, 0.55), 1 / c.scale);
+        }
+        for (labels, 0..) |label, ci| {
+            const pill = pill_rects[ci] orelse continue;
+            const active = @backingInt(category) == ci;
             try c.labelWeight(pill, label, 11.5, if (active) .semibold else .medium, if (active) pal.accent else pal.text_muted, true);
         }
     } else {
@@ -1260,12 +1277,22 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
         const badge = rect(card.x + pad_x, card.y + 64, badge_w, 20);
         try c.border(badge, 6, pal.accent_surface, alpha(pal.accent, 0.16), 1 / c.scale);
         try c.labelWeight(badge, proto_lbl, 10.5, .medium, pal.text_muted, true);
-        for (agents[0..shown_icons], 0..) |agent, ai| {
-            try c.runtimeBrand(agent, rect(ax, badge.y + 3.5, mark, mark), pal.text);
-            ax += mark + (if (ai + 1 < shown_icons or overflow > 0) icon_gap else 0);
-        }
-        if (overflow > 0) {
-            try c.labelWeight(rect(ax + 1, badge.y, overflow_w, badge.h), overflow_txt, 10, .medium, pal.text_subtle, false);
+        if (pcol.isJevApi(pre.api)) {
+            const sys_lbl = s.local("System One", "决策引擎");
+            const sw = (try textWidth(c, sys_lbl, 10, .medium)) + 16;
+            const sx = @max(badge.right() + 6, right - sw);
+            if (sx + sw <= right + 1) {
+                try c.icon(.sparkles, rect(sx, badge.y + 4, 12, 12), pal.accent);
+                try c.labelWeight(rect(sx + 15, badge.y, sw - 15, badge.h), sys_lbl, 10, .medium, pal.text_subtle, false);
+            }
+        } else {
+            for (agents[0..shown_icons], 0..) |agent, ai| {
+                try c.runtimeBrand(agent, rect(ax, badge.y + 3.5, mark, mark), pal.text);
+                ax += mark + (if (ai + 1 < shown_icons or overflow > 0) icon_gap else 0);
+            }
+            if (overflow > 0) {
+                try c.labelWeight(rect(ax + 1, badge.y, overflow_w, badge.h), overflow_txt, 10, .medium, pal.text_subtle, false);
+            }
         }
         if (hit.clicked) try choosePreset(f, key, pre);
     }
@@ -1345,6 +1372,17 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
     const f = p.f;
     const c = f.c;
     const s = f.s;
+    if (pcol.isJevApi(cfg.api)) {
+        const note_r = p.spacedRow(28, 10);
+        if (!note_r.intersect(p.view).isEmpty()) {
+            try c.icon(.sparkles, rect(note_r.x, note_r.y + 7, 13, 13), c.palette.accent);
+            try c.labelStyled(note_r.inset(.{ .left = 18 }), s.local(
+                "System One decision protocol: used for opt-in DAG Judge, agent-handoff pruning, and Bot auto-approval (not chat agents).",
+                "Jev System One 决策协议：用于手动开启的 DAG 评审、Agent 切换上下文裁剪与 Bot 自动审批（不加入对话 Agent 列表）。",
+            ), .{ .px = 11.5, .color = c.palette.text_muted });
+        }
+        return &.{};
+    }
     if (s.provider_draft_agents_key != key) {
         s.provider_draft_agents_key = key;
         s.provider_draft_agents = maskFromAgents(cfg.agents orelse &.{}, cfg.api);
@@ -1411,146 +1449,7 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
     const key = prov.key;
     if (!prov.creating or s.provider_models_key != key) try syncModelsDraft(s, key, prov.config.models orelse &.{});
 
-    const bar = p.row(30);
-    if (!bar.intersect(p.view).isEmpty()) {
-        var x = bar.x;
-        const add_lbl = s.local("Add model", "添加模型");
-        const aw = @min(bar.w, try l.buttonWidth(c, add_lbl, .plus));
-        if (try l.glassButton(c, w.childId(key, 60), rect(x, bar.y, aw, 28), add_lbl, .plus, true)) {
-            s.provider_add_model_open = !s.provider_add_model_open;
-            c.requestFrame();
-        }
-        x += aw + 6;
-        const en_lbl = s.local("Enable all", "全部启用");
-        const ew = @min(bar.right() - x, try l.buttonWidth(c, en_lbl, null));
-        if (ew > 36 and try l.glassButton(c, w.childId(key, 61), rect(x, bar.y, ew, 28), en_lbl, null, s.provider_models_draft.items.len > 0)) {
-            for (s.provider_models_draft.items) |*entry| entry.enabled = true;
-            cfg.models = s.provider_models_draft.items;
-            try f.emit(.{ .provider_save = cfg.* });
-        }
-        x += ew + 6;
-        const dis_lbl = s.local("Disable all", "全部停用");
-        const dw = @min(bar.right() - x, try l.buttonWidth(c, dis_lbl, null));
-        if (dw > 36 and try l.glassButton(c, w.childId(key, 62), rect(x, bar.y, dw, 28), dis_lbl, null, s.provider_models_draft.items.len > 0)) {
-            for (s.provider_models_draft.items) |*entry| entry.enabled = false;
-            cfg.models = s.provider_models_draft.items;
-            try f.emit(.{ .provider_save = cfg.* });
-        }
-        x += dw + 6;
-        const has_fetched = s.data.fetched_models.len > 0 and (s.data.fetched_provider_id.len == 0 or std.ascii.eqlIgnoreCase(s.data.fetched_provider_id, prov.config.id));
-        if (has_fetched) {
-            const imp_lbl = try f.fmt("{s} ({d})", .{ s.local("Import fetched", "导入拉取"), s.data.fetched_models.len });
-            const iw = @min(bar.right() - x, try l.buttonWidth(c, imp_lbl, .download));
-            if (iw > 36 and try l.glassButton(c, w.childId(key, 63), rect(x, bar.y, iw, 28), imp_lbl, .download, true)) {
-                s.provider_fetch_drawer_open = !s.provider_fetch_drawer_open;
-                c.requestFrame();
-            }
-        }
-    }
-
-    // Add Custom Model Form
-    if (s.provider_add_model_open) {
-        const mid_ed = try s.editor(w.childId(key, 70), "", false);
-        const mname_ed = try s.editor(w.childId(key, 71), "", false);
-        const ctx_ed = try s.editor(w.childId(key, 72), "128000", false);
-        const max_ed = try s.editor(w.childId(key, 73), "16384", false);
-        const r1 = p.row(30);
-        if (!r1.intersect(p.view).isEmpty()) {
-            const hw = (r1.w - 6) / 2;
-            _ = try w.textInput(c, w.childId(key, 70), rect(r1.x, r1.y, hw, 30), mid_ed, .{ .placeholder = s.local("Model ID (e.g. gpt-5)", "模型 ID（如 gpt-5）"), .font = .{ .px = 12.5, .mono = true } });
-            _ = try w.textInput(c, w.childId(key, 71), rect(r1.x + hw + 6, r1.y, hw, 30), mname_ed, .{ .placeholder = s.local("Display name", "显示名称"), .font = .{ .px = 12.5 } });
-        }
-        const r2 = p.row(30);
-        if (!r2.intersect(p.view).isEmpty()) {
-            const cw = (r2.w - 96) / 2;
-            _ = try w.textInput(c, w.childId(key, 72), rect(r2.x, r2.y, cw, 30), ctx_ed, .{ .placeholder = "Context window", .font = .{ .px = 12.5, .mono = true } });
-            _ = try w.textInput(c, w.childId(key, 73), rect(r2.x + cw + 6, r2.y, cw, 30), max_ed, .{ .placeholder = "Max tokens", .font = .{ .px = 12.5, .mono = true } });
-            const trimmed_id = std.mem.trim(u8, mid_ed.text(), " \t");
-            if (try l.accentButton(c, w.childId(key, 74), rect(r2.right() - 84, r2.y, 84, 30), s.local("Add", "添加"), .plus, trimmed_id.len > 0)) {
-                const aa = ensureModelsArena(s);
-                const ctx_val = std.fmt.parseInt(i64, std.mem.trim(u8, ctx_ed.text(), " \t"), 10) catch 128_000;
-                const max_val = std.fmt.parseInt(i64, std.mem.trim(u8, max_ed.text(), " \t"), 10) catch 16_384;
-                const dname = std.mem.trim(u8, mname_ed.text(), " \t");
-                try s.provider_models_draft.append(s.allocator, .{
-                    .id = try aa.dupe(u8, trimmed_id),
-                    .name = try m.model_name.resolveDisplayNameAlloc(aa, dname, trimmed_id),
-                    .enabled = true,
-                    .reasoning = false,
-                    .input_images = false,
-                    .tool_calling = true,
-                    .context_window = ctx_val,
-                    .max_tokens = max_val,
-                });
-                try mid_ed.setText("");
-                try mname_ed.setText("");
-                s.provider_add_model_open = false;
-                cfg.models = s.provider_models_draft.items;
-                try f.emit(.{ .provider_save = cfg.* });
-            }
-        }
-    }
-
-    // Fetch / Import drawer
-    if (s.provider_fetch_drawer_open and s.data.fetched_models.len > 0) {
-        const cap_r = p.spacedRow(20, 4);
-        if (!cap_r.intersect(p.view).isEmpty()) {
-            try c.labelWeight(cap_r, s.local("Fetched models ready to import into this provider:", "已拉取到以下模型，可导入当前供应商："), 11.5, .medium, c.palette.text_muted, false);
-        }
-        const imp_all = p.row(28);
-        if (!imp_all.intersect(p.view).isEmpty() and try l.glassButton(c, w.childId(key, 75), rect(imp_all.x, imp_all.y, @min(imp_all.w, 150), 28), s.local("Import all", "全部导入"), .download, true)) {
-            const aa = ensureModelsArena(s);
-            for (s.data.fetched_models) |fm| {
-                const dup = for (s.provider_models_draft.items) |ex| {
-                    if (m.equal(ex.id, fm.id)) break true;
-                } else false;
-                if (!dup) {
-                    var cp = try cloneCustomModelEntry(aa, fm);
-                    if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
-                    cp.enabled = true;
-                    try s.provider_models_draft.append(s.allocator, cp);
-                }
-            }
-            s.provider_fetch_drawer_open = false;
-            s.provider_fetch_show_all = false;
-            cfg.models = s.provider_models_draft.items;
-            try f.emit(.{ .provider_save = cfg.* });
-        }
-        const imp_lbl = s.local("Import", "导入");
-        const imp_w = try l.buttonWidth(c, imp_lbl, .plus);
-        // The drawer lists the first fetched_preview models inline. A toggle expands the
-        // rest in place, so provider detail never nests a second scroll list.
-        const fetched = s.data.fetched_models;
-        const shown = if (s.provider_fetch_show_all) fetched.len else @min(fetched.len, fetched_preview);
-        for (fetched[0..shown], 0..) |fm, fi| {
-            const fr = p.row(28);
-            if (fr.intersect(p.view).isEmpty()) continue;
-            const fm_title = try m.model_name.resolveDisplayName(c.temp(), fm.name, fm.id);
-            try c.label(rect(fr.x, fr.y, @max(40, fr.w - imp_w - 8), 28), fm_title, 12, c.palette.text, false);
-            if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - imp_w, fr.y, imp_w, 26), imp_lbl, .plus, true)) {
-                const aa = ensureModelsArena(s);
-                var cp = try cloneCustomModelEntry(aa, fm);
-                if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
-                cp.enabled = true;
-                try s.provider_models_draft.append(s.allocator, cp);
-                cfg.models = s.provider_models_draft.items;
-                try f.emit(.{ .provider_save = cfg.* });
-            }
-        }
-        if (fetched.len > fetched_preview) {
-            const tr = p.row(28);
-            if (!tr.intersect(p.view).isEmpty()) {
-                const lbl = if (s.provider_fetch_show_all)
-                    s.local("Collapse", "收起更多")
-                else
-                    try f.fmt("{s} ({d})", .{ s.local("Show all", "显示全部"), fetched.len });
-                const tw = try l.buttonWidth(c, lbl, null);
-                if (try l.glassButton(c, w.childId(key, 77), rect(tr.x, tr.y, @min(tr.w, tw), 26), lbl, null, true)) {
-                    s.provider_fetch_show_all = !s.provider_fetch_show_all;
-                    c.requestFrame();
-                }
-            }
-        }
-    }
+    try paintCustomModelToolbar(p, prov, cfg, .wizard);
 
     // Inline capability toggles + Delete for each custom model
     var del_idx: ?usize = null;
@@ -1786,10 +1685,10 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     cfg.enabled = s.provider_draft_enabled orelse cfg.enabled;
 
     const display_api = normalizeDisplayApi(cfg.api);
-    const protocols = [_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi", display_api };
-    const protocol_count: usize = if (display_api.len > 0 and l.selected(&protocols, display_api) == 5) 6 else 5;
+    const protocols = [_]m.Str{ "openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai", "multi", "jev", display_api };
+    const protocol_count: usize = if (display_api.len > 0 and l.selected(&protocols, display_api) == 6) 7 else 6;
     const choices = protocols[0..protocol_count];
-    var choice_labels_buf: [6]m.Str = undefined;
+    var choice_labels_buf: [7]m.Str = undefined;
     for (choices, 0..) |api, idx| choice_labels_buf[idx] = protocolDisplayLabel(s, api);
     const choice_labels = choice_labels_buf[0..protocol_count];
     // A new provider's current values come from these editors. Keep their
@@ -1799,6 +1698,11 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     const proto_ed = try s.editor(w.childId(key, 7), normalizeDisplayApi(source.api), false);
     const url_ed = try s.editor(w.childId(key, 1), source.base_url, false);
     const current_proto_idx = l.selected(choices, normalizeDisplayApi(proto_ed.text()));
+
+    const step_tr: ?l.ViewTransition = if (prov.creating)
+        try l.ViewTransition.begin(c, w.childId(key, id("provider.wizard.step")), s.provider_wizard_step, p.view, 18, 0.22, 0.19)
+    else
+        null;
 
     if (!prov.creating or s.provider_wizard_step <= 1) {
         if (p.body.w >= 460) {
@@ -1916,12 +1820,20 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
         }
     }
     if (!pin_footer) p.pad(16);
+    if (step_tr) |tr| tr.finish(c);
     p.body = saved_body;
     try p.endSection();
     if (prov.creating and s.provider_wizard_step == 0) {
+        const cat_first = c.scene.items.items.len;
+        const cat_clips = c.scene.clips.items.len;
         p.pad(8);
         try presetCatalog(p, key);
         try p.endSection();
+        if (step_tr) |tr| {
+            if (tr.dx != 0 or tr.scale != 1 or tr.opacity != 1) {
+                c.scene.applyPoseAndOpacity(cat_first, cat_clips, tr.dx, 0, tr.scale, tr.scale, tr.pivot_x, tr.pivot_y, tr.opacity);
+            }
+        }
     }
     return cfg;
 }
@@ -2019,10 +1931,7 @@ fn hasAgent(agents: []const m.Str, rid: m.Str) bool {
     return false;
 }
 
-fn protocolRuntimes(_: m.Str) []const m.Str {
-    // Third-party custom providers can serve every agent except AGY.
-    return &custom_provider_agents;
-}
+const protocolRuntimes = pcol.defaultProviderAgents;
 
 const RuntimeChoices = struct {
     ids: [g.runtime_ids.len]m.Str = undefined,
@@ -2032,6 +1941,7 @@ const RuntimeChoices = struct {
 
 fn collectProviderRuntimes(s: *const m.SettingsState, prov: Provider) RuntimeChoices {
     var out = RuntimeChoices{};
+    if (pcol.isJevApi(prov.config.api)) return out;
     for (g.runtime_ids, g.runtime_names) |rid, label| {
         if (isAgyId(rid)) continue;
         const advertised = if (g.runtime(&s.data, rid)) |rt| for (rt.Models orelse &.{}) |entry| {
@@ -2085,6 +1995,7 @@ fn resolveCardAgents(_: *const m.SettingsState, prov: Provider, model: Model, bu
         }
         return buf[0..n];
     }
+    if (!prov.builtin and pcol.isJevApi(prov.config.api)) return buf[0..0];
     const src = if (model.agents.len > 0)
         model.agents
     else if (prov.config.agents) |a|
@@ -2105,25 +2016,57 @@ fn resolveCardAgents(_: *const m.SettingsState, prov: Provider, model: Model, bu
     return buf[0..n];
 }
 
-fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig) !void {
+fn hasDraftModel(s: *const m.SettingsState, model_id: m.Str) bool {
+    for (s.provider_models_draft.items) |entry| {
+        if (m.equal(entry.id, model_id)) return true;
+    }
+    return false;
+}
+
+fn importFetchedModel(s: *m.SettingsState, fm: pcol.CustomModelEntry) !void {
+    if (hasDraftModel(s, fm.id)) return;
+    const aa = ensureModelsArena(s);
+    var cp = try cloneCustomModelEntry(aa, fm);
+    if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
+    cp.enabled = true;
+    try s.provider_models_draft.append(s.allocator, cp);
+}
+
+test "repeated model imports preserve the current draft" {
+    const t = std.testing;
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    const model: pcol.CustomModelEntry = .{ .id = "example", .name = "Example", .enabled = false };
+    try importFetchedModel(&state, model);
+    try t.expect(state.provider_models_draft.items[0].enabled);
+    state.provider_models_draft.items[0].enabled = false;
+    try importFetchedModel(&state, model);
+    try t.expectEqual(1, state.provider_models_draft.items.len);
+    try t.expect(!state.provider_models_draft.items[0].enabled);
+}
+
+fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig, layout: enum { wizard, cards }) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
     const key = prov.key;
 
-    const bar = p.spacedRow(28, 8);
+    const wizard = layout == .wizard;
+    const button_h: f32 = if (wizard) 28 else 26;
+    const bar = if (wizard) p.row(30) else p.spacedRow(28, 8);
+    const has_fetched = s.data.fetched_models.len > 0 and (s.data.fetched_provider_id.len == 0 or std.ascii.eqlIgnoreCase(s.data.fetched_provider_id, prov.config.id));
     if (!bar.intersect(p.view).isEmpty()) {
         var x = bar.x;
         const add_lbl = s.local("Add model", "添加模型");
         const aw = @min(bar.w, try l.buttonWidth(c, add_lbl, .plus));
-        if (try l.glassButton(c, w.childId(key, 60), rect(x, bar.y, aw, 26), add_lbl, .plus, true)) {
+        if (try l.glassButton(c, w.childId(key, 60), rect(x, bar.y, aw, button_h), add_lbl, .plus, true)) {
             s.provider_add_model_open = !s.provider_add_model_open;
             c.requestFrame();
         }
         x += aw + 6;
         const en_lbl = s.local("Enable all", "全部启用");
         const ew = @min(bar.right() - x, try l.buttonWidth(c, en_lbl, null));
-        if (ew > 36 and try l.glassButton(c, w.childId(key, 61), rect(x, bar.y, ew, 26), en_lbl, null, s.provider_models_draft.items.len > 0)) {
+        if (ew > 36 and try l.glassButton(c, w.childId(key, 61), rect(x, bar.y, ew, button_h), en_lbl, null, s.provider_models_draft.items.len > 0)) {
             for (s.provider_models_draft.items) |*entry| entry.enabled = true;
             cfg.models = s.provider_models_draft.items;
             try f.emit(.{ .provider_save = cfg.* });
@@ -2131,26 +2074,22 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
         x += ew + 6;
         const dis_lbl = s.local("Disable all", "全部停用");
         const dw = @min(bar.right() - x, try l.buttonWidth(c, dis_lbl, null));
-        if (dw > 36 and try l.glassButton(c, w.childId(key, 62), rect(x, bar.y, dw, 26), dis_lbl, null, s.provider_models_draft.items.len > 0)) {
+        if (dw > 36 and try l.glassButton(c, w.childId(key, 62), rect(x, bar.y, dw, button_h), dis_lbl, null, s.provider_models_draft.items.len > 0)) {
             for (s.provider_models_draft.items) |*entry| entry.enabled = false;
             cfg.models = s.provider_models_draft.items;
             try f.emit(.{ .provider_save = cfg.* });
         }
         x += dw + 6;
-        const has_fetched = s.data.fetched_models.len > 0 and (s.data.fetched_provider_id.len == 0 or std.ascii.eqlIgnoreCase(s.data.fetched_provider_id, prov.config.id));
         var unimported: usize = 0;
         if (has_fetched) {
             for (s.data.fetched_models) |fm| {
-                const exists = for (s.provider_models_draft.items) |ex| {
-                    if (m.equal(ex.id, fm.id)) break true;
-                } else false;
-                if (!exists) unimported += 1;
+                if (!hasDraftModel(s, fm.id)) unimported += 1;
             }
         }
         if (unimported > 0) {
             const imp_lbl = try f.fmt("{s} ({d})", .{ s.local("Import fetched", "导入拉取"), unimported });
             const iw = @min(bar.right() - x, try l.buttonWidth(c, imp_lbl, .download));
-            if (iw > 36 and try l.glassButton(c, w.childId(key, 63), rect(x, bar.y, iw, 26), imp_lbl, .download, true)) {
+            if (iw > 36 and try l.glassButton(c, w.childId(key, 63), rect(x, bar.y, iw, button_h), imp_lbl, .download, true)) {
                 s.provider_fetch_drawer_open = !s.provider_fetch_drawer_open;
                 c.requestFrame();
             }
@@ -2158,7 +2097,7 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
     }
 
     if (s.provider_add_model_open) {
-        try p.beginSection();
+        if (!wizard) try p.beginSection();
         const mid_ed = try s.editor(w.childId(key, 70), "", false);
         const mname_ed = try s.editor(w.childId(key, 71), "", false);
         const ctx_ed = try s.editor(w.childId(key, 72), "128000", false);
@@ -2175,7 +2114,7 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
             _ = try w.textInput(c, w.childId(key, 72), rect(r2.x, r2.y, cw, 30), ctx_ed, .{ .placeholder = "Context window", .font = .{ .px = 12.5, .mono = true } });
             _ = try w.textInput(c, w.childId(key, 73), rect(r2.x + cw + 6, r2.y, cw, 30), max_ed, .{ .placeholder = "Max tokens", .font = .{ .px = 12.5, .mono = true } });
             const trimmed_id = std.mem.trim(u8, mid_ed.text(), " \t");
-            if (try l.accentButton(c, w.childId(key, 74), rect(r2.right() - 84, r2.y, 84, 30), s.local("Add", "添加"), .plus, trimmed_id.len > 0)) {
+            if (try l.accentButton(c, w.childId(key, 74), rect(r2.right() - 84, r2.y, 84, 30), s.local("Add", "添加"), .plus, trimmed_id.len > 0 and !hasDraftModel(s, trimmed_id))) {
                 const aa = ensureModelsArena(s);
                 const ctx_val = std.fmt.parseInt(i64, std.mem.trim(u8, ctx_ed.text(), " \t"), 10) catch 128_000;
                 const max_val = std.fmt.parseInt(i64, std.mem.trim(u8, max_ed.text(), " \t"), 10) catch 16_384;
@@ -2197,29 +2136,18 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
                 try f.emit(.{ .provider_save = cfg.* });
             }
         }
-        try p.endSection();
+        if (!wizard) try p.endSection();
     }
 
-    if (s.provider_fetch_drawer_open and s.data.fetched_models.len > 0) {
-        try p.beginSection();
+    if (s.provider_fetch_drawer_open and has_fetched) {
+        if (!wizard) try p.beginSection();
         const cap_r = p.spacedRow(20, 4);
         if (!cap_r.intersect(p.view).isEmpty()) {
             try c.labelWeight(cap_r, s.local("Fetched models ready to import into this provider:", "已拉取到以下模型，可导入当前供应商："), 11.5, .medium, c.palette.text_muted, false);
         }
         const imp_all = p.row(28);
         if (!imp_all.intersect(p.view).isEmpty() and try l.glassButton(c, w.childId(key, 75), rect(imp_all.x, imp_all.y, @min(imp_all.w, 150), 28), s.local("Import all", "全部导入"), .download, true)) {
-            const aa = ensureModelsArena(s);
-            for (s.data.fetched_models) |fm| {
-                const dup = for (s.provider_models_draft.items) |ex| {
-                    if (m.equal(ex.id, fm.id)) break true;
-                } else false;
-                if (!dup) {
-                    var cp = try cloneCustomModelEntry(aa, fm);
-                    if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
-                    cp.enabled = true;
-                    try s.provider_models_draft.append(s.allocator, cp);
-                }
-            }
+            for (s.data.fetched_models) |fm| try importFetchedModel(s, fm);
             s.provider_fetch_drawer_open = false;
             s.provider_fetch_show_all = false;
             cfg.models = s.provider_models_draft.items;
@@ -2234,12 +2162,8 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
             if (fr.intersect(p.view).isEmpty()) continue;
             const fm_title = try m.model_name.resolveDisplayName(c.temp(), fm.name, fm.id);
             try c.label(rect(fr.x, fr.y, @max(40, fr.w - imp_w - 8), 28), fm_title, 12, c.palette.text, false);
-            if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - imp_w, fr.y, imp_w, 26), imp_lbl, .plus, true)) {
-                const aa = ensureModelsArena(s);
-                var cp = try cloneCustomModelEntry(aa, fm);
-                if (m.model_name.looksLikeRawId(cp.name, fm.id)) cp.name = try m.model_name.resolveDisplayNameAlloc(aa, cp.name, fm.id);
-                cp.enabled = true;
-                try s.provider_models_draft.append(s.allocator, cp);
+            if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - imp_w, fr.y, imp_w, 26), imp_lbl, .plus, !hasDraftModel(s, fm.id))) {
+                try importFetchedModel(s, fm);
                 cfg.models = s.provider_models_draft.items;
                 try f.emit(.{ .provider_save = cfg.* });
             }
@@ -2258,7 +2182,7 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
                 }
             }
         }
-        try p.endSection();
+        if (!wizard) try p.endSection();
     }
 }
 
@@ -2686,7 +2610,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     // Sync live editable custom models draft before rendering toolbar + cards.
     if (custom_prov) |cp| {
         try syncModelsDraft(s, cp.key, cp.config.models orelse &.{});
-        try paintCustomModelToolbar(p, cp, draft_cfg);
+        try paintCustomModelToolbar(p, cp, draft_cfg, .cards);
     }
 
     // Gather & filter visible models using the updated search query and capability filter
@@ -2925,7 +2849,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
             try p.note(s.tr(.no_models));
         }
         try p.endSection();
-    } else if (primary_target.len == 0 and custom_target.len == 0) {
+    } else if (primary_target.len == 0 and custom_target.len == 0 and !pcol.isJevApi(prov.config.api)) {
         try p.note(s.local("No runtime advertises these models yet.", "尚无运行时提供这些模型。"));
     }
 
@@ -3171,6 +3095,137 @@ fn providerFooter(p: *l.Pane, prov: Provider, cfg: pcol.ProviderConfig) !void {
         .none => {},
     }
 }
+/// Opt-in Jev (System One) integration switches shared between General settings and the Jev
+/// provider detail stage. Every switch stays locked until an enabled Jev provider is configured.
+pub fn paintJevIntegrationSection(p: *l.Pane, key_prefix: m.Str, show_config_cta: bool) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const configured = pcol.hasConfiguredJevProvider(s.data.settings.model_providers);
+    const cfg = &s.data.settings.jev;
+    const base_key = m.keyed(id("jev.integrations"), key_prefix);
+
+    try p.section(s.local("Jev System One Integrations", "Jev 决策能力接入 (System One)"));
+
+    if (!configured) {
+        const msg = s.local(
+            "Configure and enable a Jev protocol provider in Model Providers before turning on these capabilities.",
+            "需先在「模型供应商」中配置并启用 Jev 协议供应商后，才可手动开启以下能力。",
+        );
+        if (show_config_cta) {
+            const btn_lbl = s.local("Configure Jev", "配置 Jev 供应商");
+            const bw = try l.buttonWidth(c, btn_lbl, .sparkles);
+            const r = try p.flatRow(s.local("Jev provider required", "尚未配置 Jev 供应商"), msg, bw, 28, true);
+            if (!r.intersect(p.view).isEmpty() and try l.glassButton(c, w.childId(base_key, 0), r, btn_lbl, .sparkles, true)) {
+                var existing_jev: ?u64 = null;
+                for (s.data.settings.model_providers orelse &.{}) |prov| {
+                    if (pcol.isJevApi(prov.api)) {
+                        existing_jev = providerId(prov.id, false);
+                        break;
+                    }
+                }
+                s.show(.model_providers);
+                if (existing_jev) |pkey| {
+                    s.new_provider = null;
+                    s.provider = pkey;
+                    s.provider_config_open = true;
+                } else {
+                    try startNewProvider(f);
+                }
+                try f.emit(.{ .select_tab = .model_providers });
+            }
+        } else {
+            try l.banner(p, msg, .info);
+        }
+    } else {
+        // Optional default Jev model selector across all enabled Jev providers.
+        var model_ids: std.ArrayList(m.Str) = .empty;
+        var model_labels: std.ArrayList(m.Str) = .empty;
+        try model_ids.append(c.temp(), "");
+        try model_labels.append(c.temp(), s.local("Auto (first enabled Jev model)", "自动（首个已启用的 Jev 模型）"));
+        for (s.data.settings.model_providers orelse &.{}) |prov| {
+            if (!prov.enabled or !pcol.isJevApi(prov.api) or std.mem.trim(u8, prov.base_url, " \t\r\n").len == 0) continue;
+            for (prov.models orelse &.{}) |mod| {
+                if (!mod.enabled or mod.id.len == 0) continue;
+                const val = try f.fmt("{s}/{s}", .{ prov.id, mod.id });
+                const lbl = try f.fmt("{s} · {s}", .{ m.fallback(prov.name, prov.id), m.fallback(mod.name, mod.id) });
+                try model_ids.append(c.temp(), val);
+                try model_labels.append(c.temp(), lbl);
+            }
+        }
+        if (model_ids.items.len > 1) {
+            const cur_val = if (cfg.provider_id.len > 0 and cfg.model.len > 0)
+                try f.fmt("{s}/{s}", .{ cfg.provider_id, cfg.model })
+            else
+                cfg.model;
+            var cur_idx: usize = 0;
+            for (model_ids.items, 0..) |cand, idx| {
+                if (m.equal(cand, cur_val) or (cfg.model.len > 0 and std.mem.endsWith(u8, cand, cfg.model))) {
+                    cur_idx = idx;
+                    break;
+                }
+            }
+            const pick_r = try p.flatRow(
+                s.local("Default Jev model", "默认 Jev 决策模型"),
+                s.local("Used for DAG Judge, handoff context pruning, and Bot auto-approval.", "用于 DAG 评审、切换上下文裁剪与 Bot 自动审批。"),
+                240,
+                30,
+                true,
+            );
+            if (!pick_r.intersect(p.view).isEmpty()) {
+                if (try l.choice(f, w.childId(base_key, 1), pick_r, model_labels.items, cur_idx)) |picked| {
+                    const chosen = model_ids.items[picked];
+                    if (std.mem.indexOfScalar(u8, chosen, '/')) |slash| {
+                        cfg.provider_id = chosen[0..slash];
+                        cfg.model = chosen[slash + 1 ..];
+                    } else {
+                        cfg.provider_id = "";
+                        cfg.model = "";
+                    }
+                    try f.emit(.{ .set_jev_config = cfg.* });
+                }
+            }
+        }
+    }
+
+    const dag_r = try p.flatRow(
+        s.local("DAG Judge (Jev option)", "DAG 评审节点可选用 Jev"),
+        s.local("Expose Jev as an optional System One judge runner in DAG Studio workflows.", "在 DAG 工作流画布中将 Jev 作为评审节点的执行器可选项，毫秒级完成分支路由。"),
+        44,
+        24,
+        true,
+    );
+    if (try p.toggleAtEnabled(w.childId(base_key, 2), dag_r, configured and cfg.dag_judge_enabled, configured)) |v| {
+        cfg.dag_judge_enabled = v;
+        try f.emit(.{ .set_jev_config = cfg.* });
+    }
+
+    const handoff_r = try p.flatRow(
+        s.local("Agent switch context pruning", "切换 Agent 上下文裁剪判断"),
+        s.local("Use Jev System One to judge historical turn relevance and prune unrelated context when switching agents.", "在跨 Agent 切换会话时，用 Jev 并行评估历史轮次相关性并智能裁剪无关上下文。"),
+        44,
+        24,
+        true,
+    );
+    if (try p.toggleAtEnabled(w.childId(base_key, 3), handoff_r, configured and cfg.handoff_prune_enabled, configured)) |v| {
+        cfg.handoff_prune_enabled = v;
+        try f.emit(.{ .set_jev_config = cfg.* });
+    }
+
+    const bot_r = try p.flatRow(
+        s.local("Bot autonomous approval", "Bot 自动审批能力"),
+        s.local("Use Jev System One to evaluate Bot file edits and dispatched agent approval requests.", "使用 Jev 对 Bot 文件编辑与派发智能体的审批请求进行毫秒级安全裁判（高风险拦截、低置信回退）。"),
+        44,
+        24,
+        false,
+    );
+    if (try p.toggleAtEnabled(w.childId(base_key, 4), bot_r, configured and cfg.bot_approval_enabled, configured)) |v| {
+        cfg.bot_approval_enabled = v;
+        try f.emit(.{ .set_jev_config = cfg.* });
+    }
+    try p.endSection();
+}
+
 fn stage(p: *l.Pane, prov: Provider, fill_height: bool) !void {
     const f = p.f;
     const c = f.c;
@@ -3193,6 +3248,11 @@ fn stage(p: *l.Pane, prov: Provider, fill_height: bool) !void {
     }
     if (hero_act.test_clicked) try f.emit(if (custom_prov != null) .{ .provider_test_connection = cfg } else .refresh_models);
     if (hero_act.fetch_clicked) try f.emit(if (custom_prov != null) .{ .provider_fetch_models = cfg } else .refresh_models);
+
+    // 2.5 Opt-in Jev System One Integration switches right on saved Jev provider detail view
+    if (!prov.builtin and !prov.creating and pcol.isJevApi(cfg.api)) {
+        try paintJevIntegrationSection(p, "studio.jev", false);
+    }
 
     // 3. Model List Header, Capability Filter Chips & 2-Column Model Cards Grid
     if (!prov.creating) {
@@ -3295,6 +3355,8 @@ pub fn paint(p: *l.Pane) !void {
             break;
         };
     }
+    const mode_tr = try l.ViewTransition.begin(c, id("provider.mode.transition"), @intFromBool(s.new_provider != null), p.view, 22, 0.24, 0.20);
+    defer mode_tr.finish(c);
     if (s.new_provider) |number| {
         _ = try editor(p, try wizardProvider(f, number));
         return;
@@ -3772,4 +3834,157 @@ test "model studio and agents settings treat expired accounts as not logged in, 
     try tester.click(check_btn.x + check_btn.w / 2, check_btn.y + check_btn.h / 2);
     try tester.frame();
     try t.expectEqualStrings("codex", host.last_check.?);
+}
+
+test "Jev protocol integrates into Model Studio with strict opt-in gating and presets" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1200, 820, true);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = true;
+
+    // 1. Presets include TypeSafe AI (Jev) and OpenJev / MuDe (Local), isolated from chat agents.
+    try t.expectEqual(@as(usize, 0), protocolRuntimes("jev").len);
+    try t.expectEqual(@as(usize, 0), pcol.providerAgents(.{ .id = "typesafe-jev", .api = "jev" }).len);
+    var found_typesafe = false;
+    var found_openjev = false;
+    for (provider_presets) |pre| {
+        if (m.equal(pre.id, "typesafe-jev") and m.equal(pre.api, "jev")) found_typesafe = true;
+        if (m.equal(pre.id, "openjev") and m.equal(pre.api, "jev")) found_openjev = true;
+    }
+    try t.expect(found_typesafe and found_openjev);
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.prefs.Language = "zh-Hans";
+    try t.expectEqualStrings("Jev 决策协议 (System One)", protocolDisplayLabel(&state, "jev"));
+    state.prefs.Language = "en";
+    try t.expectEqualStrings("Jev (System One)", protocolDisplayLabel(&state, "jev"));
+
+    const Host = struct {
+        s: *m.SettingsState,
+        last_jev: ?pcol.JevConfig = null,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const acts = try m.paintSettingsModal(c, r, h.s);
+            for (acts) |act| switch (act) {
+                .set_jev_config => |cfg| h.last_jev = cfg,
+                else => {},
+            };
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+
+    // 2. Disabled Jev provider: hasConfiguredJevProvider is false -> opt-in switches cannot be toggled.
+    const disabled_jev = [_]pcol.ProviderConfig{.{
+        .id = "typesafe-jev",
+        .name = "TypeSafe AI (Jev)",
+        .api = "jev",
+        .base_url = "https://api.typesafe.ai",
+        .enabled = false,
+        .models = &.{.{ .id = "jev-1.16.0", .name = "Jev 1.16", .enabled = true }},
+    }};
+    state.data.settings.model_providers = &disabled_jev;
+    state.provider = providerId("typesafe-jev", false);
+    state.provider_config_open = false;
+    try tester.frame();
+    try t.expect(!pcol.hasConfiguredJevProvider(state.data.settings.model_providers));
+    const base_key = m.keyed(id("jev.integrations"), "studio.jev");
+    const dag_sw_disabled = Host.region(tester.ctx, w.childId(base_key, 2)) orelse return error.MissingDagJevToggle;
+    try tester.click(dag_sw_disabled.x + dag_sw_disabled.w / 2, dag_sw_disabled.y + dag_sw_disabled.h / 2);
+    try tester.frame();
+    try t.expect(host.last_jev == null);
+    try t.expect(!state.data.settings.jev.dag_judge_enabled);
+
+    // 3. Enabled Jev provider: all 3 switches unlock and emit `.set_jev_config` when clicked manually.
+    const enabled_jev = [_]pcol.ProviderConfig{.{
+        .id = "typesafe-jev",
+        .name = "TypeSafe AI (Jev)",
+        .api = "jev",
+        .base_url = "https://api.typesafe.ai",
+        .enabled = true,
+        .models = &.{.{ .id = "jev-1.16.0", .name = "Jev 1.16", .enabled = true }},
+    }};
+    state.data.settings.model_providers = &enabled_jev;
+    try tester.frame();
+    try t.expect(pcol.hasConfiguredJevProvider(state.data.settings.model_providers));
+
+    for ([_]usize{ 2, 3, 4 }) |idx| {
+        const sw = Host.region(tester.ctx, w.childId(base_key, idx)) orelse return error.MissingJevToggle;
+        try tester.click(sw.x + sw.w / 2, sw.y + sw.h / 2);
+        try tester.frame();
+    }
+    try t.expect(host.last_jev != null);
+    try t.expect(host.last_jev.?.dag_judge_enabled);
+    try t.expect(host.last_jev.?.handoff_prune_enabled);
+    try t.expect(host.last_jev.?.bot_approval_enabled);
+}
+
+test "switching to Add Provider and wizard steps animates smoothly and settles to 0 FPS" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1280, 860, true);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = false;
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.prefs.Language = "zh-Hans";
+
+    const Host = struct {
+        s: *m.SettingsState,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            _ = try m.paintSettingsModal(c, r, h.s);
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+
+    // Warm up at rest in provider list mode (index = 0).
+    try tester.frame();
+    try tester.frame();
+    const mode_mem = try tester.ctx.memory(id("provider.mode.transition"));
+    try t.expectEqual(@as(usize, 0), mode_mem.index);
+    try t.expectApproxEqAbs(@as(f64, 1.0), mode_mem.tween.?.value, 0.001);
+
+    // Click "+ 添加供应商" -> transitions smoothly from 0 -> 1 with active tween.
+    const add_btn = Host.region(tester.ctx, id("provider.header.add")) orelse return error.MissingHeaderAddButton;
+    try tester.click(add_btn.x + add_btn.w / 2, add_btn.y + add_btn.h / 2);
+    try tester.advance(16);
+    try t.expect(state.new_provider != null);
+    try t.expectEqual(@as(usize, 1), mode_mem.index);
+    try t.expect(mode_mem.tween.?.value < 1.0);
+    try t.expect(mode_mem.tween.?.active);
+
+    // After 300ms elapsed, mode transition settles cleanly to 1.0 (0 FPS at rest).
+    try tester.advance(300);
+    try t.expectApproxEqAbs(@as(f64, 1.0), mode_mem.tween.?.value, 0.001);
+    try t.expect(!mode_mem.tween.?.active);
+
+    // Clicking a preset advances wizard step 0 -> 1 with active step transition animation.
+    const key = providerId("custom-1", false);
+    const card0 = Host.region(tester.ctx, w.childId(id("provider.preset"), 0)) orelse return error.MissingPresetCard;
+    try tester.click(card0.x + card0.w / 2, card0.y + card0.h / 2);
+    try tester.frame();
+    try t.expectEqual(@as(u8, 1), state.provider_wizard_step);
+    try tester.advance(16);
+    const step_mem = try tester.ctx.memory(w.childId(key, id("provider.wizard.step")));
+    try t.expectEqual(@as(usize, 1), step_mem.index);
+    try t.expect(step_mem.tween.?.active);
+    try tester.advance(300);
+    try t.expect(!step_mem.tween.?.active);
 }

@@ -9,17 +9,7 @@ const bots = @import("bot.zig");
 const platform = root.ui.platform;
 const Str = root.Str;
 const same = wb.same;
-fn inferAttachmentMime(path: Str) Str {
-    const ext = std.fs.path.extension(path);
-    if (std.ascii.eqlIgnoreCase(ext, ".png")) return "image/png";
-    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
-    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
-    if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
-    if (std.ascii.eqlIgnoreCase(ext, ".bmp")) return "image/bmp";
-    if (std.ascii.eqlIgnoreCase(ext, ".svg")) return "image/svg+xml";
-    if (std.ascii.eqlIgnoreCase(ext, ".pdf")) return "application/pdf";
-    return "";
-}
+const inferAttachmentMime = root.app.attachment.inferMimeType;
 
 fn attachmentSizeBytes(io: std.Io, path: Str) !i64 {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
@@ -1347,6 +1337,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return;
         },
         .set_title_generator => |v| return saveSettingsSection(d, "title_generator", v),
+        .set_jev_config => |v| return saveSettingsSection(d, "jev", v),
         .set_notifications => |v| return saveSettingsSection(d, "notifications", v),
         .test_notification => {
             d.notifications.sendTest(d.modal.data.settings.notifications, d.modal.language() != .en, d.window != null);

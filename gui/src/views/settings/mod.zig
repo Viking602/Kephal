@@ -264,6 +264,7 @@ pub const SettingsAction = union(enum) {
     set_code_font: Str,
     set_diff_split: bool,
     set_title_generator: protocol.TitleGeneratorConfig,
+    set_jev_config: protocol.JevConfig,
     set_notifications: NotificationConfig,
     test_notification,
     refresh_runtimes,
