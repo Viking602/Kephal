@@ -3,8 +3,37 @@
 //! to Daemon (`control`) clients, and high-frequency frame/cursor events (`shm_pool`,
 //! `shm_frame`, `tab_cursor`) directly to GUI (`surface`) clients.
 const std = @import("std");
+const shared = @import("shared");
+const local_stream = shared.local_stream;
 const Allocator = std.mem.Allocator;
-const Stream = std.Io.net.Stream;
+
+pub const ConnHandle = struct {
+    a: Allocator,
+    conn: local_stream.Conn,
+    refs: std.atomic.Value(u32) = .init(1),
+    shut_down: std.atomic.Value(bool) = .init(false),
+
+    pub fn create(a: Allocator, conn: local_stream.Conn) !*ConnHandle {
+        const ch = try a.create(ConnHandle);
+        ch.* = .{ .a = a, .conn = conn };
+        return ch;
+    }
+
+    pub fn acquire(self: *ConnHandle) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn shutdown(self: *ConnHandle) void {
+        if (!self.shut_down.swap(true, .acq_rel)) self.conn.shutdown();
+    }
+
+    pub fn release(self: *ConnHandle) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            self.conn.close();
+            self.a.destroy(self);
+        }
+    }
+};
 
 pub const Role = enum(u8) {
     unknown = 0,
@@ -21,7 +50,7 @@ const ClientConn = struct {
     hub: *Hub,
     id: u64,
     role: Role = .unknown,
-    stream: Stream,
+    ch: *ConnHandle,
 
     mu: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
@@ -37,6 +66,7 @@ const ClientConn = struct {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             for (self.queue.items) |line| self.a.free(line);
             self.queue.deinit(self.a);
+            self.ch.release();
             self.a.destroy(self);
         }
     }
@@ -49,7 +79,7 @@ const ClientConn = struct {
             self.cv.broadcast(self.io);
             self.mu.unlock(self.io);
             self.a.free(line);
-            if (was_open) self.stream.shutdown(self.io, .both) catch {};
+            if (was_open) self.ch.shutdown();
             return false;
         }
         self.queue.append(self.a, line) catch {
@@ -68,15 +98,13 @@ const ClientConn = struct {
         self.closed = true;
         self.cv.broadcast(self.io);
         self.mu.unlock(self.io);
-        if (was_open) self.stream.shutdown(self.io, .both) catch {};
+        if (was_open) self.ch.shutdown();
     }
 
     fn writeLoop(self: *ClientConn) void {
         defer self.release();
         var batch: std.ArrayList(u8) = .empty;
         defer batch.deinit(self.a);
-        var wbuf: [4096]u8 = undefined;
-        var writer = self.stream.writer(self.io, &wbuf);
 
         while (true) {
             self.mu.lockUncancelable(self.io);
@@ -102,14 +130,9 @@ const ClientConn = struct {
                 while (idx < drained.items.len and (batch.items.len == 0 or batch.items.len + drained.items[idx].len <= max_batch_bytes)) : (idx += 1) {
                     batch.appendSlice(self.a, drained.items[idx]) catch return;
                 }
-                writer.interface.writeAll(batch.items) catch {
+                self.ch.conn.writeAll(batch.items) catch {
                     self.hub.removePtr(self);
-                    self.stream.shutdown(self.io, .both) catch {};
-                    return;
-                };
-                writer.interface.flush() catch {
-                    self.hub.removePtr(self);
-                    self.stream.shutdown(self.io, .both) catch {};
+                    self.ch.shutdown();
                     return;
                 };
             }
@@ -141,9 +164,10 @@ pub const Hub = struct {
         list.deinit(self.a);
     }
 
-    pub fn add(self: *Hub, id: u64, stream: Stream) !void {
+    /// Takes ownership of one reference on `ch` on success.
+    pub fn add(self: *Hub, id: u64, ch: *ConnHandle) !void {
         const c = try self.a.create(ClientConn);
-        c.* = .{ .a = self.a, .io = self.io, .hub = self, .id = id, .stream = stream };
+        c.* = .{ .a = self.a, .io = self.io, .hub = self, .id = id, .ch = ch };
         const th = std.Thread.spawn(.{}, ClientConn.writeLoop, .{c}) catch |err| {
             self.a.destroy(c);
             return err;

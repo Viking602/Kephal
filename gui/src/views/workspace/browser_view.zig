@@ -30,8 +30,10 @@ pub const Pointer = struct {
     x: f32 = 0,
     y: f32 = 0,
     button: ui.platform.Button = .left,
+    clicks: u32 = 1,
+    mods: w.Mods = .{},
 };
-pub const Wheel = struct { tab_id: u64, x: f32, y: f32, dx: f32 = 0, dy: f32, precise: bool = false };
+pub const Wheel = struct { tab_id: u64, x: f32, y: f32, dx: f32 = 0, dy: f32, precise: bool = false, mods: w.Mods = .{} };
 pub const KeyEvent = struct {
     tab_id: u64,
     kind: enum { down, up, text, preedit, commit, cancel_ime, blur },
@@ -135,6 +137,8 @@ const TabCache = struct {
     last_pixels_seq: ?u64 = null,
     last_width: u32 = 0,
     last_height: u32 = 0,
+    live_cursor: core.layout.CursorKind = .default,
+    has_live_cursor: bool = false,
 
     fn deinit(self: *TabCache, a: A, renderer: ?*R) void {
         self.pixels.deinit(a);
@@ -200,6 +204,9 @@ pub const State = struct {
     captured_buttons: u8 = 0,
     composing: bool = false,
     last_click: ?core.geometry.Vec2 = null,
+    last_click_at: f64 = -10,
+    last_click_button: ui.platform.Button = .left,
+    last_click_count: u32 = 0,
     first_tab: usize = 0,
     library_offset: f32 = 0,
     zoom_open: bool = false,
@@ -292,6 +299,32 @@ pub const State = struct {
         }
     }
 
+    pub fn setCursor(self: *State, c: *C, tab_id: u64, name: []const u8) !void {
+        if (tab_id == 0) return;
+        const kind = parseCursorKind(name);
+        const entry = try self.cache(tab_id);
+        const changed = !entry.has_live_cursor or entry.live_cursor != kind;
+        entry.live_cursor = kind;
+        entry.has_live_cursor = true;
+        if (changed and self.active_tab == tab_id and self.viewport_visible and self.drawer == null and !engineNeedsBanner(self)) {
+            c.requestFrame();
+        }
+    }
+
+    fn nextClickCount(self: *State, now: f64, btn: ui.platform.Button, p: core.geometry.Vec2) u32 {
+        var count: u32 = 1;
+        if (self.last_click) |prev| {
+            if (self.last_click_button == btn and now - self.last_click_at <= 0.40 and @abs(p.x - prev.x) <= 6.0 and @abs(p.y - prev.y) <= 6.0) {
+                count = @min(self.last_click_count + 1, 3);
+            }
+        }
+        self.last_click = p;
+        self.last_click_at = now;
+        self.last_click_button = btn;
+        self.last_click_count = count;
+        return count;
+    }
+
     pub fn active(self: *State) Record {
         if (self.record(self.active_tab)) |tab| return tab;
         if (self.tabs.len > 0) {
@@ -314,6 +347,7 @@ pub const State = struct {
         self.captured_buttons = 0;
         self.composing = false;
         self.last_click = null;
+        self.last_click_count = 0;
         c.requestFrame();
         sink.emit(.{ .browser_select_tab = tab_id });
     }
@@ -326,8 +360,10 @@ pub const State = struct {
         const tab = self.presented_tab;
         switch (ev) {
             .key_down, .key_up => |key| {
+                c.shift_down = key.shift;
+                c.mods = .{ .ctrl = key.ctrl, .shift = key.shift, .alt = key.alt, .super = key.super };
                 if (c.layout.focused != page_id or self.composing or isShortcut(key.code, key.primary())) return false;
-                sink.emit(.{ .browser_key = .{ .tab_id = tab, .kind = if (ev == .key_down) .down else .up, .code = key.code, .mods = .{ .ctrl = key.ctrl, .shift = key.shift, .alt = key.alt, .super = key.super }, .scan = key.scan, .extended = key.extended, .repeated = key.repeated } });
+                sink.emit(.{ .browser_key = .{ .tab_id = tab, .kind = if (ev == .key_down) .down else .up, .code = key.code, .mods = c.mods, .scan = key.scan, .extended = key.extended, .repeated = key.repeated } });
             },
             .pointer_down, .pointer_up => |p| {
                 if (p.button == .left) return false;
@@ -336,18 +372,22 @@ pub const State = struct {
                 const bit = @as(u8, 1) << @intCast(@backingInt(p.button));
                 const captured = self.captured_buttons & bit != 0;
                 if (c.hitIdAt(x, y) != page_id and !(ev == .pointer_up and captured)) return false;
-                if (ev == .pointer_down) {
+                const clicks: u32 = if (ev == .pointer_down) blk: {
                     self.captured_buttons |= bit;
                     _ = c.layout.setFocus(page_id);
-                } else self.captured_buttons &= ~bit;
-                sink.emit(.{ .browser_pointer = .{ .tab_id = tab, .kind = if (ev == .pointer_down) .down else .up, .button = p.button, .x = x - self.viewport.x, .y = y - self.viewport.y } });
+                    break :blk self.nextClickCount(c.now, p.button, .{ .x = x, .y = y });
+                } else blk: {
+                    self.captured_buttons &= ~bit;
+                    break :blk if (self.last_click_button == p.button and self.last_click_count > 0) self.last_click_count else 1;
+                };
+                sink.emit(.{ .browser_pointer = .{ .tab_id = tab, .kind = if (ev == .pointer_down) .down else .up, .button = p.button, .x = x - self.viewport.x, .y = y - self.viewport.y, .clicks = clicks, .mods = c.mods } });
             },
             .scroll => |v| {
                 const x = num(v.at.x) / c.scale;
                 const y = num(v.at.y) / c.scale;
                 if (c.hitIdAt(x, y) != page_id) return false;
                 const px_per_unit: f32 = if (v.precise) 40 else 120;
-                sink.emit(.{ .browser_wheel = .{ .tab_id = tab, .x = x - self.viewport.x, .y = y - self.viewport.y, .dx = v.dx * px_per_unit, .dy = v.dy * px_per_unit, .precise = v.precise } });
+                sink.emit(.{ .browser_wheel = .{ .tab_id = tab, .x = x - self.viewport.x, .y = y - self.viewport.y, .dx = v.dx * px_per_unit, .dy = v.dy * px_per_unit, .precise = v.precise, .mods = c.mods } });
             },
             else => return false,
         }
@@ -428,6 +468,14 @@ fn routeEvents(c: *C, s: *State, sink: Sink) !void {
         if (e.target != page_id) continue;
         switch (e.input) {
             .move, .down, .up, .context => |p| {
+                const btn: ui.platform.Button = if (e.input == .context) .right else .left;
+                s.pointer_inside = s.viewport.contains(p);
+                const clicks: u32 = switch (e.input) {
+                    .down => if (s.pointer_inside) s.nextClickCount(c.now, btn, p) else 1,
+                    .up => if (s.last_click_button == btn and s.last_click_count > 0) s.last_click_count else 1,
+                    .context => 1,
+                    else => 0,
+                };
                 const at = Pointer{
                     .tab_id = tab_id,
                     .kind = switch (e.input) {
@@ -435,12 +483,12 @@ fn routeEvents(c: *C, s: *State, sink: Sink) !void {
                         .up => .up,
                         else => .move,
                     },
-                    .button = if (e.input == .context) .right else .left,
+                    .button = btn,
                     .x = p.x - s.viewport.x,
                     .y = p.y - s.viewport.y,
+                    .clicks = clicks,
+                    .mods = c.mods,
                 };
-                s.pointer_inside = s.viewport.contains(p);
-                if (e.input == .down and s.pointer_inside) s.last_click = p;
                 sink.emit(.{ .browser_pointer = at });
                 if (e.input == .context) {
                     var release = at;
@@ -452,7 +500,7 @@ fn routeEvents(c: *C, s: *State, sink: Sink) !void {
                     c.requestFrame();
                 }
             },
-            .scroll => |v| sink.emit(.{ .browser_wheel = .{ .tab_id = tab_id, .x = v.at.x - s.viewport.x, .y = v.at.y - s.viewport.y, .dy = -v.dy, .precise = v.source == .trackpad } }),
+            .scroll => |v| sink.emit(.{ .browser_wheel = .{ .tab_id = tab_id, .x = v.at.x - s.viewport.x, .y = v.at.y - s.viewport.y, .dy = -v.dy, .precise = v.source == .trackpad, .mods = c.mods } }),
             .key => |k| if (!s.composing) sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .down, .code = @backingInt(k.code), .mods = k.mods } }),
             .text => |value| sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .text, .text = value } }),
             .preedit => |v| {
@@ -1177,6 +1225,18 @@ fn downloadsStrip(c: *C, bar: Rect, s: *State, tab: Record, downloads: []const s
     }
 }
 
+fn parseCursorKind(name: []const u8) core.layout.CursorKind {
+    if (std.mem.eql(u8, name, "pointer")) return .pointer;
+    if (std.mem.eql(u8, name, "text")) return .text;
+    if (std.mem.eql(u8, name, "crosshair")) return .crosshair;
+    if (std.mem.eql(u8, name, "grab")) return .grab;
+    if (std.mem.eql(u8, name, "grabbing")) return .grabbing;
+    if (std.mem.eql(u8, name, "resize_column")) return .resize_horizontal;
+    if (std.mem.eql(u8, name, "resize_row")) return .resize_vertical;
+    if (std.mem.eql(u8, name, "not_allowed")) return .forbidden;
+    return .default;
+}
+
 fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     const t = tab.snapshot;
     s.viewport = r;
@@ -1196,10 +1256,10 @@ fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     const old = c.layer.wheel;
     c.layer.wheel = page_id;
     defer c.layer.wheel = old;
-    const cursor: core.layout.CursorKind = if (std.mem.eql(u8, t.cursor, "pointer")) .pointer else if (std.mem.eql(u8, t.cursor, "text")) .text else .default;
+    const entry = try s.cache(t.tab_id);
+    const cursor: core.layout.CursorKind = if (entry.has_live_cursor) entry.live_cursor else parseCursorKind(t.cursor);
     try c.region(page_id, r, true, cursor);
     try c.box(r, 0, c.palette.canvas);
-    const entry = try s.cache(t.tab_id);
     if (isNewTabUrl(t.url)) {
         try paintNewTabPage(c, r, s, tab, sink);
         return;

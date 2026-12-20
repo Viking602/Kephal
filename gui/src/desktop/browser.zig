@@ -1,10 +1,50 @@
 //! A surface connection gets its own SHM slots. The daemon retains browser control.
 const std = @import("std");
+const builtin = @import("builtin");
 const root = @import("desktop.zig");
 const shm = @import("rich").browser_shm;
+const local_stream = root.app.local_stream;
 const D = root.Desktop;
 const Str = root.Str;
-const Stream = std.Io.net.Stream;
+
+var debug_state: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=off, 2=on
+
+fn debugEnabled() bool {
+    const cur = debug_state.load(.acquire);
+    if (cur != 0) return cur == 2;
+    var enabled = false;
+    if (comptime builtin.os.tag == .windows) {
+        const K32 = struct {
+            extern "kernel32" fn GetEnvironmentVariableW([*:0]const u16, ?[*]u16, u32) callconv(.winapi) u32;
+        };
+        const key = std.unicode.utf8ToUtf16LeStringLiteral("KEPHAL_BROWSER_DEBUG");
+        var buf: [16]u16 = undefined;
+        const n = K32.GetEnvironmentVariableW(key, &buf, buf.len);
+        if (n > 0 and n < buf.len) {
+            enabled = !(n == 1 and buf[0] == '0');
+        }
+    } else if (std.c.getenv("KEPHAL_BROWSER_DEBUG")) |ptr| {
+        const val = std.mem.trim(u8, std.mem.span(ptr), " \t\r\n");
+        enabled = val.len > 0 and !std.mem.eql(u8, val, "0") and !std.ascii.eqlIgnoreCase(val, "false");
+    }
+    debug_state.store(if (enabled) 2 else 1, .release);
+    return enabled;
+}
+
+fn debugLog(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    if (!debugEnabled()) return;
+    var buf: [512]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "[kephal-gui:browser] " ++ fmt ++ "\n", args) catch return;
+    std.Io.File.stderr().writeStreamingAll(io, line) catch {};
+}
+
+fn modsBits(m: root.ui.widgets.Mods) u8 {
+    return @as(u8, @intFromBool(m.shift)) |
+        (@as(u8, @intFromBool(m.ctrl)) << 1) |
+        (@as(u8, @intFromBool(m.alt)) << 2) |
+        (@as(u8, @intFromBool(m.super)) << 3);
+}
+
 pub const Surface = struct {
     a: std.mem.Allocator,
     io: std.Io,
@@ -15,7 +55,7 @@ pub const Surface = struct {
     outgoing: std.ArrayList([]u8) = .empty,
     incoming: std.ArrayList(std.json.Parsed(shm.EngineMsg)) = .empty,
     thread: std.Thread,
-    stream: ?Stream = null,
+    conn: ?local_stream.Conn = null,
     stopping: bool = false,
     failed: ?anyerror = null,
     readers: std.AutoHashMapUnmanaged(u64, shm.Reader) = .empty,
@@ -25,6 +65,7 @@ pub const Surface = struct {
         s.* = .{ .a = d.a, .io = d.io, .window = d.window, .path = try d.a.dupe(u8, path), .thread = undefined };
         errdefer d.a.free(s.path);
         const pid: u32 = root.ui.platform.currentPid();
+        debugLog(d.io, "surface open path={s} pid={d}", .{ path, pid });
         try s.send(shm.HostMsg{ .type = "hello", .pid = pid, .role = "surface", .shm_frames = true });
         errdefer s.clear();
         s.thread = try std.Thread.spawn(.{}, run, .{s});
@@ -42,7 +83,7 @@ pub const Surface = struct {
     pub fn close(s: *Surface) void {
         s.mutex.lockUncancelable(s.io);
         s.stopping = true;
-        if (s.stream) |conn| conn.shutdown(s.io, .both) catch {};
+        if (s.conn) |*conn| conn.shutdown();
         s.cv.broadcast(s.io);
         s.mutex.unlock(s.io);
         s.thread.join();
@@ -61,6 +102,7 @@ pub const Surface = struct {
     }
     fn run(s: *Surface) void {
         s.readLoop() catch |err| {
+            debugLog(s.io, "surface readLoop failed err={s}", .{@errorName(err)});
             s.mutex.lockUncancelable(s.io);
             s.failed = err;
             s.mutex.unlock(s.io);
@@ -68,30 +110,42 @@ pub const Surface = struct {
         };
     }
     fn readLoop(s: *Surface) !void {
-        const address = try std.Io.net.UnixAddress.init(s.path);
-        const conn = try address.connect(s.io);
-        defer conn.close(s.io);
+        var conn = try local_stream.Conn.connect(s.a, s.path);
+        debugLog(s.io, "surface connected path={s}", .{s.path});
         s.mutex.lockUncancelable(s.io);
         if (s.stopping) {
             s.mutex.unlock(s.io);
+            conn.close();
             return;
         }
-        s.stream = conn;
+        s.conn = conn;
+        const conn_ptr: *local_stream.Conn = &s.conn.?;
         s.mutex.unlock(s.io);
-        const writer = try std.Thread.spawn(.{}, writeLoop, .{ s, conn });
+        const writer = std.Thread.spawn(.{}, writeLoop, .{ s, conn_ptr }) catch |err| {
+            s.mutex.lockUncancelable(s.io);
+            s.stopping = true;
+            if (s.conn) |*c| c.close();
+            s.conn = null;
+            s.mutex.unlock(s.io);
+            return err;
+        };
         defer {
             s.mutex.lockUncancelable(s.io);
             s.stopping = true;
-            s.stream = null;
+            if (s.conn) |*c| c.shutdown();
             s.cv.broadcast(s.io);
             s.mutex.unlock(s.io);
-            conn.shutdown(s.io, .both) catch {};
             writer.join();
+            s.mutex.lockUncancelable(s.io);
+            if (s.conn) |*c| c.close();
+            s.conn = null;
+            s.mutex.unlock(s.io);
         }
-        const buffer = try s.a.alloc(u8, 4 << 20);
-        defer s.a.free(buffer);
-        var reader = conn.reader(s.io, buffer);
-        while (try reader.interface.takeDelimiter('\n')) |line| {
+        var reader = local_stream.LineReader.init(s.a, conn_ptr, 4 << 20);
+        defer reader.deinit();
+        while (try reader.nextLine()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
             const msg = try shm.parseJson(shm.EngineMsg, s.a, line);
             errdefer msg.deinit();
             s.mutex.lockUncancelable(s.io);
@@ -110,10 +164,10 @@ pub const Surface = struct {
         }
         return error.BrowserDisconnected;
     }
-    fn writeLoop(s: *Surface, conn: Stream) void {
-        var buffer: [4096]u8 = undefined;
-        var writer = conn.writer(s.io, &buffer);
-        defer conn.shutdown(s.io, .both) catch {};
+    fn writeLoop(s: *Surface, conn: *local_stream.Conn) void {
+        var wire_buf: std.ArrayList(u8) = .empty;
+        defer wire_buf.deinit(s.a);
+        defer conn.shutdown();
         while (true) {
             s.mutex.lockUncancelable(s.io);
             while (!s.stopping and s.outgoing.items.len == 0) s.cv.waitUncancelable(s.io, &s.mutex);
@@ -128,11 +182,15 @@ pub const Surface = struct {
                 for (batch.items) |line| s.a.free(line);
                 batch.deinit(s.a);
             }
+            wire_buf.clearRetainingCapacity();
             for (batch.items) |line| {
-                writer.interface.writeAll(line) catch return;
-                writer.interface.writeByte('\n') catch return;
+                wire_buf.appendSlice(s.a, line) catch return;
+                wire_buf.append(s.a, '\n') catch return;
             }
-            writer.interface.flush() catch return;
+            conn.writeAll(wire_buf.items) catch |err| {
+                debugLog(s.io, "surface writeLoop failed err={s}", .{@errorName(err)});
+                return;
+            };
         }
     }
     pub fn drain(s: *Surface, d: *D) !void {
@@ -156,20 +214,47 @@ pub const Surface = struct {
                 slot.value_ptr.* = next;
             } else if (root.wb.same(v.type, "shm_frame")) {
                 if (s.readers.getPtr(v.tab_id)) |reader| try d.pane.browser.publish(d.c, reader, v, d.pane.sink) else try s.send(v.frameRead());
+            } else if (root.wb.same(v.type, "tab_cursor")) {
+                try d.pane.browser.setCursor(d.c, v.tab_id, v.cursor);
             }
         }
         if (failure) |err| return err;
     }
 };
 pub fn action(d: *D, a: root.workspace.WorkspaceAction) !void {
-    const s = d.catalog.surface orelse return;
+    const s = d.catalog.surface orelse {
+        switch (a) {
+            .browser_pointer => |v| if (v.kind == .down or v.kind == .up) {
+                debugLog(d.io, "action DROPPED (surface == null) tab={d} kind={s} pos=({d:.1},{d:.1})", .{ v.tab_id, @tagName(v.kind), v.x, v.y });
+            },
+            else => {},
+        }
+        return;
+    };
     const msg: shm.HostMsg = switch (a) {
-        .browser_pointer => |v| .{ .type = if (v.kind == .move or v.kind == .leave) "mouse_move" else "mouse_button", .tab_id = v.tab_id, .x = v.x, .y = v.y, .button = switch (v.button) {
-            .right => "secondary",
-            .middle => "middle",
-            else => "primary",
-        }, .leave = v.kind == .leave, .up = v.kind == .up, .clicks = 1 },
-        .browser_wheel => |v| .{ .type = "wheel", .tab_id = v.tab_id, .x = v.x, .y = v.y, .dx = v.dx, .dy = v.dy, .precise = v.precise },
+        .browser_pointer => |v| blk: {
+            if (v.kind == .down or v.kind == .up) {
+                debugLog(d.io, "send mouse_button tab={d} kind={s} btn={s} clicks={d} pos=({d:.1},{d:.1}) mods=0x{x}", .{
+                    v.tab_id, @tagName(v.kind), @tagName(v.button), v.clicks, v.x, v.y, modsBits(v.mods),
+                });
+            }
+            break :blk .{
+                .type = if (v.kind == .move or v.kind == .leave) "mouse_move" else "mouse_button",
+                .tab_id = v.tab_id,
+                .x = v.x,
+                .y = v.y,
+                .button = switch (v.button) {
+                    .right => "secondary",
+                    .middle => "middle",
+                    else => "primary",
+                },
+                .leave = v.kind == .leave,
+                .up = v.kind == .up,
+                .clicks = if (v.kind == .down or v.kind == .up) @max(@as(u32, 1), v.clicks) else null,
+                .mods = modsBits(v.mods),
+            };
+        },
+        .browser_wheel => |v| .{ .type = "wheel", .tab_id = v.tab_id, .x = v.x, .y = v.y, .dx = v.dx, .dy = v.dy, .precise = v.precise, .mods = modsBits(v.mods) },
         .browser_resize => |v| .{ .type = "resize", .tab_id = v.tab_id, .width_pt = v.width, .height_pt = v.height, .scale = v.scale },
         .browser_key => |v| switch (v.kind) {
             .down, .up => .{
@@ -179,10 +264,7 @@ pub fn action(d: *D, a: root.workspace.WorkspaceAction) !void {
                 .physical = physicalKey(v.code),
                 .named = keyName(v.code),
                 .repeat = v.repeated,
-                .mods = @as(u8, @intFromBool(v.mods.shift)) |
-                    (@as(u8, @intFromBool(v.mods.ctrl)) << 1) |
-                    (@as(u8, @intFromBool(v.mods.alt)) << 2) |
-                    (@as(u8, @intFromBool(v.mods.super)) << 3),
+                .mods = modsBits(v.mods),
             },
             .text, .commit => .{ .type = "ime", .tab_id = v.tab_id, .commit = v.text },
             .preedit, .cancel_ime => .{ .type = "ime", .tab_id = v.tab_id, .preedit = v.text, .caret = utf8RuneOffset(v.text, v.caret) },

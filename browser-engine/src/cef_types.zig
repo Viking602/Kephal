@@ -21,9 +21,25 @@ pub const pet_view: c_int = 0;
 pub const pet_popup: c_int = 1;
 
 // cef_mouse_button_type_t
+pub const mouse_button_none: c_int = -1;
 pub const mbt_left: c_int = 0;
 pub const mbt_middle: c_int = 1;
 pub const mbt_right: c_int = 2;
+
+// cef_mouse_input_event_type_t (CEF_API_ADDED(15800))
+pub const mouse_event_down: c_int = 0;
+pub const mouse_event_up: c_int = 1;
+pub const mouse_event_move: c_int = 2;
+pub const mouse_event_enter: c_int = 3;
+pub const mouse_event_leave: c_int = 4;
+pub const mouse_event_context_menu: c_int = 5;
+
+// cef_pointer_type_t
+pub const pointer_type_touch: c_int = 0;
+pub const pointer_type_mouse: c_int = 1;
+pub const pointer_type_pen: c_int = 2;
+pub const pointer_type_eraser: c_int = 3;
+pub const pointer_type_unknown: c_int = 4;
 
 // cef_key_event_type_t
 pub const key_event_raw_key_down: c_int = 0;
@@ -105,6 +121,31 @@ pub const MouseEvent = extern struct {
     x: i32 = 0,
     y: i32 = 0,
     modifiers: u32 = 0,
+};
+
+pub const MouseInputEvent = extern struct {
+    size: usize = @sizeOf(MouseInputEvent),
+    type: i32 = mouse_event_move,
+    modifiers: u32 = 0,
+    timestamp: i64 = 0,
+    x: f32 = 0,
+    y: f32 = 0,
+    screen_x: f32 = 0,
+    screen_y: f32 = 0,
+    button: i32 = mouse_button_none,
+    click_count: i32 = 0,
+    pointer_type: i32 = pointer_type_mouse,
+    pointer_id: i32 = std.math.maxInt(i32),
+    pressure: f32 = std.math.nan(f32),
+    tilt_x: f64 = 0,
+    tilt_y: f64 = 0,
+    tangential_pressure: f32 = 0,
+    twist: i32 = 0,
+    movement_x: i32 = 0,
+    movement_y: i32 = 0,
+    is_raw_movement_event: i32 = 0,
+    device_id: i32 = -1,
+    menu_source_type: i32 = 0,
 };
 
 pub const WheelInputEvent = extern struct {
@@ -737,7 +778,7 @@ pub const BrowserHost = extern struct {
     is_render_process_unresponsive: ?*anyopaque = null,
     get_runtime_style: ?*anyopaque = null,
     send_keyboard_event: ?*const fn (*BrowserHost, *const KeyboardInputEvent) callconv(.c) void = null, // CEF_API_ADDED(15800)
-    send_mouse_event: ?*anyopaque = null, // CEF_API_ADDED(15800)
+    send_mouse_event: ?*const fn (*BrowserHost, *const MouseInputEvent) callconv(.c) void = null, // CEF_API_ADDED(15800)
     send_gesture_event: ?*anyopaque = null, // CEF_API_ADDED(15800)
     send_wheel_event: ?*const fn (*BrowserHost, *const WheelInputEvent) callconv(.c) void = null, // CEF_API_ADDED(15800)
 };
@@ -822,6 +863,20 @@ test "CEF 158 64-bit ABI struct sizes and offsets match official headers" {
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(WheelInputEvent, "delta_x"));
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(WheelInputEvent, "delta_units"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(WheelInputEvent, "acceleration_ratio_x"));
+
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(MouseInputEvent));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(MouseInputEvent, "size"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(MouseInputEvent, "type"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(MouseInputEvent, "modifiers"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(MouseInputEvent, "timestamp"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(MouseInputEvent, "x"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(MouseInputEvent, "button"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(MouseInputEvent, "pointer_type"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(MouseInputEvent, "pressure"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(MouseInputEvent, "tilt_x"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(MouseInputEvent, "tangential_pressure"));
+    try std.testing.expectEqual(@as(usize, 96), @offsetOf(MouseInputEvent, "is_raw_movement_event"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(MouseInputEvent, "menu_source_type"));
 
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(CompositionUnderline));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(CompositionUnderline, "size"));
