@@ -1375,7 +1375,8 @@ fn runCodexLive(
     defer daemon.allocator.free(settings_snap);
     var child_env = try buildChildEnv(a);
     defer child_env.deinit();
-    const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, &child_env);
+    const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
+    const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &child_env);
     defer if (route) |r| r.deinit(a);
     const effective_model = if (route) |r| (r.upstream_model orelse spec.model) else spec.model;
     const route_fp: u64 = if (route) |r| r.fingerprint else 0;
@@ -4309,7 +4310,8 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     defer a.free(settings_snap);
     var probe_env = try buildChildEnv(a);
     defer probe_env.deinit();
-    const claude_route = try providers.claudeRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, &probe_env);
+    const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
+    const claude_route = try providers.claudeRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &probe_env);
     defer if (claude_route) |r| r.deinit(a);
     const route_fp: u64 = if (claude_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (claude_route) |r| r.upstream_model else spec.model;
@@ -4611,7 +4613,8 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     defer a.free(settings_snap);
     var probe_env = try buildChildEnv(a);
     defer probe_env.deinit();
-    const pi_route = try providers.piRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, &probe_env);
+    const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
+    const pi_route = try providers.piRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &probe_env);
     defer if (pi_route) |r| r.deinit(a);
     const route_fp: u64 = if (pi_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (pi_route) |r| r.upstream_model else spec.model;
