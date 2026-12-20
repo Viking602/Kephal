@@ -2248,108 +2248,31 @@ fn drawCount(c: *C, x: f32, y: f32, text: []const u8, ink: Color) !f32 {
     return width + 4;
 }
 
-fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File, nav_settled: bool) !void {
-    const p = c.palette;
-    const scope = try Scope.begin(c, r, ids.changes);
-    defer scope.end(c);
-    try c.region(ids.changes, r, false, .default);
-    const rows = visibleRowsSmooth(c, r, ids.changes, files.len, 43, &s.changes_scroll, &s.changes_scroll_anim);
-    const scroll_changed = s.painted_changes_scroll != null and s.painted_changes_scroll.? != rows.snapped;
-    s.painted_changes_scroll = rows.snapped;
-    const suppress_hover = c.pressed == null and rows.active;
-    const list_first = c.scene.items.items.len;
-    var row_hovered: u64 = 0;
-    var row_focused: u64 = 0;
-    for (rows.first..rows.last) |i| {
-        const file = files[i];
-        const path = filePath(file);
-        const bounds = rect(r.x + 4, r.y + rows.offset + n(i - rows.first) * 43, r.w - 8, 42);
-        const row_id = std.hash.Wyhash.hash(ids.changes, path);
-        const hit = try c.control(row_id, bounds, true);
-        if (hit.clicked) {
-            s.change_detail = true;
-            s.selected_change = i;
-            s.diff.scroll = 0;
-            c.requestFrame();
-        }
-        const hot = !suppress_hover and hit.hovered;
-        if (hot) row_hovered = row_id;
-        if (hit.focused and c.focus_visible) row_focused = row_id;
-        if (i != s.selected_change and hot) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
-        const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
-        const status = switch (file.kind) {
+fn parsedChange(s: *const State, file: rich.diff.File, index: usize) protocol.Change {
+    const delta = s.diff.counts[index];
+    return .{
+        .Path = filePath(file),
+        .Status = switch (file.kind) {
             .modified => "M",
             .added => "A",
             .deleted => "D",
             .renamed => "R",
             .copied => "C",
-        };
-        try w.badge(c, badge, status, switch (file.kind) {
-            .modified => .warning,
-            .added => .success,
-            .deleted => .danger,
-            else => .info,
-        });
-        try c.fileIcon(path, rect(bounds.x + 28, bounds.y + 12, 16, 16));
-        const name = basename(path);
-        try c.labelWeight(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 12.5, .medium, p.text, false);
-        const delta = s.diff.counts[i];
-        var count: [64]u8 = undefined;
-        const added = try std.fmt.bufPrint(&count, "+{d}", .{delta.added});
-        const x = bounds.x + 50;
-        if (file.binary) {
-            try c.label(rect(x, bounds.y + 21, bounds.w - 54, 17), tr(s.ui_language, "Binary", "二进制"), 11, p.text_subtle, false);
-        } else {
-            var cx = x;
-            if (delta.added > 0) cx += try drawCount(c, cx, bounds.y + 21, added, p.diff_add);
-            if (delta.removed > 0) {
-                const deleted = try std.fmt.bufPrint(&count, "-{d}", .{delta.removed});
-                cx += try drawCount(c, cx, bounds.y + 21, deleted, p.diff_del);
-            }
-            const dir_end = path.len - name.len;
-            if (dir_end > 1) try c.label(rect(cx + 2, bounds.y + 21, @max(0, bounds.right() - cx - 6), 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
-        }
-    }
-    var pill_animating = false;
-    if (s.selected_change < files.len) {
-        const target_pill = rect(4, n(s.selected_change) * 43, r.w - 8, 42);
-        var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, target_pill, false, 0.06, c.focus_visible);
-        if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
-        pill.x += r.x;
-        pill.y += r.y - rows.snapped;
-        if (!pill.intersect(r).isEmpty()) {
-            const before_pill = c.scene.items.items.len;
-            try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
-            const slice = c.scene.items.items[list_first..];
-            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - list_first);
-        }
-    }
-    const list_end = c.scene.items.items.len;
-    if ((rows.active or scroll_changed) and nav_settled and !pill_animating) {
-        var kh = std.hash.Wyhash.init(0x6368666c);
-        const fptr: usize = @intFromPtr(files.ptr);
-        const flen: usize = files.len;
-        kh.update(std.mem.asBytes(&fptr));
-        kh.update(std.mem.asBytes(&flen));
-        kh.update(std.mem.asBytes(&s.selected_change));
-        kh.update(std.mem.asBytes(&s.ui_language));
-        kh.update(std.mem.asBytes(&r.w));
-        kh.update(std.mem.asBytes(&c.scale));
-        kh.update(std.mem.asBytes(&p.dark));
-        kh.update(std.mem.asBytes(&p.preset));
-        kh.update(std.mem.asBytes(&p.glass_level));
-        kh.update(std.mem.asBytes(&row_hovered));
-        kh.update(std.mem.asBytes(&row_focused));
-        attachWorkspaceScrollBlit(c, list_first, list_end, r, rows.scroll_px, kh.final());
-    }
+        },
+        .Added = @intCast(delta.added),
+        .Removed = @intCast(delta.removed),
+        .Binary = file.binary,
+    };
 }
 
-fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
+fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, files: []const rich.diff.File, nav_settled: bool) !void {
+    const lazy = s.changes.len > 0;
+    const row_count = if (lazy) s.changes.len else files.len;
     const p = c.palette;
     const scope = try Scope.begin(c, r, ids.changes);
     defer scope.end(c);
     try c.region(ids.changes, r, false, .default);
-    const rows = visibleRowsSmooth(c, r, ids.changes, s.changes.len, 43, &s.changes_scroll, &s.changes_scroll_anim);
+    const rows = visibleRowsSmooth(c, r, ids.changes, row_count, 43, &s.changes_scroll, &s.changes_scroll_anim);
     const scroll_changed = s.painted_changes_scroll != null and s.painted_changes_scroll.? != rows.snapped;
     s.painted_changes_scroll = rows.snapped;
     const suppress_hover = c.pressed == null and rows.active;
@@ -2357,7 +2280,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !voi
     var row_hovered: u64 = 0;
     var row_focused: u64 = 0;
     for (rows.first..rows.last) |i| {
-        const ch = s.changes[i];
+        const ch = if (lazy) s.changes[i] else parsedChange(s, files[i], i);
         const path = ch.Path;
         const bounds = rect(r.x + 4, r.y + rows.offset + n(i - rows.first) * 43, r.w - 8, 42);
         const row_id = std.hash.Wyhash.hash(ids.changes, path);
@@ -2366,7 +2289,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !voi
             s.change_detail = true;
             s.selected_change = i;
             s.diff.scroll = 0;
-            sink.emit(.{ .select_change = path });
+            if (lazy) sink.emit(.{ .select_change = path });
             c.requestFrame();
         }
         const hot = !suppress_hover and hit.hovered;
@@ -2374,9 +2297,8 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !voi
         if (hit.focused and c.focus_visible) row_focused = row_id;
         if (i != s.selected_change and hot) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
         const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
-        const st = if (ch.Status.len > 0) ch.Status[0] else 'M';
         const status_str = if (ch.Status.len > 0) ch.Status[0..1] else "M";
-        const tone: w.Tone = switch (st) {
+        const tone: w.Tone = switch (status_str[0]) {
             'A', '?' => .success,
             'D' => .danger,
             'R', 'C' => .info,
@@ -2405,7 +2327,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !voi
         }
     }
     var pill_animating = false;
-    if (s.selected_change < s.changes.len) {
+    if (s.selected_change < row_count) {
         const target_pill = rect(4, n(s.selected_change) * 43, r.w - 8, 42);
         var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, target_pill, false, 0.06, c.focus_visible);
         if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
@@ -2420,11 +2342,10 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !voi
     }
     const list_end = c.scene.items.items.len;
     if ((rows.active or scroll_changed) and nav_settled and !pill_animating) {
-        var kh = std.hash.Wyhash.init(0x6368656e);
-        const cptr: usize = @intFromPtr(s.changes.ptr);
-        const clen: usize = s.changes.len;
+        var kh = std.hash.Wyhash.init(if (lazy) 0x6368656e else 0x6368666c);
+        const cptr: usize = if (lazy) @intFromPtr(s.changes.ptr) else @intFromPtr(files.ptr);
         kh.update(std.mem.asBytes(&cptr));
-        kh.update(std.mem.asBytes(&clen));
+        kh.update(std.mem.asBytes(&row_count));
         kh.update(std.mem.asBytes(&s.selected_change));
         kh.update(std.mem.asBytes(&s.ui_language));
         kh.update(std.mem.asBytes(&r.w));
@@ -2498,7 +2419,7 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
         }
         const list = r.inset(.{ .top = if (s.refreshing) @as(f32, 42) else 40 });
         const nav_settled = progress >= 1;
-        if (lazy) try changedEntries(c, list, s, sink, nav_settled) else try changedFiles(c, list, s, files, nav_settled);
+        try changedEntries(c, list, s, sink, files, nav_settled);
         return;
     }
     const selector_w = @min(main.w * 0.43, if (s.ui_language == .zh_CN) @as(f32, 162) else 142);

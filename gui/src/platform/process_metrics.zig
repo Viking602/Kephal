@@ -216,12 +216,7 @@ pub const Classification = struct {
 };
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
-    }
-    return false;
+    return needle.len != 0 and std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 fn hasWord(haystack: []const u8, word: []const u8) bool {
