@@ -463,14 +463,9 @@ pub const BrowserManager = struct {
             th.join();
             self.reader_thread = null;
         }
-        {
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            if (self.control_conn) |*conn| {
-                conn.close();
-                self.control_conn = null;
-            }
-        }
+        // Explicit shutdown suppresses the reader's disconnect notification.
+        // Retire this engine's tabs before the replacement sends its hello.
+        self.engineGone();
     }
 
     fn freeHistory(a: Allocator, h: HistoryEntry) void {
@@ -765,7 +760,7 @@ pub const BrowserManager = struct {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len > 0) self.applyControlEvent(line);
         }
-        self.engineGone();
+        if (!self.reader_stop.load(.acquire)) self.engineGone();
     }
 
     /// The engine closed the channel (exit or crash). The tabs stay as hibernated;
@@ -775,7 +770,6 @@ pub const BrowserManager = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.reader_stop.load(.acquire)) return;
         if (self.control_conn) |*conn| {
             conn.close();
             self.control_conn = null;
@@ -2157,6 +2151,19 @@ test "BrowserManager policy gate, tab lifecycle, and state serialization" {
     defer a.free(js);
     try std.testing.expect(std.mem.indexOf(u8, js, "https://example.com") != null);
     try std.testing.expect(bm.closeTab(id));
+}
+
+test "BrowserManager explicit disconnect detaches tabs for the next engine" {
+    var bm = try BrowserManager.init(std.testing.allocator, ":memory:", "");
+    defer bm.deinit();
+    _ = try bm.openTab("t1", "https://example.com");
+    const tab = &bm.tabs.items[0];
+    tab.in_engine = true;
+    tab.loading = true;
+    bm.disconnectEngine();
+    try std.testing.expect(!tab.in_engine and !tab.loading);
+    try std.testing.expect(tab.phase == .hibernated);
+    try std.testing.expectEqualStrings("https://example.com", tab.url);
 }
 
 test "stepZoom, siteOrigin, and rfc3339" {

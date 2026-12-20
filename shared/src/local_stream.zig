@@ -339,4 +339,8 @@ test "local_stream shutdown unblocks concurrent reader thread cleanly" {
     client.shutdown();
     rth.join();
     try std.testing.expect(reader.done.load(.acquire));
+    // The peer is still open. A read started after shutdown must also finish.
+    var buf: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try client.readSome(&buf));
+    if (is_windows) try std.testing.expectError(error.BrokenPipe, client.writeAll("x"));
 }
