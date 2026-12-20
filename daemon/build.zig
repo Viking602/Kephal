@@ -136,12 +136,11 @@ fn daemonModule(b: *std.Build, deps: ModuleDeps) *std.Build.Module {
     for (deps.libs) |lib| mod.linkLibrary(lib);
     const os_tag = deps.target.result.os.tag;
     if (os_tag == .windows) {
-        for ([_][]const u8{ "advapi32", "ws2_32", "winhttp", "shell32", "ole32" }) |lib| {
+        for ([_][]const u8{ "advapi32", "ws2_32", "shell32", "ole32" }) |lib| {
             mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }
-    } else if (os_tag == .macos or os_tag == .linux) {
-        if (os_tag == .macos) addMacOsSdk(b, mod, deps.macos_sdk);
-        mod.linkSystemLibrary("curl", .{});
+    } else if (os_tag == .macos) {
+        addMacOsSdk(b, mod, deps.macos_sdk);
     }
     return mod;
 }

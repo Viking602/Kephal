@@ -91,13 +91,13 @@ fn encode(ar: Allocator, route: models.Route, input: Input) ![]u8 {
     };
 }
 
-pub fn generate(ar: Allocator, route: models.Route, input: Input) !Result {
+pub fn generate(client: *@import("shared").HttpClient, ar: Allocator, route: models.Route, input: Input) !Result {
     if (input.cancel.load(.acquire)) return error.Canceled;
     const request = try encode(ar, route, input);
     const tools = input.tools and (route.tool_calling orelse true);
     var stream = decoder.Stream.init(ar, route.wire, tools, input.observer);
     defer stream.deinit();
-    const reply = try transport.postStream(ar, route.url, route.headers, request, input.cancel, input.timeout_ms, &stream);
+    const reply = try transport.postStream(client, ar, route.url, route.headers, request, input.cancel, input.timeout_ms, &stream);
     if (input.cancel.load(.acquire)) return error.Canceled;
     switch (reply.status) {
         200 => {},
@@ -139,9 +139,11 @@ test "bot: each protocol sends the selected model and only advertises tools on e
 test "bot: generate respects early cancellation without a provider request" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+    var client = @import("shared").HttpClient.init(std.testing.allocator, std.testing.io, .{});
+    defer client.deinit();
     var cancel = std.atomic.Value(bool).init(true);
     const route = models.Route{ .wire = .responses, .url = "", .model_id = "test", .headers = &.{} };
-    try std.testing.expectError(error.Canceled, generate(arena.allocator(), route, .{ .instructions = "test", .prompt = "test", .cancel = &cancel }));
+    try std.testing.expectError(error.Canceled, generate(&client, arena.allocator(), route, .{ .instructions = "test", .prompt = "test", .cancel = &cancel }));
     cancel.store(false, .release);
-    try std.testing.expectError(error.Timeout, generate(arena.allocator(), route, .{ .instructions = "test", .prompt = "test", .cancel = &cancel, .timeout_ms = 0 }));
+    try std.testing.expectError(error.Timeout, generate(&client, arena.allocator(), route, .{ .instructions = "test", .prompt = "test", .cancel = &cancel, .timeout_ms = 0 }));
 }

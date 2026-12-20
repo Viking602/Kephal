@@ -31,9 +31,7 @@ fn sleepMs(ms: u64) void {
     std.Io.sleep(io(), .fromMilliseconds(@intCast(ms)), .awake) catch {};
 }
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 pub const Status = enum { disconnected, connecting, connected };
 
@@ -102,8 +100,12 @@ const HttpReq = struct {
     headers: http1.Headers = .{},
     body: Pipe,
     cancelled: std.atomic.Value(bool) = .init(false),
-    /// Target connection while the request runs (guarded by the session mutex).
-    conn: ?*http1.Conn = null,
+    has_body: bool,
+
+    fn cancel(self: *HttpReq, reason: []const u8) void {
+        self.cancelled.store(true, .release);
+        self.body.closeWithError(reason);
+    }
 
     fn release(self: *HttpReq, a: Allocator) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
@@ -740,9 +742,7 @@ pub const Host = struct {
         var rit = sess.http_reqs.valueIterator();
         while (rit.next()) |rp| {
             const r = rp.*;
-            r.cancelled.store(true, .release);
-            r.body.closeWithError("peer disconnected");
-            if (r.conn) |c| c.shutdown();
+            r.cancel("peer disconnected");
             r.release(a);
         }
         sess.http_reqs.clearRetainingCapacity();
@@ -813,9 +813,7 @@ pub const Host = struct {
                 sess.mu.lockUncancelable(io());
                 const kv = sess.http_reqs.fetchRemove(id);
                 if (kv) |e| {
-                    e.value.cancelled.store(true, .release);
-                    e.value.body.closeWithError("context canceled");
-                    if (e.value.conn) |c| c.shutdown();
+                    e.value.cancel("context canceled");
                 }
                 sess.mu.unlock(io());
                 if (kv) |e| e.value.release(a);
@@ -871,31 +869,48 @@ pub const Host = struct {
         var path = frame.str("path");
         if (path.len == 0) path = "/";
         const req = try a.create(HttpReq);
-        req.* = .{ .id = try a.dupe(u8, frame.str("id")), .method = try a.dupe(u8, method), .path = try a.dupe(u8, path), .body = Pipe.init(a) };
+        req.* = init: {
+            errdefer a.destroy(req);
+            const id = try a.dupe(u8, frame.str("id"));
+            errdefer a.free(id);
+            const verb = try a.dupe(u8, method);
+            errdefer a.free(verb);
+            break :init .{ .id = id, .method = verb, .path = try a.dupe(u8, path), .body = Pipe.init(a), .has_body = mux.headerBool(hdr, "hasBody") };
+        };
         errdefer req.release(a);
         if (mux.headerStringMap(hdr, "headers")) |hm| {
             var it = hm.iterator();
             while (it.next()) |e| if (e.value_ptr.* == .string) try req.headers.add(a, e.key_ptr.*, e.value_ptr.string);
         }
-        if (mux.headerBool(hdr, "hasBody")) {
+        if (req.has_body) {
             if (frame.payload.len > 0) try req.body.write(frame.payload);
         } else req.body.close();
 
         sess.mu.lockUncancelable(io());
-        const old = sess.http_reqs.fetchRemove(req.id);
-        sess.http_reqs.put(a, req.id, req) catch |e| {
+        const slot = sess.http_reqs.getOrPut(a, req.id) catch |e| {
             sess.mu.unlock(io());
             return e;
         };
+        const old = if (slot.found_existing) slot.value_ptr.* else null;
+        slot.key_ptr.* = req.id;
+        slot.value_ptr.* = req;
         _ = req.refs.fetchAdd(1, .acq_rel); // worker reference
         sess.mu.unlock(io());
-        if (old) |kv| kv.value.release(a);
+        if (old) |previous| {
+            previous.cancel("request replaced");
+            previous.release(a);
+        }
         _ = sess.refs.fetchAdd(1, .acq_rel);
         _ = self.workers.fetchAdd(1, .acq_rel);
         const t = std.Thread.spawn(.{}, httpWorker, .{ self, sess, req }) catch |e| {
             _ = self.workers.fetchSub(1, .acq_rel);
+            sess.mu.lockUncancelable(io());
+            if (sess.http_reqs.get(req.id) == req) {
+                _ = sess.http_reqs.remove(req.id);
+                req.release(a);
+            }
+            sess.mu.unlock(io());
             sess.release(a);
-            req.release(a);
             return e;
         };
         t.detach();
@@ -969,119 +984,89 @@ pub const Host = struct {
             try self.sendMux(sess, mux.http_res_end, .{ .id = req.id }, "");
             return;
         }
-        const target = http1.parseTarget(self.target) catch |e| return pairing.fail(diag, e, "invalid target URL {s}", .{self.target});
-        const is_head = std.ascii.eqlIgnoreCase(req.method, "HEAD");
-        const with_body = !std.ascii.eqlIgnoreCase(req.method, "GET") and !is_head;
-        if (target.tls) return self.executeHttpsBuffered(sess, req, target, with_body, diag);
-
-        const conn = http1.Conn.dial(a, target.host, target.port) catch |e|
-            return pairing.fail(diag, e, "{s} \"{s}{s}{s}\": dial tcp {s}:{d}: {s}", .{ goMethod(req.method), self.target, "", req.path, target.host, target.port, @errorName(e) });
-        sess.mu.lockUncancelable(io());
-        req.conn = conn;
-        sess.mu.unlock(io());
-        defer {
-            sess.mu.lockUncancelable(io());
-            req.conn = null;
-            sess.mu.unlock(io());
-            conn.close(a);
-        }
-        if (req.cancelled.load(.acquire)) return error.Canceled;
-
-        const w = conn.w();
-        try w.print("{s} {s}{s} HTTP/1.1\r\nHost: {s}\r\n", .{ req.method, target.base, req.path, target.authority });
-        for (req.headers.list.items) |h| {
-            if (http1.isHopByHop(h.name) or std.ascii.eqlIgnoreCase(h.name, "host") or std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
-            try w.print("{s}: {s}\r\n", .{ h.name, h.value });
-        }
-        try w.writeAll("Connection: close\r\n");
-        if (with_body) try w.writeAll("Transfer-Encoding: chunked\r\n");
-        try w.writeAll("\r\n");
-        try w.flush();
-        if (with_body) {
-            while (true) switch (req.body.read(0)) {
-                .data => |d| {
-                    defer a.free(d);
-                    try http1.writeChunk(w, d);
-                },
-                .eof => break,
-                .failed => |m| return pairing.fail(diag, error.RequestBodyFailed, "{s}", .{m}),
-                .timeout => {},
-            };
-            try http1.writeLastChunk(w);
-        }
-
-        var head = http1.readHead(a, conn.r()) catch |e| return pairing.fail(diag, e, "{s} \"{s}{s}\": {s}", .{ goMethod(req.method), self.target, req.path, @errorName(e) });
-        defer head.deinit(a);
-        var parts = std.mem.splitScalar(u8, head.start, ' ');
-        _ = parts.next();
-        const status = std.fmt.parseInt(u16, parts.next() orelse "", 10) catch return pairing.fail(diag, error.MalformedResponse, "malformed HTTP status code in {s}", .{head.start});
-        try self.sendResHead(sess, req.id, status, &head.headers);
-        var body = http1.BodyReader.init(http1.responseBodyKind(is_head, status, &head.headers));
-        const buf = try a.alloc(u8, 128 * 1024);
-        defer a.free(buf);
-        while (true) {
-            const n = body.next(conn.r(), buf) catch |e| return pairing.fail(diag, e, "{s}", .{@errorName(e)});
-            if (n == 0) break;
-            if (req.cancelled.load(.acquire)) return error.Canceled;
-            try self.sendMux(sess, mux.http_res_body, .{ .id = req.id }, buf[0..n]);
-        }
-        try self.sendMux(sess, mux.http_res_end, .{ .id = req.id }, "");
-    }
-
-    /// https targets go through the platform HTTP client (libcurl or WinHTTP), buffered.
-    fn executeHttpsBuffered(self: *Host, sess: *PeerSession, req: *HttpReq, target: http1.Target, with_body: bool, diag: *Diag) !void {
-        const a = self.a;
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(a);
-        if (with_body) {
-            while (true) switch (req.body.read(0)) {
-                .data => |d| {
-                    defer a.free(d);
-                    try body.appendSlice(a, d);
-                },
-                .eof => break,
-                .failed => |m| return pairing.fail(diag, error.RequestBodyFailed, "{s}", .{m}),
-                .timeout => {},
-            };
-        }
-        const url = try std.fmt.allocPrint(a, "{s}{s}", .{ self.target, req.path });
+        const url = try http1.targetUrl(a, self.target, req.path);
         defer a.free(url);
-        _ = target;
-        var hdrs: std.ArrayList(http.HeaderKV) = .empty;
-        defer hdrs.deinit(a);
+        var headers: std.ArrayList(http.HeaderKV) = .empty;
+        defer headers.deinit(a);
         for (req.headers.list.items) |h| {
-            if (http1.isHopByHop(h.name) or std.ascii.eqlIgnoreCase(h.name, "host") or std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
-            try hdrs.append(a, .{ .name = h.name, .value = h.value });
+            if (http1.isHopByHop(h.name) or std.ascii.eqlIgnoreCase(h.name, "host") or
+                std.ascii.eqlIgnoreCase(h.name, "content-length") or std.ascii.eqlIgnoreCase(h.name, "accept-encoding") or
+                std.ascii.eqlIgnoreCase(h.name, "expect")) continue;
+            try headers.append(a, .{ .name = h.name, .value = h.value });
         }
-        const resp = http.fetch(a, .{ .method = req.method, .url = url, .headers = hdrs.items, .body = body.items, .follow_redirects = false, .timeout_ms = 600_000 }) catch |e|
+        const tls = std.ascii.startsWithIgnoreCase(url, "https://");
+        const upload = req.has_body and !std.ascii.eqlIgnoreCase(req.method, "GET") and !std.ascii.eqlIgnoreCase(req.method, "HEAD");
+        var transfer = Forward{ .host = self, .session = sess, .request = req, .diag = diag };
+        defer if (transfer.chunk) |bytes| a.free(bytes);
+        // A mux body is a one-shot stream and can run for the lifetime
+        // of the peer. Never replay it on a redirect or a stale connection.
+        _ = http.fetchStream(a, .{
+            .method = req.method,
+            .url = url,
+            .headers = headers.items,
+            .upload = if (upload) .{ .ctx = &transfer, .next = Forward.next } else null,
+            .direct = !tls,
+            .follow_redirects = false,
+            .timeout_ms = if (tls) 600_000 else 0,
+            .cancel = &req.cancelled,
+        }, .{ .ctx = &transfer, .on_head = Forward.head, .on_chunk = Forward.body }) catch |e| {
+            if (diag.len > 0) return e;
             return pairing.fail(diag, e, "{s} \"{s}\": {s}", .{ goMethod(req.method), url, @errorName(e) });
-        defer resp.deinit(a);
-        var head: http1.Headers = .{};
-        defer head.deinit(a);
-        // The raw header block can hold several responses (redirects, 100 Continue); keep the last.
-        var blocks = std.mem.splitSequence(u8, resp.headers, "\r\n\r\n");
-        var last: []const u8 = "";
-        while (blocks.next()) |blk| if (std.mem.trim(u8, blk, "\r\n").len > 0) {
-            last = blk;
         };
-        var lines = std.mem.splitSequence(u8, last, "\r\n");
-        _ = lines.next();
-        while (lines.next()) |line| {
-            const c = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-            const name = std.mem.trim(u8, line[0..c], " \t");
-            if (std.ascii.eqlIgnoreCase(name, "content-encoding") or std.ascii.eqlIgnoreCase(name, "content-length")) continue;
-            try head.add(a, name, std.mem.trim(u8, line[c + 1 ..], " \t"));
-        }
-        try self.sendResHead(sess, req.id, resp.status, &head);
-        var off: usize = 0;
-        while (off < resp.body.len) {
-            if (req.cancelled.load(.acquire)) return error.Canceled;
-            const end = @min(off + 128 * 1024, resp.body.len);
-            try self.sendMux(sess, mux.http_res_body, .{ .id = req.id }, resp.body[off..end]);
-            off = end;
-        }
+        if (req.cancelled.load(.acquire)) return error.Canceled;
         try self.sendMux(sess, mux.http_res_end, .{ .id = req.id }, "");
     }
+
+    const Forward = struct {
+        host: *Host,
+        session: *PeerSession,
+        request: *HttpReq,
+        diag: *Diag,
+        // Only next touches chunk and diag while the request is running.
+        // With h2 the response callbacks can run concurrently with next.
+        chunk: ?[]u8 = null,
+
+        fn next(ctx: *anyopaque, reader_io: std.Io) !?[]const u8 {
+            const f: *Forward = @ptrCast(@alignCast(ctx));
+            if (f.chunk) |bytes| f.host.a.free(bytes);
+            f.chunk = null;
+            if (f.request.cancelled.load(.acquire)) return error.Canceled;
+            switch (try f.request.body.readCancelable(reader_io)) {
+                .data => |bytes| {
+                    f.chunk = bytes;
+                    return bytes;
+                },
+                .eof => return null,
+                .failed => |message| return pairing.fail(f.diag, error.RequestBodyFailed, "{s}", .{message}),
+                .timeout => unreachable,
+            }
+        }
+
+        fn head(ctx: *anyopaque, response: @import("shared").HttpClient.Head) !void {
+            const f: *Forward = @ptrCast(@alignCast(ctx));
+            if (f.request.cancelled.load(.acquire)) return error.Canceled;
+            var headers: http1.Headers = .{};
+            defer headers.deinit(f.host.a);
+            var it = response.iterateHeaders();
+            while (it.next()) |h| {
+                if (http1.isHopByHop(h.name)) continue;
+                try headers.add(f.host.a, h.name, h.value);
+            }
+            try f.host.sendResHead(f.session, f.request.id, @backingInt(response.status), &headers);
+        }
+
+        fn body(ctx: *anyopaque, bytes: []const u8) bool {
+            const f: *Forward = @ptrCast(@alignCast(ctx));
+            var remaining = bytes;
+            while (remaining.len > 0) {
+                if (f.request.cancelled.load(.acquire)) return false;
+                const n = @min(remaining.len, 128 << 10);
+                f.host.sendMux(f.session, mux.http_res_body, .{ .id = f.request.id }, remaining[0..n]) catch return false;
+                remaining = remaining[n..];
+            }
+            return true;
+        }
+    };
 
     fn spawnWsOpen(self: *Host, sess: *PeerSession, id: []const u8, path: []const u8, protocols: []const u8) void {
         const a = self.a;

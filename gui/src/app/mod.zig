@@ -1,4 +1,5 @@
 pub const time = @import("shared").time;
+pub const http = @import("http.zig");
 pub const attachment = @import("shared").attachment;
 pub const ipc_client = @import("ipc_client.zig");
 pub const local_stream = @import("shared").local_stream;
@@ -17,6 +18,7 @@ pub const Client = ipc_client.Client;
 pub const AsyncWorker = ipc_client.AsyncWorker;
 pub const AppStore = store.AppStore;
 test {
+    _ = http;
     _ = i18n;
     _ = @import("app_tests.zig");
 }
