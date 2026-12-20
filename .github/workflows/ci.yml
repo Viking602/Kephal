@@ -106,16 +106,14 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Install Linux daemon build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
-
       - name: Test shared
         working-directory: shared
         shell: bash
-        run: zig build test --test-timeout 120s --summary all
+        run: zig build test test-h3 --test-timeout 120s --summary all
+
+      - name: Check HTTP benchmark results
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_http_results.py
 
       - name: Test installer
         working-directory: installer
@@ -168,7 +166,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libcurl4-openssl-dev \
             fonts-noto-cjk \
             libfreetype-dev \
             libharfbuzz-dev \
