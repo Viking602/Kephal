@@ -1,4 +1,5 @@
 pub const frame = @import("frame.zig");
+pub const HttpClient = @import("http_client.zig");
 pub const json_raw = @import("json_raw.zig");
 pub const model_name = @import("model_name.zig");
 pub const protocol = @import("protocol.zig");
@@ -18,6 +19,7 @@ pub const attachment = @import("attachment.zig");
 pub const account = @import("account.zig");
 
 test {
+    _ = HttpClient;
     _ = time;
     _ = fields;
     _ = origin;
