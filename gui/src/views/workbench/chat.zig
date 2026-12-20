@@ -658,6 +658,16 @@ pub const State = struct {
         return finish.key == g.key and finish.settled == null;
     }
 
+    pub fn isCompletionAnimating(s: *const State, now: f64) bool {
+        if (s.reply_finish != null or s.reply_wrap != null or s.reply_intro != null or
+            s.turn_folds.count() > 0 or s.live_row_painted) return true;
+        var it = s.streams.valueIterator();
+        while (it.next()) |p| {
+            if (p.active(now)) return true;
+        }
+        return false;
+    }
+
     fn turnFoldProgress(s: *const State, key: u64, want_open: bool) f32 {
         if (s.turn_folds.get(key)) |tf| return std.math.clamp(@as(f32, @floatCast(tf.tween.value)), 0, 1);
         return if (want_open) 1 else 0;
@@ -1709,39 +1719,7 @@ pub fn activeEntry(f: *b.Frame, e: b.p.Entry, i: usize) bool {
 
 // Daemon timestamps use RFC 3339, including fractional seconds and zone offsets.
 pub fn timestamp(raw: []const u8) ?i64 {
-    if (raw.len < 20 or raw[4] != '-' or raw[7] != '-' or raw[10] != 'T' or raw[13] != ':' or raw[16] != ':') return null;
-    const year = std.fmt.parseUnsigned(u16, raw[0..4], 10) catch return null;
-    const month = std.fmt.parseUnsigned(u8, raw[5..7], 10) catch return null;
-    const day = std.fmt.parseUnsigned(u8, raw[8..10], 10) catch return null;
-    if (year <= 1 or month == 0 or month > 12 or day == 0 or day > std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month)))) return null;
-    const h = std.fmt.parseUnsigned(u8, raw[11..13], 10) catch return null;
-    const m = std.fmt.parseUnsigned(u8, raw[14..16], 10) catch return null;
-    const sec = std.fmt.parseUnsigned(u8, raw[17..19], 10) catch return null;
-    if (h > 23 or m > 59 or sec > 59) return null;
-    var pos: usize = 19;
-    var fraction: i64 = 0;
-    if (raw[pos] == '.') {
-        pos += 1;
-        var scale: i64 = 100000;
-        while (pos < raw.len and std.ascii.isDigit(raw[pos])) : (pos += 1) {
-            fraction += (raw[pos] - '0') * scale;
-            scale = @divTrunc(scale, 10);
-        }
-    }
-    const zone = raw[pos..];
-    var offset: i64 = 0;
-    if (!b.same(zone, "Z")) {
-        if (zone.len != 6 or (zone[0] != '+' and zone[0] != '-') or zone[3] != ':') return null;
-        const oh = std.fmt.parseUnsigned(u8, zone[1..3], 10) catch return null;
-        const om = std.fmt.parseUnsigned(u8, zone[4..6], 10) catch return null;
-        if (oh > 23 or om > 59) return null;
-        offset = @as(i64, oh) * 3600 + @as(i64, om) * 60;
-        if (zone[0] == '-') offset = -offset;
-    }
-    const y = @as(i64, year) - @intFromBool(month <= 2);
-    const mo = @as(i64, month) + (if (month <= 2) @as(i64, 9) else -3);
-    const days = 365 * y + @divFloor(y, 4) - @divFloor(y, 100) + @divFloor(y, 400) + @divFloor(153 * mo + 2, 5) + day - 719469;
-    return (days * 86400 + @as(i64, h) * 3600 + @as(i64, m) * 60 + sec - offset) * 1000000 + fraction;
+    return (b.app.time.parse(raw, .{}) orelse return null).microseconds();
 }
 
 fn elapsed(start: []const u8, end: []const u8) i64 {
@@ -1834,9 +1812,12 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             s.show_now = collapsed or (!tail.live and !tail.activity_footer);
         } else s.show_now = true;
         for (body[0..body.len -| 1]) |g| {
+            const first = entries[g.start];
+            const is_streaming_reply = g.kind == .entry and b.same(first.Kind, "assistant") and Status.from(first, true) == .running and timestamp(first.EndedAt) == null;
+            if (is_streaming_reply) continue;
             const old = try s.superseded_steps.getOrPut(a, g.key);
             // A step that the person saw open folds with the turn fold animation.
-            const was_reply = g.kind == .entry and b.same(entries[g.start].Kind, "assistant");
+            const was_reply = g.kind == .entry and b.same(first.Kind, "assistant");
             if (!old.found_existing and (f.s.auto_fold or was_reply) and s.known_entries.contains(g.key) and !s.step_choice.contains(g.key))
                 try startTurnFold(f, g.key, false);
         }
@@ -4323,6 +4304,60 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     return reasoningBody(f, g, r, head, hit, open, progress, null);
 }
 
+/// Measurement and painting use the same typography, insets and cache key.
+/// Paced or still-streaming text can change without changing its byte length.
+const ReasoningProse = struct {
+    f: *b.Frame,
+    key: u64,
+    doc: *const md.Document,
+    body: b.R,
+    cacheable: bool,
+    opts: render.ProseOptions = .{ .context = .reasoning, .line_height = 1.58 },
+
+    fn init(f: *b.Frame, g: Segment, doc: *const md.Document, width: f32) ReasoningProse {
+        return .{
+            .f = f,
+            .key = g.key,
+            .doc = doc,
+            .body = rect(0, 0, @max(1, width - 32.75), 0),
+            .cacheable = !g.live and !f.s.timeline.streams.contains(g.key),
+        };
+    }
+
+    fn widthKey(self: ReasoningProse) i32 {
+        return @intFromFloat(@round(self.body.w * 4));
+    }
+
+    fn remember(self: ReasoningProse, height: f32) !void {
+        if (!self.cacheable) return;
+        const s = &self.f.s.timeline;
+        try s.reasoning_heights.put(self.f.s.allocator, self.key, .{
+            .height = height,
+            .layout_sig = s.layout_sig,
+            .src_len = self.doc.source.len,
+            .width_q = self.widthKey(),
+        });
+    }
+
+    fn measure(self: ReasoningProse) !f32 {
+        const s = &self.f.s.timeline;
+        if (self.cacheable) {
+            if (s.reasoning_heights.get(self.key)) |rh| {
+                if (rh.layout_sig == s.layout_sig and rh.src_len == self.doc.source.len and rh.width_q == self.widthKey()) return rh.height;
+            }
+        }
+        const height = try self.paint(false);
+        try self.remember(height);
+        return height;
+    }
+
+    fn paint(self: ReasoningProse, draw: bool) !f32 {
+        const f = self.f;
+        const font = @max(12, f.s.chat_font_size - 1.5);
+        return render.paintProse(f, self.key, self.doc, self.body, draw, &f.s.timeline.markdown, font, f.c.palette.text_muted, self.opts);
+    }
+};
+
 fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction, open: bool, progress: f32, child: ?b.p.Entry) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
@@ -4360,39 +4395,20 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     if (progress <= 0.001) return head.h;
     const src = if (child) |entry| try normalizeReasoningMarkdown(c.temp(), entry.Text) else try reasoningSource(f, g);
     const p = try paced(f, g, src);
-    const opts = render.ProseOptions{ .reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()), .context = .reasoning, .line_height = 1.58 };
     const doc = try document(f, g.key, src[0..p.shown]);
     const body_gap = 2 * progress;
-    const body = rect(r.x + 28.75, head.bottom() + body_gap, @max(1, r.w - 32.75), 0);
-    const font = @max(12, f.s.chat_font_size - 1.5);
-    const ink = c.palette.text_muted;
+    var prose = ReasoningProse.init(f, g, doc, r.w);
+    prose.opts.reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
+    prose.body.x = r.x + 28.75;
+    prose.body.y = head.bottom() + body_gap;
+    const body = prose.body;
     const first_body_item = c.scene.items.items.len;
     const first_body_clip = c.scene.clips.items.len;
     var height: f32 = 0;
-    const body_wq: i32 = @intFromFloat(@round(body.w * 4));
-    const settled_reason = !g.live and !s.streams.contains(g.key);
     const wrap_height = ReplyWrap.clipHeight(s, g.key, c.scale);
     if (!open or progress < 1) {
         height = wrap_height orelse blk: {
-            const full_h = cached_h: {
-                if (settled_reason) {
-                    if (s.reasoning_heights.get(g.key)) |rh| {
-                        if (rh.layout_sig == s.layout_sig and rh.src_len == doc.source.len and rh.width_q == body_wq) {
-                            break :cached_h rh.height;
-                        }
-                    }
-                }
-                const measured = try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink, opts);
-                if (settled_reason) {
-                    try s.reasoning_heights.put(f.s.allocator, g.key, .{
-                        .height = measured,
-                        .layout_sig = s.layout_sig,
-                        .src_len = doc.source.len,
-                        .width_q = body_wq,
-                    });
-                }
-                break :cached_h measured;
-            };
+            const full_h = try prose.measure();
             try s.disclosure_heights.put(f.s.allocator, g.key, full_h);
             break :blk s.reasoningHeight(g.key, full_h, progress);
         };
@@ -4403,7 +4419,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
             try c.scene.pushClip(c.pixels(c.layer.clip), 0);
             const first_item = c.scene.items.items.len;
             const first_clip = c.scene.clips.items.len;
-            _ = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
+            _ = try prose.paint(true);
             const slide_y = -(1 - progress) * 10 * c.scale;
             const body_op = std.math.clamp(progress * 1.25, 0, 1);
             c.scene.applyPoseAndOpacity(first_item, first_clip, 0, slide_y, 1, 1, 0, 0, body_op);
@@ -4411,20 +4427,13 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
         }
     } else if (wrap_height) |visible| {
         const first_item = c.scene.items.items.len;
-        _ = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
+        _ = try prose.paint(true);
         try fadeStreamingTail(c.scene, first_item, (body.y + visible + 6.0) * c.scale, c.scale, true);
         height = visible;
     } else {
-        height = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
+        height = try prose.paint(true);
         try s.disclosure_heights.put(f.s.allocator, g.key, height);
-        if (settled_reason) {
-            try s.reasoning_heights.put(f.s.allocator, g.key, .{
-                .height = height,
-                .layout_sig = s.layout_sig,
-                .src_len = doc.source.len,
-                .width_q = body_wq,
-            });
-        }
+        try prose.remember(height);
     }
     if (s.arrival_times.get(g.key)) |at| {
         const age = c.now - at;
@@ -6877,29 +6886,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
             const src = try reasoningSource(f, g);
             const pacer_shown: usize = if (g.live or s.streams.contains(g.key)) (try paced(f, g, src)).shown else src.len;
             const doc = try document(f, g.key, src[0..pacer_shown]);
-            const body_w = @max(1, width - 32.75);
-            const body_wq: i32 = @intFromFloat(@round(body_w * 4));
-            const font = @max(12, f.s.chat_font_size - 1.5);
-            const settled_reason = !g.live and !s.streams.contains(g.key);
-            const prose_h = cached_h: {
-                if (settled_reason) {
-                    if (s.reasoning_heights.get(g.key)) |rh| {
-                        if (rh.layout_sig == s.layout_sig and rh.src_len == doc.source.len and rh.width_q == body_wq) {
-                            break :cached_h rh.height;
-                        }
-                    }
-                }
-                const measured = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
-                if (settled_reason) {
-                    try s.reasoning_heights.put(f.s.allocator, g.key, .{
-                        .height = measured,
-                        .layout_sig = s.layout_sig,
-                        .src_len = doc.source.len,
-                        .width_q = body_wq,
-                    });
-                }
-                break :cached_h measured;
-            };
+            const prose_h = try ReasoningProse.init(f, g, doc, width).measure();
             try s.disclosure_heights.put(f.s.allocator, g.key, prose_h);
             h = 24 + 2 * progress + s.reasoningHeight(g.key, prose_h, progress);
         }
@@ -7109,29 +7096,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     h = s.reply_wrap.?.advance(f);
                 } else if (shows_body) {
                     const doc = try document(f, g.key, src[0..pacer_shown]);
-                    const body_w = @max(1, width - 32.75);
-                    const body_wq: i32 = @intFromFloat(@round(body_w * 4));
-                    const font = @max(12, f.s.chat_font_size - 1.5);
-                    const settled_reason = !g.live and !s.streams.contains(g.key);
-                    const prose_h = cached_h: {
-                        if (settled_reason) {
-                            if (s.reasoning_heights.get(g.key)) |rh| {
-                                if (rh.layout_sig == s.layout_sig and rh.src_len == doc.source.len and rh.width_q == body_wq) {
-                                    break :cached_h rh.height;
-                                }
-                            }
-                        }
-                        const measured = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
-                        if (settled_reason) {
-                            try s.reasoning_heights.put(f.s.allocator, g.key, .{
-                                .height = measured,
-                                .layout_sig = s.layout_sig,
-                                .src_len = doc.source.len,
-                                .width_q = body_wq,
-                            });
-                        }
-                        break :cached_h measured;
-                    };
+                    const prose_h = try ReasoningProse.init(f, g, doc, width).measure();
                     if (wrap) {
                         ReplyWrap.measure(s, stamp, prose_h, 26);
                         h = s.reply_wrap.?.advance(f);

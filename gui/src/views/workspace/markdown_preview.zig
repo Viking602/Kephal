@@ -189,66 +189,6 @@ pub const Cache = struct {
     }
 };
 
-fn extractHtmlAttr(tag: []const u8, attr: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i + attr.len + 2 <= tag.len) : (i += 1) {
-        if (i > 0 and !std.ascii.isWhitespace(tag[i - 1])) continue;
-        if (!std.ascii.eqlIgnoreCase(tag[i..][0..attr.len], attr)) continue;
-        var j = i + attr.len;
-        while (j < tag.len and std.ascii.isWhitespace(tag[j])) : (j += 1) {}
-        if (j >= tag.len or tag[j] != '=') continue;
-        j += 1;
-        while (j < tag.len and std.ascii.isWhitespace(tag[j])) : (j += 1) {}
-        if (j >= tag.len) return null;
-        const quote = tag[j];
-        if (quote == '"' or quote == '\'') {
-            j += 1;
-            const end = std.mem.indexOfScalarPos(u8, tag, j, quote) orelse return null;
-            return tag[j..end];
-        }
-    }
-    return null;
-}
-
-fn firstSrcsetUrl(srcset: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, srcset, " \t\r\n");
-    const first_item = if (std.mem.indexOfScalar(u8, trimmed, ',')) |ci| trimmed[0..ci] else trimmed;
-    const item = std.mem.trim(u8, first_item, " \t\r\n");
-    const end = std.mem.indexOfAny(u8, item, " \t") orelse item.len;
-    return item[0..end];
-}
-
-fn pickPictureImage(block: []const u8, dark: bool) struct { src: []const u8, alt: []const u8 } {
-    var chosen: []const u8 = "";
-    var fallback_src: []const u8 = "";
-    var alt: []const u8 = "";
-    var pos: usize = 0;
-    while (pos < block.len) {
-        const lt = std.mem.indexOfScalarPos(u8, block, pos, '<') orelse break;
-        const gt = std.mem.indexOfScalarPos(u8, block, lt + 1, '>') orelse break;
-        const tag = block[lt + 1 .. gt];
-        const t = std.mem.trim(u8, tag, " \t\r\n");
-        pos = gt + 1;
-        if (std.ascii.startsWithIgnoreCase(t, "source")) {
-            const media = extractHtmlAttr(tag, "media") orelse "";
-            const srcset = extractHtmlAttr(tag, "srcset") orelse "";
-            const url = firstSrcsetUrl(srcset);
-            if (url.len == 0) continue;
-            const wants_dark = std.ascii.findIgnoreCase(media, "prefers-color-scheme") != null and std.ascii.findIgnoreCase(media, "dark") != null;
-            const wants_light = std.ascii.findIgnoreCase(media, "prefers-color-scheme") != null and std.ascii.findIgnoreCase(media, "light") != null;
-            if ((dark and wants_dark) or (!dark and wants_light)) {
-                chosen = url;
-            } else if (media.len == 0 and chosen.len == 0) {
-                chosen = url;
-            }
-        } else if (std.ascii.startsWithIgnoreCase(t, "img")) {
-            if (extractHtmlAttr(tag, "src")) |s| fallback_src = s;
-            if (extractHtmlAttr(tag, "alt")) |a_val| alt = a_val;
-        }
-    }
-    return .{ .src = if (chosen.len > 0) chosen else fallback_src, .alt = alt };
-}
-
 /// Convert common GitHub README HTML tags (`<div>`, `<p>`, `<picture>`, `<img>`,
 /// `<a>`, `<strong>`, `<em>`, `<code>`, `<br>`, `<h1..h6>`) into clean Markdown
 /// outside fenced code blocks so workspace previews render cleanly without raw tags.
@@ -300,13 +240,9 @@ pub fn preprocessHtmlAllocForTheme(a: std.mem.Allocator, src: []const u8, dark: 
                 if (std.ascii.findIgnoreCase(src[i..], "</picture>")) |rel_pe| {
                     const pe = i + rel_pe;
                     const block = src[i .. pe + 10];
-                    const picked = pickPictureImage(block, dark);
+                    const picked = rich.html.picture(block, dark, .document);
                     if (picked.src.len > 0) {
-                        try out.appendSlice(a, "![");
-                        try out.appendSlice(a, picked.alt);
-                        try out.appendSlice(a, "](");
-                        try out.appendSlice(a, picked.src);
-                        try out.append(a, ')');
+                        try picked.appendMarkdown(a, &out);
                     } else if (picked.alt.len > 0) {
                         try out.appendSlice(a, "**");
                         try out.appendSlice(a, picked.alt);
@@ -372,17 +308,13 @@ pub fn preprocessHtmlAllocForTheme(a: std.mem.Allocator, src: []const u8, dark: 
                         at_line_start = false;
                         continue;
                     } else if (std.ascii.eqlIgnoreCase(tag_name, "img")) {
-                        const img_src = extractHtmlAttr(raw_tag, "src") orelse "";
-                        const img_alt = extractHtmlAttr(raw_tag, "alt") orelse "";
-                        if (img_src.len > 0) {
-                            try out.appendSlice(a, "![");
-                            try out.appendSlice(a, img_alt);
-                            try out.appendSlice(a, "](");
-                            try out.appendSlice(a, img_src);
-                            try out.appendSlice(a, ") ");
-                        } else if (img_alt.len > 0) {
+                        const img = rich.html.image(raw_tag, .document);
+                        if (img.src.len > 0) {
+                            try img.appendMarkdown(a, &out);
+                            try out.append(a, ' ');
+                        } else if (img.alt.len > 0) {
                             try out.append(a, '`');
-                            try out.appendSlice(a, img_alt);
+                            try out.appendSlice(a, img.alt);
                             try out.appendSlice(a, "` ");
                         }
                         i = gt + 1;
@@ -393,7 +325,7 @@ pub fn preprocessHtmlAllocForTheme(a: std.mem.Allocator, src: []const u8, dark: 
                             if (std.ascii.findIgnoreCase(src[gt + 1 ..], "</a>")) |rel_ae| {
                                 const ae = gt + 1 + rel_ae;
                                 const inner_raw = src[gt + 1 .. ae];
-                                const href = extractHtmlAttr(raw_tag, "href") orelse "";
+                                const href = rich.html.attribute(raw_tag, "href", .document) orelse "";
                                 const inner_clean = try preprocessHtmlAllocForTheme(a, inner_raw, dark);
                                 defer a.free(inner_clean);
                                 const lbl = std.mem.trim(u8, inner_clean, " \t\r\n");
@@ -445,19 +377,7 @@ pub fn preprocessHtmlAllocForTheme(a: std.mem.Allocator, src: []const u8, dark: 
     return out.toOwnedSlice(a);
 }
 
-fn tokenColor(p: ui.theme.Palette, kind: syntax.TokenKind) Color {
-    return switch (kind) {
-        .keyword, .diff_hunk => p.info,
-        .string, .diff_add => p.success,
-        .number => p.warning,
-        .comment => p.text_subtle,
-        .type_name, .property => p.accent2,
-        .func => p.accent,
-        .operator, .diff_del => p.danger,
-        .punctuation => p.text_muted,
-        .plain => p.text,
-    };
-}
+const tokenColor = ws.files_diff.syntaxInk;
 
 fn alertColor(p: ui.theme.Palette, alert: md.Alert) Color {
     return switch (alert) {
@@ -902,7 +822,7 @@ fn paintWrapped(c: *C, clip: Rect, x: f32, y: f32, max_w: f32, bytes: []const u8
     return h;
 }
 
-const Diagram = @import("mermaid_native.zig").Layout;
+const Diagram = ui.mermaid.Layout;
 pub const DiagramCard = *const fn (?*anyopaque, *C, []const u8, Rect, u64) anyerror!?f32;
 pub const DiagramPainter = struct { context: ?*anyopaque = null, paint: ?DiagramCard = null };
 pub const ImageTex = struct {

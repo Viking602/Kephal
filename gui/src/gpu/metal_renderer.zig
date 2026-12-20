@@ -1,6 +1,7 @@
 //! macOS renderer. All GPU objects and command encoding are owned here.
 //! The window provides a CAMetalLayer; offscreen users need no window at all.
 const std = @import("std");
+const common = @import("renderer_common.zig");
 const zui = @import("zui");
 const m = @import("metal.zig");
 const comp = @import("metal_compositor.zig");
@@ -1107,37 +1108,8 @@ pub const Renderer = struct {
     }
 
     fn dirty(r: *Renderer, boxes: []const Box, limit: Box) ![]const Box {
-        return r.disjoint(&r.damage, boxes, limit, &.{});
+        return common.disjoint(alloc, &r.fragments, &r.damage, boxes, limit, &.{});
     }
-    fn disjoint(r: *Renderer, result: *std.ArrayList(Scissor), boxes: []const Scissor, limit: Scissor, exclude: []const Scissor) ![]const Scissor {
-        result.clearRetainingCapacity();
-        for (boxes) |box| {
-            const clipped = box.intersect(limit);
-            if (clipped.empty()) continue;
-            const f = &r.fragments;
-            f.clearRetainingCapacity();
-            try f.append(alloc, clipped);
-            for ([_][]const Scissor{ exclude, result.items }) |taken| {
-                for (taken) |existing| {
-                    if (f.items.len == 0) break;
-                    var i = f.items.len;
-                    while (i > 0) {
-                        i -= 1;
-                        const a = f.items[i];
-                        const hit = a.intersect(existing);
-                        if (hit.empty()) continue;
-                        _ = f.swapRemove(i);
-                        for (a.outside(hit)) |piece| if (!piece.empty()) {
-                            try f.append(alloc, piece);
-                        };
-                    }
-                }
-            }
-            try result.appendSlice(alloc, f.items);
-        }
-        return result.items;
-    }
-
     pub fn captureBackdrop(r: *Renderer, prefix: *const List) !void {
         if (r.cb == null) return error.NoFrame;
         const pool = m.Pool.init();
@@ -1683,7 +1655,7 @@ pub const Renderer = struct {
                 } else if (frozen.tex == null) return error.MissingBackdrop;
                 if (to_window) {
                     const state = window.?.state;
-                    const redraw = try r.disjoint(&r.present_damage, state.dirty.items(), all[0], &.{});
+                    const redraw = try common.disjoint(alloc, &r.fragments, &r.present_damage, state.dirty.items(), all[0], &.{});
                     try r.renderList(state.tex, suffix.?, redraw, .direct);
                     var pending = Damage{};
                     pending.include(r.pending_surface[0..r.pending_count]);

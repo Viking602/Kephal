@@ -1,4 +1,5 @@
 const std = @import("std");
+const common = @import("renderer_common.zig");
 pub const FrameTimer = @import("frame_timer.zig");
 pub const tracks_drawables = false;
 const vk = @import("vulkan");
@@ -118,7 +119,7 @@ pub const Renderer = struct {
             }
             // A window image may accumulate partially overlapping bands from
             // several frames. Transfer each destination pixel just once.
-            const unique = try r.disjoint(&r.present_damage, boxes[0..n], visible, &.{});
+            const unique = try common.disjoint(alloc, &r.fragments, &r.present_damage, boxes[0..n], visible, &.{});
             try r.copy(surface, im, unique);
             return shown[0..n];
         }
@@ -1284,36 +1285,9 @@ pub const Renderer = struct {
 
     // Subtract previously covered rectangles before drawing translucent batches.
     fn dirty(r: *Renderer, boxes: []const Scissor, full: Scissor) ![]const Scissor {
-        return r.disjoint(&r.damage, boxes, full, &.{});
+        return common.disjoint(alloc, &r.fragments, &r.damage, boxes, full, &.{});
     }
-    fn disjoint(r: *Renderer, result: *std.ArrayList(Scissor), boxes: []const Scissor, full: Scissor, exclude: []const Scissor) ![]const Scissor {
-        result.clearRetainingCapacity();
-        for (boxes) |box| {
-            const clipped = box.intersect(full);
-            if (clipped.empty()) continue;
-            const f = &r.fragments;
-            f.clearRetainingCapacity();
-            try f.append(alloc, clipped);
-            for ([_][]const Scissor{ exclude, result.items }) |taken| {
-                for (taken) |existing| {
-                    if (f.items.len == 0) break;
-                    var i = f.items.len;
-                    while (i > 0) {
-                        i -= 1;
-                        const a = f.items[i];
-                        const hit = a.intersect(existing);
-                        if (hit.empty()) continue;
-                        _ = f.swapRemove(i);
-                        for (a.outside(hit)) |piece| if (!piece.empty()) {
-                            try f.append(alloc, piece);
-                        };
-                    }
-                }
-            }
-            try result.appendSlice(alloc, f.items);
-        }
-        return result.items;
-    }
+
     fn copy(r: *Renderer, from: *Image, to: *Image, boxes: []const Scissor) !void {
         if (boxes.len == 0) return;
         try r.copy_regions.resize(alloc, boxes.len);
@@ -1420,7 +1394,7 @@ pub const Renderer = struct {
         // Reconcile only old pixels outside this frame's repaint. The retained
         // canvas is current there because pending_surface is included in areas.
         if (state.count != 0) {
-            const missing = try r.disjoint(&r.present_damage, state.rects[0..state.count], Scissor.full(im.width, im.height), areas);
+            const missing = try common.disjoint(alloc, &r.fragments, &r.present_damage, state.rects[0..state.count], Scissor.full(im.width, im.height), areas);
             if (missing.len != 0) {
                 if (!allow_repair) return null;
                 try r.copy(r.resources.surfaceImage(), im, missing);

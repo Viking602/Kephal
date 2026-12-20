@@ -855,16 +855,6 @@ fn runTone(state_name: []const u8) w.Tone {
     return .neutral;
 }
 
-fn taskStageIndex(state_name: []const u8) i32 {
-    if (std.ascii.eqlIgnoreCase(state_name, "queued")) return 0;
-    if (std.ascii.eqlIgnoreCase(state_name, "implementing")) return 1;
-    if (std.ascii.eqlIgnoreCase(state_name, "verifying")) return 2;
-    if (std.ascii.eqlIgnoreCase(state_name, "reviewing")) return 3;
-    if (std.ascii.eqlIgnoreCase(state_name, "ready")) return 4;
-    if (std.ascii.eqlIgnoreCase(state_name, "accepted")) return 5;
-    return -1;
-}
-
 // Go formats the run's RFC 3339 instant in the operating system's local zone.
 const LocalCalendar = extern struct {
     sec: c_int,
@@ -884,26 +874,7 @@ const LocalCalendar = extern struct {
 fn runClock(stamp: []const u8, buf: *[5]u8) []const u8 {
     if (stamp.len < 19 or stamp[4] != '-' or stamp[7] != '-' or stamp[10] != 'T' or stamp[13] != ':' or stamp[16] != ':') return stamp;
     const fallback = stamp[11..16];
-    const year = std.fmt.parseUnsigned(u16, stamp[0..4], 10) catch return fallback;
-    const month = std.fmt.parseUnsigned(u8, stamp[5..7], 10) catch return fallback;
-    const day = std.fmt.parseUnsigned(u8, stamp[8..10], 10) catch return fallback;
-    const hour = std.fmt.parseUnsigned(u8, stamp[11..13], 10) catch return fallback;
-    const minute = std.fmt.parseUnsigned(u8, stamp[14..16], 10) catch return fallback;
-    const second = std.fmt.parseUnsigned(u8, stamp[17..19], 10) catch return fallback;
-    if (month < 1 or month > 12 or day < 1 or day > 31 or hour >= 24 or minute >= 60 or second > 60) return fallback;
-    const y = @as(i64, year) - @intFromBool(month <= 2);
-    const m = @as(i64, month) + @as(i64, if (month <= 2) 9 else -3);
-    const days = 365 * y + @divFloor(y, 4) - @divFloor(y, 100) + @divFloor(y, 400) + @divFloor(153 * m + 2, 5) + day - 719469;
-    var instant = days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + second;
-    if (!std.mem.endsWith(u8, stamp, "Z")) {
-        const off = stamp[stamp.len - 6 ..];
-        if ((off[0] != '+' and off[0] != '-') or off[3] != ':') return fallback;
-        const hh = std.fmt.parseUnsigned(u8, off[1..3], 10) catch return fallback;
-        const mm = std.fmt.parseUnsigned(u8, off[4..], 10) catch return fallback;
-        if (hh >= 24 or mm >= 60) return fallback;
-        const delta = @as(i64, hh) * 3600 + @as(i64, mm) * 60;
-        instant += if (off[0] == '+') -delta else delta;
-    }
+    const instant = (@import("app").time.parse(stamp, .{ .allow_leap_second = true }) orelse return fallback).seconds;
     var t: LocalCalendar = undefined;
     if (@import("builtin").os.tag == .windows) {
         if (LocalCalendar._localtime64_s(&t, &instant) != 0) return fallback;
@@ -1178,7 +1149,7 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
         const card_h: f32 = 114 + info_h + findings_h;
         const card = w.rect(inner.x, y, inner.w, card_h);
         if (!card.intersect(body).isEmpty()) {
-            const st_idx = taskStageIndex(task.State);
+            const st_idx = protocol.taskPipelineStage(task.State);
             const is_blocked = std.ascii.eqlIgnoreCase(task.State, "blocked") or std.ascii.eqlIgnoreCase(task.State, "reconcile");
             const is_done = std.ascii.eqlIgnoreCase(task.State, "accepted") or std.ascii.eqlIgnoreCase(task.State, "ready");
             const border_col = if (is_done) ui.theme.withAlpha(p.success, 0.45) else if (is_blocked) ui.theme.withAlpha(p.warning, 0.45) else ui.glass.glassCardBorder(p);

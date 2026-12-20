@@ -1,4 +1,5 @@
 //! Rich content engines used by the chat, code, diff and terminal views.
+pub const html = @import("html.zig");
 pub const markdown = @import("markdown.zig");
 pub const syntax = @import("syntax.zig");
 pub const diff = @import("diff.zig");
@@ -13,6 +14,7 @@ pub const browser_shm = @import("browser_shm.zig");
 pub const image_decode = @import("image_decode.zig");
 
 test {
+    _ = html;
     _ = @import("rich_tests.zig");
     _ = @import("media_tests.zig");
 }

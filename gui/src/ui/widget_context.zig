@@ -436,6 +436,7 @@ pub const UiContext = struct {
     instant_transition: bool = false,
     is_zh: bool = false,
     shift_down: bool = false,
+    mods: Mods = .{},
     foremost_trap: ?*Layer = null,
     has_modal: bool = false,
     caret_screen_rect: ?draw.Rect = null,
@@ -767,23 +768,34 @@ pub const UiContext = struct {
     }
     /// Asymmetric elastic active pill (MyGo `attachElasticPillReactive`: 180ms lead, 16ms+274ms trail, cross-squeeze).
     pub fn elasticPill(c: *UiContext, id: u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
+        return c.animatePill(id, null, target, horizontal, max_squeeze, keyboard);
+    }
+    /// Keyed variant of `elasticPill`: layout-only geometry shifts (scroll, resize,
+    /// async reflow) while `key` stays unchanged update bounds directly with zero drift.
+    pub fn elasticPillFor(c: *UiContext, id: u64, key: u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
+        return c.animatePill(id, key, target, horizontal, max_squeeze, keyboard);
+    }
+
+    fn animatePill(c: *UiContext, id: u64, key: ?u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
         const m = try c.memory(id);
         if (m.rect_anim == null) m.rect_anim = .{};
         const a = &m.rect_anim.?;
         if (!a.initialized or c.scheduler.reduce_motion or c.instant_transition) {
             a.initialized = true;
+            if (key) |k| a.last_key = k;
             a.from = target;
             a.to = target;
             a.from_rest_length = if (horizontal) target.w else target.h;
             a.start = c.now - 10;
             return target;
         }
-        const changed = @abs(a.to.x - target.x) > 0.5 or @abs(a.to.y - target.y) > 0.5 or @abs(a.to.w - target.w) > 0.5 or @abs(a.to.h - target.h) > 0.5;
+        const changed = if (key) |k| a.last_key != k else @abs(a.to.x - target.x) > 0.5 or @abs(a.to.y - target.y) > 0.5 or @abs(a.to.w - target.w) > 0.5 or @abs(a.to.h - target.h) > 0.5;
         if (changed) {
             const current = evalElasticRect(a, c.now, horizontal, max_squeeze);
             a.from = current.bounds;
             a.from_rest_length = current.rest_length;
             a.to = target;
+            if (key) |k| a.last_key = k;
             a.start = c.now;
             if (keyboard) {
                 a.lead_dur = 0.125;
@@ -796,6 +808,9 @@ pub const UiContext = struct {
                 a.trail_delay = 0.016;
                 a.cross_dur = 0.230;
             }
+        } else if (key != null) {
+            // Track scroll and layout changes without restarting a selection glide.
+            a.to = target;
         }
         const elapsed = c.now - a.start;
         const total = a.trail_delay + a.trail_dur;
@@ -805,65 +820,6 @@ pub const UiContext = struct {
             const progress = std.math.clamp(elapsed / @max(0.05, total), 0.0, 1.0);
             const curve_gain: f64 = if (progress < 0.45) 2.2 else if (progress < 0.75) 0.9 else 0.25;
             const speed = travel / @max(0.05, total) * curve_gain;
-            const floor_speed: f64 = if (progress < 0.25) 450.0 else 0.0;
-            c.animateVelocity(@max(speed, floor_speed));
-            return evalElasticRect(a, c.now, horizontal, max_squeeze).bounds;
-        }
-        a.from = a.to;
-        a.from_rest_length = if (horizontal) a.to.w else a.to.h;
-        return a.to;
-    }
-    /// Keyed variant of `elasticPill`: layout-only geometry shifts (scroll, resize,
-    /// async reflow) while `key` stays unchanged update bounds directly with zero drift.
-    pub fn elasticPillFor(c: *UiContext, id: u64, key: u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
-        const m = try c.memory(id);
-        if (m.rect_anim == null) m.rect_anim = .{};
-        const a = &m.rect_anim.?;
-        if (!a.initialized or c.scheduler.reduce_motion or c.instant_transition) {
-            a.initialized = true;
-            a.last_key = key;
-            a.from = target;
-            a.to = target;
-            a.from_rest_length = if (horizontal) target.w else target.h;
-            a.start = c.now - 10;
-            return target;
-        }
-        const elapsed = c.now - a.start;
-        const total = a.trail_delay + a.trail_dur;
-        if (a.last_key != key) {
-            const current = evalElasticRect(a, c.now, horizontal, max_squeeze);
-            a.from = current.bounds;
-            a.from_rest_length = current.rest_length;
-            a.to = target;
-            a.last_key = key;
-            a.start = c.now;
-            if (keyboard) {
-                a.lead_dur = 0.125;
-                a.trail_dur = 0.188;
-                a.trail_delay = 0.012;
-                a.cross_dur = 0.160;
-            } else {
-                a.lead_dur = 0.180;
-                a.trail_dur = 0.274;
-                a.trail_delay = 0.016;
-                a.cross_dur = 0.230;
-            }
-        } else if (elapsed < total) {
-            a.to = target;
-        } else {
-            a.from = target;
-            a.to = target;
-            a.from_rest_length = if (horizontal) target.w else target.h;
-            return target;
-        }
-        if (c.now - a.start < a.trail_delay + a.trail_dur and !c.paused()) {
-            const el = c.now - a.start;
-            const tot = a.trail_delay + a.trail_dur;
-            const travel: f64 = std.math.hypot(@as(f64, a.to.x - a.from.x), @as(f64, a.to.y - a.from.y)) +
-                @abs(@as(f64, a.to.w - a.from.w)) + @abs(@as(f64, a.to.h - a.from.h));
-            const progress = std.math.clamp(el / @max(0.05, tot), 0.0, 1.0);
-            const curve_gain: f64 = if (progress < 0.45) 2.2 else if (progress < 0.75) 0.9 else 0.25;
-            const speed = travel / @max(0.05, tot) * curve_gain;
             const floor_speed: f64 = if (progress < 0.25) 450.0 else 0.0;
             c.animateVelocity(@max(speed, floor_speed));
             return evalElasticRect(a, c.now, horizontal, max_squeeze).bounds;
@@ -1131,6 +1087,7 @@ pub const UiContext = struct {
             .pointer_leave => c.feed(.leave),
             .focus_change => |focused| if (!focused) {
                 c.shift_down = false;
+                c.mods = .{};
                 try c.feed(.blur);
             },
             .scroll => |s| {
@@ -1140,10 +1097,12 @@ pub const UiContext = struct {
             },
             .key_down => |k| {
                 c.shift_down = k.shift;
-                return c.feed(.{ .key = .{ .code = @fromBackingInt(@intCast(k.code)), .mods = .{ .ctrl = k.ctrl, .shift = k.shift, .alt = k.alt, .super = k.super } } });
+                c.mods = .{ .ctrl = k.ctrl, .shift = k.shift, .alt = k.alt, .super = k.super };
+                return c.feed(.{ .key = .{ .code = @fromBackingInt(@intCast(k.code)), .mods = c.mods } });
             },
             .key_up => |k| {
                 c.shift_down = k.shift;
+                c.mods = .{ .ctrl = k.ctrl, .shift = k.shift, .alt = k.alt, .super = k.super };
             },
             .ime_composition => |p| c.feed(.{ .preedit = .{ .bytes = p.text, .caret = p.caret } }),
             .ime_end => c.feed(.cancel_ime),
