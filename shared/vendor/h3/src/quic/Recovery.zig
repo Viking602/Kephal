@@ -228,12 +228,32 @@ pub fn Recovery(comptime config: Config) type {
 
         const SpaceState = struct {
             sent: [config.sent_max]Sent = undefined,
+            // Keep the ordered history contiguous for recorded(). Cumulative
+            // ACKs usually remove a prefix. Only compact when appending at
+            // the end of the backing array, never once per acknowledged packet.
+            first: u32 = 0,
             count: u32 = 0,
             largest_acked: ?u64 = null,
             /// Section A.10: when the earliest packet still in doubt becomes
             /// lost by the time threshold, or null when none is.
             loss_time: ?u64 = null,
             time_of_last_ack_eliciting: ?u64 = null,
+
+            fn records(state: *const SpaceState) []const Sent {
+                return state.sent[state.first..][0..state.count];
+            }
+
+            fn removeRange(state: *SpaceState, start: u32, end: u32) void {
+                assert(start <= end and end <= state.count);
+                if (start == end) return;
+                if (start == 0) {
+                    state.first += end;
+                } else if (end < state.count) {
+                    const dst = state.sent[state.first + start ..][0 .. state.count - end];
+                    @memmove(dst, state.records()[end..]);
+                }
+                state.count -= end - start;
+            }
         };
 
         // --- Section A.3's variables, one connection's worth.
@@ -343,9 +363,14 @@ pub fn Recovery(comptime config: Config) type {
             self.anti_deadlock_from_ns = @max(self.anti_deadlock_from_ns, sent.time_sent);
             if (state.count == config.sent_max) return error.TooManyOutstanding;
             // Ascending by number, which every walk below relies on.
-            if (state.count > 0) assert(sent.number > state.sent[state.count - 1].number);
-
-            state.sent[state.count] = sent;
+            if (state.count > 0) assert(sent.number > state.records()[state.count - 1].number);
+            if (state.count == 0) {
+                state.first = 0;
+            } else if (state.first + state.count == config.sent_max) {
+                @memmove(state.sent[0..state.count], state.records());
+                state.first = 0;
+            }
+            state.sent[state.first + state.count] = sent;
             state.count += 1;
             if (sent.ack_eliciting) state.time_of_last_ack_eliciting = sent.time_sent;
             if (sent.in_flight) self.bytes_in_flight += sent.octets;
@@ -501,13 +526,13 @@ pub fn Recovery(comptime config: Config) type {
             while (seen <= ack.range_count) : (seen += 1) {
                 const range = ranges.next() catch return error.Malformed;
                 const value = range orelse break;
-                var index: u32 = 0;
-                while (index < state.count) {
-                    const packet = state.sent[index];
-                    if (packet.number < value.smallest or packet.number > value.largest) {
-                        index += 1;
-                        continue;
-                    }
+                const sent = state.records();
+                if (sent.len == 0 or value.largest < sent[0].number) continue;
+                var start: u32 = 0;
+                while (start < sent.len and sent[start].number < value.smallest) start += 1;
+                var index = start;
+                while (index < sent.len and sent[index].number <= value.largest) : (index += 1) {
+                    const packet = sent[index];
                     if (packet.in_flight) {
                         assert(self.bytes_in_flight >= packet.octets);
                         self.bytes_in_flight -= packet.octets;
@@ -521,23 +546,10 @@ pub fn Recovery(comptime config: Config) type {
                         .context = packet.context,
                     };
                     result.acked += 1;
-                    remove(state, index);
                 }
+                state.removeRange(start, index);
             }
             return largest;
-        }
-
-        /// A free function rather than a method: it touches only `state`, and
-        /// taking a `self` it immediately discards invited a reader to look for
-        /// the recovery state it changes. It changes none — `bytes_in_flight`
-        /// is adjusted by the caller, before this runs.
-        fn remove(state: *SpaceState, index: u32) void {
-            assert(index < state.count);
-            var at = index;
-            while (at + 1 < state.count) : (at += 1) {
-                state.sent[at] = state.sent[at + 1];
-            }
-            state.count -= 1;
         }
 
         /// Section 5.3.
@@ -690,11 +702,8 @@ pub fn Recovery(comptime config: Config) type {
             var latest_eliciting: ?u64 = null;
             var index: u32 = 0;
             while (index < state.count) {
-                const packet = state.sent[index];
-                if (packet.number > largest_acked) {
-                    index += 1;
-                    continue;
-                }
+                const packet = state.records()[index];
+                if (packet.number > largest_acked) break;
                 // Section 6.1: lost by time, or by having been sent far enough
                 // before something that did arrive.
                 //
@@ -767,7 +776,7 @@ pub fn Recovery(comptime config: Config) type {
                 //# A sender SHOULD avoid retransmitting information from packets once
                 //# they are acknowledged.
                 //= type=todo
-                remove(state, index);
+                state.removeRange(index, index + 1);
             }
 
             if (largest_lost) |packet| {
@@ -1115,7 +1124,7 @@ pub fn Recovery(comptime config: Config) type {
 
         fn hasAckEliciting(self: *const Self, space: Space) bool {
             const state = &self.spaces[@backingInt(space)];
-            for (state.sent[0..state.count]) |packet| {
+            for (state.records()) |packet| {
                 if (packet.ack_eliciting) return true;
             }
             return false;
@@ -1235,7 +1244,7 @@ pub fn Recovery(comptime config: Config) type {
         //# discarded packet number space.
         pub fn discardSpace(self: *Self, space: Space) void {
             const state = &self.spaces[@backingInt(space)];
-            for (state.sent[0..state.count]) |packet| {
+            for (state.records()) |packet| {
                 if (packet.in_flight) {
                     assert(self.bytes_in_flight >= packet.octets);
                     self.bytes_in_flight -= packet.octets;
@@ -1317,7 +1326,7 @@ pub fn Recovery(comptime config: Config) type {
             //
             // `in_flight` is exactly "this packet was ack-eliciting", which is
             // the same question as "could this packet have carried data".
-            for (state.sent[0..state.count]) |packet| {
+            for (state.records()) |packet| {
                 if (packet.in_flight) return packet.context;
             }
             return null;
@@ -1338,7 +1347,7 @@ pub fn Recovery(comptime config: Config) type {
         pub fn recorded(self: *const Self, space: Space) []const Sent {
             const state = &self.spaces[@backingInt(space)];
             assert(state.count <= config.sent_max);
-            return state.sent[0..state.count];
+            return state.records();
         }
     };
 }
@@ -1368,6 +1377,43 @@ fn ackOf(largest: u64, first_range: u64) frame.Ack {
         .ranges = &.{},
         .ecn = null,
     };
+}
+
+test "ACK prefix, append after compaction, reordered ranges and loss preserve the ordered history" {
+    var r: TestRecovery = .{};
+    var lost: [32]u64 = undefined;
+    var delivered: [32]u64 = undefined;
+    for (0..32) |i| try r.onPacketSent(.application, sentPacket(i, 0));
+    const prefix = try r.onAckReceived(.application, ackOf(9, 9), 0, 10, &lost, &delivered);
+    try testing.expectEqual(10, prefix.acked);
+    try testing.expectEqual(0, prefix.lost);
+    try testing.expectEqual(10, r.earliestContext(.application).?);
+    for (32..42) |i| try r.onPacketSent(.application, sentPacket(i, 0));
+    try testing.expectError(error.TooManyOutstanding, r.onPacketSent(.application, sentPacket(42, 0)));
+    for (r.recorded(.application), 10..) |one, number| try testing.expectEqual(number, one.number);
+    // Acknowledge 20..22, then 12..14. The seven gaps are below the
+    // packet threshold. Processing them must leave the tail in order.
+    var split = ackOf(22, 2);
+    split.range_count = 1;
+    split.ranges = &.{ 4, 2 };
+    const gaps = try r.onAckReceived(.application, split, 0, 20, &lost, &delivered);
+    try testing.expectEqualSlices(u64, &.{ 20, 21, 22, 12, 13, 14 }, delivered[0..gaps.acked]);
+    try testing.expectEqualSlices(u64, &.{ 10, 11, 15, 16, 17, 18, 19 }, lost[0..gaps.lost]);
+    try testing.expectEqual(19 * 1200, r.bytes_in_flight);
+    const duplicate = try r.onAckReceived(.application, split, 0, 30, &lost, &delivered);
+    try testing.expectEqual(0, duplicate.acked);
+    for (r.recorded(.application), 23..) |one, number| try testing.expectEqual(number, one.number);
+    _ = try r.onAckReceived(.application, ackOf(24, 0), 0, 40, &lost, &delivered);
+    try testing.expectEqual(23, r.earliestContext(.application).?);
+    _ = try r.onAckReceived(.application, ackOf(23, 0), 0, 50, &lost, &delivered);
+    const tail = try r.onAckReceived(.application, ackOf(41, 41), 0, 60, &lost, &delivered);
+    try testing.expectEqual(17, tail.acked);
+    try testing.expectEqual(0, r.bytes_in_flight);
+    try testing.expectEqual(0, r.recorded(.application).len);
+    try r.onPacketSent(.application, sentPacket(42, 65));
+    try testing.expectEqual(42, r.earliestContext(.application).?);
+    r.discardSpace(.application);
+    try testing.expectEqual(0, r.bytes_in_flight);
 }
 
 //= https://www.rfc-editor.org/rfc/rfc9002#section-5.2

@@ -114,10 +114,7 @@ pub fn decodeFrame(a: Allocator, raw: []const u8) !Frame {
 }
 
 /// Go `headerString`: the string value of key, or "".
-pub fn headerString(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+pub const headerString = @import("shared").fields.string;
 
 /// Go `headerBool`.
 pub fn headerBool(obj: std.json.ObjectMap, key: []const u8) bool {

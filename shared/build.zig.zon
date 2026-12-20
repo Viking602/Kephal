@@ -3,9 +3,19 @@
     .version = "0.1.0",
     .fingerprint = 0xd122c2459a032ab8,
     .minimum_zig_version = "0.17.1",
+    // Sans-I/O codecs and QUIC. Both use the same transitive HPACK package.
+    .dependencies = .{
+        .h2 = .{
+            .url = "git+https://github.com/zoxy-io/h2#0bf1c5dae993a8cd81770606da72403395526621",
+            .hash = "h2-0.0.0--ngLt3paAwAQ-uHQ-iI5k5VsIYc3EGztzQF-c2OBj1Z_",
+        },
+        // Locally maintained QUIC stream packing and lookup. See THIRD_PARTY.md.
+        .h3 = .{ .path = "vendor/h3" },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "vendor/h3",
     },
 }

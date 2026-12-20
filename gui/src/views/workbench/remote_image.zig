@@ -2,6 +2,7 @@
 //! to the public address returned by the validated lookup, including redirects.
 const std = @import("std");
 const Io = std.Io;
+const http = @import("app").http;
 const Host = Io.net.HostName;
 const Ip = Io.net.IpAddress;
 const max_bytes = 8 << 20;
@@ -29,91 +30,30 @@ pub fn looksLikeImage(bytes: []const u8) bool {
     return false;
 }
 
-const DownloadResult = struct {
-    bytes: []u8,
-    final_url: []u8,
-
-    fn deinit(self: *DownloadResult, a: std.mem.Allocator) void {
-        a.free(self.bytes);
-        a.free(self.final_url);
-    }
-};
-
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
-    }
-    return false;
+    return needle.len != 0 and std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
-fn downloadLimited(a: std.mem.Allocator, io: Io, path: []const u8, limit: usize, partial_html_head: bool) anyerror!DownloadResult {
-    var client: std.http.Client = .{ .allocator = a, .io = io };
-    defer client.deinit();
-    client.now = Io.Clock.real.now(io);
-    try client.ca_bundle.rescan(a, io, client.now.?);
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    var uri = try std.Uri.parse(path);
-    for (0..6) |_| {
-        if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or (uri.port orelse 443) != 443 or uri.user != null or uri.password != null) return error.InvalidImageUrl;
-        var host_buf: [Host.max_len]u8 = undefined;
-        const host = try Host.fromUri(uri, &host_buf);
-        const name = std.mem.trimEnd(u8, host.bytes, ".");
-        if (std.ascii.eqlIgnoreCase(name, "localhost") or std.ascii.endsWithIgnoreCase(name, ".localhost") or std.ascii.endsWithIgnoreCase(name, ".internal") or std.ascii.endsWithIgnoreCase(name, ".local")) return error.PrivateAddress;
-        const address = try resolvePublic(host, io);
-        var buf: [80]u8 = undefined;
-        const endpoint = try std.fmt.bufPrint(&buf, "{f}", .{address});
-        const ip = std.mem.trim(u8, endpoint[0..std.mem.lastIndexOfScalar(u8, endpoint, ':').?], "[]");
-        const conn = try client.connectTcpOptions(.{ .host = .{ .bytes = ip }, .proxied_host = host, .port = 443, .protocol = .tls });
-        var req = try client.request(.GET, uri, .{
-            .connection = conn,
-            .keep_alive = false,
-            .redirect_behavior = .unhandled,
-            .headers = .{
-                .accept_encoding = .{ .override = "identity" },
-                .user_agent = .{ .override = "Mozilla/5.0 (compatible; Kephal/1.0)" },
-            },
-        });
-        defer req.deinit();
-        try req.sendBodiless();
-        var response = try req.receiveHead(&.{});
-        const status = @backingInt(response.head.status);
-        if (status >= 300 and status < 400) {
-            const location = response.head.location orelse return error.MissingLocation;
-            if (location.len > 8192) return error.InvalidImageUrl;
-            var aux = try arena.allocator().alloc(u8, location.len + 16384);
-            @memcpy(aux[0..location.len], location);
-            uri = try uri.resolveInPlace(location.len, &aux);
-            continue;
-        }
-        if (status < 200 or status >= 300 or status == 204) return error.InvalidImage;
-        if (!partial_html_head and (response.head.content_length orelse 0) > limit) return error.InvalidImage;
-        var transfer: [4096]u8 = undefined;
-        const reader = response.reader(&transfer);
-        const body = if (partial_html_head) blk: {
-            var out: std.ArrayList(u8) = .empty;
-            errdefer out.deinit(a);
-            var chunk: [4096]u8 = undefined;
-            while (out.items.len < limit) {
-                const want = @min(chunk.len, limit - out.items.len);
-                const got = reader.readSliceShort(chunk[0..want]) catch break;
-                if (got == 0) break;
-                try out.appendSlice(a, chunk[0..got]);
-                if (containsIgnoreCase(out.items, "</head>")) break;
-            }
-            break :blk try out.toOwnedSlice(a);
-        } else try reader.allocRemaining(a, .limited(limit));
-        errdefer a.free(body);
-        const final_url = try std.fmt.allocPrint(a, "{f}", .{uri});
-        return .{ .bytes = body, .final_url = final_url };
-    }
-    return error.TooManyRedirects;
+fn resolveHost(io: Io, host: Host) !?Ip {
+    const name = std.mem.trimEnd(u8, host.bytes, ".");
+    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.ascii.endsWithIgnoreCase(name, ".localhost") or
+        std.ascii.endsWithIgnoreCase(name, ".internal") or std.ascii.endsWithIgnoreCase(name, ".local")) return error.PrivateAddress;
+    return try resolvePublic(host, io);
 }
 
-fn download(a: std.mem.Allocator, io: Io, path: []const u8) anyerror![]u8 {
-    const res = try downloadLimited(a, io, path, max_bytes, false);
+fn downloadLimited(a: std.mem.Allocator, client: *http.Client, path: []const u8, limit: usize, partial_html_head: bool) anyerror!http.Download {
+    return http.download(client, a, .{
+        .url = path,
+        .max_bytes = limit,
+        .max_redirects = 5,
+        .resolve = resolveHost,
+        .user_agent = "Mozilla/5.0 (compatible; Kephal/1.0)",
+        .html_head_only = partial_html_head,
+    });
+}
+
+fn download(a: std.mem.Allocator, client: *http.Client, path: []const u8) anyerror![]u8 {
+    const res = try downloadLimited(a, client, path, max_bytes, false);
     a.free(res.final_url);
     return res.bytes;
 }
@@ -220,61 +160,50 @@ fn parentDomain(host: []const u8) ?[]const u8 {
     return rest;
 }
 
-fn downloadFavicon(a: std.mem.Allocator, io: Io, host: []const u8) anyerror![]u8 {
+fn downloadFavicon(a: std.mem.Allocator, client: *http.Client, host: []const u8) anyerror![]u8 {
     if (host.len == 0 or host.len > 253) return error.InvalidImageUrl;
 
     // 1. Fast path: https://<host>/favicon.ico
     const direct_url = try std.fmt.allocPrint(a, "https://{s}/favicon.ico", .{host});
     defer a.free(direct_url);
-    if (downloadLimited(a, io, direct_url, max_favicon_bytes, false)) |res| {
+    if (downloadLimited(a, client, direct_url, max_favicon_bytes, false)) |res| {
         a.free(res.final_url);
         if (looksLikeImage(res.bytes)) return res.bytes;
         a.free(res.bytes);
-    } else |_| {}
+    } else |err| if (err == error.Canceled) return err;
 
     // 2. HTML <head> discovery: https://<host>/ -> <link rel="icon" href="...">
     const page_url = try std.fmt.allocPrint(a, "https://{s}/", .{host});
     defer a.free(page_url);
-    if (downloadLimited(a, io, page_url, max_head_bytes, true)) |page_val| {
-        var page = page_val;
+    if (downloadLimited(a, client, page_url, max_head_bytes, true)) |page_val| {
+        const page = page_val;
         defer page.deinit(a);
         if (try extractFaviconUrl(a, page.bytes, page.final_url)) |icon_url| {
             defer a.free(icon_url);
-            if (downloadLimited(a, io, icon_url, max_favicon_bytes, false)) |icon_res| {
+            if (downloadLimited(a, client, icon_url, max_favicon_bytes, false)) |icon_res| {
                 a.free(icon_res.final_url);
                 if (looksLikeImage(icon_res.bytes)) return icon_res.bytes;
                 a.free(icon_res.bytes);
-            } else |_| {}
+            } else |err| if (err == error.Canceled) return err;
         }
-    } else |_| {}
+    } else |err| if (err == error.Canceled) return err;
 
     // 3. Apex/parent domain fallback for subdomains (e.g. ask.oceanbase.com -> oceanbase.com/favicon.ico).
     if (parentDomain(host)) |apex| {
         const apex_url = try std.fmt.allocPrint(a, "https://{s}/favicon.ico", .{apex});
         defer a.free(apex_url);
-        if (downloadLimited(a, io, apex_url, max_favicon_bytes, false)) |apex_res| {
+        if (downloadLimited(a, client, apex_url, max_favicon_bytes, false)) |apex_res| {
             a.free(apex_res.final_url);
             if (looksLikeImage(apex_res.bytes)) return apex_res.bytes;
             a.free(apex_res.bytes);
-        } else |_| {}
+        } else |err| if (err == error.Canceled) return err;
     }
 
     return error.FaviconNotFound;
 }
 
-pub fn fetchFavicon(a: std.mem.Allocator, io: Io, host: []const u8) ![]u8 {
-    const Result = union(enum) { data: anyerror![]u8, deadline: Io.Cancelable!void };
-    var results: [2]Result = undefined;
-    var sel = Io.Select(Result).init(io, &results);
-    defer while (sel.cancel()) |res| {
-        if (res == .data) if (res.data) |bytes| a.free(bytes) else |_| {};
-    };
-    try sel.concurrent(.deadline, Io.sleep, .{ io, .fromSeconds(5), .awake });
-    try sel.concurrent(.data, downloadFavicon, .{ a, io, host });
-    return switch (try sel.await()) {
-        .data => |data| data,
-        .deadline => error.Timeout,
-    };
+pub fn fetchFavicon(a: std.mem.Allocator, client: *http.Client, host: []const u8) ![]u8 {
+    return timedDownload(a, client, host, 5, downloadFavicon);
 }
 
 fn publicAddress(address: Ip) bool {
@@ -305,15 +234,20 @@ fn resolvePublic(host: Host, io: Io) !Ip {
     return first orelse error.UnknownHostName;
 }
 
-pub fn fetch(a: std.mem.Allocator, io: Io, url: []const u8) ![]u8 {
+pub fn fetch(a: std.mem.Allocator, client: *http.Client, url: []const u8) ![]u8 {
+    return timedDownload(a, client, url, 10, download);
+}
+
+fn timedDownload(a: std.mem.Allocator, client: *http.Client, url: []const u8, seconds: u32, comptime run: anytype) ![]u8 {
+    const io = client.io;
     const Result = union(enum) { data: anyerror![]u8, deadline: Io.Cancelable!void };
     var results: [2]Result = undefined;
     var sel = Io.Select(Result).init(io, &results);
     defer while (sel.cancel()) |res| {
         if (res == .data) if (res.data) |bytes| a.free(bytes) else |_| {};
     };
-    try sel.concurrent(.deadline, Io.sleep, .{ io, .fromSeconds(10), .awake });
-    try sel.concurrent(.data, download, .{ a, io, url });
+    try sel.concurrent(.deadline, Io.sleep, .{ io, .fromSeconds(seconds), .awake });
+    try sel.concurrent(.data, run, .{ a, client, url });
     return switch (try sel.await()) {
         .data => |data| data,
         .deadline => error.Timeout,

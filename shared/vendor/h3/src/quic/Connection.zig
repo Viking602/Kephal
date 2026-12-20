@@ -247,6 +247,9 @@ pub const Config = struct {
     /// multiplying it by a connection count, and it is why a connection belongs
     /// in an arena rather than on a stack.
     streams_max: u32 = 64,
+    /// Group consecutive, complete client-initiated bidirectional streams
+    /// into one protected packet when their payloads fit.
+    streams_per_packet: u8 = 1,
     stream_receive_octets: u32 = 64 * 1024,
     stream_send_octets: u32 = 16 * 1024,
     connection_receive_octets: u64 = 1 << 20,
@@ -281,6 +284,7 @@ pub fn Connection(comptime config: Config) type {
         //= https://www.rfc-editor.org/rfc/rfc9000#section-14
         //# QUIC MUST NOT be used if the network path cannot support a
         //# maximum datagram size of at least 1200 bytes.
+        assert(config.streams_per_packet >= 1);
         assert(config.datagram_octets >= initial_datagram_min);
         assert(config.datagram_octets <= udp_payload_octets_max);
     }
@@ -389,6 +393,10 @@ pub fn Connection(comptime config: Config) type {
         stream_end: u64 = 0,
         /// Whether the packet carried a FIN, which no byte range can express.
         stream_fin: bool = false,
+        /// Count of following complete streams, each with the same kind and
+        /// a final size fixed by the application. Only the first range needs
+        /// explicit bounds. This keeps recovery storage bounded per packet.
+        following: u8 = 0,
         /// And whether it carried a RESET_STREAM, which has no range either:
         /// section 13.3 sends it until it is acknowledged, so losing it has to
         /// owe the frame again and delivering it is what makes the stream's
@@ -475,12 +483,9 @@ pub fn Connection(comptime config: Config) type {
     // let a caller know it had seen a prefix. Both halves of that were wrong,
     // and the second is what made the first unrecoverable.
     //
-    // **A report is not one cursor.** Each context names one stream, and
-    // `onPacketsLost` rewinds *that* stream: thirty-three lost packets on
-    // thirty-three streams rewind thirty-two of them and abandon the last,
-    // whose octets are then in no packet and in front of no cursor. The same
-    // applies to `handshake_done`, `stream_reset`, `stop_sending` and
-    // `flow_control`, each of which re-owes a frame per context.
+    // A single report can cover every tracked packet. Dropping a context
+    // would lose the only record of the streams needing retransmission, or
+    // of a control frame to be reissued.
     //
     // **And an acknowledgement is not a loss.** A dropped loss report is at
     // least the kind of mistake the PTO exists to paper over. A dropped
@@ -516,15 +521,12 @@ pub fn Connection(comptime config: Config) type {
         /// Events this connection holds between polls, and so the most a
         /// consumer's drain loop can need in one pass.
         ///
-        /// Sized from `report_max` rather than as a round number, because the
-        /// events a report can produce are one *per context*:
-        /// `onPacketsDelivered` emits `stream_delivered` for every
-        /// acknowledged FIN and every acknowledged RESET_STREAM. The fixed 64
-        /// this used to be was below that from the moment a connection carried
-        /// more than 64 streams — and an event dropped here is dropped in the
-        /// same way and with the same consequence as a report: `stream_readable`
-        /// is how a consumer learns a response arrived.
-        pub const events_max: u32 = report_max + events_headroom;
+        /// A delivery report can finish all live streams if several FINs
+        /// fit in each packet. Reserve headroom for non-delivery events too.
+        pub const events_max: u32 = if (config.streams_per_packet > 1)
+            @max(report_max, config.streams_max) + events_headroom
+        else
+            report_max + events_headroom;
         // What `datagram_octets` is and is not. It is a comptime bound on what this
         // package will build; it is not a discovered path MTU, and nothing here can
         // discover one.
@@ -928,6 +930,13 @@ pub fn Connection(comptime config: Config) type {
         /// bounded by `datagram_octets` alone, which section 14.1's 1200-octet
         /// floor already keeps safe for an Initial.
         peer_max_udp_payload_size: u64 = transport_parameters.max_udp_payload_size_default,
+        /// Outbound only. A path MTU change must not change the advertised
+        /// receive size, the peer's transport parameters or decryption space.
+        path_payload_limit: u32 = config.datagram_octets,
+        /// The application may briefly prioritize replies on newly opened
+        /// streams. Existing credit, lost grants and explicit expansions
+        /// remain available. The application owns the wakeup deadline.
+        hold_initial_expansion: bool = false,
 
         /// The peer's transport parameters, as the extension's octets. Held
         /// rather than decoded so that a consumer's TLS engine can hand them
@@ -971,6 +980,9 @@ pub fn Connection(comptime config: Config) type {
         /// and counted it as unsent would owe a MAX_DATA from its very first
         /// packet, repeating what the handshake had just said.
         max_data_sent: u64 = config.connection_receive_octets,
+        /// Optional bound on new credit ahead of received data. Existing
+        /// grants remain valid when this shrinks or is disabled.
+        receive_ahead: ?u64 = null,
 
         //= https://www.rfc-editor.org/rfc/rfc9001#section-4.1.2
         //# The server MUST send a HANDSHAKE_DONE frame as soon as the handshake
@@ -1128,6 +1140,9 @@ pub fn Connection(comptime config: Config) type {
         /// the connection identifiers, so `localTransportParameters` reads it
         /// from there and cannot disagree with what is enforced.
         pub const Advertised = struct {
+            /// Optional smaller initial grant for replies. Once half is
+            /// used, or expand_receive is set, grant the full buffer.
+            initial_max_stream_data_bidi_local: u64 = config.stream_receive_octets,
             /// Section 18.2's `max_idle_timeout`, in milliseconds; zero
             /// advertises none. Section 10.1 makes the effective timeout the
             /// smaller of the two endpoints' non-zero values.
@@ -1189,6 +1204,7 @@ pub fn Connection(comptime config: Config) type {
                 return error.UdpPayloadTooSmall;
             }
             if (advertised.max_udp_payload_size > varint.max) return error.ValueTooLarge;
+            if (advertised.initial_max_stream_data_bidi_local > config.stream_receive_octets) return error.ValueTooLarge;
             if (advertised.max_idle_timeout_ms > varint.max) return error.ValueTooLarge;
             const streams_max: u64 = config.streams_max;
             if (advertised.max_streams_bidirectional > streams_max) return error.StreamsExceedTable;
@@ -1345,7 +1361,7 @@ pub fn Connection(comptime config: Config) type {
                 @panic(switch (err) {
                     error.StreamsExceedTable => "h3: advertised stream limits exceed streams_max; see validateAdvertised",
                     error.UdpPayloadTooSmall => "h3: advertised max_udp_payload_size is below 1200",
-                    error.ValueTooLarge => "h3: an advertised value exceeds a variable-length integer",
+                    error.ValueTooLarge => "h3: an advertised value exceeds the wire format or receive buffer",
                     error.ClientResetToken => "h3: a client may not advertise a stateless reset token",
                 });
             };
@@ -1354,6 +1370,7 @@ pub fn Connection(comptime config: Config) type {
             self.local.stateless_reset_token = advertised.stateless_reset_token;
             self.local.disable_active_migration = advertised.disable_active_migration;
             self.local.max_udp_payload_size = advertised.max_udp_payload_size;
+            self.streams.initial_bidi_local = advertised.initial_max_stream_data_bidi_local;
             self.streams.setAdvertisedStreamLimits(
                 advertised.max_streams_bidirectional,
                 advertised.max_streams_unidirectional,
@@ -1406,7 +1423,7 @@ pub fn Connection(comptime config: Config) type {
                 .max_idle_timeout_ms = self.local.max_idle_timeout_ms,
                 .max_udp_payload_size = self.local.max_udp_payload_size,
                 .initial_max_data = config.connection_receive_octets,
-                .initial_max_stream_data_bidi_local = config.stream_receive_octets,
+                .initial_max_stream_data_bidi_local = self.streams.initial_bidi_local,
                 .initial_max_stream_data_bidi_remote = config.stream_receive_octets,
                 .initial_max_stream_data_uni = config.stream_receive_octets,
                 .initial_max_streams_bidi = self.streams.advertised_bidi,
@@ -2180,12 +2197,10 @@ pub fn Connection(comptime config: Config) type {
             self.peer_idle_timeout_ms = parsed.max_idle_timeout_ms;
         }
 
-        /// The largest datagram `send` builds: this endpoint's comptime bound,
-        /// and the peer's `max_udp_payload_size` once it is known. Never below
-        /// section 14's 1200, because section 18.2 makes a smaller value
-        /// invalid and `parse` refuses it.
+        /// Combine the path, local buffer, and peer receive limits. The path
+        /// must support 1200 bytes (RFC 9000 sections 14 and 18.2).
         pub fn datagramLimit(self: *const Self) u64 {
-            const limit = @min(@as(u64, config.datagram_octets), self.peer_max_udp_payload_size);
+            const limit = @min(@as(u64, config.datagram_octets), self.path_payload_limit, self.peer_max_udp_payload_size);
             assert(limit >= initial_datagram_min);
             assert(limit <= config.datagram_octets);
             return limit;
@@ -2776,7 +2791,7 @@ pub fn Connection(comptime config: Config) type {
             //# Implementations SHOULD use caution in relying on any data
             //# that is contained in Initial packets that is not otherwise
             //# authenticated.
-            const keys = self.receive_keys[index] orelse return; // No keys yet: discard.
+            const keys = if (self.receive_keys[index]) |*k| k else return; // No keys yet: discard.
 
             const space = &self.spaces[@backingInt(level.space())];
             const opened = self.openPacket(level, keys, bytes, offset, space.received.largest()) catch |err| switch (err) {
@@ -3110,7 +3125,7 @@ pub fn Connection(comptime config: Config) type {
         fn openPacket(
             self: *Self,
             level: Level,
-            keys: Keys,
+            keys: *const Keys,
             bytes: []u8,
             offset: usize,
             largest: ?u64,
@@ -3931,10 +3946,11 @@ pub fn Connection(comptime config: Config) type {
                 //# account for all bytes sent on the stream in its connection-level flow
                 //# controller.
                 .reset_stream => |value| {
-                    self.streams.reset(value.stream, @backingInt(value.code), value.final_size) catch |err| {
+                    if (self.streams.unopenedLocal(value.stream)) return error.StreamState;
+                    const changed = self.streams.receiveReset(value.stream, @backingInt(value.code), value.final_size) catch |err| {
                         return streamError(err);
                     };
-                    self.emit(.{ .stream_reset = .{
+                    if (changed) self.emit(.{ .stream_reset = .{
                         .stream = value.stream,
                         .code = @backingInt(value.code),
                     } });
@@ -3994,10 +4010,10 @@ pub fn Connection(comptime config: Config) type {
                     //# frame to the RESET_STREAM frame it sends, but it can use any
                     //# application error code.
                     //= type=test
-                    self.streams.resetSend(value.stream, @backingInt(value.code)) catch |err| {
+                    const changed = self.streams.beginReset(value.stream, @backingInt(value.code)) catch |err| {
                         return streamError(err);
                     };
-                    self.emit(.{ .stream_stopped = .{
+                    if (changed) self.emit(.{ .stream_stopped = .{
                         .stream = value.stream,
                         .code = @backingInt(value.code),
                     } });
@@ -4256,7 +4272,7 @@ pub fn Connection(comptime config: Config) type {
             const out = stream.readable();
             // What a stream offers is bounded by the buffer it was given, which
             // is the comptime limit rather than anything the peer sent.
-            assert(out.len <= config.stream_receive_octets);
+            assert(out.len <= stream.received.window());
             // A state change and no sweep, so `out` and every slice a caller
             // already holds stay where they are.
             if (out.len == 0 and self.finInReach(id)) self.streams.deliverEnd(id);
@@ -4271,9 +4287,7 @@ pub fn Connection(comptime config: Config) type {
         /// reset. What a framing layer checks before writing a frame it may not
         /// split: `Http3Server` writes a HEADERS frame whole or not at all.
         pub fn writable(self: *const Self, id: u64) ?u64 {
-            const room = self.streams.writableOctets(id) orelse return null;
-            assert(room <= config.stream_send_octets);
-            return room;
+            return self.streams.writableOctets(id);
         }
 
         /// Whether the peer's FIN sits at the end of what `readable(id)`
@@ -4344,6 +4358,12 @@ pub fn Connection(comptime config: Config) type {
                 // no range.
                 if (!sent.in_flight) continue;
                 const context = sent.context;
+                if (config.streams_per_packet > 1 and context.following != 0 and id > context.stream and
+                    id <= context.stream + 4 * @as(u64, context.following) and (id - context.stream) % 4 == 0)
+                {
+                    oldest = 0;
+                    break;
+                }
                 if (context.stream != id) continue;
                 if (context.stream_end <= context.stream_start) continue;
                 oldest = @min(oldest orelse context.stream_start, context.stream_start);
@@ -4351,7 +4371,36 @@ pub fn Connection(comptime config: Config) type {
             self.streams.release(id, oldest);
         }
 
-        /// Section 4.9: drop a level's keys and its packet number space.
+        fn deliverRange(self: *Self, id: u64, end: u64, fin: bool) void {
+            const stream = self.streams.find(id) orelse return;
+            if (fin) stream.fin_acked = true;
+            if (end > stream.send_offset) {
+                self.streams.acknowledge(id, end);
+                // release() retains a final send buffer until every byte
+                // can be retired. Until then a scan of packet history cannot
+                // make progress. Still check for gaps when FIN arrives first.
+                if (!stream.send_fin or (stream.framed == stream.send_len and
+                    stream.acked_to == stream.send_offset + stream.send_len))
+                    self.reclaimStream(id);
+            }
+            // The packet carrying FIN may be acknowledged first. Wait for
+            // earlier in-flight or rewound bytes before completing the stream.
+            if (stream.send_state != .data_sent or !stream.fin_acked or stream.send_len != 0) return;
+            stream.send_state = .data_recvd;
+            self.emit(.{ .stream_delivered = id });
+        }
+
+        fn rewindRanges(self: *Self, ranges: anytype) void {
+            if (ranges.stream_end == ranges.stream_start and !ranges.stream_fin) return;
+            self.streams.rewind(ranges.stream, ranges.stream_start, ranges.stream_fin);
+            if (config.streams_per_packet > 1) {
+                for (0..ranges.following) |i| {
+                    self.streams.rewind(ranges.stream + (@as(u64, i) + 1) * 4, 0, true);
+                }
+            }
+        }
+
+        /// Section 4.9: drop a level's keys and its ranges number space.
         fn discard(self: *Self, level: Level) void {
             assert(@backingInt(level) < self.send_keys.len);
             assert(@backingInt(level) < self.receive_keys.len);
@@ -4368,6 +4417,8 @@ pub fn Connection(comptime config: Config) type {
             //# and retransmissions of data in CRYPTO frames are sent at a previous
             //# encryption level.
             assert(level != .one_rtt);
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.send_keys[@backingInt(level)]));
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.receive_keys[@backingInt(level)]));
             self.send_keys[@backingInt(level)] = null;
             self.receive_keys[@backingInt(level)] = null;
             self.spaces[@backingInt(level.space())].discarded = true;
@@ -4421,33 +4472,23 @@ pub fn Connection(comptime config: Config) type {
         fn onPacketsDelivered(self: *Self, contexts: []const PacketContext) void {
             assert(contexts.len <= report_max);
             for (contexts) |context| {
-                // The octets are the peer's now, so the buffer they sit in can
-                // be reused. Without this a stream could send `send_octets` in
-                // total and then nothing — which is not a limit anyone chose,
-                // and which `interop/server.zig` met the first time it served a
-                // file larger than one buffer: the transfer stopped at 64 KiB
-                // with both endpoints idle and neither wrong.
-                if (context.stream_end > context.stream_start) {
-                    self.streams.acknowledge(context.stream, context.stream_end);
-                    self.reclaimStream(context.stream);
-                }
                 if (context.stream_reset) {
                     self.streams.resetDelivered(context.stream);
                     self.emit(.{ .stream_delivered = context.stream });
                     continue;
                 }
-                if (!context.stream_fin) continue;
-                const stream = self.streams.find(context.stream) orelse continue;
-                if (stream.send_state != .data_sent) continue;
-                // The FIN is the last thing on the stream, so a packet carrying
-                // it being acknowledged means everything before it was too —
-                // `Recovery` only reports a packet once and only when the peer
-                // has it.
-                stream.send_state = .data_recvd;
-                self.emit(.{ .stream_delivered = context.stream });
+                if (context.stream_end > context.stream_start or context.stream_fin) {
+                    self.deliverRange(context.stream, context.stream_end, context.stream_fin);
+                    if (config.streams_per_packet > 1) {
+                        for (0..context.following) |i| {
+                            const id = context.stream + (@as(u64, i) + 1) * 4;
+                            const next = self.streams.find(id) orelse continue;
+                            self.deliverRange(id, next.send_offset + next.send_len, true);
+                        }
+                    }
+                }
             }
-            // Outside the loop, because it moves streams within the table and
-            // `stream` above is a pointer into it. A send half reaching its
+            // Retiring a stream can move its peers. A send half reaching its
             // terminal state is one of the two things that can finish a stream;
             // the other is the application consuming the last of it, which
             // `Streams.consume` sweeps for itself.
@@ -4508,9 +4549,7 @@ pub fn Connection(comptime config: Config) type {
                 //# The HANDSHAKE_DONE frame MUST be retransmitted until it is
                 //# acknowledged.
                 if (context.handshake_done) self.handshake_done_framed = false;
-                if (context.stream_end > context.stream_start or context.stream_fin) {
-                    self.streams.rewind(context.stream, context.stream_start, context.stream_fin);
-                }
+                self.rewindRanges(context);
                 if (context.stream_reset) self.streams.reoweReset(context.stream);
                 if (context.stop_sending) self.streams.reoweStopSending(context.stream);
                 // Outside the stream branch: a packet carrying only window
@@ -4793,6 +4832,18 @@ pub fn Connection(comptime config: Config) type {
         /// caller owns the socket and the pacing: a loop here would be this
         /// package deciding how fast to send.
         pub fn send(self: *Self, buffer: []u8, now_ns: u64) SendError!usize {
+            var cursor: SendCursor = .{};
+            return self.sendNext(buffer, now_ns, &cursor);
+        }
+
+        /// Stack-local to a single uninterrupted series of sendNext calls.
+        /// Begin with a fresh cursor after any other connection operation.
+        pub const SendCursor = struct {
+            first: usize = 0,
+            no_controls: bool = false,
+        };
+
+        pub fn sendNext(self: *Self, buffer: []u8, now_ns: u64, cursor: *SendCursor) SendError!usize {
             if (buffer.len < config.datagram_octets) return error.BufferTooSmall;
             if (self.closed) return 0;
             self.armClosePeriod(now_ns);
@@ -4895,7 +4946,7 @@ pub fn Connection(comptime config: Config) type {
                     initial_datagram_min -| offset
                 else
                     0;
-                const written = self.sendPacket(buffer[offset..limit], level, now_ns, &eliciting, floor) catch 0;
+                const written = self.sendPacket(buffer[offset..limit], level, now_ns, &eliciting, floor, cursor) catch 0;
                 offset += written;
                 if (level == .initial and written > 0) initial_written = true;
                 if (level == .initial and eliciting) initial_ack_eliciting = true;
@@ -5170,9 +5221,9 @@ pub fn Connection(comptime config: Config) type {
         /// a *frame*, and a frame has to be inside a packet: everything this
         /// function writes lands under the AEAD, and everything written after
         /// it returns does not.
-        fn sendPacket(self: *Self, buffer: []u8, level: Level, now_ns: u64, ack_eliciting_out: *bool, datagram_floor: usize) !usize {
+        fn sendPacket(self: *Self, buffer: []u8, level: Level, now_ns: u64, ack_eliciting_out: *bool, datagram_floor: usize, cursor: *SendCursor) !usize {
             const index = @backingInt(level);
-            const keys = self.send_keys[index] orelse return error.Empty;
+            const keys = if (self.send_keys[index]) |*k| k else return error.Empty;
             const space = &self.spaces[@backingInt(level.space())];
             if (space.discarded) return error.Empty;
 
@@ -5233,7 +5284,10 @@ pub fn Connection(comptime config: Config) type {
             // window is not the only question: see `admission`.
             const probes_before = space.probes_pending;
             const admits = self.admission(level.space());
-            const written = self.writePayload(buffer[header.header_octets..][0..payload_room], level, now_ns, admits);
+            errdefer if (level == .one_rtt) {
+                cursor.* = .{};
+            };
+            const written = self.writePayload(buffer[header.header_octets..][0..payload_room], level, now_ns, admits, cursor);
             const payload_octets = written.octets;
             // An empty payload is not a packet: the header is abandoned rather
             // than sealed over nothing.
@@ -5393,6 +5447,7 @@ pub fn Connection(comptime config: Config) type {
                     .stream_start = written.stream_start,
                     .stream_end = written.stream_end,
                     .stream_fin = written.stream_fin,
+                    .following = written.following,
                     .stream_reset = written.stream_reset,
                     .stop_sending = written.stop_sending,
                     .handshake_done = written.handshake_done,
@@ -5489,9 +5544,7 @@ pub fn Connection(comptime config: Config) type {
             self.close_pending[@backingInt(level)] = undo.close_pending;
             self.levels[@backingInt(level)].framed = undo.crypto_framed;
             self.handshake_done_framed = undo.handshake_done_framed;
-            if (written.stream_end > written.stream_start or written.stream_fin) {
-                self.streams.rewind(written.stream, written.stream_start, written.stream_fin);
-            }
+            self.rewindRanges(written);
             if (written.stream_reset) self.streams.reoweReset(written.stream);
             if (written.stop_sending) self.streams.reoweStopSending(written.stream);
             // A packet that never existed is a packet lost before it was
@@ -5540,6 +5593,7 @@ pub fn Connection(comptime config: Config) type {
             /// the range because a FIN carries no octets, so a lost one has no
             /// byte range to rewind.
             stream_fin: bool = false,
+            following: u8 = 0,
             /// Whether it carried a RESET_STREAM; see `PacketContext`.
             stream_reset: bool = false,
             /// And whether it carried a STOP_SENDING; likewise.
@@ -5714,7 +5768,7 @@ pub fn Connection(comptime config: Config) type {
             return result;
         }
 
-        fn writePayload(self: *Self, payload: []u8, level: Level, now_ns: u64, admits: Admission) Payload {
+        fn writePayload(self: *Self, payload: []u8, level: Level, now_ns: u64, admits: Admission, cursor: *SendCursor) Payload {
             var result: Payload = .{};
             var offset: usize = 0;
             const space = &self.spaces[@backingInt(level.space())];
@@ -5849,33 +5903,42 @@ pub fn Connection(comptime config: Config) type {
                 //= https://www.rfc-editor.org/rfc/rfc9002#section-2
                 //# Ack-eliciting frames:  All frames other than ACK, PADDING, and
                 //# CONNECTION_CLOSE are considered ack-eliciting.
-                const credit = self.writeFlowControl(payload[offset..]);
-                offset += credit;
-                if (credit > 0) {
-                    result.flow_control = true;
-                    result.ack_eliciting = true;
+                var allow_data = true;
+                if (!cursor.no_controls) {
+                    const before = offset;
+                    const credit = self.writeFlowControl(payload[offset..]);
+                    offset += credit;
+                    if (credit > 0) {
+                        result.flow_control = true;
+                        result.ack_eliciting = true;
+                    }
+                    const blocked = self.writeBlocked(payload[offset..]);
+                    offset += blocked;
+                    if (blocked > 0) {
+                        result.flow_control = true;
+                        result.ack_eliciting = true;
+                    }
+                    // Ahead of the stream data, and instead of it: `PacketContext`
+                    // names one stream per packet, so a packet that carries a
+                    // RESET_STREAM for one stream cannot also carry octets for
+                    // another and still be able to say what to repair when it is
+                    // lost. Resets are rare and the data goes in the next packet.
+                    const abandoned = self.writeReset(payload[offset..], &result);
+                    offset += abandoned;
+                    if (abandoned > 0) result.ack_eliciting = true;
+                    // One stream per packet, for the reason above: each of these
+                    // names a stream in `PacketContext` and there is one field.
+                    const stopped = if (abandoned > 0) 0 else self.writeStopSending(payload[offset..], &result);
+                    offset += stopped;
+                    if (stopped > 0) result.ack_eliciting = true;
+                    allow_data = abandoned == 0 and stopped == 0;
+                    // All credits, RESET_STREAM and STOP_SENDING each fit in
+                    // 32 bytes. An empty scan with that much space proves no
+                    // more control work until the next receive, write or timer.
+                    cursor.no_controls = offset == before and payload.len - offset >= 32;
                 }
-                const blocked = self.writeBlocked(payload[offset..]);
-                offset += blocked;
-                if (blocked > 0) {
-                    result.flow_control = true;
-                    result.ack_eliciting = true;
-                }
-                // Ahead of the stream data, and instead of it: `PacketContext`
-                // names one stream per packet, so a packet that carries a
-                // RESET_STREAM for one stream cannot also carry octets for
-                // another and still be able to say what to repair when it is
-                // lost. Resets are rare and the data goes in the next packet.
-                const abandoned = self.writeReset(payload[offset..], &result);
-                offset += abandoned;
-                if (abandoned > 0) result.ack_eliciting = true;
-                // One stream per packet, for the reason above: each of these
-                // names a stream in `PacketContext` and there is one field.
-                const stopped = if (abandoned > 0) 0 else self.writeStopSending(payload[offset..], &result);
-                offset += stopped;
-                if (stopped > 0) result.ack_eliciting = true;
-                if (abandoned == 0 and stopped == 0) {
-                    const framed = self.writeStream(payload[offset..], &result);
+                if (allow_data) {
+                    const framed = self.writeNextStream(payload[offset..], &result, cursor);
                     offset += framed;
                     if (framed > 0) result.ack_eliciting = true;
                 }
@@ -5903,6 +5966,28 @@ pub fn Connection(comptime config: Config) type {
         /// for data. Found as a three-stream transfer that stopped with an
         /// *empty* send buffer and `send_limit` exactly equal to what had been
         /// sent.
+        /// MAX_DATA never retreats. Limit additional outstanding bytes
+        /// on fast paths without stealing existing credit from a blocked
+        /// stream. The normal consumed-byte limit still bounds memory.
+        fn nextDataLimit(self: *const Self) ?u64 {
+            const ceiling = @min(std.math.maxInt(u62), self.streams.receiveLimit());
+            var limit = ceiling;
+            var step: u64 = config.connection_receive_octets / 2;
+            if (self.receive_ahead) |ahead| {
+                const received = self.streams.received_total;
+                const room = @min(ceiling -| received, ahead);
+                limit = @min(ceiling, @max(self.streams.receive_credit, received + room));
+                // A smaller window needs more frequent grants. If a
+                // slow consumer exhausts the buffer, return even a short
+                // final increment as soon as it makes space.
+                // Smoother grants also limit the size of a burst of
+                // datagrams when many concurrent streams resume together.
+                step = @min(room, ahead / 12);
+            }
+            if (self.max_data_sent == 0) return limit;
+            return if (limit -| self.max_data_sent >= @max(step, 1)) limit else null;
+        }
+
         fn owesFlowControl(self: *const Self) bool {
             assert(self.streams.count <= ConnectionStreams.streams_max);
             // Section 4.6's limit on the *number* of streams belongs here for
@@ -5922,9 +6007,7 @@ pub fn Connection(comptime config: Config) type {
             // and 79 to 86%. Why the loss rate moves was not found. Measure
             // there, not on a laptop, before trying it again.
             if (self.streams.owesStreamCredit()) return true;
-            if (self.streams.receiveLimit() >= self.max_data_sent + config.connection_receive_octets / 2) {
-                return true;
-            }
+            if (self.nextDataLimit() != null) return true;
             // Bounded by `count`, which never exceeds `streams_max`.
             for (self.streams.streams[0..self.streams.count]) |*stream| {
                 if (self.streamWindowOwed(stream)) return true;
@@ -6020,7 +6103,12 @@ pub fn Connection(comptime config: Config) type {
             //# terminate the connection with error STREAM_STATE_ERROR.
             //= type=test
             if (!self.streams.weMayReceive(stream.id)) return false;
-            return stream.receiveLimit() >= stream.max_data_sent + config.stream_receive_octets / 2;
+            if (stream.max_data_sent == 0) return true;
+            if (stream.receive_credit < stream.received.window()) {
+                if (self.hold_initial_expansion and !stream.expand_receive) return false;
+                return stream.nextGrant() > stream.receive_credit;
+            }
+            return stream.receiveLimit() >= stream.max_data_sent + stream.received.window() / 2;
         }
 
         /// Section 4.1: raise the peer's limits as the application reads.
@@ -6032,23 +6120,28 @@ pub fn Connection(comptime config: Config) type {
         fn writeFlowControl(self: *Self, target: []u8) usize {
             assert(self.streams.count <= ConnectionStreams.streams_max);
             var offset: usize = 0;
-            const limit = self.streams.receiveLimit();
-            if (limit >= self.max_data_sent + config.connection_receive_octets / 2) {
+            if (self.nextDataLimit()) |limit| {
                 offset += frame.encode(target[offset..], .{ .max_data = .{ .maximum = limit } }) catch 0;
-                if (offset > 0) self.max_data_sent = limit;
+                if (offset > 0) {
+                    self.max_data_sent = limit;
+                    assert(limit >= self.streams.receive_credit);
+                    self.streams.receive_credit = limit;
+                }
             }
 
             // Bounded by `count`, which never exceeds `streams_max`.
             for (self.streams.streams[0..self.streams.count]) |*stream| {
                 if (!self.streamWindowOwed(stream)) continue;
                 if (offset >= target.len) break;
-                const stream_limit = stream.receiveLimit();
+                const stream_limit = stream.nextGrant();
                 const written = frame.encode(target[offset..], .{ .max_stream_data = .{
                     .stream = stream.id,
                     .maximum = stream_limit,
                 } }) catch 0;
                 if (written == 0) break;
                 offset += written;
+                assert(stream_limit >= stream.receive_credit);
+                stream.receive_credit = stream_limit;
                 stream.max_data_sent = stream_limit;
             }
 
@@ -6153,7 +6246,7 @@ pub fn Connection(comptime config: Config) type {
 
         // Both limits are `Streams`': `write` refuses what would exceed the
         // connection or stream window and what would follow a FIN, so
-        // everything in `send[framed..send_len]` is already within both.
+        // everything from framed to send_len is already within both.
         //= https://www.rfc-editor.org/rfc/rfc9000#section-4.1
         //# Senders MUST NOT send data in excess of either limit.
         //
@@ -6161,15 +6254,16 @@ pub fn Connection(comptime config: Config) type {
         //# An endpoint MUST NOT send data on a stream at or beyond the final
         //# size.
         //
-        /// Frame whatever one stream has waiting.
-        ///
-        /// One stream per packet rather than as many as fit: a packet carrying
-        /// two streams' data has to record two ranges to undo on loss, and the
-        /// gain is a few octets of header on a path that is already
-        /// AEAD-bound.
+        /// Frame one range, then use any remaining space for whole streams.
         fn writeStream(self: *Self, target: []u8, result: *Payload) usize {
+            var cursor: SendCursor = .{};
+            return self.writeNextStream(target, result, &cursor);
+        }
+
+        fn writeNextStream(self: *Self, target: []u8, result: *Payload, cursor: *SendCursor) usize {
             assert(self.streams.count <= self.streams.streams.len);
-            for (self.streams.streams[0..self.streams.count]) |*stream| {
+            while (cursor.first < self.streams.count) : (cursor.first += 1) {
+                const stream = &self.streams.streams[cursor.first];
                 // `framed` is how much of the send buffer has been put into a
                 // packet, so it never passes what the application wrote —
                 // `onPacketsLost` only ever moves it back.
@@ -6186,24 +6280,7 @@ pub fn Connection(comptime config: Config) type {
                 //= type=test
                 switch (stream.send_state) {
                     .sending, .data_sent => {},
-                    .reset, .reset_recvd => continue,
-                    // "Data Recvd" is one of section 3.3's terminal states and
-                    // is deliberately *not* skipped here, because this package
-                    // enters it early: it is set when the packet carrying the
-                    // FIN is acknowledged, not when every packet is. RFC 9002's
-                    // loss detection is a heuristic, so an earlier packet can be
-                    // declared lost after the FIN's has been acknowledged —
-                    // `rewind` puts those octets back in front of the cursor,
-                    // and a sender that refused to frame them because the state
-                    // said "terminal" would stall the stream with data the peer
-                    // never received. The runner's `http3` case found exactly
-                    // that, one build after the reset states were added here.
-                    //= https://www.rfc-editor.org/rfc/rfc9000#section-3.1
-                    //# Once all stream data has been successfully acknowledged, the sending
-                    //# part of the stream enters the "Data Recvd" state, which is a terminal
-                    //# state.
-                    //= type=todo
-                    .data_recvd => {},
+                    .reset, .reset_recvd, .data_recvd => continue,
                 }
                 assert(stream.framed <= stream.send_len);
                 const waiting = stream.send_len - stream.framed;
@@ -6236,10 +6313,11 @@ pub fn Connection(comptime config: Config) type {
                 // Data waiting and none of it fitting is no frame: an empty
                 // STREAM frame is only ever the FIN, with nothing before it.
                 if (take == 0 and waiting != 0) return 0;
+                var wrap: [config.datagram_octets]u8 = undefined;
                 const written = frame.encode(target, .{ .stream = .{
                     .stream = stream.id,
                     .offset = stream.send_offset + stream.framed,
-                    .data = stream.send[stream.framed..][0..take],
+                    .data = stream.sendRange(stream.framed, take, &wrap),
                     .fin = stream.send_fin and stream.framed + take == stream.send_len,
                 } }) catch return 0;
 
@@ -6250,7 +6328,30 @@ pub fn Connection(comptime config: Config) type {
                 result.stream_end = stream.send_offset + stream.framed;
                 result.stream_fin = carries_fin;
                 if (carries_fin) stream.fin_framed = true;
-                return written;
+                if (config.streams_per_packet == 1 or !carries_fin or result.stream_start != 0 or stream.id & 3 != 0)
+                    return written;
+
+                // STREAM frames carry explicit lengths. IDs advance by four
+                // within a kind. Stop at the first gap or non-final range so
+                // rollback, loss and ACK can use precisely the same ID run.
+                var used = written;
+                while (result.following < config.streams_per_packet - 1 and target.len - used >= 3) {
+                    const id = stream.id + 4 * (@as(u64, result.following) + 1);
+                    const other = self.streams.find(id) orelse break;
+                    if (other.send_state != .data_sent or !other.send_fin or other.fin_framed or
+                        other.framed != 0 or other.send_offset != 0 or other.send_len > target.len - used) break;
+                    const n = frame.encode(target[used..], .{ .stream = .{
+                        .stream = id,
+                        .offset = 0,
+                        .fin = true,
+                        .data = other.sendRange(0, other.send_len, &.{}),
+                    } }) catch break;
+                    used += n;
+                    other.framed = other.send_len;
+                    other.fin_framed = true;
+                    result.following += 1;
+                }
+                return used;
             }
             return 0;
         }
@@ -6587,6 +6688,253 @@ fn testClient() TestConnection {
         .original_destination = ConnectionId.init(&client_cid) catch unreachable, // Eight octets.
         .source = ConnectionId.init(&client_source) catch unreachable, // Four octets.
     });
+}
+
+const PackingConnection = Connection(.{
+    .crypto_octets = 4096,
+    .ack_ranges_max = 8,
+    .sent_max = 32,
+    .streams_max = 4,
+    .stream_receive_octets = 512,
+    .stream_send_octets = 512,
+    .connection_receive_octets = 2048,
+    .streams_per_packet = 8,
+});
+
+fn packingClient() PackingConnection {
+    var client = PackingConnection.init(.{
+        .side = .client,
+        .original_destination = ConnectionId.init(&client_cid) catch unreachable,
+        .source = ConnectionId.init(&client_source) catch unreachable,
+    });
+    client.streams.setConnectionSendLimit(2048);
+    client.streams.setPeerStreamLimit(true, 4);
+    client.streams.setPeerInitialLimits(512, 512, 512);
+    return client;
+}
+
+test "limiting credit ahead of reception preserves the largest grant on loss" {
+    var c = packingClient();
+    const flow = &c.streams;
+    const initial = flow.receiveLimit();
+    c.receive_ahead = 1200;
+    try testing.expect(c.nextDataLimit() == null);
+    flow.received_total = initial - 1101;
+    flow.consumed_total = 100;
+    try testing.expect(c.nextDataLimit() == null);
+    flow.received_total += 1;
+    const next = initial + 100;
+    try testing.expectEqual(next, c.nextDataLimit().?);
+    var scratch: [128]u8 = undefined;
+    _ = c.writeFlowControl(scratch[0..1]);
+    try testing.expectEqual(initial, c.max_data_sent);
+    try testing.expectEqual(initial, flow.receive_credit);
+    _ = c.writeFlowControl(&scratch);
+    try testing.expectEqual(next, flow.receive_credit);
+    try testing.expectEqual(next, c.max_data_sent);
+    c.receive_ahead = 150;
+    c.reoweAllFlowControl();
+    try testing.expectEqual(next, c.nextDataLimit().?);
+    _ = c.writeFlowControl(&scratch);
+    try testing.expect(c.nextDataLimit() == null);
+    flow.received_total = next;
+    flow.consumed_total = 101;
+    try testing.expectEqual(next + 1, c.nextDataLimit().?);
+    c.receive_ahead = null;
+    flow.consumed_total = next;
+    try testing.expectEqual(flow.receiveLimit(), c.nextDataLimit().?);
+}
+
+test "reply credit advances only on successful framing and survives retransmit" {
+    var c = packingClient();
+    const options: PackingConnection.Advertised = .{
+        .initial_max_stream_data_bidi_local = 64,
+        .max_streams_bidirectional = 1,
+        .max_streams_unidirectional = 1,
+        .streams_opened_max = 2,
+    };
+    c.advertise(options);
+    var scratch: [512]u8 = undefined;
+    const tp = try transport_parameters.parse(try c.localTransportParameters(&scratch));
+    try testing.expectEqual(@as(u64, 64), tp.initial_max_stream_data_bidi_local);
+    try testing.expectEqual(@as(u64, 512), tp.initial_max_stream_data_bidi_remote);
+    try testing.expectEqual(@as(u64, 512), tp.initial_max_stream_data_uni);
+    _ = try c.write(0, "a", true);
+    _ = try c.write(4, "b", true);
+    const first = c.findStream(0).?;
+    const second = c.findStream(4).?;
+    try testing.expectEqual(@as(u64, 64), first.receive_credit);
+    try testing.expect(!c.streamWindowOwed(first));
+    try c.streams.receive(0, 30, "x", false);
+    try testing.expect(!c.streamWindowOwed(first));
+    try c.streams.receive(0, 31, "y", false);
+    c.hold_initial_expansion = true;
+    try testing.expect(!c.streamWindowOwed(first));
+    try testing.expectEqual(@as(usize, 0), c.writeFlowControl(&scratch));
+    c.hold_initial_expansion = false;
+    try testing.expect(c.streamWindowOwed(first));
+    try testing.expectEqual(@as(usize, 0), c.writeFlowControl(scratch[0..1]));
+    try testing.expectError(error.FlowControl, c.streams.receive(0, 64, "z", false));
+    try testing.expect(c.writeFlowControl(&scratch) > 0);
+    try testing.expectEqual(@as(u64, 512), first.receive_credit);
+    try testing.expectEqual(@as(u64, 64), second.receive_credit);
+    try testing.expect(!c.streamWindowOwed(first));
+    c.hold_initial_expansion = true;
+    c.reoweAllFlowControl();
+    try testing.expect(c.streamWindowOwed(first));
+    try c.streams.receive(0, 511, "z", false);
+    try testing.expectError(error.FlowControl, c.streams.receive(4, 64, "x", false));
+    try testing.expect(c.writeFlowControl(&scratch) > 0);
+    try testing.expectEqual(@as(u64, 512), first.max_data_sent);
+    try testing.expectEqual(@as(u64, 64), second.max_data_sent);
+    second.expand_receive = true;
+    try testing.expect(c.writeFlowControl(&scratch) > 0);
+    try c.streams.receive(4, 511, "z", false);
+    try c.streams.receive(1, 511, "u", false);
+    try c.streams.receive(3, 511, "v", false);
+    var too_large = options;
+    too_large.initial_max_stream_data_bidi_local = 513;
+    try testing.expectError(error.ValueTooLarge, PackingConnection.validateAdvertised(.client, too_large));
+}
+
+test "a send burst matches fresh scans, then new control and data work is visible" {
+    var batch = packingClient();
+    _ = try batch.write(0, "prefix", false);
+    _ = try batch.write(4, &@as([260]u8, @splat(7)), true);
+    _ = try batch.write(8, "end", true);
+    _ = try batch.write(12, "", true);
+    var single = batch;
+    var cursor: PackingConnection.SendCursor = .{};
+    var first: [68]u8 = undefined;
+    var second: [68]u8 = undefined;
+    for (0..16) |i| {
+        var fresh: PackingConnection.SendCursor = .{};
+        const a = batch.writePayload(&first, .one_rtt, i, .everything, &cursor);
+        const b = single.writePayload(&second, .one_rtt, i, .everything, &fresh);
+        try testing.expectEqual(a.octets, b.octets);
+        try testing.expectEqualSlices(u8, first[0..a.octets], second[0..b.octets]);
+        if (a.octets == 0) break;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(cursor.first > 0);
+    try testing.expect(cursor.no_controls);
+
+    _ = try batch.write(0, "more", true);
+    batch.reoweAllFlowControl();
+    cursor = .{};
+    const next = batch.writePayload(&first, .one_rtt, 20, .everything, &cursor);
+    try testing.expect(next.flow_control);
+    try testing.expectEqual(0, next.stream);
+    try testing.expect(next.stream_fin);
+    try testing.expectEqual(4, next.stream_end - next.stream_start);
+}
+
+test "a packed packet rolls back and retransmits every range including empty FIN" {
+    var client = packingClient();
+    const messages = [_][]const u8{ "alpha", "", "omega" };
+    for (messages, 0..) |msg, i| try testing.expectEqual(msg.len, try client.write(i * 4, msg, true));
+    _ = try client.write(12, "split", false);
+    var wire: [96]u8 = undefined;
+    var sent: PackingConnection.Payload = .{};
+    const size = client.writeStream(&wire, &sent);
+    try testing.expectEqual(2, sent.following);
+    var iter = frame.Iterator.init(wire[0..size]);
+    for (messages, 0..) |msg, i| {
+        const parsed = (try iter.next()).?.stream;
+        try testing.expectEqual(i * 4, parsed.stream);
+        try testing.expectEqual(0, parsed.offset);
+        try testing.expect(parsed.fin);
+        try testing.expectEqualStrings(msg, parsed.data);
+    }
+    try testing.expect(try iter.next() == null);
+    try testing.expectEqual(0, client.findStream(12).?.framed);
+
+    client.rollback(.one_rtt, .{
+        .ack_eliciting_pending = false,
+        .probes_pending = 0,
+        .close_pending = false,
+        .crypto_framed = 0,
+        .handshake_done_framed = false,
+    }, sent);
+    for (0..3) |i| {
+        const stream = client.findStream(i * 4).?;
+        try testing.expect(!stream.fin_framed);
+        try testing.expectEqual(0, stream.framed);
+    }
+    var retry: [96]u8 = undefined;
+    sent = .{};
+    try testing.expectEqual(size, client.writeStream(&retry, &sent));
+    try testing.expectEqualSlices(u8, wire[0..size], retry[0..size]);
+    client.onPacketsLost(&.{.{
+        .level = .one_rtt,
+        .stream = sent.stream,
+        .stream_end = sent.stream_end,
+        .stream_fin = sent.stream_fin,
+        .following = sent.following,
+    }});
+    sent = .{};
+    try testing.expectEqual(size, client.writeStream(&retry, &sent));
+    try testing.expectEqualSlices(u8, wire[0..size], retry[0..size]);
+    client.onPacketsDelivered(&.{.{
+        .level = .one_rtt,
+        .stream = sent.stream,
+        .stream_end = sent.stream_end,
+        .stream_fin = sent.stream_fin,
+        .following = sent.following,
+    }});
+    for (0..3) |i| {
+        const stream = client.findStream(i * 4).?;
+        try testing.expectEqual(streams.SendState.data_recvd, stream.send_state);
+        try testing.expectEqual(0, stream.send_len);
+        try testing.expectEqual(i * 4, client.poll().?.stream_delivered);
+    }
+    try testing.expect(client.poll() == null);
+    try testing.expectEqual(streams.SendState.sending, client.findStream(12).?.send_state);
+}
+
+test "packing stops before a gap or a frame whose length field would not fit" {
+    var client = packingClient();
+    _ = try client.write(0, "a", true);
+    _ = try client.write(8, "c", true);
+    var wire: [96]u8 = undefined;
+    var sent: PackingConnection.Payload = .{};
+    const first = client.writeStream(&wire, &sent);
+    try testing.expectEqual(0, sent.following);
+    client.rewindRanges(sent);
+    _ = try client.write(4, "b", true);
+    sent = .{};
+    try testing.expectEqual(first, client.writeStream(wire[0 .. first + 3], &sent));
+    try testing.expectEqual(0, sent.following);
+    try testing.expectEqual(0, client.findStream(4).?.framed);
+    try testing.expect(!client.findStream(4).?.fin_framed);
+    sent = .{};
+    try testing.expect(client.writeStream(&wire, &sent) > first);
+    try testing.expectEqual(4, sent.stream);
+    try testing.expectEqual(1, sent.following);
+}
+
+test "a FIN acknowledged before an earlier packet does not signal delivery" {
+    var client = testClient();
+    var server = testServer();
+    try established(&client, &server);
+    const payload: [2000]u8 = @splat('p');
+    try testing.expectEqual(payload.len, try client.write(0, &payload, true));
+    var first: [TestConnection.datagram_octets]u8 = undefined;
+    const n = try client.send(&first, 1000);
+    try testing.expect(n > 0);
+    try testing.expect(try deliver(&client, &server, 1100) > 0);
+    try testing.expect(try deliver(&server, &client, 1200) > 0);
+    try testing.expect(client.findStream(0).?.fin_acked);
+    try testing.expectEqual(streams.SendState.data_sent, client.findStream(0).?.send_state);
+    while (client.poll()) |event| try testing.expect(event != .stream_delivered);
+    try server.receive(first[0..n], 1300);
+    try testing.expect(try deliver(&server, &client, 1400) > 0);
+    try testing.expectEqualStrings(&payload, server.readable(0));
+    try testing.expectEqual(streams.SendState.data_recvd, client.findStream(0).?.send_state);
+    var count: usize = 0;
+    while (client.poll()) |event| {
+        if (event == .stream_delivered) count += 1;
+    }
+    try testing.expectEqual(1, count);
 }
 
 fn testServer() TestConnection {
@@ -7632,7 +7980,7 @@ test "section 3.5: STOP_SENDING is answered with a RESET_STREAM carrying its cod
     // windows when it took them.
     const theirs = client.findStream(0).?;
     try testing.expectEqual(streams.ReceiveState.reset, theirs.receive_state);
-    try testing.expectEqual(@as(u64, 0x10c), theirs.reset_code);
+    try testing.expectEqual(@as(u64, 0x10c), theirs.peer_reset_code);
     try testing.expectEqual(@as(u64, 5), theirs.received_highest);
 }
 
@@ -11698,4 +12046,62 @@ test "RETIRE_CONNECTION_ID for a number never issued, or for the one in use, is 
     // And the only one issued, which every packet the peer sends names.
     const current = try frame.encode(&payload, .{ .retire_connection_id = .{ .sequence = 0 } });
     try testing.expectError(error.Protocol, server.receiveFrames(.one_rtt, payload[0..current], 0));
+}
+
+test "duplicate and crossed cancellation frames keep one event per direction" {
+    var client = testClient();
+    var server = testServer();
+    try established(&client, &server);
+    _ = try client.write(0, "partial", false);
+    _ = try deliver(&client, &server, 1000);
+    var payload: [64]u8 = undefined;
+    const stop = try frame.encode(&payload, .{ .stop_sending = .{
+        .stream = 0,
+        .code = .request_rejected,
+    } });
+    for (0..2) |_| _ = try server.receiveFrames(.one_rtt, payload[0..stop], 2000);
+    const rst = try frame.encode(&payload, .{ .reset_stream = .{
+        .stream = 0,
+        .code = .request_cancelled,
+        .final_size = 7,
+    } });
+    for (0..2) |_| _ = try server.receiveFrames(.one_rtt, payload[0..rst], 3000);
+    var resets: usize = 0;
+    var stopped: usize = 0;
+    while (server.poll()) |event| switch (event) {
+        .stream_reset => resets += 1,
+        .stream_stopped => stopped += 1,
+        else => {},
+    };
+    try testing.expectEqual(1, resets);
+    try testing.expectEqual(1, stopped);
+    _ = try deliver(&server, &client, 4000);
+    const response = firstEvent(&client, .stream_reset) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@backingInt(error_code.Application.request_rejected), response.code);
+}
+
+test "RESET_STREAM cannot reopen a fully consumed or a never-opened local stream" {
+    var client = testClient();
+    var server = testServer();
+    try established(&client, &server);
+    var payload: [64]u8 = undefined;
+    const n = try frame.encode(&payload, .{ .reset_stream = .{
+        .stream = 0,
+        .code = .request_cancelled,
+        .final_size = 1,
+    } });
+    // established() opens stream zero while granting flow control.
+    var other: [64]u8 = undefined;
+    const m = try frame.encode(&other, .{ .reset_stream = .{
+        .stream = 4,
+        .code = .request_cancelled,
+        .final_size = 0,
+    } });
+    try testing.expectError(error.StreamState, client.receiveFrames(.one_rtt, other[0..m], 1000));
+    _ = try client.write(0, "x", true);
+    _ = try deliver(&client, &server, 2000);
+    try server.consume(0, 1);
+    _ = try server.receiveFrames(.one_rtt, payload[0..n], 3000);
+    try testing.expect(firstEvent(&server, .stream_reset) == null);
+    try testing.expectEqual(streams.ReceiveState.data_read, server.findStream(0).?.receive_state);
 }

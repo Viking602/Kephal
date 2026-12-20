@@ -222,11 +222,13 @@ pub fn Streams(comptime config: Config) type {
             /// what a retransmission needs is held here, and what decides to
             /// send it is RFC 9002.
             ///
-            /// Undefined until written: only `send[0..send_len]` is ever read.
+            /// This is a ring. Only the send_len bytes beginning at
+            /// send_offset modulo send_octets have been initialized.
             /// Zeroing it cost every new stream a pass over the whole buffer —
             /// a request, on an HTTP/3 server — and was 3% of zoxy's CPU with
             /// its receive buffer beside it (`Reassembler.storage`).
             send: [config.send_octets]u8 = undefined,
+            extended_send: ?[]u8 = null,
             send_len: u32 = 0,
             framed: u32 = 0,
             /// Octets already acknowledged and dropped from the front of
@@ -244,6 +246,8 @@ pub fn Streams(comptime config: Config) type {
             /// and every packet carries another empty FIN — a loop that only
             /// stops when the connection does.
             fin_framed: bool = false,
+            /// The FIN can be acknowledged before an earlier data range.
+            fin_acked: bool = false,
             /// The peer's `MAX_STREAM_DATA` for this stream.
             send_limit: u64 = 0,
             /// RFC 9000 section 4.1: this endpoint has octets to write on this
@@ -255,6 +259,8 @@ pub fn Streams(comptime config: Config) type {
 
             /// The error code a RESET_STREAM carried, in either direction.
             reset_code: u64 = 0,
+            /// RESET_STREAM is independent in the two directions.
+            peer_reset_code: u64 = 0,
             /// The Final Size this endpoint's own RESET_STREAM carries, fixed
             /// when the stream is abandoned. Section 13.3 requires the frame's
             /// content not to change when it is sent again, so it is recorded
@@ -281,6 +287,54 @@ pub fn Streams(comptime config: Config) type {
             /// Starts at the window the transport parameters carried, which the
             /// peer has already been told.
             max_data_sent: u64 = config.receive_octets,
+            /// High water mark granted on the wire. Unlike max_data_sent it
+            /// must not go back to zero when a frame is queued for retransmit.
+            receive_credit: u64 = config.receive_octets,
+            /// Skip the short initial window when the consumer knows there
+            /// is no competition from other streams.
+            expand_receive: bool = false,
+
+            /// Promote before framing. The owner retains this buffer
+            /// until the transport has retired the stream, including any
+            /// delayed acknowledgements, resets and retransmissions.
+            pub fn extendSend(self: *Stream, bytes: []u8) void {
+                assert(self.extended_send == null and self.send_offset == 0 and self.framed == 0);
+                assert(bytes.len > config.send_octets and bytes.len <= std.math.maxInt(u32));
+                @memcpy(bytes[0..self.send_len], self.send[0..self.send_len]);
+                self.extended_send = bytes;
+            }
+
+            pub fn sendCapacity(self: *const Stream) u32 {
+                return if (self.extended_send) |bytes| @intCast(bytes.len) else config.send_octets;
+            }
+
+            fn sendStart(self: *const Stream, relative: usize) usize {
+                const offset = self.send_offset + relative;
+                if (self.extended_send) |bytes| return @intCast(offset % bytes.len);
+                return @intCast(offset % config.send_octets);
+            }
+
+            /// Packetization and retransmission address the same range.
+            /// Preserve the datagram size across a ring boundary so that
+            /// otherwise equal datagrams still form one UDP segment train.
+            pub fn sendRange(self: *const Stream, start: usize, len: usize, scratch: []u8) []const u8 {
+                assert(start <= self.send_len and len <= self.send_len - start);
+                const at = self.sendStart(start);
+                const bytes: []const u8 = self.extended_send orelse &self.send;
+                const first = @min(len, bytes.len - at);
+                const part = bytes[at..][0..first];
+                if (first == len) return part;
+                @memcpy(scratch[0..first], part);
+                @memcpy(scratch[first..len], bytes[0 .. len - first]);
+                return scratch[0..len];
+            }
+
+            pub fn nextGrant(self: *const Stream) u64 {
+                if (self.receive_credit < self.received.window() and !self.expand_receive and
+                    self.received_highest < (self.receive_credit + 1) / 2)
+                    return self.receive_credit;
+                return self.receiveLimit();
+            }
 
             /// Bytes readable in order.
             ///
@@ -350,7 +404,7 @@ pub fn Streams(comptime config: Config) type {
                 // Section 4.1: the limit moves forward as the application
                 // reads, so a stream that is never read never grows one.
                 assert(self.consumed <= self.received_highest);
-                const limit = self.consumed + config.receive_octets;
+                const limit = self.consumed + self.received.window();
                 assert(limit >= config.receive_octets);
                 return limit;
             }
@@ -367,6 +421,16 @@ pub fn Streams(comptime config: Config) type {
         side: Side = .client,
 
         streams: [streams_max]Stream = undefined,
+        /// Opening a stream also opens every predecessor of its kind.
+        /// The next ordinal and the number of occupied slots can differ
+        /// when a long-lived stream outlasts many shorter siblings.
+        issued: [stream_id.kind_count]u64 = @splat(0),
+        live: [stream_id.kind_count]u32 = @splat(0),
+
+        // Most IDs occupy a contiguous window and have distinct slots.
+        // A long-lived client request may alias one of its successors.
+        // Stale slots are harmless because lookup checks the complete ID.
+        slots: [4][streams_max]u32 = @splat(@splat(0)),
         /// Section 4.6: how many streams of each kind the peer has permitted
         /// this endpoint to open. Zero until a transport parameter or a
         /// MAX_STREAMS frame says otherwise, which is what section 18.2's
@@ -380,6 +444,10 @@ pub fn Streams(comptime config: Config) type {
         /// the application has taken.
         received_total: u64 = 0,
         consumed_total: u64 = 0,
+        /// Largest connection credit granted to the peer. Reading bytes
+        /// frees memory, but the peer must wait for MAX_DATA before using
+        /// the new space. Re-owing a lost frame preserves this limit.
+        receive_credit: u64 = config.connection_receive_octets,
         /// The peer's `MAX_DATA` for this connection.
         send_limit: u64 = 0,
         /// The same, for the connection window.
@@ -400,6 +468,9 @@ pub fn Streams(comptime config: Config) type {
         peer_initial_bidi_local: u64 = 0,
         peer_initial_bidi_remote: u64 = 0,
         peer_initial_uni: u64 = 0,
+
+        /// Initial receive credit for bidirectional streams opened here.
+        initial_bidi_local: u64 = config.receive_octets,
         /// Octets this endpoint has queued across all streams, against that.
         sent_total: u64 = 0,
 
@@ -423,12 +494,10 @@ pub fn Streams(comptime config: Config) type {
         /// Identifiers of each kind, counting from zero, that have been opened
         /// and given up.
         ///
-        /// Contiguous on purpose. A stream that finishes before a lower-numbered
-        /// one keeps its slot until that one finishes too, because a watermark
-        /// with holes in it cannot tell a retired identifier from one that was
-        /// never opened — and the two need opposite answers: a frame for the
-        /// first is a retransmission to ignore, and a frame for the second opens
-        /// a stream.
+        /// For peer-initiated streams the retired prefix must stay
+        /// contiguous. For our own streams we also track the next
+        /// ordinal. A missing slot below that number is known
+        /// to have been opened and retired, even across a long-lived gap.
         retired: [stream_id.kind_count]u64 = @splat(0),
 
         pub const Error = error{
@@ -543,19 +612,33 @@ pub fn Streams(comptime config: Config) type {
             return stream_id.receivable(id, self.side);
         }
 
-        pub fn find(self: *Self, id: u64) ?*Stream {
-            for (self.streams[0..self.count]) |*stream| {
-                if (stream.id == id) return stream;
+        fn remember(self: *Self, slot: u32) void {
+            const id = self.streams[slot].id;
+            self.slots[id & 3][(id >> 2) % streams_max] = slot;
+        }
+
+        fn lookup(self: *const Self, id: u64) ?u32 {
+            const slot = self.slots[id & 3][(id >> 2) % streams_max];
+            if (slot < self.count and self.streams[slot].id == id) return slot;
+            // Only locally initiated streams can outlive a
+            // full rotation. Bound collision resolution by live slots,
+            // independent of the number of requests since the handshake.
+            if (stream_id.kindOf(id).initiator() == self.side and
+                id >> 2 >= self.retired[id & 3] and id >> 2 < self.issued[id & 3])
+            {
+                for (self.streams[0..self.count], 0..) |*entry, i|
+                    if (entry.id == id) return @intCast(i);
             }
             return null;
         }
 
+        pub fn find(self: *Self, id: u64) ?*Stream {
+            return &self.streams[self.lookup(id) orelse return null];
+        }
+
         /// `find` for a caller that only reads.
         pub fn findConst(self: *const Self, id: u64) ?*const Stream {
-            for (self.streams[0..self.count]) |*stream| {
-                if (stream.id == id) return stream;
-            }
-            return null;
+            return &self.streams[self.lookup(id) orelse return null];
         }
 
         /// Section 4.6: raise how many streams of one kind this endpoint may
@@ -627,16 +710,11 @@ pub fn Streams(comptime config: Config) type {
 
             const kind = stream_id.kindOf(id);
             const position = stream_id.index(id);
-            // From the watermark rather than from zero: everything below it has
-            // been created already and then given up.
-            var lower = self.retired[@backingInt(kind)];
-            // Bounded by the advertised limit, which `checkAdvertisedStreamLimit`
-            // has already applied to `id` — and by `streams_max` in any case,
-            // because `create` refuses past it.
+            // Since create appends in order, this loop visits only
+            // genuinely new predecessors and is bounded by table space.
+            var lower = self.issued[@backingInt(kind)];
             while (lower < position) : (lower += 1) {
-                const earlier = stream_id.make(kind, lower);
-                if (self.find(earlier) != null) continue;
-                _ = try self.create(earlier);
+                _ = try self.create(stream_id.make(kind, lower));
             }
             return try self.create(id);
         }
@@ -651,7 +729,24 @@ pub fn Streams(comptime config: Config) type {
             assert(self.find(id) == null);
             if (self.count == streams_max) return error.TooManyStreams;
             assert(self.count < streams_max);
-            self.streams[self.count] = .{ .id = id, .send_limit = self.initialSendLimit(id) };
+            // Initializing the aggregate can copy both payload arrays into
+            // every reused slot. Empty ranges make the same metadata copy
+            // used by retirement sufficient, independent of window size.
+            const empty: Stream = comptime .{ .id = 0 };
+            const slot = &self.streams[self.count];
+            copyLive(slot, &empty);
+            slot.id = id;
+            slot.send_limit = self.initialSendLimit(id);
+            const kind = stream_id.kindOf(id);
+            if (kind.bidirectional() and kind.initiator() == self.side) {
+                slot.receive_credit = self.initial_bidi_local;
+                slot.max_data_sent = slot.receive_credit;
+            }
+            const k = @backingInt(kind);
+            assert(stream_id.index(id) == self.issued[k]);
+            self.issued[k] += 1;
+            self.live[k] += 1;
+            self.remember(self.count);
             self.count += 1;
             return &self.streams[self.count - 1];
         }
@@ -675,13 +770,18 @@ pub fn Streams(comptime config: Config) type {
         //= type=exception
         //= reason=this is the receive half, and `Reassembler.push` is what enforces it; the sentence is quoted here because it is the reason the final size below is what the application wrote rather than what went out
         pub fn resetSend(self: *Self, id: u64, code: u64) Error!void {
+            _ = try self.beginReset(id, code);
+        }
+
+        /// Returns true only on the first transition to Reset Sent.
+        pub fn beginReset(self: *Self, id: u64, code: u64) Error!bool {
             if (!self.weMaySend(id)) return error.StreamState;
             const stream = self.open(id) catch |err| switch (err) {
-                error.Retired => return, // Finished; there is nothing to abandon.
+                error.Retired => return false, // Finished; there is nothing to abandon.
                 else => return err,
             };
             switch (stream.send_state) {
-                .reset, .reset_recvd, .data_recvd => return,
+                .reset, .reset_recvd, .data_recvd => return false,
                 .sending, .data_sent => {},
             }
             stream.send_state = .reset;
@@ -698,6 +798,7 @@ pub fn Streams(comptime config: Config) type {
             // report that the peer's limit is holding us up is also just false
             // — what is holding us up is that we gave up.
             stream.send_blocked = false;
+            return true;
         }
 
         /// Section 3.5: ask the peer to stop sending on a stream.
@@ -827,7 +928,9 @@ pub fn Streams(comptime config: Config) type {
             assert(id <= varint.max);
             const kind = stream_id.kindOf(id);
             assert(self.retired[@backingInt(kind)] <= stream_id.count_max);
-            return stream_id.index(id) < self.retired[@backingInt(kind)];
+            const position = stream_id.index(id);
+            if (position < self.retired[@backingInt(kind)]) return true;
+            return kind.initiator() == self.side and position < self.issued[@backingInt(kind)] and self.lookup(id) == null;
         }
 
         /// Whether `id` is one of this endpoint's own streams that it has not
@@ -844,14 +947,8 @@ pub fn Streams(comptime config: Config) type {
         pub fn unopenedLocal(self: *const Self, id: u64) bool {
             assert(id <= varint.max);
             assert(self.count <= streams_max);
-            if (stream_id.kindOf(id).initiator() != self.side) return false;
-            if (self.isRetired(id)) return false;
-            // Bounded by `count`. Not `find`, which hands out a mutable
-            // pointer this question has no use for.
-            for (self.streams[0..self.count]) |*stream| {
-                if (stream.id == id) return false;
-            }
-            return true;
+            const kind = stream_id.kindOf(id);
+            return kind.initiator() == self.side and stream_id.index(id) >= self.issued[@backingInt(kind)];
         }
 
         /// The stream credit this endpoint puts in its transport parameters.
@@ -1003,22 +1100,80 @@ pub fn Streams(comptime config: Config) type {
             }
         }
 
+        // A full assignment copies both fixed buffers even on empty streams.
+        // Copy all metadata but only live payload, preserving any gaps.
+        fn copyLive(to: *Stream, from: *const Stream) void {
+            inline for (@typeInfo(Stream).@"struct".field_names) |name| {
+                if (comptime std.mem.eql(u8, name, "received")) {
+                    const r = &from.received;
+                    inline for (@typeInfo(Receive).@"struct".field_names) |field| {
+                        if (comptime !std.mem.eql(u8, field, "storage"))
+                            @field(to.received, field) = @field(r, field);
+                    }
+                    if (r.extended == null) {
+                        for (r.spans[0..r.span_count]) |span| {
+                            @memcpy(to.received.storage[span.start..span.end], r.storage[span.start..span.end]);
+                        }
+                    }
+                } else if (comptime std.mem.eql(u8, name, "send")) {
+                    if (from.extended_send == null) {
+                        const head = from.sendStart(0);
+                        const first = @min(from.send_len, from.send.len - head);
+                        @memcpy(to.send[head..][0..first], from.send[head..][0..first]);
+                        const tail = from.send_len - first;
+                        @memcpy(to.send[0..tail], from.send[0..tail]);
+                    }
+                } else @field(to, name) = @field(from, name);
+            }
+        }
+
+        fn removeAt(self: *Self, at: u32) void {
+            self.live[self.streams[at].id & 3] -= 1;
+            if (at != self.count - 1) {
+                copyLive(&self.streams[at], &self.streams[self.count - 1]);
+                self.remember(at);
+            }
+            self.count -= 1;
+        }
+
+        /// Reclaim fully delivered local streams behind a long-lived
+        /// sibling without changing peer stream credit. As with sweep,
+        /// callers must not retain stream pointers across this call.
+        pub fn reclaimLocal(self: *Self) void {
+            var next = self.issued;
+            var at: u32 = 0;
+            while (at < self.count) {
+                const stream = &self.streams[at];
+                const kind = stream_id.kindOf(stream.id);
+                if (kind.initiator() == self.side) {
+                    if (self.finished(stream)) {
+                        self.removeAt(at);
+                        continue;
+                    }
+                    const k = @backingInt(kind);
+                    next[k] = @min(next[k], stream_id.index(stream.id));
+                }
+                at += 1;
+            }
+            inline for (0..stream_id.kind_count) |k| {
+                const kind: stream_id.Kind = @fromBackingInt(@intCast(k));
+                if (kind.initiator() == self.side) self.retired[k] = next[k];
+            }
+        }
+
         fn retireOne(self: *Self, kind: stream_id.Kind) bool {
             const next = self.retired[@backingInt(kind)];
             if (next >= stream_id.count_max) return false;
             const id = stream_id.make(kind, next);
-            const stream = self.find(id) orelse return false;
-            if (!self.finished(stream)) return false;
-
-            const offset = @intFromPtr(stream) - @intFromPtr(&self.streams[0]);
-            assert(offset % @sizeOf(Stream) == 0);
-            const at = @divExact(offset, @sizeOf(Stream));
-            assert(at < self.count);
-            // Not when the victim *is* the last slot: a struct assignment of
-            // this size lowers to a `memcpy`, and a `memcpy` whose source and
-            // destination are the same object is undefined.
-            if (at != self.count - 1) self.streams[at] = self.streams[self.count - 1];
-            self.count -= 1;
+            const at = self.lookup(id) orelse {
+                // Jump across an arbitrary run of reclaimed IDs in one
+                // bounded scan when the oldest live request finally ends.
+                if (kind.initiator() == self.side and next < self.issued[@backingInt(kind)])
+                    self.reclaimLocal();
+                return false;
+            };
+            if (!self.finished(&self.streams[at])) return false;
+            self.removeAt(at);
             self.retired[@backingInt(kind)] = next + 1;
 
             // Only the peer's own kinds earn it credit. A slot freed by a
@@ -1170,6 +1325,14 @@ pub fn Streams(comptime config: Config) type {
                 else => return err,
             };
             if (stream.receive_state == .reset) return; // Section 3.2: discard.
+            if (stream.receive_state == .data_read) {
+                // Duplicate final ranges can arrive while the send half is
+                // still awaiting an ACK. Re-entering size_known would pin
+                // the retirement watermark with no new event for the reader.
+                if (end > stream.consumed or (fin and end != stream.consumed))
+                    return error.FinalSize;
+                return;
+            }
 
             try self.admit(stream, end);
             stream.received.push(offset, data) catch |err| return switch (err) {
@@ -1227,7 +1390,7 @@ pub fn Streams(comptime config: Config) type {
         //# data value advertised by the receiver.
         fn admit(self: *Self, stream: *Stream, end: u64) Error!void {
             if (end <= stream.received_highest) return;
-            if (end > stream.receiveLimit()) return error.FlowControl;
+            if (end > stream.receive_credit) return error.FlowControl;
 
             // Both comparisons above are returned errors rather than
             // assertions, because `end` is an offset the peer chose: the first
@@ -1236,8 +1399,9 @@ pub fn Streams(comptime config: Config) type {
             // memory across every stream at once.
             assert(end > stream.received_highest);
             const charge = end - stream.received_highest;
-            assert(charge <= config.receive_octets);
-            if (self.received_total + charge > self.receiveLimit()) return error.FlowControl;
+            assert(charge <= stream.received.window());
+            if (self.received_total + charge > self.receive_credit) return error.FlowControl;
+            assert(self.receive_credit <= self.receiveLimit());
             self.received_total += charge;
             stream.received_highest = end;
             assert(stream.received_highest <= stream.receiveLimit());
@@ -1323,13 +1487,22 @@ pub fn Streams(comptime config: Config) type {
         //= type=exception
         //= reason=this is addressed to the application protocol rather than to the transport; RESET_STREAM's error code is carried opaquely to the consumer, and the rules for a prematurely cancelled request are RFC 9114's and the consumer's, not this file's
         pub fn reset(self: *Self, id: u64, code: u64, final_size: u64) Error!void {
+            _ = try self.receiveReset(id, code, final_size);
+        }
+
+        /// A duplicate or late RESET_STREAM still has to agree with the
+        /// known final size, but cannot notify the application a second time.
+        pub fn receiveReset(self: *Self, id: u64, code: u64, final_size: u64) Error!bool {
             if (!self.peerMaySend(id)) return error.StreamState;
             if (final_size > varint.max) return error.FinalSize;
             const stream = self.open(id) catch |err| switch (err) {
-                error.Retired => return, // Section 3.2: discard, as in `receive`.
+                error.Retired => return false,
                 else => return err,
             };
-            if (stream.receive_state == .reset) return;
+            if (stream.receive_state == .reset or stream.receive_state == .data_read) {
+                if (stream.consumed != final_size) return error.FinalSize;
+                return false;
+            }
 
             // Section 4.5: "Once a final size for a stream is known, it cannot
             // change." A FIN fixes it, and a RESET_STREAM afterwards naming a
@@ -1344,7 +1517,7 @@ pub fn Streams(comptime config: Config) type {
             if (final_size < stream.received_highest) return error.FinalSize;
             try self.admit(stream, final_size);
             stream.receive_state = .reset;
-            stream.reset_code = code;
+            stream.peer_reset_code = code;
             // Section 13.3: "Reset Recvd" is one of the two states that end a
             // STOP_SENDING. The peer answered; there is nothing left to ask.
             clearStopSending(stream);
@@ -1359,6 +1532,7 @@ pub fn Streams(comptime config: Config) type {
             assert(final_size >= stream.consumed);
             self.consumed_total += final_size - stream.consumed;
             stream.consumed = final_size;
+            return true;
         }
 
         /// Queue bytes for sending, returning how many were taken.
@@ -1398,7 +1572,7 @@ pub fn Streams(comptime config: Config) type {
             if (!stream.writable()) return error.Protocol;
 
             const room = @min(
-                config.send_octets - stream.send_len,
+                stream.sendCapacity() - stream.send_len,
                 sendRoom(stream.send_limit, stream.send_offset + stream.send_len),
             );
             const connection_room = sendRoom(self.send_limit, self.sent_total);
@@ -1413,7 +1587,11 @@ pub fn Streams(comptime config: Config) type {
                 if (connection_room == take) self.send_blocked = true;
             }
 
-            @memcpy(stream.send[stream.send_len..][0..take], data[0..take]);
+            const at = stream.sendStart(stream.send_len);
+            const bytes = stream.extended_send orelse &stream.send;
+            const first = @min(take, bytes.len - at);
+            @memcpy(bytes[at..][0..first], data[0..first]);
+            @memcpy(bytes[0 .. take - first], data[first..take]);
             stream.send_len += @intCast(take);
             self.sent_total += take;
             if (fin and take == data.len) {
@@ -1442,17 +1620,14 @@ pub fn Streams(comptime config: Config) type {
         /// whose send half is finished or reset.
         pub fn writableOctets(self: *const Self, id: u64) ?u64 {
             if (!self.weMaySend(id)) return null;
-            for (self.streams[0..self.count]) |*stream| {
-                if (stream.id != id) continue;
-                if (!stream.writable()) return null;
-                const buffer_room: u64 = config.send_octets - stream.send_len;
-                const stream_room = sendRoom(stream.send_limit, stream.send_offset + stream.send_len);
-                const connection_room = sendRoom(self.send_limit, self.sent_total);
-                const room = @min(buffer_room, @min(stream_room, connection_room));
-                assert(room <= config.send_octets);
-                return room;
-            }
-            return null;
+            const stream = self.findConst(id) orelse return null;
+            if (!stream.writable()) return null;
+            const buffer_room: u64 = stream.sendCapacity() - stream.send_len;
+            const stream_room = sendRoom(stream.send_limit, stream.send_offset + stream.send_len);
+            const connection_room = sendRoom(self.send_limit, self.sent_total);
+            const room = @min(buffer_room, @min(stream_room, connection_room));
+            assert(room <= stream.sendCapacity());
+            return room;
         }
 
         fn sendRoom(limit: u64, at: u64) u64 {
@@ -1525,15 +1700,7 @@ pub fn Streams(comptime config: Config) type {
                 // asked us to stop and we kept writing.
                 switch (stream.send_state) {
                     .sending, .data_sent => {},
-                    .reset, .reset_recvd => continue,
-                    // Not skipped, for the reason `Connection.writeStream`
-                    // gives at length and this used to contradict: "Data Recvd"
-                    // is entered when the FIN's packet is acknowledged rather
-                    // than when every packet is, so a later loss rewinds the
-                    // watermark on a stream in that state — and an accessor
-                    // that answered false while the writer would have framed is
-                    // a stream that stalls with nothing armed to wake it.
-                    .data_recvd => {},
+                    .reset, .reset_recvd, .data_recvd => continue,
                 }
                 if (stream.framed < stream.send_len) return true;
                 // A FIN is owed once, not once per poll.
@@ -1619,6 +1786,9 @@ pub fn Streams(comptime config: Config) type {
             // the far end rather than anything that names the cause.
             const bound = @min(acknowledged, stream.send_offset + stream.framed);
             if (bound <= stream.send_offset) return;
+            // After FIN the application cannot append more data. Keep the
+            // payload in place until the whole send buffer can be released.
+            if (stream.send_fin and bound < stream.send_offset + stream.send_len) return;
 
             const octets = bound - stream.send_offset;
             // `framed <= send_len` is what makes the first of these true, so it
@@ -1626,12 +1796,7 @@ pub fn Streams(comptime config: Config) type {
             assert(stream.framed <= stream.send_len);
             assert(octets <= stream.send_len);
             const width: u32 = @intCast(octets);
-            // `@memmove`, not `std.mem.copyForwards`: that is a loop of one
-            // octet at a time, and this runs on every acknowledgement over
-            // everything still unacknowledged. Under zoxy's HTTP/3 it was 8.9%
-            // of the process's CPU (10 KiB answers, a client acknowledging
-            // every packet).
-            @memmove(stream.send[0 .. stream.send_len - width], stream.send[width..stream.send_len]);
+            // The application reuses the acknowledged prefix in place.
             stream.send_len -= width;
             // Octets the peer has do not need framing again, whatever a
             // spurious loss did to the watermark: RFC 9002's loss detection is
@@ -1664,6 +1829,239 @@ fn testSet() Set {
     set.setPeerStreamLimit(true, Set.streams_max);
     set.setPeerStreamLimit(false, Set.streams_max);
     return set;
+}
+
+test "late retransmitted FIN cannot reopen a drained stream or pin later IDs" {
+    var set = testSet();
+    try set.receive(0, 0, "four", true);
+    try set.consume(0, 4);
+    try testing.expectEqual(ReceiveState.data_read, set.find(0).?.receive_state);
+    // PTO can replay the last range or an empty FIN while the ACK of our
+    // send half is still in flight.
+    try set.receive(0, 0, "four", true);
+    try set.receive(0, 4, "", true);
+    try testing.expectEqual(ReceiveState.data_read, set.find(0).?.receive_state);
+    try testing.expectError(error.FinalSize, set.receive(0, 3, "", true));
+    try testing.expectError(error.FinalSize, set.receive(0, 4, "!", false));
+    try testing.expectEqual(4, set.received_total);
+
+    for (1..Set.streams_max) |i| {
+        const id = 4 * i;
+        try set.receive(id, 0, "ok", true);
+        set.find(id).?.send_state = .data_recvd;
+        try set.consume(id, 2);
+    }
+    try testing.expectEqual(Set.streams_max, set.count);
+    set.find(0).?.send_state = .data_recvd;
+    set.sweep();
+    try testing.expectEqual(0, set.count);
+    try testing.expectEqual(Set.streams_max, set.retired[0]);
+    try testing.expectEqual(set.received_total, set.consumed_total);
+}
+
+test "a local unidirectional stream outlives sparse siblings in both directions" {
+    var set = testSet();
+    set.setPeerStreamLimit(false, 200);
+    set.setConnectionSendLimit(4096);
+    set.setPeerInitialLimits(64, 64, 64);
+    _ = try set.write(2, "held", false);
+    _ = try set.write(0, "request", true);
+    for (1..161) |i| {
+        const id = 4 * i + 2;
+        _ = try set.write(id, "later", true);
+        set.find(id).?.send_state = .data_recvd;
+        set.reclaimLocal();
+        try testing.expectEqual(2, set.live[2]);
+        set.acknowledge(id, 5);
+        set.reclaimLocal();
+        try testing.expectEqual(1, set.live[2]);
+        try testing.expectEqual(1, set.live[0]);
+        try testing.expect(set.isRetired(id));
+        try testing.expect(!set.unopenedLocal(id));
+        try testing.expect(set.unopenedLocal(id + 4));
+        try testing.expectError(error.Retired, set.open(id));
+        try testing.expect(set.find(2).?.writable());
+    }
+    _ = try set.write(2, "", true);
+    set.find(2).?.send_state = .data_recvd;
+    set.acknowledge(2, 4);
+    set.sweep();
+    try testing.expectEqual(161, set.retired[2]);
+    try testing.expectEqual(0, set.live[2]);
+    try testing.expect(set.find(0) != null);
+}
+
+test "one client stream can outlive many slot rotations without reviving retired IDs" {
+    var set = testSet();
+    set.setPeerStreamLimit(true, 160);
+    set.setConnectionSendLimit(4096);
+    set.setPeerInitialLimits(64, 64, 64);
+    _ = try set.write(0, "held", true);
+    try set.receive(0, 0, "one", false);
+    for (1..129) |i| {
+        const id: u64 = 4 * i;
+        set.receive_credit = set.receiveLimit();
+        _ = try set.write(id, "two", true);
+        try set.receive(id, 0, "x", true);
+        try set.consume(id, 1);
+        // The packet carrying FIN can be ACKed before a lost data range.
+        set.find(id).?.send_state = .data_recvd;
+        set.reclaimLocal();
+        try testing.expectEqual(2, set.live[0]);
+        try testing.expect(set.find(id) != null);
+        try testing.expectEqualStrings("one", set.find(0).?.readable());
+        set.acknowledge(id, 3);
+        set.reclaimLocal();
+        try testing.expectEqual(1, set.live[0]);
+        try testing.expect(set.isRetired(id));
+        try testing.expect(!set.unopenedLocal(id));
+        try testing.expect(set.unopenedLocal(id + 4));
+        try testing.expectError(error.Retired, set.open(id));
+        try set.receive(id, 0, "x", true);
+        try testing.expectEqual(1, set.count);
+    }
+    try testing.expectEqual(0, set.retired[0]);
+    try set.receive(0, 3, "!", true);
+    try testing.expectEqualStrings("one!", set.find(0).?.readable());
+    set.acknowledge(0, 4);
+    set.find(0).?.send_state = .data_recvd;
+    try set.consume(0, 4);
+    try testing.expectEqual(129, set.retired[0]);
+    try testing.expectEqual(0, set.live[0]);
+    try testing.expectEqual(132, set.received_total);
+    try testing.expectEqual(set.received_total, set.consumed_total);
+    // Opening a higher ID still implicitly creates every missing predecessor.
+    _ = try set.open(131 * 4);
+    try testing.expectEqual(3, set.live[0]);
+    try testing.expect(set.find(129 * 4) != null);
+    try testing.expect(set.find(130 * 4) != null);
+}
+
+test "a fresh slot exposes only bytes belonging to its new stream" {
+    var set = testSet();
+    set.setConnectionSendLimit(1024);
+    set.setPeerInitialLimits(64, 64, 64);
+    _ = try set.write(0, "old request", true);
+    try set.receive(0, 0, "old response", true);
+    set.acknowledge(0, "old request".len);
+    set.find(0).?.send_state = .data_recvd;
+    try set.consume(0, "old response".len);
+    try testing.expectEqual(0, set.count);
+
+    const fresh = try set.open(4);
+    try testing.expectEqual(0, fresh.send_len);
+    try testing.expect(!fresh.send_fin);
+    try testing.expectEqual(0, fresh.readable().len);
+    try testing.expectEqual(0, fresh.received_highest);
+    try testing.expectEqual(0, fresh.consumed);
+    try testing.expect(fresh.received.final_size == null);
+    try testing.expectEqual(1, try set.write(4, "q", true));
+    try testing.expectEqualStrings("q", fresh.send[0..fresh.send_len]);
+    try set.receive(4, 1, "b", true);
+    try testing.expectEqual(0, fresh.readable().len);
+    try set.receive(4, 0, "a", false);
+    try testing.expectEqualStrings("ab", fresh.readable());
+}
+
+test "ACK release, loss and slot reuse preserve both sides of a send ring" {
+    var set = testSet();
+    set.setConnectionSendLimit(1024);
+    set.setPeerInitialLimits(1024, 1024, 1024);
+    set.setPeerStreamLimit(true, 32);
+    _ = try set.write(0, "", true);
+    try testing.expectEqual(32, try set.write(4, "abcdefghijklmnopqrstuvwxyz012345", false));
+    set.find(4).?.framed = 32;
+    set.acknowledge(4, 24);
+    set.release(4, 20);
+    try testing.expectEqual(20, set.find(4).?.send_offset);
+    try testing.expectEqual(20, try set.write(4, "6789ABCDEFGHIJKLMNOP", true));
+
+    set.find(0).?.send_state = .data_recvd;
+    try set.receive(0, 0, "", true);
+    try set.consume(0, 0);
+    try testing.expect(set.find(0) == null);
+    const st = set.find(4).?;
+    var wrap: [32]u8 = undefined;
+    try testing.expectEqualStrings("uvwxyz0123456789ABCDEFGHIJKLMNOP", st.sendRange(0, 32, &wrap));
+    st.framed = 32;
+    st.fin_framed = true;
+    set.rewind(4, 30, true);
+    try testing.expect(!st.fin_framed);
+    try testing.expectEqualStrings("456789AB", st.sendRange(st.framed, 8, &wrap));
+    st.framed = 32;
+    set.acknowledge(4, 52);
+    set.release(4, null);
+    try testing.expectEqual(0, st.send_len);
+    try testing.expectEqual(52, st.send_offset);
+}
+
+test "promoted windows preserve prior bytes, holes and ownership across slot reuse" {
+    var set = testSet();
+    set.setConnectionSendLimit(1024);
+    set.setPeerInitialLimits(1024, 1024, 1024);
+    set.setPeerStreamLimit(true, 32);
+    _ = try set.write(0, "", true);
+    _ = try set.write(4, "prefix", false);
+    try set.receive(4, 0, "a", false);
+    try set.receive(4, 2, "c", false);
+    const before = set.find(4).?;
+    const z: [73]u8 = @splat('z');
+    const x: [61]u8 = @splat('x');
+    var tx: [79]u8 = undefined;
+    var rx: [100]u8 = undefined;
+    before.extendSend(&tx);
+    before.received.extend(&rx);
+    before.expand_receive = true;
+    try testing.expectEqual(73, set.writableOctets(4).?);
+    try testing.expectEqual(100, before.nextGrant());
+    // Allocating storage alone cannot grant wire credit.
+    try testing.expectError(error.FlowControl, set.receive(4, 64, "d", false));
+    before.receive_credit = before.nextGrant();
+    try set.receive(4, 64, "d", true);
+    try testing.expectEqual(73, try set.write(4, &z, false));
+
+    set.find(0).?.send_state = .data_recvd;
+    try set.receive(0, 0, "", true);
+    try set.consume(0, 0);
+    const moved = set.find(4).?;
+    try testing.expectEqualStrings("prefix" ++ z, moved.sendRange(0, 79, &.{}));
+    try set.receive(4, 1, "b", false);
+    try set.receive(4, 3, &x, false);
+    try testing.expectEqualStrings("abc" ++ x ++ "d", moved.readable());
+    moved.framed = 79;
+    set.acknowledge(4, 70);
+    set.release(4, null);
+    try testing.expectEqual(4, try set.write(4, "wrap", true));
+    var scratch: [13]u8 = undefined;
+    try testing.expectEqualStrings("zzzzzzzzzwrap", moved.sendRange(0, 13, &scratch));
+    const fresh = try set.open(8);
+    try testing.expectEqual(32, fresh.sendCapacity());
+    try testing.expectEqual(64, fresh.received.window());
+}
+
+test "slot reuse preserves live send data and noncontiguous receive ranges" {
+    var set = testSet();
+    set.setConnectionSendLimit(1024);
+    set.setPeerInitialLimits(64, 64, 64);
+    set.setPeerStreamLimit(true, 32);
+    _ = try set.write(0, "", true);
+    _ = try set.write(4, "pending", false);
+    try set.receive(4, 0, "abcd", false);
+    try set.consume(4, 2);
+    try set.receive(4, 6, "gh", true);
+    set.find(0).?.send_state = .data_recvd;
+    try set.receive(0, 0, "", true);
+    try set.consume(0, 0);
+    try testing.expect(set.find(0) == null);
+    try testing.expectEqual(1, set.count);
+    try testing.expectEqualStrings("pending", set.find(4).?.send[0..7]);
+    try testing.expectEqualStrings("cd", set.find(4).?.readable());
+    try set.receive(4, 4, "ef", false);
+    try testing.expectEqualStrings("cdefgh", set.find(4).?.readable());
+    // Reuse the ordinal slot of stream 0 and implicitly open 8 and 12.
+    _ = try set.open(16);
+    try testing.expect(set.find(0) == null);
+    for (1..5) |i| try testing.expectEqual(i * 4, set.findConst(i * 4).?.id);
 }
 
 test "data arrives, is read, and the window moves forward with the reader" {
@@ -1709,8 +2107,11 @@ test "the connection limit binds across streams, which is what bounds memory" {
     try testing.expectEqual(Set.connection_receive_octets, set.received_total);
     try testing.expectError(error.FlowControl, set.receive(8, 0, "z", false));
 
-    // Reading frees connection credit, and the third stream fits.
+    // Consumption alone does not grant more bytes on the wire.
     try set.consume(0, 32);
+    try testing.expectError(error.FlowControl, set.receive(8, 0, "z", false));
+    try testing.expectEqual(Set.connection_receive_octets, set.received_total);
+    set.receive_credit = set.receiveLimit();
     try set.receive(8, 0, "z", false);
 }
 
@@ -1960,8 +2361,12 @@ test "section 4.1: a reset stream gives its credit back" {
     try set.reset(4, 7, Set.receive_octets);
     try testing.expectEqual(Set.connection_receive_octets, set.received_total);
 
-    // The credit came back, so real data still fits.
+    // The reset freed space, but the peer still has the old grant
+    // until we advertise it with MAX_DATA.
     try testing.expect(set.receiveLimit() > set.received_total);
+    try testing.expectError(error.FlowControl, set.receive(8, 0, "real data", false));
+    try testing.expectEqual(Set.connection_receive_octets, set.received_total);
+    set.receive_credit = set.receiveLimit();
     try set.receive(8, 0, "real data", false);
     try testing.expectEqualStrings("real data", set.find(8).?.readable());
 }

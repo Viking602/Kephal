@@ -111,6 +111,7 @@ pub fn Reassembler(comptime config: Config) type {
         /// Undefined until written: only the octets `spans` covers are ever
         /// read, and a new stream's buffer was zeroed for nothing.
         storage: [capacity]u8 = undefined,
+        extended: ?[]u8 = null,
         /// The stream offset of `storage[0]`: everything below it has been
         /// consumed and is gone.
         base: u64 = 0,
@@ -121,6 +122,23 @@ pub fn Reassembler(comptime config: Config) type {
         span_count: u32 = 0,
         /// Section 4.5's final size, once a FIN or a RESET_STREAM has named it.
         final_size: ?u64 = null,
+
+        pub fn window(self: *const Self) u32 {
+            return if (self.extended) |bytes| @intCast(bytes.len) else capacity;
+        }
+
+        fn buffer(self: *Self) []u8 {
+            return self.extended orelse &self.storage;
+        }
+
+        /// Borrow a larger receive window through retirement. Preserve
+        /// only occupied ranges, including out-of-order data across holes.
+        pub fn extend(self: *Self, bytes: []u8) void {
+            assert(self.extended == null and bytes.len > capacity and bytes.len <= std.math.maxInt(u32));
+            for (self.spans[0..self.span_count]) |span|
+                @memcpy(bytes[span.start..span.end], self.storage[span.start..span.end]);
+            self.extended = bytes;
+        }
 
         pub const PushError = error{
             /// The chunk reaches past the flow control window.
@@ -172,7 +190,7 @@ pub fn Reassembler(comptime config: Config) type {
             if (trimmed.len == 0) return;
 
             const start_relative = from - self.base;
-            if (start_relative + trimmed.len > capacity) return error.BeyondWindow;
+            if (start_relative + trimmed.len > self.window()) return error.BeyondWindow;
             const span: Span = .{
                 .start = @intCast(start_relative),
                 .end = @intCast(start_relative + trimmed.len),
@@ -180,7 +198,7 @@ pub fn Reassembler(comptime config: Config) type {
 
             try self.checkConsistent(span, trimmed);
             try self.insert(span);
-            @memcpy(self.storage[span.start..span.end], trimmed);
+            @memcpy(self.buffer()[span.start..span.end], trimmed);
         }
 
         /// Section 2.2: whatever this chunk overlaps must already say the same
@@ -203,7 +221,8 @@ pub fn Reassembler(comptime config: Config) type {
                 const end = @min(span.end, held.end);
                 if (start >= end) continue;
                 const offered = data[start - span.start .. end - span.start];
-                if (!std.mem.eql(u8, self.storage[start..end], offered)) {
+                const storage: []const u8 = self.extended orelse &self.storage;
+                if (!std.mem.eql(u8, storage[start..end], offered)) {
                     return error.Inconsistent;
                 }
             }
@@ -256,7 +275,8 @@ pub fn Reassembler(comptime config: Config) type {
             if (self.span_count == 0) return &.{};
             const first = self.spans[0];
             if (first.start != 0) return &.{};
-            return self.storage[0..first.end];
+            const storage: []const u8 = self.extended orelse &self.storage;
+            return storage[0..first.end];
         }
 
         /// The stream offset the next unread octet has.
@@ -281,7 +301,8 @@ pub fn Reassembler(comptime config: Config) type {
             // the common case and the one worth being fast.
             const held = self.spans[self.span_count - 1].end;
             assert(held >= shift);
-            @memmove(self.storage[0 .. held - shift], self.storage[shift..held]);
+            const storage = self.buffer();
+            @memmove(storage[0 .. held - shift], storage[shift..held]);
 
             var kept: u32 = 0;
             for (self.spans[0..self.span_count]) |span| {
@@ -311,7 +332,7 @@ pub fn Reassembler(comptime config: Config) type {
         //# FLOW_CONTROL_ERROR if the sender violates the advertised connection or
         //# stream data limits; see Section 11 for details on error handling.
         pub fn limit(self: *const Self) u64 {
-            return self.base + capacity;
+            return self.base + self.window();
         }
 
         /// Section 4.5: name the stream's final size, from a FIN or a
@@ -366,7 +387,7 @@ pub fn Reassembler(comptime config: Config) type {
             while (index < self.span_count) : (index += 1) {
                 const span = self.spans[index];
                 assert(span.start < span.end);
-                assert(span.end <= capacity);
+                assert(span.end <= self.window());
                 // Ascending, and separated by at least one octet: a gap of zero
                 // would mean the merge failed to run.
                 if (index > 0) assert(span.start > self.spans[index - 1].end);

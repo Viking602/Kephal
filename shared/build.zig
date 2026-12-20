@@ -11,6 +11,17 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    if (target.result.os.tag == .windows) shared_mod.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
+
+    inline for (.{ "h2", "h3" }) |name| {
+        const dep = b.dependency(name, .{ .target = target, .optimize = optimize });
+        shared_mod.addImport(name, dep.module(name));
+        if (comptime std.mem.eql(u8, name, "h3")) {
+            const protocol_tests = b.addRunArtifact(b.addTest(.{ .root_module = dep.module(name) }));
+            b.step("test-h3", "Test the vendored HTTP/3 and QUIC library").dependOn(&protocol_tests.step);
+        }
+    }
+
     const tests = b.addTest(.{ .root_module = shared_mod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run shared protocol, framing, transport, and SHM unit tests");

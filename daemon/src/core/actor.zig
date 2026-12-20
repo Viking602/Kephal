@@ -115,6 +115,7 @@ pub const Daemon = struct {
     auth_mgr: auth_probe.RuntimeAuthManager,
     install_mgr: installer.Manager = .{},
     relay_mgr: *relay_mod.RelayManager,
+    bot_http: shared.HttpClient,
     actor_mu: std.Io.Mutex = .init, // serializes Core Actor execution cleanly across I/O reader threads
     event_cv: std.Io.Condition = .init,
     stopping: std.atomic.Value(bool) = .init(false),
@@ -190,6 +191,7 @@ pub const Daemon = struct {
             .pty = .{ .allocator = a, .data_dir = dir_copy },
             .auth_mgr = .{ .allocator = a, .data_dir = dir_copy },
             .relay_mgr = rm,
+            .bot_http = .init(a, workspace.sharedProcIo(), .{ .max_in_flight = 16 }),
             .settings_json = def_settings,
             .probe_json = def_probe,
         };
@@ -431,6 +433,7 @@ pub const Daemon = struct {
         }
         self.subscribers.deinit(self.allocator);
         self.client_pids.deinit(self.allocator);
+        self.bot_http.deinit();
         self.relay_mgr.deinit();
         self.auth_mgr.deinit();
         self.pty.deinit();

@@ -4134,6 +4134,61 @@ test "providers catalog @embedFile, Responses<->Chat translation, and authentica
     try std.testing.expectEqual(@as(u16, 200), auth.status);
 }
 
+test "provider proxy handles missing and malformed headers and retains credentials during body growth" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const proxy = try ProviderProxy.start(a, "");
+    defer proxy.stop();
+
+    // Send exact request heads, including a request with no fields. The
+    // normal outbound client deliberately won't construct invalid headers.
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(proxy.server.?.port) };
+    const Case = struct { fields: []const u8, status: []const u8 };
+    for ([_]Case{
+        .{ .fields = "", .status = "401" },
+        .{ .fields = "Authorization:  \t\r\n", .status = "401" },
+        .{ .fields = "X-Other: value\r\n", .status = "401" },
+        .{ .fields = "MissingColon\r\n", .status = "400" },
+        .{ .fields = ": empty-name\r\n", .status = "400" },
+        .{ .fields = "X-Foo: a\x00b\r\n", .status = "400" },
+        .{ .fields = "Content-Length: -1\r\n", .status = "400" },
+        .{ .fields = "Content-Length: 1\r\nContent-Length: 0\r\n", .status = "400" },
+        .{ .fields = "Transfer-Encoding: chunked\r\n", .status = "400" },
+        .{ .fields = "Content-Length: 33554432\r\n", .status = "413" },
+    }) |case| {
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var buf: [512]u8 = undefined;
+        var output = stream.writer(io, &buf);
+        try output.interface.print("GET /_kephal/health HTTP/1.1\r\n{s}\r\n", .{case.fields});
+        try output.interface.flush();
+        var input = stream.reader(io, &buf);
+        const line = try input.interface.takeDelimiterExclusive('\n');
+        try std.testing.expect(std.mem.startsWith(u8, line, "HTTP/1.1 "));
+        try std.testing.expectEqualStrings(case.status, line[9..12]);
+    }
+
+    // Reuse the same proxy after all failures. The body spans many reads
+    // and exceeds the initial allocation containing the authentication token.
+    const body = try a.alloc(u8, 128 * 1024);
+    defer a.free(body);
+    @memset(body, 'x');
+    const base = try proxy.baseUrlAlloc(a);
+    defer a.free(base);
+    const url = try std.fmt.allocPrint(a, "{s}/_kephal/health", .{base});
+    defer a.free(url);
+    const reply = try http.fetch(a, .{
+        .url = url,
+        .method = "POST",
+        .headers = &.{.{ .name = proxy_token_header, .value = &proxy.token }},
+        .body = body,
+        .timeout_ms = 5000,
+    });
+    defer reply.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), reply.status);
+    try std.testing.expectEqualStrings("{\"ok\":true}", reply.body);
+}
+
 test "provider proxy streams Responses events before upstream finishes" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

@@ -22,9 +22,7 @@ fn sleepMs(ms: u64) void {
     std.Io.sleep(io(), .fromMilliseconds(@intCast(ms)), .awake) catch {};
 }
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 pub const Message = struct {
     channel: []const u8,

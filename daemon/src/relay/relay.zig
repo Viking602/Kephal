@@ -264,82 +264,10 @@ pub fn aesGcmOpenAlloc(a: Allocator, key: [32]u8, nonce: [12]u8, sealed: []const
 
 // ── RFC 6455 WebSocket Frame Encoder / Decoder ───────────────────────────────
 
-pub const WsOpcode = enum(u4) {
-    cont = 0x0,
-    text = 0x1,
-    binary = 0x2,
-    close = 0x8,
-    ping = 0x9,
-    pong = 0xA,
-};
-
-pub fn encodeWsFrameAlloc(a: Allocator, opcode: WsOpcode, payload: []const u8, mask_key: ?[4]u8) ![]u8 {
-    const ext_len: usize = if (payload.len < 126) 0 else if (payload.len <= 65535) 2 else 8;
-    const mask_len: usize = if (mask_key != null) 4 else 0;
-    const out = try a.alloc(u8, 2 + ext_len + mask_len + payload.len);
-    out[0] = 0x80 | @as(u8, @backingInt(opcode));
-    const mbit: u8 = if (mask_key != null) 0x80 else 0;
-    var pos: usize = 2;
-    if (payload.len < 126) {
-        out[1] = mbit | @as(u8, @intCast(payload.len));
-    } else if (payload.len <= 65535) {
-        out[1] = mbit | 126;
-        std.mem.writeInt(u16, out[2..4], @intCast(payload.len), .big);
-        pos = 4;
-    } else {
-        out[1] = mbit | 127;
-        std.mem.writeInt(u64, out[2..10], @intCast(payload.len), .big);
-        pos = 10;
-    }
-    if (mask_key) |mk| {
-        @memcpy(out[pos..][0..4], &mk);
-        pos += 4;
-        for (payload, 0..) |b, i| out[pos + i] = b ^ mk[i & 3];
-    } else {
-        @memcpy(out[pos..][0..payload.len], payload);
-    }
-    return out;
-}
-
-pub const WsFrame = struct {
-    opcode: WsOpcode,
-    payload: []u8,
-    consumed: usize,
-
-    pub fn deinit(self: WsFrame, a: Allocator) void {
-        a.free(self.payload);
-    }
-};
-
-pub fn decodeWsFrameAlloc(a: Allocator, buf: []const u8) !WsFrame {
-    if (buf.len < 2) return error.TruncatedFrame;
-    const opcode = std.enums.fromInt(WsOpcode, @as(u4, @truncate(buf[0] & 0x0F))) orelse return error.InvalidOpcode;
-    const masked = (buf[1] & 0x80) != 0;
-    var len: u64 = buf[1] & 0x7F;
-    var pos: usize = 2;
-    if (len == 126) {
-        if (buf.len < 4) return error.TruncatedFrame;
-        len = std.mem.readInt(u16, buf[2..4], .big);
-        pos = 4;
-    } else if (len == 127) {
-        if (buf.len < 10) return error.TruncatedFrame;
-        len = std.mem.readInt(u64, buf[2..10], .big);
-        pos = 10;
-    }
-    var mask: [4]u8 = .{ 0, 0, 0, 0 };
-    if (masked) {
-        if (buf.len < pos + 4) return error.TruncatedFrame;
-        @memcpy(&mask, buf[pos..][0..4]);
-        pos += 4;
-    }
-    const plen: usize = @intCast(len);
-    if (buf.len < pos + plen) return error.TruncatedFrame;
-    const out = try a.alloc(u8, plen);
-    for (buf[pos..][0..plen], 0..) |b, i| {
-        out[i] = if (masked) (b ^ mask[i & 3]) else b;
-    }
-    return .{ .opcode = opcode, .payload = out, .consumed = pos + plen };
-}
+pub const WsFrame = shared.HttpClient.WebSocket.Frame;
+pub const WsOpcode = WsFrame.Opcode;
+pub const encodeWsFrameAlloc = WsFrame.encodeAlloc;
+pub const decodeWsFrameAlloc = WsFrame.decodeAlloc;
 
 /// Build `kephal-relay://pair?v=1&r=...&c=...&n=...` and render its standalone QR SVG.
 pub fn buildPairQrSvgAlloc(a: Allocator, relay_url: []const u8, code: []const u8, host_name: []const u8) ![]u8 {
@@ -741,10 +669,7 @@ pub fn effectiveHostNameAlloc(a: Allocator, configured: []const u8) ![]u8 {
     return a.dupe(u8, "Kephal Host");
 }
 
-fn jsonObjStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const jsonObjStr = @import("shared").fields.string;
 
 fn jsonObjBool(obj: std.json.ObjectMap, key: []const u8, fallback: bool) bool {
     const v = obj.get(key) orelse return fallback;

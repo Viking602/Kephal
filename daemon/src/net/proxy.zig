@@ -388,6 +388,23 @@ pub fn processEnvMapAlloc(a: Allocator) !EnvMap {
 
 /// A copy of the current configuration, or null before the daemon installed one
 /// (tools and tests): then the HTTP client keeps its default environment handling.
+/// Snapshot just the chosen URL under the settings lock. It stays valid
+/// across a settings reload. A direct route performs no allocation.
+pub fn requestUrlAlloc(a: Allocator, host: []const u8, is_https: bool, fallback: enum { environment, direct }) ![]const u8 {
+    if (isLoopbackHost(host)) return "";
+    {
+        lock();
+        defer unlock();
+        if (g_current) |*cur| return dupeOrEmpty(a, try cur.proxyForHost(host, is_https));
+    }
+    if (fallback == .direct) return "";
+    var env = try processEnvMapAlloc(a);
+    defer env.deinit();
+    var cfg = try resolveAlloc(a, .{}, &env);
+    defer cfg.deinit(a);
+    return dupeOrEmpty(a, try cfg.proxyForHost(host, is_https));
+}
+
 pub fn currentAlloc(a: Allocator) !?Resolved {
     lock();
     defer unlock();
@@ -482,6 +499,24 @@ fn testEnv(pairs: []const [2][]const u8) !EnvMap {
     errdefer env.deinit();
     for (pairs) |p| try env.put(p[0], p[1]);
     return env;
+}
+
+test "per-request proxy URL survives reload and direct requests allocate nothing" {
+    resetForTesting();
+    defer resetForTesting();
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    try t.expectEqualStrings("", try requestUrlAlloc(empty.allocator(), "example.org", true, .direct));
+    try installFromSettings(
+        \\{"proxy":{"mode":"manual","url":"127.0.0.1:7890","no_proxy":"corp.example"}}
+    );
+    try t.expectEqualStrings("", try requestUrlAlloc(empty.allocator(), "dev.corp.example", true, .environment));
+    const snapshot = try requestUrlAlloc(t.allocator, "example.org", true, .direct);
+    defer t.allocator.free(snapshot);
+    try installFromSettings(
+        \\{"proxy":{"mode":"direct"}}
+    );
+    try t.expectEqualStrings("http://127.0.0.1:7890", snapshot);
+    try t.expectEqualStrings("", try requestUrlAlloc(empty.allocator(), "example.org", true, .environment));
 }
 
 test "manual mode wins over the environment and keeps loopback direct" {

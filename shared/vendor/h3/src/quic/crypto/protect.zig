@@ -219,6 +219,7 @@ pub const Unprotected = struct {
 
 /// The keys of `backend.Std`, which is what every consumer that names no backend
 /// gets, and what this package's own tests and fixtures use.
+pub const CachedGcm = @import("dispatch.zig");
 pub const Keys = KeysOf(backend.Std);
 
 /// `Keys` over a chosen backend. Everything above the primitives — the nonce,
@@ -227,6 +228,13 @@ pub const Keys = KeysOf(backend.Std);
 pub fn KeysOf(comptime Backend: type) type {
     comptime backend.check(Backend);
     const schedule = secrets.Schedule(Backend);
+    const aes = std.crypto.core.aes;
+    const Gcm = CachedGcm.Context;
+    const cache_aes = Backend == backend.Std and CachedGcm.available;
+    const Cache = union {
+        small: struct { payload: Gcm(aes.Aes128), header: CachedGcm.Header(aes.Aes128) },
+        large: struct { payload: Gcm(aes.Aes256), header: CachedGcm.Header(aes.Aes256) },
+    };
     return struct {
         const Self = @This();
 
@@ -236,6 +244,22 @@ pub fn KeysOf(comptime Backend: type) type {
         iv: [crypto.iv_octets]u8,
         header_key_storage: [crypto.key_octets_max]u8,
         header_key_octets: u8,
+        cache: if (cache_aes) Cache else void = undefined,
+
+        fn prepareAes(self: *Self) void {
+            if (!cache_aes or !CachedGcm.hardware()) return;
+            switch (self.suite) {
+                .aes_128_gcm_sha256 => self.cache = .{ .small = .{
+                    .payload = .init(self.key_storage[0..16].*),
+                    .header = CachedGcm.header(aes.Aes128, self.header_key_storage[0..16].*),
+                } },
+                .aes_256_gcm_sha384 => self.cache = .{ .large = .{
+                    .payload = .init(self.key_storage[0..32].*),
+                    .header = CachedGcm.header(aes.Aes256, self.header_key_storage[0..32].*),
+                } },
+                .chacha20_poly1305_sha256 => {},
+            }
+        }
 
         //= https://www.rfc-editor.org/rfc/rfc9001#section-5.1
         //# The current encryption level secret and the label "quic key" are
@@ -258,6 +282,7 @@ pub fn KeysOf(comptime Backend: type) type {
             schedule.expandLabel(suite, &keys.iv, secret.bytes(), "quic iv");
             schedule.expandLabel(suite, keys.header_key_storage[0..keys.header_key_octets], secret.bytes(), "quic hp");
 
+            keys.prepareAes();
             assert(keys.key_octets >= 16);
             assert(keys.header_key_octets >= 16);
             return keys;
@@ -382,6 +407,12 @@ pub fn KeysOf(comptime Backend: type) type {
             var keys: Self = .fromSecret(suite, next_secret);
             keys.header_key_storage = self.header_key_storage;
             keys.header_key_octets = self.header_key_octets;
+            // RFC 9001 section 6.1 retains the header protection key.
+            if (cache_aes) switch (suite) {
+                .aes_128_gcm_sha256 => keys.cache.small.header = self.cache.small.header,
+                .aes_256_gcm_sha384 => keys.cache.large.header = self.cache.large.header,
+                .chacha20_poly1305_sha256 => {},
+            };
             assert(std.mem.eql(u8, keys.headerKey(), self.headerKey()));
             return keys;
         }
@@ -618,8 +649,8 @@ pub fn KeysOf(comptime Backend: type) type {
                     // not a mistake.
                     var block: [16]u8 = undefined;
                     switch (self.header_key_octets) {
-                        backend.aes128_key_octets => Backend.aes128EncryptBlock(&block, sample, self.header_key_storage[0..backend.aes128_key_octets]),
-                        backend.aes256_key_octets => Backend.aes256EncryptBlock(&block, sample, self.header_key_storage[0..backend.aes256_key_octets]),
+                        backend.aes128_key_octets => if (cache_aes and CachedGcm.hardware()) self.cache.small.header.encrypt(&block, sample) else Backend.aes128EncryptBlock(&block, sample, self.header_key_storage[0..backend.aes128_key_octets]),
+                        backend.aes256_key_octets => if (cache_aes and CachedGcm.hardware()) self.cache.large.header.encrypt(&block, sample) else Backend.aes256EncryptBlock(&block, sample, self.header_key_storage[0..backend.aes256_key_octets]),
                         // The two AES suites are the only ones reaching this arm,
                         // and `Suite.headerKeyOctets` answers 16 or 32 for both.
                         // Not guarded by an assertion alone: with `-Dassertions=false`
@@ -665,8 +696,14 @@ pub fn KeysOf(comptime Backend: type) type {
             assert(data.len <= backend.data_octets_max);
             assert(self.key_octets == self.suite.keyOctets());
             switch (self.suite) {
-                .aes_128_gcm_sha256 => Backend.aes128GcmSeal(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.aes128_key_octets]),
-                .aes_256_gcm_sha384 => Backend.aes256GcmSeal(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.aes256_key_octets]),
+                .aes_128_gcm_sha256 => if (cache_aes and CachedGcm.hardware())
+                    self.cache.small.payload.seal(data, tag, associated_data, packet_nonce)
+                else
+                    Backend.aes128GcmSeal(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.aes128_key_octets]),
+                .aes_256_gcm_sha384 => if (cache_aes and CachedGcm.hardware())
+                    self.cache.large.payload.seal(data, tag, associated_data, packet_nonce)
+                else
+                    Backend.aes256GcmSeal(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.aes256_key_octets]),
                 .chacha20_poly1305_sha256 => Backend.chacha20Poly1305Seal(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.chacha20_key_octets]),
             }
         }
@@ -685,8 +722,14 @@ pub fn KeysOf(comptime Backend: type) type {
             assert(data.len <= backend.data_octets_max);
             assert(self.key_octets == self.suite.keyOctets());
             switch (self.suite) {
-                .aes_128_gcm_sha256 => try Backend.aes128GcmOpen(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.aes128_key_octets]),
-                .aes_256_gcm_sha384 => try Backend.aes256GcmOpen(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.aes256_key_octets]),
+                .aes_128_gcm_sha256 => if (cache_aes and CachedGcm.hardware())
+                    try self.cache.small.payload.open(data, tag, associated_data, packet_nonce)
+                else
+                    try Backend.aes128GcmOpen(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.aes128_key_octets]),
+                .aes_256_gcm_sha384 => if (cache_aes and CachedGcm.hardware())
+                    try self.cache.large.payload.open(data, tag, associated_data, packet_nonce)
+                else
+                    try Backend.aes256GcmOpen(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.aes256_key_octets]),
                 .chacha20_poly1305_sha256 => try Backend.chacha20Poly1305Open(data, tag, associated_data, packet_nonce, self.key_storage[0..backend.chacha20_key_octets]),
             }
         }

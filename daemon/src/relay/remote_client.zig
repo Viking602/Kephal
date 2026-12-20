@@ -16,9 +16,7 @@ fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 pub const rpc_channel = "kephal.rpc";
 pub const rpc_timeout_ms: u64 = 35_000;

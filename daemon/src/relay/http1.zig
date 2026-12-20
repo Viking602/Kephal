@@ -79,13 +79,6 @@ pub const Conn = struct {
         return c;
     }
 
-    pub fn dial(a: Allocator, host: []const u8, port: u16) !*Conn {
-        const hn = std.Io.net.HostName.init(host) catch return error.InvalidUrl;
-        const stream = try hn.connect(io(), port, .{ .mode = .stream });
-        errdefer stream.close(io());
-        return fromStream(a, stream);
-    }
-
     pub fn r(self: *Conn) *std.Io.Reader {
         return &self.sr.interface;
     }
@@ -144,16 +137,7 @@ pub const BodyKind = union(enum) {
     none,
     length: u64,
     chunked,
-    until_eof,
 };
-
-/// Body framing of a response (RFC 9112 section 6.3).
-pub fn responseBodyKind(is_head: bool, status: u16, headers: *const Headers) BodyKind {
-    if (is_head or (status >= 100 and status < 200) or status == 204 or status == 304) return .none;
-    if (headers.get("transfer-encoding")) |te| if (std.ascii.findIgnoreCase(te, "chunked") != null) return .chunked;
-    if (headers.get("content-length")) |cl| return .{ .length = std.fmt.parseInt(u64, std.mem.trim(u8, cl, " "), 10) catch return .until_eof };
-    return .until_eof;
-}
 
 /// Body framing of a request: chunked, Content-Length, or none.
 pub fn requestBodyKind(headers: *const Headers) !BodyKind {
@@ -191,11 +175,6 @@ pub const BodyReader = struct {
                 if (n == 0) return error.UnexpectedEndOfBody;
                 self.remaining -= n;
                 if (self.remaining == 0) self.done = true;
-                return n;
-            },
-            .until_eof => {
-                const n = try readSome(rd, buf);
-                if (n == 0) self.done = true;
                 return n;
             },
             .chunked => {
@@ -254,45 +233,12 @@ pub fn writeLastChunk(wr: *std.Io.Writer) !void {
     try wr.flush();
 }
 
-/// Parsed "scheme://host[:port][/base]" of an http or https target.
-pub const Target = struct {
-    tls: bool,
-    host: []const u8,
-    port: u16,
-    /// Path prefix without a trailing slash ("" for none).
-    base: []const u8,
-    /// "host" or "host:port" for the Host header.
-    authority: []const u8,
-};
-
-/// Splits an http(s) URL into its parts. Slices point into url.
-pub fn parseTarget(url: []const u8) !Target {
-    var rest: []const u8 = undefined;
-    var tls = false;
-    if (std.ascii.startsWithIgnoreCase(url, "http://")) {
-        rest = url[7..];
-    } else if (std.ascii.startsWithIgnoreCase(url, "https://")) {
-        rest = url[8..];
-        tls = true;
-    } else return error.UnsupportedTargetScheme;
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-    const authority = rest[0..slash];
-    const base = std.mem.trimEnd(u8, rest[slash..], "/");
-    if (authority.len == 0) return error.InvalidUrl;
-    var host = authority;
-    var port: u16 = if (tls) 443 else 80;
-    if (authority[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return error.InvalidUrl;
-        host = authority[1..close];
-        if (close + 1 < authority.len) {
-            if (authority[close + 1] != ':') return error.InvalidUrl;
-            port = std.fmt.parseInt(u16, authority[close + 2 ..], 10) catch return error.InvalidUrl;
-        }
-    } else if (std.mem.lastIndexOfScalar(u8, authority, ':')) |c| {
-        host = authority[0..c];
-        port = std.fmt.parseInt(u16, authority[c + 1 ..], 10) catch return error.InvalidUrl;
-    }
-    return .{ .tls = tls, .host = host, .port = port, .base = base, .authority = authority };
+/// Append the peer's origin-form path to a validated, fixed upstream.
+pub fn targetUrl(a: Allocator, target: []const u8, path: []const u8) ![]u8 {
+    const Client = @import("shared").HttpClient;
+    const uri = try Client.parseUrl(target);
+    if (uri.query != null or !std.mem.startsWith(u8, path, "/")) return error.InvalidUrl;
+    return std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, target, "/"), path });
 }
 
 /// "Reason phrase" of a status code (Go http.StatusText for the common codes).
@@ -340,7 +286,7 @@ test "http1: head, chunked and length bodies, target URL" {
     const joined = (try head.headers.joinedAlloc(a, "X-A")).?;
     defer a.free(joined);
     try std.testing.expectEqualStrings("1, 2", joined);
-    var body = BodyReader.init(responseBodyKind(false, 200, &head.headers));
+    var body = BodyReader.init(try requestBodyKind(&head.headers));
     var buf: [3]u8 = undefined;
     var got: std.ArrayList(u8) = .empty;
     defer got.deinit(a);
@@ -357,17 +303,12 @@ test "http1: head, chunked and length bodies, target URL" {
     var b2: [16]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 5), try lb.next(&rd2, &b2));
     try std.testing.expectEqual(@as(usize, 0), try lb.next(&rd2, &b2));
-    try std.testing.expect(responseBodyKind(true, 200, &head.headers) == .none);
-
-    const t = try parseTarget("http://127.0.0.1:8080/base/");
-    try std.testing.expectEqualStrings("127.0.0.1", t.host);
-    try std.testing.expectEqual(@as(u16, 8080), t.port);
-    try std.testing.expectEqualStrings("/base", t.base);
-    const t2 = try parseTarget("https://[::1]");
-    try std.testing.expect(t2.tls);
-    try std.testing.expectEqual(@as(u16, 443), t2.port);
-    try std.testing.expectEqualStrings("::1", t2.host);
-    try std.testing.expectError(error.UnsupportedTargetScheme, parseTarget("ftp://x"));
-    try std.testing.expect(isHopByHop("Transfer-Encoding"));
-    try std.testing.expectEqualStrings("Bad Gateway", statusText(502));
+    const first = try targetUrl(a, "http://127.0.0.1:8080/base/", "/path?q=2");
+    defer a.free(first);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/base/path?q=2", first);
+    const second = try targetUrl(a, "https://[::1]", "/");
+    defer a.free(second);
+    try std.testing.expectEqualStrings("https://[::1]/", second);
+    try std.testing.expectError(error.InvalidUrl, targetUrl(a, "ftp://x", "/"));
+    try std.testing.expectError(error.InvalidUrl, targetUrl(a, "http://localhost", "other:8080/"));
 }

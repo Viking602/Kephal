@@ -167,7 +167,8 @@ post_remove() {
 }
 INSTALLHOOK
 
-# depends: kephal links libcurl. kephal-gui links freetype2 and harfbuzz and
+# The external desktop driver installer invokes curl. Kephal's own requests
+# run through shared.HttpClient. kephal-gui links freetype2 and harfbuzz and
 # loads libvulkan, libwayland-client, and libxkbcommon at run time. The other
 # entries are the CEF 158 runtime libraries.
 cat > "$WORK_DIR/PKGBUILD" <<PKGBUILD

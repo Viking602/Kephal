@@ -3,6 +3,7 @@ const std = @import("std");
 const ui = @import("ui");
 const decode = @import("rich").image_decode;
 const Io = std.Io;
+const http = @import("app").http;
 const allocator = std.heap.smp_allocator;
 
 pub fn normalized(login: []const u8) []const u8 {
@@ -13,44 +14,25 @@ pub fn validLogin(login: []const u8) bool {
     for (login) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return false;
     return true;
 }
-fn download(io: Io, login: []const u8) anyerror!decode.DecodedImage {
-    const limit = 512 << 10;
+fn githubHost(_: Io, host: Io.net.HostName) !?Io.net.IpAddress {
+    if (!std.ascii.eqlIgnoreCase(host.bytes, "github.com") and
+        !std.ascii.endsWithIgnoreCase(host.bytes, ".githubusercontent.com")) return error.InvalidAvatarHost;
+    return null;
+}
+
+fn download(client: *http.Client, login: []const u8) anyerror!decode.DecodedImage {
     var address: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&address, "https://avatars.githubusercontent.com/{s}?s=96", .{login});
-    var uri = try std.Uri.parse(path);
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
-    client.now = Io.Clock.real.now(io);
-    try client.ca_bundle.rescan(allocator, io, client.now.?);
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    for (0..4) |_| {
-        var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-        const host = (try Io.net.HostName.fromUri(uri, &host_buf)).bytes;
-        if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or (uri.port orelse 443) != 443 or uri.user != null or uri.password != null or !(std.ascii.eqlIgnoreCase(host, "github.com") or std.ascii.endsWithIgnoreCase(host, ".githubusercontent.com"))) return error.InvalidAvatarHost;
-        var request = try client.request(.GET, uri, .{ .redirect_behavior = .unhandled, .headers = .{ .accept_encoding = .{ .override = "identity" } } });
-        defer request.deinit();
-        try request.sendBodiless();
-        var response = try request.receiveHead(&.{});
-        const status = @backingInt(response.head.status);
-        if (status >= 300 and status < 400) {
-            const location = response.head.location orelse return error.InvalidAvatar;
-            if (location.len > 8192) return error.InvalidAvatar;
-            var storage = try arena.allocator().alloc(u8, location.len + 16384);
-            @memcpy(storage[0..location.len], location);
-            uri = try uri.resolveInPlace(location.len, &storage);
-            continue;
-        }
-        if (status != 200 or (response.head.content_length orelse 0) > limit) return error.InvalidAvatar;
-        var transfer: [4096]u8 = undefined;
-        const bytes = try response.reader(&transfer).allocRemaining(allocator, .limited(limit));
-        defer allocator.free(bytes);
-        var image = try decode.decode(allocator, bytes);
-        errdefer image.deinit(allocator);
-        try decode.downscaleToFit(allocator, &image, 96, 96);
-        return image;
-    }
-    return error.TooManyRedirects;
+    const res = try http.download(client, allocator, .{
+        .url = try std.fmt.bufPrint(&address, "https://avatars.githubusercontent.com/{s}?s=96", .{login}),
+        .max_bytes = 512 << 10,
+        .max_redirects = 3,
+        .resolve = githubHost,
+    });
+    defer res.deinit(allocator);
+    var image = try decode.decode(allocator, res.bytes);
+    errdefer image.deinit(allocator);
+    try decode.downscaleToFit(allocator, &image, 96, 96);
+    return image;
 }
 
 pub const Photo = struct { texture: u64, width: u32, height: u32 };
@@ -68,7 +50,8 @@ const Entry = struct {
         e.* = .{};
     }
 };
-fn fetch(io: Io, e: *Entry) void {
+fn fetch(client: *http.Client, e: *Entry) void {
+    const io = client.io;
     defer e.done.store(true, .release);
     const Result = union(enum) { photo: anyerror!decode.DecodedImage, deadline: Io.Cancelable!void };
     var storage: [2]Result = undefined;
@@ -80,13 +63,14 @@ fn fetch(io: Io, e: *Entry) void {
         } else |_| {};
     };
     select.concurrent(.deadline, Io.sleep, .{ io, .fromSeconds(8), .awake }) catch return;
-    select.concurrent(.photo, download, .{ io, e.name[0..e.len] }) catch return;
+    select.concurrent(.photo, download, .{ client, e.name[0..e.len] }) catch return;
     const result = select.await() catch return;
     if (result == .photo) e.bitmap = result.photo catch null;
 }
 
 pub const Cache = struct {
     threads: Io.Threaded,
+    client: http.Client = undefined,
     group: Io.Group = .init,
     entries: [128]Entry = @splat(.{}),
     upload_version: u64 = 0,
@@ -94,11 +78,13 @@ pub const Cache = struct {
     pub fn create(a: std.mem.Allocator, r: *ui.gpu.Renderer) !*Cache {
         const self = try a.create(Cache);
         self.* = .{ .threads = Io.Threaded.init(allocator, .{ .concurrent_limit = .limited(16) }), .renderer = r };
+        self.client = .init(allocator, self.threads.io(), .{ .max_idle = 4, .max_in_flight = 4 });
         return self;
     }
     pub fn destroy(self: *Cache, a: std.mem.Allocator) void {
         self.group.cancel(self.threads.io());
         for (&self.entries) |*e| e.release(self.renderer);
+        self.client.deinit();
         self.threads.deinit();
         a.destroy(self);
     }
@@ -146,7 +132,7 @@ pub const Cache = struct {
         @memcpy(e.name[0..login.len], login);
         e.used = c.serial;
         const io = self.threads.io();
-        self.group.concurrent(io, fetch, .{ io, e }) catch return null;
+        self.group.concurrent(io, fetch, .{ &self.client, e }) catch return null;
         e.loading = true;
         pollVisible(c);
         return null;

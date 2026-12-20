@@ -6,6 +6,7 @@ const Renderer = b.ui.scene.gpu.Renderer;
 const decode = b.rich.image_decode;
 const rect = b.rect;
 const remote = @import("remote_image.zig");
+const HttpClient = @import("app").http.Client;
 
 pub const ImageSize = enum { thumbnail, full, inline_view };
 pub const Texture = struct {
@@ -197,6 +198,7 @@ fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, si
 const AsyncDecoder = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    http: HttpClient,
     window: ?*b.ui.platform.Window,
     mutex: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
@@ -209,7 +211,7 @@ const AsyncDecoder = struct {
     fn start(a: std.mem.Allocator, io: std.Io, window: ?*b.ui.platform.Window) !*AsyncDecoder {
         const self = try a.create(AsyncDecoder);
         errdefer a.destroy(self);
-        self.* = .{ .allocator = a, .io = io, .window = window, .thread = undefined };
+        self.* = .{ .allocator = a, .io = io, .http = .init(a, io, .{ .max_idle = 8 }), .window = window, .thread = undefined };
         self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
         return self;
     }
@@ -220,6 +222,7 @@ const AsyncDecoder = struct {
         self.cv.broadcast(self.io);
         self.mutex.unlock(self.io);
         self.thread.join();
+        self.http.deinit();
         for (self.pending.items) |job| self.allocator.free(job.path);
         self.pending.deinit(self.allocator);
         for (self.ready.items) |*res| res.deinit(self.allocator);
@@ -262,9 +265,9 @@ const AsyncDecoder = struct {
             blk: {
                 const is_favicon = std.mem.startsWith(u8, job.path, "favicon://");
                 const bytes = (if (is_favicon)
-                    remote.fetchFavicon(a, self.io, job.path["favicon://".len..])
+                    remote.fetchFavicon(a, &self.http, job.path["favicon://".len..])
                 else if (std.ascii.startsWithIgnoreCase(job.path, "https://"))
-                    remote.fetch(a, self.io, job.path)
+                    remote.fetch(a, &self.http, job.path)
                 else
                     readLocalImage(a, self.io, job.path, job.project_root_len)) catch break :blk;
                 defer a.free(bytes);
@@ -1366,7 +1369,8 @@ test "an asynchronous image completion requests just one redraw" {
     const t = std.testing;
     var cache = ImageCache.init(t.allocator, t.io);
     try t.expect(!cache.takeRedraw());
-    var decoder = AsyncDecoder{ .allocator = t.allocator, .io = t.io, .window = null, .thread = undefined, .redraw = true };
+    var decoder = AsyncDecoder{ .allocator = t.allocator, .io = t.io, .http = .init(t.allocator, t.io, .{}), .window = null, .thread = undefined, .redraw = true };
+    defer decoder.http.deinit();
     cache.decoder = &decoder;
     try t.expect(cache.takeRedraw());
     try t.expect(!cache.takeRedraw());
