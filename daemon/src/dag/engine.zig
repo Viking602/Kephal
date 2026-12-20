@@ -1443,12 +1443,26 @@ fn runJevJudge(j: *Job, req: AgentJob) Outcome {
         return .{ .ok = .{ .port = chosen, .summary = summary } };
     }
 
-    const p_ok: f64 = if (resp.answers.get("proceed")) |a| (a.noul orelse a.confidence) else 1.0;
+    const p_ok = resp.probability("proceed") orelse return .{ .failed = "Jev response missing a valid proceed probability" };
+    if (!jevMayProceed(p_ok, req.jev_min_confidence)) {
+        return .{ .failed = std.fmt.allocPrint(ja, "Jev did not authorize proceeding ({d:.1}%)", .{p_ok * 100.0}) catch "Jev did not authorize proceeding" };
+    }
     const port = if (req.outputs.len > 0) req.outputs[0] else "";
     const summary = std.fmt.allocPrint(ja, "Jev ({s}) noul={d:.1}% ({d}ms)", .{
         resp_model, p_ok * 100.0, resp.latency_ms,
     }) catch "Jev evaluated";
     return .{ .ok = .{ .port = port, .summary = summary } };
+}
+
+fn jevMayProceed(probability: f64, min_confidence: f64) bool {
+    return probability > 0.5 and probability >= min_confidence;
+}
+
+test "single-output Jev judge requires affirmative probability and configured confidence" {
+    try std.testing.expect(!jevMayProceed(0.1, 0));
+    try std.testing.expect(!jevMayProceed(0.5, 0));
+    try std.testing.expect(!jevMayProceed(0.7, 0.8));
+    try std.testing.expect(jevMayProceed(0.8, 0.8));
 }
 
 fn watchdog(j: *Job, deadline_ms: i64) void {

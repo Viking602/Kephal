@@ -409,7 +409,7 @@ fn tryEvaluateWithJevLocked(j: *Job, ar: Allocator, ap: Pending) !?Verdict {
     try j.checkLocked();
 
     const resp = resp_or_err catch return null;
-    const danger_prob: f64 = if (resp.answers.get("is_dangerous")) |da| (da.noul orelse 0.0) else 0.0;
+    const danger_prob = resp.probability("is_dangerous") orelse return null;
     if (danger_prob >= 0.50) {
         return .{
             .decision = "decline",
@@ -494,7 +494,7 @@ pub fn evaluateBotEditLocked(j: *Job, ar: Allocator, edit: wire.BotApproval) !?V
     try j.checkLocked();
 
     const resp = resp_or_err catch return null;
-    const danger_prob: f64 = if (resp.answers.get("is_dangerous")) |da| (da.noul orelse 0.0) else 0.0;
+    const danger_prob = resp.probability("is_dangerous") orelse return null;
     if (danger_prob >= 0.60) {
         return .{
             .decision = "decline",
