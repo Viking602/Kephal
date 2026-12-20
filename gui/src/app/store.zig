@@ -188,6 +188,9 @@ pub const AppStore = struct {
     domain_approvals: ?Parsed(?[]const p.Approval) = null,
     domain_tasks: ?Parsed(?[]const p.Task) = null,
     snapshot_is_v2: bool = false,
+    /// True while the displayed snapshot came solely from the local cold-start
+    /// `ui-bootstrap-cache.bin` before the first live daemon snapshot reconciles it.
+    bootstrap_hydrated: bool = false,
     known_revs: [6]u64 = @splat(0),
     active_runs_buf: std.ArrayList(p.Run) = .empty,
     sent_run_arena: std.heap.ArenaAllocator = undefined,
@@ -472,6 +475,7 @@ pub const AppStore = struct {
         self.pending_history = null;
         self.oldest_seq = if (self.timeline.len == 0) 0 else self.timeline[0].Seq;
         self.timeline_cutoff = 0;
+        self.bootstrap_hydrated = false;
         if (self.snapshot) |*snap| {
             snap.value.Timeline = if (restored) self.timeline else null;
             snap.value.TimelineDelta = false;
@@ -700,6 +704,7 @@ pub const AppStore = struct {
                 break :count n;
             };
             if (!dirty.chat and !dirty.workspace and run_count == self.active_runs.len) {
+                self.bootstrap_hydrated = false;
                 self.timeline_cutoff = y.CutoffSeq;
                 self.snapshot.?.value.CutoffSeq = y.CutoffSeq;
                 next.deinit();
@@ -729,6 +734,7 @@ pub const AppStore = struct {
         self.snapshot = next;
         _ = self.sent_run_arena.reset(.{ .retain_with_limit = 16 * 1024 });
         try self.rebuildActiveRuns(self.snapshot.?.value.Runs orelse &.{});
+        self.bootstrap_hydrated = false;
         self.timeline_pending = false;
         self.timeline_cutoff = self.snapshot.?.value.CutoffSeq;
         if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
@@ -791,6 +797,7 @@ pub const AppStore = struct {
                 if (delta.approvals_rev) |r| self.known_revs[3] = r;
                 if (delta.tasks_rev) |r| self.known_revs[4] = r;
                 self.known_revs[5] = delta.browser_rev;
+                self.bootstrap_hydrated = false;
                 self.timeline_cutoff = delta.cutoff_seq;
                 self.snapshot.?.value.CutoffSeq = delta.cutoff_seq;
                 self.snapshot.?.value.BrowserRevision = delta.browser_rev;
@@ -899,6 +906,7 @@ pub const AppStore = struct {
             }
             self.active_runs = self.active_runs_buf.items;
         }
+        self.bootstrap_hydrated = false;
         self.timeline_pending = false;
         self.timeline_cutoff = delta.cutoff_seq;
         if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;

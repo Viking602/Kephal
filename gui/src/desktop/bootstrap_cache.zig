@@ -17,6 +17,7 @@ pub const Cache = struct {
     probe_json: ?[]u8 = null,
     dirty: bool = false,
     flushed_live: bool = false,
+    last_save_at: f64 = -1000,
 
     pub fn deinit(self: *Cache, a: std.mem.Allocator) void {
         if (self.thread_id) |b| a.free(b);
@@ -24,6 +25,15 @@ pub const Cache = struct {
         if (self.settings_json) |b| a.free(b);
         if (self.probe_json) |b| a.free(b);
         self.* = .{};
+    }
+
+    pub fn clearSnapshot(self: *Cache, a: std.mem.Allocator) void {
+        const had = self.thread_id != null or self.snapshot_json != null;
+        if (self.thread_id) |b| a.free(b);
+        if (self.snapshot_json) |b| a.free(b);
+        self.thread_id = null;
+        self.snapshot_json = null;
+        if (had) self.dirty = true;
     }
 
     pub fn updateSnapshot(self: *Cache, a: std.mem.Allocator, thread_id: []const u8, bytes: []const u8) void {

@@ -643,6 +643,7 @@ pub const State = struct {
     } = null,
     header_start: f64 = -10,
     known_seeded: bool = false,
+    bootstrap_seen: bool = false,
     known_entries: Set = .empty,
     arrival_times: std.AutoHashMapUnmanaged(u64, f64) = .empty,
     tool_arrivals: std.array_hash_map.Auto(u64, ToolArrival) = .empty,
@@ -2123,12 +2124,28 @@ fn segments(f: *b.Frame) !usize {
     if (prepended > 0) try s.prependRows(prepended);
     s.first_seq = if (entries.len > 0) entries[0].Seq else null;
     // Selection clears the timeline before the asynchronous snapshot arrives.
-    // Spend the reveal on the first populated frame, even on a cold restore.
+    // Spend the reveal once on the first populated frame, and keep `known_seeded`
+    // false while displaying a local cold-start bootstrap cache so the first live
+    // daemon snapshot reconciles newer completed messages without replaying them.
     if (!s.known_seeded) {
-        if (s.reveal_on_load and entries.len != 0 and motionAllowed(f))
-            s.reveal_start = f.c.now;
+        if (s.reveal_on_load and entries.len != 0) {
+            if (motionAllowed(f)) s.reveal_start = f.c.now;
+            s.reveal_on_load = false;
+        }
         for (s.segments.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
-        s.known_seeded = !f.store.timeline_pending and (entries.len != 0 or f.snap.Timeline != null or f.store.timeline_cutoff != 0);
+        if (f.store.bootstrap_hydrated) {
+            s.bootstrap_seen = true;
+        } else if (!f.store.timeline_pending and (entries.len != 0 or f.snap.Timeline != null or f.store.timeline_cutoff != 0)) {
+            s.known_seeded = true;
+            if (s.bootstrap_seen) {
+                s.bootstrap_seen = false;
+                s.clearStreams(f.s.allocator);
+                s.arrival_times.clearRetainingCapacity();
+                s.reply_intro = null;
+                s.reply_wrap = null;
+                s.reply_finish = null;
+            }
+        }
     } else {
         const older = if (oldest) |prev| entries.len != 0 and entries[0].Seq < prev else false;
         if (older) s.history_arrivals.clearRetainingCapacity();
@@ -4236,10 +4253,11 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     }
     const is_superseded = !g.live and s.segments.items.len > 0 and g.key != s.segments.items[s.segments.items.len - 1].key;
     const arrived = if (s.arrival_times.get(g.key)) |at| f.c.now - at < 1.5 else false;
-    // An entry already present when a thread first mounts (seeded without an arrival timestamp)
-    // must show its already-received text immediately instead of replaying from character 0,
-    // while keeping `live_seen = g.live` so subsequent streaming deltas still pace smoothly.
-    const seed_existing = !slot.found_existing and s.known_entries.contains(g.key) and !arrived and src.len > 0;
+    // An entry already present when a thread first mounts (or hydrated from the cold-start
+    // bootstrap cache before live reconciliation) must show its received text immediately
+    // instead of replaying from character 0, while keeping `live_seen = g.live` so
+    // subsequent streaming deltas still pace smoothly.
+    const seed_existing = f.store.bootstrap_hydrated or (!slot.found_existing and s.known_entries.contains(g.key) and !arrived and src.len > 0);
     const ctx: stream.Context = if (g.kind == .reasoning) .reasoning else .prose;
     // Keep glyph births and fade samples on the same clock during a scroll.
     const now = @max(p.last_at orelse 0, b.live_shimmer.indicatorTime(f, f.c.now));
@@ -6451,6 +6469,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.reply_finish = null;
         s.clearStreams(f.s.allocator);
         s.known_seeded = false;
+        s.bootstrap_seen = false;
         s.known_entries.clearRetainingCapacity();
         s.arrival_times.clearRetainingCapacity();
         s.tool_arrivals.clearRetainingCapacity();
@@ -6598,6 +6617,21 @@ pub fn prepare(f: *b.Frame) !?Anchor {
             if (next) |index| history_anchor = .{ .index = index, .offset = offset, .pending_scroll = s.list.target_y - s.list.scroll_y };
         }
         s.revision = f.store.dirty_chat;
+    }
+    // If the first live daemon snapshot matched the cold-start bootstrap cache byte-for-byte,
+    // `dirty_chat` did not change; still finalize `known_seeded` so future live turns animate.
+    if (!s.known_seeded and !f.store.bootstrap_hydrated and !f.store.timeline_pending and
+        (f.store.timeline.len != 0 or (f.store.snapshot != null and f.store.snapshot.?.value.Timeline != null) or f.store.timeline_cutoff != 0))
+    {
+        s.known_seeded = true;
+        if (s.bootstrap_seen) {
+            s.bootstrap_seen = false;
+            s.clearStreams(f.s.allocator);
+            s.arrival_times.clearRetainingCapacity();
+            s.reply_intro = null;
+            s.reply_wrap = null;
+            s.reply_finish = null;
+        }
     }
     if (s.queued_revision != f.store.dirty_any) {
         if (s.queue_drag.pending_dirty) |pd| {
@@ -7947,4 +7981,102 @@ test "hovering turn header shows right-aligned start time and hovering user bubb
     try t.expectEqual(uh_idle, uh_hover);
     // 3 icon buttons (3 items) + sent timestamp glyphs (>8 items) > 3.
     try t.expect(u_hover_count >= u_idle_count + 9);
+}
+
+test "cold start reconciling stale bootstrap cache with first live snapshot does not replay latest completed message" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "cold-reconcile");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+
+    // 1. Frame 1: hydrate from a stale ui-bootstrap-cache.bin (only older turn e1..e2).
+    const cached_snap = try b.p.parse(b.p.Snapshot, a,
+        \\{"CutoffSeq":2,"Projects":[{"ID":"p1","Name":"Proj"}],"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],
+        \\"Runs":[{"ID":"r1","ThreadID":"t1","State":"completed","Runtime":"agy"}],
+        \\"Timeline":[
+        \\  {"ID":"e1","Seq":1,"RunID":"r1","Kind":"input","Text":"older question"},
+        \\  {"ID":"e2","Seq":2,"RunID":"r1","Kind":"assistant","Status":"completed","Text":"older answer"}
+        \\]}
+    );
+    try store.select("p1", "t1");
+    try store.applySnapshot(cached_snap, "t1");
+    store.timeline_cutoff = 0;
+    store.bootstrap_hydrated = true;
+
+    try c.beginFrame(900, 600, 1, 1.0);
+    var f1 = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = store.snapshot.?.value,
+        .thread = store.snapshot.?.value.Threads.?[0],
+    };
+    _ = try prepare(&f1);
+    // Cold start paints the cached conversation offline; reveal_on_load is consumed on
+    // the first populated frame so the subsequent live snapshot does not re-fade the view.
+    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+    try t.expect(!state.timeline.reveal_on_load);
+    try t.expect(!state.timeline.known_seeded);
+    try t.expect(state.timeline.bootstrap_seen);
+    try t.expectEqual(@as(usize, 0), state.timeline.arrival_times.count());
+
+    // 2. Frame 2: daemon connects and first live snapshot arrives with a newer completed turn (e3..e4).
+    store.connected = true;
+    const live_snap = try b.p.parse(b.p.Snapshot, a,
+        \\{"CutoffSeq":10,"Projects":[{"ID":"p1","Name":"Proj"}],"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],
+        \\"Runs":[{"ID":"r2","ThreadID":"t1","State":"completed","Runtime":"agy"},{"ID":"r1","ThreadID":"t1","State":"completed","Runtime":"agy"}],
+        \\"Timeline":[
+        \\  {"ID":"e1","Seq":1,"RunID":"r1","Kind":"input","Text":"older question"},
+        \\  {"ID":"e2","Seq":2,"RunID":"r1","Kind":"assistant","Status":"completed","Text":"older answer"},
+        \\  {"ID":"e3","Seq":3,"RunID":"r2","Kind":"input","Text":"build latest"},
+        \\  {"ID":"e4","Seq":4,"RunID":"r2","Kind":"assistant","Status":"completed","Text":"Completed full build summary with table and checksum."}
+        \\]}
+    );
+    try store.applySnapshot(live_snap, "t1");
+    try t.expect(!store.bootstrap_hydrated);
+
+    try c.beginFrame(900, 600, 1, 1.15);
+    c.instant_transition = false;
+    var f2 = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = store.snapshot.?.value,
+        .thread = store.snapshot.?.value.Threads.?[0],
+    };
+    _ = try prepare(&f2);
+    try t.expect(state.timeline.known_seeded);
+    try t.expect(!state.timeline.bootstrap_seen);
+    // Latest completed message must NOT be treated as a live arrival or trigger a second reveal.
+    try t.expectEqual(@as(usize, 0), state.timeline.arrival_times.count());
+    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+    const tail_seg = state.timeline.segments.getLast();
+    const tail_entry = store.timeline[tail_seg.start];
+    const pacer = try paced(&f2, tail_seg, tail_entry.Text);
+    try t.expectEqual(tail_entry.Text.len, pacer.shown);
+    try t.expect(!pacer.active(1.15));
+
+    // 3. Frame 3: a genuinely new message arriving after live seeding still animates normally.
+    const next_snap = try b.p.parse(b.p.Snapshot, a,
+        \\{"CutoffSeq":12,"Projects":[{"ID":"p1","Name":"Proj"}],"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],
+        \\"TimelineDelta":true,"Timeline":[
+        \\  {"ID":"e5","Seq":5,"RunID":"r3","Kind":"input","Text":"brand new message"}
+        \\]}
+    );
+    try store.applySnapshot(next_snap, "t1");
+    try c.beginFrame(900, 600, 1, 2.0);
+    c.instant_transition = false;
+    var f3 = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = store.snapshot.?.value,
+        .thread = store.snapshot.?.value.Threads.?[0],
+    };
+    _ = try prepare(&f3);
+    try t.expect(state.timeline.arrival_times.contains(state.timeline.segments.getLast().key));
 }

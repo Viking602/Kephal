@@ -2541,18 +2541,11 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (same(method, "snapshot")) {
-        if (d.config.persist) if (d.store.snapshot) |snap| {
-            if (!snap.value.TimelineDelta) {
-                if (result.codec == .json) {
-                    d.bootstrap.updateSnapshot(d.a, d.store.active_thread, bytes);
-                } else {
-                    // Defer v2 snapshot JSON serialization until `bootstrap.save()`
-                    // (once after startup and once on exit) instead of stringifying
-                    // >1 MB synchronously on the UI thread on every thread switch.
-                    d.bootstrap.dirty = true;
-                }
-            }
-        };
+        if (d.config.persist and d.store.snapshot != null and !d.store.timeline_pending and !d.store.bootstrap_hydrated) {
+            // Defer compact tail serialization to `syncBootstrapSnapshot()` on startup flush,
+            // idle settle, and exit so completed turns stay fresh without stalling frames.
+            d.bootstrap.dirty = true;
+        }
         if (d.pending_history_target_seq > 0) {
             if (d.store.has_older and d.store.oldest_seq > d.pending_history_target_seq) {
                 try d.loadOlderHistoryToSeq(d.pending_history_target_seq);

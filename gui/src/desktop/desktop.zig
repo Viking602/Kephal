@@ -247,9 +247,11 @@ pub const Desktop = struct {
         if (loaded.snapshot_json.len > 0 and std.mem.eql(u8, loaded.thread_id, d.store.active_thread)) {
             if (app.protocol.parse(app.protocol.Snapshot, d.a, loaded.snapshot_json)) |parsed| {
                 d.store.applySnapshot(parsed, d.store.active_thread) catch {};
-                // Keep timeline_cutoff at 0 so the first live daemon snapshot fetches
-                // full authoritative state and reconciles seamlessly.
+                // Keep timeline_cutoff at 0 and mark bootstrap_hydrated so the first live
+                // daemon snapshot fetches authoritative state and reconciles without replaying
+                // arrival/streaming animations for messages added since the cache was saved.
                 d.store.timeline_cutoff = 0;
+                d.store.bootstrap_hydrated = true;
                 d.store.refresh_snapshot = true;
                 d.bootstrap.updateSnapshot(d.a, loaded.thread_id, loaded.snapshot_json);
             } else |_| {}
@@ -270,15 +272,42 @@ pub const Desktop = struct {
         }
         d.bootstrap.dirty = false;
     }
-    fn syncBootstrapSnapshot(d: *Desktop) void {
-        if (!d.store.snapshot_is_v2 or !d.bootstrap.dirty or d.store.timeline_pending) return;
-        const snap = d.store.snapshot orelse return;
-        var out = snap.value;
+    /// Serialize a compact cold-start bootstrap snapshot guaranteed to fit within
+    /// `bootstrap_cache.max_snapshot_bytes`. Trims the cached timeline to the most
+    /// recent tail entries (with `HasOlder = true`) so large historical tool outputs
+    /// never freeze `ui-bootstrap-cache.bin` on an outdated snapshot.
+    fn serializeBootstrapSnapshotAlloc(a: std.mem.Allocator, snap: app.protocol.Snapshot) !?[]u8 {
+        var out = snap;
         out.TimelineDelta = false;
-        if (std.json.Stringify.valueAlloc(d.a, out, .{ .emit_null_optional_fields = false })) |json_bytes| {
+        const full_tl = out.Timeline orelse &.{};
+        var keep: usize = @min(full_tl.len, 48);
+        while (true) {
+            if (keep < full_tl.len) {
+                out.Timeline = full_tl[full_tl.len - keep ..];
+                out.HasOlder = true;
+            } else {
+                out.Timeline = snap.Timeline;
+                out.HasOlder = snap.HasOlder;
+            }
+            const json_bytes = try std.json.Stringify.valueAlloc(a, out, .{ .emit_null_optional_fields = false });
+            if (json_bytes.len <= bootstrap_cache.max_snapshot_bytes) return json_bytes;
+            a.free(json_bytes);
+            if (keep == 0) return null;
+            keep = if (keep > 1) keep / 2 else 0;
+        }
+    }
+
+    fn syncBootstrapSnapshot(d: *Desktop) void {
+        if (!d.bootstrap.dirty or d.store.timeline_pending or d.store.bootstrap_hydrated) return;
+        const snap = d.store.snapshot orelse return;
+        if (serializeBootstrapSnapshotAlloc(d.a, snap.value) catch null) |json_bytes| {
             defer d.a.free(json_bytes);
             d.bootstrap.updateSnapshot(d.a, d.store.active_thread, json_bytes);
-        } else |_| {}
+        } else {
+            // Never retain an outdated snapshot from an earlier session when the
+            // current live snapshot cannot fit within the bootstrap cache budget.
+            d.bootstrap.clearSnapshot(d.a);
+        }
     }
     pub fn flushBootstrapCache(d: *Desktop) void {
         if (!d.config.persist or d.config.dir.len == 0) return;
@@ -736,10 +765,15 @@ pub const Desktop = struct {
         }
         data.syncSubagentTimeline(d) catch |err| d.notice(@errorName(err));
         d.drainNotifications();
-        if (d.config.persist and d.bootstrap.dirty and !d.bootstrap.flushed_live and d.store.connected and !d.catalog.first_snapshot and d.store.settings != null and d.catalog.runtimes.len > 0) {
-            d.syncBootstrapSnapshot();
-            d.bootstrap.save(d.a, d.io, d.config.dir);
-            d.bootstrap.flushed_live = true;
+        if (d.config.persist and d.bootstrap.dirty and d.store.connected and !d.catalog.first_snapshot and !d.store.timeline_pending and !d.store.bootstrap_hydrated and d.store.settings != null and d.catalog.runtimes.len > 0) {
+            const first_flush = !d.bootstrap.flushed_live;
+            const idle_flush = d.store.active_runs.len == 0 and (d.c.now - d.bootstrap.last_save_at >= 15.0);
+            if (first_flush or idle_flush) {
+                d.syncBootstrapSnapshot();
+                d.bootstrap.save(d.a, d.io, d.config.dir);
+                d.bootstrap.flushed_live = true;
+                d.bootstrap.last_save_at = d.c.now;
+            }
         }
         try data.drainTerminal(d);
         try data.drainFileWatcher(d);
@@ -2384,6 +2418,46 @@ test "cold start with file explorer open loads, recovers from startup races, and
         try t.expect(d.pane.files.tree_visible.items.len >= 3);
         if (renderer) |r| try assertWorkspacePixels(r, &d, &now);
     }
+}
+
+test "serializeBootstrapSnapshotAlloc trims oversized timelines to compact recent tail under max_snapshot_bytes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const big = try a.alloc(u8, 256 * 1024);
+    defer a.free(big);
+    @memset(big, 'x');
+
+    var entries: [60]app.protocol.Entry = undefined;
+    var ids: [60][12]u8 = undefined;
+    for (&entries, 0..) |*e, i| {
+        const id_slice = std.fmt.bufPrint(&ids[i], "e-{d}", .{i + 1}) catch unreachable;
+        e.* = .{
+            .ID = id_slice,
+            .Seq = @intCast(i + 1),
+            .Kind = if (i + 1 == 60) "assistant" else "tool",
+            .Status = "completed",
+            .Text = if (i + 1 >= 55) "compact latest message" else big,
+        };
+    }
+
+    const snap: app.protocol.Snapshot = .{
+        .CutoffSeq = 999,
+        .Timeline = &entries,
+        .TimelineDelta = true,
+        .HasOlder = false,
+    };
+    const encoded = (try Desktop.serializeBootstrapSnapshotAlloc(a, snap)) orelse return error.ExpectedCompactBootstrap;
+    defer a.free(encoded);
+    try t.expect(encoded.len <= bootstrap_cache.max_snapshot_bytes);
+
+    const parsed = try app.protocol.parse(app.protocol.Snapshot, a, encoded);
+    defer parsed.deinit();
+    try t.expect(!parsed.value.TimelineDelta);
+    try t.expect(parsed.value.HasOlder);
+    const tl = parsed.value.Timeline orelse return error.ExpectedTimeline;
+    try t.expect(tl.len >= 1 and tl.len <= 48);
+    try t.expectEqualStrings("e-60", tl[tl.len - 1].ID);
+    try t.expectEqualStrings("compact latest message", tl[tl.len - 1].Text);
 }
 
 /// The project of a DAG run started from the GUI. The sidebar scope wins over the
