@@ -28,6 +28,7 @@ pub const BrowserTabState = struct {
     can_go_back: bool = false,
     can_go_forward: bool = false,
     zoom: f64 = 1.0,
+    cursor: []u8 = &.{},
     fullscreen: bool = false,
     muted: bool = false,
     load_error: []u8,
@@ -54,6 +55,7 @@ pub const BrowserTabState = struct {
         a.free(t.thread_id);
         a.free(t.url);
         a.free(t.title);
+        a.free(t.cursor);
         a.free(t.load_error);
         a.free(t.find_query);
         a.free(t.dialog_json);
@@ -203,19 +205,7 @@ fn persistedLanguageTag(a: Allocator, io: std.Io, data_dir: []const u8) []const 
     return "";
 }
 
-pub fn siteOrigin(raw: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return "";
-    const scheme = trimmed[0..colon];
-    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return "";
-    const rest = trimmed[colon + 1 ..];
-    if (!std.mem.startsWith(u8, rest, "//")) return "";
-    const after_slashes = rest[2..];
-    const auth_end = std.mem.indexOfAny(u8, after_slashes, "/?#") orelse after_slashes.len;
-    const authority = after_slashes[0..auth_end];
-    if (authority.len == 0 or std.mem.indexOfScalar(u8, authority, '@') != null) return "";
-    return trimmed[0 .. colon + 3 + auth_end];
-}
+pub const siteOrigin = @import("shared").origin.httpOrigin;
 
 fn isHistoryUrl(url: []const u8) bool {
     return siteOrigin(url).len > 0;
@@ -243,6 +233,7 @@ const EngineEvent = struct {
     id: u64 = 0,
     count: u32 = 0,
     active_match: u32 = 0,
+    cursor: []const u8 = "",
     tab: ?struct {
         tab_id: u64 = 0,
         url: []const u8 = "",
@@ -251,6 +242,7 @@ const EngineEvent = struct {
         can_go_back: bool = false,
         can_go_forward: bool = false,
         zoom: f64 = 1.0,
+        cursor: []const u8 = "",
         fullscreen: bool = false,
         muted: bool = false,
         load_error: []const u8 = "",
@@ -271,16 +263,7 @@ const PersistedState = struct {
 };
 
 /// RFC 3339 UTC time ("2026-01-02T03:04:05Z") for epoch seconds.
-fn rfc3339Alloc(a: Allocator, secs: i64) ![]u8 {
-    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(secs, 0)) };
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
-    const ds = es.getDaySeconds();
-    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        yd.year,              md.month.numeric(),      @as(u32, md.day_index) + 1,
-        ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-    });
-}
+const rfc3339Alloc = @import("shared").time.rfc3339Alloc;
 
 fn defaultDownloadsDirAlloc(a: Allocator) ![]u8 {
     const home_var = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
@@ -313,15 +296,6 @@ fn uniqueFilePathAlloc(a: Allocator, io: std.Io, dir: []const u8, suggested: []c
         a.free(p);
     }
     return error.PathAlreadyExists;
-}
-
-fn writeAllFd(fd: anytype, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
-        if (n <= 0) return error.BrowserEngineWriteFailed;
-        off += @intCast(n);
-    }
 }
 
 /// Opens "target" with the desktop handler (a file, or a folder for "reveal").
@@ -376,10 +350,10 @@ pub const BrowserManager = struct {
     self_exe: []u8 = &.{},
     engine_bin: []u8 = &.{},
     socket_path: []u8 = &.{},
+    last_error: []u8 = &.{},
     engine_pid: u32 = 0,
     child: ?std.process.Child = null,
-    control_fd: if (builtin.os.tag == .windows) i32 else std.c.fd_t = -1,
-    control_stream: ?std.Io.net.Stream = null,
+    control_conn: ?shared.local_stream.Conn = null,
     reader_stop: std.atomic.Value(bool) = .init(false),
     reader_thread: ?std.Thread = null,
     revision: u64 = 0,
@@ -417,7 +391,15 @@ pub const BrowserManager = struct {
     };
 
     fn isConnected(self: *const BrowserManager) bool {
-        return if (comptime builtin.os.tag == .windows) self.control_stream != null else self.control_fd >= 0;
+        return self.control_conn != null;
+    }
+
+    fn setLastError(self: *BrowserManager, msg: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        replaceOwned(self.allocator, &self.last_error, msg) catch {};
+        self.revision += 1;
     }
 
     pub fn init(a: Allocator, data_dir: []const u8, self_exe: []const u8) !BrowserManager {
@@ -434,33 +416,7 @@ pub const BrowserManager = struct {
 
     pub fn deinit(self: *BrowserManager) void {
         const a = self.allocator;
-        self.reader_stop.store(true, .release);
-        if (comptime builtin.os.tag == .windows) {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            if (self.control_stream) |st| {
-                self.sendControlLine("{\"type\":\"shutdown\"}");
-                st.close(io);
-                self.control_stream = null;
-            }
-        } else {
-            // Under "mu": the reader can close the channel at the same time (engineGone).
-            const io = std.Io.Threaded.global_single_threaded.io();
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            if (self.control_fd >= 0) {
-                self.sendControlLine("{\"type\":\"shutdown\"}");
-                // shutdown() wakes the reader thread from read(); close() alone does not.
-                _ = std.c.shutdown(self.control_fd, 2);
-                _ = std.c.close(self.control_fd);
-                self.control_fd = -1;
-            }
-        }
-        if (self.reader_thread) |th| {
-            th.join();
-            self.reader_thread = null;
-        }
+        self.disconnectEngine();
         if (self.child) |*ch| {
             ch.kill(std.Io.Threaded.global_single_threaded.io());
             self.child = null;
@@ -489,6 +445,32 @@ pub const BrowserManager = struct {
         if (self.self_exe.len > 0) a.free(self.self_exe);
         if (self.engine_bin.len > 0) a.free(self.engine_bin);
         if (self.socket_path.len > 0) a.free(self.socket_path);
+        if (self.last_error.len > 0) a.free(self.last_error);
+    }
+
+    fn disconnectEngine(self: *BrowserManager) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.reader_stop.store(true, .release);
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.control_conn) |*conn| {
+                self.sendControlLine("{\"type\":\"shutdown\"}");
+                conn.shutdown();
+            }
+        }
+        if (self.reader_thread) |th| {
+            th.join();
+            self.reader_thread = null;
+        }
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.control_conn) |*conn| {
+                conn.close();
+                self.control_conn = null;
+            }
+        }
     }
 
     fn freeHistory(a: Allocator, h: HistoryEntry) void {
@@ -755,48 +737,15 @@ pub const BrowserManager = struct {
         return error.NotFound;
     }
 
-    fn dialUnixPath(path: []const u8) !if (builtin.os.tag == .windows) i32 else std.c.fd_t {
-        if (comptime builtin.os.tag == .windows) return error.UnsupportedPlatform;
-        const fd = std.c.socket(1, 1, 0);
-        if (fd < 0) return error.SocketCreateFailed;
-        errdefer _ = std.c.close(fd);
-        const SockAddrUn = if (builtin.os.tag == .macos) extern struct {
-            len: u8,
-            family: u8,
-            path: [104]u8,
-        } else extern struct {
-            family: u16,
-            path: [108]u8,
-        };
-        var sa: SockAddrUn = std.mem.zeroes(SockAddrUn);
-        if (path.len >= sa.path.len) return error.PathTooLong;
-        @memcpy(sa.path[0..path.len], path);
-        sa.family = 1;
-        const salen: std.c.socklen_t = @intCast(@offsetOf(SockAddrUn, "path") + path.len + 1);
-        if (builtin.os.tag == .macos) sa.len = @intCast(salen);
-        if (std.c.connect(fd, @ptrCast(&sa), salen) != 0) return error.ConnectFailed;
-        return fd;
-    }
-
     fn sendControlLine(self: *BrowserManager, line: []const u8) void {
         self.sendLocked(line) catch {};
     }
 
     /// Write one NDJSON line to the engine. Callers hold "mu".
     fn sendLocked(self: *BrowserManager, line: []const u8) !void {
-        if (comptime builtin.os.tag == .windows) {
-            const st = self.control_stream orelse return error.BrowserEngineNotRunning;
-            const io = std.Io.Threaded.global_single_threaded.io();
-            var wbuf: [4096]u8 = undefined;
-            var w = st.writer(io, &wbuf);
-            try w.interface.writeAll(line);
-            try w.interface.writeAll("\n");
-            try w.interface.flush();
-            return;
-        }
-        if (self.control_fd < 0) return error.BrowserEngineNotRunning;
-        try writeAllFd(self.control_fd, line);
-        try writeAllFd(self.control_fd, "\n");
+        const conn = if (self.control_conn) |*c| c else return error.BrowserEngineNotRunning;
+        try conn.writeAll(line);
+        try conn.writeAll("\n");
     }
 
     fn sendBuilderLocked(self: *BrowserManager, rb: *const shared.json_raw.RawBuilder) !void {
@@ -805,44 +754,16 @@ pub const BrowserManager = struct {
 
     fn controlReadLoop(self: *BrowserManager) void {
         const a = self.allocator;
-        var acc: std.ArrayList(u8) = .empty;
-        defer acc.deinit(a);
-        var buf: [4096]u8 = undefined;
-
-        if (comptime builtin.os.tag == .windows) {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            var rbuf: [4096]u8 = undefined;
-            while (!self.reader_stop.load(.acquire)) {
-                const st = self.control_stream orelse break;
-                var r = st.reader(io, &rbuf);
-                const n = r.interface.readSliceShort(&buf) catch break;
-                if (n == 0) break;
-                acc.appendSlice(a, buf[0..n]) catch break;
-                while (std.mem.indexOfScalar(u8, acc.items, '\n')) |nl| {
-                    const line = std.mem.trim(u8, acc.items[0..nl], " \t\r");
-                    if (line.len > 0) self.applyControlEvent(line);
-                    const rem = acc.items.len - (nl + 1);
-                    if (rem > 0) std.mem.copyForwards(u8, acc.items[0..rem], acc.items[nl + 1 ..]);
-                    acc.shrinkRetainingCapacity(rem);
-                }
-            }
+        const conn = if (self.control_conn) |*c| c else {
             self.engineGone();
             return;
-        }
-
+        };
+        var lr = shared.local_stream.LineReader.init(a, conn, 4 << 20);
+        defer lr.deinit();
         while (!self.reader_stop.load(.acquire)) {
-            const fd = self.control_fd;
-            if (fd < 0) break;
-            const n = std.c.read(fd, &buf, buf.len);
-            if (n <= 0) break;
-            acc.appendSlice(a, buf[0..@intCast(n)]) catch break;
-            while (std.mem.indexOfScalar(u8, acc.items, '\n')) |nl| {
-                const line = std.mem.trim(u8, acc.items[0..nl], " \t\r");
-                if (line.len > 0) self.applyControlEvent(line);
-                const rem = acc.items.len - (nl + 1);
-                if (rem > 0) std.mem.copyForwards(u8, acc.items[0..rem], acc.items[nl + 1 ..]);
-                acc.shrinkRetainingCapacity(rem);
-            }
+            const raw = lr.nextLine() catch break orelse break;
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len > 0) self.applyControlEvent(line);
         }
         self.engineGone();
     }
@@ -855,16 +776,9 @@ pub const BrowserManager = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         if (self.reader_stop.load(.acquire)) return;
-        if (comptime builtin.os.tag == .windows) {
-            if (self.control_stream) |st| {
-                st.close(io);
-                self.control_stream = null;
-            }
-        } else {
-            if (self.control_fd >= 0) {
-                _ = std.c.close(self.control_fd);
-                self.control_fd = -1;
-            }
+        if (self.control_conn) |*conn| {
+            conn.close();
+            self.control_conn = null;
         }
         for (self.tabs.items) |*t| {
             t.in_engine = false;
@@ -974,6 +888,7 @@ pub const BrowserManager = struct {
             const title_changed = snap.title.len > 0 and !std.mem.eql(u8, t.title, snap.title);
             if (snap.url.len > 0) try replaceOwned(a, &t.url, snap.url);
             if (snap.title.len > 0) try replaceOwned(a, &t.title, snap.title);
+            if (snap.cursor.len > 0) try replaceOwned(a, &t.cursor, snap.cursor);
             try replaceOwned(a, &t.load_error, snap.load_error);
             t.loading = snap.loading;
             t.can_go_back = snap.can_go_back;
@@ -1014,7 +929,10 @@ pub const BrowserManager = struct {
             return true;
         }
         const t = self.findTabLocked(ev.tab_id) orelse return false;
-        if (std.mem.eql(u8, kind, "dialog_opened")) {
+        if (std.mem.eql(u8, kind, "tab_cursor")) {
+            if (ev.cursor.len == 0 or std.mem.eql(u8, t.cursor, ev.cursor)) return false;
+            try replaceOwned(a, &t.cursor, ev.cursor);
+        } else if (std.mem.eql(u8, kind, "dialog_opened")) {
             const v = ev.dialog orelse return false;
             const id = jsonUint(v, "id") orelse return false;
             const js = try std.json.Stringify.valueAlloc(a, v, .{});
@@ -1216,7 +1134,21 @@ pub const BrowserManager = struct {
         self.sendVisibleTabsLocked();
     }
 
-    /// Ensure the bundled pure-Zig CEF 158 sidecar is running and connected over AF_UNIX NDJSON.
+    /// Force-restart the browser engine sidecar (used by GUI Retry/Restart banner).
+    pub fn restartEngine(self: *BrowserManager) !void {
+        self.disconnectEngine();
+        const io0 = std.Io.Threaded.global_single_threaded.io();
+        self.start_mu.lockUncancelable(io0);
+        if (self.child) |*old| {
+            old.kill(io0);
+            self.child = null;
+            app_proxy.noteEngineStopped();
+        }
+        self.start_mu.unlock(io0);
+        return self.ensureRunning();
+    }
+
+    /// Ensure the bundled pure-Zig CEF 158 sidecar is running and connected over local NDJSON IPC.
     pub fn ensureRunning(self: *BrowserManager) !void {
         const io0 = std.Io.Threaded.global_single_threaded.io();
         self.start_mu.lockUncancelable(io0);
@@ -1274,17 +1206,23 @@ pub const BrowserManager = struct {
         for (proxy_sw) |sw| try argv.append(a, try std.fmt.allocPrint(a, "--proxy-switch={s}", .{sw}));
         var child_env = try browserEngineEnvironment(a);
         defer child_env.deinit();
-        var child = try std.process.spawn(io, .{
+        var child = std.process.spawn(io, .{
             .argv = argv.items,
             .environ_map = &child_env,
             .stdin = .ignore,
             .stdout = .pipe,
-            .stderr = .ignore,
+            .stderr = .pipe,
             .create_no_window = true,
-        });
+        }) catch |err| {
+            var ebuf: [160]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "Failed to launch browser engine: {s}", .{@errorName(err)}) catch "Failed to launch browser engine";
+            std.log.warn("browser: {s}", .{emsg});
+            self.setLastError(emsg);
+            return err;
+        };
         errdefer child.kill(io);
 
-        // Wait up to ~8s for sidecar to print "listening\n" on stdout.
+        // Wait for sidecar to print "listening\n" on stdout.
         var ready = false;
         if (child.stdout) |*out_f| {
             var line_buf: std.ArrayList(u8) = .empty;
@@ -1301,27 +1239,48 @@ pub const BrowserManager = struct {
                 }
             }
         }
-        if (!ready) return error.BrowserEngineStartFailed;
-
-        if (comptime builtin.os.tag == .windows) {
-            const addr = try std.Io.net.UnixAddress.init(sock);
-            const stream = try addr.connect(io);
-            if (self.socket_path.len > 0) a.free(self.socket_path);
-            self.socket_path = sock;
-            self.engine_pid = if (child.id) |pid| @intCast(@intFromPtr(pid)) else 0;
-            self.child = child;
-            self.attachEngineStream(stream);
-        } else {
-            const cfd = try dialUnixPath(sock);
-            if (self.socket_path.len > 0) a.free(self.socket_path);
-            self.socket_path = sock;
-            self.engine_pid = if (child.id) |pid| @intCast(pid) else 0;
-            self.child = child;
-            self.attachEngineFd(cfd);
+        if (!ready) {
+            var err_snippet: [384]u8 = undefined;
+            var err_len: usize = 0;
+            if (child.stderr) |*ef| {
+                while (err_len < err_snippet.len) {
+                    const n = ef.readStreaming(io, &.{err_snippet[err_len..]}) catch break;
+                    if (n == 0) break;
+                    err_len += n;
+                }
+            }
+            const trimmed = std.mem.trim(u8, err_snippet[0..err_len], " \t\r\n");
+            const msg = if (trimmed.len > 0) trimmed else "Browser engine exited before listening";
+            std.log.warn("browser: engine startup failed: {s}", .{msg});
+            self.setLastError(msg);
+            return error.BrowserEngineStartFailed;
         }
+        // Close parent's pipe ends so child stdout/stderr never blocks once running.
+        if (child.stdout) |out_f| {
+            out_f.close(io);
+            child.stdout = null;
+        }
+        if (child.stderr) |err_f| {
+            err_f.close(io);
+            child.stderr = null;
+        }
+
+        const conn = shared.local_stream.Conn.connect(a, sock) catch |err| {
+            var ebuf: [160]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "Failed to connect to browser engine: {s}", .{@errorName(err)}) catch "Failed to connect to browser engine";
+            std.log.warn("browser: {s}", .{emsg});
+            self.setLastError(emsg);
+            return err;
+        };
+        if (self.socket_path.len > 0) a.free(self.socket_path);
+        self.socket_path = sock;
+        self.engine_pid = if (child.id) |pid| (if (comptime builtin.os.tag == .windows) @intCast(@intFromPtr(pid)) else @intCast(pid)) else 0;
+        self.child = child;
+        self.setLastError("");
+        self.attachEngineConn(conn);
     }
 
-    fn attachEngineStream(self: *BrowserManager, stream: std.Io.net.Stream) void {
+    fn attachEngineConn(self: *BrowserManager, conn: shared.local_stream.Conn) void {
         if (self.reader_thread) |th| {
             th.join();
             self.reader_thread = null;
@@ -1330,7 +1289,8 @@ pub const BrowserManager = struct {
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
-            self.control_stream = stream;
+            if (self.control_conn) |*old| old.close();
+            self.control_conn = conn;
             self.reader_stop.store(false, .release);
             self.revision += 1;
             self.sendControlLine("{\"type\":\"hello\",\"revision\":1,\"role\":\"control\",\"prompts\":true,\"tab_lifecycle\":true}");
@@ -1350,28 +1310,7 @@ pub const BrowserManager = struct {
     /// the reader thread. Tests pass one end of a socketpair here.
     pub fn attachEngineFd(self: *BrowserManager, fd: if (builtin.os.tag == .windows) i32 else std.c.fd_t) void {
         if (comptime builtin.os.tag == .windows) return;
-        // A previous reader has already left its loop: the channel is closed (engineGone).
-        if (self.reader_thread) |th| {
-            th.join();
-            self.reader_thread = null;
-        }
-        const io = std.Io.Threaded.global_single_threaded.io();
-        {
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            self.control_fd = fd;
-            self.reader_stop.store(false, .release);
-            self.revision += 1;
-            self.sendControlLine("{\"type\":\"hello\",\"revision\":1,\"role\":\"control\",\"prompts\":true,\"tab_lifecycle\":true}");
-            for (self.tabs.items) |*t| {
-                if (t.in_engine) continue;
-                self.sendOpenTabLocked(t.*, false) catch continue;
-                t.in_engine = true;
-                t.phase = .active;
-            }
-            self.sendVisibleTabsLocked();
-        }
-        self.reader_thread = std.Thread.spawn(.{}, controlReadLoop, .{self}) catch null;
+        self.attachEngineConn(shared.local_stream.Conn.fromPosixFd(fd));
     }
 
     fn sendOpenTabLocked(self: *BrowserManager, t: BrowserTabState, focused: bool) !void {
@@ -1433,6 +1372,7 @@ pub const BrowserManager = struct {
 
     pub fn navigateTab(self: *BrowserManager, tab_id: u64, url: []const u8) !void {
         if (!isUrlAllowed(url)) return error.UrlBlockedByPolicy;
+        self.ensureRunning() catch {};
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
@@ -2139,7 +2079,8 @@ pub const BrowserManager = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        const status_str = if (self.isConnected()) "ready" else if (self.engine_bin.len > 0) "stopped" else "missing";
+        const has_err = !self.isConnected() and self.last_error.len > 0;
+        const status_str = if (self.isConnected()) "ready" else if (has_err) "error" else if (self.engine_bin.len > 0) "stopped" else "missing";
         var rb: shared.json_raw.RawBuilder = .{};
         errdefer rb.deinit(a);
         try rb.appendRaw(a, "{\"engine\":{");
@@ -2157,6 +2098,7 @@ pub const BrowserManager = struct {
         try rb.fieldString(a, &inf, "status", if (self.engine_bin.len > 0) "installed" else "idle");
         try rb.fieldString(a, &inf, "binary_path", self.engine_bin);
         try rb.fieldBool(a, &inf, "bundled", self.engine_bin.len > 0);
+        if (has_err) try rb.fieldString(a, &inf, "error", self.last_error);
         try rb.endObject(a);
         try rb.appendRaw(a, "},\"tabs\":[");
         for (self.tabs.items, 0..) |t, i| {
@@ -2167,6 +2109,7 @@ pub const BrowserManager = struct {
             try rb.fieldString(a, &sf, "url", t.url);
             var num: [32]u8 = undefined;
             try rb.fieldRaw(a, &sf, "zoom", try std.fmt.bufPrint(&num, "{d}", .{t.zoom}));
+            if (t.cursor.len > 0) try rb.fieldString(a, &sf, "cursor", t.cursor);
             if (t.fullscreen) try rb.fieldBool(a, &sf, "fullscreen", true);
             if (t.muted) try rb.fieldBool(a, &sf, "muted", true);
             try rb.fieldString(a, &sf, "title", t.title);
@@ -2346,4 +2289,24 @@ test "BrowserManager passes inherited runtime environment to the browser engine 
     const dumped = try tmp.dir.readFileAlloc(std.testing.io, "env.txt", a, .limited(1024));
     defer a.free(dumped);
     try std.testing.expectEqualStrings("CEF=/nix/store/fake-cef-158\nPATH_SET=yes\nTOK=\n", dumped);
+}
+
+test "BrowserManager surfaces startup errors and tab_cursor updates in state JSON" {
+    const a = std.testing.allocator;
+    var bm = try BrowserManager.init(a, ":memory:", "");
+    defer bm.deinit();
+
+    const tid = try bm.openTab("t1", "https://example.com");
+    bm.setLastError("CefLibraryNotFound");
+    const err_json = try bm.stateJsonAlloc();
+    defer a.free(err_json);
+    try std.testing.expect(std.mem.indexOf(u8, err_json, "\"status\":\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_json, "\"error\":\"CefLibraryNotFound\"") != null);
+
+    var line_buf: [128]u8 = undefined;
+    const cursor_line = try std.fmt.bufPrint(&line_buf, "{{\"type\":\"tab_cursor\",\"tab_id\":{d},\"cursor\":\"pointer\"}}", .{tid});
+    bm.applyControlEvent(cursor_line);
+    const cur_json = try bm.stateJsonAlloc();
+    defer a.free(cur_json);
+    try std.testing.expect(std.mem.indexOf(u8, cur_json, "\"cursor\":\"pointer\"") != null);
 }

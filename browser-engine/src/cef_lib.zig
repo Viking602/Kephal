@@ -501,7 +501,8 @@ pub fn hasLibrary(a: Allocator, io: std.Io, cef_dir: []const u8) bool {
 }
 
 pub fn resolveCefDirAlloc(a: Allocator, io: std.Io) ![]u8 {
-    if (platform.getEnvVar("CEF_PATH")) |env_dir| {
+    if (platform.getEnvVarAlloc(a, "CEF_PATH")) |env_dir| {
+        defer a.free(env_dir);
         const trimmed = std.mem.trim(u8, env_dir, " \t\r\n");
         if (trimmed.len > 0) return a.dupe(u8, trimmed);
     }
@@ -760,7 +761,8 @@ pub fn initialize(a: Allocator, io: std.Io, args: []const []const u8, opts: Init
 }
 
 pub fn resolveSubprocessPathAlloc(a: Allocator, io: std.Io, cef_dir: []const u8) ![]u8 {
-    if (platform.getEnvVar("KEPHAL_CEF_SUBPROCESS")) |env_p| {
+    if (platform.getEnvVarAlloc(a, "KEPHAL_CEF_SUBPROCESS")) |env_p| {
+        defer a.free(env_p);
         const trimmed = std.mem.trim(u8, env_p, " \t\r\n");
         if (trimmed.len > 0) return a.dupe(u8, trimmed);
     }

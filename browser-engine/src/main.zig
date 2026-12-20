@@ -78,7 +78,12 @@ pub fn main(init: std.process.Init) void {
         return;
     }
 
-    const tmp_dir: []const u8 = if (builtin.os.tag == .windows) "C:\\Temp" else (platform.getEnvVar("TMPDIR") orelse "/tmp");
+    const owned_tmp: ?[]u8 = if (builtin.os.tag == .windows)
+        (platform.getEnvVarAlloc(a, "TEMP") orelse platform.getEnvVarAlloc(a, "TMP"))
+    else
+        platform.getEnvVarAlloc(a, "TMPDIR");
+    defer if (owned_tmp) |t| a.free(t);
+    const tmp_dir: []const u8 = owned_tmp orelse (if (builtin.os.tag == .windows) "C:\\Temp" else "/tmp");
     const owned_sock = if (socket_opt.len > 0)
         a.dupe(u8, socket_opt) catch return
     else
@@ -87,13 +92,15 @@ pub fn main(init: std.process.Init) void {
 
     const owned_profile = if (profile_opt.len > 0)
         a.dupe(u8, profile_opt) catch return
-    else if (platform.getEnvVar("KEPHAL_BROWSER_PROFILE")) |env_p|
-        a.dupe(u8, env_p) catch return
+    else if (platform.getEnvVarAlloc(a, "KEPHAL_BROWSER_PROFILE")) |env_p|
+        env_p
     else
         std.fs.path.join(a, &.{ tmp_dir, "kephal-browser-profile" }) catch return;
     defer a.free(owned_profile);
 
-    const language = if (language_opt.len > 0) language_opt else (platform.getEnvVar("KEPHAL_BROWSER_LANGUAGE") orelse "");
+    const owned_env_lang: ?[]u8 = if (language_opt.len > 0) null else platform.getEnvVarAlloc(a, "KEPHAL_BROWSER_LANGUAGE");
+    defer if (owned_env_lang) |l| a.free(l);
+    const language = if (language_opt.len > 0) language_opt else (owned_env_lang orelse "");
 
     server.run(a, io, args, .{
         .socket_path = owned_sock,
@@ -112,6 +119,7 @@ test {
     _ = wire;
     _ = policy;
     _ = keys;
+    _ = platform;
     _ = shm;
     _ = cef_types;
     _ = server;

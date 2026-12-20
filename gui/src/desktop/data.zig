@@ -1171,6 +1171,9 @@ pub fn drainTerminal(d: *D) !void {
         s.close();
         d.catalog.surface = null;
         d.notice(@errorName(err));
+        if (d.store.connected and d.work.workspace_open and d.pane.tab == .browser and same(d.pane.browser.engine.status, "ready")) {
+            browserStatus(d) catch {};
+        }
     };
     const q = d.terminal_worker orelse return;
     while (q.take()) |node| {
@@ -3369,11 +3372,24 @@ fn consume(d: *D, node: *const Item) !void {
             return refreshCli(d);
         }
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
-        if (same(method, "browser.status")) {
+        if (same(method, "browser.status") or same(method, "browser.ensure")) {
             const v = try parse(shm.BrowserState, a, bytes);
             d.pane.browser.engine = v.engine;
             d.pane.browser.tabs = v.tabs orelse &.{};
-            if (d.work.workspace_open and d.pane.tab == .browser and v.engine.socket_path.len != 0 and m.surface == null) {
+            const engine_ready = same(v.engine.status, "ready") and v.engine.socket_path.len != 0;
+            const forced_ensure = same(method, "browser.ensure") and std.mem.indexOf(u8, node.params_json, "\"force\":true") != null;
+            if (!engine_ready or forced_ensure) {
+                if (m.surface) |s| {
+                    s.close();
+                    m.surface = null;
+                }
+            } else if (m.surface) |s| {
+                if (!same(s.path, v.engine.socket_path)) {
+                    s.close();
+                    m.surface = null;
+                }
+            }
+            if (d.work.workspace_open and d.pane.tab == .browser and engine_ready and m.surface == null) {
                 post_commit = .browser_surface_open;
             }
             break :out .browser;
@@ -3533,7 +3549,7 @@ fn consume(d: *D, node: *const Item) !void {
         .dag_run_list => try loadDagRuns(d),
         .settings_get => try d.rpc("settings.get", null),
         .browser_surface_open => {
-            if (d.work.workspace_open and d.pane.tab == .browser and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {
+            if (d.work.workspace_open and d.pane.tab == .browser and same(d.pane.browser.engine.status, "ready") and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {
                 m.surface = try browser.Surface.open(d, d.pane.browser.engine.socket_path);
                 d.pane.browser.last_size = null;
             }

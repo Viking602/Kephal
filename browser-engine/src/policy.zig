@@ -8,8 +8,8 @@ pub fn isNavigationAllowed(raw: []const u8) bool {
     if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "about:blank")) return true;
 
     // Reject file: anywhere as a scheme or nested scheme prefix.
-    if (startsWithIgnoreCase(trimmed, "file:")) return false;
-    if (containsIgnoreCase(trimmed, ":file:")) return false;
+    if (std.ascii.startsWithIgnoreCase(trimmed, "file:")) return false;
+    if (std.ascii.findIgnoreCase(trimmed, ":file:") != null) return false;
 
     const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return false;
     const scheme = trimmed[0..colon];
@@ -35,34 +35,7 @@ pub fn isNavigationAllowed(raw: []const u8) bool {
 }
 
 /// Extract canonical `scheme://host[:port]` origin for http/https without credentials.
-pub fn sitePermissionOrigin(raw: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return "";
-    const scheme = trimmed[0..colon];
-    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return "";
-    const rest = trimmed[colon + 1 ..];
-    if (!std.mem.startsWith(u8, rest, "//")) return "";
-    const after_slashes = rest[2..];
-    const auth_end = std.mem.indexOfAny(u8, after_slashes, "/?#") orelse after_slashes.len;
-    const authority = after_slashes[0..auth_end];
-    if (authority.len == 0 or std.mem.indexOfScalar(u8, authority, '@') != null) return "";
-    return trimmed[0 .. colon + 3 + auth_end];
-}
-
-fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
-    if (haystack.len < prefix.len) return false;
-    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
-}
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
+pub const sitePermissionOrigin = @import("shared").origin.httpOrigin;
 
 test "URL navigation policy enforces allowed schemes and blocks unsafe URLs" {
     try std.testing.expect(isNavigationAllowed(""));

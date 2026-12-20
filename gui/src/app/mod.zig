@@ -1,4 +1,7 @@
+pub const time = @import("shared").time;
+pub const attachment = @import("shared").attachment;
 pub const ipc_client = @import("ipc_client.zig");
+pub const local_stream = @import("shared").local_stream;
 pub const v2_conn = @import("v2_conn.zig");
 pub const daemon = @import("daemon.zig");
 pub const worker = @import("worker.zig");

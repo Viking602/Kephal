@@ -4,14 +4,16 @@
 //! grace + `60s` empty idle exit.
 const std = @import("std");
 const builtin = @import("builtin");
+const shared = @import("shared");
+const local_stream = shared.local_stream;
 const wire = @import("wire.zig");
 const platform = @import("platform.zig");
 const hub_mod = @import("hub.zig");
 const cef_backend = @import("cef_backend.zig");
 
 const Allocator = std.mem.Allocator;
-const Stream = std.Io.net.Stream;
-const NetServer = std.Io.net.Server;
+const ConnHandle = hub_mod.ConnHandle;
+const LocalServer = local_stream.Server;
 
 pub const default_reconnect_grace_ms: i64 = 15_000;
 pub const default_empty_grace_ms: i64 = 60_000;
@@ -40,11 +42,15 @@ const EventKind = enum(u8) {
 pub const LoopEvent = struct {
     kind: EventKind,
     client_id: u64 = 0,
-    stream: ?Stream = null,
+    conn_handle: ?*ConnHandle = null,
     parsed_msg: ?std.json.Parsed(wire.HostMsg) = null,
     delay_ms: i64 = 0,
 
     fn deinit(self: *LoopEvent) void {
+        if (self.conn_handle) |ch| {
+            ch.release();
+            self.conn_handle = null;
+        }
         if (self.parsed_msg) |*pm| {
             pm.deinit();
             self.parsed_msg = null;
@@ -128,7 +134,7 @@ fn wakePumpCallback(ctx: *anyopaque, delay_ms: i64) void {
 const AcceptCtx = struct {
     a: Allocator,
     io: std.Io,
-    listener: *NetServer,
+    listener: *LocalServer,
     queue: *EventQueue,
     next_id: std.atomic.Value(u64) = .init(0),
 };
@@ -137,18 +143,27 @@ const ReaderCtx = struct {
     a: Allocator,
     io: std.Io,
     client_id: u64,
-    stream: Stream,
+    ch: *ConnHandle,
     queue: *EventQueue,
 };
 
 fn acceptLoop(ctx: *AcceptCtx) void {
     while (true) {
-        const stream = ctx.listener.accept(ctx.io) catch return;
+        const conn = ctx.listener.accept() catch return;
         const cid = ctx.next_id.fetchAdd(1, .monotonic) + 1;
-        ctx.queue.push(.{ .kind = .connected, .client_id = cid, .stream = stream });
+        const ch = ConnHandle.create(ctx.a, conn) catch {
+            var c = conn;
+            c.close();
+            continue;
+        };
+        platform.debugLog(ctx.a, "client connected cid={d}", .{cid});
+
+        ch.acquire(); // ref for Hub (via .connected event)
+        ctx.queue.push(.{ .kind = .connected, .client_id = cid, .conn_handle = ch });
 
         const rctx = ctx.a.create(ReaderCtx) catch {
-            stream.close(ctx.io);
+            ch.shutdown();
+            ch.release();
             ctx.queue.push(.{ .kind = .disconnected, .client_id = cid });
             continue;
         };
@@ -156,14 +171,15 @@ fn acceptLoop(ctx: *AcceptCtx) void {
             .a = ctx.a,
             .io = ctx.io,
             .client_id = cid,
-            .stream = stream,
+            .ch = ch,
             .queue = ctx.queue,
         };
         if (std.Thread.spawn(.{}, readClientLoop, .{rctx})) |th| {
             th.detach();
         } else |_| {
             ctx.a.destroy(rctx);
-            stream.close(ctx.io);
+            ch.shutdown();
+            ch.release();
             ctx.queue.push(.{ .kind = .disconnected, .client_id = cid });
         }
     }
@@ -171,21 +187,28 @@ fn acceptLoop(ctx: *AcceptCtx) void {
 
 fn readClientLoop(ctx: *ReaderCtx) void {
     defer {
-        ctx.stream.close(ctx.io);
+        platform.debugLog(ctx.a, "client disconnected cid={d}", .{ctx.client_id});
+        ctx.ch.shutdown();
+        ctx.ch.release();
         ctx.queue.push(.{ .kind = .disconnected, .client_id = ctx.client_id });
         ctx.a.destroy(ctx);
     }
-    const rbuf = ctx.a.alloc(u8, 1 << 20) catch return;
-    defer ctx.a.free(rbuf);
-    var reader = ctx.stream.reader(ctx.io, rbuf);
+    var reader = local_stream.LineReader.init(ctx.a, &ctx.ch.conn, 1 << 20);
+    defer reader.deinit();
     while (true) {
-        const line = reader.interface.takeDelimiter('\n') catch return orelse return;
+        const line = reader.nextLine() catch |err| {
+            platform.debugLog(ctx.a, "client read error cid={d} err={s}", .{ ctx.client_id, @errorName(err) });
+            return;
+        } orelse return;
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
         const parsed = std.json.parseFromSlice(wire.HostMsg, ctx.a, trimmed, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
-        }) catch continue;
+        }) catch |err| {
+            platform.debugLog(ctx.a, "host JSON parse failed cid={d} err={s} line={s}", .{ ctx.client_id, @errorName(err), trimmed[0..@min(trimmed.len, 160)] });
+            continue;
+        };
         ctx.queue.push(.{ .kind = .host, .client_id = ctx.client_id, .parsed_msg = parsed });
     }
 }
@@ -236,20 +259,18 @@ pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !v
     const proc_guard = platform.initProcess();
     defer proc_guard.deinit();
 
-    if (std.fs.path.dirname(opts.socket_path)) |dir| {
-        if (dir.len > 0) {
-            std.Io.Dir.cwd().createDirPath(io, dir) catch {};
-            platform.ensurePrivateDir(dir);
+    if (comptime builtin.os.tag != .windows) {
+        if (std.fs.path.dirname(opts.socket_path)) |dir| {
+            if (dir.len > 0) {
+                std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+                platform.ensurePrivateDir(dir);
+            }
         }
-    }
-    std.Io.Dir.cwd().deleteFile(io, opts.socket_path) catch {};
-
-    const addr = try std.Io.net.UnixAddress.init(opts.socket_path);
-    var listener = try addr.listen(io, .{});
-    defer {
-        listener.deinit(io);
         std.Io.Dir.cwd().deleteFile(io, opts.socket_path) catch {};
     }
+
+    var listener = try LocalServer.bind(a, opts.socket_path);
+    defer listener.close();
 
     var hub = hub_mod.Hub.init(a, io);
     defer hub.deinit();
@@ -332,7 +353,13 @@ pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !v
             }
             switch (item.kind) {
                 .connected => {
-                    if (item.stream) |st| hub.add(item.client_id, st) catch {};
+                    if (item.conn_handle) |ch| {
+                        if (hub.add(item.client_id, ch)) |_| {
+                            item.conn_handle = null;
+                        } else |_| {
+                            ch.shutdown();
+                        }
+                    }
                 },
                 .disconnected => hub.remove(item.client_id),
                 .host => {
