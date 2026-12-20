@@ -48,6 +48,22 @@ pub fn sleepMs(ms: u32) void {
 pub fn currentPid() u32 {
     return w.GetCurrentProcessId();
 }
+extern "kernel32" fn GetProcessHeap() callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn HeapCompact(hHeap: *anyopaque, dwFlags: u32) callconv(.winapi) usize;
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+extern "kernel32" fn SetProcessWorkingSetSizeEx(hProcess: *anyopaque, dwMinimumWorkingSetSize: usize, dwMaximumWorkingSetSize: usize, Flags: u32) callconv(.winapi) i32;
+
+pub fn reclaimAllocatorMemory() void {
+    if (GetProcessHeap()) |heap| _ = HeapCompact(heap, 0);
+}
+
+/// Compact the process heap and trim the working set when the window is minimized
+/// or occluded, mirroring Windows' own standby memory release.
+pub fn reclaimBackgroundMemory() void {
+    reclaimAllocatorMemory();
+    const trim_sentinel = std.math.maxInt(usize);
+    _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), trim_sentinel, trim_sentinel, 0);
+}
 pub const ProcessWaiter = struct {
     handle: w.HANDLE = null,
     pub fn open(pid: u32) ProcessWaiter {

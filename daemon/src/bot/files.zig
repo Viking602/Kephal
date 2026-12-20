@@ -1,7 +1,9 @@
 //! Bot-owned project tools. Each directory is opened relative to a verified
 //! parent handle. A lexical prefix check alone would follow nested symlinks.
 const std = @import("std");
+const builtin = @import("builtin");
 const workspace = @import("../workspace/workspace.zig");
+const proc = @import("../ext/proc.zig");
 const Call = @import("llm.zig").Call;
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
@@ -136,6 +138,168 @@ pub fn prepare(ar: Allocator, root: Str, call: Call) !Edit {
     };
 }
 
+fn skippedDir(name: Str) bool {
+    if (protected(name)) return true;
+    for ([_]Str{ "node_modules", ".zig-cache", "zig-out", "target", "dist", "bin", ".venv", "__pycache__", ".next", ".turbo" }) |skip| {
+        if (std.ascii.eqlIgnoreCase(name, skip)) return true;
+    }
+    return false;
+}
+
+const SearchMatch = struct { path: Str, line: usize, text: Str };
+
+fn searchDir(
+    ar: Allocator,
+    dir: Dir,
+    prefix: Str,
+    query: Str,
+    depth: usize,
+    files_visited: *usize,
+    matches: *std.ArrayList(SearchMatch),
+    truncated: *bool,
+) !void {
+    if (depth > 8 or matches.items.len >= 50 or files_visited.* >= 400) {
+        truncated.* = true;
+        return;
+    }
+    var it = dir.iterate();
+    while (try it.next(io())) |entry| {
+        if (matches.items.len >= 50 or files_visited.* >= 400) {
+            truncated.* = true;
+            return;
+        }
+        if (entry.kind != .file and entry.kind != .directory) continue;
+        if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
+        if (entry.kind == .directory) {
+            if (skippedDir(entry.name)) continue;
+            var sub = dir.openDir(io(), entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+            defer sub.close(io());
+            const next_prefix = if (prefix.len == 0)
+                try ar.dupe(u8, entry.name)
+            else
+                try std.fmt.allocPrint(ar, "{s}/{s}", .{ prefix, entry.name });
+            try searchDir(ar, sub, next_prefix, query, depth + 1, files_visited, matches, truncated);
+            continue;
+        }
+        if (protected(entry.name)) continue;
+        files_visited.* += 1;
+        const stat = dir.statFile(io(), entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (stat.kind != .file or stat.nlink > 1 or stat.size == 0 or stat.size > 512 * 1024) continue;
+        const file = dir.openFile(io(), entry.name, .{ .follow_symlinks = false, .allow_directory = false }) catch continue;
+        defer file.close(io());
+        const bytes = ar.alloc(u8, @intCast(stat.size)) catch continue;
+        const nread = file.readPositionalAll(io(), bytes, 0) catch continue;
+        const text = bytes[0..nread];
+        if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) continue;
+        if (std.ascii.findIgnoreCase(text, query) == null) continue;
+        const rel = if (prefix.len == 0)
+            try ar.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(ar, "{s}/{s}", .{ prefix, entry.name });
+        var line_no: usize = 0;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw_line| {
+            line_no += 1;
+            if (std.ascii.findIgnoreCase(raw_line, query) == null) continue;
+            var snippet = std.mem.trim(u8, raw_line, " \t\r");
+            if (snippet.len > 220) {
+                var cut: usize = 220;
+                while (cut > 0 and snippet[cut] & 0xc0 == 0x80) cut -= 1;
+                snippet = snippet[0..cut];
+            }
+            try matches.append(ar, .{
+                .path = rel,
+                .line = line_no,
+                .text = try ar.dupe(u8, snippet),
+            });
+            if (matches.items.len >= 50) {
+                truncated.* = true;
+                return;
+            }
+        }
+    }
+}
+
+pub fn search(ar: Allocator, root: Str, path: Str, query: Str) !Str {
+    const q = std.mem.trim(u8, query, " \t\r\n");
+    if (q.len == 0) return error.InvalidBotCall;
+    const rel = if (std.mem.eql(u8, path, ".")) "" else path;
+    if (rel.len != 0) try check(ar, root, rel);
+    const dir = try open(root, rel, true);
+    defer dir.close(io());
+    var matches: std.ArrayList(SearchMatch) = .empty;
+    var visited: usize = 0;
+    var truncated = false;
+    try searchDir(ar, dir, rel, q, 0, &visited, &matches, &truncated);
+    return json(ar, .{ .matches = matches.items, .truncated = truncated }, .{});
+}
+
+fn sanitizeUtf8(ar: Allocator, raw: Str, max_bytes: usize, truncated: *bool) !Str {
+    var slice = raw;
+    if (slice.len > max_bytes) {
+        truncated.* = true;
+        var end = max_bytes;
+        while (end > 0 and slice[end] & 0xc0 == 0x80) end -= 1;
+        slice = slice[0..end];
+    }
+    if (std.unicode.utf8ValidateSlice(slice)) return ar.dupe(u8, slice);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < slice.len) {
+        const len = std.unicode.utf8ByteSequenceLength(slice[i]) catch 0;
+        if (len > 0 and i + len <= slice.len) {
+            if (std.unicode.utf8Decode(slice[i .. i + len])) |_| {
+                try out.appendSlice(ar, slice[i .. i + len]);
+                i += len;
+                continue;
+            } else |_| {}
+        }
+        try out.append(ar, '?');
+        i += 1;
+    }
+    return out.items;
+}
+
+/// Runs a non-interactive shell command directly in the project root directory.
+pub fn runCommand(ar: Allocator, root: Str, command: Str, cancel: *const std.atomic.Value(bool)) !Str {
+    if (!std.fs.path.isAbsolute(root)) return error.InvalidBotPath;
+    const cmd = std.mem.trim(u8, command, " \t\r\n");
+    if (cmd.len == 0 or cmd.len > 8192 or std.mem.indexOfScalar(u8, cmd, 0) != null) return error.InvalidBotCall;
+
+    const argv: []const Str = if (builtin.os.tag == .windows)
+        &.{ "cmd.exe", "/d", "/c", cmd }
+    else
+        &.{ "/bin/sh", "-c", cmd };
+    const env = [_]proc.EnvVar{
+        .{ .key = "GIT_PAGER", .val = "cat" },
+        .{ .key = "GH_PAGER", .val = "cat" },
+        .{ .key = "PAGER", .val = "cat" },
+        .{ .key = "NO_COLOR", .val = "1" },
+        .{ .key = "GIT_TERMINAL_PROMPT", .val = "0" },
+        .{ .key = "PYTHONUTF8", .val = "1" },
+    };
+    const out = try proc.run(ar, .{
+        .argv = argv,
+        .cwd = root,
+        .env = &env,
+        .timeout_ms = 30_000,
+        // Retain up to 64 KiB per stream; `proc.run` drains remaining output until normal exit without killing the child.
+        .max_output = 64 * 1024,
+        .cancel = cancel,
+    });
+    if (out.canceled) return error.Canceled;
+    var truncated = out.truncated;
+    const stdout_clean = try sanitizeUtf8(ar, out.stdout, 16 * 1024, &truncated);
+    const stderr_clean = try sanitizeUtf8(ar, out.stderr, 8 * 1024, &truncated);
+    return json(ar, .{
+        .exit_code = out.exit_code,
+        .timed_out = out.timed_out,
+        .stdout = stdout_clean,
+        .stderr = stderr_clean,
+        .truncated = truncated,
+    }, .{});
+}
+
 test "Bot file tools reject escapes and stale edits, and atomically create rather than clobber" {
     const t = std.testing;
     var temp = t.tmpDir(.{});
@@ -165,4 +329,22 @@ test "Bot file tools reject escapes and stale edits, and atomically create rathe
     const approved = try prepare(ar, root, call);
     try approved.apply(ar, root, call.path);
     try t.expect(std.mem.indexOf(u8, try read(ar, root, call.path, ""), "hello") != null);
+    try temp.dir.writeFile(t.io, .{ .sub_path = "sub_note.txt", .data = "first line\nKephal Open Issue #55\n" });
+    const found = try search(ar, root, "", "open issue");
+    try t.expect(std.mem.indexOf(u8, found, "sub_note.txt") != null);
+    try t.expect(std.mem.indexOf(u8, found, "#55") != null);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const cmd_out = try runCommand(ar, root, "echo bot-direct-ok", &cancel);
+    try t.expect(std.mem.indexOf(u8, cmd_out, "bot-direct-ok") != null);
+    try t.expect(std.mem.indexOf(u8, cmd_out, "\"exit_code\":0") != null);
+
+    // Output larger than the capture cap drains to completion and returns exit_code 0 with truncated=true.
+    const noisy_cmd: Str = if (builtin.os.tag == .windows)
+        "for /L %i in (1,1,1200) do @echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    else
+        "i=0; while [ $i -lt 1200 ]; do echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; i=$((i+1)); done";
+    const noisy_out = try runCommand(ar, root, noisy_cmd, &cancel);
+    try t.expect(std.mem.indexOf(u8, noisy_out, "\"exit_code\":0") != null);
+    try t.expect(std.mem.indexOf(u8, noisy_out, "\"truncated\":true") != null);
 }

@@ -66,6 +66,7 @@ pub fn numericWeight(comptime value: u16) FontWeight {
     return if (value < 450) .regular else if (value < 600) .medium else if (value < 650) .semibold else .bold;
 }
 pub const LabelOptions = ctx.LabelOptions;
+pub const IslandRecorder = ctx.IslandRecorder;
 pub const IconId = @import("icon_renderer.zig").IconId;
 pub const IconAtlas = @import("icon_renderer.zig").IconAtlas;
 pub const TextEngine = @import("text.zig").Engine;
@@ -604,9 +605,9 @@ fn selection(c: *UiContext, id: u64, tiles: []const Rect, active: usize, vertica
     return .{ .index = next, .changed = next != active };
 }
 fn labelWidth(c: *UiContext, text: []const u8, px: f32, weight: FontWeight) !f32 {
-    var line = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight }, 0, .none, true);
-    defer line.deinit();
-    return line.metrics.width / c.scale;
+    if (text.len == 0) return 0;
+    const m = try c.text.measure(text, .{ .px = px * c.scale, .weight = weight }, 0);
+    return m.width / c.scale;
 }
 fn itemSurface(c: *UiContext, id: u64, r: Rect, selected: bool) !void {
     if (c.pressed == id) {
@@ -790,6 +791,8 @@ pub fn virtualListViewWithBg(c: *UiContext, id: u64, r: Rect, list: *core.virtua
 }
 pub const VirtualListOptions = struct {
     render_bg: ?ListBgView = null,
+    /// Extra rows visible behind a top translucent header, outside the scroll and input viewport.
+    paint_above: f32 = 0,
     /// Extra rows visible through a floating surface, outside the scroll and input viewport.
     paint_below: f32 = 0,
     /// Extra top/bottom overscan (DIP) so outer drop shadows extending past row bounds stay seamless during scroll.
@@ -890,6 +893,18 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
     var paint = r;
     const old_hit_clip = layer.hit_clip;
     defer layer.hit_clip = old_hit_clip;
+    if (options.paint_above > 0 and list.scroll_y > 0) {
+        // Extend only the leading edge behind a translucent header without moving scroll physics or hit testing.
+        const above = list.visibleRange(r.h, options.paint_above + options.paint_overscan + padding);
+        if (above.first < window.first) {
+            window.first = above.first;
+            window.first_y = above.first_y;
+        }
+        paint.y -= options.paint_above;
+        paint.h += options.paint_above;
+        layer.hit_clip = layer.hitClip();
+        layer.clip = old_clip.intersect(paint);
+    }
     if (options.paint_below > 0 and list.scroll_y < list.maxScroll()) {
         // Extend only the trailing edge. Keep the first row and scroll physics anchored at r.
         window.last = @max(window.last, list.visibleRange(r.h, options.paint_below + options.paint_overscan + padding).last);

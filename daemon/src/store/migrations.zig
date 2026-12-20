@@ -1,6 +1,7 @@
 //! SQLite schema migrations 001..010 (100% compatible with existing Go kephal.sqlite)
 //! plus Migration 011 (non-destructive normalized snapshot columns for zero-json_remove reads).
 const std = @import("std");
+const builtin = @import("builtin");
 const sqlite = @import("../c_libs.zig").sqlite;
 const Allocator = std.mem.Allocator;
 
@@ -292,6 +293,7 @@ pub const sql_012: [:0]const u8 =
     \\    kind TEXT NOT NULL,
     \\    title TEXT NOT NULL DEFAULT '',
     \\    preview TEXT NOT NULL DEFAULT '',
+    \\    started_at TEXT NOT NULL DEFAULT '',
     \\    PRIMARY KEY (thread_id, seq)
     \\);
     \\CREATE TABLE IF NOT EXISTS timeline_markers_state (
@@ -315,10 +317,10 @@ pub const sql_013: [:0]const u8 =
     \\    client_id TEXT,
     \\    fingerprint TEXT NOT NULL DEFAULT '',
     \\    parent_id TEXT,
-    \\    UNIQUE(bot_id, client_id),
-    \\    UNIQUE(bot_id, parent_id)
+    \\    UNIQUE(bot_id, client_id)
     \\);
     \\CREATE INDEX IF NOT EXISTS bot_messages_bot ON bot_messages(bot_id);
+    \\CREATE INDEX IF NOT EXISTS bot_messages_parent ON bot_messages(bot_id,parent_id);
     \\CREATE INDEX IF NOT EXISTS bot_inbox ON bot_messages(bot_id,role,conversation_id);
     \\CREATE TABLE IF NOT EXISTS bot_routines (
     \\    id TEXT PRIMARY KEY,
@@ -386,6 +388,23 @@ fn queryInt(db: *sqlite.Db, sql: []const u8) !i64 {
     return sqlite.sqlite3_column_int64(stmt.?, 0);
 }
 
+fn execMigration(db: *sqlite.Db, stage: []const u8, sql: [:0]const u8) !void {
+    var errmsg: ?[*:0]u8 = null;
+    const rc = sqlite.sqlite3_exec(db, sql.ptr, null, null, &errmsg);
+    if (rc != sqlite.OK) {
+        if (errmsg) |m| {
+            defer sqlite.sqlite3_free(m);
+            if (!builtin.is_test) {
+                std.log.err("database migration failed at {s} (rc={d}): {s}", .{ stage, rc, std.mem.span(m) });
+            }
+        } else if (!builtin.is_test) {
+            std.log.err("database migration failed at {s} (rc={d}): {s}", .{ stage, rc, std.mem.span(sqlite.sqlite3_errmsg(db)) });
+        }
+        return error.SqliteExecFailed;
+    }
+    if (errmsg) |m| sqlite.sqlite3_free(m);
+}
+
 fn addColumnIfMissing(db: *sqlite.Db, a: Allocator, table: []const u8, col: []const u8, decl: []const u8) !void {
     const check_sql = try std.fmt.allocPrint(a, "SELECT COUNT(*) FROM pragma_table_info('{s}') WHERE name='{s}'", .{ table, col });
     defer a.free(check_sql);
@@ -394,7 +413,7 @@ fn addColumnIfMissing(db: *sqlite.Db, a: Allocator, table: []const u8, col: []co
     defer a.free(alter_sql);
     const z = try a.dupeSentinel(u8, alter_sql, 0);
     defer a.free(z);
-    try sqlite.exec(db, z);
+    try execMigration(db, table, z);
 }
 
 pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
@@ -437,7 +456,7 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
                 try addColumnIfMissing(db, a, "threads", "archive_bytes", "INTEGER NOT NULL DEFAULT 0");
             }
 
-            try sqlite.exec(db, all_migrations[next_ver - 1]);
+            try execMigration(db, "schema_version_step", all_migrations[next_ver - 1]);
 
             const set_ver = try std.fmt.allocPrint(a, "PRAGMA user_version={d};", .{next_ver});
             defer a.free(set_ver);
@@ -457,17 +476,20 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
     try addColumnIfMissing(db, a, "tasks", "summary_json", "BLOB");
     // Pending DAG node attention (agent soft timeout), additive like summary_json.
     try addColumnIfMissing(db, a, "dag_node_states", "attention_json", "TEXT NOT NULL DEFAULT ''");
-    try sqlite.exec(db, sql_011);
-    try sqlite.exec(db, sql_012);
-    try sqlite.exec(db, sql_013);
+    try execMigration(db, "sql_011", sql_011);
+    try execMigration(db, "sql_012", sql_012);
+    try addColumnIfMissing(db, a, "timeline_markers", "started_at", "TEXT NOT NULL DEFAULT ''");
+    try execMigration(db, "sql_013", sql_013);
     try addColumnIfMissing(db, a, "bot_messages", "created_at", "TEXT NOT NULL DEFAULT ''");
     try addColumnIfMissing(db, a, "bot_messages", "routine_id", "TEXT NOT NULL DEFAULT ''");
     try addColumnIfMissing(db, a, "bot_messages", "routine_name", "TEXT NOT NULL DEFAULT ''");
     try addColumnIfMissing(db, a, "bot_messages", "scheduled_for", "INTEGER NOT NULL DEFAULT 0");
+    try addColumnIfMissing(db, a, "bot_messages", "segment_step", "REAL NOT NULL DEFAULT 999");
+    try migrateBotMessagesSegmented(db, a);
     try addColumnIfMissing(db, a, "bot_steps", "commentary", "TEXT NOT NULL DEFAULT ''");
     try addColumnIfMissing(db, a, "bot_dispatches", "result", "TEXT");
     // Capture the final reply before maintenance can move its timeline into a chunk or archive.
-    try sqlite.exec(db,
+    try execMigration(db, "bot_run_completed",
         \\CREATE TRIGGER IF NOT EXISTS bot_run_completed AFTER UPDATE OF state ON runs
         \\WHEN NEW.state='completed' AND OLD.state<>'completed'
         \\BEGIN
@@ -496,7 +518,7 @@ fn backfillHistoricalRuntimes(db: *sqlite.Db) !void {
 
     try sqlite.exec(db, "BEGIN IMMEDIATE;");
     errdefer sqlite.exec(db, "ROLLBACK;") catch {};
-    try sqlite.exec(db,
+    try execMigration(db, "backfillHistoricalRuntimes",
         \\CREATE TEMP TABLE _rt_backfill (
         \\    run_id TEXT PRIMARY KEY,
         \\    runtime TEXT NOT NULL,
@@ -578,4 +600,256 @@ fn backfillHistoricalRuntimes(db: *sqlite.Db) !void {
         \\INSERT OR REPLACE INTO schema_backfills(name) VALUES ('run_and_timeline_runtime_v1');
     );
     try sqlite.exec(db, "COMMIT;");
+}
+
+const SavedSchemaObj = struct {
+    kind: []u8,
+    name: []u8,
+    sql: [:0]u8,
+};
+
+fn collectDependentSchemaObjs(db: *sqlite.Db, a: Allocator, table: []const u8) !std.ArrayList(SavedSchemaObj) {
+    const query =
+        \\SELECT type, name, sql FROM sqlite_master
+        \\WHERE type IN ('trigger', 'view')
+        \\  AND sql IS NOT NULL
+        \\  AND (lower(tbl_name) = lower(?1) OR instr(lower(sql), lower(?1)) > 0)
+        \\ORDER BY rowid
+    ;
+    var stmt: ?*sqlite.Stmt = null;
+    if (sqlite.sqlite3_prepare_v2(db, query.ptr, @intCast(query.len), &stmt, null) != sqlite.OK) {
+        return error.SqlitePrepareFailed;
+    }
+    defer _ = sqlite.sqlite3_finalize(stmt.?);
+    try sqlite.bindText(stmt.?, 1, table);
+
+    var out: std.ArrayList(SavedSchemaObj) = .empty;
+    errdefer {
+        for (out.items) |obj| {
+            a.free(obj.kind);
+            a.free(obj.name);
+            a.free(obj.sql);
+        }
+        out.deinit(a);
+    }
+
+    while (true) {
+        const rc = sqlite.sqlite3_step(stmt.?);
+        if (rc == sqlite.DONE) break;
+        if (rc != sqlite.ROW) return error.SqliteStepFailed;
+        const kind = try a.dupe(u8, sqlite.columnSlice(stmt.?, 0));
+        errdefer a.free(kind);
+        const name = try a.dupe(u8, sqlite.columnSlice(stmt.?, 1));
+        errdefer a.free(name);
+        const sql = try a.dupeSentinel(u8, sqlite.columnSlice(stmt.?, 2), 0);
+        errdefer a.free(sql);
+        try out.append(a, .{ .kind = kind, .name = name, .sql = sql });
+    }
+    return out;
+}
+
+fn formatDropSchemaObjZ(a: Allocator, kind: []const u8, name: []const u8) ![:0]u8 {
+    const keyword = if (std.mem.eql(u8, kind, "view")) "VIEW" else "TRIGGER";
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    try buf.appendSlice(a, "DROP ");
+    try buf.appendSlice(a, keyword);
+    try buf.appendSlice(a, " IF EXISTS \"");
+    for (name) |c| {
+        if (c == '"') try buf.append(a, '"');
+        try buf.append(a, c);
+    }
+    try buf.appendSlice(a, "\";");
+    return buf.toOwnedSliceSentinel(a, 0);
+}
+
+/// Safely runs a SQLite table-rebuild migration (CREATE v2 -> INSERT -> DROP -> ALTER RENAME)
+/// following SQLite's 12-step procedure: suspends `PRAGMA foreign_keys` outside the transaction,
+/// drops any triggers/views referencing `table` before `DROP TABLE` (preventing `ALTER TABLE
+/// RENAME` from failing schema validation against dangling references such as `bot_project_removed`),
+/// and atomically restores every dropped trigger/view after the rename completes.
+fn rebuildTable(db: *sqlite.Db, a: Allocator, stage: []const u8, table: []const u8, body_sql: [:0]const u8) !void {
+    var deps = try collectDependentSchemaObjs(db, a, table);
+    defer {
+        for (deps.items) |obj| {
+            a.free(obj.kind);
+            a.free(obj.name);
+            a.free(obj.sql);
+        }
+        deps.deinit(a);
+    }
+
+    const prev_fk = try queryInt(db, "PRAGMA foreign_keys");
+    if (prev_fk != 0) try execMigration(db, "rebuildTable.fk_off", "PRAGMA foreign_keys=OFF;");
+    defer if (prev_fk != 0) sqlite.exec(db, "PRAGMA foreign_keys=ON;") catch {};
+
+    try execMigration(db, "rebuildTable.begin", "BEGIN IMMEDIATE;");
+    errdefer sqlite.exec(db, "ROLLBACK;") catch {};
+
+    for (deps.items) |obj| {
+        const drop_sql = try formatDropSchemaObjZ(a, obj.kind, obj.name);
+        defer a.free(drop_sql);
+        try execMigration(db, obj.name, drop_sql);
+    }
+    try execMigration(db, stage, body_sql);
+    for (deps.items) |obj| {
+        try execMigration(db, obj.name, obj.sql);
+    }
+    try execMigration(db, "rebuildTable.commit", "COMMIT;");
+}
+
+/// Drops the legacy `UNIQUE(bot_id, parent_id)` constraint on `bot_messages` so one Bot turn
+/// can deliver multiple segmented iMessage-style bubbles while preserving all existing rows.
+fn migrateBotMessagesSegmented(db: *sqlite.Db, a: Allocator) !void {
+    const has_unique = try queryInt(db,
+        \\SELECT COUNT(*) FROM sqlite_master
+        \\WHERE type='table' AND name='bot_messages' AND instr(replace(sql,' ',''), 'UNIQUE(bot_id,parent_id)') > 0
+    );
+    if (has_unique == 0) {
+        try execMigration(db, "bot_messages_parent", "CREATE INDEX IF NOT EXISTS bot_messages_parent ON bot_messages(bot_id,parent_id);");
+        return;
+    }
+    try rebuildTable(db, a, "migrateBotMessagesSegmented", "bot_messages",
+        \\DROP TABLE IF EXISTS bot_messages_v2;
+        \\CREATE TABLE bot_messages_v2 (
+        \\    id TEXT PRIMARY KEY,
+        \\    bot_id TEXT NOT NULL,
+        \\    conversation_id TEXT NOT NULL DEFAULT '',
+        \\    role TEXT NOT NULL,
+        \\    content TEXT NOT NULL,
+        \\    client_id TEXT,
+        \\    fingerprint TEXT NOT NULL DEFAULT '',
+        \\    parent_id TEXT,
+        \\    created_at TEXT NOT NULL DEFAULT '',
+        \\    routine_id TEXT NOT NULL DEFAULT '',
+        \\    routine_name TEXT NOT NULL DEFAULT '',
+        \\    scheduled_for INTEGER NOT NULL DEFAULT 0,
+        \\    segment_step REAL NOT NULL DEFAULT 999,
+        \\    UNIQUE(bot_id, client_id)
+        \\);
+        \\INSERT INTO bot_messages_v2(
+        \\    id, bot_id, conversation_id, role, content, client_id, fingerprint,
+        \\    parent_id, created_at, routine_id, routine_name, scheduled_for, segment_step
+        \\)
+        \\SELECT
+        \\    id, bot_id, conversation_id, role, content, client_id, fingerprint,
+        \\    parent_id, created_at, routine_id, routine_name, scheduled_for, segment_step
+        \\FROM bot_messages ORDER BY rowid;
+        \\DROP TABLE bot_messages;
+        \\ALTER TABLE bot_messages_v2 RENAME TO bot_messages;
+        \\CREATE INDEX IF NOT EXISTS bot_messages_bot ON bot_messages(bot_id);
+        \\CREATE INDEX IF NOT EXISTS bot_messages_parent ON bot_messages(bot_id,parent_id);
+        \\CREATE INDEX IF NOT EXISTS bot_inbox ON bot_messages(bot_id,role,conversation_id);
+    );
+}
+
+test "migrateBotMessagesSegmented drops legacy UNIQUE(bot_id, parent_id) while preserving rows" {
+    const t = std.testing;
+    var db: ?*sqlite.Db = null;
+    try t.expectEqual(sqlite.OK, sqlite.sqlite3_open_v2(":memory:", &db, sqlite.OPEN_READWRITE | sqlite.OPEN_CREATE | sqlite.OPEN_FULLMUTEX, null));
+    defer _ = sqlite.sqlite3_close_v2(db.?);
+
+    try sqlite.exec(db.?,
+        \\CREATE TABLE bot_messages (
+        \\    id TEXT PRIMARY KEY,
+        \\    bot_id TEXT NOT NULL,
+        \\    conversation_id TEXT NOT NULL DEFAULT '',
+        \\    role TEXT NOT NULL,
+        \\    content TEXT NOT NULL,
+        \\    client_id TEXT,
+        \\    fingerprint TEXT NOT NULL DEFAULT '',
+        \\    parent_id TEXT,
+        \\    created_at TEXT NOT NULL DEFAULT '',
+        \\    routine_id TEXT NOT NULL DEFAULT '',
+        \\    routine_name TEXT NOT NULL DEFAULT '',
+        \\    scheduled_for INTEGER NOT NULL DEFAULT 0,
+        \\    segment_step REAL NOT NULL DEFAULT 999,
+        \\    UNIQUE(bot_id, client_id),
+        \\    UNIQUE(bot_id, parent_id)
+        \\);
+        \\INSERT INTO bot_messages(id,bot_id,conversation_id,role,content) VALUES('u1','b1','c1','user','hi');
+        \\INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content) VALUES('a1','b1','c1','u1','assistant','seg1');
+    );
+    try migrateBotMessagesSegmented(db.?, t.allocator);
+    try sqlite.exec(db.?, "INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content) VALUES('a2','b1','c1','u1','assistant','seg2');");
+    try t.expectEqual(@as(i64, 3), try queryInt(db.?, "SELECT COUNT(*) FROM bot_messages"));
+}
+
+test "migrate upgrades legacy bot_messages with bot_project_removed trigger intact and is idempotent" {
+    const t = std.testing;
+    var db: ?*sqlite.Db = null;
+    try t.expectEqual(sqlite.OK, sqlite.sqlite3_open_v2(":memory:", &db, sqlite.OPEN_READWRITE | sqlite.OPEN_CREATE | sqlite.OPEN_FULLMUTEX, null));
+    defer _ = sqlite.sqlite3_close_v2(db.?);
+
+    // Seed a real pre-segmentation v10 database: base schema + legacy sql_013
+    // (bot_messages with UNIQUE(bot_id, parent_id) AND bot_project_removed trigger on projects).
+    try sqlite.exec(db.?, "PRAGMA foreign_keys=OFF;");
+    for (all_migrations, 1..) |sql, idx| {
+        if (idx == 9) {
+            try addColumnIfMissing(db.?, t.allocator, "threads", "storage_tier", "TEXT NOT NULL DEFAULT 'hot'");
+            try addColumnIfMissing(db.?, t.allocator, "threads", "last_active_at", "TEXT NOT NULL DEFAULT ''");
+            try addColumnIfMissing(db.?, t.allocator, "threads", "archived_at", "TEXT NOT NULL DEFAULT ''");
+            try addColumnIfMissing(db.?, t.allocator, "threads", "archive_mode", "TEXT NOT NULL DEFAULT ''");
+            try addColumnIfMissing(db.?, t.allocator, "threads", "archive_digest", "TEXT NOT NULL DEFAULT ''");
+            try addColumnIfMissing(db.?, t.allocator, "threads", "archive_bytes", "INTEGER NOT NULL DEFAULT 0");
+        }
+        try sqlite.exec(db.?, sql);
+    }
+    try sqlite.exec(db.?, "PRAGMA user_version=10; PRAGMA foreign_keys=ON;");
+    try sqlite.exec(db.?,
+        \\CREATE TABLE bots (
+        \\    id TEXT PRIMARY KEY,
+        \\    data TEXT NOT NULL
+        \\);
+        \\CREATE TABLE bot_messages (
+        \\    id TEXT PRIMARY KEY,
+        \\    bot_id TEXT NOT NULL,
+        \\    conversation_id TEXT NOT NULL DEFAULT '',
+        \\    role TEXT NOT NULL,
+        \\    content TEXT NOT NULL,
+        \\    client_id TEXT,
+        \\    fingerprint TEXT NOT NULL DEFAULT '',
+        \\    parent_id TEXT,
+        \\    created_at TEXT NOT NULL DEFAULT '',
+        \\    routine_id TEXT NOT NULL DEFAULT '',
+        \\    routine_name TEXT NOT NULL DEFAULT '',
+        \\    scheduled_for INTEGER NOT NULL DEFAULT 0,
+        \\    UNIQUE(bot_id, client_id),
+        \\    UNIQUE(bot_id, parent_id)
+        \\);
+        \\CREATE INDEX bot_messages_bot ON bot_messages(bot_id);
+        \\CREATE INDEX bot_inbox ON bot_messages(bot_id,role,conversation_id);
+        \\CREATE TRIGGER bot_project_removed AFTER DELETE ON projects
+        \\BEGIN
+        \\    UPDATE bots SET data = json_set(data, '$.invalidated', json('true'),
+        \\                                     '$.version', json_extract(data, '$.version') + 1)
+        \\    WHERE json_extract(data, '$.project_id') = OLD.id;
+        \\    UPDATE bot_messages SET role='interrupted' WHERE role='queued' AND
+        \\        bot_id IN (SELECT id FROM bots WHERE json_extract(data, '$.project_id')=OLD.id);
+        \\END;
+        \\CREATE VIEW bot_messages_summary AS SELECT id, bot_id, role FROM bot_messages;
+        \\INSERT INTO projects(id, path, data) VALUES('p1', '/tmp/p1', '{}');
+        \\INSERT INTO bots(id, data) VALUES('b1', '{"id":"b1","project_id":"p1","version":1,"invalidated":false}');
+        \\INSERT INTO bot_messages(id, bot_id, conversation_id, role, content) VALUES('u1', 'b1', 'c1', 'user', 'hello');
+        \\INSERT INTO bot_messages(id, bot_id, conversation_id, parent_id, role, content) VALUES('a1', 'b1', 'c1', 'u1', 'assistant', 'part1');
+        \\INSERT INTO bot_messages(id, bot_id, conversation_id, role, content) VALUES('q1', 'b1', 'c1', 'queued', 'pending');
+    );
+
+    // Full migrate must succeed even with bot_project_removed trigger and dependent view present.
+    try migrate(db.?, t.allocator, null);
+    // Re-running migrate must be a clean no-op.
+    try migrate(db.?, t.allocator, null);
+
+    // Foreign keys must remain enabled after table rebuild.
+    try t.expectEqual(@as(i64, 1), try queryInt(db.?, "PRAGMA foreign_keys"));
+    // Segmented assistant replies sharing (bot_id, parent_id) must now succeed.
+    try sqlite.exec(db.?, "INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content,segment_step) VALUES('a2','b1','c1','u1','assistant','part2',1);");
+    try t.expectEqual(@as(i64, 4), try queryInt(db.?, "SELECT COUNT(*) FROM bot_messages"));
+    // Dependent view must still exist and query the rebuilt table.
+    try t.expectEqual(@as(i64, 4), try queryInt(db.?, "SELECT COUNT(*) FROM bot_messages_summary"));
+    // Dependent trigger bot_project_removed must still exist and fire on project deletion.
+    try t.expectEqual(@as(i64, 1), try queryInt(db.?, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='bot_project_removed'"));
+    try sqlite.exec(db.?, "DELETE FROM projects WHERE id='p1';");
+    try t.expectEqual(@as(i64, 1), try queryInt(db.?, "SELECT COUNT(*) FROM bot_messages WHERE id='q1' AND role='interrupted'"));
+    try t.expectEqual(@as(i64, 1), try queryInt(db.?, "SELECT COUNT(*) FROM bots WHERE id='b1' AND json_extract(data,'$.invalidated')=1"));
 }

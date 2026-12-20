@@ -1,4 +1,5 @@
 pub const ipc_client = @import("ipc_client.zig");
+pub const v2_conn = @import("v2_conn.zig");
 pub const daemon = @import("daemon.zig");
 pub const worker = @import("worker.zig");
 pub const protocol = @import("protocol.zig");

@@ -33,7 +33,11 @@ pub fn list(ar: Allocator, st: *Store, bot: wire.Bot) ![]const Routine {
         \\ WHEN m.role='user' THEN 'running' ELSE coalesce(m.role,'') END,
         \\ '$.last_result',substr(coalesce(msg.content,''),1,240))
         \\FROM bot_routines s LEFT JOIN bot_messages m ON m.id=s.last_message
-        \\LEFT JOIN bot_messages msg ON msg.bot_id=s.bot_id AND msg.parent_id=m.id
+        \\LEFT JOIN bot_messages msg ON msg.rowid=(
+        \\ SELECT r.rowid FROM bot_messages r
+        \\ WHERE r.bot_id=s.bot_id AND r.parent_id=m.id AND r.fingerprint<>'segment'
+        \\ ORDER BY (r.role='error') DESC, r.rowid DESC LIMIT 1
+        \\)
         \\WHERE s.bot_id=? AND s.conversation_id=? ORDER BY s.next_at=0,s.next_at,s.rowid DESC
     , &.{ bot.id, bot.conversation_id });
 }

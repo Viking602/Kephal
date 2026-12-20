@@ -348,6 +348,16 @@ pub const FrameRateRange = struct {
             return init(display_max_hz, display_max_hz, display_max_hz);
         }
         const speed = if (std.math.isFinite(speed_dip_per_s)) @abs(speed_dip_per_s) else 0;
+        if (display_max_hz > 122) {
+            // High-refresh desktop displays (144/160/240/250/500 Hz): sustain full ceiling during
+            // active scroll and hold >= 120 Hz on slow deceleration tails to avoid 60 Hz judder.
+            const floor_hz = @min(display_max_hz, @as(u32, 120));
+            const raw: FrameRateRange = if (speed >= 120.0)
+                init(floor_hz, display_max_hz, display_max_hz)
+            else
+                init(floor_hz, floor_hz, floor_hz);
+            return raw.clamp(display_max_hz);
+        }
         const raw: FrameRateRange = if (speed >= 180.0)
             init(@min(display_max_hz, 80), display_max_hz, display_max_hz)
         else if (speed >= 45.0)
@@ -533,6 +543,11 @@ test "FrameRateRange.forVelocity steps down smoothly and merges without throttli
     try std.testing.expectEqual(@as(u32, 60), tail.preferred);
     // 60 Hz panels never drop active scroll below native 60 Hz.
     try std.testing.expectEqual(@as(u32, 60), FrameRateRange.forVelocity(5, 60).preferred);
+    // High-refresh desktop displays (> 122 Hz) stay >= 120 Hz on deceleration tails.
+    try std.testing.expectEqual(@as(u32, 250), FrameRateRange.forVelocity(400, 250).preferred);
+    try std.testing.expectEqual(@as(u32, 120), FrameRateRange.forVelocity(30, 250).preferred);
+    try std.testing.expectEqual(@as(u32, 160), FrameRateRange.forVelocity(200, 160).preferred);
+    try std.testing.expectEqual(@as(u32, 120), FrameRateRange.forVelocity(30, 160).preferred);
     const combined = FrameRateRange.subtle(120).merge(fast);
     try std.testing.expectEqual(@as(u32, 120), combined.preferred);
     try std.testing.expectEqual(@as(u32, 80), combined.min);

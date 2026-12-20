@@ -140,7 +140,7 @@ fn quotaProviderKey(raw: m.Str) m.Str {
 }
 
 fn isNonOAuthAccount(runtime_id: m.Str, account: m.protocol.AccountInfo) bool {
-    if (!account.logged_in) return true;
+    if (!account.isUsable()) return true;
     const method = std.mem.trim(u8, account.auth_method, " \t\r\n");
     const endpoint = std.mem.trim(u8, account.endpoint, " \t\r\n");
     if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return true;
@@ -161,6 +161,7 @@ fn cockpitCards(allocator: std.mem.Allocator, data: *const m.SettingsData) ![]co
     for (g.runtime_ids, g.runtime_names) |key, name| {
         const rt = g.runtime(data, key) orelse continue;
         const account = rt.Account orelse m.protocol.AccountInfo{};
+        if (account.isExpired()) continue;
         if (rt.Quota == null and isNonOAuthAccount(key, account)) continue;
         try cards.append(allocator, .{
             .builtin = true,
@@ -342,15 +343,8 @@ pub fn paint(p: *Pane) !void {
     const now = nowSeconds();
     const today = LocalTime.from(now) orelse return error.InvalidLocalTime;
 
-    // 0. Live quota refresh status / result / error feedback (#27)
-    if (s.data.quotas_loading) {
-        try l.banner(p, s.local("Refreshing quota from connected providers…", "正在查询最新配额…"), .info);
-    } else if (s.data.quotas_refresh_error.len > 0) {
-        const msg = try f.fmt("{s}: {s}", .{ s.local("Quota refresh failed", "配额刷新失败"), s.data.quotas_refresh_error });
-        try l.banner(p, msg, .danger);
-    } else if (s.data.quotas_refresh_ok) {
-        try l.banner(p, s.local("Quota refreshed.", "配额已刷新。"), .success);
-    }
+    // Quota refreshes run silently (the header button reflects loading state without
+    // inserting a notification banner or shifting the cockpit layout).
 
     // 1. Quota Cockpit (header + 2x2 / 3-col radial dial cards or compact rows)
     try cockpitDeck(p, cockpit, now, today);

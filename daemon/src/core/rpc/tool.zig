@@ -3,9 +3,9 @@
 //! subagents. The bridge adds Token and ThreadID (the calling session) to the
 //! tool arguments. Claims and sibling messages stay in router.zig.
 //!
-//! tool.ask_user, tool.subagent_start and tool.subagent_wait wait for a person or a
-//! child run. They are registered with `.blocking = true`, so they run without
-//! `actor_mu` and lock it only for short store accesses (see registry.zig).
+//! tool.ask_user, tool.subagent_start, tool.subagent_wait, tool.thread_history_search
+//! and tool.thread_history_read are registered with `.blocking = true`, so they run
+//! without `actor_mu` and lock it only for short store accesses (see registry.zig).
 const std = @import("std");
 const shared = @import("shared");
 const rpc = @import("registry.zig");
@@ -20,6 +20,8 @@ const RawBuilder = shared.json_raw.RawBuilder;
 
 pub const methods = [_]rpc.Method{
     .{ .method = "tool.thread_list", .handle = threadList },
+    .{ .method = "tool.thread_history_search", .handle = threadHistorySearch, .blocking = true },
+    .{ .method = "tool.thread_history_read", .handle = threadHistoryRead, .blocking = true },
     .{ .method = "tool.task_status", .handle = taskStatus },
     .{ .method = "tool.artifact_publish", .handle = artifactPublish },
     .{ .method = "tool.artifact_read", .handle = artifactRead },
@@ -1063,6 +1065,509 @@ fn subagentCancel(ctx: *const rpc.Ctx) ![]u8 {
     errdefer rb.deinit(a);
     var done = false;
     try subagentJsonLocked(a, store(ctx), rec, &rb, &done);
+    return rb.buf.toOwnedSlice(a);
+}
+
+// ── tool.thread_history_search / tool.thread_history_read ────────────────────
+
+const HistoryTimelineRow = struct {
+    ID: []const u8 = "",
+    RunID: []const u8 = "",
+    Runtime: []const u8 = "",
+    Seq: i64 = 0,
+    Kind: []const u8 = "",
+    Title: []const u8 = "",
+    Text: []const u8 = "",
+    OutputHead: []const u8 = "",
+    OutputTail: []const u8 = "",
+    Status: []const u8 = "",
+};
+
+fn indexOfIgnoreCaseAscii(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+fn entryBodyForHistoryAlloc(a: Allocator, row: HistoryTimelineRow) ![]u8 {
+    const text_t = std.mem.trim(u8, row.Text, " \t\r\n");
+    const head_t = std.mem.trim(u8, row.OutputHead, " \t\r\n");
+    const tail_t = std.mem.trim(u8, row.OutputTail, " \t\r\n");
+    if (std.mem.eql(u8, row.Kind, "tool")) {
+        if (head_t.len > 0 and tail_t.len > 0 and !std.mem.eql(u8, head_t, tail_t)) {
+            return std.fmt.allocPrint(a, "{s}\n…\n{s}", .{ head_t, tail_t });
+        }
+        if (tail_t.len > 0) return a.dupe(u8, tail_t);
+        if (head_t.len > 0) return a.dupe(u8, head_t);
+    }
+    if (text_t.len > 0) return a.dupe(u8, text_t);
+    if (tail_t.len > 0) return a.dupe(u8, tail_t);
+    if (head_t.len > 0) return a.dupe(u8, head_t);
+    return a.dupe(u8, "");
+}
+
+fn sliceUtf8Window(s: []const u8, offset: usize, max_bytes: usize) struct { slice: []const u8, next_offset: ?usize } {
+    if (offset >= s.len) return .{ .slice = "", .next_offset = null };
+    var start = offset;
+    while (start < s.len and (s[start] & 0xC0) == 0x80) : (start += 1) {}
+    if (start >= s.len) return .{ .slice = "", .next_offset = null };
+    const raw_end = @min(s.len, start + max_bytes);
+    var end = raw_end;
+    if (end < s.len) {
+        while (end > start and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+        if (end == start) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(s[start]) catch 1;
+            end = @min(s.len, start + seq_len);
+        }
+    }
+    return .{
+        .slice = s[start..end],
+        .next_offset = if (end < s.len) end else null,
+    };
+}
+
+fn matchKindFilter(kind: []const u8, kinds: ?[]const []const u8) bool {
+    const list = kinds orelse return true;
+    if (list.len == 0) return true;
+    for (list) |k| {
+        if (std.ascii.eqlIgnoreCase(k, kind)) return true;
+        if (std.ascii.eqlIgnoreCase(k, "input") and std.ascii.eqlIgnoreCase(kind, "user")) return true;
+    }
+    return false;
+}
+
+fn queryTimelinePageLocked(
+    ctx: *const rpc.Ctx,
+    thread_id: []const u8,
+    after_seq: i64,
+    before_seq: i64,
+    limit: i64,
+) !Store.TimelinePage {
+    const d = ctx.daemon;
+    d.actor_mu.lockUncancelable(io());
+    defer d.actor_mu.unlock(io());
+    return d.store.queryThreadTimelinePageAlloc(thread_id, after_seq, before_seq, limit);
+}
+
+/// On-demand keyword search across the calling thread's full persisted timeline (hot + warm + `.karc`).
+/// Blocking: acquires `actor_mu` only per page read and keeps at most `limit` top-ranked hits in memory.
+fn threadHistorySearch(ctx: *const rpc.Ctx) ![]u8 {
+    const a = ctx.a;
+    const P = struct {
+        ThreadID: []const u8 = "",
+        query: []const u8 = "",
+        kinds: ?[]const []const u8 = null,
+        limit: i64 = 8,
+    };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try requireThread(p.value.ThreadID);
+    const query = std.mem.trim(u8, p.value.query, " \t\r\n");
+    if (query.len == 0) return error.InvalidParams;
+    const limit: usize = @intCast(std.math.clamp(p.value.limit, 1, 20));
+
+    var q_tokens: std.ArrayList([]const u8) = .empty;
+    defer q_tokens.deinit(a);
+    var tok_it = std.mem.tokenizeAny(u8, query, " \t\r\n");
+    while (tok_it.next()) |t| {
+        if (t.len > 0 and q_tokens.items.len < 8) try q_tokens.append(a, t);
+    }
+    if (q_tokens.items.len == 0) return error.InvalidParams;
+
+    const Hit = struct {
+        seq: i64,
+        kind: []u8,
+        runtime: []u8,
+        title: []u8,
+        status: []u8,
+        score: usize,
+        snippet: []u8,
+
+        fn deinit(self: @This(), alloc: Allocator) void {
+            if (self.kind.len > 0) alloc.free(self.kind);
+            if (self.runtime.len > 0) alloc.free(self.runtime);
+            if (self.title.len > 0) alloc.free(self.title);
+            if (self.status.len > 0) alloc.free(self.status);
+            if (self.snippet.len > 0) alloc.free(self.snippet);
+        }
+    };
+    var hits: std.ArrayList(Hit) = .empty;
+    defer {
+        for (hits.items) |h| h.deinit(a);
+        hits.deinit(a);
+    }
+    var total_matches: usize = 0;
+
+    var before_seq: i64 = 0;
+    var pages: usize = 0;
+    const max_pages: usize = 200;
+    while (pages < max_pages) : (pages += 1) {
+        const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, 0, before_seq, 1000);
+        defer ctx.daemon.store.allocator.free(page.entries_json);
+        const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+
+        var min_page_seq: i64 = std.math.maxInt(i64);
+        var prev_seq_in_page: ?i64 = null;
+        for (parsed.value) |row| {
+            if (before_seq > 0 and row.Seq >= before_seq) continue;
+            if (row.Seq < min_page_seq) min_page_seq = row.Seq;
+            if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
+            if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
+            if (!matchKindFilter(row.Kind, p.value.kinds)) continue;
+            if (prev_seq_in_page != null and prev_seq_in_page.? == row.Seq) continue;
+            prev_seq_in_page = row.Seq;
+
+            const body = try entryBodyForHistoryAlloc(a, row);
+            defer a.free(body);
+
+            var score: usize = 0;
+            var first_pos: ?usize = null;
+            if (indexOfIgnoreCaseAscii(body, query)) |pos| {
+                score += 4;
+                first_pos = pos;
+            } else if (indexOfIgnoreCaseAscii(row.Title, query) != null) {
+                score += 4;
+            }
+            for (q_tokens.items) |qt| {
+                if (indexOfIgnoreCaseAscii(body, qt)) |pos| {
+                    score += 1;
+                    if (first_pos == null) first_pos = pos;
+                } else if (indexOfIgnoreCaseAscii(row.Title, qt) != null) {
+                    score += 1;
+                }
+            }
+            if (score == 0) continue;
+
+            total_matches += 1;
+            var replace_idx: ?usize = null;
+            if (hits.items.len >= limit) {
+                var worst_idx: usize = 0;
+                for (hits.items[1..], 1..) |cand, ci| {
+                    const cur = hits.items[worst_idx];
+                    if (cand.score < cur.score or (cand.score == cur.score and cand.seq < cur.seq)) {
+                        worst_idx = ci;
+                    }
+                }
+                const worst = hits.items[worst_idx];
+                if (score < worst.score or (score == worst.score and row.Seq <= worst.seq)) continue;
+                replace_idx = worst_idx;
+            }
+
+            const center = first_pos orelse 0;
+            const win_start = if (center > 96) center - 96 else 0;
+            const win = sliceUtf8Window(body, win_start, 320);
+            const snippet = if (win_start > 0 and win.next_offset != null)
+                try std.fmt.allocPrint(a, "…{s}…", .{win.slice})
+            else if (win_start > 0)
+                try std.fmt.allocPrint(a, "…{s}", .{win.slice})
+            else if (win.next_offset != null)
+                try std.fmt.allocPrint(a, "{s}…", .{win.slice})
+            else
+                try a.dupe(u8, win.slice);
+            errdefer a.free(snippet);
+            const kind_dup = try a.dupe(u8, row.Kind);
+            errdefer if (kind_dup.len > 0) a.free(kind_dup);
+            const rt_dup = try a.dupe(u8, row.Runtime);
+            errdefer if (rt_dup.len > 0) a.free(rt_dup);
+            const title_dup = try a.dupe(u8, truncUtf8(row.Title, 120));
+            errdefer if (title_dup.len > 0) a.free(title_dup);
+            const status_dup = try a.dupe(u8, row.Status);
+            errdefer if (status_dup.len > 0) a.free(status_dup);
+            const hit: Hit = .{
+                .seq = row.Seq,
+                .kind = kind_dup,
+                .runtime = rt_dup,
+                .title = title_dup,
+                .status = status_dup,
+                .score = score,
+                .snippet = snippet,
+            };
+            if (replace_idx) |ri| {
+                hits.items[ri].deinit(a);
+                hits.items[ri] = hit;
+            } else {
+                try hits.append(a, hit);
+            }
+        }
+
+        if (!page.has_older or min_page_seq == std.math.maxInt(i64) or min_page_seq <= 1) break;
+        if (before_seq > 0 and min_page_seq >= before_seq) break;
+        before_seq = min_page_seq;
+    }
+
+    // Highest score first, tie-break by newest seq.
+    std.mem.sort(Hit, hits.items, {}, struct {
+        fn lessThan(_: void, lhs: Hit, rhs: Hit) bool {
+            if (lhs.score != rhs.score) return lhs.score > rhs.score;
+            return lhs.seq > rhs.seq;
+        }
+    }.lessThan);
+
+    var rb: RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &f, "thread_id", p.value.ThreadID);
+    try rb.fieldString(a, &f, "query", query);
+    try rb.fieldInt(a, &f, "total_matches", @as(i64, @intCast(total_matches)));
+    try rb.fieldKey(a, &f, "matches");
+    try rb.beginArray(a);
+    for (hits.items, 0..) |h, idx| {
+        if (idx > 0) try rb.appendByte(a, ',');
+        var mf = true;
+        try rb.beginObject(a);
+        try rb.fieldInt(a, &mf, "seq", h.seq);
+        try rb.fieldString(a, &mf, "kind", h.kind);
+        if (h.runtime.len > 0) try rb.fieldString(a, &mf, "runtime", h.runtime);
+        if (h.title.len > 0) try rb.fieldString(a, &mf, "title", h.title);
+        if (h.status.len > 0) try rb.fieldString(a, &mf, "status", h.status);
+        try rb.fieldString(a, &mf, "snippet", h.snippet);
+        try rb.endObject(a);
+    }
+    try rb.endArray(a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// On-demand paginated reader for specific seqs or seq ranges of the calling thread.
+/// Blocking: acquires `actor_mu` only per page read and keeps at most 20 items in memory.
+fn threadHistoryRead(ctx: *const rpc.Ctx) ![]u8 {
+    const a = ctx.a;
+    const P = struct {
+        ThreadID: []const u8 = "",
+        seqs: ?[]const i64 = null,
+        seq_start: i64 = 0,
+        seq_end: i64 = 0,
+        max_chars_per_item: i64 = 3000,
+        offset: i64 = 0,
+    };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try requireThread(p.value.ThreadID);
+
+    const max_chars: usize = @intCast(std.math.clamp(p.value.max_chars_per_item, 256, 8000));
+    const offset: usize = if (p.value.offset > 0) @intCast(p.value.offset) else 0;
+
+    const ReadItem = struct {
+        seq: i64,
+        kind: []u8,
+        runtime: []u8,
+        title: []u8,
+        status: []u8,
+        text: []u8,
+        total_bytes: i64,
+        next_offset: ?i64,
+
+        fn deinit(self: @This(), alloc: Allocator) void {
+            if (self.kind.len > 0) alloc.free(self.kind);
+            if (self.runtime.len > 0) alloc.free(self.runtime);
+            if (self.title.len > 0) alloc.free(self.title);
+            if (self.status.len > 0) alloc.free(self.status);
+            if (self.text.len > 0) alloc.free(self.text);
+        }
+    };
+    var collected: std.ArrayList(ReadItem) = .empty;
+    defer {
+        for (collected.items) |it| it.deinit(a);
+        collected.deinit(a);
+    }
+
+    const pushBounded = struct {
+        fn push(alloc: Allocator, list: *std.ArrayList(ReadItem), max_cap: usize, row: HistoryTimelineRow, off: usize, max_c: usize) !void {
+            for (list.items) |it| if (it.seq == row.Seq) return;
+            var replace_idx: ?usize = null;
+            if (list.items.len >= max_cap) {
+                var max_idx: usize = 0;
+                for (list.items[1..], 1..) |cand, ci| {
+                    if (cand.seq > list.items[max_idx].seq) max_idx = ci;
+                }
+                if (row.Seq >= list.items[max_idx].seq) return;
+                replace_idx = max_idx;
+            }
+            const body = try entryBodyForHistoryAlloc(alloc, row);
+            defer alloc.free(body);
+            const win = sliceUtf8Window(body, off, max_c);
+            const kind_dup = try alloc.dupe(u8, row.Kind);
+            errdefer if (kind_dup.len > 0) alloc.free(kind_dup);
+            const rt_dup = try alloc.dupe(u8, row.Runtime);
+            errdefer if (rt_dup.len > 0) alloc.free(rt_dup);
+            const title_dup = try alloc.dupe(u8, truncUtf8(row.Title, 160));
+            errdefer if (title_dup.len > 0) alloc.free(title_dup);
+            const status_dup = try alloc.dupe(u8, row.Status);
+            errdefer if (status_dup.len > 0) alloc.free(status_dup);
+            const text_dup = try alloc.dupe(u8, win.slice);
+            errdefer if (text_dup.len > 0) alloc.free(text_dup);
+            const item: ReadItem = .{
+                .seq = row.Seq,
+                .kind = kind_dup,
+                .runtime = rt_dup,
+                .title = title_dup,
+                .status = status_dup,
+                .text = text_dup,
+                .total_bytes = @as(i64, @intCast(body.len)),
+                .next_offset = if (win.next_offset) |no| @as(i64, @intCast(no)) else null,
+            };
+            if (replace_idx) |ri| {
+                list.items[ri].deinit(alloc);
+                list.items[ri] = item;
+            } else {
+                try list.append(alloc, item);
+            }
+        }
+    }.push;
+
+    const max_items: usize = 20;
+    const max_pages: usize = 200;
+
+    if (p.value.seqs) |seq_list| {
+        if (seq_list.len > 0) {
+            var wanted: std.AutoHashMapUnmanaged(i64, void) = .empty;
+            defer wanted.deinit(a);
+            var min_s: i64 = std.math.maxInt(i64);
+            var max_s: i64 = 0;
+            for (seq_list) |s| {
+                if (s <= 0) continue;
+                try wanted.put(a, s, {});
+                if (s < min_s) min_s = s;
+                if (s > max_s) max_s = s;
+            }
+            if (wanted.count() > 0) {
+                var before_seq: i64 = max_s + 1;
+                var pages: usize = 0;
+                while (pages < max_pages) : (pages += 1) {
+                    if (wanted.count() <= max_items and collected.items.len >= wanted.count()) break;
+                    const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, 0, before_seq, 500);
+                    defer ctx.daemon.store.allocator.free(page.entries_json);
+                    const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
+                    defer parsed.deinit();
+
+                    var min_page_seq: i64 = std.math.maxInt(i64);
+                    for (parsed.value) |row| {
+                        if (row.Seq >= before_seq) continue;
+                        if (row.Seq < min_page_seq) min_page_seq = row.Seq;
+                        if (row.Seq < min_s) continue;
+                        if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
+                        if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
+                        if (!wanted.contains(row.Seq)) continue;
+                        try pushBounded(a, &collected, max_items, row, offset, max_chars);
+                    }
+                    if (!page.has_older or min_page_seq == std.math.maxInt(i64) or min_page_seq <= min_s or min_page_seq >= before_seq) break;
+                    before_seq = min_page_seq;
+                }
+            }
+        }
+    } else if (p.value.seq_start > 0 or p.value.seq_end > 0) {
+        const has_valid_range = !(p.value.seq_start > 0 and p.value.seq_end > 0 and p.value.seq_end < p.value.seq_start);
+        if (has_valid_range) {
+            if (p.value.seq_start > 1 and p.value.seq_end == 0) {
+                var after_seq: i64 = p.value.seq_start - 1;
+                var pages: usize = 0;
+                while (pages < max_pages and collected.items.len < max_items) : (pages += 1) {
+                    const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, after_seq, 0, 100);
+                    defer ctx.daemon.store.allocator.free(page.entries_json);
+                    const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
+                    defer parsed.deinit();
+                    if (parsed.value.len == 0) break;
+                    var max_page_seq: i64 = after_seq;
+                    for (parsed.value) |row| {
+                        if (row.Seq > max_page_seq) max_page_seq = row.Seq;
+                        if (row.Seq < p.value.seq_start) continue;
+                        if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
+                        if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
+                        try pushBounded(a, &collected, max_items, row, offset, max_chars);
+                        if (collected.items.len >= max_items) break;
+                    }
+                    if (parsed.value.len < 100 or max_page_seq <= after_seq) break;
+                    after_seq = max_page_seq;
+                }
+            } else {
+                var before_seq: i64 = if (p.value.seq_end > 0) p.value.seq_end + 1 else 0;
+                var pages: usize = 0;
+                while (pages < max_pages) : (pages += 1) {
+                    const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, 0, before_seq, 500);
+                    defer ctx.daemon.store.allocator.free(page.entries_json);
+                    const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
+                    defer parsed.deinit();
+
+                    var min_page_seq: i64 = std.math.maxInt(i64);
+                    for (parsed.value) |row| {
+                        if (before_seq > 0 and row.Seq >= before_seq) continue;
+                        if (row.Seq < min_page_seq) min_page_seq = row.Seq;
+                        if (p.value.seq_start > 0 and row.Seq < p.value.seq_start) continue;
+                        if (p.value.seq_end > 0 and row.Seq > p.value.seq_end) continue;
+                        if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
+                        if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
+                        try pushBounded(a, &collected, max_items, row, offset, max_chars);
+                    }
+                    if (p.value.seq_start == 0 and collected.items.len >= max_items) break;
+                    if (!page.has_older or min_page_seq == std.math.maxInt(i64)) break;
+                    if (p.value.seq_start > 0 and min_page_seq <= p.value.seq_start) break;
+                    if (before_seq > 0 and min_page_seq >= before_seq) break;
+                    before_seq = min_page_seq;
+                }
+            }
+        }
+    } else {
+        var before_seq: i64 = 0;
+        var pages: usize = 0;
+        while (pages < max_pages and collected.items.len < 10) : (pages += 1) {
+            const page = try queryTimelinePageLocked(ctx, p.value.ThreadID, 0, before_seq, 100);
+            defer ctx.daemon.store.allocator.free(page.entries_json);
+            const parsed = try std.json.parseFromSlice([]const HistoryTimelineRow, a, page.entries_json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            var min_page_seq: i64 = std.math.maxInt(i64);
+            var i: usize = parsed.value.len;
+            while (i > 0) {
+                i -= 1;
+                const row = parsed.value[i];
+                if (before_seq > 0 and row.Seq >= before_seq) continue;
+                if (row.Seq < min_page_seq) min_page_seq = row.Seq;
+                if (std.mem.eql(u8, row.Kind, "thinking") or std.mem.eql(u8, row.Kind, "reasoning")) continue;
+                if (std.mem.startsWith(u8, row.ID, "usage-carry-")) continue;
+                try pushBounded(a, &collected, 10, row, offset, max_chars);
+                if (collected.items.len >= 10) break;
+            }
+            if (!page.has_older or min_page_seq == std.math.maxInt(i64) or (before_seq > 0 and min_page_seq >= before_seq)) break;
+            before_seq = min_page_seq;
+        }
+    }
+
+    std.mem.sort(ReadItem, collected.items, {}, struct {
+        fn lessThan(_: void, lhs: ReadItem, rhs: ReadItem) bool {
+            return lhs.seq < rhs.seq;
+        }
+    }.lessThan);
+
+    var rb: RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &f, "thread_id", p.value.ThreadID);
+    try rb.fieldKey(a, &f, "items");
+    try rb.beginArray(a);
+    for (collected.items, 0..) |item, idx| {
+        if (idx > 0) try rb.appendByte(a, ',');
+        var item_f = true;
+        try rb.beginObject(a);
+        try rb.fieldInt(a, &item_f, "seq", item.seq);
+        try rb.fieldString(a, &item_f, "kind", item.kind);
+        if (item.runtime.len > 0) try rb.fieldString(a, &item_f, "runtime", item.runtime);
+        if (item.title.len > 0) try rb.fieldString(a, &item_f, "title", item.title);
+        if (item.status.len > 0) try rb.fieldString(a, &item_f, "status", item.status);
+        try rb.fieldString(a, &item_f, "text", item.text);
+        try rb.fieldInt(a, &item_f, "total_bytes", item.total_bytes);
+        if (item.next_offset) |no| {
+            try rb.fieldInt(a, &item_f, "next_offset", no);
+        }
+        try rb.endObject(a);
+    }
+    try rb.endArray(a);
+    try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
 }
 

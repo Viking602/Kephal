@@ -221,6 +221,87 @@ pub const Group = struct {
     rows: std.ArrayList(Row) = .empty,
 };
 
+pub fn officialAccount(runtime_id: Str, account: b.p.AccountInfo) bool {
+    if (!account.isUsable()) return false;
+    const method = std.mem.trim(u8, account.auth_method, " \r\n\t");
+    const endpoint = std.mem.trim(u8, account.endpoint, " \r\n\t");
+    if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return false;
+    for ([_]Str{
+        "custom_providers", "custom_provider",   "codex_bridge",
+        "auth_token",       "api_key",           "apikey",
+        "openai_api_key",   "anthropic_api_key", "gemini-api-key",
+        "gemini_api_key",   "bearer",            "token",
+        "none",             "unknown",
+    }) |blocked| {
+        if (std.ascii.eqlIgnoreCase(method, blocked)) return false;
+    }
+    return true;
+}
+
+fn providerConfigExpired(f: *const b.Frame, provider_id: Str) bool {
+    if (provider_id.len == 0) return false;
+    if (f.store.settings) |sets| for (sets.value.settings.model_providers orelse &.{}) |p| {
+        if (b.same(p.id, provider_id)) return b.p.providerOAuthExpired(p, f.s.provider_oauth);
+    };
+    for (f.s.provider_oauth) |st| {
+        if (b.same(st.provider_id, provider_id)) return st.isExpired();
+    }
+    return false;
+}
+
+pub fn selectionAccountExpired(f: *const b.Frame, selected: b.Model) bool {
+    if (selected.provider.len > 0) return providerConfigExpired(f, selected.provider);
+    const rt_id = canonical(selected.runtime);
+    if (std.ascii.startsWithIgnoreCase(selected.model, "openai-codex/")) {
+        // Shared Codex OAuth model on dim/pi/opencode (or Pi's own openai-codex OAuth).
+        if (b.same(rt_id, "pi")) {
+            for (f.s.runtimes) |rt| {
+                if (b.same(runtimeID(rt), "pi")) {
+                    if (rt.Account) |acc| {
+                        if (b.p.modelBelongsToExpiredOAuthProvider("pi", selected.model, acc)) return true;
+                        for (acc.oauth_providers orelse &.{}) |op| {
+                            if (b.same(op.id, "openai-codex") and op.isUsable()) return false;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        for (f.s.runtimes) |rt| {
+            if (!b.same(runtimeID(rt), "codex")) continue;
+            if (rt.Account) |acc| return acc.isExpired() or !officialAccount("codex", acc);
+            return false;
+        }
+    }
+    for (f.s.runtimes) |rt| {
+        if (!b.same(runtimeID(rt), rt_id)) continue;
+        const acc = rt.Account orelse return false;
+        if (b.same(rt_id, "opencode")) {
+            return b.p.modelBelongsToExpiredOAuthProvider(rt_id, selected.model, acc);
+        }
+        if (b.same(rt_id, "pi")) {
+            if (acc.isExpired()) return true;
+            return b.p.modelBelongsToExpiredOAuthProvider(rt_id, selected.model, acc);
+        }
+        return acc.isExpired();
+    }
+    return false;
+}
+
+pub fn modelUsableForRuntime(f: *const b.Frame, rt: b.p.RuntimeInfo, m: b.p.ModelInfo) bool {
+    const id = runtimeID(rt);
+    if (m.custom_provider_id.len > 0) {
+        return !providerConfigExpired(f, m.custom_provider_id);
+    }
+    const acc = rt.Account orelse return true;
+    if (b.same(id, "opencode")) {
+        return !b.p.modelBelongsToExpiredOAuthProvider(id, m.id, acc);
+    }
+    if (!rt.Available or acc.isExpired() or !officialAccount(id, acc)) return false;
+    if (b.same(id, "pi") and b.p.modelBelongsToExpiredOAuthProvider(id, m.id, acc)) return false;
+    return true;
+}
+
 pub const Catalog = struct {
     groups: std.ArrayList(Group) = .empty,
     a: std.mem.Allocator,
@@ -263,11 +344,13 @@ pub const Catalog = struct {
             const check_codex_shared = share_codex_oauth and is_codex and selected.provider.len == 0;
             if (id.len == 0 or (!full and !b.same(id, selected.runtime) and !check_codex_shared)) continue;
             if (full) _ = try cat.group(id, false, runtimeName(id));
-            const codex_oauth_ready = is_codex and share_codex_oauth and (rt.Account == null or rt.Account.?.logged_in);
+            const codex_oauth_ready = is_codex and share_codex_oauth and rt.Available and
+                (rt.Account == null or officialAccount("codex", rt.Account.?));
             for (rt.Models orelse &.{}) |m| {
                 if (m.id.len == 0) continue;
                 const custom = m.custom_provider_id;
                 if (custom.len > 0 and b.same(id, "agy")) continue;
+                if (!modelUsableForRuntime(f, rt, m)) continue;
                 var row = Row.fromInfo(id, m);
                 row.codex_oauth = is_codex and custom.len == 0;
                 const label = try displayName(cat.a, m.name, m.id);
@@ -307,6 +390,7 @@ pub const Catalog = struct {
         }
         if (f.store.settings) |sets| for (sets.value.settings.model_providers orelse &.{}) |p| {
             if (!p.enabled or (!full and !b.same(p.id, selected.provider))) continue;
+            if (b.p.providerOAuthExpired(p, f.s.provider_oauth)) continue;
             const merge_into_opencode = oc_installed and isOpenCodeGoProvider(p);
             const g = if (merge_into_opencode)
                 try cat.group("opencode", false, runtimeName("opencode"))
@@ -337,7 +421,7 @@ pub const Catalog = struct {
                 }
             }
         };
-        if (selected.model.len > 0 and cat.find(selected) == null) {
+        if (selected.model.len > 0 and cat.find(selected) == null and (!full or !selectionAccountExpired(f, selected))) {
             const custom = selected.provider.len != 0;
             // A click later in this paint can replace the draft's string arena.
             const choice = b.Model{ .runtime = try cat.a.dupe(u8, selected.runtime), .provider = try cat.a.dupe(u8, selected.provider), .model = try cat.a.dupe(u8, selected.model) };

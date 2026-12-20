@@ -1367,25 +1367,152 @@ pub const Daemon = struct {
                 spec.deinit(a);
                 a.destroy(spec);
                 _ = self.releaseThreadLeaseLocked(thread_id, run_id, epoch);
-                // Mark failed so the thread is never stuck active on thread spawn failure.
+                // Mark failed, append a visible timeline error, and broadcast RunFinished so
+                // neither the thread lease nor clients stay stuck on worker thread spawn failure.
+                const spawn_err = "Failed to spawn turn worker thread";
                 var frb: shared.json_raw.RawBuilder = .{};
                 defer frb.deinit(a);
-                var ff = true;
-                frb.beginObject(a) catch return run_json;
-                frb.fieldString(a, &ff, "ID", run_id) catch {};
-                frb.fieldString(a, &ff, "ThreadID", thread_id) catch {};
-                frb.fieldString(a, &ff, "Kind", "agent") catch {};
-                frb.fieldString(a, &ff, "Runtime", effective_rt) catch {};
-                if (model.len > 0) frb.fieldString(a, &ff, "Model", model) catch {};
-                frb.fieldString(a, &ff, "Input", text) catch {};
-                frb.fieldString(a, &ff, "State", "failed") catch {};
-                frb.fieldString(a, &ff, "Detail", "Failed to spawn turn worker thread") catch {};
-                frb.fieldInt(a, &ff, "Epoch", @as(i64, @intCast(epoch))) catch {};
-                frb.endObject(a) catch {};
-                self.store.updateRunJson(run_id, "failed", frb.bytes()) catch {};
+                const built = (struct {
+                    fn build(
+                        alloc: Allocator,
+                        b: *shared.json_raw.RawBuilder,
+                        rid: []const u8,
+                        tid: []const u8,
+                        rt_name: []const u8,
+                        bid: []const u8,
+                        mdl: []const u8,
+                        inp: []const u8,
+                        detail: []const u8,
+                        ep: u64,
+                        cr: []const u8,
+                        now_ts: []const u8,
+                    ) !void {
+                        var ff = true;
+                        try b.beginObject(alloc);
+                        try b.fieldString(alloc, &ff, "ID", rid);
+                        try b.fieldString(alloc, &ff, "ThreadID", tid);
+                        try b.fieldString(alloc, &ff, "Kind", "agent");
+                        try b.fieldString(alloc, &ff, "Runtime", rt_name);
+                        if (bid.len > 0) try b.fieldString(alloc, &ff, "BotID", bid);
+                        if (mdl.len > 0) try b.fieldString(alloc, &ff, "Model", mdl);
+                        try b.fieldString(alloc, &ff, "Input", inp);
+                        try b.fieldString(alloc, &ff, "State", "failed");
+                        try b.fieldString(alloc, &ff, "Detail", detail);
+                        try b.fieldInt(alloc, &ff, "Epoch", @as(i64, @intCast(ep)));
+                        try b.fieldString(alloc, &ff, "CreatedAt", cr);
+                        try b.fieldString(alloc, &ff, "StartedAt", now_ts);
+                        try b.fieldString(alloc, &ff, "FinishedAt", now_ts);
+                        try b.endObject(alloc);
+                    }
+                }).build(a, &frb, run_id, thread_id, effective_rt, bot_id, model, text, spawn_err, epoch, created, iso_now);
+                var fb_buf: [512]u8 = undefined;
+                const failed_bytes: []const u8 = if (built) |_|
+                    frb.bytes()
+                else |_|
+                    std.fmt.bufPrint(
+                        &fb_buf,
+                        "{{\"ID\":{f},\"ThreadID\":{f},\"Kind\":\"agent\",\"State\":\"failed\",\"Detail\":\"Failed to spawn turn worker thread\",\"FinishedAt\":\"{s}\"}}",
+                        .{ std.json.fmt(run_id, .{}), std.json.fmt(thread_id, .{}), iso_now },
+                    ) catch "{\"State\":\"failed\",\"Detail\":\"Failed to spawn turn worker thread\"}";
+                self.store.updateRunJson(run_id, "failed", failed_bytes) catch {};
+                self.appendRunFailureTimelineLocked(thread_id, run_id, effective_rt, spawn_err, iso_now);
+                const fail_seq = self.store.emitEvent("RunFinished", effective_rt, thread_id, run_id, @as(i64, @intCast(epoch)), null) catch 0;
+                self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+                self.broadcastDelta(fail_seq, .{ .runs = true, .threads = true, .timeline = true }, thread_id, .run_upsert, failed_bytes);
+                if (a.dupe(u8, failed_bytes)) |owned_failed| {
+                    a.free(run_json);
+                    return owned_failed;
+                } else |_| {}
             }
         }
         return run_json;
+    }
+
+    fn appendRunFailureTimelineLocked(
+        self: *Daemon,
+        thread_id: []const u8,
+        run_id: []const u8,
+        runtime: []const u8,
+        detail: []const u8,
+        finished_at: []const u8,
+    ) void {
+        if (thread_id.len == 0 or run_id.len == 0) return;
+        const a = self.allocator;
+        const seq = self.store.nextTimelineSeq(thread_id);
+        var eid_buf: [64]u8 = undefined;
+        const eid = std.fmt.bufPrint(&eid_buf, "{s}-result-{d}", .{ run_id, seq }) catch "res";
+        const eff_rt = if (runtime.len > 0) runtime else "codex";
+        const msg = if (detail.len > 0) detail else "Run failed";
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        const built = (struct {
+            fn build(
+                alloc: Allocator,
+                b: *shared.json_raw.RawBuilder,
+                entry_id: []const u8,
+                tid: []const u8,
+                rid: []const u8,
+                rt_name: []const u8,
+                entry_seq: i64,
+                text: []const u8,
+                fin_at: []const u8,
+            ) !void {
+                var f = true;
+                try b.beginObject(alloc);
+                try b.fieldString(alloc, &f, "ID", entry_id);
+                try b.fieldString(alloc, &f, "ThreadID", tid);
+                try b.fieldString(alloc, &f, "RunID", rid);
+                try b.fieldString(alloc, &f, "Runtime", rt_name);
+                try b.fieldInt(alloc, &f, "Seq", entry_seq);
+                try b.fieldString(alloc, &f, "Kind", "result");
+                try b.fieldString(alloc, &f, "Title", "failed");
+                try b.fieldString(alloc, &f, "Text", text);
+                try b.fieldString(alloc, &f, "Status", "failed");
+                try b.fieldString(alloc, &f, "StartedAt", fin_at);
+                try b.fieldString(alloc, &f, "FinishedAt", fin_at);
+                try b.endObject(alloc);
+            }
+        }).build(a, &rb, eid, thread_id, run_id, eff_rt, seq, msg, finished_at);
+        if (built) |_| {
+            self.store.upsertTimelineEntry(eid, thread_id, run_id, seq, rb.bytes()) catch {};
+        } else |_| {}
+    }
+
+    fn failQueuedRunLocked(
+        self: *Daemon,
+        thread_id: []const u8,
+        run_id: []const u8,
+        parsed: *std.json.Parsed(std.json.Value),
+        detail: []const u8,
+    ) bool {
+        var ts_buf: [32]u8 = undefined;
+        const finished_at = executor.formatIsoNowBuf(&ts_buf);
+        const ar = parsed.arena.allocator();
+        const runtime = if (parsed.value == .object) jsonGetStr(parsed.value.object, "Runtime") else "";
+        const eff_rt = if (runtime.len > 0) runtime else "codex";
+        const msg = if (detail.len > 0) detail else "Failed to start queued run";
+        var fb_buf: [512]u8 = undefined;
+        const raw: []const u8 = blk: {
+            if (parsed.value == .object) {
+                if (parsed.value.object.put(ar, "State", .{ .string = "failed" })) |_| {
+                    parsed.value.object.put(ar, "Detail", .{ .string = msg }) catch {};
+                    parsed.value.object.put(ar, "FinishedAt", .{ .string = finished_at }) catch {};
+                    if (std.json.Stringify.valueAlloc(ar, parsed.value, .{})) |s| break :blk s else |_| {}
+                } else |_| {}
+            }
+            break :blk std.fmt.bufPrint(
+                &fb_buf,
+                "{{\"ID\":{f},\"ThreadID\":{f},\"Kind\":\"agent\",\"State\":\"failed\",\"Detail\":{f},\"FinishedAt\":\"{s}\"}}",
+                .{ std.json.fmt(run_id, .{}), std.json.fmt(thread_id, .{}), std.json.fmt(msg, .{}), finished_at },
+            ) catch "{\"State\":\"failed\",\"Detail\":\"Failed to start queued run\"}";
+        };
+        self.store.updateRunJson(run_id, "failed", raw) catch return false;
+        self.appendRunFailureTimelineLocked(thread_id, run_id, eff_rt, msg, finished_at);
+        const ev_seq = self.store.emitEvent("RunFinished", eff_rt, thread_id, run_id, 0, null) catch 0;
+        self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+        self.broadcastDelta(ev_seq, .{ .runs = true, .threads = true, .timeline = true }, thread_id, .run_upsert, raw);
+        task_life.onRunEndedLocked(self, run_id);
+        return true;
     }
 
     pub fn drainThreadQueueLocked(self: *Daemon, thread_id: []const u8) void {
@@ -1424,15 +1551,22 @@ pub const Daemon = struct {
             const q_atts: []rt_core.OwnedAttachment = parseAttachmentsFromJsonValueAlloc(a, obj.get("Attachments")) catch &.{};
             defer freeOwnedAttachments(a, q_atts);
             const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, obj) catch |err| {
-                if (bot_id.len == 0) return;
-                bot_dispatch.failLocked(self, thread_id, q_id, &parsed, @errorName(err)) catch return;
+                if (bot_id.len > 0) {
+                    bot_dispatch.failLocked(self, thread_id, q_id, &parsed, @errorName(err)) catch return;
+                } else {
+                    if (!self.failQueuedRunLocked(thread_id, q_id, &parsed, @errorName(err))) return;
+                }
                 continue;
             };
             a.free(started_json);
             // A thread spawn failure drops its lease synchronously. Finish the
-            // receipt and advance without waiting for a worker that never ran.
-            if (bot_id.len > 0 and !self.thread_leases.contains(thread_id)) {
-                bot_dispatch.failLocked(self, thread_id, q_id, &parsed, "WorkerSpawnFailed") catch return;
+            // receipt/task and advance without waiting for a worker that never ran.
+            if (!self.thread_leases.contains(thread_id)) {
+                if (bot_id.len > 0) {
+                    bot_dispatch.failLocked(self, thread_id, q_id, &parsed, "WorkerSpawnFailed") catch return;
+                } else {
+                    task_life.onRunEndedLocked(self, q_id);
+                }
                 continue;
             }
             task_life.onRunStartedLocked(self, q_id);
@@ -1444,6 +1578,24 @@ pub const Daemon = struct {
     /// Records the session under `RuntimeSessions[run_runtime]` and only updates the
     /// thread's active `ProviderID` if the user has not switched the thread to another agent.
     pub fn updateThreadProviderIdLocked(self: *Daemon, thread_id: []const u8, run_runtime: []const u8, provider_id: []const u8, last_active: []const u8) void {
+        self.updateThreadSessionProgressLocked(thread_id, run_runtime, provider_id, last_active, 0, 0, 0, true);
+    }
+
+    /// Update a thread's bound session ID, synced timeline watermark (`RuntimeSessionSeqs`),
+    /// last reported context occupancy (`RuntimeSessionTokens`), and `ContextWindow` while
+    /// `actor_mu` is held. Pass `advance_handoff = false` for pure control commands so a
+    /// pending cross-agent handoff is preserved for the next real user message.
+    pub fn updateThreadSessionProgressLocked(
+        self: *Daemon,
+        thread_id: []const u8,
+        run_runtime: []const u8,
+        provider_id: []const u8,
+        last_active: []const u8,
+        synced_seq: i64,
+        context_tokens: i64,
+        context_window: i64,
+        advance_handoff: bool,
+    ) void {
         const a = self.allocator;
         const raw = (self.store.getThreadJsonAlloc(thread_id) catch return) orelse return;
         defer a.free(raw);
@@ -1456,18 +1608,39 @@ pub const Daemon = struct {
         const target_rt = if (run_runtime.len > 0) run_runtime else cur_rt;
         const matches_active = target_rt.len == 0 or cur_rt.len == 0 or std.ascii.eqlIgnoreCase(cur_rt, target_rt);
         if (matches_active) {
-            parsed.value.object.put(arena, "ProviderID", .{ .string = pid_dup }) catch return;
-            // A new native session replaces an evicted one (Go clears these after the run).
             if (provider_id.len > 0) {
+                parsed.value.object.put(arena, "ProviderID", .{ .string = pid_dup }) catch return;
+                // A new native session replaces an evicted one (Go clears these after the run).
                 _ = parsed.value.object.orderedRemove("NativeEvicted");
                 _ = parsed.value.object.orderedRemove("HandoffSummary");
             }
+            if (advance_handoff) {
+                _ = parsed.value.object.orderedRemove("PendingHandoffFrom");
+            }
+            if (context_window > 0) {
+                parsed.value.object.put(arena, "ContextWindow", .{ .integer = context_window }) catch {};
+                if (synced_seq > 0) {
+                    parsed.value.object.put(arena, "ContextWindowSeq", .{ .integer = synced_seq }) catch {};
+                }
+            }
         }
         if (target_rt.len > 0) {
-            var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
             const rt_dup = arena.dupe(u8, target_rt) catch return;
-            rs.put(arena, rt_dup, .{ .string = pid_dup }) catch {};
-            parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs }) catch {};
+            if (provider_id.len > 0) {
+                var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
+                rs.put(arena, rt_dup, .{ .string = pid_dup }) catch {};
+                parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs }) catch {};
+            }
+            if (advance_handoff and synced_seq > 0) {
+                var seqs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessionSeqs")) |v| (if (v == .object) v.object else .empty) else .empty;
+                seqs.put(arena, rt_dup, .{ .integer = synced_seq }) catch {};
+                parsed.value.object.put(arena, "RuntimeSessionSeqs", .{ .object = seqs }) catch {};
+            }
+            if (context_tokens > 0) {
+                var toks: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessionTokens")) |v| (if (v == .object) v.object else .empty) else .empty;
+                toks.put(arena, rt_dup, .{ .integer = context_tokens }) catch {};
+                parsed.value.object.put(arena, "RuntimeSessionTokens", .{ .object = toks }) catch {};
+            }
         }
         if (last_active.len > 0) {
             parsed.value.object.put(arena, "LastActiveAt", .{ .string = arena.dupe(u8, last_active) catch return }) catch return;
@@ -1701,6 +1874,31 @@ pub const Daemon = struct {
             saveProbeMapJson(a, self.data_dir, self.probe_json);
             return reply;
         }
+    }
+
+    /// Silently refreshes runtime & custom-provider quotas in daemon RAM without
+    /// holding `actor_mu` across network/CLI I/O, then broadcasts `QuotaUpdated`
+    /// so connected GUI windows sync cached quotas without auto-fetching on click.
+    pub fn refreshBackgroundQuotas(self: *Daemon) void {
+        if (self.stopping.load(.acquire) or std.mem.eql(u8, self.data_dir, ":memory:")) return;
+        const a = self.allocator;
+        if (self.probeRuntimes("", false, false)) |probe_res| {
+            a.free(probe_res);
+        } else |_| {}
+        if (self.stopping.load(.acquire)) return;
+        if (self.snapshotSettingsJsonAlloc()) |settings_snap| {
+            defer a.free(settings_snap);
+            if (providers_mod.fetchProviderQuotasJsonAlloc(a, self.data_dir, settings_snap, true)) |q_res| {
+                a.free(q_res);
+            } else |_| {}
+        } else |_| {}
+        if (self.stopping.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        if (self.stopping.load(.acquire)) return;
+        _ = self.store.emitEvent("QuotaUpdated", "quota", "", "", 0, null) catch 0;
+        self.event_cv.broadcast(io);
     }
 
     fn normalizeOsPathAlloc(a: Allocator, raw: []const u8) ![]u8 {
@@ -2359,6 +2557,7 @@ pub const Daemon = struct {
             const settings_snap = try self.snapshotSettingsJsonAlloc();
             defer a.free(settings_snap);
             var force = false;
+            var cached_only = false;
             const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
             if (trimmed.len > 0 and trimmed[0] == '{') {
                 if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
@@ -2367,10 +2566,13 @@ pub const Daemon = struct {
                         if (parsed.value.object.get("force")) |fv| if (fv == .bool) {
                             force = fv.bool;
                         };
+                        if (parsed.value.object.get("cached_only")) |cv| if (cv == .bool) {
+                            cached_only = cv.bool;
+                        };
                     }
                 } else |_| {}
             }
-            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAlloc(a, self.data_dir, settings_snap, force) };
+            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAllocMode(a, self.data_dir, settings_snap, force, cached_only) };
         }
         if (std.mem.eql(u8, method, "sandbox.config.get")) {
             var draft_cfg: ?[]u8 = null;
@@ -2677,7 +2879,7 @@ pub const Daemon = struct {
                 }
             }
             if (is_v2 and known_revs != null) {
-                const segs = try self.store.buildSnapshotV2SegmentsAlloc(thread_id, after_seq, known_revs.?);
+                const segs = try self.store.buildSnapshotV2SegmentsAlloc(thread_id, after_seq, cursor, known_revs.?);
                 return .{ .codec = .raw_segments, .body = segs };
             }
             const json_snap = try self.store.buildSnapshotV1JsonAlloc(thread_id, after_seq, cursor);
@@ -3213,8 +3415,21 @@ pub const Daemon = struct {
                     const prev_pid = jsonGetStr(parsed.value.object, "ProviderID");
                     var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
                     if (prev_pid.len > 0 and prev_rt.len > 0) {
-                        try rs.put(arena, try arena.dupe(u8, prev_rt), .{ .string = try arena.dupe(u8, prev_pid) });
+                        const prev_rt_dup = try arena.dupe(u8, prev_rt);
+                        try rs.put(arena, prev_rt_dup, .{ .string = try arena.dupe(u8, prev_pid) });
                         try parsed.value.object.put(arena, "RuntimeSessions", .{ .object = rs });
+                        // Seed departure watermark if not yet recorded (handles pre-existing sessions).
+                        var seqs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessionSeqs")) |v| (if (v == .object) v.object else .empty) else .empty;
+                        if (seqs.get(prev_rt) == null) {
+                            const max_seq = self.store.nextTimelineSeq(p.value.ThreadID) - 1;
+                            if (max_seq > 0) {
+                                try seqs.put(arena, prev_rt_dup, .{ .integer = max_seq });
+                                try parsed.value.object.put(arena, "RuntimeSessionSeqs", .{ .object = seqs });
+                            }
+                        }
+                    }
+                    if (prev_rt.len > 0) {
+                        try parsed.value.object.put(arena, "PendingHandoffFrom", .{ .string = try arena.dupe(u8, prev_rt) });
                     }
                     const restored = jsonGetStr(rs, next_rt);
                     try parsed.value.object.put(arena, "ProviderID", .{ .string = try arena.dupe(u8, restored) });
@@ -5896,4 +6111,161 @@ test "switching session agent only applies to future turns and preserves histori
     const pt_back = try shared.protocol.parse(shared.protocol.Thread, a, sw3.body);
     defer pt_back.deinit();
     try std.testing.expectEqualStrings("codex-sid-1", pt_back.value.ProviderID);
+}
+
+test "Issue #61: failing queued non-Bot runs transition to failed with result entries and keep draining" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const d = try Daemon.init(a, ":memory:", "0.2.0", "release:1:1", "/tmp/kephal");
+    defer d.deinit();
+
+    // Seed two queued non-Bot runs on a thread whose stored JSON is not an object so
+    // `startRunImmediateLocked` fails with `error.InvalidState`.
+    try d.store.upsertProject("p-bad", "/tmp/bad", "{\"ID\":\"p-bad\",\"Path\":\"/tmp/bad\",\"Name\":\"Bad\"}");
+    try d.store.upsertThread("t-bad", "p-bad", "/tmp/bad", 1, "hot", "", "[]", "[]");
+    try d.store.upsertRun(
+        "q-fail-1",
+        "t-bad",
+        "queued",
+        1,
+        "{\"ID\":\"q-fail-1\",\"ThreadID\":\"t-bad\",\"Kind\":\"agent\",\"Runtime\":\"codex\",\"Input\":\"first\",\"State\":\"queued\"}",
+        "{\"ID\":\"q-fail-1\",\"ThreadID\":\"t-bad\",\"Kind\":\"agent\",\"Runtime\":\"codex\",\"Input\":\"first\",\"State\":\"queued\"}",
+    );
+    try d.store.upsertRun(
+        "q-fail-2",
+        "t-bad",
+        "queued",
+        2,
+        "{\"ID\":\"q-fail-2\",\"ThreadID\":\"t-bad\",\"Kind\":\"agent\",\"Runtime\":\"claude\",\"Input\":\"second\",\"State\":\"queued\"}",
+        "{\"ID\":\"q-fail-2\",\"ThreadID\":\"t-bad\",\"Kind\":\"agent\",\"Runtime\":\"claude\",\"Input\":\"second\",\"State\":\"queued\"}",
+    );
+
+    const before_ev = try d.store.maxEventSeq();
+    d.actor_mu.lockUncancelable(io);
+    d.drainThreadQueueLocked("t-bad");
+    d.actor_mu.unlock(io);
+
+    // Neither queued run may stay stranded in `queued`: both must fail with visible result entries + RunFinished events.
+    try std.testing.expect((try d.store.getNextQueuedRunJsonForThreadAlloc("t-bad")) == null);
+    for ([_][]const u8{ "q-fail-1", "q-fail-2" }) |rid| {
+        const r_raw = (try d.store.getRunJsonAlloc(rid)).?;
+        defer a.free(r_raw);
+        try std.testing.expect(std.mem.indexOf(u8, r_raw, "\"State\":\"failed\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_raw, "\"Detail\":\"InvalidState\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_raw, "\"FinishedAt\":\"") != null);
+    }
+
+    const page = try d.store.queryThreadTimelinePageAlloc("t-bad", 0, 0, 20);
+    defer a.free(page.entries_json);
+    const entries = try shared.protocol.parse([]const shared.protocol.Entry, a, page.entries_json);
+    defer entries.deinit();
+    try std.testing.expectEqual(@as(usize, 2), entries.value.len);
+    for (entries.value) |entry| {
+        try std.testing.expectEqualStrings("result", entry.Kind);
+        try std.testing.expectEqualStrings("failed", entry.Status);
+        try std.testing.expectEqualStrings("InvalidState", entry.Text);
+    }
+
+    const evs_raw = try d.store.queryEventsRawJsonAlloc(before_ev);
+    defer a.free(evs_raw);
+    try std.testing.expect(std.mem.indexOf(u8, evs_raw, "\"kind\":\"RunFinished\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, evs_raw, "\"run_id\":\"q-fail-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, evs_raw, "\"run_id\":\"q-fail-2\"") != null);
+}
+
+test "Issue #61: runLiveTurnThread always releases lock and lease and drains queued runs on failure" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    const d = try Daemon.init(a, dir, "0.2.0", "release:1:1", "");
+    defer d.deinit();
+
+    const State = struct {
+        drained_r2: std.atomic.Value(bool) = .init(false),
+        fn onTurn(ctx: ?*anyopaque, daemon: *Daemon, spec: *executor.LiveTurnSpec) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            const alloc = daemon.allocator;
+            defer {
+                spec.deinit(alloc);
+                alloc.destroy(spec);
+                _ = daemon.active_runs.fetchSub(1, .acq_rel);
+            }
+            if (std.mem.eql(u8, spec.run_id, "r-queued-2")) {
+                st.drained_r2.store(true, .release);
+            }
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            daemon.actor_mu.lockUncancelable(t_io);
+            daemon.store.updateRunJson(spec.run_id, "completed", "{\"ID\":\"r-queued-2\",\"ThreadID\":\"t-drain\",\"State\":\"completed\"}") catch {};
+            daemon.actor_mu.unlock(t_io);
+            daemon.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+        }
+    };
+    var hook_state: State = .{};
+    d.turn_runner_hook = State.onTurn;
+    d.turn_runner_hook_ctx = &hook_state;
+
+    const proj_json = try std.fmt.allocPrint(a, "{{\"ID\":\"p1\",\"Path\":{f},\"Name\":\"P\"}}", .{std.json.fmt(dir, .{})});
+    defer a.free(proj_json);
+    const thr_json = try std.fmt.allocPrint(a, "{{\"ID\":\"t-drain\",\"ProjectID\":\"p1\",\"Worktree\":{f},\"Runtime\":\"unsupported-test-rt\"}}", .{std.json.fmt(dir, .{})});
+    defer a.free(thr_json);
+    try d.store.upsertProject("p1", dir, proj_json);
+    try d.store.upsertThread("t-drain", "p1", dir, 1, "hot", "", thr_json, thr_json);
+
+    try d.store.upsertRun("r-live-1", "t-drain", "running", 1, "{\"ID\":\"r-live-1\",\"ThreadID\":\"t-drain\",\"State\":\"running\",\"Runtime\":\"unsupported-test-rt\",\"Epoch\":1}", "{\"ID\":\"r-live-1\",\"ThreadID\":\"t-drain\",\"State\":\"running\",\"Runtime\":\"unsupported-test-rt\",\"Epoch\":1}");
+    try d.store.upsertRun("r-queued-2", "t-drain", "queued", 2, "{\"ID\":\"r-queued-2\",\"ThreadID\":\"t-drain\",\"Kind\":\"agent\",\"State\":\"queued\",\"Runtime\":\"unsupported-test-rt\",\"Input\":\"second\"}", "{\"ID\":\"r-queued-2\",\"ThreadID\":\"t-drain\",\"Kind\":\"agent\",\"State\":\"queued\",\"Runtime\":\"unsupported-test-rt\",\"Input\":\"second\"}");
+
+    {
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        d.writer_epoch_seq = 1;
+        try d.thread_leases.put(a, try a.dupe(u8, "t-drain"), .{
+            .run_id = try a.dupe(u8, "r-live-1"),
+            .writer_id = try a.dupe(u8, "writer-1"),
+            .runtime = try a.dupe(u8, "unsupported-test-rt"),
+            .epoch = 1,
+            .has_live_worker = true,
+        });
+    }
+
+    const spec = try a.create(executor.LiveTurnSpec);
+    spec.* = .{
+        .thread_id = try a.dupe(u8, "t-drain"),
+        .run_id = try a.dupe(u8, "r-live-1"),
+        .writer_id = try a.dupe(u8, "writer-1"),
+        .epoch = 1,
+        .runtime = try a.dupe(u8, "unsupported-test-rt"),
+        .model = try a.dupe(u8, ""),
+        .effort = try a.dupe(u8, ""),
+        .permission_mode = try a.dupe(u8, ""),
+        .service_tier = try a.dupe(u8, ""),
+        .role = try a.dupe(u8, ""),
+        .provider_id = try a.dupe(u8, ""),
+        .cwd = try a.dupe(u8, dir),
+        .prompt = try a.dupe(u8, "first"),
+        .created_at = try a.dupe(u8, "2026-12-20T00:00:00Z"),
+        .started_at = try a.dupe(u8, "2026-12-20T00:00:00Z"),
+    };
+    _ = d.active_runs.fetchAdd(1, .acq_rel);
+
+    // Execute turn 1 synchronously: fails on unsupported runtime, must release lock+lease & drain r-queued-2!
+    executor.runLiveTurnThread(d, spec);
+
+    // Wait for detached worker for r-queued-2 to complete before tearing down Daemon.
+    for (0..200) |_| {
+        if (hook_state.drained_r2.load(.acquire) and d.active_runs.load(.acquire) == 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(hook_state.drained_r2.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 0), d.active_runs.load(.acquire));
+
+    const r1_raw = (try d.store.getRunJsonAlloc("r-live-1")).?;
+    defer a.free(r1_raw);
+    try std.testing.expect(std.mem.indexOf(u8, r1_raw, "\"State\":\"failed\"") != null);
+    const r2_raw = (try d.store.getRunJsonAlloc("r-queued-2")).?;
+    defer a.free(r2_raw);
+    try std.testing.expect(std.mem.indexOf(u8, r2_raw, "\"State\":\"completed\"") != null);
 }

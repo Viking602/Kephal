@@ -1289,7 +1289,23 @@ pub fn cellRect(s: *const State, col: usize, row: usize, span: usize) w.Rect {
     return w.rect(s.viewport.x + number(col) * s.cell_width, s.viewport.y + number(row) * s.cell_height, number(span) * s.cell_width, s.cell_height);
 }
 
-fn foregroundGlyphs(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, font: ui.text.FontSpec, ascent: f32, ink: w.Color) !void {
+const AsciiGlyphCache = struct {
+    table: [4][128]?ui.text.Glyph = @splat(@splat(null)),
+
+    fn lookup(self: *AsciiGlyphCache, c: *w.UiContext, cp: u21, spec: ui.text.FontSpec, bold: bool, italic: bool) !ui.text.Glyph {
+        if (cp < 128) {
+            const style_idx: usize = (@as(usize, @intFromBool(bold)) << 1) | @as(usize, @intFromBool(italic));
+            const slot = &self.table[style_idx][cp];
+            if (slot.*) |g| return g;
+            const g = try c.text.glyph(cp, spec);
+            slot.* = g;
+            return g;
+        }
+        return c.text.glyph(cp, spec);
+    }
+};
+
+fn foregroundGlyphs(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, font: ui.text.FontSpec, ascent: f32, ink: w.Color, ascii: ?*AsciiGlyphCache) !void {
     if (cell.attrs.invisible or cell.width == .SPACER_HEAD or cell.width == .SPACER_TAIL) return;
     var spec = font;
     if (cell.attrs.bold) spec.weight = .bold;
@@ -1298,7 +1314,11 @@ fn foregroundGlyphs(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, font: ui.t
     var advance: f32 = 0;
     for (cell.grapheme()) |cp| {
         if (cp == 0x200d or cp == 0xfe0f or cp == 0xfe0e) continue;
-        const g = try c.text.glyph(std.math.cast(u21, cp) orelse 0xfffd, spec);
+        const scalar_cp = std.math.cast(u21, cp) orelse 0xfffd;
+        const g = if (ascii) |cache|
+            try cache.lookup(c, scalar_cp, spec, cell.attrs.bold, cell.attrs.italic)
+        else
+            try c.text.glyph(scalar_cp, spec);
         const src = g.rect;
         if (src[2] != 0 and src[3] != 0) {
             const left = @round(advance + g.bearing[0]);
@@ -1369,6 +1389,7 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32, fin
         };
     }
     // Pass 2: emit all glyphs across the grid in one contiguous glyph batch.
+    var ascii_cache: AsciiGlyphCache = .{};
     var has_decorations = false;
     for (0..grid.rows) |y| {
         const row = grid.cells[y * grid.cols ..][0..grid.cols];
@@ -1377,7 +1398,7 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32, fin
             if (cell.grapheme().len == 0) continue;
             var ink = colors.foregroundInk(cell.*);
             if (cell.attrs.dim) ink = ui.theme.mix(colors.background(cell.*) orelse colors.bg, ink, 0.58);
-            try foregroundGlyphs(c, cell, cellRect(s, col, y, if (cell.width == .WIDE) 2 else 1), font, ascent, ink);
+            try foregroundGlyphs(c, cell, cellRect(s, col, y, if (cell.width == .WIDE) 2 else 1), font, ascent, ink, &ascii_cache);
         }
     }
     // Pass 3: emit underline / strikethrough / overline rules only if present.
@@ -1457,7 +1478,7 @@ fn drawCursor(c: *w.UiContext, s: *State, cur: vt.Cursor, cell: *const vt.Cell, 
             try c.box(r, 0, ink);
             if (opacity > 0) {
                 const glyph_ink = ui.theme.withAlpha(if (ui.theme.relativeLuminance(color) < 0.179) ui.theme.rgb(255, 255, 255) else ui.theme.rgb(0, 0, 0), opacity);
-                try foregroundGlyphs(c, cell, r, font, ascent, glyph_ink);
+                try foregroundGlyphs(c, cell, r, font, ascent, glyph_ink, null);
                 try foregroundDecorations(c, cell, r, glyph_ink);
             }
         },
@@ -2034,38 +2055,38 @@ fn paneStrip(c: *w.UiContext, tile: Tile, s: *State, active: bool, sink: Sink) !
 fn contextMenu(c: *w.UiContext, s: *State, sink: Sink) !void {
     const term = if (s.terminal) |*t| t else return;
     {
-            const term_mem = try c.memory(viewport_id);
-            var ctx_open = term_mem.ctx_menu_open;
-            const ctx_x = term_mem.ctx_menu_x;
-            const ctx_y = term_mem.ctx_menu_y;
-            const opened_now = term_mem.ctx_menu_opened_serial == c.serial;
-            const menu_id = w.childId(viewport_id, 0xCE71);
-            if (ctx_open or w.popoverMounted(c, menu_id)) {
-                const is_mac = builtin.os.tag == .macos;
-                const has_sel = CellRange.selected(s) != null;
-                const items = [_]w.RichMenuItem{
-                    .{ .label = tr(s.language, "Copy", "复制"), .shortcut = if (is_mac) "⌘C" else "Ctrl+C", .enabled = has_sel },
-                    .{ .label = tr(s.language, "Paste", "粘贴"), .shortcut = if (is_mac) "⌘V" else "Ctrl+Shift+V" },
-                    .{ .label = tr(s.language, "Clear", "清屏"), .separator_before = true },
-                };
-                const pick = try w.richContextMenu(c, menu_id, w.rect(ctx_x, ctx_y, 1, 1), &items, &ctx_open, .{
-                    .min_width = 160,
-                    .opened_this_frame = opened_now,
-                });
-                if (pick.changed) switch (pick.index) {
-                    0 => if (CellRange.selected(s)) |range| try copySelection(c, s, range),
-                    1 => if (s.driver) |driver| {
-                        s.clearSelection();
-                        s.followOutput();
-                        try driver.paste(term, c, sink);
-                    },
-                    2 => {
-                        s.clearSelection();
-                        sink.emit(.terminal_clear);
-                    },
-                    else => {},
-                };
-                (try c.memory(viewport_id)).ctx_menu_open = ctx_open;
-            }
+        const term_mem = try c.memory(viewport_id);
+        var ctx_open = term_mem.ctx_menu_open;
+        const ctx_x = term_mem.ctx_menu_x;
+        const ctx_y = term_mem.ctx_menu_y;
+        const opened_now = term_mem.ctx_menu_opened_serial == c.serial;
+        const menu_id = w.childId(viewport_id, 0xCE71);
+        if (ctx_open or w.popoverMounted(c, menu_id)) {
+            const is_mac = builtin.os.tag == .macos;
+            const has_sel = CellRange.selected(s) != null;
+            const items = [_]w.RichMenuItem{
+                .{ .label = tr(s.language, "Copy", "复制"), .shortcut = if (is_mac) "⌘C" else "Ctrl+C", .enabled = has_sel },
+                .{ .label = tr(s.language, "Paste", "粘贴"), .shortcut = if (is_mac) "⌘V" else "Ctrl+Shift+V" },
+                .{ .label = tr(s.language, "Clear", "清屏"), .separator_before = true },
+            };
+            const pick = try w.richContextMenu(c, menu_id, w.rect(ctx_x, ctx_y, 1, 1), &items, &ctx_open, .{
+                .min_width = 160,
+                .opened_this_frame = opened_now,
+            });
+            if (pick.changed) switch (pick.index) {
+                0 => if (CellRange.selected(s)) |range| try copySelection(c, s, range),
+                1 => if (s.driver) |driver| {
+                    s.clearSelection();
+                    s.followOutput();
+                    try driver.paste(term, c, sink);
+                },
+                2 => {
+                    s.clearSelection();
+                    sink.emit(.terminal_clear);
+                },
+                else => {},
+            };
+            (try c.memory(viewport_id)).ctx_menu_open = ctx_open;
+        }
     }
 }

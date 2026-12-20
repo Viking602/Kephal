@@ -28,7 +28,7 @@ pub fn viewFn(comptime f: anytype) View {
         }
     }.paint;
 }
-pub const Key = enum(u32) { backspace = 8, tab = 9, enter = 13, escape = 27, space = 32, page_up = 33, page_down = 34, end = 35, home = 36, left = 37, up = 38, right = 39, down = 40, delete = 46, a = 65, c = 67, v = 86, x = 88, y = 89, z = 90, context_menu = 93, f10 = 121, _ };
+pub const Key = enum(u32) { backspace = 8, tab = 9, enter = 13, escape = 27, space = 32, page_up = 33, page_down = 34, end = 35, home = 36, left = 37, up = 38, right = 39, down = 40, delete = 46, a = 65, c = 67, v = 86, x = 88, y = 89, z = 90, context_menu = 93, f10 = 121, f12 = 123, _ };
 pub const Mods = struct {
     ctrl: bool = false,
     shift: bool = false,
@@ -339,6 +339,48 @@ pub fn childId(parent: u64, index: usize) u64 {
 pub fn rect(x: f32, y: f32, w: f32, h: f32) Rect {
     return .{ .x = x, .y = y, .w = @max(0, w), .h = @max(0, h) };
 }
+pub const IslandEntry = struct {
+    sig: u64 = 0,
+    bounds: Rect = .{},
+    scene_data: draw.IslandData = .{},
+    regions: []Region = &.{},
+    mem_ids: []u64 = &.{},
+    scroll_ids: []u64 = &.{},
+    touched_serial: u64 = 0,
+
+    fn deinit(self: *IslandEntry, a: std.mem.Allocator) void {
+        self.scene_data.deinit(a);
+        if (self.regions.len > 0) a.free(self.regions);
+        if (self.mem_ids.len > 0) a.free(self.mem_ids);
+        if (self.scroll_ids.len > 0) a.free(self.scroll_ids);
+        self.* = .{};
+    }
+};
+
+pub const IslandRecorder = struct {
+    active: bool = false,
+    id: u64 = 0,
+    sig: u64 = 0,
+    bounds: Rect = .{},
+    first_item: usize = 0,
+    first_clip: usize = 0,
+    first_stop: usize = 0,
+    first_wave: usize = 0,
+    outer_clip: usize = 0,
+    first_region: usize = 0,
+    children_len: usize = 0,
+    sel_blocks_len: usize = 0,
+    active_before: [2]bool = .{ false, false },
+    scroll_before: [2]bool = .{ false, false },
+    ambient_before: [2]bool = .{ false, false },
+    rate_before: [2]core.motion.FrameRateRange = .{ .idle, .idle },
+    wake_before: f64 = 0,
+    animation_marks_before: u64 = 0,
+    had_scroll_blit: bool = false,
+    scroll_base_before: ?usize = null,
+    ime_before: ?platform.ImeTarget = null,
+};
+
 pub const UiContext = struct {
     a: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -348,6 +390,16 @@ pub const UiContext = struct {
     icons: icons.IconAtlas,
     layout: core.layout.Engine,
     scheduler: core.motion.FrameScheduler,
+    profiler: core.profiler.Profiler = .{},
+    prof_text_shape_hits0: u32 = 0,
+    prof_text_shape_misses0: u32 = 0,
+    prof_text_layout_hits0: u32 = 0,
+    prof_text_layout_misses0: u32 = 0,
+    islands: std.AutoHashMapUnmanaged(u64, *IslandEntry) = .empty,
+    island_recording: bool = false,
+    animation_marks: u64 = 0,
+    recording_mem_ids: std.ArrayList(u64) = .empty,
+    recording_scroll_ids: std.ArrayList(u64) = .empty,
     renderer: ?*draw.gpu.Renderer,
     cache: draw.Cache,
     state: std.AutoHashMapUnmanaged(u64, Memory) = .empty,
@@ -420,6 +472,10 @@ pub const UiContext = struct {
         while (memories.next()) |m| if (m.effort) |s| c.a.destroy(s);
         c.state.deinit(c.a);
         c.smooth_scrolls.deinit(c.a);
+        c.clearIslands();
+        c.islands.deinit(c.a);
+        c.recording_mem_ids.deinit(c.a);
+        c.recording_scroll_ids.deinit(c.a);
         c.pointer_tracks.deinit(c.a);
         c.keep_selections.deinit(c.a);
         c.wheels.deinit(c.a);
@@ -463,10 +519,12 @@ pub const UiContext = struct {
         return c.requested or c.animationRate() != 0;
     }
     pub fn requestFrameRate(c: *UiContext, range: core.motion.FrameRateRange) void {
+        c.animation_marks +%= 1;
         const slot = &c.rate_demand[@backingInt(c.layer.motion_layer)];
         slot.* = slot.merge(range);
     }
     pub fn animate(c: *UiContext) void {
+        c.animation_marks +%= 1;
         c.active[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames scaled dynamically to visual velocity (DIP/s) for ProMotion VRR.
@@ -475,11 +533,13 @@ pub const UiContext = struct {
     }
     /// Request continuous frames at the scroll inertia cadence (`scroll_frame_hz`, 120 Hz).
     pub fn animateScroll(c: *UiContext) void {
+        c.animation_marks +%= 1;
         c.scroll[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames at the lower ambient/streaming cadence (`ambient_frame_hz`)
     /// so text streaming, shimmers, and spinners stay smooth with ~1% GPU usage.
     pub fn animateAmbient(c: *UiContext) void {
+        c.animation_marks +%= 1;
         c.ambient[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames at a subtle 24 Hz cadence (evenly dividing 120 Hz ProMotion)
@@ -490,6 +550,7 @@ pub const UiContext = struct {
     /// Schedule a single future wake without spinning at monitor refresh rate.
     pub fn scheduleWake(c: *UiContext, delay_sec: f64) void {
         if (c.paused() or !std.math.isFinite(delay_sec)) return;
+        c.animation_marks +%= 1;
         const at = c.now + @max(0.001, delay_sec);
         if (c.next_wake_at == 0 or at < c.next_wake_at) c.next_wake_at = at;
     }
@@ -497,6 +558,7 @@ pub const UiContext = struct {
         return c.scheduler.isPaused(c.layer.motion_layer);
     }
     pub fn memory(c: *UiContext, id: u64) !*Memory {
+        if (c.island_recording) try c.recording_mem_ids.append(c.a, id);
         if (c.state.getPtr(id)) |ptr| {
             ptr.seen = c.serial;
             return ptr;
@@ -509,6 +571,7 @@ pub const UiContext = struct {
     /// Drives critically-damped wheel springs, 1:1 trackpad following, and ProMotion VRR cadence,
     /// parking cleanly to 0 Hz at rest or when hitting scroll limits.
     pub fn smoothScroll(c: *UiContext, id: u64, scroll: *f32, max_scroll_opt: ?f32, options: SmoothScroll.Options) !SmoothScroll.StepResult {
+        if (c.island_recording) try c.recording_scroll_ids.append(c.a, id);
         const slot = try c.smooth_scrolls.getOrPut(c.a, id);
         if (!slot.found_existing) slot.value_ptr.* = .{};
         return slot.value_ptr.stepOpts(c, id, scroll, max_scroll_opt, options);
@@ -517,6 +580,7 @@ pub const UiContext = struct {
     /// (e.g. terminal scrollback, DAG zoom, lightbox zoom) without spring lag,
     /// parking immediately to 0 Hz on `.end_trackpad` or after `touch_hold_duration`.
     pub fn holdScrollCadence(c: *UiContext, id: u64, moved: bool, had_trackpad: bool, ended: bool) !void {
+        if (c.island_recording) try c.recording_scroll_ids.append(c.a, id);
         const slot = try c.smooth_scrolls.getOrPut(c.a, id);
         if (!slot.found_existing) slot.value_ptr.* = .{};
         const s = slot.value_ptr;
@@ -1100,8 +1164,282 @@ pub const UiContext = struct {
             _ = c.input_arena.reset(.free_all);
         }
     }
+    pub inline fn beginLap(c: *const UiContext) i64 {
+        return if (c.profiler.enabled) platform.now() else 0;
+    }
+    pub inline fn endLap(c: *UiContext, phase: core.profiler.Phase, start_tick: i64) void {
+        if (!c.profiler.enabled) return;
+        c.profiler.addPhaseTicks(phase, platform.now() - start_tick);
+    }
+    pub fn clearIslands(c: *UiContext) void {
+        var it = c.islands.valueIterator();
+        while (it.next()) |entry_ptr| {
+            entry_ptr.*.deinit(c.a);
+            c.a.destroy(entry_ptr.*);
+        }
+        c.islands.clearRetainingCapacity();
+    }
+    fn islandFullSig(c: *const UiContext, bounds: Rect, user_sig: u64) u64 {
+        var h = std.hash.Wyhash.init(0x151a4d01);
+        const font_keys = c.text.fontKeys();
+        const clip_key = c.scene.activeClipKey();
+        const header = extern struct {
+            user_sig: u64,
+            clip_key: u64,
+            scene_w: u32,
+            scene_h: u32,
+            bx: f32,
+            by: f32,
+            bw: f32,
+            bh: f32,
+            cx: f32,
+            cy: f32,
+            cw: f32,
+            ch: f32,
+            scale: f32,
+            glass_level: f32,
+            f0: u16,
+            f1: u16,
+            flags: u32,
+        }{
+            .user_sig = user_sig,
+            .clip_key = clip_key,
+            .scene_w = c.scene.width,
+            .scene_h = c.scene.height,
+            .bx = bounds.x,
+            .by = bounds.y,
+            .bw = bounds.w,
+            .bh = bounds.h,
+            .cx = c.layer.clip.x,
+            .cy = c.layer.clip.y,
+            .cw = c.layer.clip.w,
+            .ch = c.layer.clip.h,
+            .scale = c.scale,
+            .glass_level = c.palette.glass_level,
+            .f0 = font_keys[0],
+            .f1 = font_keys[1],
+            .flags = (@as(u32, @intFromBool(c.palette.dark)) << 0) |
+                (@as(u32, @backingInt(c.palette.preset)) << 1) |
+                (@as(u32, @intFromBool(c.is_zh)) << 8) |
+                (@as(u32, @intFromBool(c.scheduler.reduce_motion)) << 9) |
+                (@as(u32, @intFromBool(c.focus_visible)) << 10) |
+                (@as(u32, @intFromBool(c.scheduler.window_focused)) << 11) |
+                (@as(u32, @intFromBool(c.wallpaper_visible)) << 12) |
+                (@as(u32, @intFromBool(c.instant_transition)) << 13),
+        };
+        h.update(std.mem.asBytes(&header));
+        return h.final();
+    }
+    fn regionListContains(regions: []const Region, target: ?u64) bool {
+        const id = target orelse return false;
+        for (regions) |reg| if (reg.hit.id == id) return true;
+        return false;
+    }
+    fn eventsTouchIsland(c: *const UiContext, bounds: Rect, regions: []const Region) bool {
+        for (c.events.items) |ev| {
+            if (regionListContains(regions, ev.target)) return true;
+            switch (ev.input) {
+                .move => |p| if (bounds.contains(p)) return true,
+                .down => |p| if (bounds.contains(p)) return true,
+                .up => |p| if (bounds.contains(p)) return true,
+                .context => |p| if (bounds.contains(p)) return true,
+                .scroll => |sc| if (bounds.contains(sc.at)) return true,
+                .leave, .blur => return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+    /// Attempt to replay a cached stationary UI island without re-running layout,
+    /// text shaping, or per-glyph scene hashing. Returns `true` on cache hit.
+    pub fn tryReplayIsland(c: *UiContext, id: u64, bounds: Rect, user_sig: u64) !bool {
+        if (c.island_recording or bounds.contains(c.pointer)) return false;
+        const entry = c.islands.get(id) orelse return false;
+        const full_sig = c.islandFullSig(bounds, user_sig);
+        if (entry.sig != full_sig) return false;
+        if (regionListContains(entry.regions, c.hovered) or
+            regionListContains(entry.regions, c.pressed) or
+            regionListContains(entry.regions, c.layout.focused) or
+            regionListContains(entry.regions, c.trackpad))
+            return false;
+        if (c.eventsTouchIsland(bounds, entry.regions)) return false;
+        try c.scene.replayIsland(c.a, &entry.scene_data);
+        if (entry.regions.len > 0) try c.layer.regions.appendSlice(c.temp(), entry.regions);
+        for (entry.mem_ids) |mid| if (c.state.getPtr(mid)) |m| {
+            m.seen = c.serial;
+        };
+        for (entry.scroll_ids) |sid| if (c.smooth_scrolls.getPtr(sid)) |s| {
+            s.seen = c.serial;
+        };
+        entry.touched_serial = c.serial;
+        if (c.profiler.enabled) c.profiler.current_work.island_hits +|= 1;
+        return true;
+    }
+    pub fn beginIslandRecord(c: *UiContext, id: u64, bounds: Rect, user_sig: u64) IslandRecorder {
+        if (c.profiler.enabled) c.profiler.current_work.island_misses +|= 1;
+        if (c.island_recording or bounds.contains(c.pointer) or c.events.items.len > 0) return .{};
+        c.island_recording = true;
+        c.recording_mem_ids.clearRetainingCapacity();
+        c.recording_scroll_ids.clearRetainingCapacity();
+        return .{
+            .active = true,
+            .id = id,
+            .sig = c.islandFullSig(bounds, user_sig),
+            .bounds = bounds,
+            .first_item = c.scene.items.items.len,
+            .first_clip = c.scene.clips.items.len,
+            .first_stop = c.scene.stops.items.len,
+            .first_wave = c.scene.waves.items.len,
+            .outer_clip = c.scene.active_clip,
+            .first_region = c.layer.regions.items.len,
+            .children_len = c.layer.children.items.len,
+            .sel_blocks_len = c.selection.state.blocks.items.len,
+            .active_before = c.active,
+            .scroll_before = c.scroll,
+            .ambient_before = c.ambient,
+            .rate_before = c.rate_demand,
+            .wake_before = c.next_wake_at,
+            .animation_marks_before = c.animation_marks,
+            .had_scroll_blit = c.scene.scroll_blit != null,
+            .scroll_base_before = c.scene.scroll_base,
+            .ime_before = c.ime_target,
+        };
+    }
+    pub fn finishIslandRecord(c: *UiContext, rec: IslandRecorder) !void {
+        if (!rec.active) return;
+        c.island_recording = false;
+        const dynamic =
+            c.animation_marks != rec.animation_marks_before or
+            !std.meta.eql(c.active, rec.active_before) or
+            !std.meta.eql(c.scroll, rec.scroll_before) or
+            !std.meta.eql(c.ambient, rec.ambient_before) or
+            !std.meta.eql(c.rate_demand, rec.rate_before) or
+            c.next_wake_at != rec.wake_before or
+            c.layer.children.items.len != rec.children_len or
+            c.selection.state.blocks.items.len != rec.sel_blocks_len or
+            (c.scene.scroll_blit != null) != rec.had_scroll_blit or
+            c.scene.scroll_base != rec.scroll_base_before or
+            !std.meta.eql(c.ime_target, rec.ime_before);
+        if (dynamic) return;
+        const new_regions = c.layer.regions.items[rec.first_region..];
+        if (regionListContains(new_regions, c.hovered) or
+            regionListContains(new_regions, c.pressed) or
+            regionListContains(new_regions, c.layout.focused) or
+            regionListContains(new_regions, c.trackpad))
+            return;
+        const captured = try c.scene.captureIsland(
+            c.a,
+            rec.first_item,
+            rec.first_clip,
+            rec.first_stop,
+            rec.first_wave,
+            rec.outer_clip,
+        ) orelse return;
+        const entry = try c.a.create(IslandEntry);
+        entry.* = .{
+            .sig = rec.sig,
+            .bounds = rec.bounds,
+            .scene_data = captured,
+            .touched_serial = c.serial,
+        };
+        errdefer {
+            entry.deinit(c.a);
+            c.a.destroy(entry);
+        }
+        if (new_regions.len > 0) entry.regions = try c.a.dupe(Region, new_regions);
+        if (c.recording_mem_ids.items.len > 0) entry.mem_ids = try c.a.dupe(u64, c.recording_mem_ids.items);
+        if (c.recording_scroll_ids.items.len > 0) entry.scroll_ids = try c.a.dupe(u64, c.recording_scroll_ids.items);
+        const slot = try c.islands.getOrPut(c.a, rec.id);
+        if (slot.found_existing) {
+            slot.value_ptr.*.deinit(c.a);
+            c.a.destroy(slot.value_ptr.*);
+        }
+        slot.value_ptr.* = entry;
+        try c.scene.registerCachedRun(c.a, rec.first_item, c.scene.items.items.len, &entry.scene_data);
+    }
+
+    pub fn paintPerfHud(c: *UiContext, viewport: Rect) !void {
+        if (!c.profiler.enabled) return;
+        const hz: f64 = @floatFromInt(c.refreshRate());
+        const budget_us = 1_000_000.0 / @max(30.0, hz);
+        const snap = c.profiler.snapshot(budget_us);
+        const w_dip: f32 = 282;
+        const h_dip: f32 = 234;
+        const card = rect(@max(10, viewport.right() - w_dip - 14), viewport.y + 44, w_dip, h_dip);
+        const bg = if (c.palette.dark) theme.rgba(14, 17, 24, 0.86) else theme.rgba(250, 251, 254, 0.90);
+        const bd = if (c.palette.dark) theme.rgba(255, 255, 255, 0.14) else theme.rgba(15, 23, 42, 0.14);
+        try c.border(card, 10, bg, bd, 1);
+
+        const total = snap.phases[@backingInt(core.profiler.Phase.total)];
+        const status_col = if (total.p95_us <= 8333.0)
+            c.palette.ok_text
+        else if (total.p95_us <= 16667.0)
+            c.palette.wait_accent
+        else
+            c.palette.fail_accent;
+
+        var buf: [160]u8 = undefined;
+        var y = card.y + 8;
+        const x = card.x + 10;
+        const iw = card.w - 20;
+
+        const hdr = std.fmt.bufPrint(&buf, "PERF HUD  {d:.0} FPS   GPU {d:.0}us", .{ snap.fps, snap.gpu.p50_us }) catch "PERF HUD";
+        try c.labelStyled(rect(x, y, iw, 16), hdr, .{ .px = 11.5, .weight = .semibold, .mono = true, .color = status_col });
+        y += 18;
+
+        const cpu_line = std.fmt.bufPrint(&buf, "CPU p50 {d:.2}ms  p95 {d:.2}ms  max {d:.2}ms", .{
+            total.p50_us / 1000.0,
+            total.p95_us / 1000.0,
+            total.max_us / 1000.0,
+        }) catch "";
+        try c.labelStyled(rect(x, y, iw, 15), cpu_line, .{ .px = 10.5, .mono = true, .color = c.palette.text });
+        y += 17;
+
+        try c.box(rect(x, y, iw, 1), 0, bd);
+        y += 5;
+
+        const shown_phases = [_]core.profiler.Phase{ .drain, .backdrop, .sidebar, .chat, .workspace, .scene_diff, .scene_compile, .gpu_submit };
+        for (shown_phases) |ph| {
+            const st = snap.phases[@backingInt(ph)];
+            const line = std.fmt.bufPrint(&buf, "{s:<13} p50 {d:5.0}us p95 {d:5.0}us", .{ ph.label(), st.p50_us, st.p95_us }) catch "";
+            try c.labelStyled(rect(x, y, iw, 14), line, .{ .px = 10, .mono = true, .color = c.palette.text_muted });
+            y += 15;
+        }
+
+        y += 3;
+        try c.box(rect(x, y, iw, 1), 0, bd);
+        y += 5;
+
+        const cache_line1 = std.fmt.bufPrint(&buf, "Cache  shape {d:.0}%  layout {d:.0}%", .{ snap.text_shape_hit_pct, snap.text_layout_hit_pct }) catch "";
+        try c.labelStyled(rect(x, y, iw, 14), cache_line1, .{ .px = 10, .mono = true, .color = c.palette.text });
+        y += 15;
+
+        const cache_line2 = std.fmt.bufPrint(&buf, "       flow  {d:.0}%  island {d:.0}%", .{ snap.flow_hit_pct, snap.island_hit_pct }) catch "";
+        try c.labelStyled(rect(x, y, iw, 14), cache_line2, .{ .px = 10, .mono = true, .color = c.palette.text });
+        y += 15;
+
+        const mode_names = [_][]const u8{ "whole", "partial", "miss", "hit", "same" };
+        const m_idx = @min(snap.last_work.scene_mode, mode_names.len - 1);
+        const scene_line = std.fmt.bufPrint(&buf, "Scene  {d} items  {d} dmg  [{s}]", .{
+            snap.last_work.scene_items,
+            snap.last_work.scene_damage_rects,
+            mode_names[m_idx],
+        }) catch "";
+        try c.labelStyled(rect(x, y, iw, 14), scene_line, .{ .px = 10, .mono = true, .color = c.palette.text_subtle });
+    }
+
     pub fn beginFrame(c: *UiContext, width: u32, height: u32, scale: f32, now: f64) !void {
         if (!(scale > 0) or !std.math.isFinite(scale)) return error.InvalidScale;
+        c.cache.tick_fn = if (c.profiler.enabled) &platform.now else null;
+        if (c.profiler.enabled) {
+            const freq = if (c.window) |win| win.frequency else 1_000_000_000;
+            c.profiler.beginFrame(platform.now(), freq);
+            c.prof_text_shape_hits0 = c.text.shape_hits;
+            c.prof_text_shape_misses0 = c.text.shape_misses;
+            c.prof_text_layout_hits0 = c.text.layout_hits;
+            c.prof_text_layout_misses0 = c.text.layout_misses;
+        }
+        c.island_recording = false;
         try c.selection.beginFrame(c.a);
         _ = c.arena.reset(.{ .retain_with_limit = 512 * 1024 });
         c.dt = @max(0, now - c.now);
@@ -1146,8 +1484,10 @@ pub const UiContext = struct {
         c.layer = c.layer.parent.?;
         c.scene = &c.layer.scene;
     }
-    fn composite(c: *UiContext, l: *Layer, regions: *std.ArrayList(Region)) anyerror!void {
+    fn composite(c: *UiContext, l: *Layer, regions: *std.ArrayList(Region), next_layer_tag: *u16) anyerror!void {
         const start = regions.items.len;
+        const layer_tag = next_layer_tag.*;
+        next_layer_tag.* +%= 1;
         if (l.modal and l.interactive) c.has_modal = true;
         if (l != c.root) {
             if (!l.modal and l.children.items.len == 0) {
@@ -1180,15 +1520,16 @@ pub const UiContext = struct {
             if (l.trap != null) c.foremost_trap = l;
             for (l.regions.items) |registered| {
                 var h = registered.hit;
+                h.layer_tag = layer_tag;
                 h.document_index = regions.items.len;
                 h.subtree_end = h.document_index + 1;
                 try regions.append(c.temp(), .{ .hit = h, .wheel = registered.wheel, .track_pointer = registered.track_pointer, .keep_selection = registered.keep_selection });
             }
         }
         for ([_]bool{ false, true }) |modal| for (l.children.items) |child| {
-            if (!child.topmost and child.modal == modal) try c.composite(child, regions);
+            if (!child.topmost and child.modal == modal) try c.composite(child, regions, next_layer_tag);
         };
-        for (l.children.items) |child| if (child.topmost) try c.composite(child, regions);
+        for (l.children.items) |child| if (child.topmost) try c.composite(child, regions, next_layer_tag);
         if (l.interactive and l.trap != null) {
             if (regions.items.len == start or regions.items[start].hit.id != l.trap) return error.MissingTrapRegion;
             regions.items[start].hit.subtree_end = regions.items.len;
@@ -1224,7 +1565,8 @@ pub const UiContext = struct {
         }
         c.has_modal = false;
         var regions: std.ArrayList(Region) = .empty;
-        try c.composite(c.root, &regions);
+        var next_layer_tag: u16 = 0;
+        try c.composite(c.root, &regions, &next_layer_tag);
         var scopes: std.ArrayList(*Layer) = .empty;
         var ancestor = c.foremost_trap;
         while (ancestor) |l| : (ancestor = l.parent) {
@@ -1236,11 +1578,30 @@ pub const UiContext = struct {
         try c.pointer_tracks.ensureTotalCapacity(c.a, regions.items.len);
         try c.keep_selections.ensureTotalCapacity(c.a, regions.items.len);
         try c.wheels.ensureTotalCapacity(c.a, regions.items.len);
+        const render_t0 = c.beginLap();
         const mode = if (c.renderer) |r| blk: {
             try c.text.prepare(r, c.scene);
             if (effect) |apply| try apply(c);
             break :blk try c.scene.render(r, &c.cache, present);
         } else draw.Mode.unchanged;
+        if (c.profiler.enabled) {
+            if (c.renderer != null) {
+                c.profiler.addPhaseTicks(.scene_diff, c.cache.last_diff_ticks);
+                c.profiler.addPhaseTicks(.scene_compile, c.cache.last_compile_ticks);
+                c.profiler.addPhaseTicks(.gpu_submit, c.cache.last_submit_ticks);
+            } else {
+                c.endLap(.scene_diff, render_t0);
+            }
+            c.profiler.current_work.text_shape_hits = c.text.shape_hits -% c.prof_text_shape_hits0;
+            c.profiler.current_work.text_shape_misses = c.text.shape_misses -% c.prof_text_shape_misses0;
+            c.profiler.current_work.text_layout_hits = c.text.layout_hits -% c.prof_text_layout_hits0;
+            c.profiler.current_work.text_layout_misses = c.text.layout_misses -% c.prof_text_layout_misses0;
+            c.profiler.current_work.scene_items = @intCast(c.scene.items.items.len);
+            c.profiler.current_work.scene_damage_rects = c.cache.last_damage_rects;
+            c.profiler.current_work.scene_mode = @intCast(@backingInt(mode));
+            const gpu_ns: u64 = if (c.renderer) |r| r.stats.gpu_ns else 0;
+            c.profiler.finishFrame(platform.now(), gpu_ns);
+        }
         c.layout.regions.clearRetainingCapacity();
         c.pointer_tracks.clearRetainingCapacity();
         c.keep_selections.clearRetainingCapacity();
@@ -1298,15 +1659,11 @@ pub const UiContext = struct {
     }
     pub fn registerSelectable(c: *UiContext, id: u64, bounds: Rect, bytes: []const u8, callbacks: selection_api.Callbacks) !void {
         try c.selection.register(c.a, c.temp(), id, bounds, bytes, callbacks);
-        // Keep inline links and other interactive regions above the text.
-        var at = c.layer.regions.items.len;
-        for (c.layer.regions.items, 0..) |r, i| {
-            if (r.hit.cursor != .default and !r.hit.rect.intersect(bounds).isEmpty() and !c.selection.indices.contains(r.hit.id)) {
-                at = i;
-                break;
-            }
-        }
-        try c.layer.regions.insert(c.temp(), at, .{ .hit = .{ .id = id, .rect = bounds, .clip = c.layer.hitClip(), .focusable = false, .cursor = .text }, .wheel = c.layer.wheel });
+        try c.layer.regions.append(c.temp(), .{ .hit = .{ .id = id, .rect = bounds, .clip = c.layer.hitClip(), .focusable = false, .selectable = true, .cursor = .text }, .wheel = c.layer.wheel });
+    }
+    pub fn registerSelectableBorrowed(c: *UiContext, id: u64, bounds: Rect, bytes: []const u8, callbacks: selection_api.Callbacks) !void {
+        try c.selection.registerBorrowed(c.a, c.temp(), id, bounds, bytes, callbacks);
+        try c.layer.regions.append(c.temp(), .{ .hit = .{ .id = id, .rect = bounds, .clip = c.layer.hitClip(), .focusable = false, .selectable = true, .cursor = .text }, .wheel = c.layer.wheel });
     }
     pub fn paintSelectionFor(c: *UiContext, id: u64, color: Color) !void {
         for (try c.selection.rects(c.temp(), id)) |q| try c.box(rect(q.x, q.y, q.w, q.h).intersect(c.layer.clip), 0, color);
@@ -1387,12 +1744,42 @@ pub const UiContext = struct {
     pub fn labelWeight(c: *UiContext, r: Rect, text: []const u8, px: f32, weight: FontWeight, color: Color, center: bool) !void {
         return c.labelStyled(r, text, .{ .px = px, .weight = weight, .color = color, .align_x = if (center) .center else .left });
     }
+    fn containsHardBreak(bytes: []const u8) bool {
+        var i: usize = 0;
+        while (i < bytes.len) : (i += 1) {
+            const b = bytes[i];
+            if (b >= 10 and b <= 13) return true;
+            if (b == 0xC2 and i + 1 < bytes.len and bytes[i + 1] == 0x85) return true;
+            if (b == 0xE2 and i + 2 < bytes.len and bytes[i + 1] == 0x80 and (bytes[i + 2] == 0xA8 or bytes[i + 2] == 0xA9)) return true;
+        }
+        return false;
+    }
     pub fn labelStyled(c: *UiContext, r: Rect, text: []const u8, opts: LabelOptions) !void {
-        if (text.len == 0 or r.isEmpty()) return;
+        if (text.len == 0 or r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
         const q = c.pixels(r);
         const single_line = if (opts.ellipsis) text else text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
-        var lines = try c.text.layoutLines(c.temp(), single_line, .{ .px = opts.px * c.scale, .weight = opts.weight, .mono = opts.mono }, q[2], .none, opts.ellipsis);
-        defer lines.deinit();
+        const spec = fonts.FontSpec{ .px = opts.px * c.scale, .weight = opts.weight, .mono = opts.mono };
+        const ink = opts.color orelse c.palette.text;
+        if (!containsHardBreak(single_line)) {
+            var shaped = try c.text.shapeSingleLine(single_line, spec);
+            defer shaped.deinit();
+            if (!opts.ellipsis or shaped.width <= q[2] or q[2] <= 0) {
+                const slack = q[2] - shaped.width;
+                const offset: f32 = switch (opts.align_x) {
+                    .left => 0,
+                    .center => slack / 2,
+                    .right => slack,
+                };
+                if (slack < 0) try c.scene.pushClip(q, 0);
+                defer if (slack < 0) c.scene.popClip() catch unreachable;
+                const top = q[1] + (q[3] - shaped.line_height) / 2;
+                try shaped.emit(c.scene, q[0] + offset, @round(top + shaped.ascent), ink);
+                return;
+            }
+        }
+        var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), single_line, spec, q[2], .none, opts.ellipsis);
+        defer lines_ref.deinit();
+        const lines = lines_ref.get();
         const slack = q[2] - lines.metrics.width;
         const offset: f32 = switch (opts.align_x) {
             .left => 0,
@@ -1401,7 +1788,7 @@ pub const UiContext = struct {
         };
         if (slack < 0) try c.scene.pushClip(q, 0);
         defer if (slack < 0) c.scene.popClip() catch unreachable;
-        try lines.emitGlyphs(c.scene, q[0] + offset, q[1] + (q[3] - lines.line_height) / 2, opts.color orelse c.palette.text);
+        try lines.emitGlyphs(c.scene, q[0] + offset, q[1] + (q[3] - lines.line_height) / 2, ink);
     }
     pub fn icon(c: *UiContext, id: icons.IconId, r: Rect, ink: Color) !void {
         try c.icons.drawIcon(c.scene, null, id, r, ink, c.scale);
@@ -1427,8 +1814,15 @@ pub const UiContext = struct {
     pub fn bubbleTail(c: *UiContext, r: Rect, outgoing: bool, ink: Color) !void {
         if (r.isEmpty()) return;
         const q = c.pixels(r);
-        const uv = try c.icons.motionMask(if (outgoing) .imessage_tail_out else .imessage_tail_in, @max(q[2], q[3]));
-        try c.scene.maskQuad(q, uv, ink);
+        const side = @max(@as(f32, 1), @round(@max(q[2], q[3])));
+        const uv = try c.icons.motionMask(if (outgoing) .imessage_tail_out else .imessage_tail_in, side);
+        const dest: draw.Rect = .{
+            @floor(q[0] + (q[2] - side) * 0.5 + 0.5),
+            @floor(q[1] + q[3] + 0.5) - side,
+            side,
+            side,
+        };
+        try c.scene.maskQuad(dest, uv, ink);
     }
 };
 
@@ -1597,4 +1991,54 @@ test "releaseFrameArenas detaches selection and preserves queued input events wi
     try t.expectEqual(@as(usize, 0), c.events.capacity);
     try c.platformEvent(.{ .pointer_move = .{ .x = 125, .y = 12 } });
     try t.expectEqual(@as(usize, 1), c.events.items.len);
+}
+
+test "Island Retained Display List replays stationary items and regions, keeps memory alive, and invalidates on pointer entry" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    c.profiler.setEnabled(true);
+    const island_id: u64 = 0x51de0001;
+    const bounds = rect(10, 10, 220, 400);
+    var paint_calls: usize = 0;
+
+    // Frame 1: cold record.
+    try c.beginFrame(800, 600, 1, 1.0);
+    if (!try c.tryReplayIsland(island_id, bounds, 42)) {
+        const rec = c.beginIslandRecord(island_id, bounds, 42);
+        paint_calls += 1;
+        try c.scene.pushClip(c.pixels(bounds), 8);
+        const mem = try c.memory(7001);
+        mem.index = 99;
+        _ = try c.control(7002, rect(20, 20, 180, 32), true);
+        try c.box(rect(20, 20, 180, 32), 6, c.palette.surface);
+        try c.label(rect(28, 24, 160, 24), "Stationary Sidebar", 13, c.palette.text, false);
+        try c.scene.popClip();
+        try c.finishIslandRecord(rec);
+    }
+    const items_f1 = c.scene.items.items.len;
+    _ = try c.finishFrame(false);
+    try t.expectEqual(@as(usize, 1), paint_calls);
+    try t.expect(items_f1 > 10);
+
+    // Frame 2: pointer outside island & sig unchanged -> cache hit!
+    c.pointer = .{ .x = 500, .y = 300 };
+    try c.beginFrame(800, 600, 1, 1.016);
+    if (!try c.tryReplayIsland(island_id, bounds, 42)) {
+        paint_calls += 1;
+    }
+    try t.expectEqual(@as(usize, 1), paint_calls);
+    try t.expectEqual(items_f1, c.scene.items.items.len);
+    _ = try c.finishFrame(false);
+    // Widget memory inside the replayed island stayed alive across finishFrame sweep.
+    try t.expect(c.state.get(7001) != null);
+    try t.expectEqual(@as(usize, 99), c.state.get(7001).?.index);
+    // Replayed hit region stays interactive.
+    try t.expectEqual(@as(?u64, 7002), c.hitIdAt(50, 36));
+
+    // Frame 3: pointer enters island -> must bypass cache so hover repaints immediately.
+    c.pointer = .{ .x = 50, .y = 36 };
+    try c.beginFrame(800, 600, 1, 1.032);
+    try t.expect(!try c.tryReplayIsland(island_id, bounds, 42));
+    _ = try c.finishFrame(false);
 }

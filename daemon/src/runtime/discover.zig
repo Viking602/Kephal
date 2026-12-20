@@ -1144,6 +1144,12 @@ fn probeAgyModelsJsonAlloc(
                                 if (parsed.value == .object) {
                                     const id_num = jsonIntField(parsed.value.object, "id");
                                     if (id_num == 2) {
+                                        if (parsed.value.object.get("error")) |ev| {
+                                            const err_raw = std.json.Stringify.valueAlloc(a, ev, .{}) catch "";
+                                            defer if (err_raw.len > 0) a.free(err_raw);
+                                            if (auth_probe.looksLikeVerificationRequired(err_raw)) return error.VerificationRequired;
+                                            if (auth_probe.looksLikeAuthFailure(err_raw)) return error.AuthFailed;
+                                        }
                                         if (parsed.value.object.get("result")) |rv| if (rv == .object) {
                                             if (parseAgyAcpSessionModelsAlloc(a, rv.object)) |json| return json else |_| {}
                                         };
@@ -1165,8 +1171,14 @@ fn probeAgyModelsJsonAlloc(
     if (auth_probe.runCliAlloc(a, path, &.{"models"}, @min(@max(timeout_ms, 3000), 25_000), &env, cwd_path)) |run_val| {
         var run = run_val;
         defer run.deinit(a);
+        if (auth_probe.looksLikeVerificationRequired(run.stdout) or auth_probe.looksLikeVerificationRequired(run.stderr)) {
+            return error.VerificationRequired;
+        }
         if (run.stdout.len > 0) {
-            return parseAgyModelsOutputAlloc(a, run.stdout);
+            if (parseAgyModelsOutputAlloc(a, run.stdout)) |json| return json else |_| {}
+        }
+        if (auth_probe.looksLikeAuthFailure(run.stdout) or auth_probe.looksLikeAuthFailure(run.stderr)) {
+            return error.AuthFailed;
         }
     } else |_| {}
     return error.NoModelsListed;
@@ -1506,6 +1518,11 @@ fn probeCodexModelsJsonAlloc(
                                 done = true;
                             };
                         } else if (id_num == next_rpc_id) {
+                            if (parsed.value.object.get("error")) |ev| {
+                                const err_raw = std.json.Stringify.valueAlloc(a, ev, .{}) catch "";
+                                defer if (err_raw.len > 0) a.free(err_raw);
+                                if (auth_probe.looksLikeAuthFailure(err_raw)) return error.AuthFailed;
+                            }
                             pages_fetched += 1;
                             var next_cursor: []const u8 = "";
                             if (parsed.value.object.get("result")) |rv| if (rv == .object) {
@@ -1780,7 +1797,12 @@ fn probeClaudeModelsJsonAlloc(
             }
         }
     }
-    return parseClaudeInitModelsAlloc(a, out.items);
+    if (parseClaudeInitModelsAlloc(a, out.items)) |json| {
+        return json;
+    } else |err| {
+        if (auth_probe.looksLikeAuthFailure(out.items)) return error.AuthFailed;
+        return err;
+    }
 }
 
 // ── DimAgent live model discovery (JSON-RPC `provider.models.query`) ─────────
@@ -2525,14 +2547,24 @@ fn probeRuntimeAlloc(
         data_dir: []const u8,
         timeout_ms: i64,
         out: []u8 = &.{},
+        auth_error: enum { none, expired, verification_required } = .none,
 
         fn run(self: *@This()) void {
             if (std.mem.eql(u8, self.spec.id, "agy")) {
-                self.out = probeAgyModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.data_dir, self.timeout_ms) catch &.{};
+                self.out = probeAgyModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.data_dir, self.timeout_ms) catch |err| blk: {
+                    if (err == error.VerificationRequired) self.auth_error = .verification_required else if (err == error.AuthFailed) self.auth_error = .expired;
+                    break :blk &.{};
+                };
             } else if (std.mem.eql(u8, self.spec.id, "codex")) {
-                self.out = probeCodexModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
+                self.out = probeCodexModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch |err| blk: {
+                    if (err == error.AuthFailed) self.auth_error = .expired;
+                    break :blk &.{};
+                };
             } else if (std.mem.eql(u8, self.spec.id, "claude")) {
-                self.out = probeClaudeModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
+                self.out = probeClaudeModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch |err| blk: {
+                    if (err == error.AuthFailed) self.auth_error = .expired;
+                    break :blk &.{};
+                };
             } else if (std.mem.eql(u8, self.spec.id, "pi")) {
                 self.out = probePiModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
             } else if (self.spec.models_argv.len > 0) {
@@ -2620,8 +2652,148 @@ fn probeRuntimeAlloc(
             res.models_json = models_job.out;
             models_job.out = &.{};
         }
+        // Cross-validate live model probe auth errors against account status for single-account runtimes.
+        if (models_job.auth_error != .none and !std.mem.eql(u8, spec.id, "pi") and !std.mem.eql(u8, spec.id, "opencode")) {
+            if (res.account == null) res.account = .{};
+            const acc = &res.account.?;
+            if (!acc.isExpired()) {
+                const code = if (models_job.auth_error == .verification_required) "verification_required" else "expired";
+                const msg = if (models_job.auth_error == .verification_required)
+                    "Account requires verification. Sign in again to restore access."
+                else
+                    "Account session expired or unauthorized. Sign in again.";
+                acc.markExpired(a, code, msg) catch {};
+            }
+            if (res.quota) |*q| {
+                q.deinit(a);
+                res.quota = null;
+            }
+            if (res.models_json.len > 0) {
+                a.free(res.models_json);
+                res.models_json = &.{};
+            }
+        }
     }
     return res;
+}
+
+fn jsonAccountIsExpired(acc_obj: std.json.ObjectMap) bool {
+    if (acc_obj.get("needs_relogin")) |v| if (v == .bool and v.bool) return true;
+    const st = jsonStrField(acc_obj, "status");
+    return std.ascii.eqlIgnoreCase(st, "expired") or
+        std.ascii.eqlIgnoreCase(st, "verification_required") or
+        std.ascii.eqlIgnoreCase(st, "needs_auth") or
+        std.ascii.eqlIgnoreCase(st, "invalid");
+}
+
+fn jsonAccountIsUsable(acc_obj: std.json.ObjectMap) bool {
+    const logged = if (acc_obj.get("logged_in")) |v| (v == .bool and v.bool) else false;
+    return logged and !jsonAccountIsExpired(acc_obj);
+}
+
+fn jsonOAuthProviderIsExpired(op_obj: std.json.ObjectMap) bool {
+    if (op_obj.get("needs_relogin")) |v| if (v == .bool and v.bool) return true;
+    const auth_t = jsonStrField(op_obj, "auth_type");
+    if (std.ascii.eqlIgnoreCase(auth_t, "needs_auth")) return true;
+    const st = jsonStrField(op_obj, "status");
+    return std.ascii.eqlIgnoreCase(st, "expired") or
+        std.ascii.eqlIgnoreCase(st, "needs_auth") or
+        std.ascii.eqlIgnoreCase(st, "verification_required") or
+        std.ascii.eqlIgnoreCase(st, "invalid");
+}
+
+fn modelBelongsToExpiredOAuth(
+    runtime_id: []const u8,
+    model_id: []const u8,
+    live_acc: ?*const auth_probe.AccountInfo,
+    cached_acc: ?std.json.ObjectMap,
+) bool {
+    const slash = std.mem.indexOfScalar(u8, model_id, '/') orelse return false;
+    if (slash == 0 or slash + 1 >= model_id.len) return false;
+    const raw_prefix = model_id[0..slash];
+    // OpenCode's built-in `opencode/*` free models never depend on OAuth credentials.
+    if (std.ascii.eqlIgnoreCase(runtime_id, "opencode") and std.ascii.eqlIgnoreCase(raw_prefix, "opencode")) {
+        return false;
+    }
+    const target = auth_probe.canonicalOAuthProviderId(runtime_id, raw_prefix);
+    var saw_expired = false;
+    var saw_usable = false;
+    if (live_acc) |acc| {
+        for (acc.oauth_providers) |*op| {
+            const op_canon = auth_probe.canonicalOAuthProviderId(runtime_id, op.id);
+            if (!std.ascii.eqlIgnoreCase(op_canon, target)) continue;
+            if (op.isUsable()) {
+                saw_usable = true;
+            } else if (op.isExpired()) {
+                saw_expired = true;
+            }
+        }
+        return saw_expired and !saw_usable;
+    }
+    if (cached_acc) |ao| {
+        const list_v = ao.get("oauth_providers") orelse return false;
+        if (list_v != .array) return false;
+        for (list_v.array.items) |item| {
+            if (item != .object) continue;
+            const op_id = jsonStrField(item.object, "id");
+            const op_canon = auth_probe.canonicalOAuthProviderId(runtime_id, op_id);
+            if (!std.ascii.eqlIgnoreCase(op_canon, target)) continue;
+            const expired = jsonOAuthProviderIsExpired(item.object);
+            const conn = if (item.object.get("connected")) |v| (v == .bool and v.bool) else false;
+            if (conn and !expired) {
+                saw_usable = true;
+            } else if (expired) {
+                saw_expired = true;
+            }
+        }
+    }
+    return saw_expired and !saw_usable;
+}
+
+/// Filter a `[]ModelInfo` JSON value/slice according to the runtime's account status:
+/// - Single-account runtimes (`codex`, `claude`, `agy`, `dim`): when account is known and
+///   expired/unusable, strip non-custom official models so expired logins never expose models.
+/// - Multi-OAuth runtimes (`pi`, `opencode`): strip models whose OAuth provider expired (while
+///   preserving valid providers, custom providers, and OpenCode's built-in `opencode/*` free models).
+fn filterModelsValueForAccountAlloc(
+    a: Allocator,
+    runtime_id: []const u8,
+    models_val: std.json.Value,
+    has_account: bool,
+    account_usable: bool,
+    live_acc: ?*const auth_probe.AccountInfo,
+    cached_acc: ?std.json.ObjectMap,
+) !?[]u8 {
+    if (models_val != .array) return null;
+    const is_opencode = std.mem.eql(u8, runtime_id, "opencode");
+    const is_pi = std.mem.eql(u8, runtime_id, "pi");
+    const strip_official = has_account and !account_usable and !is_opencode;
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.beginArray(a);
+    var first = true;
+    var kept: usize = 0;
+    for (models_val.array.items) |item| {
+        if (item != .object) continue;
+        const custom_id = jsonStrField(item.object, "custom_provider_id");
+        const mid = jsonStrField(item.object, "id");
+        if (custom_id.len == 0) {
+            if (strip_official) continue;
+            if ((is_pi or is_opencode) and modelBelongsToExpiredOAuth(runtime_id, mid, live_acc, cached_acc)) continue;
+        }
+        const raw_item = try std.json.Stringify.valueAlloc(a, item, .{});
+        defer a.free(raw_item);
+        if (!first) try rb.appendByte(a, ',') else first = false;
+        try rb.appendRaw(a, raw_item);
+        kept += 1;
+    }
+    try rb.endArray(a);
+    if (kept == 0) {
+        rb.deinit(a);
+        return null;
+    }
+    return try rb.buf.toOwnedSlice(a);
 }
 
 /// Serialize one runtime entry in the Go `agent.Info` / GUI `RuntimeInfo` shape.
@@ -2660,18 +2832,23 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
         }
 
         // Account: prefer fresh probe; fall back to cached entry only when live status was inconclusive.
-        var account_logged_in = false;
+        var has_account = false;
+        var account_usable = false;
+        var live_acc_ptr: ?*const auth_probe.AccountInfo = null;
+        var cached_acc_obj: ?std.json.ObjectMap = null;
         if (r.account) |*acc| {
-            account_logged_in = acc.logged_in;
+            has_account = true;
+            account_usable = acc.isUsable();
+            live_acc_ptr = acc;
             const acc_raw = try acc.toJsonAlloc(a);
             defer a.free(acc_raw);
             try rb.fieldRaw(a, &f, "Account", acc_raw);
         } else if (extra_obj) |eo| {
             if (eo.get("Account")) |v| if (v != .null) {
+                has_account = true;
                 if (v == .object) {
-                    if (v.object.get("logged_in")) |li| if (li == .bool) {
-                        account_logged_in = li.bool;
-                    };
+                    cached_acc_obj = v.object;
+                    account_usable = jsonAccountIsUsable(v.object);
                 }
                 const raw = try std.json.Stringify.valueAlloc(a, v, .{});
                 defer a.free(raw);
@@ -2679,12 +2856,14 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
             };
         }
 
-        // Quota: prefer fresh probe; preserve cached quota only while still logged in.
+        // Quota: prefer fresh probe; preserve cached quota only while account is still usable.
         if (r.quota) |*q| {
-            const q_raw = try q.toJsonAlloc(a);
-            defer a.free(q_raw);
-            try rb.fieldRaw(a, &f, "Quota", q_raw);
-        } else if (account_logged_in) {
+            if (account_usable or !has_account) {
+                const q_raw = try q.toJsonAlloc(a);
+                defer a.free(q_raw);
+                try rb.fieldRaw(a, &f, "Quota", q_raw);
+            }
+        } else if (account_usable) {
             if (extra_obj) |eo| {
                 if (eo.get("Quota")) |v| if (v != .null) {
                     const raw = try std.json.Stringify.valueAlloc(a, v, .{});
@@ -2694,13 +2873,25 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
             }
         }
 
+        // Models: filter out models belonging to expired/unusable accounts or expired OAuth providers.
         if (r.models_json.len > 0) {
-            try rb.fieldRaw(a, &f, "Models", r.models_json);
+            if (std.json.parseFromSlice(std.json.Value, a, r.models_json, .{})) |parsed_m| {
+                defer parsed_m.deinit();
+                if (try filterModelsValueForAccountAlloc(a, spec.id, parsed_m.value, has_account, account_usable, live_acc_ptr, cached_acc_obj)) |filtered| {
+                    defer a.free(filtered);
+                    try rb.fieldRaw(a, &f, "Models", filtered);
+                }
+            } else |_| {
+                if (!has_account or account_usable or std.mem.eql(u8, spec.id, "opencode")) {
+                    try rb.fieldRaw(a, &f, "Models", r.models_json);
+                }
+            }
         } else if (extra_obj) |eo| {
             if (eo.get("Models")) |v| if (v != .null) {
-                const raw = try std.json.Stringify.valueAlloc(a, v, .{});
-                defer a.free(raw);
-                try rb.fieldRaw(a, &f, "Models", raw);
+                if (try filterModelsValueForAccountAlloc(a, spec.id, v, has_account, account_usable, live_acc_ptr, cached_acc_obj)) |filtered| {
+                    defer a.free(filtered);
+                    try rb.fieldRaw(a, &f, "Models", filtered);
+                }
             };
         }
 
@@ -3453,4 +3644,120 @@ test "sharedProcIo prevents concurrent child spawns from leaking stdio pipe hand
     }
     for (fast_ths) |th| th.join();
     for (fasts) |fj| try testing.expect(fj.ok);
+}
+
+test "infoJsonAlloc strips stale models and quota for expired accounts and filters expired multi-OAuth providers" {
+    const a = testing.allocator;
+    // 1. Single-account runtime (Codex) with expired login must strip both fresh and cached official models + quota.
+    {
+        const spec = findSpec("codex").?;
+        var acc: auth_probe.AccountInfo = .{
+            .logged_in = false,
+            .auth_method = try a.dupe(u8, "chatgpt"),
+            .email = try a.dupe(u8, "me@codex.test"),
+            .status = try a.dupe(u8, "expired"),
+            .needs_relogin = true,
+            .status_message = try a.dupe(u8, "Session expired"),
+        };
+        var r: ProbeResult = .{
+            .available = true,
+            .path = try a.dupe(u8, "/usr/bin/codex"),
+            .version = try a.dupe(u8, "0.177.4"),
+            .account = acc,
+        };
+        acc = .{};
+        defer r.deinit(a);
+
+        const cached = try std.json.parseFromSlice(std.json.Value, a,
+            \\{"Models":[{"id":"gpt-5.4","name":"GPT-5.4"}],"Quota":{"credits":"100"}}
+        , .{});
+        defer cached.deinit();
+
+        const raw = try infoJsonAlloc(a, spec, &r, cached.value);
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value.object.get("Models") == null);
+        try testing.expect(parsed.value.object.get("Quota") == null);
+        const acc_obj = parsed.value.object.get("Account").?.object;
+        try testing.expect(!acc_obj.get("logged_in").?.bool);
+        try testing.expect(acc_obj.get("needs_relogin").?.bool);
+        try testing.expectEqualStrings("expired", acc_obj.get("status").?.string);
+    }
+
+    // 2. OpenCode with expired `openai` OAuth filters out `openai/*` while preserving `opencode/*` free models.
+    {
+        const spec = findSpec("opencode").?;
+        var ops = try a.alloc(auth_probe.OAuthProviderStatus, 1);
+        ops[0] = .{
+            .id = try a.dupe(u8, "openai"),
+            .name = try a.dupe(u8, "OpenAI"),
+            .connected = false,
+            .needs_relogin = true,
+            .auth_type = try a.dupe(u8, "needs_auth"),
+            .status = try a.dupe(u8, "expired"),
+        };
+        var r: ProbeResult = .{
+            .available = true,
+            .path = try a.dupe(u8, "/usr/bin/opencode2"),
+            .version = try a.dupe(u8, "2.5.1"),
+            .account = .{
+                .logged_in = false,
+                .needs_relogin = true,
+                .status = try a.dupe(u8, "expired"),
+                .oauth_providers = ops,
+            },
+            .models_json = try a.dupe(u8, "[{\"id\":\"opencode/big-pickle\",\"name\":\"Big Pickle\"},{\"id\":\"openai/gpt-5.4\",\"name\":\"GPT-5.4\"}]"),
+        };
+        defer r.deinit(a);
+
+        const raw = try infoJsonAlloc(a, spec, &r, null);
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const models = parsed.value.object.get("Models").?.array.items;
+        try testing.expectEqual(@as(usize, 1), models.len);
+        try testing.expectEqualStrings("opencode/big-pickle", models[0].object.get("id").?.string);
+    }
+
+    // 3. Pi with expired `anthropic` OAuth and valid `openai-codex` OAuth filters out `anthropic/*` only.
+    {
+        const spec = findSpec("pi").?;
+        var ops = try a.alloc(auth_probe.OAuthProviderStatus, 2);
+        ops[0] = .{
+            .id = try a.dupe(u8, "anthropic"),
+            .name = try a.dupe(u8, "Anthropic"),
+            .connected = false,
+            .needs_relogin = true,
+            .auth_type = try a.dupe(u8, "needs_auth"),
+            .status = try a.dupe(u8, "expired"),
+        };
+        ops[1] = .{
+            .id = try a.dupe(u8, "openai-codex"),
+            .name = try a.dupe(u8, "OpenAI Codex"),
+            .connected = true,
+            .auth_type = try a.dupe(u8, "oauth"),
+            .status = try a.dupe(u8, "valid"),
+        };
+        var r: ProbeResult = .{
+            .available = true,
+            .path = try a.dupe(u8, "/usr/bin/pi"),
+            .version = try a.dupe(u8, "1.9.1"),
+            .account = .{
+                .logged_in = true,
+                .status = try a.dupe(u8, "valid"),
+                .oauth_providers = ops,
+            },
+            .models_json = try a.dupe(u8, "[{\"id\":\"anthropic/claude-opus-4-6\",\"name\":\"Claude\"},{\"id\":\"openai-codex/gpt-5.4\",\"name\":\"GPT-5.4\"}]"),
+        };
+        defer r.deinit(a);
+
+        const raw = try infoJsonAlloc(a, spec, &r, null);
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const models = parsed.value.object.get("Models").?.array.items;
+        try testing.expectEqual(@as(usize, 1), models.len);
+        try testing.expectEqualStrings("openai-codex/gpt-5.4", models[0].object.get("id").?.string);
+    }
 }

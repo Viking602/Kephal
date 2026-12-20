@@ -368,7 +368,7 @@ pub fn project(d: *D) void {
     view.pi_compat = m.pi_compat;
     view.codex_reset_busy = m.codex_reset_busy;
     view.codex_reset_error = m.codex_reset_error;
-    view.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
+    view.quotas_loading = m.manual_quota_pending > 0;
     view.quotas_refresh_error = m.quotas_refresh_error;
     view.quotas_refresh_ok = !view.quotas_loading and m.quotas_refresh_ok and m.quotas_refresh_error.len == 0;
     view.reduce_transparency = d.prefs.value.ReduceTransparency;
@@ -477,8 +477,9 @@ pub fn project(d: *D) void {
     d.work.last_provider = target.provider;
     d.work.last_effort = target.effort;
     d.work.runtimes = m.runtimes;
+    d.work.provider_oauth = m.provider_oauth;
     d.work.quotas = m.quotas;
-    d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
+    d.work.quotas_loading = m.manual_quota_pending > 0;
     d.work.dag_runs = m.dag_runs;
     d.work.update_state = m.updater;
     d.work.restarting = restart_busy;
@@ -754,8 +755,10 @@ pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
         .data_storage => try d.rpc("storage.stats", null),
         .usage => {
             try d.rpc("usage.stats", null);
-            try d.rpc("providers.quotas", .{});
-            try d.rpc("probe", .{ .CachedOnly = true });
+            if (d.catalog.runtimes.len == 0) {
+                try d.rpc("probe", .{ .CachedOnly = true });
+                try d.rpc("providers.quotas", p.ProviderQuotasParams{ .cached_only = true });
+            }
         },
         .extensions => try d.rpc("extensions.get", extensionsQuery(d)),
         .automation => {
@@ -837,6 +840,10 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     d.catalog.pr_detail = null;
     d.catalog.check_logs = &.{};
     d.files_refresh_ticket = 0;
+    d.files_loaded_live = false;
+    d.pane_reload_pending = false;
+    d.pane_reload_retries = 0;
+    d.pane_reload_after_ms = 0;
     d.pane.files.resetTree();
     d.pane.files.changes = &.{};
     d.work.mention_files = &.{};
@@ -1606,7 +1613,8 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     const prev_connected = d.store.connected;
     d.catalog.catalog_refresh = d.store.refresh_catalog;
     const revision = d.store.dirty_any;
-    const count = try d.store.drainAsyncResults(queue);
+    const budget_ns: i96 = if (d.quit) 0 else 6 * std.time.ns_per_ms;
+    const count = try d.store.drainAsyncResultsBudget(queue, budget_ns);
     if (builtin.os.tag == .macos) {
         const epoch = d.store.previewEpoch();
         if (epoch != d.preview_epoch or !d.store.connected) {
@@ -1641,6 +1649,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             if (d.modal.open and d.modal.tab == .data_storage) d.rpc("storage.stats", null) catch {};
         }
         if (!prev_connected) {
+            const reconnecting = d.was_connected;
             d.was_connected = true;
             bots.refresh(d) catch |err| d.noticeError(err);
             d.catalog.branches_dirty = true;
@@ -1653,6 +1662,21 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             if (d.modal.open and d.modal.tab != .sandbox and d.modal.tab != .relay and d.modal.tab != .about) {
                 loadTab(d, d.modal.tab) catch {};
             }
+            if (d.work.workspace_open and d.work.surface.chrome().workspace_pane and
+                (reconnecting or d.pane_reload_pending or (d.pane.tab == .files and !d.files_loaded_live and d.files_refresh_ticket == 0)))
+            {
+                d.pane_reload_pending = false;
+                d.pane_reload_retries = 0;
+                d.pane_reload_after_ms = 0;
+                loadPane(d) catch {};
+            }
+        } else if (d.pane_reload_pending and d.starter == null and d.files_refresh_ticket == 0 and
+            std.Io.Clock.awake.now(d.io).toMilliseconds() >= d.pane_reload_after_ms)
+        {
+            d.pane_reload_pending = false;
+            d.pane_reload_retries +|= 1;
+            d.pane_reload_after_ms = 0;
+            loadPane(d) catch {};
         }
     } else if (d.restart_notice_pending and !d.restarting and d.starter == null and d.c.now - d.restart_started_at > 15.0) {
         d.restart_notice_pending = false;
@@ -1677,7 +1701,6 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
 
 pub fn quotaSubmitted(d: *D) void {
     d.catalog.quota_requests += 1;
-    d.work.quotas_loading = true;
 }
 
 pub fn beginManualQuotaRefresh(d: *D, count: usize) void {
@@ -1785,7 +1808,7 @@ pub fn finishManualQuotaRequest(d: *D, err_msg: ?Str) void {
             }
         }
     }
-    d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
+    d.work.quotas_loading = m.manual_quota_pending > 0;
     d.c.requestFrame();
 }
 
@@ -2183,6 +2206,11 @@ fn consume(d: *D, node: *const Item) !void {
                     auth_finished = true;
                     if (ev.thread_id.len > 0) auth_finished_rt = ev.thread_id;
                 }
+                if (same(ev.kind, "RuntimeAuthExpired")) {
+                    auth_finished = true;
+                    if (ev.thread_id.len > 0) auth_finished_rt = ev.thread_id;
+                    try d.rpc("providers.oauth.status", null);
+                }
             }
             if (bot_dirty) try bots.refresh(d);
             if (auth_dirty) try d.rpc("runtime.auth.status", null);
@@ -2198,7 +2226,10 @@ fn consume(d: *D, node: *const Item) !void {
                 else
                     try d.rpc("probe", p.ProbeParams{ .Force = true });
             }
-            if (quota_dirty and !d.store.refresh_catalog) try d.rpc("probe", p.ProbeParams{ .CachedOnly = true });
+            if (quota_dirty and !d.store.refresh_catalog) {
+                try d.rpc("probe", p.ProbeParams{ .CachedOnly = true });
+                try d.rpc("providers.quotas", p.ProviderQuotasParams{ .cached_only = true });
+            }
             if (browser_dirty and d.work.workspace_open and d.pane.tab == .browser) try browserStatus(d);
             if (workspace_dirty and d.work.workspace_open and d.pane.tab != .terminal and d.pane.tab != .browser) try loadPane(d);
             if (workspace_dirty) d.refresh_change_summary = !(d.work.workspace_open and d.pane.tab == .changes);
@@ -2248,7 +2279,7 @@ fn consume(d: *D, node: *const Item) !void {
     defer if (is_manual_quota and !manual_quota_done) finishManualQuotaRequest(d, "Invalid quota response");
     if (same(method, "providers.quotas")) {
         m.quota_requests -|= 1;
-        d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
+        d.work.quotas_loading = m.manual_quota_pending > 0;
     }
     const branch_query = same(method, "git.branches");
     const git_mutation = same(method, "git.action") or same(method, "git.sync") or same(method, "git.checkout");
@@ -2281,9 +2312,29 @@ fn consume(d: *D, node: *const Item) !void {
             }
             d.pending_history_target_seq = 0;
         }
-        if (same(method, "files") and d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket) {
-            d.files_refresh_ticket = 0;
-            d.pane.files.files_refreshing = false;
+        if (same(method, "files")) {
+            const matches_refresh = d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket;
+            if (matches_refresh) {
+                d.files_refresh_ticket = 0;
+                d.pane.files.files_refreshing = false;
+            }
+            if ((matches_refresh or !d.files_loaded_live) and node.ticket >= d.scope_start and
+                d.work.workspace_open and d.pane.tab == .files and
+                (isTransientDaemonError(err) or d.starter != null or d.restarting or !d.store.connected))
+            {
+                if (d.store.connected and d.starter == null and !d.restarting) {
+                    if (d.pane_reload_retries < 4) {
+                        d.pane_reload_pending = true;
+                        d.pane_reload_after_ms = std.Io.Clock.awake.now(d.io).toMilliseconds() + 250;
+                        d.c.scheduleWake(0.25);
+                    }
+                } else {
+                    d.pane_reload_pending = true;
+                    d.pane_reload_after_ms = 0;
+                }
+                d.c.requestFrame();
+                return;
+            }
         }
         if (same(method, "changes")) d.pane.files.refreshing = false;
         if (same(method, "thread.generate_title")) {
@@ -2373,9 +2424,25 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "computer.list_tools") or same(method, "computer.displays") or same(method, "thread.markers")) return;
-        if (same(method, "files") and d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket) {
-            d.files_refresh_ticket = 0;
-            d.pane.files.files_refreshing = false;
+        if (same(method, "files")) {
+            const matches_refresh = d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket;
+            if (matches_refresh) {
+                d.files_refresh_ticket = 0;
+                d.pane.files.files_refreshing = false;
+            }
+            if (same(err.message, "DaemonRestarting")) {
+                if ((matches_refresh or !d.files_loaded_live) and node.ticket >= d.scope_start and
+                    d.work.workspace_open and d.pane.tab == .files)
+                {
+                    if (d.pane_reload_retries < 4) {
+                        d.pane_reload_pending = true;
+                        d.pane_reload_after_ms = std.Io.Clock.awake.now(d.io).toMilliseconds() + 250;
+                        d.c.scheduleWake(0.25);
+                    }
+                    d.c.requestFrame();
+                }
+                return;
+            }
         }
         if (same(method, "changes")) d.pane.files.refreshing = false;
         if (same(method, "thread.generate_title")) {
@@ -2474,9 +2541,11 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (same(method, "snapshot")) {
-        if (d.config.persist) if (d.store.snapshot) |snap| {
-            if (!snap.value.TimelineDelta) d.bootstrap.updateSnapshot(d.a, d.store.active_thread, bytes);
-        };
+        if (d.config.persist and d.store.snapshot != null and !d.store.timeline_pending and !d.store.bootstrap_hydrated) {
+            // Defer compact tail serialization to `syncBootstrapSnapshot()` on startup flush,
+            // idle settle, and exit so completed turns stay fresh without stalling frames.
+            d.bootstrap.dirty = true;
+        }
         if (d.pending_history_target_seq > 0) {
             if (d.store.has_older and d.store.oldest_seq > d.pending_history_target_seq) {
                 try d.loadOlderHistoryToSeq(d.pending_history_target_seq);
@@ -2488,13 +2557,38 @@ fn consume(d: *D, node: *const Item) !void {
             m.first_snapshot = false;
             if (d.work.surface.usesSessions()) try refreshCli(d);
             const snap = if (d.store.snapshot) |s| s.value else return;
-            if (d.store.active_project.len == 0 and snap.Projects != null and snap.Projects.?.len != 0) {
-                const id = snap.Projects.?[0].ID;
-                const tid = for (snap.Threads orelse &.{}) |t| {
-                    if (!t.Archived and same(t.ProjectID, id)) break t.ID;
-                } else "";
-                try d.select(id, tid);
-            } else try loadPane(d);
+            const projects = snap.Projects orelse &.{};
+            const threads = snap.Threads orelse &.{};
+            const has_active_project = d.store.active_project.len != 0 and for (projects) |proj| {
+                if (same(proj.ID, d.store.active_project)) break true;
+            } else false;
+            if (!has_active_project and projects.len != 0) {
+                const thread_proj: ?Str = if (d.store.active_thread.len != 0) for (threads) |th| {
+                    if (same(th.ID, d.store.active_thread) and th.ProjectID.len != 0) {
+                        const valid = for (projects) |proj| {
+                            if (same(proj.ID, th.ProjectID)) break true;
+                        } else false;
+                        if (valid) break th.ProjectID;
+                    }
+                } else null else null;
+                if (thread_proj) |pid| {
+                    try d.select(pid, d.store.active_thread);
+                } else {
+                    const id = projects[0].ID;
+                    const tid = for (threads) |t| {
+                        if (!t.Archived and same(t.ProjectID, id)) break t.ID;
+                    } else "";
+                    try d.select(id, tid);
+                }
+            } else if (d.work.workspace_open and d.pane.tab == .files and (d.files_loaded_live or d.files_refresh_ticket != 0)) {
+                try syncTerminal(d);
+                syncFileWatcher(d);
+            } else {
+                d.pane_reload_pending = false;
+                d.pane_reload_retries = 0;
+                d.pane_reload_after_ms = 0;
+                try loadPane(d);
+            }
         }
         return;
     }
@@ -2861,6 +2955,12 @@ fn consume(d: *D, node: *const Item) !void {
             d.pane.files.nodes = nodes;
             d.pane.files.pruneDirStates(nodes);
             d.work.mention_files = paths.items;
+            if (req.Path.len == 0) {
+                d.files_loaded_live = true;
+                d.pane_reload_pending = false;
+                d.pane_reload_retries = 0;
+                d.pane_reload_after_ms = 0;
+            }
             break :out .files;
         }
         if (same(method, "file")) {

@@ -64,17 +64,35 @@ pub const Style = struct {
 pub const FrameShapes = struct {
     serial: ?u64 = null,
     refs: std.ArrayList(Shaped) = .empty,
+    flow_refs: std.ArrayList(*CachedFlow) = .empty,
+    streaming_refs: std.ArrayList(*StreamingFlow) = .empty,
 
     pub fn begin(s: *FrameShapes, serial: u64) void {
         if (s.serial == serial) return;
         for (s.refs.items) |*line| line.deinit();
         s.refs.clearRetainingCapacity();
+        for (s.flow_refs.items) |cf| cf.release();
+        s.flow_refs.clearRetainingCapacity();
+        for (s.streaming_refs.items) |sf| sf.release();
+        s.streaming_refs.clearRetainingCapacity();
         s.serial = serial;
     }
     pub fn deinit(s: *FrameShapes, a: A) void {
         for (s.refs.items) |*line| line.deinit();
         s.refs.deinit(a);
+        for (s.flow_refs.items) |cf| cf.release();
+        s.flow_refs.deinit(a);
+        for (s.streaming_refs.items) |sf| sf.release();
+        s.streaming_refs.deinit(a);
     }
+};
+
+pub const StreamingLayoutKey = struct {
+    width_q: i32,
+    line_q: i32,
+    scale_q: u16,
+    font_sig: u32,
+    theme_sig: u64,
 };
 
 pub const CacheKey = struct {
@@ -88,9 +106,56 @@ pub const CacheKey = struct {
 
 const cached_flow_align = @max(@alignOf(Row), @alignOf(Fragment));
 
+fn visibleFragmentRange(rows: []const Row, bounds: b.R, line_h: f32, clip: b.R) struct { first: usize, end: usize } {
+    if (rows.len == 0) return .{ .first = 0, .end = 0 };
+    if (line_h <= 0) return .{ .first = rows[0].first, .end = rows[rows.len - 1].end };
+    const vis_top = @max(bounds.y, clip.y);
+    const vis_bot = @min(bounds.bottom(), clip.bottom());
+    if (vis_bot <= vis_top) return .{ .first = 0, .end = 0 };
+    const raw_first: usize = if (vis_top > bounds.y)
+        @min(rows.len, @as(usize, @intFromFloat(@floor((vis_top - bounds.y) / line_h))))
+    else
+        0;
+    const raw_last: usize = if (vis_bot > bounds.y)
+        @min(rows.len, @as(usize, @intFromFloat(@ceil((vis_bot - bounds.y) / line_h))))
+    else
+        0;
+    const first_row = raw_first -| 1;
+    const last_row = @min(rows.len, raw_last + 1);
+    if (first_row >= last_row) return .{ .first = 0, .end = 0 };
+    return .{ .first = rows[first_row].first, .end = rows[last_row - 1].end };
+}
+
+fn sameFileRun(a: Fragment, b_frag: Fragment) bool {
+    return a.run.style.file != null and b_frag.run.style.file != null and
+        a.run.control_start == b_frag.run.control_start and
+        a.run.style.control == b_frag.run.style.control;
+}
+
+fn filePillBounds(fragments: []const Fragment, idx: usize, origin_x: f32, origin_y: f32) struct { first: usize, end: usize, box: b.R } {
+    var lo = idx;
+    while (lo > 0 and sameFileRun(fragments[lo - 1], fragments[idx])) lo -= 1;
+    var hi = idx + 1;
+    while (hi < fragments.len and sameFileRun(fragments[hi], fragments[idx])) hi += 1;
+    var left = fragments[lo].box.x + origin_x;
+    var top = fragments[lo].box.y + origin_y;
+    var right = left + fragments[lo].box.w;
+    var bottom = top + fragments[lo].box.h;
+    for (fragments[lo + 1 .. hi]) |frag| {
+        const bx = frag.box.x + origin_x;
+        const by = frag.box.y + origin_y;
+        left = @min(left, bx);
+        top = @min(top, by);
+        right = @max(right, bx + frag.box.w);
+        bottom = @max(bottom, by + frag.box.h);
+    }
+    return .{ .first = lo, .end = hi, .box = b.rect(left, top, right - left, bottom - top) };
+}
+
 pub const CachedFlow = struct {
     allocator: A,
     backing: []align(cached_flow_align) u8 = &.{},
+    refs: usize = 1,
     key: CacheKey,
     touched: u64 = 0,
     bytes: []const u8 = "",
@@ -100,16 +165,26 @@ pub const CachedFlow = struct {
     first_baseline: f32 = 0,
     line: f32 = 0,
 
-    pub fn deinit(self: *CachedFlow) void {
-        for (self.fragments) |frag| {
-            var owned = frag.line;
-            owned.deinit();
-        }
-        if (self.backing.len > 0) self.allocator.free(self.backing);
-        self.* = undefined;
+    pub fn retain(self: *CachedFlow) *CachedFlow {
+        self.refs += 1;
+        return self;
     }
 
-    pub fn paint(self: *const CachedFlow, f: *b.Frame, key: u64, selection_id: u64, area: b.R, draw: bool) !f32 {
+    pub fn release(self: *CachedFlow) void {
+        self.refs -= 1;
+        if (self.refs == 0) {
+            const a = self.allocator;
+            for (self.fragments) |frag| {
+                var owned = frag.line;
+                owned.deinit();
+            }
+            if (self.backing.len > 0) a.free(self.backing);
+            a.destroy(self);
+        }
+    }
+
+    pub fn paint(self: *CachedFlow, f: *b.Frame, key: u64, selection_id: u64, area: b.R, draw: bool) !f32 {
+        _ = key;
         if (!draw) return self.height;
         const c = f.c;
         const bounds = b.rect(area.x, area.y, area.w, self.height);
@@ -118,32 +193,571 @@ pub const CachedFlow = struct {
         const sel_active = c.selection.state.anchor != null or c.selection.state.dragging;
         if (offscreen and !sel_active) return self.height;
 
-        const ta = c.temp();
-        const frags = try ta.alloc(Fragment, self.fragments.len);
         const refs = &f.s.timeline.shapes;
         refs.begin(c.serial);
-        try refs.refs.ensureUnusedCapacity(f.s.allocator, self.fragments.len);
-        for (self.fragments, frags) |src, *dst| {
-            dst.* = src;
-            dst.x += area.x;
-            dst.box.x += area.x;
-            dst.box.y += area.y;
-            dst.baseline += area.y;
-            dst.line = src.line.retain();
-            refs.refs.appendAssumeCapacity(dst.line);
+        try refs.flow_refs.append(f.s.allocator, self.retain());
+
+        const geom = try c.temp().create(Geometry);
+        geom.* = .{
+            .fragments = self.fragments,
+            .rows = self.rows,
+            .bounds = bounds,
+            .origin_x = area.x,
+            .origin_y = area.y,
+            .scale = c.scale,
+            .height = self.line,
+        };
+        try c.registerSelectableBorrowed(selection_id, bounds, self.bytes, .{ .ctx = geom, .hit = Geometry.hit, .rects = Geometry.rects });
+        if (offscreen) return self.height;
+
+        const vis = visibleFragmentRange(self.rows, bounds, self.line, c.layer.clip);
+        if (vis.first >= vis.end) {
+            try c.paintSelectionFor(selection_id, c.palette.selection_bg);
+            return self.height;
         }
-        var flow = Flow.init(f, key, area, self.line, true);
-        flow.selection_id = selection_id;
-        flow.height = self.height;
-        flow.first_baseline = area.y + self.first_baseline;
-        flow.bytes.items = @constCast(self.bytes);
-        flow.bytes.capacity = self.bytes.len;
-        flow.rows.items = @constCast(self.rows);
-        flow.rows.capacity = self.rows.len;
-        flow.fragments.items = frags;
-        flow.fragments.capacity = frags.len;
-        try flow.paint();
+        const visible_frags = self.fragments[vis.first..vis.end];
+        var needs_clip = false;
+        for (visible_frags) |frag| {
+            const bx = frag.box.x + area.x;
+            const by = frag.box.y + area.y;
+            if (bx < bounds.x - 0.5 or bx + frag.box.w > bounds.right() + 0.5 or
+                by < bounds.y - 0.5 or by + frag.box.h > bounds.bottom() + 0.5)
+            {
+                needs_clip = true;
+                break;
+            }
+        }
+        if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
+        defer if (needs_clip) c.scene.popClip() catch unreachable;
+        const text_context = c.contextClick(selection_id);
+        for (visible_frags, vis.first..) |frag, gi| {
+            const s = frag.run.style;
+            if (s.file != null) {
+                const grp = filePillBounds(self.fragments, gi, area.x, area.y);
+                // Render one unified pill + single control for a wrapped file link.
+                if (gi > grp.first and gi > vis.first) continue;
+                const pill_box = grp.box;
+                if (pill_box.intersect(c.layer.clip).isEmpty()) continue;
+                var hit: b.w.Interaction = .{};
+                if (s.url) |url| {
+                    const link_id = b.w.childId(s.control, 0);
+                    hit = try c.control(link_id, pill_box.intersect(bounds), true);
+                    if (c.contextClick(link_id) != null) f.context_link = url;
+                    if (hit.clicked) {
+                        if (s.preview_web) {
+                            try f.emit(.{ .preview_local_web = url });
+                        } else {
+                            try f.emit(.{ .open_link = url });
+                        }
+                    }
+                }
+                try c.border(pill_box, 5, if (hit.hovered) c.palette.surface_hover else c.palette.surface, if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle, 0.8);
+                continue;
+            }
+            const box = b.rect(frag.box.x + area.x, frag.box.y + area.y, frag.box.w, frag.box.h);
+            if (box.intersect(c.layer.clip).isEmpty()) continue;
+            var hit: b.w.Interaction = .{};
+            if (s.url) |url| {
+                const link_id = b.w.childId(s.control, frag.start - frag.run.control_start);
+                hit = try c.control(link_id, box.intersect(bounds), true);
+                if (c.contextClick(link_id) != null) f.context_link = url;
+                if (hit.clicked) {
+                    try f.emit(.{ .open_link = url });
+                }
+            } else if (s.code and text_context != null and box.contains(text_context.?)) {
+                const code = self.bytes[frag.run.start..frag.run.end];
+                const ext = std.fs.path.extension(code);
+                if (std.mem.indexOfAny(u8, code, "/\\") != null or
+                    std.ascii.startsWithIgnoreCase(code, "mailto:") or
+                    (ext.len > 1 and std.ascii.isAlphabetic(ext[1]) and std.mem.indexOfAny(u8, code, " \t") == null))
+                {
+                    f.context_link = code;
+                }
+            }
+            if (s.code) {
+                try c.border(box, 5, c.palette.inline_code_bg, c.palette.inline_code_border, 0.5);
+            }
+        }
+        try c.paintSelectionFor(selection_id, c.palette.selection_bg);
+        for (visible_frags) |frag| {
+            const box = b.rect(frag.box.x + area.x, frag.box.y + area.y, frag.box.w, frag.box.h);
+            if (box.intersect(c.layer.clip).isEmpty()) continue;
+            const s = frag.run.style;
+            const fx = frag.x + area.x;
+            const fbase = frag.baseline + area.y;
+            if (s.file) |path| {
+                // Draw the file icon once on the first line of the pill, never on wrapped continuation lines.
+                if (frag.start == frag.run.control_start) {
+                    try c.fileIcon(path, b.rect(box.x + 4, box.y + (box.h - 15) / 2, 15, 15));
+                }
+            }
+            try frag.line.emit(c.scene, fx * c.scale, fbase * c.scale, frag.run.ink);
+            if (s.underline) try c.box(b.rect(fx, fbase + 1.5, frag.line.width / c.scale, 1 / c.scale), 0, frag.run.ink);
+            if (s.strike) try c.box(b.rect(fx, fbase - s.size * 0.30, frag.line.width / c.scale, 1 / c.scale), 0, frag.run.ink);
+        }
         return self.height;
+    }
+};
+
+const StreamingGeometry = struct {
+    settled_fragments: []const Fragment,
+    settled_rows: []const Row,
+    tail_fragments: []const Fragment,
+    tail_rows: []const Row,
+    tail_byte_offset: usize,
+    bounds: b.R,
+    origin_x: f32,
+    origin_y: f32,
+    height: f32,
+    scale: f32,
+
+    fn hit(ctx: ?*const anyopaque, _: *const selection.Block, p: [2]f32) usize {
+        const g: *const StreamingGeometry = @ptrCast(@alignCast(ctx.?));
+        const total_rows = g.settled_rows.len + g.tail_rows.len;
+        if (total_rows == 0) return 0;
+        const idx: usize = @intFromFloat(std.math.clamp(@floor((p[1] - g.bounds.y) / g.height), 0, b.num(total_rows - 1)));
+        const is_tail = idx >= g.settled_rows.len;
+        const row = if (is_tail) g.tail_rows[idx - g.settled_rows.len] else g.settled_rows[idx];
+        const frags = if (is_tail) g.tail_fragments else g.settled_fragments;
+        const byte_bias: usize = if (is_tail) g.tail_byte_offset else 0;
+        var closest: f32 = std.math.inf(f32);
+        var offset = row.start + byte_bias;
+        for (frags[row.first..row.end]) |frag| {
+            const x = (p[0] - (frag.x + g.origin_x)) * g.scale;
+            const distance = @max(0, -x, x - frag.line.width);
+            if (distance < closest) {
+                closest = distance;
+                offset = frag.start + byte_bias + frag.sourceOffset(frag.line.byteOffsetAtX(x));
+                if (distance == 0) break;
+            }
+        }
+        return offset;
+    }
+
+    fn rects(ctx: ?*const anyopaque, a: A, _: *const selection.Block, range: [2]usize) A.Error![]const selection.Rect {
+        const g: *const StreamingGeometry = @ptrCast(@alignCast(ctx.?));
+        var out: std.ArrayList(selection.Rect) = .empty;
+        errdefer out.deinit(a);
+        const total_rows = g.settled_rows.len + g.tail_rows.len;
+        for (0..total_rows) |i| {
+            const is_tail = i >= g.settled_rows.len;
+            const row = if (is_tail) g.tail_rows[i - g.settled_rows.len] else g.settled_rows[i];
+            const frags = if (is_tail) g.tail_fragments else g.settled_fragments;
+            const byte_bias: usize = if (is_tail) g.tail_byte_offset else 0;
+            for (frags[row.first..row.end]) |frag| {
+                const f_start = frag.start + byte_bias;
+                const f_end = frag.end + byte_bias;
+                const lo = @max(range[0], f_start);
+                const hi = @min(range[1], f_end);
+                if (lo >= hi) continue;
+                const from = frag.shapedOffset(lo - f_start);
+                const to = frag.shapedOffset(hi - f_start);
+                const y = g.bounds.y + b.num(i) * g.height;
+                const fx = frag.x + g.origin_x;
+                if (!frag.run.mixed) {
+                    const x1 = frag.line.xForByteOffset(from);
+                    const x2 = frag.line.xForByteOffset(to);
+                    const r = b.rect(fx + @min(x1, x2) / g.scale, y, @abs(x2 - x1) / g.scale, g.height).intersect(g.bounds);
+                    if (!r.isEmpty()) try out.append(a, .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
+                } else {
+                    const pieces = try frag.line.selectionRects(a, from, to);
+                    defer a.free(pieces);
+                    for (pieces) |q| {
+                        const r = b.rect(fx + q[0] / g.scale, y, q[2] / g.scale, g.height).intersect(g.bounds);
+                        if (!r.isEmpty()) try out.append(a, .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
+                    }
+                }
+            }
+        }
+        return out.toOwnedSlice(a);
+    }
+};
+
+/// Append-only line-level layout cache for streaming code blocks so completed
+/// `\n`-terminated lines are shaped and wrapped once, while subsequent deltas
+/// only lay out newly completed lines plus the active trailing line.
+pub const StreamingFlow = struct {
+    allocator: A,
+    refs: usize = 1,
+    layout_arena: std.heap.ArenaAllocator,
+    layout_key: ?StreamingLayoutKey = null,
+    laid_lines: usize = 0,
+    rows: std.ArrayList(Row) = .empty,
+    fragments: std.ArrayList(Fragment) = .empty,
+    height: f32 = 0,
+    first_baseline: f32 = 0,
+    line: f32 = 19,
+
+    pub fn create(allocator: A, line: f32) !*StreamingFlow {
+        const self = try allocator.create(StreamingFlow);
+        self.* = .{
+            .allocator = allocator,
+            .layout_arena = std.heap.ArenaAllocator.init(allocator),
+            .line = line,
+        };
+        return self;
+    }
+
+    pub fn retain(self: *StreamingFlow) *StreamingFlow {
+        self.refs += 1;
+        return self;
+    }
+
+    pub fn release(self: *StreamingFlow) void {
+        self.refs -= 1;
+        if (self.refs == 0) {
+            self.releaseFragments();
+            self.rows.deinit(self.allocator);
+            self.fragments.deinit(self.allocator);
+            self.layout_arena.deinit();
+            self.allocator.destroy(self);
+        }
+    }
+
+    fn releaseFragments(self: *StreamingFlow) void {
+        for (self.fragments.items) |frag| {
+            var owned = frag.line;
+            owned.deinit();
+        }
+        self.fragments.clearRetainingCapacity();
+    }
+
+    pub fn resetLayout(self: *StreamingFlow, key: ?StreamingLayoutKey, line: f32) void {
+        self.releaseFragments();
+        self.rows.clearRetainingCapacity();
+        _ = self.layout_arena.reset(.retain_capacity);
+        self.layout_key = key;
+        self.laid_lines = 0;
+        self.height = 0;
+        self.first_baseline = 0;
+        self.line = line;
+    }
+
+    pub fn appendLineFlow(self: *StreamingFlow, line_flow: *const Flow, byte_offset: usize) !void {
+        const base_frag = self.fragments.items.len;
+        const arena_a = self.layout_arena.allocator();
+        try self.fragments.ensureUnusedCapacity(self.allocator, line_flow.fragments.items.len);
+        for (line_flow.fragments.items) |src| {
+            var dst = src;
+            dst.start += byte_offset;
+            dst.end += byte_offset;
+            dst.run.start += byte_offset;
+            dst.run.end += byte_offset;
+            dst.run.control_start += byte_offset;
+            dst.run.source_start += byte_offset;
+            dst.x -= line_flow.area.x;
+            dst.box.x -= line_flow.area.x;
+            dst.box.y = (dst.box.y - line_flow.area.y) + self.height;
+            dst.baseline = (dst.baseline - line_flow.area.y) + self.height;
+            if (src.tabbed) |tb| dst.tabbed = try arena_a.dupe(u8, tb);
+            dst.line = src.line.retain();
+            self.fragments.appendAssumeCapacity(dst);
+        }
+        try self.rows.ensureUnusedCapacity(self.allocator, line_flow.rows.items.len);
+        for (line_flow.rows.items) |r| {
+            self.rows.appendAssumeCapacity(.{
+                .start = r.start + byte_offset,
+                .first = r.first + base_frag,
+                .end = r.end + base_frag,
+            });
+        }
+        if (self.height == 0 and line_flow.height > 0) {
+            self.first_baseline = line_flow.first_baseline - line_flow.area.y;
+        }
+        self.height += line_flow.height;
+        self.laid_lines += 1;
+    }
+
+    fn emitCodeFragment(
+        f: *b.Frame,
+        frag: Fragment,
+        area: b.R,
+        source_base: usize,
+        reveal: ?*const stream.StreamReveal,
+        projection: ?*const Projection,
+    ) !void {
+        const c = f.c;
+        const box = b.rect(frag.box.x + area.x, frag.box.y + area.y, frag.box.w, frag.box.h);
+        if (box.intersect(c.layer.clip).isEmpty()) return;
+        const fx = frag.x + area.x;
+        const fbase = frag.baseline + area.y;
+        const first_glyph = c.scene.items.items.len;
+        try frag.line.emit(c.scene, fx * c.scale, fbase * c.scale, frag.run.ink);
+        if (reveal) |track| {
+            const raw_end = source_base + frag.run.source_start + ((frag.end - 1) - frag.run.control_start);
+            const orig_end = if (projection) |proj| proj.original(raw_end) else raw_end;
+            if (orig_end >= track.settledPrefix()) {
+                const emitted = c.scene.items.items[first_glyph..];
+                if (emitted.len > 0) {
+                    const infos = try c.temp().alloc(stream.GlyphInfo, emitted.len);
+                    const sample_time = b.live_shimmer.indicatorTime(f, c.now);
+                    const s = frag.run.style;
+                    for (emitted, infos) |item, *info| {
+                        const q = item.i.rect;
+                        const center = q[0] + q[2] / 2 - fx * c.scale;
+                        const caret = frag.line.byteOffsetAtX(center);
+                        const edge = frag.line.xForByteOffset(caret);
+                        const trailing = if (frag.run.level % 2 == 0) edge > center else edge < center;
+                        const byte = @min(frag.end - 1, frag.start + (frag.sourceOffset(caret) -| @intFromBool(trailing)));
+                        const raw_byte = source_base + frag.run.source_start + (byte - frag.run.control_start);
+                        const src_byte = if (projection) |proj| proj.original(raw_byte) else raw_byte;
+                        info.* = .{
+                            .sample = track.sampleAt(sample_time, src_byte),
+                            .byte_offset = src_byte,
+                        };
+                    }
+                    try stream.applyGlyphsReveal(c, first_glyph, infos, f.s.stream_config.resolveEffect(.code), s.spec(c.scale), s.size);
+                }
+            }
+        }
+    }
+
+    pub fn paintWithTail(
+        self: *StreamingFlow,
+        f: *b.Frame,
+        selection_id: u64,
+        area: b.R,
+        full_bytes: []const u8,
+        tail_flow: ?*const Flow,
+        tail_byte_offset: usize,
+        source_base: usize,
+        reveal: ?*const stream.StreamReveal,
+        projection: ?*const Projection,
+    ) !void {
+        const c = f.c;
+        const tail_h: f32 = if (tail_flow) |tf| tf.height else 0;
+        const total_h = self.height + tail_h;
+        const bounds = b.rect(area.x, area.y, area.w, total_h);
+        if (bounds.isEmpty() or full_bytes.len == 0) return;
+        const tail_rows = if (tail_flow) |tf| tf.rows.items else &.{};
+        const tail_frags = if (tail_flow) |tf| tf.fragments.items else &.{};
+        if (self.rows.items.len + tail_rows.len == 0) return;
+
+        const offscreen = bounds.intersect(c.layer.clip).isEmpty();
+        const sel_active = c.selection.state.anchor != null or c.selection.state.dragging;
+        if (offscreen and !sel_active) return;
+
+        const refs = &f.s.timeline.shapes;
+        refs.begin(c.serial);
+        try refs.streaming_refs.append(f.s.allocator, self.retain());
+
+        const geom = try c.temp().create(StreamingGeometry);
+        geom.* = .{
+            .settled_fragments = self.fragments.items,
+            .settled_rows = self.rows.items,
+            .tail_fragments = tail_frags,
+            .tail_rows = tail_rows,
+            .tail_byte_offset = tail_byte_offset,
+            .bounds = bounds,
+            .origin_x = area.x,
+            .origin_y = area.y,
+            .height = self.line,
+            .scale = c.scale,
+        };
+        try c.registerSelectable(selection_id, bounds, full_bytes, .{
+            .ctx = geom,
+            .hit = StreamingGeometry.hit,
+            .rects = StreamingGeometry.rects,
+        });
+        if (offscreen) return;
+
+        const settled_bounds = b.rect(area.x, area.y, area.w, self.height);
+        const settled_vis = visibleFragmentRange(self.rows.items, settled_bounds, self.line, c.layer.clip);
+        const tail_bounds = b.rect(area.x, area.y + self.height, area.w, tail_h);
+        const tail_vis = visibleFragmentRange(tail_rows, tail_bounds, self.line, c.layer.clip);
+
+        var needs_clip = false;
+        for (self.fragments.items[settled_vis.first..settled_vis.end]) |frag| {
+            const bx = frag.box.x + area.x;
+            const by = frag.box.y + area.y;
+            if (bx < bounds.x - 0.5 or bx + frag.box.w > bounds.right() + 0.5 or
+                by < bounds.y - 0.5 or by + frag.box.h > bounds.bottom() + 0.5)
+            {
+                needs_clip = true;
+                break;
+            }
+        }
+        if (!needs_clip) {
+            for (tail_frags[tail_vis.first..tail_vis.end]) |frag| {
+                const bx = frag.box.x + area.x;
+                const by = frag.box.y + area.y;
+                if (bx < bounds.x - 0.5 or bx + frag.box.w > bounds.right() + 0.5 or
+                    by < bounds.y - 0.5 or by + frag.box.h > bounds.bottom() + 0.5)
+                {
+                    needs_clip = true;
+                    break;
+                }
+            }
+        }
+        if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
+        defer if (needs_clip) c.scene.popClip() catch unreachable;
+
+        try c.paintSelectionFor(selection_id, c.palette.selection_bg);
+        for (self.fragments.items[settled_vis.first..settled_vis.end]) |frag| {
+            try emitCodeFragment(f, frag, area, source_base, reveal, projection);
+        }
+        for (tail_frags[tail_vis.first..tail_vis.end]) |frag| {
+            try emitCodeFragment(f, frag, area, source_base + tail_byte_offset, reveal, projection);
+        }
+    }
+};
+
+fn hasRtlBytes(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const c0 = bytes[i];
+        if (c0 < 0x80) {
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(c0) catch {
+            i += 1;
+            continue;
+        };
+        if (i + n > bytes.len) break;
+        const cp = std.unicode.utf8Decode(bytes[i..][0..n]) catch {
+            i += 1;
+            continue;
+        };
+        switch (cp) {
+            0x0590...0x08FF,
+            0x200E...0x200F,
+            0x202A...0x202E,
+            0x2066...0x2069,
+            0xFB1D...0xFDFF,
+            0xFE70...0xFEFF,
+            0x10800...0x10FFF,
+            0x1E800...0x1EEFF,
+            => return true,
+            else => {},
+        }
+        i += n;
+    }
+    return false;
+}
+
+fn hashRunsPrefix(runs: []const Run, byte_end: usize) u64 {
+    var h = std.hash.Wyhash.init(0x72a45109e3);
+    h.update(std.mem.asBytes(&byte_end));
+    for (runs) |r| {
+        if (r.start >= byte_end) break;
+        const clamped_end = @min(r.end, byte_end);
+        h.update(std.mem.asBytes(&r.start));
+        h.update(std.mem.asBytes(&clamped_end));
+        h.update(std.mem.asBytes(&r.control_start));
+        h.update(std.mem.asBytes(&r.source_start));
+        h.update(std.mem.asBytes(&r.ink));
+        const s = r.style;
+        h.update(std.mem.asBytes(&s.size));
+        h.update(&.{
+            @backingInt(s.weight),
+            @intFromBool(s.italic),
+            @intFromBool(s.mono),
+            @intFromBool(s.tnum),
+            @intFromBool(s.underline),
+            @intFromBool(s.strike),
+            @intFromBool(s.code),
+            @intFromBool(s.preview_web),
+        });
+        h.update(std.mem.asBytes(&s.control));
+        if (s.file) |fp| {
+            h.update(&.{1});
+            h.update(fp);
+        } else h.update(&.{0});
+        if (s.url) |u| {
+            h.update(&.{1});
+            h.update(u);
+        } else h.update(&.{0});
+    }
+    return h.final();
+}
+
+fn cloneFragmentToArena(arena_a: A, src: Fragment) !Fragment {
+    var dst = src;
+    if (src.run.style.file) |fp| dst.run.style.file = try arena_a.dupe(u8, fp);
+    if (src.run.style.url) |u| dst.run.style.url = try arena_a.dupe(u8, u);
+    if (src.tabbed) |tb| dst.tabbed = try arena_a.dupe(u8, tb);
+    dst.line = src.line.retain();
+    return dst;
+}
+
+/// Incremental row-prefix + same-frame tail cache for actively streaming prose blocks.
+/// Keeps all wrapped rows strictly before the last 2 active rows frozen across appends,
+/// turning giant single-paragraph streams from O(N) twice/frame into O(1) tail-line work.
+pub const StreamingProseCache = struct {
+    allocator: A,
+    frozen_arena: std.heap.ArenaAllocator,
+    tail_arena: std.heap.ArenaAllocator,
+    layout_key: ?StreamingLayoutKey = null,
+    alignment: b.rich.markdown.Alignment = .unspecified,
+    frozen_byte_end: usize = 0,
+    frozen_bytes_sig: u64 = 0,
+    frozen_runs_sig: u64 = 0,
+    frozen_height: f32 = 0,
+    frozen_first_baseline: f32 = 0,
+    frozen_fragments: std.ArrayList(Fragment) = .empty,
+    frozen_rows: std.ArrayList(Row) = .empty,
+    tail_full_len: usize = 0,
+    tail_bytes_sig: u64 = 0,
+    tail_runs_sig: u64 = 0,
+    tail_height: f32 = 0,
+    tail_first_baseline: f32 = 0,
+    tail_fragments: std.ArrayList(Fragment) = .empty,
+    tail_rows: std.ArrayList(Row) = .empty,
+    touched: u64 = 0,
+    /// Diagnostic counter incremented whenever a row is newly laid out (not reused from cache).
+    layout_rows_built: usize = 0,
+
+    pub fn create(a: A) !*StreamingProseCache {
+        const self = try a.create(StreamingProseCache);
+        self.* = .{
+            .allocator = a,
+            .frozen_arena = std.heap.ArenaAllocator.init(a),
+            .tail_arena = std.heap.ArenaAllocator.init(a),
+        };
+        return self;
+    }
+
+    fn releaseFrags(list: *std.ArrayList(Fragment)) void {
+        for (list.items) |*fg| fg.line.deinit();
+        list.clearRetainingCapacity();
+    }
+
+    pub fn clearTail(self: *StreamingProseCache) void {
+        releaseFrags(&self.tail_fragments);
+        self.tail_rows.clearRetainingCapacity();
+        _ = self.tail_arena.reset(.retain_capacity);
+        self.tail_full_len = 0;
+        self.tail_bytes_sig = 0;
+        self.tail_runs_sig = 0;
+        self.tail_height = 0;
+        self.tail_first_baseline = 0;
+    }
+
+    pub fn reset(self: *StreamingProseCache, lk: StreamingLayoutKey, alignment: b.rich.markdown.Alignment) void {
+        self.clearTail();
+        releaseFrags(&self.frozen_fragments);
+        self.frozen_rows.clearRetainingCapacity();
+        _ = self.frozen_arena.reset(.retain_capacity);
+        self.layout_key = lk;
+        self.alignment = alignment;
+        self.frozen_byte_end = 0;
+        self.frozen_bytes_sig = 0;
+        self.frozen_runs_sig = 0;
+        self.frozen_height = 0;
+        self.frozen_first_baseline = 0;
+    }
+
+    pub fn destroy(self: *StreamingProseCache) void {
+        self.clearTail();
+        releaseFrags(&self.frozen_fragments);
+        self.frozen_fragments.deinit(self.allocator);
+        self.frozen_rows.deinit(self.allocator);
+        self.tail_fragments.deinit(self.allocator);
+        self.tail_rows.deinit(self.allocator);
+        self.frozen_arena.deinit();
+        self.tail_arena.deinit();
+        self.allocator.destroy(self);
     }
 };
 
@@ -191,6 +805,8 @@ const Geometry = struct {
     fragments: []const Fragment,
     rows: []const Row,
     bounds: b.R,
+    origin_x: f32 = 0,
+    origin_y: f32 = 0,
     height: f32,
     scale: f32,
 
@@ -200,7 +816,7 @@ const Geometry = struct {
         var closest: f32 = std.math.inf(f32);
         var offset = row.start;
         for (g.fragments[row.first..row.end]) |frag| {
-            const x = (p[0] - frag.x) * g.scale;
+            const x = (p[0] - (frag.x + g.origin_x)) * g.scale;
             const distance = @max(0, -x, x - frag.line.width);
             if (distance < closest) {
                 closest = distance;
@@ -223,16 +839,17 @@ const Geometry = struct {
                 const from = frag.shapedOffset(lo - frag.start);
                 const to = frag.shapedOffset(hi - frag.start);
                 const y = g.bounds.y + b.num(i) * g.height;
+                const fx = frag.x + g.origin_x;
                 if (!frag.run.mixed) {
                     const x1 = frag.line.xForByteOffset(from);
                     const x2 = frag.line.xForByteOffset(to);
-                    try g.interval(&out, a, frag.x, y, @min(x1, x2), @abs(x2 - x1));
+                    try g.interval(&out, a, fx, y, @min(x1, x2), @abs(x2 - x1));
                 } else {
                     // A bidirectional filename or code capsule is one object in
                     // the surrounding flow but can have disjoint inner ranges.
                     const pieces = try frag.line.selectionRects(a, from, to);
                     defer a.free(pieces);
-                    for (pieces) |q| try g.interval(&out, a, frag.x, y, q[0], q[2]);
+                    for (pieces) |q| try g.interval(&out, a, fx, y, q[0], q[2]);
                 }
             }
         }
@@ -412,6 +1029,7 @@ pub const Flow = struct {
                 try legal.append(a, at);
             if (at == end or !gluedToPrevious(buf[at..])) try emergency.append(a, at);
         }
+        const para_first_frag = flow.fragments.items.len;
         at = start;
         var li: usize = 0;
         var ei: usize = 0;
@@ -420,32 +1038,256 @@ pub const Flow = struct {
             while (emergency.items[ei] <= at) ei += 1;
             const fit = try flow.fitting(at, emergency.items[ei..]);
             const max_end = emergency.items[ei + (fit -| 1)];
-            var stop = max_end;
-            while (li < legal.items.len and legal.items[li] <= max_end) : (li += 1) {
+            // Keep continuation rows of a wrapped file pill dedicated to that pill so
+            // trailing prose begins cleanly below the unified pill rather than inside it.
+            const first_r = flow.runs.items[flow.first_run];
+            const line_cap = if (first_r.style.file != null and at > first_r.start)
+                @min(max_end, first_r.end)
+            else
+                max_end;
+            var stop = line_cap;
+            while (li < legal.items.len and legal.items[li] <= line_cap) : (li += 1) {
                 if (legal.items[li] > at) stop = legal.items[li];
             }
             _ = try flow.width(at, stop, true);
             at = stop;
         }
+        // Align multi-line wrapped file pills so every line shares one uniform pill box
+        // and continuation lines stay left-aligned beneath the first line's text.
+        const frags = flow.fragments.items[para_first_frag..];
+        var fi: usize = 0;
+        while (fi < frags.len) {
+            if (frags[fi].run.style.file == null) {
+                fi += 1;
+                continue;
+            }
+            var fe = fi + 1;
+            while (fe < frags.len and sameFileRun(frags[fi], frags[fe])) fe += 1;
+            const starts_row = fi == 0 or frags[fi - 1].box.y + 0.5 < frags[fi].box.y;
+            if (fe - fi > 1 and starts_row) {
+                var max_w: f32 = 0;
+                for (frags[fi..fe]) |fg| max_w = @max(max_w, fg.box.w);
+                const slack = @max(0, flow.area.w - max_w);
+                const shift: f32 = switch (flow.alignment) {
+                    .center => slack / 2,
+                    .right => slack,
+                    else => 0,
+                };
+                for (frags[fi..fe]) |*fg| {
+                    const text_dx = fg.x - fg.box.x;
+                    fg.box.x = flow.area.x + shift;
+                    fg.box.w = max_w;
+                    fg.x = fg.box.x + text_dx;
+                }
+            }
+            fi = fe;
+        }
     }
 
     pub fn layout(flow: *Flow, omit_terminal_line: bool) !void {
+        try flow.layoutFrom(0, omit_terminal_line);
+    }
+
+    fn layoutFrom(flow: *Flow, start_byte: usize, omit_terminal_line: bool) !void {
         const buf = flow.bytes.items;
         var logical = flow.runs.items;
         flow.runs = .empty;
-        var start: usize = 0;
-        var it = (try std.unicode.Utf8View.init(buf)).iterator();
+        while (logical.len != 0 and logical[0].end <= start_byte) logical = logical[1..];
+        var start: usize = start_byte;
+        var it = (try std.unicode.Utf8View.init(buf[start_byte..])).iterator();
         while (it.nextCodepointSlice()) |cp| {
             switch (try std.unicode.utf8Decode(cp)) {
                 10...13, 0x85, 0x2028, 0x2029 => {},
                 else => continue,
             }
-            try flow.paragraph(logical, start, it.i - cp.len);
-            if (cp[0] == '\r' and it.i < buf.len and buf[it.i] == '\n') it.i += 1;
-            start = it.i;
+            const abs_end = start_byte + it.i - cp.len;
+            try flow.paragraph(logical, start, abs_end);
+            if (cp[0] == '\r' and start_byte + it.i < buf.len and buf[start_byte + it.i] == '\n') it.i += 1;
+            start = start_byte + it.i;
             while (logical.len != 0 and logical[0].end <= start) logical = logical[1..];
         }
         if (start < buf.len or start == 0 or !omit_terminal_line) try flow.paragraph(logical, start, buf.len);
+    }
+
+    fn materializeFromStreamingCache(flow: *Flow, cache: *const StreamingProseCache, orig_area: b.R) !void {
+        const total_h = cache.frozen_height + cache.tail_height;
+        flow.height = total_h;
+        flow.first_baseline = orig_area.y + (if (cache.frozen_rows.items.len > 0) cache.frozen_first_baseline else cache.tail_first_baseline);
+        if (!flow.draw and !flow.capture) return;
+        const c = flow.f.c;
+        const a = c.temp();
+        const frozen_f = cache.frozen_fragments.items;
+        const tail_f = cache.tail_fragments.items;
+        const frozen_r = cache.frozen_rows.items;
+        const tail_r = cache.tail_rows.items;
+        flow.fragments.clearRetainingCapacity();
+        flow.rows.clearRetainingCapacity();
+        try flow.fragments.ensureTotalCapacity(a, frozen_f.len + tail_f.len);
+        try flow.rows.ensureTotalCapacity(a, frozen_r.len + tail_r.len);
+        const refs = &flow.f.s.timeline.shapes;
+        refs.begin(c.serial);
+        try refs.refs.ensureUnusedCapacity(flow.f.s.allocator, frozen_f.len + tail_f.len);
+        for (frozen_f) |src| {
+            var dst = src;
+            dst.x += orig_area.x;
+            dst.box.x += orig_area.x;
+            dst.box.y += orig_area.y;
+            dst.baseline += orig_area.y;
+            dst.line = src.line.retain();
+            refs.refs.appendAssumeCapacity(dst.line);
+            flow.fragments.appendAssumeCapacity(dst);
+        }
+        for (tail_f) |src| {
+            var dst = src;
+            dst.x += orig_area.x;
+            dst.box.x += orig_area.x;
+            dst.box.y += orig_area.y;
+            dst.baseline += orig_area.y;
+            dst.line = src.line.retain();
+            refs.refs.appendAssumeCapacity(dst.line);
+            flow.fragments.appendAssumeCapacity(dst);
+        }
+        for (frozen_r) |r| flow.rows.appendAssumeCapacity(r);
+        const f_off = frozen_f.len;
+        for (tail_r) |r| {
+            flow.rows.appendAssumeCapacity(.{
+                .start = r.start,
+                .first = r.first + f_off,
+                .end = r.end + f_off,
+            });
+        }
+    }
+
+    fn findSafeSplitRow(rows: []const Row, frags: []const Fragment, buf: []const u8) usize {
+        if (rows.len < 4) return 0;
+        var split = rows.len - 2;
+        while (split > 0) : (split -= 1) {
+            const r = rows[split];
+            const prev = rows[split - 1];
+            if (r.start <= prev.start or r.start >= buf.len) continue;
+            if (r.first >= r.end) continue;
+            if (buf[r.start - 1] == '\r') continue;
+            // Never split inside a multi-line wrapped file pill.
+            if (r.first < frags.len and frags[r.first].run.style.file != null) continue;
+            if (prev.end > prev.first and prev.end <= frags.len and frags[prev.end - 1].run.style.file != null) continue;
+            return split;
+        }
+        return 0;
+    }
+
+    /// Layout an actively streaming prose block reusing frozen wrapped prefix rows and
+    /// caching the tail across `measureLiveTail` (`draw=false`) and `row()` (`draw=true`).
+    pub fn layoutWithStreamingCache(flow: *Flow, cache: *StreamingProseCache, lk: StreamingLayoutKey) !void {
+        const buf = flow.bytes.items;
+        const orig_runs = flow.runs.items;
+        const orig_area = flow.area;
+        const full_bytes_sig = std.hash.Wyhash.hash(0x57ea9a4a, buf);
+        const full_runs_sig = hashRunsPrefix(orig_runs, buf.len);
+
+        const same_lk = if (cache.layout_key) |prev_lk|
+            std.meta.eql(prev_lk, lk) and cache.alignment == flow.alignment
+        else
+            false;
+
+        // Fast path 1: exact same content & layout key (e.g. `row()` right after `measureLiveTail`).
+        if (same_lk and cache.tail_full_len == buf.len and
+            cache.tail_bytes_sig == full_bytes_sig and cache.tail_runs_sig == full_runs_sig and
+            (cache.frozen_rows.items.len + cache.tail_rows.items.len > 0 or buf.len == 0))
+        {
+            flow.runs.clearRetainingCapacity();
+            try flow.materializeFromStreamingCache(cache, orig_area);
+            return;
+        }
+
+        // Fast path 2: append-only growth after frozen LTR prefix rows.
+        const can_resume_frozen = same_lk and
+            cache.frozen_byte_end > 0 and
+            cache.frozen_byte_end < buf.len and
+            cache.frozen_bytes_sig == std.hash.Wyhash.hash(0x57ea9a4a, buf[0..cache.frozen_byte_end]) and
+            cache.frozen_runs_sig == hashRunsPrefix(orig_runs, cache.frozen_byte_end) and
+            !hasRtlBytes(buf[cache.frozen_byte_end..]);
+
+        if (!can_resume_frozen) {
+            cache.reset(lk, flow.alignment);
+        } else {
+            cache.clearTail();
+        }
+
+        const start_byte = cache.frozen_byte_end;
+        const prev_capture = flow.capture;
+        flow.capture = true;
+        flow.area = b.rect(0, 0, orig_area.w, 0);
+        flow.height = cache.frozen_height;
+        flow.first_baseline = 0;
+        flow.fragments.clearRetainingCapacity();
+        flow.rows.clearRetainingCapacity();
+        defer {
+            flow.capture = prev_capture;
+            flow.area = orig_area;
+        }
+
+        try flow.layoutFrom(start_byte, false);
+        cache.layout_rows_built += flow.rows.items.len;
+
+        const new_rows = flow.rows.items;
+        const new_frags = flow.fragments.items;
+        var promote: usize = 0;
+        if (!hasRtlBytes(buf[start_byte..]) and (start_byte > 0 or !hasRtlBytes(buf))) {
+            promote = findSafeSplitRow(new_rows, new_frags, buf);
+        }
+
+        const promoted_frag_end: usize = if (promote > 0) new_rows[promote].first else 0;
+        if (promote > 0) {
+            const f_base = cache.frozen_fragments.items.len;
+            const fa = cache.frozen_arena.allocator();
+            try cache.frozen_fragments.ensureUnusedCapacity(cache.allocator, promoted_frag_end);
+            for (new_frags[0..promoted_frag_end]) |src| {
+                cache.frozen_fragments.appendAssumeCapacity(try cloneFragmentToArena(fa, src));
+            }
+            try cache.frozen_rows.ensureUnusedCapacity(cache.allocator, promote);
+            for (new_rows[0..promote]) |r| {
+                cache.frozen_rows.appendAssumeCapacity(.{
+                    .start = r.start,
+                    .first = r.first + f_base,
+                    .end = r.end + f_base,
+                });
+            }
+            if (cache.frozen_height == 0 and promoted_frag_end > 0) {
+                cache.frozen_first_baseline = flow.first_baseline;
+            }
+            cache.frozen_height += @as(f32, @floatFromInt(promote)) * flow.line;
+            cache.frozen_byte_end = new_rows[promote].start;
+            cache.frozen_bytes_sig = std.hash.Wyhash.hash(0x57ea9a4a, buf[0..cache.frozen_byte_end]);
+            cache.frozen_runs_sig = hashRunsPrefix(orig_runs, cache.frozen_byte_end);
+        }
+
+        const ta = cache.tail_arena.allocator();
+        const tail_frags = new_frags[promoted_frag_end..];
+        const tail_rows = new_rows[promote..];
+        try cache.tail_fragments.ensureUnusedCapacity(cache.allocator, tail_frags.len);
+        for (tail_frags) |src| {
+            cache.tail_fragments.appendAssumeCapacity(try cloneFragmentToArena(ta, src));
+        }
+        try cache.tail_rows.ensureUnusedCapacity(cache.allocator, tail_rows.len);
+        for (tail_rows) |r| {
+            cache.tail_rows.appendAssumeCapacity(.{
+                .start = r.start,
+                .first = r.first - promoted_frag_end,
+                .end = r.end - promoted_frag_end,
+            });
+        }
+        cache.tail_full_len = buf.len;
+        cache.tail_bytes_sig = full_bytes_sig;
+        cache.tail_runs_sig = full_runs_sig;
+        cache.tail_height = flow.height - cache.frozen_height;
+        if (cache.frozen_rows.items.len == 0) {
+            cache.tail_first_baseline = flow.first_baseline;
+        }
+
+        // Restore `orig_area` and populate `flow` for caller (paint / height).
+        flow.area = orig_area;
+        flow.capture = prev_capture;
+        try flow.materializeFromStreamingCache(cache, orig_area);
     }
 
     fn sourceByte(flow: *const Flow, frag: Fragment, display_byte: usize) usize {
@@ -465,7 +1307,9 @@ pub const Flow = struct {
         stream.applyDecorationReveal(c, first, c.scene.clips.items.len, sample, flow.fragmentEffect(frag));
     }
 
-    pub fn toCached(flow: *const Flow, allocator: A, cache_key: CacheKey, touched: u64) !CachedFlow {
+    pub fn toCached(flow: *const Flow, allocator: A, cache_key: CacheKey, touched: u64) !*CachedFlow {
+        const self = try allocator.create(CachedFlow);
+        errdefer allocator.destroy(self);
         const frag_off: usize = 0;
         const row_off = std.mem.alignForward(usize, frag_off + flow.fragments.items.len * @sizeOf(Fragment), @alignOf(Row));
         const bytes_off = row_off + flow.rows.items.len * @sizeOf(Row);
@@ -516,9 +1360,10 @@ pub const Flow = struct {
             dst.tabbed = if (src.tabbed != null) bytes[src.start..src.end] else null;
             dst.line = src.line.retain();
         }
-        return .{
+        self.* = .{
             .allocator = allocator,
             .backing = backing,
+            .refs = 1,
             .key = cache_key,
             .touched = touched,
             .bytes = bytes,
@@ -528,6 +1373,7 @@ pub const Flow = struct {
             .first_baseline = flow.first_baseline - flow.area.y,
             .line = flow.line,
         };
+        return self;
     }
 
     pub fn paint(flow: *Flow) !void {
@@ -537,10 +1383,16 @@ pub const Flow = struct {
         if (bounds.isEmpty() or flow.rows.items.len == 0 or flow.bytes.items.len == 0) return;
         const geom = try c.temp().create(Geometry);
         geom.* = .{ .fragments = flow.fragments.items, .rows = flow.rows.items, .bounds = bounds, .scale = c.scale, .height = flow.line };
-        try c.registerSelectable(flow.selection_id, bounds, flow.bytes.items, .{ .ctx = geom, .hit = Geometry.hit, .rects = Geometry.rects });
+        try c.registerSelectableBorrowed(flow.selection_id, bounds, flow.bytes.items, .{ .ctx = geom, .hit = Geometry.hit, .rects = Geometry.rects });
         if (bounds.intersect(c.layer.clip).isEmpty()) return;
+        const vis = visibleFragmentRange(flow.rows.items, bounds, flow.line, c.layer.clip);
+        if (vis.first >= vis.end) {
+            try c.paintSelectionFor(flow.selection_id, c.palette.selection_bg);
+            return;
+        }
+        const visible_frags = flow.fragments.items[vis.first..vis.end];
         var needs_clip = false;
-        for (flow.fragments.items) |frag| {
+        for (visible_frags) |frag| {
             if (frag.box.x < bounds.x - 0.5 or frag.box.right() > bounds.right() + 0.5 or
                 frag.box.y < bounds.y - 0.5 or frag.box.bottom() > bounds.bottom() + 0.5)
             {
@@ -551,8 +1403,32 @@ pub const Flow = struct {
         if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
         defer if (needs_clip) c.scene.popClip() catch unreachable;
         const text_context = c.contextClick(flow.selection_id);
-        for (flow.fragments.items) |frag| {
+        for (visible_frags, vis.first..) |frag, gi| {
             const s = frag.run.style;
+            if (s.file != null) {
+                const grp = filePillBounds(flow.fragments.items, gi, 0, 0);
+                // Render one unified pill + single control for a wrapped file link.
+                if (gi > grp.first and gi > vis.first) continue;
+                const pill_box = grp.box;
+                if (pill_box.intersect(c.layer.clip).isEmpty()) continue;
+                var hit: b.w.Interaction = .{};
+                if (s.url) |url| {
+                    const link_id = b.w.childId(s.control, 0);
+                    hit = try c.control(link_id, pill_box.intersect(bounds), true);
+                    if (c.contextClick(link_id) != null) flow.f.context_link = url;
+                    if (hit.clicked) {
+                        if (s.preview_web) {
+                            try flow.f.emit(.{ .preview_local_web = url });
+                        } else {
+                            try flow.f.emit(.{ .open_link = url });
+                        }
+                    }
+                }
+                const first = c.scene.items.items.len;
+                try c.border(pill_box, 5, if (hit.hovered) c.palette.surface_hover else c.palette.surface, if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle, 0.8);
+                flow.fadeDecoration(flow.fragments.items[grp.first], first);
+                continue;
+            }
             const box = frag.box;
             if (box.intersect(c.layer.clip).isEmpty()) continue;
             var hit: b.w.Interaction = .{};
@@ -561,11 +1437,7 @@ pub const Flow = struct {
                 hit = try c.control(link_id, box.intersect(bounds), true);
                 if (c.contextClick(link_id) != null) flow.f.context_link = url;
                 if (hit.clicked) {
-                    if (s.preview_web and s.file != null) {
-                        try flow.f.emit(.{ .preview_local_web = url });
-                    } else {
-                        try flow.f.emit(.{ .open_link = url });
-                    }
+                    try flow.f.emit(.{ .open_link = url });
                 }
             } else if (s.code and text_context != null and box.contains(text_context.?)) {
                 // A wrapped inline path still refers to the whole code span.
@@ -579,21 +1451,22 @@ pub const Flow = struct {
                 }
             }
             const first = c.scene.items.items.len;
-            if (s.file != null) {
-                try c.border(box, 5, if (hit.hovered) c.palette.surface_hover else c.palette.surface, if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle, 0.8);
-            } else if (s.code) {
+            if (s.code) {
                 try c.border(box, 5, c.palette.inline_code_bg, c.palette.inline_code_border, 0.5);
+                flow.fadeDecoration(frag, first);
             }
-            if (s.capsule()) flow.fadeDecoration(frag, first);
         }
         try c.paintSelectionFor(flow.selection_id, c.palette.selection_bg);
-        for (flow.fragments.items) |frag| {
+        for (visible_frags) |frag| {
             if (frag.box.intersect(c.layer.clip).isEmpty()) continue;
             const s = frag.run.style;
             if (s.file) |path| {
-                const first = c.scene.items.items.len;
-                try c.fileIcon(path, b.rect(frag.box.x + 4, frag.box.y + (frag.box.h - 15) / 2, 15, 15));
-                flow.fadeDecoration(frag, first);
+                // Draw the file icon once on the first line of the pill, never on wrapped continuation lines.
+                if (frag.start == frag.run.control_start) {
+                    const first = c.scene.items.items.len;
+                    try c.fileIcon(path, b.rect(frag.box.x + 4, frag.box.y + (frag.box.h - 15) / 2, 15, 15));
+                    flow.fadeDecoration(frag, first);
+                }
             }
             const first_glyph = c.scene.items.items.len;
             try frag.line.emit(c.scene, frag.x * c.scale, frag.baseline * c.scale, frag.run.ink);

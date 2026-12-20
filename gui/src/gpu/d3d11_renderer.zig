@@ -833,6 +833,7 @@ pub const Renderer = struct {
             sample.is_uniform = false;
         }
         r.resources.trimTransient(0, true) catch {};
+        d3d.dxgiDeviceTrim(r.dev);
         r.invalidate();
     }
 
@@ -1265,13 +1266,16 @@ pub const Renderer = struct {
                     r.current.instances += b.count;
                 }
             } else {
-                for (areas) |a| {
-                    const hit = b.scissor.intersect(a);
-                    if (hit.empty()) continue;
-                    d3d.rsSetScissorRects(r.ctx, &.{d3dRect(hit)});
-                    d3d.drawInstanced(r.ctx, 4, b.count, 0, 0);
-                    r.current.draw_calls += 1;
-                    r.current.instances += b.count;
+                const b_clip = if (!b.bounds.empty()) b.scissor.intersect(b.bounds) else b.scissor;
+                if (!b_clip.empty()) {
+                    for (areas) |a| {
+                        const hit = b_clip.intersect(a);
+                        if (hit.empty()) continue;
+                        d3d.rsSetScissorRects(r.ctx, &.{d3dRect(hit)});
+                        d3d.drawInstanced(r.ctx, 4, b.count, 0, 0);
+                        r.current.draw_calls += 1;
+                        r.current.instances += b.count;
+                    }
                 }
             }
         }

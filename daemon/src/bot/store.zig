@@ -140,7 +140,7 @@ pub fn recoverResults(ar: Allocator, st: *Store) !void {
 
 // Manual assignments have no model turn. Project their own run as the reply.
 const manual_replies =
-    \\ UNION ALL SELECT t.n,998,b.run_id||'/answer',t.id,'assistant',
+    \\ UNION ALL SELECT t.n,998,0,b.run_id||'/answer',t.id,'assistant',
 ++ run_result ++
     \\,b.agent,coalesce(r.state,'interrupted'),coalesce(nullif(json_extract(r.summary_json,'$.FinishedAt'),''),t.created_at)
     \\ FROM turns t JOIN bot_dispatches b ON b.message_id=t.id
@@ -150,11 +150,11 @@ const manual_replies =
 pub fn history(ar: Allocator, st: *Store, bot: wire.Bot, message_id: Str) ![]const wire.BotMessage {
     return query(wire.BotMessage, ar, st,
         \\WITH turns AS (SELECT rowid AS n,id,role,content,fingerprint,created_at FROM bot_messages
-        \\ WHERE bot_id=? AND conversation_id=? AND role IN ('user','assistant') AND id<>? ORDER BY rowid DESC LIMIT 20)
+        \\ WHERE bot_id=? AND conversation_id=? AND role IN ('user','assistant') AND id<>? ORDER BY rowid DESC LIMIT 40)
         \\SELECT json_object('id',id,'role',role,'content',content,'tool',tool,'status',status) FROM (
-        \\ SELECT n,0 AS step,id,id AS turn_id,role,content,'' AS tool,'' AS status,'' AS created_at FROM turns
+        \\ SELECT n,0 AS step,0 AS sub,id,id AS turn_id,role,content,'' AS tool,'' AS status,'' AS created_at FROM turns
     ++ manual_replies ++
-        \\ ORDER BY n DESC,step DESC LIMIT 20) ORDER BY n,step
+        \\ ORDER BY n DESC,step DESC,sub DESC LIMIT 40) ORDER BY n,step,sub
     , &.{ bot.id, bot.conversation_id, message_id });
 }
 
@@ -167,17 +167,17 @@ pub fn messages(ar: Allocator, st: *Store, bot: wire.Bot, before: Str, live: ?wi
         \\ ORDER BY rowid DESC LIMIT 51), turns AS (SELECT * FROM page ORDER BY n DESC LIMIT 50)
         \\SELECT json_object('id',e.id,'turn_id',turn_id,'created_at',e.created_at,'role',e.role,'content',e.content,'tool',tool,'status',status,
         \\ 'routine_id',coalesce(src.routine_id,''),'routine_name',coalesce(src.routine_name,''),'scheduled_for',coalesce(src.scheduled_for,0)) FROM (
-        \\ SELECT n, -1 AS step,id,id AS turn_id,'user' AS role,content,'' AS tool,'' AS status,created_at FROM turns
-        \\ UNION ALL SELECT t.n,s.step-0.5,t.id||'/note/'||s.step,t.id,'assistant',s.commentary,'','completed',''
+        \\ SELECT n, -1 AS step, 0 AS sub, id, id AS turn_id, 'user' AS role, content, '' AS tool, '' AS status, created_at FROM turns
+        \\ UNION ALL SELECT t.n, s.step-0.5, 0, t.id||'/note/'||s.step, t.id, 'assistant', s.commentary, '', 'completed', ''
         \\ FROM turns t JOIN bot_steps s ON s.message_id=t.id WHERE s.commentary<>''
-        \\ UNION ALL SELECT t.n,s.step,t.id||'/'||s.step,t.id,'tool',s.detail,s.name,s.status,'' FROM turns t JOIN bot_steps s ON s.message_id=t.id
-        \\ UNION ALL SELECT t.n,b.step,b.run_id,t.id,'tool',b.agent,'dispatch',coalesce(r.state,'interrupted'),'' FROM turns t
+        \\ UNION ALL SELECT t.n, s.step, 0, t.id||'/'||s.step, t.id, 'tool', s.detail, s.name, s.status, '' FROM turns t JOIN bot_steps s ON s.message_id=t.id
+        \\ UNION ALL SELECT t.n, b.step, 0, b.run_id, t.id, 'tool', b.agent, 'dispatch', coalesce(r.state,'interrupted'), '' FROM turns t
         \\ JOIN bot_dispatches b ON b.message_id=t.id LEFT JOIN runs r ON r.id=b.run_id
         \\ WHERE NOT EXISTS(SELECT 1 FROM bot_steps s WHERE s.message_id=t.id AND s.step=b.step)
     ++ manual_replies ++
-        \\ UNION ALL SELECT t.n,999,m.id,t.id,m.role,m.content,'','',m.created_at FROM turns t JOIN bot_messages m ON m.bot_id=?1 AND m.parent_id=t.id
-        \\ UNION ALL SELECT 0,0,'','','cursor','','','','' WHERE (SELECT count(*) FROM page)>50
-        \\) e LEFT JOIN bot_messages src ON e.role='user' AND src.id=e.id ORDER BY n,step
+        \\ UNION ALL SELECT t.n, m.segment_step, m.rowid, m.id, t.id, m.role, m.content, '', '', m.created_at FROM turns t JOIN bot_messages m ON m.bot_id=?1 AND m.parent_id=t.id
+        \\ UNION ALL SELECT 0, 0, 0, '', '', 'cursor', '', '', '', '' WHERE (SELECT count(*) FROM page)>50
+        \\) e LEFT JOIN bot_messages src ON e.role='user' AND src.id=e.id ORDER BY n, step, sub
     , &.{ bot.id, bot.conversation_id, before });
     result.has_older = recent.len > 0 and std.mem.eql(u8, recent[0].role, "cursor");
     const rows = recent[@intFromBool(result.has_older)..];
@@ -214,7 +214,41 @@ pub fn send(st: *Store, bot: wire.Bot, message_id: Str, client_id: Str, text: St
 }
 
 pub fn reply(ar: Allocator, st: *Store, bot: wire.Bot, message_id: Str, role: Str, text: Str) !void {
-    try exec(st, "INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content,created_at) VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%SZ','now')) ON CONFLICT(bot_id,parent_id) DO NOTHING", &.{ try id(ar), bot.id, bot.conversation_id, message_id, role, text });
+    try appendSegment(ar, st, bot, message_id, 999.0, role, text, true);
+}
+
+/// Persists one complete segmented bubble for a Bot turn. Intermediate bubbles carry
+/// `fingerprint='segment'` so crash recovery and routine status know whether the turn finished.
+pub fn appendSegment(
+    ar: Allocator,
+    st: *Store,
+    bot: wire.Bot,
+    message_id: Str,
+    step_order: f64,
+    role: Str,
+    text: Str,
+    is_final: bool,
+) !void {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const fp: Str = if (is_final) "final" else "segment";
+    const step_str = try std.fmt.allocPrint(ar, "{d:.2}", .{step_order});
+    try exec(
+        st,
+        "INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content,fingerprint,segment_step,created_at) VALUES(?,?,?,?,?,?,?,CAST(? AS REAL),strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        &.{ try id(ar), bot.id, bot.conversation_id, message_id, role, trimmed, fp, step_str },
+    );
+}
+
+/// Marks the latest emitted segment of a turn as terminal when all segments were flushed live.
+pub fn markTurnFinal(st: *Store, bot_id: Str, message_id: Str) !void {
+    try exec(
+        st,
+        \\UPDATE bot_messages SET fingerprint='final'
+        \\WHERE rowid=(SELECT max(rowid) FROM bot_messages WHERE bot_id=? AND parent_id=? AND role='assistant')
+    ,
+        &.{ bot_id, message_id },
+    );
 }
 
 pub fn abortSend(st: *Store, message_id: Str) void {

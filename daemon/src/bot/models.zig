@@ -26,7 +26,21 @@ pub const Route = struct {
     codex_oauth: bool = false,
     tool_calling: ?bool = null,
     max_tokens: i64 = 0,
+    default_effort: Str = "",
 };
+
+/// Picks a snappy default reasoning effort when the user leaves Bot reasoning on "Automatic".
+/// Only selects a level explicitly advertised by the model so incompatible endpoints never receive
+/// unsupported parameters.
+fn preferredDefaultEffort(efforts: ?[]const Str) Str {
+    const levels = efforts orelse return "";
+    for ([_]Str{ "low", "minimal" }) |want| {
+        for (levels) |level| {
+            if (std.ascii.eqlIgnoreCase(level, want)) return level;
+        }
+    }
+    return "";
+}
 
 fn str(o: Obj, name: Str) Str {
     const v = o.get(name) orelse return "";
@@ -129,7 +143,14 @@ const Selection = struct {
         const account = object(codex, "Account");
         self.codex_account = account;
         const method = str(account, "auth_method");
-        if (!(flag(account, "logged_in") orelse true) or str(account, "endpoint").len != 0) return;
+        const status = str(account, "status");
+        const needs_relogin = flag(account, "needs_relogin") orelse false;
+        const expired_status = needs_relogin or
+            std.ascii.eqlIgnoreCase(status, "expired") or
+            std.ascii.eqlIgnoreCase(status, "verification_required") or
+            std.ascii.eqlIgnoreCase(status, "needs_auth") or
+            std.ascii.eqlIgnoreCase(status, "invalid");
+        if (!(flag(account, "logged_in") orelse true) or expired_status or str(account, "endpoint").len != 0) return;
         if (method.len != 0 and !std.ascii.eqlIgnoreCase(method, "chatgpt") and !std.ascii.eqlIgnoreCase(method, "oauth") and
             !std.ascii.eqlIgnoreCase(method, "chatgptAuthTokens")) return;
         for (array(codex, "Models")) |m| {
@@ -315,6 +336,7 @@ pub fn resolve(ar: Allocator, data_dir: Str, settings_json: Str, probe_json: Str
         .headers = &.{},
         .max_tokens = number(hit.model, "max_tokens"),
         .tool_calling = hit.row.tool_calling,
+        .default_effort = preferredDefaultEffort(hit.row.efforts),
     };
     if (hit.provider) |p| {
         const ep = hit.endpoint orelse return error.InvalidEndpoint;
@@ -523,4 +545,29 @@ test "bot models: Zig OAuth refresh rotates OpenCode Go credentials and rejects 
     try t.expectError(error.OAuthServerChanged, resolve(ar, dir, other, "{}", ref, ""));
     const raw = try tmp.dir.readFileAlloc(t.io, oauth.file_name, ar, .limited(8192));
     try t.expect(std.mem.indexOf(u8, raw, "rotated") != null);
+}
+
+test "bot models: preferredDefaultEffort picks snappy low/minimal only when advertised" {
+    try t.expectEqualStrings("low", preferredDefaultEffort(&.{ "minimal", "low", "medium", "high" }));
+    try t.expectEqualStrings("minimal", preferredDefaultEffort(&.{ "minimal", "medium", "high" }));
+    try t.expectEqualStrings("", preferredDefaultEffort(&.{ "medium", "high" }));
+    try t.expectEqualStrings("", preferredDefaultEffort(null));
+}
+
+test "bot models: hides codex_oauth models when Codex account is expired or needs_relogin" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const expired_probe =
+        \\{"codex":{"Account":{"logged_in":false,"needs_relogin":true,"status":"expired","auth_method":"chatgpt"},"Models":[{"id":"gpt-5.4","name":"GPT-5.4"}]}}
+    ;
+    const rows = try list(ar, "{}", expired_probe);
+    try t.expectEqual(@as(usize, 0), rows.len);
+
+    // Even if an older record accidentally kept logged_in=true alongside needs_relogin=true, still exclude it.
+    const inconsistent_probe =
+        \\{"codex":{"Account":{"logged_in":true,"needs_relogin":true,"status":"expired","auth_method":"chatgpt"},"Models":[{"id":"gpt-5.4","name":"GPT-5.4"}]}}
+    ;
+    const rows2 = try list(ar, "{}", inconsistent_probe);
+    try t.expectEqual(@as(usize, 0), rows2.len);
 }

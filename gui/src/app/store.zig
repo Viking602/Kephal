@@ -180,6 +180,20 @@ pub const AppStore = struct {
     nav_markers_arena: std.heap.ArenaAllocator = undefined,
     refresh_nav_markers: bool = false,
     pending_nav_markers: ?u64 = null,
+    // Per-domain arenas for IPC v2 `RawSegments` incremental snapshots.
+    // Untouched domains keep their existing arena and skip JSON parse + diff.
+    domain_projects: ?Parsed(?[]const p.Project) = null,
+    domain_threads: ?Parsed(?[]const p.Thread) = null,
+    domain_runs: ?Parsed(?[]const p.Run) = null,
+    domain_approvals: ?Parsed(?[]const p.Approval) = null,
+    domain_tasks: ?Parsed(?[]const p.Task) = null,
+    snapshot_is_v2: bool = false,
+    /// True while the displayed snapshot came solely from the local cold-start
+    /// `ui-bootstrap-cache.bin` before the first live daemon snapshot reconciles it.
+    bootstrap_hydrated: bool = false,
+    known_revs: [6]u64 = @splat(0),
+    active_runs_buf: std.ArrayList(p.Run) = .empty,
+    sent_run_arena: std.heap.ArenaAllocator = undefined,
     active_runs: []const p.Run = &.{},
     settings: ?Parsed(p.SettingsState) = null,
     cli_capabilities: ?Parsed(p.CliTerminalCapabilities) = null,
@@ -225,12 +239,39 @@ pub const AppStore = struct {
             .timeline_arena = std.heap.ArenaAllocator.init(a),
             .tail_arena = std.heap.ArenaAllocator.init(a),
             .nav_markers_arena = std.heap.ArenaAllocator.init(a),
+            .sent_run_arena = std.heap.ArenaAllocator.init(a),
         };
+    }
+    fn clearV2Domains(self: *AppStore) void {
+        inline for (.{ "domain_projects", "domain_threads", "domain_runs", "domain_approvals", "domain_tasks" }) |f| {
+            if (@field(self, f)) |parsed| parsed.deinit();
+            @field(self, f) = null;
+        }
+        self.known_revs = @splat(0);
+        self.snapshot_is_v2 = false;
+    }
+    fn rebuildActiveRuns(self: *AppStore, runs: []const p.Run) !void {
+        self.active_runs_buf.clearRetainingCapacity();
+        if (!self.explicitly_offline) {
+            for (runs) |run| {
+                if (active(run.State)) try self.active_runs_buf.append(self.allocator, run);
+            }
+        }
+        self.active_runs = self.active_runs_buf.items;
+    }
+    fn initSnapshotHolder(self: *AppStore) !Parsed(p.Snapshot) {
+        const arena = try self.allocator.create(std.heap.ArenaAllocator);
+        errdefer self.allocator.destroy(arena);
+        arena.* = std.heap.ArenaAllocator.init(self.allocator);
+        return .{ .arena = arena, .value = .{} };
     }
     pub fn deinit(self: *AppStore) void {
         self.discardLastLive();
         inline for (.{ "snapshot", "settings", "cli_capabilities", "storage", "usage", "daemon" }) |f|
             if (@field(self, f)) |parsed| parsed.deinit();
+        self.clearV2Domains();
+        self.active_runs_buf.deinit(self.allocator);
+        self.sent_run_arena.deinit();
         self.allocator.free(self.active_thread);
         self.allocator.free(self.active_project);
         self.allocator.free(self.local_build);
@@ -434,6 +475,7 @@ pub const AppStore = struct {
         self.pending_history = null;
         self.oldest_seq = if (self.timeline.len == 0) 0 else self.timeline[0].Seq;
         self.timeline_cutoff = 0;
+        self.bootstrap_hydrated = false;
         if (self.snapshot) |*snap| {
             snap.value.Timeline = if (restored) self.timeline else null;
             snap.value.TimelineDelta = false;
@@ -458,7 +500,8 @@ pub const AppStore = struct {
         }
         const snap = if (self.snapshot) |*s| s else return;
         const threads = snap.value.Threads orelse return;
-        const kept = try snap.arena.allocator().alloc(p.Thread, threads.len);
+        const alloc = if (self.domain_threads) |dt| dt.arena.allocator() else snap.arena.allocator();
+        const kept = try alloc.alloc(p.Thread, threads.len);
         var n: usize = 0;
         for (threads) |t| if (!same(t.ID, id)) {
             kept[n] = t;
@@ -466,7 +509,161 @@ pub const AppStore = struct {
         };
         if (n == threads.len) return;
         snap.value.Threads = kept[0..n];
+        self.known_revs[1] = 0;
         self.mark(.{ .sidebar = true });
+    }
+
+    const TimelinePlan = struct {
+        changed: bool = false,
+        fast_tail_replace: bool = false,
+        single_tail_edit: bool = false,
+        keep_prefix: usize = 0,
+        next_has_older: bool = false,
+        empty_delta: bool = false,
+    };
+
+    fn analyzeTimeline(self: *const AppStore, fresh_timeline: []const p.Entry, is_delta: bool, incoming_has_older: bool) TimelinePlan {
+        const empty_delta = is_delta and fresh_timeline.len == 0;
+        var plan: TimelinePlan = .{
+            .next_has_older = if (empty_delta or is_delta) self.has_older else incoming_has_older,
+            .empty_delta = empty_delta,
+        };
+        if (empty_delta) {
+            plan.changed = false;
+        } else if (is_delta) {
+            const floor: i64 = if (self.has_older and self.timeline_rows.items.len > 0) self.timeline_rows.items[0].Seq else 0;
+            if (fresh_timeline.len == 1 and self.timeline_rows.items.len > 0 and fresh_timeline[0].ID.len > 0) {
+                const row = fresh_timeline[0];
+                const last = self.timeline_rows.items[self.timeline_rows.items.len - 1];
+                if (row.Seq >= floor and same(last.ID, row.ID) and row.Seq >= last.Seq) {
+                    plan.fast_tail_replace = true;
+                    plan.changed = !contentEqual(last, row);
+                    plan.single_tail_edit = same(last.Kind, row.Kind) and same(last.RunID, row.RunID);
+                } else if (row.Seq >= floor) {
+                    if (self.timeline_index.get(row.ID)) |idx| {
+                        plan.changed = !contentEqual(self.timeline_rows.items[idx], row);
+                    } else {
+                        plan.changed = true;
+                        plan.single_tail_edit = row.Seq > last.Seq and same(last.RunID, row.RunID);
+                    }
+                }
+            } else {
+                for (fresh_timeline) |row| {
+                    if (row.Seq < floor) continue;
+                    if (row.ID.len > 0) if (self.timeline_index.get(row.ID)) |idx| {
+                        if (!contentEqual(self.timeline_rows.items[idx], row)) {
+                            plan.changed = true;
+                            break;
+                        }
+                        continue;
+                    };
+                    plan.changed = true;
+                    break;
+                }
+            }
+        } else {
+            if (incoming_has_older and self.timeline_cutoff != 0 and fresh_timeline.len > 0) {
+                while (plan.keep_prefix < self.timeline_rows.items.len and self.timeline_rows.items[plan.keep_prefix].Seq < fresh_timeline[0].Seq) plan.keep_prefix += 1;
+                if (plan.keep_prefix >= self.timeline_rows.items.len or self.timeline_rows.items[plan.keep_prefix].Seq != fresh_timeline[0].Seq) {
+                    plan.keep_prefix = 0;
+                }
+            }
+            const current_rows: []const p.Entry = self.timeline_rows.items;
+            if (plan.keep_prefix > 0) {
+                plan.next_has_older = self.has_older;
+                plan.changed = !contentEqual(current_rows[plan.keep_prefix..], fresh_timeline);
+            } else {
+                plan.changed = !contentEqual(current_rows, fresh_timeline);
+            }
+        }
+        return plan;
+    }
+
+    fn adoptTimelineParsed(self: *AppStore, parsed: *?Parsed(?[]const p.Entry)) !void {
+        const tl = parsed.* orelse return;
+        const rows = tl.value orelse &.{};
+        var next_rows: std.ArrayList(p.Entry) = .empty;
+        errdefer next_rows.deinit(self.allocator);
+        try next_rows.ensureTotalCapacity(self.allocator, rows.len);
+        var next_index: std.StringHashMapUnmanaged(usize) = .empty;
+        errdefer next_index.deinit(self.allocator);
+        try next_index.ensureTotalCapacity(self.allocator, @intCast(rows.len));
+        var agents: usize = 0;
+        for (rows, 0..) |row, idx| {
+            next_rows.appendAssumeCapacity(row);
+            next_index.putAssumeCapacity(row.ID, idx);
+            agents += row.agentCount();
+        }
+        // Infallible ownership transfer: adopt the background-decoded arena directly
+        // so switching to a 240-entry thread avoids deep-copying ~1 MB of strings on the UI thread.
+        const box = tl.arena;
+        const child = box.child_allocator;
+        const moved_arena = box.*;
+        child.destroy(box);
+        parsed.* = null;
+        self.timeline_rows.deinit(self.allocator);
+        self.timeline_rows = next_rows;
+        self.timeline_agent_count = agents;
+        self.timeline_index.deinit(self.allocator);
+        self.timeline_index = next_index;
+        self.timeline_arena.deinit();
+        self.timeline_arena = moved_arena;
+        _ = self.tail_arena.reset(.{ .retain_with_limit = 256 * 1024 });
+        self.tail_in_tail_arena = false;
+        self.timeline_stale_bytes = 0;
+        self.timeline = self.timeline_rows.items;
+    }
+
+    fn commitTimeline(self: *AppStore, merge_alloc: Allocator, fresh_timeline: []const p.Entry, is_delta: bool, plan: TimelinePlan) !void {
+        if (!plan.changed) return;
+        if (is_delta) {
+            const floor: i64 = if (self.has_older and self.timeline_rows.items.len > 0) self.timeline_rows.items[0].Seq else 0;
+            if (plan.fast_tail_replace) {
+                const last_idx = self.timeline_rows.items.len - 1;
+                // The previous title may be owned by the arena we reset below.
+                const previous = self.timeline_rows.items[last_idx].agentCount();
+                if (!self.tail_in_tail_arena) self.timeline_stale_bytes += self.timeline_rows.items[last_idx].Text.len + self.timeline_rows.items[last_idx].Title.len;
+                _ = self.tail_arena.reset(.{ .retain_with_limit = 256 * 1024 });
+                const owned = try copyRow(self.tail_arena.allocator(), fresh_timeline[0]);
+                self.timeline_agent_count = self.timeline_agent_count - previous + owned.agentCount();
+                self.timeline_rows.items[last_idx] = owned;
+                self.tail_in_tail_arena = true;
+            } else {
+                try self.promoteTail();
+                var need_sort = false;
+                for (fresh_timeline) |row| {
+                    if (row.Seq < floor) continue;
+                    if (row.ID.len > 0) if (self.timeline_index.get(row.ID)) |idx| {
+                        if (!contentEqual(self.timeline_rows.items[idx], row)) {
+                            const old_seq = self.timeline_rows.items[idx].Seq;
+                            self.timeline_stale_bytes += self.timeline_rows.items[idx].Text.len;
+                            const owned = try copyRow(self.timeline_arena.allocator(), row);
+                            self.timeline_agent_count = self.timeline_agent_count - self.timeline_rows.items[idx].agentCount() + owned.agentCount();
+                            self.timeline_rows.items[idx] = owned;
+                            if (owned.Seq != old_seq) need_sort = true;
+                        }
+                        continue;
+                    };
+                    const owned = try copyRow(self.timeline_arena.allocator(), row);
+                    const new_idx = self.timeline_rows.items.len;
+                    try self.timeline_rows.append(self.allocator, owned);
+                    self.timeline_agent_count += owned.agentCount();
+                    if (owned.ID.len > 0) try self.timeline_index.put(self.allocator, owned.ID, new_idx);
+                    if (new_idx > 0 and owned.Seq < self.timeline_rows.items[new_idx - 1].Seq) need_sort = true;
+                }
+                if (need_sort) {
+                    std.mem.sort(p.Entry, self.timeline_rows.items, {}, bySequence);
+                    try self.rebuildTimelineIndex();
+                }
+                if (self.timeline_stale_bytes > 2 << 20) try self.compactTimelineArena();
+            }
+        } else if (plan.keep_prefix > 0) {
+            try self.promoteTail();
+            const merged = try mergeRows(merge_alloc, self.timeline_rows.items[0..plan.keep_prefix], fresh_timeline, 0);
+            try self.replaceTimelineOwned(merged);
+        } else {
+            try self.replaceTimelineOwned(fresh_timeline);
+        }
     }
 
     /// Takes ownership even when the snapshot is stale or merging fails.
@@ -481,63 +678,7 @@ pub const AppStore = struct {
         }
         const a = next.arena.allocator();
         const fresh_timeline: []const p.Entry = next.value.Timeline orelse &.{};
-        const empty_delta = next.value.TimelineDelta and fresh_timeline.len == 0;
-        var next_has_older = if (empty_delta or next.value.TimelineDelta) self.has_older else next.value.HasOlder;
-
-        // First detect whether non-timeline fields or timeline changed, avoiding
-        // full-history deep copy & comparison on streaming deltas.
-        var timeline_changed = false;
-        var fast_tail_replace = false;
-        var single_tail_edit = false;
-        var keep_prefix: usize = 0;
-        if (empty_delta) {
-            timeline_changed = false;
-        } else if (next.value.TimelineDelta) {
-            const floor: i64 = if (self.has_older and self.timeline_rows.items.len > 0) self.timeline_rows.items[0].Seq else 0;
-            if (fresh_timeline.len == 1 and self.timeline_rows.items.len > 0 and fresh_timeline[0].ID.len > 0) {
-                const row = fresh_timeline[0];
-                const last = self.timeline_rows.items[self.timeline_rows.items.len - 1];
-                if (row.Seq >= floor and same(last.ID, row.ID) and row.Seq >= last.Seq) {
-                    fast_tail_replace = true;
-                    timeline_changed = !contentEqual(last, row);
-                    single_tail_edit = same(last.Kind, row.Kind) and same(last.RunID, row.RunID);
-                } else if (row.Seq >= floor) {
-                    if (self.timeline_index.get(row.ID)) |idx| {
-                        timeline_changed = !contentEqual(self.timeline_rows.items[idx], row);
-                    } else {
-                        timeline_changed = true;
-                        single_tail_edit = row.Seq > last.Seq and same(last.RunID, row.RunID);
-                    }
-                }
-            } else {
-                for (fresh_timeline) |row| {
-                    if (row.Seq < floor) continue;
-                    if (row.ID.len > 0) if (self.timeline_index.get(row.ID)) |idx| {
-                        if (!contentEqual(self.timeline_rows.items[idx], row)) {
-                            timeline_changed = true;
-                            break;
-                        }
-                        continue;
-                    };
-                    timeline_changed = true;
-                    break;
-                }
-            }
-        } else {
-            if (next.value.HasOlder and self.timeline_cutoff != 0 and fresh_timeline.len > 0) {
-                while (keep_prefix < self.timeline_rows.items.len and self.timeline_rows.items[keep_prefix].Seq < fresh_timeline[0].Seq) keep_prefix += 1;
-                if (keep_prefix >= self.timeline_rows.items.len or self.timeline_rows.items[keep_prefix].Seq != fresh_timeline[0].Seq) {
-                    keep_prefix = 0;
-                }
-            }
-            const current_rows: []const p.Entry = self.timeline_rows.items;
-            if (keep_prefix > 0) {
-                next_has_older = self.has_older;
-                timeline_changed = !contentEqual(current_rows[keep_prefix..], fresh_timeline);
-            } else {
-                timeline_changed = !contentEqual(current_rows, fresh_timeline);
-            }
-        }
+        const plan = self.analyzeTimeline(fresh_timeline, next.value.TimelineDelta, next.value.HasOlder);
 
         const nav_markers_update: ?[]const p.NavMarker = if (!next.value.TimelineDelta) next.value.NavMarkers else null;
         const nav_markers_changed = if (nav_markers_update) |nm| !contentEqual(self.nav_markers, nm) else false;
@@ -552,8 +693,8 @@ pub const AppStore = struct {
             const threads_changed = !equalItems(x.Threads, y.Threads);
             const projects_changed = !equalItems(x.Projects, y.Projects);
             dirty.sidebar = runs_changed or tasks_changed or threads_changed or projects_changed;
-            dirty.chat = self.timeline_pending or dirty.sidebar or timeline_changed or nav_markers_changed or
-                !contentEqual(@as(p.Map(p.ThreadTimeline), x.ExtraTimelines orelse .{}), y.ExtraTimelines orelse .{}) or !equalItems(x.Approvals, y.Approvals) or self.has_older != next_has_older;
+            dirty.chat = self.timeline_pending or dirty.sidebar or plan.changed or nav_markers_changed or
+                !contentEqual(@as(p.Map(p.ThreadTimeline), x.ExtraTimelines orelse .{}), y.ExtraTimelines orelse .{}) or !equalItems(x.Approvals, y.Approvals) or self.has_older != plan.next_has_older;
             dirty.workspace = runs_changed or tasks_changed or projects_changed or threads_changed or x.BrowserRevision != y.BrowserRevision;
             const run_count = count: {
                 var n: usize = 0;
@@ -563,9 +704,11 @@ pub const AppStore = struct {
                 break :count n;
             };
             if (!dirty.chat and !dirty.workspace and run_count == self.active_runs.len) {
+                self.bootstrap_hydrated = false;
                 self.timeline_cutoff = y.CutoffSeq;
                 self.snapshot.?.value.CutoffSeq = y.CutoffSeq;
                 next.deinit();
+                if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
                 return;
             }
             if (run_count != self.active_runs.len) {
@@ -574,90 +717,223 @@ pub const AppStore = struct {
             }
         }
 
-        // Apply timeline mutation into AppStore's persistent arenas in O(delta).
-        if (timeline_changed) {
-            if (next.value.TimelineDelta) {
-                const floor: i64 = if (self.has_older and self.timeline_rows.items.len > 0) self.timeline_rows.items[0].Seq else 0;
-                if (fast_tail_replace) {
-                    const last_idx = self.timeline_rows.items.len - 1;
-                    // The previous title may be owned by the arena we reset below.
-                    const previous = self.timeline_rows.items[last_idx].agentCount();
-                    if (!self.tail_in_tail_arena) self.timeline_stale_bytes += self.timeline_rows.items[last_idx].Text.len + self.timeline_rows.items[last_idx].Title.len;
-                    _ = self.tail_arena.reset(.{ .retain_with_limit = 256 * 1024 });
-                    const owned = try copyRow(self.tail_arena.allocator(), fresh_timeline[0]);
-                    self.timeline_agent_count = self.timeline_agent_count - previous + owned.agentCount();
-                    self.timeline_rows.items[last_idx] = owned;
-                    self.tail_in_tail_arena = true;
-                } else {
-                    try self.promoteTail();
-                    var need_sort = false;
-                    for (fresh_timeline) |row| {
-                        if (row.Seq < floor) continue;
-                        if (row.ID.len > 0) if (self.timeline_index.get(row.ID)) |idx| {
-                            if (!contentEqual(self.timeline_rows.items[idx], row)) {
-                                const old_seq = self.timeline_rows.items[idx].Seq;
-                                self.timeline_stale_bytes += self.timeline_rows.items[idx].Text.len;
-                                const owned = try copyRow(self.timeline_arena.allocator(), row);
-                                self.timeline_agent_count = self.timeline_agent_count - self.timeline_rows.items[idx].agentCount() + owned.agentCount();
-                                self.timeline_rows.items[idx] = owned;
-                                if (owned.Seq != old_seq) need_sort = true;
-                            }
-                            continue;
-                        };
-                        const owned = try copyRow(self.timeline_arena.allocator(), row);
-                        const new_idx = self.timeline_rows.items.len;
-                        try self.timeline_rows.append(self.allocator, owned);
-                        self.timeline_agent_count += owned.agentCount();
-                        if (owned.ID.len > 0) try self.timeline_index.put(self.allocator, owned.ID, new_idx);
-                        if (new_idx > 0 and owned.Seq < self.timeline_rows.items[new_idx - 1].Seq) need_sort = true;
-                    }
-                    if (need_sort) {
-                        std.mem.sort(p.Entry, self.timeline_rows.items, {}, bySequence);
-                        try self.rebuildTimelineIndex();
-                    }
-                    if (self.timeline_stale_bytes > 2 << 20) try self.compactTimelineArena();
-                }
-            } else if (keep_prefix > 0) {
-                try self.promoteTail();
-                const merged = try mergeRows(a, self.timeline_rows.items[0..keep_prefix], fresh_timeline, 0);
-                try self.replaceTimelineOwned(merged);
-            } else {
-                try self.replaceTimelineOwned(fresh_timeline);
-            }
-        }
+        try self.commitTimeline(a, fresh_timeline, next.value.TimelineDelta, plan);
         if (nav_markers_changed) {
             try self.replaceNavMarkersOwned(nav_markers_update.?);
         }
 
-        var runs: std.ArrayList(p.Run) = .empty;
-        for (next.value.Runs orelse &.{}) |run| if (!self.explicitly_offline and active(run.State)) {
-            try runs.append(a, run);
-        };
+        try self.active_runs_buf.ensureTotalCapacity(self.allocator, if (next.value.Runs) |r| r.len else 0);
         if (self.timeline_rows.items.len > 0) {
             next.value.Timeline = self.timeline_rows.items;
-        } else if (empty_delta or next.value.TimelineDelta) {
+        } else if (plan.empty_delta or next.value.TimelineDelta) {
             next.value.Timeline = null;
         }
-        next.value.HasOlder = next_has_older;
+        next.value.HasOlder = plan.next_has_older;
         if (self.snapshot) |old| old.deinit();
+        self.clearV2Domains();
         self.snapshot = next;
+        _ = self.sent_run_arena.reset(.{ .retain_with_limit = 16 * 1024 });
+        try self.rebuildActiveRuns(self.snapshot.?.value.Runs orelse &.{});
+        self.bootstrap_hydrated = false;
         self.timeline_pending = false;
-        self.timeline_cutoff = next.value.CutoffSeq;
+        self.timeline_cutoff = self.snapshot.?.value.CutoffSeq;
+        if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
         self.timeline = self.timeline_rows.items;
-        self.has_older = next_has_older;
+        self.has_older = plan.next_has_older;
         self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
-        self.active_runs = runs.items;
         if (self.last_live) |saved| {
             if (self.liveEpoch(saved.active_thread, saved.run_id) != saved.epoch) self.discardLastLive();
         }
         const previous = self.dirty_chat;
         self.mark(dirty);
-        if (timeline_changed and single_tail_edit and !dirty.sidebar) self.tail_delta_from = previous;
+        if (plan.changed and plan.single_tail_edit and !dirty.sidebar) self.tail_delta_from = previous;
+    }
+
+    /// Apply a 6-domain incremental IPC v2 `RawSegments` snapshot delta.
+    /// Untouched domains stay pinned to their existing arenas with O(1) null checks
+    /// (zero JSON decoding, zero slice allocation, zero deep equality scanning).
+    /// Takes ownership of `delta_in` even when stale or on error.
+    pub fn applySnapshotV2(self: *AppStore, delta_in: worker.SnapshotV2Delta, thread: []const u8) !void {
+        var delta = delta_in;
+        defer delta.deinit();
+        if (!same(thread, self.active_thread) or delta.cutoff_seq < self.timeline_cutoff) {
+            return;
+        }
+
+        const has_timeline_seg = delta.timeline != null;
+        const fresh_timeline: []const p.Entry = if (delta.timeline) |tl| (tl.value orelse &.{}) else &.{};
+        const plan: TimelinePlan = if (has_timeline_seg)
+            self.analyzeTimeline(fresh_timeline, delta.timeline_delta, delta.has_older)
+        else
+            .{ .next_has_older = self.has_older };
+
+        var dirty = Dirty{ .sidebar = true, .chat = true, .workspace = true };
+        var runs_updated = delta.runs != null;
+        if (self.snapshot) |old| {
+            const x = old.value;
+            const projects_changed = if (delta.projects) |pr| !equalItems(x.Projects, pr.value) else false;
+            const threads_changed = if (delta.threads) |th| !equalItems(x.Threads, th.value) else false;
+            const runs_changed = if (delta.runs) |rn| !equalItems(x.Runs, rn.value) else false;
+            const approvals_changed = if (delta.approvals) |ap| !equalItems(x.Approvals, ap.value) else false;
+            const tasks_changed = if (delta.tasks) |tk| !equalItems(x.Tasks, tk.value) else false;
+            const browser_changed = x.BrowserRevision != delta.browser_rev;
+
+            dirty.sidebar = runs_changed or tasks_changed or threads_changed or projects_changed;
+            dirty.chat = self.timeline_pending or dirty.sidebar or plan.changed or approvals_changed or self.has_older != plan.next_has_older;
+            dirty.workspace = runs_changed or tasks_changed or projects_changed or threads_changed or browser_changed;
+
+            const effective_runs: []const p.Run = if (delta.runs) |rn| (rn.value orelse &.{}) else (x.Runs orelse &.{});
+            const run_count = count: {
+                var n: usize = 0;
+                if (!self.explicitly_offline) for (effective_runs) |run| {
+                    n += @intFromBool(active(run.State));
+                };
+                break :count n;
+            };
+            if (!dirty.chat and !dirty.workspace and run_count == self.active_runs.len) {
+                if (delta.projects_rev) |r| self.known_revs[0] = r;
+                if (delta.threads_rev) |r| self.known_revs[1] = r;
+                if (delta.runs_rev) |r| self.known_revs[2] = r;
+                if (delta.approvals_rev) |r| self.known_revs[3] = r;
+                if (delta.tasks_rev) |r| self.known_revs[4] = r;
+                self.known_revs[5] = delta.browser_rev;
+                self.bootstrap_hydrated = false;
+                self.timeline_cutoff = delta.cutoff_seq;
+                self.snapshot.?.value.CutoffSeq = delta.cutoff_seq;
+                self.snapshot.?.value.BrowserRevision = delta.browser_rev;
+                if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
+                return;
+            }
+            if (run_count != self.active_runs.len) {
+                dirty.sidebar = true;
+                dirty.chat = true;
+                runs_updated = true;
+            }
+        } else {
+            runs_updated = true;
+        }
+
+        // Pre-allocate every fallible buffer BEFORE moving ownership of domain arenas
+        // so the swap phase below is completely infallible.
+        const need_new_holder = self.snapshot == null or
+            (!self.snapshot_is_v2 and
+                delta.projects != null and delta.threads != null and delta.runs != null and
+                delta.approvals != null and delta.tasks != null);
+        var fresh_holder: ?Parsed(p.Snapshot) = if (need_new_holder) try self.initSnapshotHolder() else null;
+        errdefer if (fresh_holder) |fh| fh.deinit();
+
+        const next_runs_len: usize = if (delta.runs) |rn|
+            (if (rn.value) |r| r.len else 0)
+        else if (self.snapshot) |old|
+            (if (old.value.Runs) |r| r.len else 0)
+        else
+            0;
+        if (runs_updated) {
+            try self.active_runs_buf.ensureTotalCapacity(self.allocator, next_runs_len);
+        }
+
+        if (plan.changed) {
+            if (!delta.timeline_delta and plan.keep_prefix == 0 and delta.timeline != null) {
+                try self.adoptTimelineParsed(&delta.timeline);
+            } else {
+                var merge_arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer merge_arena.deinit();
+                try self.commitTimeline(merge_arena.allocator(), fresh_timeline, delta.timeline_delta, plan);
+            }
+        }
+
+        // Infallible commit phase.
+        if (fresh_holder) |fh| {
+            if (self.snapshot) |old| old.deinit();
+            self.snapshot = fh;
+            fresh_holder = null;
+            self.snapshot_is_v2 = true;
+        }
+        const snap = &self.snapshot.?.value;
+        if (delta.projects) |pr| {
+            if (self.domain_projects) |old_d| old_d.deinit();
+            self.domain_projects = pr;
+            delta.projects = null;
+            snap.Projects = pr.value;
+            if (delta.projects_rev) |r| self.known_revs[0] = r;
+        }
+        if (delta.threads) |th| {
+            if (self.domain_threads) |old_d| old_d.deinit();
+            self.domain_threads = th;
+            delta.threads = null;
+            snap.Threads = th.value;
+            if (delta.threads_rev) |r| self.known_revs[1] = r;
+        }
+        if (delta.runs) |rn| {
+            if (self.domain_runs) |old_d| old_d.deinit();
+            self.domain_runs = rn;
+            delta.runs = null;
+            snap.Runs = rn.value;
+            if (delta.runs_rev) |r| self.known_revs[2] = r;
+        }
+        if (delta.approvals) |ap| {
+            if (self.domain_approvals) |old_d| old_d.deinit();
+            self.domain_approvals = ap;
+            delta.approvals = null;
+            snap.Approvals = ap.value;
+            if (delta.approvals_rev) |r| self.known_revs[3] = r;
+        }
+        if (delta.tasks) |tk| {
+            if (self.domain_tasks) |old_d| old_d.deinit();
+            self.domain_tasks = tk;
+            delta.tasks = null;
+            snap.Tasks = tk.value;
+            if (delta.tasks_rev) |r| self.known_revs[4] = r;
+        }
+        self.known_revs[5] = delta.browser_rev;
+        snap.CutoffSeq = delta.cutoff_seq;
+        snap.BrowserRevision = delta.browser_rev;
+        snap.TimelineDelta = has_timeline_seg and delta.timeline_delta;
+        snap.HasOlder = plan.next_has_older;
+        if (self.timeline_rows.items.len > 0) {
+            snap.Timeline = self.timeline_rows.items;
+        } else if (has_timeline_seg and (plan.empty_delta or delta.timeline_delta)) {
+            snap.Timeline = null;
+        }
+
+        if (runs_updated) {
+            _ = self.sent_run_arena.reset(.{ .retain_with_limit = 16 * 1024 });
+            self.active_runs_buf.clearRetainingCapacity();
+            if (!self.explicitly_offline) {
+                for (snap.Runs orelse &.{}) |run| {
+                    if (active(run.State)) self.active_runs_buf.appendAssumeCapacity(run);
+                }
+            }
+            self.active_runs = self.active_runs_buf.items;
+        }
+        self.bootstrap_hydrated = false;
+        self.timeline_pending = false;
+        self.timeline_cutoff = delta.cutoff_seq;
+        if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
+        self.timeline = self.timeline_rows.items;
+        self.has_older = plan.next_has_older;
+        self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
+        if (self.last_live) |saved| {
+            if (self.liveEpoch(saved.active_thread, saved.run_id) != saved.epoch) self.discardLastLive();
+        }
+        const previous = self.dirty_chat;
+        self.mark(dirty);
+        if (plan.changed and plan.single_tail_edit and !dirty.sidebar) self.tail_delta_from = previous;
     }
 
     pub fn applyEvent(self: *AppStore, ev: p.DaemonEvent) void {
         if (ev.seq <= self.event_cursor) return;
+        // Detect pruned/dropped event sequences: even when the current event kind
+        // is normally ignored (`BotChanged`, `ComputerDisplaysChanged`, `StorageMaintained`),
+        // a skipped sequence means an earlier run/timeline transition may have been lost.
+        const gap = self.event_cursor > 0 and ev.seq > self.event_cursor + 1;
         self.event_cursor = ev.seq;
+        if (gap) {
+            self.timeline_cutoff = 0;
+            self.known_revs = @splat(0);
+            self.refresh_snapshot = true;
+            self.mark(.{ .sidebar = true, .chat = true, .workspace = true });
+        }
         if (same(ev.kind, "ComputerDisplaysChanged")) {
             if (same(ev.thread_id, self.active_thread)) self.refresh_displays = true;
             return;
@@ -688,8 +964,10 @@ pub const AppStore = struct {
         self.explicitly_offline = !online;
         const cleared = !online and self.active_runs.len != 0;
         if (!online) {
+            self.active_runs_buf.clearRetainingCapacity();
             self.active_runs = &.{};
             self.finished_display_epoch = 0;
+            self.known_revs = @splat(0);
         }
         if (self.connected == online) {
             if (cleared) self.mark(.{ .sidebar = true, .chat = true });
@@ -716,21 +994,24 @@ pub const AppStore = struct {
     // run immediately, then reconcile the timeline and queue with a snapshot.
     fn acceptSentRun(self: *AppStore, json: []const u8) !void {
         self.refresh_snapshot = true;
+        self.known_revs[1] = 0;
+        self.known_revs[2] = 0;
         const snap = if (self.snapshot) |*s| s else return;
         if (self.explicitly_offline) return;
-        const a = snap.arena.allocator();
-        const run = try std.json.parseFromSliceLeaky(p.Run, a, json, p.parse_options);
-        if (!active(run.State) or run.ID.len == 0 or run.ThreadID.len == 0) return;
+        const run = try std.json.parseFromSliceLeaky(p.Run, self.sent_run_arena.allocator(), json, p.parse_options);
+        if (run.ID.len == 0 or run.ThreadID.len == 0) return;
+        if (!active(run.State)) {
+            self.mark(.{ .sidebar = true, .chat = true });
+            return;
+        }
         for (snap.value.Runs orelse &.{}) |known| {
             if (same(known.ID, run.ID)) return;
         }
         for (self.active_runs) |known| {
             if (same(known.ThreadID, run.ThreadID)) return;
         }
-        const runs = try a.alloc(p.Run, self.active_runs.len + 1);
-        @memcpy(runs[0..self.active_runs.len], self.active_runs);
-        runs[self.active_runs.len] = run;
-        self.active_runs = runs;
+        try self.active_runs_buf.append(self.allocator, run);
+        self.active_runs = self.active_runs_buf.items;
         self.mark(.{ .sidebar = true, .chat = true });
     }
 
@@ -741,10 +1022,10 @@ pub const AppStore = struct {
 
     pub fn consumeCompletion(self: *AppStore, item: *const worker.Completion) !void {
         if (self.superseded(item)) return;
-        try self.consumeCurrent(item);
+        try self.consumeCurrent(item, null);
     }
 
-    fn consumeCurrent(self: *AppStore, item: *const worker.Completion) !void {
+    fn consumeCurrent(self: *AppStore, item: *const worker.Completion, decoded_opt: ?*worker.Decoded) !void {
         if (self.pending_snapshot == item.ticket) self.pending_snapshot = null;
         if (self.pending_nav_markers == item.ticket) self.pending_nav_markers = null;
         if (same(item.method, "history")) {
@@ -757,7 +1038,10 @@ pub const AppStore = struct {
             .connection => |err| {
                 self.setOnline(err == null);
                 self.last_error = err;
-                if (err == null and item.recovery_poll) self.refresh_snapshot = true;
+                if (err == null and item.recovery_poll) {
+                    self.known_revs = @splat(0);
+                    self.refresh_snapshot = true;
+                }
                 self.retry_on_poll = false;
                 self.retry_settings_on_poll = false;
             },
@@ -766,7 +1050,21 @@ pub const AppStore = struct {
                 self.retry_on_poll = false;
                 self.retry_settings_on_poll = false;
                 self.setOnline(true);
-                for (batch.value orelse &.{}) |ev| self.applyEvent(ev);
+                const events = batch.value orelse &.{};
+                if (events.len > 0) {
+                    var max_seq: i64 = 0;
+                    for (events) |ev| max_seq = @max(max_seq, ev.seq);
+                    // A restarted/recreated daemon database can emit sequences lower than
+                    // our cursor; reset cursors and force a full snapshot resync.
+                    if (max_seq > 0 and max_seq < self.event_cursor) {
+                        self.event_cursor = 0;
+                        self.timeline_cutoff = 0;
+                        self.known_revs = @splat(0);
+                        self.refresh_snapshot = true;
+                        self.mark(.{ .sidebar = true, .chat = true, .workspace = true });
+                    }
+                    for (events) |ev| self.applyEvent(ev);
+                }
             },
             .rpc => |outcome| {
                 const result = try outcome;
@@ -777,7 +1075,11 @@ pub const AppStore = struct {
                     return error.RemoteError;
                 }
                 if (same(item.method, "thread.markers")) {
-                    const parsed = try result.decode(p.ThreadMarkers, self.allocator);
+                    const parsed = if (decoded_opt != null and decoded_opt.?.* == .thread_markers) blk: {
+                        const taken = decoded_opt.?.thread_markers;
+                        decoded_opt.?.* = .none;
+                        break :blk taken;
+                    } else try result.decode(p.ThreadMarkers, self.allocator);
                     defer parsed.deinit();
                     try self.applyNavMarkers(parsed.value.Markers orelse &.{}, parsed.value.ThreadID);
                     return;
@@ -788,8 +1090,22 @@ pub const AppStore = struct {
                     defer scope.deinit();
                     if (!same(self.active_thread, scope.value.ThreadID)) return;
                     if (same(item.method, "snapshot")) {
-                        try self.applySnapshot(try result.decode(p.Snapshot, self.allocator), scope.value.ThreadID);
-                        if (!was_online) self.refresh_snapshot = false;
+                        if (decoded_opt != null and decoded_opt.?.* == .snapshot_v2) {
+                            const taken = decoded_opt.?.snapshot_v2;
+                            decoded_opt.?.* = .none;
+                            try self.applySnapshotV2(taken, scope.value.ThreadID);
+                        } else if (result.codec == .raw_segments) {
+                            const decoded_v2 = try worker.decodeRawSegments(self.allocator, result.response.value.result.bytes);
+                            try self.applySnapshotV2(decoded_v2, scope.value.ThreadID);
+                        } else {
+                            const parsed = if (decoded_opt != null and decoded_opt.?.* == .snapshot) blk: {
+                                const taken = decoded_opt.?.snapshot;
+                                decoded_opt.?.* = .none;
+                                break :blk taken;
+                            } else try result.decode(p.Snapshot, self.allocator);
+                            try self.applySnapshot(parsed, scope.value.ThreadID);
+                        }
+                        if (!was_online and self.event_cursor <= self.timeline_cutoff) self.refresh_snapshot = false;
                     } else if (self.snapshot) |*snap| {
                         if (scope.value.Before != self.oldest_seq or !self.has_older) return;
                         // parse_options owns all strings. Decode directly into the
@@ -813,13 +1129,20 @@ pub const AppStore = struct {
                         self.mark(.{ .chat = true });
                     }
                 } else inline for (.{
-                    .{ "ping", "daemon", p.ConnectInfo },                                  .{ "settings.get", "settings", p.SettingsState },
-                    .{ "settings.save", "settings", p.SettingsState },                     .{ "usage.stats", "usage", p.UsageStats },
-                    .{ "storage.stats", "storage", p.StorageStats },                       .{ "cli.config.get", "cli_capabilities", p.CliTerminalCapabilities },
-                    .{ "cli.config.save", "cli_capabilities", p.CliTerminalCapabilities },
+                    .{ "ping", "daemon", p.ConnectInfo, "connect_info" },
+                    .{ "settings.get", "settings", p.SettingsState, "settings" },
+                    .{ "settings.save", "settings", p.SettingsState, "settings" },
+                    .{ "usage.stats", "usage", p.UsageStats, "usage" },
+                    .{ "storage.stats", "storage", p.StorageStats, "storage" },
+                    .{ "cli.config.get", "cli_capabilities", p.CliTerminalCapabilities, "cli_capabilities" },
+                    .{ "cli.config.save", "cli_capabilities", p.CliTerminalCapabilities, "cli_capabilities" },
                 }) |spec| {
                     if (same(item.method, spec[0])) {
-                        const parsed = try result.decode(spec[2], self.allocator);
+                        const parsed = if (decoded_opt != null and decoded_opt.?.* == @field(worker.Decoded, spec[3])) blk: {
+                            const taken = @field(decoded_opt.?.*, spec[3]);
+                            decoded_opt.?.* = .none;
+                            break :blk taken;
+                        } else try result.decode(spec[2], self.allocator);
                         if (spec[2] == p.ConnectInfo) self.info_revision +%= 1;
                         if (@field(self, spec[1])) |old| {
                             const same_peer = spec[2] != p.ConnectInfo or self.daemon_pid == result.peer_pid;
@@ -831,6 +1154,12 @@ pub const AppStore = struct {
                         }
                         @field(self, spec[1]) = parsed;
                         if (spec[2] == p.ConnectInfo) {
+                            if (self.daemon_pid != null and result.peer_pid != null and self.daemon_pid != result.peer_pid) {
+                                self.known_revs = @splat(0);
+                                self.timeline_cutoff = 0;
+                                self.event_cursor = 0;
+                                self.refresh_snapshot = true;
+                            }
                             self.daemon_pid = result.peer_pid;
                             self.outdated_version = isOlderBuild(parsed.value.BuildID, self.local_build);
                         }
@@ -842,19 +1171,63 @@ pub const AppStore = struct {
         }
     }
 
+    /// Immediately dispatch pending `snapshot` and `thread.markers` selection reads
+    /// to their dedicated worker lanes so thread switches start daemon I/O at T+0
+    /// instead of waiting for the next vsync drain or pane loads.
+    pub fn submitPendingSelections(self: *AppStore, queue: *ipc.AsyncWorker) !void {
+        if (self.connected and self.refresh_snapshot and !self.retry_on_poll and self.pending_snapshot == null) {
+            var cursors: p.Map(i64) = .{};
+            defer cursors.deinit(self.allocator);
+            var params: p.ThreadParams = .{
+                .ThreadID = self.active_thread,
+                .KnownRevs = self.known_revs,
+            };
+            if (self.timeline_cutoff > 0 and self.active_thread.len != 0) {
+                try cursors.map.put(self.allocator, self.active_thread, self.timeline_cutoff);
+                params.TimelineCursors = cursors;
+                params.TimelineEventsAfter = self.timeline_cutoff;
+            }
+            const body = try std.json.Stringify.valueAlloc(self.allocator, params, .{ .emit_null_optional_fields = false });
+            defer self.allocator.free(body);
+            self.pending_snapshot = try queue.submitSelection(.snapshot, body);
+            self.refresh_snapshot = false;
+        }
+        if (self.connected and self.refresh_nav_markers and self.pending_nav_markers == null and self.active_thread.len != 0) {
+            const body = try std.json.Stringify.valueAlloc(self.allocator, p.ThreadParams{ .ThreadID = self.active_thread }, .{ .emit_null_optional_fields = false });
+            defer self.allocator.free(body);
+            self.pending_nav_markers = try queue.submitSelection(.@"thread.markers", body);
+            self.refresh_nav_markers = false;
+        }
+    }
+
     /// The callback can inspect every completion, including daemon error details.
     /// This method performs no daemon I/O. Refreshes run on the worker.
     pub fn drainAsyncResults(self: *AppStore, queue: *ipc.AsyncWorker) !usize {
+        return self.drainAsyncResultsBudget(queue, 0);
+    }
+
+    /// Drain queued completions with an optional monotonic nanosecond budget (`0` = unbounded).
+    /// Always processes at least one item; when the budget expires with items remaining,
+    /// re-queues the remainder at the front of `queue.ready` and wakes the UI for the next turn.
+    pub fn drainAsyncResultsBudget(self: *AppStore, queue: *ipc.AsyncWorker, budget_ns: i96) !usize {
         var count: usize = 0;
+        const start_ns: i96 = if (budget_ns > 0) std.Io.Clock.awake.now(queue.client.io).nanoseconds else 0;
         var batch = queue.takeBatch();
         while (batch) |item| {
+            if (budget_ns > 0 and count > 0) {
+                const elapsed = std.Io.Clock.awake.now(queue.client.io).nanoseconds - start_ns;
+                if (elapsed >= budget_ns) {
+                    queue.putBackFront(item);
+                    break;
+                }
+            }
             batch = item.next;
             item.next = null;
             defer item.deinit();
             // A discarded reply must not reach the desktop's bootstrap cache.
             if (self.superseded(item)) continue;
             const own_snapshot = self.pending_snapshot == item.ticket;
-            self.consumeCurrent(item) catch |err| {
+            self.consumeCurrent(item, &item.decoded) catch |err| {
                 self.last_error = err;
                 self.mark(.{});
                 if (own_snapshot) {
@@ -879,26 +1252,7 @@ pub const AppStore = struct {
             _ = try queue.submit("settings.get", "", "null", 5000);
             self.refresh_settings = false;
         }
-        if (self.connected and self.refresh_snapshot and !self.retry_on_poll and self.pending_snapshot == null) {
-            var cursors: p.Map(i64) = .{};
-            defer cursors.deinit(self.allocator);
-            var params: p.ThreadParams = .{ .ThreadID = self.active_thread };
-            if (self.timeline_cutoff > 0 and self.active_thread.len != 0) {
-                try cursors.map.put(self.allocator, self.active_thread, self.timeline_cutoff);
-                params.TimelineCursors = cursors;
-                params.TimelineEventsAfter = self.timeline_cutoff;
-            }
-            const body = try std.json.Stringify.valueAlloc(self.allocator, params, .{ .emit_null_optional_fields = false });
-            defer self.allocator.free(body);
-            self.pending_snapshot = try queue.submitSelection(.snapshot, body);
-            self.refresh_snapshot = false;
-        }
-        if (self.connected and self.refresh_nav_markers and self.pending_nav_markers == null and self.active_thread.len != 0) {
-            const body = try std.json.Stringify.valueAlloc(self.allocator, p.ThreadParams{ .ThreadID = self.active_thread }, .{ .emit_null_optional_fields = false });
-            defer self.allocator.free(body);
-            self.pending_nav_markers = try queue.submitSelection(.@"thread.markers", body);
-            self.refresh_nav_markers = false;
-        }
+        try self.submitPendingSelections(queue);
         if (self.connected and self.refresh_catalog) {
             _ = try queue.submit("probe", "", "{\"CachedOnly\":true}", 20000);
             _ = try queue.submit("usage.stats", "", "null", 10000);
@@ -1171,30 +1525,177 @@ test "nav markers hydrate before snapshot, survive streaming deltas, and clear o
     try std.testing.expect(store.refresh_nav_markers);
 
     const early = [_]p.NavMarker{
-        .{ .ID = "m1", .Seq = 1, .Kind = "input", .Title = "First prompt", .Preview = "Detail 1" },
-        .{ .ID = "m2", .Seq = 50, .Kind = "steer", .Title = "Steer turn" },
+        .{ .ID = "m1", .Seq = 1, .Kind = "input", .Title = "First prompt", .Preview = "Detail 1", .StartedAt = "2026-12-17T08:15:00Z" },
+        .{ .ID = "m2", .Seq = 50, .Kind = "steer", .Title = "Steer turn", .StartedAt = "2026-12-18T14:32:00Z" },
     };
     try store.applyNavMarkers(&early, "t1");
     try std.testing.expectEqual(@as(usize, 2), store.nav_markers.len);
     try std.testing.expectEqualStrings("First prompt", store.nav_markers[0].Title);
+    try std.testing.expectEqualStrings("2026-12-17T08:15:00Z", store.nav_markers[0].StartedAt);
+    try std.testing.expectEqualStrings("2026-12-18T14:32:00Z", store.nav_markers[1].StartedAt);
     try std.testing.expect(store.timeline_pending);
 
     // Full snapshot with NavMarkers replaces and clears pending flag.
     try store.applySnapshot(try p.parse(p.Snapshot, a,
-        \\{"CutoffSeq":60,"HasOlder":true,"Timeline":[{"ID":"m2","Seq":50,"Kind":"steer","Text":"Steer turn"}],"NavMarkers":[{"ID":"m1","Seq":1,"Kind":"input","Title":"First prompt","Preview":"Detail 1"},{"ID":"m2","Seq":50,"Kind":"steer","Title":"Steer turn"}]}
+        \\{"CutoffSeq":60,"HasOlder":true,"Timeline":[{"ID":"m2","Seq":50,"Kind":"steer","Text":"Steer turn"}],"NavMarkers":[{"ID":"m1","Seq":1,"Kind":"input","Title":"First prompt","Preview":"Detail 1","StartedAt":"2026-12-17T08:15:00Z"},{"ID":"m2","Seq":50,"Kind":"steer","Title":"Steer turn","StartedAt":"2026-12-18T14:32:00Z"}]}
     ), "t1");
     try std.testing.expect(!store.timeline_pending);
     try std.testing.expect(!store.refresh_nav_markers);
     try std.testing.expectEqual(@as(usize, 2), store.nav_markers.len);
+    try std.testing.expectEqualStrings("2026-12-17T08:15:00Z", store.nav_markers[0].StartedAt);
 
     // Streaming deltas without NavMarkers retain existing markers.
     try store.applySnapshot(try p.parse(p.Snapshot, a,
         \\{"CutoffSeq":61,"TimelineDelta":true,"Timeline":[{"ID":"a1","Seq":51,"Kind":"assistant","Text":"hi"}]}
     ), "t1");
     try std.testing.expectEqual(@as(usize, 2), store.nav_markers.len);
+    try std.testing.expectEqualStrings("2026-12-17T08:15:00Z", store.nav_markers[0].StartedAt);
 
     // Switching threads clears nav markers and marks refresh_nav_markers for the new thread.
     try store.select("p1", "t2");
     try std.testing.expectEqual(@as(usize, 0), store.nav_markers.len);
     try std.testing.expect(store.refresh_nav_markers);
+}
+
+test "v2 RawSegments snapshots hydrate 6 domains, skip untouched domains on streaming deltas, and reset revs offline" {
+    const shared = @import("shared");
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    store.setOnline(true);
+    try store.select("p1", "t1");
+
+    // 1) Initial full v2 RawSegments hydration across all 5 domains + timeline.
+    var enc: shared.frame.RawSegmentsEncoder = .{};
+    defer enc.deinit(a);
+    try enc.begin(a, 10, 2);
+    try enc.addSegment(a, .{ .domain = .projects, .rev = 3, .bytes = "[{\"ID\":\"p1\",\"Name\":\"Alpha\",\"Path\":\"/a\"}]" });
+    try enc.addSegment(a, .{ .domain = .threads, .rev = 5, .bytes = "[{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Title\":\"Chat 1\"}]" });
+    try enc.addSegment(a, .{ .domain = .runs, .rev = 7, .bytes = "[{\"ID\":\"r1\",\"ThreadID\":\"t1\",\"State\":\"running\",\"Epoch\":1}]" });
+    try enc.addSegment(a, .{ .domain = .approvals, .rev = 2, .bytes = "[]" });
+    try enc.addSegment(a, .{ .domain = .tasks, .rev = 4, .bytes = "[]" });
+    try enc.addSegment(a, .{
+        .domain = .timeline,
+        .flags = .{ .delta = false, .has_older = true },
+        .rev = 10,
+        .bytes = "[{\"ID\":\"e1\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"hi\"},{\"ID\":\"e2\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"part 1\"}]",
+    });
+
+    const d1 = try worker.decodeRawSegments(a, enc.finish());
+    const d1_text_ptr = d1.timeline.?.value.?[0].Text.ptr;
+    try store.applySnapshotV2(d1, "t1");
+    try std.testing.expect(store.snapshot_is_v2);
+    try std.testing.expectEqual([6]u64{ 3, 5, 7, 2, 4, 2 }, store.known_revs);
+    try std.testing.expectEqual(@as(usize, 1), store.snapshot.?.value.Projects.?.len);
+    try std.testing.expectEqual(@as(usize, 1), store.snapshot.?.value.Threads.?.len);
+    try std.testing.expectEqual(@as(usize, 1), store.active_runs.len);
+    try std.testing.expectEqual(@as(usize, 2), store.timeline.len);
+    // Full v2 timeline adopts the pre-decoded arena directly with zero string copy.
+    try std.testing.expectEqual(d1_text_ptr, store.timeline[0].Text.ptr);
+    try std.testing.expect(store.has_older);
+
+    const proj_ptr = store.snapshot.?.value.Projects.?.ptr;
+    const thread_ptr = store.snapshot.?.value.Threads.?.ptr;
+    const runs_ptr = store.snapshot.?.value.Runs.?.ptr;
+    const sidebar_rev = store.dirty_sidebar;
+    const chat_rev = store.dirty_chat;
+
+    // 2) Streaming delta carrying ONLY the 1 changed tail timeline entry (all 5 domains omitted).
+    try enc.begin(a, 11, 2);
+    try enc.addSegment(a, .{
+        .domain = .timeline,
+        .flags = .{ .delta = true, .has_older = false },
+        .rev = 11,
+        .bytes = "[{\"ID\":\"e2\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"part 1 + part 2\"}]",
+    });
+    const d2 = try worker.decodeRawSegments(a, enc.finish());
+    try store.applySnapshotV2(d2, "t1");
+    // Untouched domains keep the exact same allocations/pointers and sidebar stays clean!
+    try std.testing.expectEqual(proj_ptr, store.snapshot.?.value.Projects.?.ptr);
+    try std.testing.expectEqual(thread_ptr, store.snapshot.?.value.Threads.?.ptr);
+    try std.testing.expectEqual(runs_ptr, store.snapshot.?.value.Runs.?.ptr);
+    try std.testing.expectEqual(sidebar_rev, store.dirty_sidebar);
+    try std.testing.expect(store.dirty_chat > chat_rev);
+    try std.testing.expectEqual(chat_rev, store.tail_delta_from.?);
+    try std.testing.expectEqualStrings("part 1 + part 2", store.timeline[1].Text);
+    try std.testing.expect(store.has_older);
+
+    // 3) Selective single-domain update (runs completes; projects/threads remain pinned).
+    try enc.begin(a, 12, 2);
+    try enc.addSegment(a, .{ .domain = .runs, .rev = 8, .bytes = "[{\"ID\":\"r1\",\"ThreadID\":\"t1\",\"State\":\"completed\",\"Epoch\":1}]" });
+    const d3 = try worker.decodeRawSegments(a, enc.finish());
+    try store.applySnapshotV2(d3, "t1");
+    try std.testing.expectEqual(proj_ptr, store.snapshot.?.value.Projects.?.ptr);
+    try std.testing.expectEqual(thread_ptr, store.snapshot.?.value.Threads.?.ptr);
+    try std.testing.expectEqual(@as(usize, 0), store.active_runs.len);
+    try std.testing.expectEqual(@as(u64, 8), store.known_revs[2]);
+    try std.testing.expect(store.dirty_sidebar > sidebar_rev);
+
+    // 4) dropThread clears threads rev so next v2 snapshot reconciles; offline clears all revs.
+    try store.dropThread("t1");
+    try std.testing.expectEqual(@as(u64, 0), store.known_revs[1]);
+    try std.testing.expectEqual(@as(usize, 0), store.snapshot.?.value.Threads.?.len);
+    store.setOnline(false);
+    try std.testing.expectEqual([6]u64{ 0, 0, 0, 0, 0, 0 }, store.known_revs);
+}
+
+test "Issue #61: event gaps, sequence rollbacks, queued sends, and lagging snapshots always reconcile" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    store.setOnline(true);
+    try store.select("p1", "t1");
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":10,"Runs":[{"ID":"r1","ThreadID":"t1","State":"running"}],"Timeline":[{"ID":"e1","Seq":1,"Kind":"input","Text":"hi"}]}
+    ), "t1");
+    store.event_cursor = 10;
+    store.known_revs = .{ 1, 2, 3, 4, 5, 6 };
+    store.refresh_snapshot = false;
+
+    // 1. Queued send acknowledgement clears threads/runs revs and marks dirty for immediate snapshot reconciliation.
+    const rev_before_q = store.dirty_chat;
+    try store.acceptSentRun("{\"ID\":\"q1\",\"ThreadID\":\"t1\",\"State\":\"queued\"}");
+    try std.testing.expect(store.refresh_snapshot);
+    try std.testing.expectEqual(@as(u64, 0), store.known_revs[1]);
+    try std.testing.expectEqual(@as(u64, 0), store.known_revs[2]);
+    try std.testing.expect(store.dirty_chat != rev_before_q);
+
+    // 2. Event sequence gap on an ignored event (`BotChanged`) still invalidates cursors/revs and requests full snapshot.
+    store.known_revs = .{ 1, 2, 3, 4, 5, 6 };
+    store.timeline_cutoff = 10;
+    store.refresh_snapshot = false;
+    store.applyEvent(.{ .seq = 15, .kind = "BotChanged", .thread_id = "t1" });
+    try std.testing.expectEqual(@as(i64, 15), store.event_cursor);
+    try std.testing.expectEqual(@as(i64, 0), store.timeline_cutoff);
+    try std.testing.expectEqual([6]u64{ 0, 0, 0, 0, 0, 0 }, store.known_revs);
+    try std.testing.expect(store.refresh_snapshot);
+
+    // 3. Snapshot whose CutoffSeq trails already-observed event_cursor keeps refresh_snapshot = true to catch up.
+    store.refresh_snapshot = false;
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":12,"Runs":[{"ID":"r1","ThreadID":"t1","State":"running"}],"Timeline":[{"ID":"e1","Seq":1,"Kind":"input","Text":"hi"}]}
+    ), "t1");
+    try std.testing.expectEqual(@as(i64, 12), store.timeline_cutoff);
+    try std.testing.expect(store.refresh_snapshot);
+
+    // Snapshot caught up to event_cursor does not re-request unnecessarily.
+    store.refresh_snapshot = false;
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":15,"Runs":[{"ID":"r1","ThreadID":"t1","State":"running"}],"Timeline":[{"ID":"e1","Seq":1,"Kind":"input","Text":"hi"}]}
+    ), "t1");
+    try std.testing.expect(!store.refresh_snapshot);
+
+    // 4. Event sequence rollback (e.g. restarted daemon with fresh DB) resets cursors/revs and forces full snapshot.
+    store.known_revs = .{ 9, 9, 9, 9, 9, 9 };
+    store.refresh_snapshot = false;
+    const rb_batch = try p.parse(?[]const p.DaemonEvent, a, "[{\"seq\":2,\"kind\":\"RunStarted\",\"thread_id\":\"t1\",\"run_id\":\"r2\"}]");
+    defer rb_batch.deinit();
+    try store.consumeCompletion(&.{
+        .allocator = a,
+        .outcome = .{ .events = rb_batch },
+    });
+    try std.testing.expectEqual(@as(i64, 2), store.event_cursor);
+    try std.testing.expectEqual(@as(i64, 0), store.timeline_cutoff);
+    try std.testing.expectEqual([6]u64{ 0, 0, 0, 0, 0, 0 }, store.known_revs);
+    try std.testing.expect(store.refresh_snapshot);
 }

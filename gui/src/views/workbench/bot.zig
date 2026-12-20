@@ -205,21 +205,39 @@ pub fn panelButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, tip: Str) !bool {
     return hit.clicked;
 }
 
-pub fn header(f: *b.Frame, r: b.R) !void {
+pub fn header(f: *b.Frame, r: b.R, scroll_y: f64, live_glass: bool) !void {
     const c = f.c;
     const p = c.palette;
     const s = f.s;
+    try b.ui.glass.paintIslandHeaderGlass(c, r, scroll_y, live_glass);
     const item = s.bots.current().?;
-    const tw = @min(r.w * 0.46, 2 + try b.textWidth(c, item.name, 14, .semibold));
-    const pill = rect(r.x + (r.w - tw - 54) / 2, r.y + 9, tw + 54, 38);
+    const inner_y = r.y + 1;
+    const inner_h = @max(@as(f32, 0), r.h - 2);
+    const tw = @min(r.w * 0.46, 2 + try b.textWidth(c, item.name, 13.5, .semibold));
+    const pill_h: f32 = @min(30, inner_h);
+    const pill_r = pill_h / 2;
+    const pill = rect(r.x + (r.w - tw - 44) / 2, inner_y + (inner_h - pill_h) * 0.5, tw + 44, pill_h);
     const hit = try c.control(b.id("bot.identity"), pill, true);
-    try b.ui.glass.paintFloatingSurface(c, pill, 19, hit.hovered, .frosted);
-    if (hit.focused and c.focus_visible) try c.border(pill, 19, @splat(0), p.focus, 1.5);
-    try avatar(f, rect(pill.x + 8, pill.y + 7, 24, 24), item);
-    try c.labelWeight(rect(pill.x + 39, pill.y, tw, pill.h), item.name, 14, .semibold, p.text, false);
+    // Zero-blur optical capsule on top of the header's Liquid Glass bar (avoids nested blur / GPU spikes).
+    const q = c.pixels(pill);
+    try c.scene.shadow(.{ q[0], q[1] + 2.0 * c.scale, q[2], q[3] }, pill_r * c.scale, b.ui.theme.rgba(16, 22, 34, if (p.dark) 0.26 else 0.075), 6 * c.scale, q, false);
+    const pill_bg = if (p.glass_level > 0.005)
+        b.ui.glass.glassTintColor(p, if (hit.hovered) 0.72 else 0.52, if (hit.hovered) 0.56 else 0.42)
+    else if (hit.hovered)
+        p.surface_hover
+    else
+        p.surface_raised;
+    const pill_bd = if (hit.focused and c.focus_visible) p.focus else if (hit.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.liquidGlassBorder(p);
+    try c.border(pill, pill_r, pill_bg, pill_bd, if (hit.focused and c.focus_visible) 1.5 else 1);
+    try b.ui.glass.paintLiquidGlassBevel(c, pill, pill_r, hit.hovered);
+    const av: f32 = @min(20, @max(14, pill_h - 10));
+    try avatar(f, rect(pill.x + 6, pill.y + (pill.h - av) * 0.5, av, av), item);
+    try c.labelWeight(rect(pill.x + 12 + av, pill.y, tw, pill.h), item.name, 13.5, .semibold, p.text, false);
     if (hit.clicked) try f.emit(.toggle_workspace_pane);
     if (hit.hovered) try w.tooltip(c, pill, s.tr("Bot details", "Bot 详情"));
-    const copy = rect(r.right() - 50, r.y + 11, 34, 34);
+    const btn_sz: f32 = @min(30, inner_h);
+    const btn_y = inner_y + (inner_h - btn_sz) * 0.5;
+    const copy = rect(r.right() - btn_sz - 12, btn_y, btn_sz, btn_sz);
     if ((try w.iconButton(c, b.id("bot.copy.chat"), copy, .copy, .{
         .pill = true,
         .disabled = f.store.timeline.len == 0,
@@ -232,7 +250,7 @@ pub fn header(f: *b.Frame, r: b.R) !void {
         }
         try f.emit(.{ .copy_text = chat.items });
     }
-    if (!s.bot_details_visible and try panelButton(c, b.id("bot.settings"), rect(copy.x - 38, copy.y, 34, 34), .settings, s.tr("Bot settings", "Bot 设置"))) try f.emit(.{ .bot_panel = .settings });
+    if (!s.bot_details_visible and try panelButton(c, b.id("bot.settings"), rect(copy.x - btn_sz - 4, btn_y, btn_sz, btn_sz), .settings, s.tr("Bot settings", "Bot 设置"))) try f.emit(.{ .bot_panel = .settings });
 }
 
 pub fn welcome(f: *b.Frame, r: b.R) !void {
@@ -272,6 +290,8 @@ pub const Activity = struct {
                 if (b.same(step.tool, "list_threads")) return s.tr("Searching project threads", "正在查找项目线程");
                 if (b.same(step.tool, "read_thread")) return s.tr("Reviewing thread history", "正在回顾线程记录");
                 if (b.same(step.tool, "list_files")) return s.tr("Browsing project files", "正在浏览项目文件");
+                if (b.same(step.tool, "search_files")) return std.fmt.allocPrint(ar, "{s}{s}", .{ s.tr("Searching ", "正在搜索 "), step.content });
+                if (b.same(step.tool, "run_command")) return std.fmt.allocPrint(ar, "{s}{s}", .{ s.tr("Running ", "正在执行 "), step.content });
                 if (b.same(step.tool, "edit_file")) return std.fmt.allocPrint(ar, "{s}{s}", .{ s.tr("Updating ", "正在修改 "), step.content });
                 return std.fmt.allocPrint(ar, "{s}{s}", .{ s.tr("Checking ", "正在查看 "), step.content });
             }

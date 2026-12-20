@@ -71,9 +71,18 @@ fn normalizeCpuPercent(dcpu_ns: u64, dt_ns: i128, cpu_count: usize) f64 {
     return std.math.clamp(100.0 * @as(f64, @floatFromInt(dcpu_ns)) / denom, 0.0, 100.0);
 }
 
+const max_gpu_nodes = 64;
+
+const DeviceGpuNodes = struct {
+    adapter_luid: u64 = 0,
+    node_count: u8 = 0,
+    running_ns: [max_gpu_nodes]u64 = @splat(0),
+};
+
 pub const Sampler = struct {
     prev_sample_ns: i128 = 0,
     prev_procs: std.AutoHashMapUnmanaged(u32, PrevCounters) = .empty,
+    prev_dev_gpu: DeviceGpuNodes = .{},
 
     const PrevCounters = struct {
         cpu_ns: u64,
@@ -87,11 +96,13 @@ pub const Sampler = struct {
     pub fn reset(self: *Sampler) void {
         self.prev_sample_ns = 0;
         self.prev_procs.clearRetainingCapacity();
+        self.prev_dev_gpu = .{};
     }
 
     pub fn sample(self: *Sampler, a: Allocator, daemon_pid: ?u32) !Snapshot {
         const now_ns: i128 = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;
-        var snap = try collectRaw(a, currentPid(), daemon_pid);
+        var cur_dev_gpu: DeviceGpuNodes = .{};
+        var snap = try collectRaw(a, currentPid(), daemon_pid, &cur_dev_gpu);
         errdefer snap.deinit(a);
         snap.sample_ns = now_ns;
 
@@ -129,6 +140,23 @@ pub const Sampler = struct {
             }
         }
 
+        if (snap.device_gpu_percent == null and can_delta and cur_dev_gpu.node_count > 0 and
+            cur_dev_gpu.adapter_luid == self.prev_dev_gpu.adapter_luid and
+            cur_dev_gpu.node_count == self.prev_dev_gpu.node_count)
+        {
+            const dt_f: f64 = @floatFromInt(dt_ns);
+            var max_pct: f64 = 0;
+            for (0..cur_dev_gpu.node_count) |ni| {
+                const cur_ns = cur_dev_gpu.running_ns[ni];
+                const prev_ns = self.prev_dev_gpu.running_ns[ni];
+                if (cur_ns >= prev_ns) {
+                    const pct = std.math.clamp(100.0 * @as(f64, @floatFromInt(cur_ns - prev_ns)) / dt_f, 0.0, 100.0);
+                    if (pct > max_pct) max_pct = pct;
+                }
+            }
+            snap.device_gpu_percent = @floatCast(max_pct);
+        }
+
         snap.total_cpu_percent = @floatCast(std.math.clamp(total_cpu, 0.0, 100.0));
         snap.total_memory_bytes = total_mem;
         snap.total_gpu_percent = @floatCast(std.math.clamp(total_gpu, 0.0, 100.0));
@@ -145,6 +173,7 @@ pub const Sampler = struct {
                 .gpu_ns = proc.gpu_time_ns,
             });
         }
+        self.prev_dev_gpu = cur_dev_gpu;
         self.prev_sample_ns = now_ns;
         return snap;
     }
@@ -430,7 +459,7 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     }
 
     const page_size: u64 = blk: {
-        const v = std.c.sysconf(@intFromEnum(std.c._SC.PAGESIZE));
+        const v = std.c.sysconf(@backingInt(std.c._SC.PAGESIZE));
         break :blk if (v > 0) @intCast(v) else 4096;
     };
     const clk_tck: u64 = blk: {
@@ -583,9 +612,64 @@ fn readLinuxProcDrmGpu(pid: u32) DrmGpu {
     return res;
 }
 
-// ── Windows backend (Toolhelp32 + GetProcessTimes + K32GetProcessMemoryInfo) ─
+// ── Windows backend (Toolhelp32 + GetProcessTimes + DXGI + WDDM D3DKMT) ─────
 
 const FILETIME = extern struct { dwLowDateTime: u32, dwHighDateTime: u32 };
+const LUID = extern struct { LowPart: u32, HighPart: i32 };
+const GUID = extern struct { d1: u32, d2: u16, d3: u16, d4: [8]u8 };
+const ComObj = extern struct { vtbl: [*]const *const anyopaque };
+
+const IID_IDXGIFactory1 = GUID{
+    .d1 = 0x770aae78,
+    .d2 = 0xf26f,
+    .d3 = 0x4dba,
+    .d4 = .{ 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 },
+};
+
+const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+
+const DXGI_ADAPTER_DESC1 = extern struct {
+    Description: [128]u16,
+    VendorId: u32,
+    DeviceId: u32,
+    SubSysId: u32,
+    Revision: u32,
+    DedicatedVideoMemory: usize,
+    DedicatedSystemMemory: usize,
+    SharedSystemMemory: usize,
+    AdapterLuid: LUID,
+    Flags: u32,
+};
+
+const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
+const D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER: u32 = 2;
+const D3DKMT_QUERYSTATISTICS_SEGMENT: u32 = 3;
+const D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT: u32 = 4;
+const D3DKMT_QUERYSTATISTICS_NODE: u32 = 5;
+const D3DKMT_QUERYSTATISTICS_PROCESS_NODE: u32 = 6;
+const D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP: u32 = 9;
+
+// Exact x64 Windows WDDM ABI from d3dkmthk.h (sizeof = 808, QueryResult = 776 bytes at offset 24).
+const D3DKMT_QUERYSTATISTICS = extern struct {
+    Type: u32,
+    AdapterLuid: LUID,
+    _pad0: u32 = 0,
+    hProcess: ?*anyopaque = null,
+    QueryResult: [776]u8 = @splat(0),
+    QueryId: u32 = 0,
+    _pad1: u32 = 0,
+
+    comptime {
+        if (builtin.os.tag == .windows and @sizeOf(usize) == 8) {
+            std.debug.assert(@offsetOf(D3DKMT_QUERYSTATISTICS, "AdapterLuid") == 4);
+            std.debug.assert(@offsetOf(D3DKMT_QUERYSTATISTICS, "hProcess") == 16);
+            std.debug.assert(@offsetOf(D3DKMT_QUERYSTATISTICS, "QueryResult") == 24);
+            std.debug.assert(@offsetOf(D3DKMT_QUERYSTATISTICS, "QueryId") == 800);
+            std.debug.assert(@sizeOf(D3DKMT_QUERYSTATISTICS) == 808);
+        }
+    }
+};
+
 const PROCESSENTRY32W = extern struct {
     dwSize: u32,
     cntUsage: u32,
@@ -612,6 +696,10 @@ const PROCESS_MEMORY_COUNTERS = extern struct {
 };
 
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+extern "kernel32" fn GetModuleHandleA(lpModuleName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn Process32FirstW(hSnapshot: *anyopaque, lppe: *PROCESSENTRY32W) callconv(.winapi) i32;
 extern "kernel32" fn Process32NextW(hSnapshot: *anyopaque, lppe: *PROCESSENTRY32W) callconv(.winapi) i32;
@@ -620,12 +708,258 @@ extern "kernel32" fn CloseHandle(hObject: *anyopaque) callconv(.winapi) i32;
 extern "kernel32" fn GetProcessTimes(hProcess: *anyopaque, lpCreationTime: *FILETIME, lpExitTime: *FILETIME, lpKernelTime: *FILETIME, lpUserTime: *FILETIME) callconv(.winapi) i32;
 extern "kernel32" fn K32GetProcessMemoryInfo(Process: *anyopaque, ppsmemCounters: *PROCESS_MEMORY_COUNTERS, cb: u32) callconv(.winapi) i32;
 
+const FnCreateDXGIFactory1 = *const fn (*const GUID, *?*anyopaque) callconv(.winapi) i32;
+const FnD3DKMTQueryStatistics = *const fn (*D3DKMT_QUERYSTATISTICS) callconv(.winapi) i32;
+
+const WinGpuApi = struct {
+    create_factory: ?FnCreateDXGIFactory1 = null,
+    query_stats: ?FnD3DKMTQueryStatistics = null,
+    loaded: bool = false,
+};
+
+var win_gpu_api: WinGpuApi = .{};
+
+fn loadWinGpuApi() WinGpuApi {
+    if (!win_gpu_api.loaded) {
+        if (GetModuleHandleA("dxgi.dll") orelse LoadLibraryA("dxgi.dll")) |dxgi| {
+            if (GetProcAddress(dxgi, "CreateDXGIFactory1")) |p| {
+                win_gpu_api.create_factory = @ptrCast(@alignCast(p));
+            }
+        }
+        if (GetModuleHandleA("gdi32.dll") orelse LoadLibraryA("gdi32.dll")) |gdi| {
+            if (GetProcAddress(gdi, "D3DKMTQueryStatistics")) |p| {
+                win_gpu_api.query_stats = @ptrCast(@alignCast(p));
+            }
+        }
+        win_gpu_api.loaded = true;
+    }
+    return win_gpu_api;
+}
+
+fn comRelease(obj: *ComObj) void {
+    const Fn = *const fn (*ComObj) callconv(.winapi) u32;
+    const f: Fn = @ptrCast(obj.vtbl[2]);
+    _ = f(obj);
+}
+
+fn readLe(comptime T: type, bytes: []const u8, offset: usize) T {
+    return std.mem.readInt(T, bytes[offset..][0..@sizeOf(T)], .little);
+}
+
+fn luidKey(luid: LUID) u64 {
+    return (@as(u64, @as(u32, @bitCast(luid.HighPart))) << 32) | @as(u64, luid.LowPart);
+}
+
 fn fileTimeToNs(ft: FILETIME) u64 {
     const ticks = (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
     return ticks *| 100;
 }
 
-fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
+const WinGpuAdapter = struct {
+    luid: LUID,
+    vendor_id: u32,
+    device_id: u32,
+    subsys_id: u32,
+    revision: u32,
+    dedicated_vram_limit: u64,
+    nb_segments: u32,
+    node_count: u32,
+    dedicated_seg_mask: u64,
+    device_vram_bytes: u64,
+    rt0: i64,
+    name: [128]u8 = @splat(0),
+    name_len: usize = 0,
+};
+
+fn isDuplicateAdapterAlias(a: WinGpuAdapter, b: WinGpuAdapter) bool {
+    if (luidKey(a.luid) == luidKey(b.luid)) return true;
+    if (a.vendor_id != b.vendor_id or a.device_id != b.device_id or
+        a.subsys_id != b.subsys_id or a.revision != b.revision or
+        a.dedicated_vram_limit != b.dedicated_vram_limit or
+        a.nb_segments != b.nb_segments or a.node_count != b.node_count)
+    {
+        return false;
+    }
+    // Windows virtual/indirect display mirrors expose a second LUID backed by the
+    // same physical WDDM adapter counters, so node-0 cumulative RunningTime matches
+    // within a few milliseconds (50ms tolerance = 500_000 100ns ticks).
+    const diff: u64 = if (a.rt0 >= b.rt0) @intCast(a.rt0 - b.rt0) else @intCast(b.rt0 - a.rt0);
+    return diff <= 500_000;
+}
+
+fn enumWindowsAdapters(a: Allocator, api: WinGpuApi, out: *[16]WinGpuAdapter) usize {
+    if (@sizeOf(usize) != 8) return 0;
+    const create_factory = api.create_factory orelse return 0;
+    const query_stats = api.query_stats orelse return 0;
+
+    var raw_fac: ?*anyopaque = null;
+    if (create_factory(&IID_IDXGIFactory1, &raw_fac) < 0) return 0;
+    const factory: *ComObj = @ptrCast(@alignCast(raw_fac orelse return 0));
+    defer comRelease(factory);
+
+    const FnEnumAdapters1 = *const fn (*ComObj, u32, *?*anyopaque) callconv(.winapi) i32;
+    const FnGetDesc1 = *const fn (*ComObj, *DXGI_ADAPTER_DESC1) callconv(.winapi) i32;
+    const enum_adapters1: FnEnumAdapters1 = @ptrCast(factory.vtbl[12]);
+
+    var count: usize = 0;
+    var idx: u32 = 0;
+    while (count < out.len and idx < 32) : (idx += 1) {
+        var raw_ad: ?*anyopaque = null;
+        if (enum_adapters1(factory, idx, &raw_ad) != 0) break;
+        const adapter: *ComObj = @ptrCast(@alignCast(raw_ad orelse break));
+        defer comRelease(adapter);
+
+        var desc: DXGI_ADAPTER_DESC1 = std.mem.zeroes(DXGI_ADAPTER_DESC1);
+        const get_desc1: FnGetDesc1 = @ptrCast(adapter.vtbl[10]);
+        if (get_desc1(adapter, &desc) < 0) continue;
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+
+        var aq = D3DKMT_QUERYSTATISTICS{
+            .Type = D3DKMT_QUERYSTATISTICS_ADAPTER,
+            .AdapterLuid = desc.AdapterLuid,
+        };
+        if (query_stats(&aq) != 0) continue;
+        const nb_segments = readLe(u32, &aq.QueryResult, 0);
+        const node_count = @min(readLe(u32, &aq.QueryResult, 4), max_gpu_nodes);
+
+        var ded_vram: u64 = 0;
+        var shared_vram: u64 = 0;
+        var ded_mask: u64 = 0;
+        const seg_cap = @min(nb_segments, 64);
+        for (0..seg_cap) |si| {
+            var sq = D3DKMT_QUERYSTATISTICS{
+                .Type = D3DKMT_QUERYSTATISTICS_SEGMENT,
+                .AdapterLuid = desc.AdapterLuid,
+                .QueryId = @intCast(si),
+            };
+            if (query_stats(&sq) == 0) {
+                const resident = readLe(u64, &sq.QueryResult, 16);
+                const aperture = readLe(u32, &sq.QueryResult, 40);
+                if (aperture == 0) {
+                    ded_vram +|= resident;
+                    ded_mask |= (@as(u64, 1) << @intCast(si));
+                } else {
+                    shared_vram +|= resident;
+                }
+            }
+        }
+
+        var rt0: i64 = 0;
+        if (node_count > 0) {
+            var nq = D3DKMT_QUERYSTATISTICS{
+                .Type = D3DKMT_QUERYSTATISTICS_NODE,
+                .AdapterLuid = desc.AdapterLuid,
+                .QueryId = 0,
+            };
+            if (query_stats(&nq) == 0) rt0 = readLe(i64, &nq.QueryResult, 0);
+        }
+
+        var cand: WinGpuAdapter = .{
+            .luid = desc.AdapterLuid,
+            .vendor_id = desc.VendorId,
+            .device_id = desc.DeviceId,
+            .subsys_id = desc.SubSysId,
+            .revision = desc.Revision,
+            .dedicated_vram_limit = @intCast(desc.DedicatedVideoMemory),
+            .nb_segments = seg_cap,
+            .node_count = node_count,
+            .dedicated_seg_mask = ded_mask,
+            .device_vram_bytes = if (ded_vram > 0) ded_vram else shared_vram,
+            .rt0 = rt0,
+        };
+        const wlen = std.mem.indexOfScalar(u16, &desc.Description, 0) orelse desc.Description.len;
+        if (std.unicode.utf16LeToUtf8Alloc(a, desc.Description[0..wlen]) catch null) |utf8| {
+            defer a.free(utf8);
+            const trimmed = std.mem.trim(u8, utf8, " \t\r\n");
+            const cn = @min(trimmed.len, cand.name.len);
+            @memcpy(cand.name[0..cn], trimmed[0..cn]);
+            cand.name_len = cn;
+        }
+
+        var dup = false;
+        for (out[0..count]) |existing| {
+            if (isDuplicateAdapterAlias(existing, cand)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        out[count] = cand;
+        count += 1;
+    }
+    return count;
+}
+
+fn queryWinProcAdapterGpu(query_stats: FnD3DKMTQueryStatistics, ad: WinGpuAdapter, h_proc: *anyopaque) ?struct { gpu_ns: u64, vram_bytes: u64 } {
+    var pa = D3DKMT_QUERYSTATISTICS{
+        .Type = D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER,
+        .AdapterLuid = ad.luid,
+        .hProcess = h_proc,
+    };
+    if (query_stats(&pa) != 0) return null;
+
+    var gpu_ns: u64 = 0;
+    for (0..ad.node_count) |ni| {
+        var pn = D3DKMT_QUERYSTATISTICS{
+            .Type = D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
+            .AdapterLuid = ad.luid,
+            .hProcess = h_proc,
+            .QueryId = @intCast(ni),
+        };
+        if (query_stats(&pn) == 0) {
+            const rt = readLe(i64, &pn.QueryResult, 0);
+            if (rt > 0) gpu_ns +|= @as(u64, @intCast(rt)) *| 100;
+        }
+    }
+
+    // Prefer WDDM 2.1+ ProcessSegmentGroup (0 = LOCAL dedicated VRAM, 1 = NON_LOCAL shared),
+    // falling back to ProcessSegment summation on older drivers.
+    var vram: u64 = 0;
+    var pg_local = D3DKMT_QUERYSTATISTICS{
+        .Type = D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP,
+        .AdapterLuid = ad.luid,
+        .hProcess = h_proc,
+        .QueryId = 0,
+    };
+    if (query_stats(&pg_local) == 0) {
+        vram = readLe(u64, &pg_local.QueryResult, 16);
+        if (vram == 0) {
+            var pg_shared = D3DKMT_QUERYSTATISTICS{
+                .Type = D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP,
+                .AdapterLuid = ad.luid,
+                .hProcess = h_proc,
+                .QueryId = 1,
+            };
+            if (query_stats(&pg_shared) == 0) {
+                vram = readLe(u64, &pg_shared.QueryResult, 16);
+            }
+        }
+    } else {
+        var ded: u64 = 0;
+        var shared: u64 = 0;
+        for (0..ad.nb_segments) |si| {
+            var ps = D3DKMT_QUERYSTATISTICS{
+                .Type = D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT,
+                .AdapterLuid = ad.luid,
+                .hProcess = h_proc,
+                .QueryId = @intCast(si),
+            };
+            if (query_stats(&ps) == 0) {
+                const com = readLe(u64, &ps.QueryResult, 0);
+                if ((ad.dedicated_seg_mask & (@as(u64, 1) << @intCast(si))) != 0) {
+                    ded +|= com;
+                } else {
+                    shared +|= com;
+                }
+            }
+        }
+        vram = if (ded > 0) ded else shared;
+    }
+
+    return .{ .gpu_ns = gpu_ns, .vram_bytes = vram };
+}
+
+fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *DeviceGpuNodes) !Snapshot {
     const INVALID_HANDLE: usize = std.math.maxInt(usize);
     const snap_h = CreateToolhelp32Snapshot(0x00000002, 0) orelse return .{};
     if (@intFromPtr(snap_h) == INVALID_HANDLE) return .{};
@@ -676,11 +1010,19 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         if (!changed) break;
     }
 
+    const gpu_api = loadWinGpuApi();
+    var adapters: [16]WinGpuAdapter = undefined;
+    const adapter_count = enumWindowsAdapters(a, gpu_api, &adapters);
+    var primary_idx: ?usize = null;
+    var primary_self_vram: u64 = 0;
+    var self_gpu_mem: u64 = 0;
+
     var out: std.ArrayList(ProcessInfo) = .empty;
     errdefer {
         for (out.items) |*p| p.deinit(a);
         out.deinit(a);
     }
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     for (nodes.items) |n| {
         if (!n.selected) continue;
@@ -688,8 +1030,21 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         const cls = classifyProcess(n.pid, gui_pid, daemon_pid, comm, comm);
         var mem: u64 = 0;
         var cpu_ns: u64 = 0;
-        if (OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, n.pid)) |h| {
-            defer _ = CloseHandle(h);
+        var gpu_ns: u64 = 0;
+        var gpu_mem: u64 = 0;
+        var has_gpu = false;
+
+        const own_handle = n.pid != gui_pid;
+        const proc_h: ?*anyopaque = if (!own_handle)
+            GetCurrentProcess()
+        else
+            OpenProcess(PROCESS_QUERY_INFORMATION, 0, n.pid) orelse
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, n.pid);
+
+        if (proc_h) |h| {
+            defer if (own_handle) {
+                _ = CloseHandle(h);
+            };
             var ct: FILETIME = undefined;
             var et: FILETIME = undefined;
             var kt: FILETIME = undefined;
@@ -702,7 +1057,22 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
             if (K32GetProcessMemoryInfo(h, &pmc, @sizeOf(PROCESS_MEMORY_COUNTERS)) != 0) {
                 mem = @intCast(pmc.WorkingSetSize);
             }
+            if (gpu_api.query_stats) |query_stats| {
+                for (adapters[0..adapter_count], 0..) |ad, ai| {
+                    if (queryWinProcAdapterGpu(query_stats, ad, h)) |pg| {
+                        has_gpu = true;
+                        gpu_ns +|= pg.gpu_ns;
+                        gpu_mem +|= pg.vram_bytes;
+                        if (n.pid == gui_pid and (primary_idx == null or pg.vram_bytes > primary_self_vram)) {
+                            primary_idx = ai;
+                            primary_self_vram = pg.vram_bytes;
+                        }
+                    }
+                }
+            }
         }
+        if (n.pid == gui_pid) self_gpu_mem = gpu_mem;
+
         try out.append(a, .{
             .pid = n.pid,
             .ppid = n.ppid,
@@ -712,18 +1082,49 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
             .cmdline = try a.dupe(u8, comm),
             .memory_bytes = mem,
             .cpu_time_ns = cpu_ns,
-            .gpu_time_ns = 0,
-            .has_gpu = cls.role == .gui or cls.role == .browser,
+            .gpu_time_ns = gpu_ns,
+            .gpu_mem_bytes = gpu_mem,
+            .has_gpu = has_gpu,
         });
     }
-    return .{ .processes = try out.toOwnedSlice(a) };
+
+    var gpu_name: []u8 = &.{};
+    errdefer if (gpu_name.len > 0) a.free(gpu_name);
+    var dev_vram: u64 = 0;
+    if (adapter_count > 0) {
+        const ad = adapters[primary_idx orelse 0];
+        if (ad.name_len > 0) gpu_name = try a.dupe(u8, ad.name[0..ad.name_len]);
+        dev_vram = ad.device_vram_bytes;
+        if (gpu_api.query_stats) |query_stats| {
+            out_dev_gpu.adapter_luid = luidKey(ad.luid);
+            out_dev_gpu.node_count = @intCast(@min(ad.node_count, max_gpu_nodes));
+            for (0..out_dev_gpu.node_count) |ni| {
+                var nq = D3DKMT_QUERYSTATISTICS{
+                    .Type = D3DKMT_QUERYSTATISTICS_NODE,
+                    .AdapterLuid = ad.luid,
+                    .QueryId = @intCast(ni),
+                };
+                if (query_stats(&nq) == 0) {
+                    const rt = readLe(i64, &nq.QueryResult, 0);
+                    out_dev_gpu.running_ns[ni] = if (rt > 0) @as(u64, @intCast(rt)) *| 100 else 0;
+                }
+            }
+        }
+    }
+
+    return .{
+        .self_gpu_mem_bytes = self_gpu_mem,
+        .device_gpu_name = gpu_name,
+        .device_gpu_mem_bytes = dev_vram,
+        .processes = try out.toOwnedSlice(a),
+    };
 }
 
-fn collectRaw(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
+fn collectRaw(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *DeviceGpuNodes) !Snapshot {
     return switch (builtin.os.tag) {
         .macos => collectMacos(a, gui_pid, daemon_pid),
         .linux => collectLinux(a, gui_pid, daemon_pid),
-        .windows => collectWindows(a, gui_pid, daemon_pid),
+        .windows => collectWindows(a, gui_pid, daemon_pid, out_dev_gpu),
         else => .{},
     };
 }
@@ -785,6 +1186,42 @@ test "Sampler collects live self process memory and computes CPU delta without l
     defer second.deinit(a);
     try std.testing.expect(second.has_rate_delta);
     try std.testing.expect(second.total_cpu_percent >= 0 and second.total_cpu_percent <= 100.0);
+    if (builtin.os.tag == .windows and first.device_gpu_name.len > 0) {
+        try std.testing.expectEqualStrings(first.device_gpu_name, second.device_gpu_name);
+        try std.testing.expect(second.device_gpu_percent != null);
+        try std.testing.expect(second.device_gpu_percent.? >= 0 and second.device_gpu_percent.? <= 100.0);
+    }
+}
+
+test "Windows adapter alias deduplication rejects virtual display duplicates while keeping distinct GPUs" {
+    const base = WinGpuAdapter{
+        .luid = .{ .LowPart = 69930, .HighPart = 0 },
+        .vendor_id = 0x10de,
+        .device_id = 0x2f04,
+        .subsys_id = 0x15017377,
+        .revision = 0xa1,
+        .dedicated_vram_limit = 12 * 1024 * 1024 * 1024,
+        .nb_segments = 3,
+        .node_count = 14,
+        .dedicated_seg_mask = 0b10,
+        .device_vram_bytes = 7 * 1024 * 1024 * 1024,
+        .rt0 = 89_214_291_115,
+    };
+    var alias = base;
+    alias.luid.LowPart = 133852;
+    alias.rt0 = base.rt0 + 2_123;
+    try std.testing.expect(isDuplicateAdapterAlias(base, alias));
+
+    var second_card = base;
+    second_card.luid.LowPart = 200001;
+    second_card.rt0 = 12_000_000;
+    try std.testing.expect(!isDuplicateAdapterAlias(base, second_card));
+
+    var igpu = base;
+    igpu.luid.LowPart = 83691;
+    igpu.vendor_id = 0x1002;
+    igpu.device_id = 0x13c0;
+    try std.testing.expect(!isDuplicateAdapterAlias(base, igpu));
 }
 
 test "normalizeCpuPercent scales multi-core CPU time onto a 0-100 percent machine scale" {

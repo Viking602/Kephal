@@ -17,6 +17,7 @@ pub const Cache = struct {
     probe_json: ?[]u8 = null,
     dirty: bool = false,
     flushed_live: bool = false,
+    last_save_at: f64 = -1000,
 
     pub fn deinit(self: *Cache, a: std.mem.Allocator) void {
         if (self.thread_id) |b| a.free(b);
@@ -24,6 +25,15 @@ pub const Cache = struct {
         if (self.settings_json) |b| a.free(b);
         if (self.probe_json) |b| a.free(b);
         self.* = .{};
+    }
+
+    pub fn clearSnapshot(self: *Cache, a: std.mem.Allocator) void {
+        const had = self.thread_id != null or self.snapshot_json != null;
+        if (self.thread_id) |b| a.free(b);
+        if (self.snapshot_json) |b| a.free(b);
+        self.thread_id = null;
+        self.snapshot_json = null;
+        if (had) self.dirty = true;
     }
 
     pub fn updateSnapshot(self: *Cache, a: std.mem.Allocator, thread_id: []const u8, bytes: []const u8) void {
@@ -68,7 +78,16 @@ pub const Cache = struct {
         const snap = self.snapshot_json orelse "";
         const settings = self.settings_json orelse "";
         const probe = self.probe_json orelse "";
-        if (snap.len == 0 and settings.len == 0 and probe.len == 0) return;
+        if (snap.len == 0 and settings.len == 0 and probe.len == 0) {
+            const dst_path = std.fs.path.join(a, &.{ dir, "ui-bootstrap-cache.bin" }) catch return;
+            defer a.free(dst_path);
+            std.Io.Dir.cwd().deleteFile(io, dst_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return,
+            };
+            self.dirty = false;
+            return;
+        }
         const total = header_len + thread.len + snap.len + settings.len + probe.len;
         if (total > max_file_bytes) return;
         const buf = a.alloc(u8, total) catch return;

@@ -17,6 +17,10 @@ pub const Controller = struct {
     prior_text: std.ArrayList(u8) = .empty,
     prior_bounds: ?geo.Rect = null,
     prior_anchor_end: ?geo.Vec2 = null,
+    prior_snapshot_valid: bool = false,
+    prior_snapshot_rev: u64 = 0,
+    prior_blocks_sig: u64 = 0,
+    frame_blocks_sig: u64 = 0,
     revision: u64 = 0,
     detached: bool = false,
 
@@ -38,49 +42,76 @@ pub const Controller = struct {
             c.detached = false;
             return;
         }
-        c.prior_ranges.clearRetainingCapacity();
-        c.prior_text.clearRetainingCapacity();
-        c.prior_bounds = null;
-        c.prior_anchor_end = null;
-        if (c.state.hasSelection()) {
-            var scratch = std.heap.ArenaAllocator.init(a);
-            defer scratch.deinit();
-            const sa = scratch.allocator();
-            if (try c.state.copy(sa)) |copied| {
-                try c.prior_text.appendSlice(a, copied);
-            }
-            var union_r: ?geo.Rect = null;
-            var end_pt: ?geo.Vec2 = null;
-            // Iterate in document (block registration) order so end_pt reflects the visual end.
-            for (c.state.blocks.items, 0..) |blk, idx| {
-                if (c.state.blockRange(idx)) |range| {
-                    if (blk.id.len == @sizeOf(u64)) {
-                        const bid = std.mem.bytesToValue(u64, blk.id[0..@sizeOf(u64)]);
-                        try c.prior_ranges.put(a, bid, range);
-                    }
-                    const rects_list = try c.state.blockRects(sa, idx);
-                    for (rects_list) |q| {
-                        const r = geo.Rect{ .x = q.x, .y = q.y, .w = q.w, .h = q.h };
-                        if (r.isEmpty()) continue;
-                        union_r = if (union_r) |u| rectUnion(u, r) else r;
-                        end_pt = .{ .x = r.right(), .y = r.y + r.h * 0.5 };
+        const can_reuse = c.prior_snapshot_valid and c.state.hasSelection() and
+            c.prior_snapshot_rev == c.revision and c.prior_blocks_sig == c.frame_blocks_sig;
+        if (!can_reuse) {
+            c.prior_ranges.clearRetainingCapacity();
+            c.prior_text.clearRetainingCapacity();
+            c.prior_bounds = null;
+            c.prior_anchor_end = null;
+            c.prior_snapshot_valid = false;
+            if (c.state.hasSelection()) {
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const sa = scratch.allocator();
+                if (try c.state.copy(sa)) |copied| {
+                    try c.prior_text.appendSlice(a, copied);
+                }
+                var union_r: ?geo.Rect = null;
+                var end_pt: ?geo.Vec2 = null;
+                // Iterate in document (block registration) order so end_pt reflects the visual end.
+                for (c.state.blocks.items, 0..) |blk, idx| {
+                    if (c.state.blockRange(idx)) |range| {
+                        if (blk.id.len == @sizeOf(u64)) {
+                            const bid = std.mem.bytesToValue(u64, blk.id[0..@sizeOf(u64)]);
+                            try c.prior_ranges.put(a, bid, range);
+                        }
+                        const rects_list = try c.state.blockRects(sa, idx);
+                        for (rects_list) |q| {
+                            const r = geo.Rect{ .x = q.x, .y = q.y, .w = q.w, .h = q.h };
+                            if (r.isEmpty()) continue;
+                            union_r = if (union_r) |u| rectUnion(u, r) else r;
+                            end_pt = .{ .x = r.right(), .y = r.y + r.h * 0.5 };
+                        }
                     }
                 }
+                c.prior_bounds = union_r;
+                c.prior_anchor_end = end_pt;
+                c.prior_snapshot_valid = true;
+                c.prior_snapshot_rev = c.revision;
+                c.prior_blocks_sig = c.frame_blocks_sig;
             }
-            c.prior_bounds = union_r;
-            c.prior_anchor_end = end_pt;
         }
+        c.frame_blocks_sig = 0;
         c.indices.clearRetainingCapacity();
         c.state.beginFrame();
     }
     /// Text and IDs are copied to the frame arena. Callback context must live
     /// through input routing for this frame (UiContext.temp() is suitable).
     pub fn register(c: *Controller, a: A, frame: A, id: u64, r: geo.Rect, bytes: []const u8, cb: Callbacks) !void {
+        return c.registerInner(a, frame, id, r, try frame.dupe(u8, bytes), cb);
+    }
+    /// Register a block whose `bytes` already live through the next `beginFrame()`
+    /// (for example allocated in `UiContext.temp()` or retained in a refcounted `CachedFlow`).
+    pub fn registerBorrowed(c: *Controller, a: A, frame: A, id: u64, r: geo.Rect, bytes: []const u8, cb: Callbacks) !void {
+        return c.registerInner(a, frame, id, r, bytes, cb);
+    }
+    fn registerInner(c: *Controller, a: A, frame: A, id: u64, r: geo.Rect, bytes: []const u8, cb: Callbacks) !void {
         if (c.indices.contains(id)) return error.DuplicateSelectable;
         try c.indices.ensureUnusedCapacity(a, 1);
         const idx = c.state.blocks.items.len;
-        try c.state.registerBlockWith(a, try frame.dupe(u8, std.mem.asBytes(&id)), .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, try frame.dupe(u8, bytes), cb);
+        try c.state.registerBlockWith(a, try frame.dupe(u8, std.mem.asBytes(&id)), .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, bytes, cb);
         c.indices.putAssumeCapacity(id, idx);
+        const sig_data = extern struct { id: u64, x: f32, y: f32, w: f32, h: f32, ptr: usize, len: usize }{
+            .id = id,
+            .x = r.x,
+            .y = r.y,
+            .w = r.w,
+            .h = r.h,
+            .ptr = @intFromPtr(bytes.ptr),
+            .len = bytes.len,
+        };
+        c.frame_blocks_sig = std.hash.Wyhash.hash(c.frame_blocks_sig, std.mem.asBytes(&sig_data));
         const hash = c.state.blocks.items[idx].id_hash;
         // Streamed Markdown can replace a block between pointer events.
         if (c.state.anchor) |*anchor| if (anchor.block_hash == hash) {
@@ -100,11 +131,13 @@ pub const Controller = struct {
         c.prior_text.clearRetainingCapacity();
         c.prior_bounds = null;
         c.prior_anchor_end = null;
+        c.prior_snapshot_valid = false;
         c.revision +%= 1;
     }
     pub fn press(c: *Controller, target: ?u64, p: geo.Vec2, ms: u64, keep_selection: bool) bool {
         if (keep_selection) return false;
         c.prior_ranges.clearRetainingCapacity();
+        c.prior_snapshot_valid = false;
         if (target) |id| if (c.indices.get(id)) |idx| {
             // The presented hit tree has already resolved clipping and z-order.
             const all = c.state.blocks.items;
@@ -125,6 +158,7 @@ pub const Controller = struct {
     }
     pub fn drag(c: *Controller, p: geo.Vec2) bool {
         if (c.state.pointerDrag(.{ p.x, p.y })) {
+            c.prior_snapshot_valid = false;
             c.revision +%= 1;
             return true;
         }
@@ -134,6 +168,7 @@ pub const Controller = struct {
         if (c.state.dragging) {
             _ = c.state.pointerDrag(.{ p.x, p.y });
             c.state.pointerUp();
+            c.prior_snapshot_valid = false;
             c.revision +%= 1;
         }
     }
@@ -152,6 +187,7 @@ pub const Controller = struct {
         c.prior_text.clearRetainingCapacity();
         c.prior_bounds = null;
         c.prior_anchor_end = null;
+        c.prior_snapshot_valid = false;
         c.revision +%= 1;
         return true;
     }

@@ -149,6 +149,10 @@ pub const Desktop = struct {
     // Incremented when changing workspace context, used to reject old replies.
     scope_start: u64 = 0,
     files_refresh_ticket: u64 = 0,
+    files_loaded_live: bool = false,
+    pane_reload_pending: bool = false,
+    pane_reload_retries: u8 = 0,
+    pane_reload_after_ms: i64 = 0,
     citation: ?struct { ticket: u64, first: usize, last: usize } = null,
     history_at_top: bool = false,
     pending_history_target_seq: i64 = 0,
@@ -202,6 +206,10 @@ pub const Desktop = struct {
         try io.randomSecure(&nonce);
         const c_ctx = try w.UiContext.init(a, renderer);
         errdefer c_ctx.deinit();
+        if (std.c.getenv("KEPHAL_PERF_HUD")) |val| {
+            const raw = std.mem.span(val);
+            if (raw.len > 0 and !std.mem.eql(u8, raw, "0")) c_ctx.profiler.setEnabled(true);
+        }
         var mermaid_cache = try mermaid_sidecar.Cache.init(a, io, config.dir);
         errdefer mermaid_cache.deinit();
         const appearance = systemAppearance();
@@ -239,9 +247,11 @@ pub const Desktop = struct {
         if (loaded.snapshot_json.len > 0 and std.mem.eql(u8, loaded.thread_id, d.store.active_thread)) {
             if (app.protocol.parse(app.protocol.Snapshot, d.a, loaded.snapshot_json)) |parsed| {
                 d.store.applySnapshot(parsed, d.store.active_thread) catch {};
-                // Keep timeline_cutoff at 0 so the first live daemon snapshot fetches
-                // full authoritative state and reconciles seamlessly.
+                // Keep timeline_cutoff at 0 and mark bootstrap_hydrated so the first live
+                // daemon snapshot fetches authoritative state and reconciles without replaying
+                // arrival/streaming animations for messages added since the cache was saved.
                 d.store.timeline_cutoff = 0;
+                d.store.bootstrap_hydrated = true;
                 d.store.refresh_snapshot = true;
                 d.bootstrap.updateSnapshot(d.a, loaded.thread_id, loaded.snapshot_json);
             } else |_| {}
@@ -262,8 +272,48 @@ pub const Desktop = struct {
         }
         d.bootstrap.dirty = false;
     }
+    /// Serialize a compact cold-start bootstrap snapshot guaranteed to fit within
+    /// `bootstrap_cache.max_snapshot_bytes`. Trims the cached timeline to the most
+    /// recent tail entries (with `HasOlder = true`) so large historical tool outputs
+    /// never freeze `ui-bootstrap-cache.bin` on an outdated snapshot.
+    fn serializeBootstrapSnapshotAlloc(a: std.mem.Allocator, snap: app.protocol.Snapshot) !?[]u8 {
+        var out = snap;
+        out.TimelineDelta = false;
+        const full_tl = out.Timeline orelse &.{};
+        var keep: usize = @min(full_tl.len, 48);
+        while (true) {
+            if (keep < full_tl.len) {
+                out.Timeline = full_tl[full_tl.len - keep ..];
+                out.HasOlder = true;
+            } else {
+                out.Timeline = snap.Timeline;
+                out.HasOlder = snap.HasOlder;
+            }
+            const json_bytes = try std.json.Stringify.valueAlloc(a, out, .{ .emit_null_optional_fields = false });
+            if (json_bytes.len <= bootstrap_cache.max_snapshot_bytes) return json_bytes;
+            a.free(json_bytes);
+            if (keep == 0) return null;
+            keep = if (keep > 1) keep / 2 else 0;
+        }
+    }
+
+    fn syncBootstrapSnapshot(d: *Desktop) void {
+        if (!d.bootstrap.dirty or d.store.timeline_pending or d.store.bootstrap_hydrated) return;
+        const snap = d.store.snapshot orelse return;
+        if (serializeBootstrapSnapshotAlloc(d.a, snap.value)) |maybe_json| {
+            if (maybe_json) |json_bytes| {
+                defer d.a.free(json_bytes);
+                d.bootstrap.updateSnapshot(d.a, d.store.active_thread, json_bytes);
+            } else {
+                // Never retain an outdated snapshot from an earlier session when the
+                // current live snapshot cannot fit within the bootstrap cache budget.
+                d.bootstrap.clearSnapshot(d.a);
+            }
+        } else |_| {}
+    }
     pub fn flushBootstrapCache(d: *Desktop) void {
         if (!d.config.persist or d.config.dir.len == 0) return;
+        d.syncBootstrapSnapshot();
         d.bootstrap.save(d.a, d.io, d.config.dir);
         d.c.text.fonts.saveFallbackCache(d.io, d.config.dir);
     }
@@ -602,11 +652,17 @@ pub const Desktop = struct {
         d.worker = try app.worker.AsyncWorker.create(d.a, .{ .io = d.io, .data_dir = d.config.dir }, 0, wake, d.window);
         try d.ensure(.startup);
     }
-    pub fn attachEarlyWorker(d: *Desktop, worker: *app.worker.AsyncWorker, snapshot_ticket: ?u64) !void {
+    pub fn attachEarlyWorker(d: *Desktop, worker: *app.worker.AsyncWorker, snapshot_ticket: ?u64, files_ticket: ?u64) !void {
         d.worker = worker;
         if (snapshot_ticket) |ticket| {
             d.store.pending_snapshot = ticket;
             d.store.refresh_snapshot = false;
+        }
+        if (files_ticket) |ticket| {
+            if (d.work.workspace_open and d.work.surface.chrome().workspace_pane and d.pane.tab == .files) {
+                d.files_refresh_ticket = ticket;
+                d.pane.files.files_refreshing = true;
+            }
         }
         try d.ensure(.startup);
     }
@@ -681,6 +737,13 @@ pub const Desktop = struct {
                 d.store.refresh_snapshot = true;
                 d.store.refresh_settings = true;
                 if (d.catalog.runtimes.len == 0) d.catalog.catalog_refresh = true;
+                d.pane_reload_retries = 0;
+                d.pane_reload_after_ms = 0;
+                if (d.work.workspace_open and d.work.surface.chrome().workspace_pane and
+                    (d.pane_reload_pending or (d.pane.tab == .files and !d.files_loaded_live and d.files_refresh_ticket == 0)))
+                {
+                    d.pane_reload_pending = true;
+                }
             }
             d.c.requestFrame();
         }
@@ -688,6 +751,7 @@ pub const Desktop = struct {
             d.adoptOsFonts();
             if (d.modal.open) d.c.requestFrame();
         }
+        const drain_t0 = d.c.beginLap();
         d.drainNotifications();
         if (d.worker) |q| {
             const before = d.store.dirty_any;
@@ -703,13 +767,20 @@ pub const Desktop = struct {
         }
         data.syncSubagentTimeline(d) catch |err| d.notice(@errorName(err));
         d.drainNotifications();
-        if (d.config.persist and d.bootstrap.dirty and !d.bootstrap.flushed_live and d.store.connected and !d.catalog.first_snapshot and d.store.settings != null and d.catalog.runtimes.len > 0) {
-            d.bootstrap.save(d.a, d.io, d.config.dir);
-            d.bootstrap.flushed_live = true;
+        if (d.config.persist and d.bootstrap.dirty and d.store.connected and !d.catalog.first_snapshot and !d.store.timeline_pending and !d.store.bootstrap_hydrated and d.store.settings != null and d.catalog.runtimes.len > 0) {
+            const first_flush = !d.bootstrap.flushed_live;
+            const idle_flush = d.store.active_runs.len == 0 and (d.c.now - d.bootstrap.last_save_at >= 15.0);
+            if (first_flush or idle_flush) {
+                d.syncBootstrapSnapshot();
+                d.bootstrap.save(d.a, d.io, d.config.dir);
+                d.bootstrap.flushed_live = true;
+                d.bootstrap.last_save_at = d.c.now;
+            }
         }
         try data.drainTerminal(d);
         try data.drainFileWatcher(d);
         data.syncFileWatcher(d);
+        if (d.c.profiler.enabled) d.c.profiler.addPendingDrainTicks(platform.now() - drain_t0);
     }
     pub fn rpc(d: *Desktop, method: Str, value: anytype) !void {
         const ticket = d.submit(method, value) catch |err| {
@@ -982,7 +1053,12 @@ pub const Desktop = struct {
         d.history_at_top = false;
         d.pending_history_target_seq = 0;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
+        if (d.worker) |q| d.store.submitPendingSelections(q) catch |err| if (err != error.Stopped) return err;
         d.files_refresh_ticket = 0;
+        d.files_loaded_live = false;
+        d.pane_reload_pending = false;
+        d.pane_reload_retries = 0;
+        d.pane_reload_after_ms = 0;
         d.pane.files.files_refreshing = false;
         d.changed();
         try data.scopeChanged(d, same_workspace);
@@ -1428,7 +1504,14 @@ pub const Desktop = struct {
                 c.scheduler.window_focused = focused;
                 c.requestFrame();
             },
-            .key_down => |k| if (try d.shortcut(k)) return,
+            .key_down => |k| {
+                if (k.ctrl and k.shift and k.code == @backingInt(w.Key.f12)) {
+                    c.profiler.setEnabled(!c.profiler.enabled);
+                    c.requestFrame();
+                    return;
+                }
+                if (try d.shortcut(k)) return;
+            },
             .file_drop => |paths| {
                 if (d.work.bot_active or d.bots.view.open) return;
                 try actions.attachFilePaths(d, paths, d.work.timeline.queue_edit.isActive());
@@ -1564,6 +1647,87 @@ pub const Desktop = struct {
             if (ph > 0) try c.box(w.rect(strip.x + (strip.w - thick) / 2, strip.y + (strip.h - ph) / 2, thick, ph), thick / 2, col);
         }
     }
+    fn workspaceCanCache(d: *const Desktop) bool {
+        if (!d.store.connected or d.catalog.first_snapshot or d.pane_reload_pending or d.starter != null) return false;
+        if (d.pane.tab != .files or d.pane.launcher_open or d.pane.external_preview != null or d.pane.subagent_running) return false;
+        if (d.pane.page_motion.active) return false;
+        if (d.c.state.get(wb.id("ws.reveal"))) |rm| if (rm.tween) |tw| if (tw.active or tw.value < 0.999) return false;
+        if (d.c.state.get(wb.id("ws.expand"))) |em| if (em.tween) |tw| if (tw.active) return false;
+        const f = &d.pane.files;
+        const detail = f.path.len != 0 and !f.file_list_visible;
+        if (f.files_nav.isActive(d.c.now, detail)) return false;
+        if (f.refreshing or f.files_refreshing or f.tree_ctx_open or f.pending_open_path != null) return false;
+        if (f.tree_scroll_anim.motion != .idle or f.code_scroll_anim.motion != .idle) return false;
+        if (f.diff.scroll_anim.motion != .idle or f.changes_scroll_anim.motion != .idle or f.md_scroll_anim.motion != .idle) return false;
+        if (f.editor.hasSelection() or f.filter.hasSelection()) return false;
+        return true;
+    }
+
+    fn workspaceIslandSig(d: *const Desktop) u64 {
+        const f = &d.pane.files;
+        var h = std.hash.Wyhash.init(0x7059ace1);
+        const diff_ptr: usize = @intFromPtr(f.diff.raw.ptr);
+        const nodes_ptr: usize = @intFromPtr(f.nodes.ptr);
+        const changes_ptr: usize = @intFromPtr(f.changes.ptr);
+        h.update(&.{
+            @backingInt(d.pane.tab),
+            @backingInt(d.pane.language),
+            @intFromBool(f.has_workspace),
+            @intFromBool(f.file_list_visible),
+            @intFromBool(f.split),
+            @intFromBool(f.markdown_preview),
+            @intFromBool(f.binary),
+            @intFromBool(f.pending_delete_path != null),
+            @intFromBool(f.change_detail orelse false),
+            @intFromBool(d.pane.launcher_open),
+        });
+        h.update(std.mem.asBytes(&d.pane.subagent_count));
+        h.update(std.mem.asBytes(&d.pane.subagent_running));
+        h.update(std.mem.asBytes(&d.pane.panels.items.len));
+        h.update(std.mem.asBytes(&d.pane.dock_scroll));
+        h.update(std.mem.asBytes(&nodes_ptr));
+        h.update(std.mem.asBytes(&f.nodes.len));
+        if (f.nodes.len > 0) {
+            h.update(f.nodes[0].Path);
+            h.update(&.{0});
+            h.update(f.nodes[f.nodes.len - 1].Path);
+            h.update(&.{0});
+        }
+        h.update(std.mem.asBytes(&f.collapsed_version));
+        h.update(std.mem.asBytes(&f.loaded_dirs_version));
+        h.update(std.mem.asBytes(&changes_ptr));
+        h.update(std.mem.asBytes(&f.changes.len));
+        h.update(std.mem.asBytes(&f.editor_version));
+        h.update(std.mem.asBytes(&f.tree_scroll));
+        h.update(std.mem.asBytes(&f.editor.scroll_y));
+        h.update(std.mem.asBytes(&f.horizontal));
+        h.update(std.mem.asBytes(&f.changes_scroll));
+        h.update(std.mem.asBytes(&f.md_scroll));
+        h.update(std.mem.asBytes(&f.selected_change));
+        h.update(std.mem.asBytes(&diff_ptr));
+        h.update(std.mem.asBytes(&f.diff.raw.len));
+        h.update(std.mem.asBytes(&f.diff.scroll));
+        h.update(std.mem.asBytes(&f.image_hash));
+        h.update(std.mem.asBytes(&f.image_tex_handle));
+        h.update(f.path);
+        h.update(&.{0});
+        h.update(f.digest);
+        h.update(&.{0});
+        const filter_parts = f.filter.parts();
+        h.update(filter_parts[0]);
+        h.update(filter_parts[1]);
+        return h.final();
+    }
+
+    fn backdropIslandSig(d: *const Desktop) u64 {
+        var h = std.hash.Wyhash.init(0xba0cd409);
+        h.update(std.mem.asBytes(&d.wallpaper));
+        h.update(std.mem.asBytes(&d.wallpaper_size));
+        h.update(std.mem.asBytes(&d.wallpaper_luminance));
+        h.update(d.prefs.value.Wallpaper);
+        return h.final();
+    }
+
     fn paintSurface(d: *Desktop, bounds: wb.R, clip: wb.R, surface: enum { studio, terminal, workspace, git_log }) !void {
         if (bounds.isEmpty()) return;
         const c = d.c;
@@ -1578,7 +1742,17 @@ pub const Desktop = struct {
         defer c.palette.canvas = canvas;
         switch (surface) {
             .studio => try studio.paint(c, bounds, &d.studio),
-            .workspace => try workspace.paintOnGlass(c, bounds, &d.pane),
+            .workspace => {
+                const ws_t0 = c.beginLap();
+                const can_cache = d.workspaceCanCache();
+                const ws_sig = if (can_cache) d.workspaceIslandSig() else 0;
+                if (!(can_cache and try c.tryReplayIsland(wb.id("island.workspace"), bounds, ws_sig))) {
+                    const rec = if (can_cache) c.beginIslandRecord(wb.id("island.workspace"), bounds, ws_sig) else w.IslandRecorder{};
+                    try workspace.paintOnGlass(c, bounds, &d.pane);
+                    try c.finishIslandRecord(rec);
+                }
+                c.endLap(.workspace, ws_t0);
+            },
             .git_log => try workspace.git_github.paintLog(c, bounds, &d.pane.git, d.pane.sink),
             .terminal => {
                 workspace.terminal_view.captureTabs(c);
@@ -1637,10 +1811,11 @@ pub const Desktop = struct {
     pub fn reclaimBackground(d: *Desktop) void {
         if (d.c.renderer) |r| r.reclaimBackground();
         d.c.cache.scroll_blit_valid = false;
+        d.c.clearIslands();
         d.c.text.trimShapeCache();
         d.work.timeline.markdown.clearFlowCache();
         d.c.releaseFrameArenas();
-        platform.reclaimAllocatorMemory();
+        platform.reclaimBackgroundMemory();
     }
 
     pub fn frame(d: *Desktop, width: u32, height: u32, scale: f32, now: f64, present: bool) !draw.Mode {
@@ -1657,6 +1832,7 @@ pub const Desktop = struct {
         const resized = d.size.w != 0 and (width != d.size.w or height != d.size.h or scale != d.dpi_scale);
         if (width != d.size.w or height != d.size.h or scale != d.dpi_scale) {
             if (r) |renderer| try renderer.resize(width, height, scale);
+            c.clearIslands();
             d.clearWave();
             d.wave_origin = null;
             d.size = .{ .w = width, .h = height };
@@ -1721,19 +1897,30 @@ pub const Desktop = struct {
         c.scheduler.modal_occludes_workbench = d.overlay();
         try c.beginFrame(width, height, scale, now);
         c.user_data = d;
+        const proj_t0 = c.beginLap();
         data.refreshBranchesIfNeeded(d) catch |err| d.notice(@errorName(err));
         data.syncFileWatcher(d);
         data.project(d);
         data.pollComputerInstall(d) catch |err| d.noticeError(err);
+        c.endLap(.project, proj_t0);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {
             d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));
             d.refresh_change_summary = false;
         }
         const needs_backdrop = if (d.wave) |wave| wave.new == 0 or now >= wave.start + 0.38 else true;
+        const bk_t0 = c.beginLap();
         if (needs_backdrop) {
-            try ui.glass.paintThemeBackdrop(c, c.viewport, 0);
-            d.wallpaperPaint() catch |err| d.notice(@errorName(err));
+            const bk_sig = d.backdropIslandSig();
+            // Backdrop has no interactive regions; replay directly whenever wave is inactive and wallpaper is settled.
+            const can_bk_cache = d.wave == null and d.wallpaper_key != null;
+            if (!(can_bk_cache and try c.tryReplayIsland(wb.id("island.backdrop"), .{}, bk_sig))) {
+                const rec = if (can_bk_cache) c.beginIslandRecord(wb.id("island.backdrop"), .{}, bk_sig) else w.IslandRecorder{};
+                try ui.glass.paintThemeBackdrop(c, c.viewport, 0);
+                d.wallpaperPaint() catch |err| d.notice(@errorName(err));
+                try c.finishIslandRecord(rec);
+            }
         }
+        c.endLap(.backdrop, bk_t0);
         if (d.wave != null) {
             if (r.?.cb == null and d.wave.?.new == 0) try r.?.begin();
             try effect(c);
@@ -1791,10 +1978,12 @@ pub const Desktop = struct {
             if (!d.work.workspace_overlay) try d.splitter();
         }
         const workspace_navigation = old_tab != d.pane.tab;
+        const ov_t0 = c.beginLap();
         try bots.paintDialog(d);
         const modal_jobs = try settings.paintSettingsModal(c, c.viewport, &d.modal);
         const palette_jobs = try settings.paintCommandPalette(c, c.viewport, &d.modal);
         const picker_jobs = try settings.paintProjectPicker(c, c.viewport, &d.modal);
+        c.endLap(.overlays, ov_t0);
         d.disconnect_retry_clicked = false;
         var toast_buf: [4]w.Toast = undefined;
         var toast_count: usize = 0;
@@ -1839,6 +2028,7 @@ pub const Desktop = struct {
             toast_count += 1;
         }
         if (toast_count > 0) try w.toastOverlay(c, c.viewport, toast_buf[0..toast_count]);
+        try c.paintPerfHud(c.viewport);
         // A busy swapchain can defer presentation after paint has consumed a click.
         // Deliver this frame's intents once and retry only the presentation.
         if (c.scene.scroll_blit != null) d.last_scroll_blit_at = now;
@@ -1961,6 +2151,330 @@ test "first terminal transition animates without compiling another Metal pipelin
         }
     }
     try t.expectEqual(0, d.c.animationRate());
+}
+
+test "Windows runtime monitor samples real D3D11 GPU utilization, adapter name, and VRAM" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const renderer = draw.gpu.Renderer.open(null, 1280, 720, 1) catch return error.SkipZigTest;
+    defer renderer.close();
+
+    var sampler: platform.process_metrics.Sampler = .{};
+    defer sampler.deinit(t.allocator);
+
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, renderer);
+    defer d.deinit();
+    d.bind(null);
+    _ = try d.frame(1280, 720, 1, 1.0, false);
+
+    var first = try sampler.sample(t.allocator, null);
+    defer first.deinit(t.allocator);
+    if (first.device_gpu_name.len == 0) return error.SkipZigTest; // Software-only WARP runner.
+    try t.expect(first.has_proc_gpu);
+    try t.expect(first.self_gpu_mem_bytes > 0);
+    try t.expect(first.device_gpu_mem_bytes > 0);
+
+    // Render a burst of real GPU frames over >= 60 ms so D3DKMT per-process RunningTime advances.
+    const start_ns = std.Io.Clock.awake.now(t.io).nanoseconds;
+    var now: f64 = 1.016;
+    while (std.Io.Clock.awake.now(t.io).nanoseconds - start_ns < 80 * std.time.ns_per_ms) {
+        d.c.cache.full = null;
+        _ = try d.frame(1280, 720, 1, now, false);
+        now += 0.016;
+    }
+
+    var second = try sampler.sample(t.allocator, null);
+    defer second.deinit(t.allocator);
+    try t.expect(second.has_rate_delta);
+    try t.expect(second.has_proc_gpu);
+    try t.expect(second.device_gpu_percent != null);
+    try t.expect(second.device_gpu_percent.? >= 0 and second.device_gpu_percent.? <= 100.0);
+    try t.expect(second.total_gpu_percent > 0 and second.total_gpu_percent <= 100.0);
+}
+
+test "cold start with file explorer open loads, recovers from startup races, and renders files cleanly" {
+    const t = std.testing;
+    const raw_exe = std.c.getenv("KEPHAL_TEST_DAEMON_EXE") orelse return error.SkipZigTest;
+    const daemon_exe = std.mem.span(raw_exe);
+    if (daemon_exe.len == 0) return error.SkipZigTest;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "repo/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/README.md", .data = "# Hello\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/Makefile", .data = "all:\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/src/main.zig", .data = "pub fn main() void {}\n" });
+    try tmp.dir.createDirPath(t.io, "data");
+
+    const repo_dir = try tmp.dir.realPathFileAlloc(t.io, "repo", t.allocator);
+    defer t.allocator.free(repo_dir);
+    const data_dir = try tmp.dir.realPathFileAlloc(t.io, "data", t.allocator);
+    defer t.allocator.free(data_dir);
+
+    // Seed project + thread in daemon DB and capture snapshot JSON for ui-bootstrap-cache.bin.
+    try app.daemon.ensureDaemon(t.allocator, daemon_exe, data_dir);
+    const client: app.ipc_client.Client = .{ .io = t.io, .data_dir = data_dir };
+    const proj = try client.typed(app.protocol.Project, t.allocator, "project.import", "", .{ .Path = repo_dir }, 5000);
+    defer proj.deinit();
+    const thr = try client.typed(app.protocol.Thread, t.allocator, "thread.create", "", .{ .ProjectID = proj.value.ID, .Title = "cold" }, 5000);
+    defer thr.deinit();
+    const snap_p = try std.json.Stringify.valueAlloc(t.allocator, app.protocol.ThreadParams{ .ThreadID = thr.value.ID }, .{ .emit_null_optional_fields = false });
+    defer t.allocator.free(snap_p);
+    const snap_res = try client.call(t.allocator, "snapshot", "", snap_p, 5000);
+    defer snap_res.deinit();
+    const snap_bytes = try t.allocator.dupe(u8, snap_res.response.value.result.bytes);
+    defer t.allocator.free(snap_bytes);
+
+    var bc = bootstrap_cache.Cache{};
+    defer bc.deinit(t.allocator);
+    bc.updateSnapshot(t.allocator, thr.value.ID, snap_bytes);
+    bc.save(t.allocator, t.io, data_dir);
+
+    const layout_json = try std.fmt.allocPrint(
+        t.allocator,
+        "{{\"LayoutVersion\":4,\"Project\":\"{s}\",\"Thread\":\"{s}\",\"ShowWorkspace\":true,\"WorkspacePage\":0,\"Surface\":\"desktop\"}}",
+        .{ proj.value.ID, thr.value.ID },
+    );
+    defer t.allocator.free(layout_json);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "data/layout.json", .data = layout_json });
+
+    const files_body = try std.json.Stringify.valueAlloc(t.allocator, app.protocol.FileParams{
+        .ProjectID = proj.value.ID,
+        .ThreadID = thr.value.ID,
+    }, .{ .emit_null_optional_fields = false });
+    defer t.allocator.free(files_body);
+
+    const renderer = draw.gpu.Renderer.open(null, 1440, 900, 1) catch null;
+    defer if (renderer) |r| r.close();
+
+    const assertWorkspacePixels = struct {
+        fn check(r: *draw.gpu.Renderer, d: *Desktop, now_ptr: *f64) !void {
+            _ = try d.frame(1440, 900, 1, now_ptr.*, false);
+            now_ptr.* += 0.016;
+            _ = try d.frame(1440, 900, 1, now_ptr.*, false);
+            now_ptr.* += 0.016;
+            const stride: usize = 1440 * 4;
+            const cached_px = try t.allocator.alloc(u8, stride * 900);
+            defer t.allocator.free(cached_px);
+            try r.readback(cached_px, stride);
+
+            d.c.clearIslands();
+            d.c.cache.full = null;
+            _ = try d.frame(1440, 900, 1, now_ptr.*, false);
+            const fresh_px = try t.allocator.alloc(u8, stride * 900);
+            defer t.allocator.free(fresh_px);
+            try r.readback(fresh_px, stride);
+
+            const ws = d.work.workspace_rect;
+            const x0: usize = @intFromFloat(@max(0, ws.x));
+            const y0: usize = @intFromFloat(@max(0, ws.y));
+            const x1: usize = @min(@as(usize, 1440), @as(usize, @intFromFloat(@ceil(ws.right()))));
+            const y1: usize = @min(@as(usize, 900), @as(usize, @intFromFloat(@ceil(ws.bottom()))));
+            var mismatches: usize = 0;
+            for (y0..y1) |py| {
+                for (x0..x1) |px| {
+                    const off = py * stride + px * 4;
+                    var diff: u8 = 0;
+                    for (0..4) |ch| {
+                        const a_c = cached_px[off + ch];
+                        const b_c = fresh_px[off + ch];
+                        const dc = if (a_c > b_c) a_c - b_c else b_c - a_c;
+                        if (dc > diff) diff = dc;
+                    }
+                    if (diff > 2) mismatches += 1;
+                }
+            }
+            try t.expectEqual(@as(usize, 0), mismatches);
+        }
+    }.check;
+
+    // Case 1: daemon already running + early "files" prefetch loads before Frame 1.
+    {
+        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, 0, null, null);
+        const snap_ticket = try early_w.submit("snapshot", "", snap_p, 10000);
+        const files_ticket = try early_w.submit("files", "", files_body, 10000);
+        _ = try early_w.submit("ping", "", "null", 3000);
+        _ = try early_w.submit("settings.get", "", "null", 5000);
+        t.io.sleep(.fromMilliseconds(120), .awake) catch {};
+
+        var d = try Desktop.init(t.allocator, t.io, .{ .dir = data_dir, .daemon_exe = daemon_exe, .persist = true }, renderer);
+        defer d.deinit();
+        d.bind(null);
+        try d.attachEarlyWorker(early_w, snap_ticket, files_ticket);
+        try d.drain();
+
+        var now: f64 = 1.0;
+        for (0..80) |_| {
+            try d.drain();
+            _ = try d.frame(1440, 900, 1, now, false);
+            now += 0.016;
+            if (d.pane.files.nodes.len >= 3 and d.pane.files.tree_visible.items.len >= 3 and d.files_loaded_live) break;
+            t.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+        try t.expect(d.files_loaded_live);
+        try t.expect(d.pane.files.nodes.len >= 3);
+        try t.expect(d.pane.files.tree_visible.items.len >= 3);
+        if (renderer) |r| try assertWorkspacePixels(r, &d, &now);
+
+        // Simulate a transient "files" failure after first_snapshot has already been consumed
+        // (e.g. daemon restart mid-startup): must arm pane_reload_pending and reload on reconnect.
+        d.pane.files.resetTree();
+        d.files_loaded_live = false;
+        d.files_refresh_ticket = 9999;
+        d.pane.files.files_refreshing = true;
+        d.store.connected = false;
+        var failed = app.worker.Completion{
+            .allocator = t.allocator,
+            .ticket = 9999,
+            .method = "files",
+            .outcome = .{ .rpc = error.DaemonUnavailable },
+        };
+        data.completion(&d, &failed);
+        try t.expect(d.pane_reload_pending);
+        try t.expect(!d.pane.files.files_refreshing);
+
+        // Reconnect signal must automatically re-fetch the open file explorer.
+        var online_ev = app.worker.Completion{
+            .allocator = t.allocator,
+            .outcome = .{ .connection = null },
+        };
+        try d.store.consumeCompletion(&online_ev);
+        d.store.connected = false; // Trigger !prev_connected in drainStore via a live worker reconnect.
+        const q = d.worker.?;
+        const re_ev = try std.heap.c_allocator.create(app.worker.Completion);
+        re_ev.* = .{ .allocator = std.heap.c_allocator, .outcome = .{ .connection = null } };
+        q.putBackFront(re_ev);
+        for (0..80) |_| {
+            try d.drain();
+            _ = try d.frame(1440, 900, 1, now, false);
+            now += 0.016;
+            if (d.pane.files.nodes.len >= 3 and d.files_loaded_live) break;
+            t.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+        try t.expect(d.files_loaded_live);
+        try t.expect(d.pane.files.nodes.len >= 3);
+    }
+
+    // Case 2: stale/deleted Project ID in layout.json falls back cleanly to live project and loads files.
+    {
+        const stale_layout = "{\"LayoutVersion\":4,\"Project\":\"DELETED_PROJECT_ID\",\"Thread\":\"DELETED_THREAD_ID\",\"ShowWorkspace\":true,\"WorkspacePage\":0,\"Surface\":\"desktop\"}";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "data/layout.json", .data = stale_layout });
+
+        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, 0, null, null);
+        const snap_ticket = try early_w.submit("snapshot", "", "{\"ThreadID\":\"DELETED_THREAD_ID\"}", 10000);
+        const files_ticket = try early_w.submit("files", "", "{\"ProjectID\":\"DELETED_PROJECT_ID\",\"ThreadID\":\"DELETED_THREAD_ID\"}", 10000);
+        t.io.sleep(.fromMilliseconds(80), .awake) catch {};
+
+        var d = try Desktop.init(t.allocator, t.io, .{ .dir = data_dir, .daemon_exe = daemon_exe, .persist = true }, renderer);
+        defer d.deinit();
+        d.bind(null);
+        try d.attachEarlyWorker(early_w, snap_ticket, files_ticket);
+        try d.drain();
+
+        var now: f64 = 1.0;
+        for (0..100) |_| {
+            try d.drain();
+            _ = try d.frame(1440, 900, 1, now, false);
+            now += 0.016;
+            if (d.pane.files.nodes.len >= 3 and d.files_loaded_live and std.mem.eql(u8, d.store.active_project, proj.value.ID)) break;
+            t.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+        try t.expectEqualStrings(proj.value.ID, d.store.active_project);
+        try t.expect(d.files_loaded_live);
+        try t.expect(d.pane.files.nodes.len >= 3);
+    }
+
+    // Restore valid layout.json for Case 3: true cold start (daemon stopped BEFORE GUI launches).
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "data/layout.json", .data = layout_json });
+    _ = app.daemon.shutdownIfIdle(t.allocator, t.io, data_dir);
+    for (0..60) |_| {
+        const pong = client.typed(app.protocol.ConnectInfo, t.allocator, "ping", "", null, 150) catch break;
+        pong.deinit();
+        t.io.sleep(.fromMilliseconds(50), .awake) catch {};
+    }
+    defer _ = app.daemon.shutdownIfIdle(t.allocator, t.io, data_dir);
+    {
+        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, 0, null, null);
+        const snap_ticket = try early_w.submit("snapshot", "", snap_p, 10000);
+        const files_ticket = try early_w.submit("files", "", files_body, 10000);
+        _ = try early_w.submit("ping", "", "null", 3000);
+        _ = try early_w.submit("settings.get", "", "null", 5000);
+        t.io.sleep(.fromMilliseconds(40), .awake) catch {};
+
+        var d = try Desktop.init(t.allocator, t.io, .{ .dir = data_dir, .daemon_exe = daemon_exe, .persist = true }, renderer);
+        defer d.deinit();
+        d.bind(null);
+        try d.attachEarlyWorker(early_w, snap_ticket, files_ticket);
+        try d.drain();
+
+        var now: f64 = 1.0;
+        for (0..250) |_| {
+            try d.drain();
+            _ = try d.frame(1440, 900, 1, now, false);
+            now += 0.016;
+            if (d.pane.files.nodes.len >= 3 and d.pane.files.tree_visible.items.len >= 3 and d.files_loaded_live) break;
+            t.io.sleep(.fromMilliseconds(25), .awake) catch {};
+        }
+        try t.expect(d.files_loaded_live);
+        try t.expect(d.pane.files.nodes.len >= 3);
+        try t.expect(d.pane.files.tree_visible.items.len >= 3);
+        if (renderer) |r| try assertWorkspacePixels(r, &d, &now);
+    }
+}
+
+test "serializeBootstrapSnapshotAlloc trims oversized timelines to compact recent tail under max_snapshot_bytes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const big = try a.alloc(u8, 256 * 1024);
+    defer a.free(big);
+    @memset(big, 'x');
+
+    var entries: [60]app.protocol.Entry = undefined;
+    var ids: [60][12]u8 = undefined;
+    for (&entries, 0..) |*e, i| {
+        const id_slice = std.fmt.bufPrint(&ids[i], "e-{d}", .{i + 1}) catch unreachable;
+        e.* = .{
+            .ID = id_slice,
+            .Seq = @intCast(i + 1),
+            .Kind = if (i + 1 == 60) "assistant" else "tool",
+            .Status = "completed",
+            .Text = if (i + 1 >= 55) "compact latest message" else big,
+        };
+    }
+
+    const snap: app.protocol.Snapshot = .{
+        .CutoffSeq = 999,
+        .Timeline = &entries,
+        .TimelineDelta = true,
+        .HasOlder = false,
+    };
+    const encoded = (try Desktop.serializeBootstrapSnapshotAlloc(a, snap)) orelse return error.ExpectedCompactBootstrap;
+    defer a.free(encoded);
+    try t.expect(encoded.len <= bootstrap_cache.max_snapshot_bytes);
+
+    const parsed = try app.protocol.parse(app.protocol.Snapshot, a, encoded);
+    defer parsed.deinit();
+    try t.expect(!parsed.value.TimelineDelta);
+    try t.expect(parsed.value.HasOlder);
+    const tl = parsed.value.Timeline orelse return error.ExpectedTimeline;
+    try t.expect(tl.len >= 1 and tl.len <= 48);
+    try t.expectEqualStrings("e-60", tl[tl.len - 1].ID);
+    try t.expectEqualStrings("compact latest message", tl[tl.len - 1].Text);
+
+    // Clearing the only stored section in a snapshot-only cache removes the stale disk file on save.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var bc: bootstrap_cache.Cache = .{};
+    defer bc.deinit(a);
+    bc.updateSnapshot(a, "t1", encoded);
+    bc.save(a, t.io, dir);
+    const loaded1 = bootstrap_cache.load(a, t.io, dir) orelse return error.ExpectedSavedCache;
+    loaded1.deinit(a);
+    bc.clearSnapshot(a);
+    bc.save(a, t.io, dir);
+    try t.expect(bootstrap_cache.load(a, t.io, dir) == null);
 }
 
 /// The project of a DAG run started from the GUI. The sidebar scope wins over the

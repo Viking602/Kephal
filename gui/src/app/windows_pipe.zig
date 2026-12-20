@@ -2,7 +2,7 @@ const std = @import("std");
 const framing = @import("framing.zig");
 pub const pipePathForSid = @import("shared").transport_win.pipePathForSid;
 const Allocator = std.mem.Allocator;
-const Handle = *anyopaque;
+pub const Handle = *anyopaque;
 const invalid: Handle = @ptrFromInt(std.math.maxInt(usize));
 
 extern "kernel32" fn GetNamedPipeServerProcessId(Handle, *u32) callconv(.winapi) i32;
@@ -17,6 +17,7 @@ extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn WaitNamedPipeW([*:0]const u16, u32) callconv(.winapi) i32;
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?Handle) callconv(.winapi) Handle;
 extern "kernel32" fn CreateEventW(?*anyopaque, i32, i32, ?[*:0]const u16) callconv(.winapi) ?Handle;
+extern "kernel32" fn ResetEvent(Handle) callconv(.winapi) i32;
 extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
 extern "kernel32" fn WaitForMultipleObjects(u32, [*]const Handle, i32, u32) callconv(.winapi) u32;
 extern "kernel32" fn SetEvent(Handle) callconv(.winapi) i32;
@@ -32,21 +33,89 @@ const Overlapped = extern struct {
     event: Handle,
 };
 
-fn currentSid(a: Allocator) ![]u8 {
+var sid_state: std.atomic.Value(u8) = .init(0); // 0 = uninit, 1 = initing, 2 = ready
+var sid_buf: [256]u8 = undefined;
+var sid_len: usize = 0;
+
+fn queryCurrentSid(out: []u8) !usize {
     var token: Handle = undefined;
     if (OpenProcessToken(GetCurrentProcess(), 8, &token) == 0) return error.TokenAccess;
     defer _ = CloseHandle(token);
     var size: u32 = 0;
     _ = GetTokenInformation(token, 1, null, 0, &size);
     if (size < @sizeOf(Handle)) return error.TokenInformation;
-    const buf = try a.alignedAlloc(u8, .of(Handle), size);
-    defer a.free(buf);
-    if (GetTokenInformation(token, 1, buf.ptr, size, &size) == 0) return error.TokenInformation;
-    const sid: *const Handle = @ptrCast(buf.ptr);
+    var stack_buf: [256]u8 align(@alignOf(Handle)) = undefined;
+    const heap_buf: ?[]align(@alignOf(Handle)) u8 = if (size > stack_buf.len)
+        try std.heap.page_allocator.alignedAlloc(u8, .of(Handle), size)
+    else
+        null;
+    defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+    const buf_ptr: [*]u8 = if (heap_buf) |hb| hb.ptr else &stack_buf;
+    if (GetTokenInformation(token, 1, buf_ptr, size, &size) == 0) return error.TokenInformation;
+    const sid: *const Handle = @ptrCast(@alignCast(buf_ptr));
     var sid_string: [*:0]u16 = undefined;
     if (ConvertSidToStringSidW(sid.*, &sid_string) == 0) return error.InvalidSid;
     defer _ = LocalFree(@ptrCast(sid_string));
-    return std.unicode.utf16LeToUtf8Alloc(a, std.mem.span(sid_string));
+    return std.unicode.utf16LeToUtf8(out, std.mem.span(sid_string)) catch error.InvalidSid;
+}
+
+/// Process SID never changes during process lifetime; resolve once and reuse.
+pub fn currentSidSlice() ![]const u8 {
+    while (true) {
+        const st = sid_state.load(.acquire);
+        if (st == 2) return sid_buf[0..sid_len];
+        if (st == 0 and sid_state.cmpxchgWeak(0, 1, .acq_rel, .acquire) == null) {
+            const n = queryCurrentSid(&sid_buf) catch |err| {
+                sid_state.store(0, .release);
+                return err;
+            };
+            sid_len = n;
+            sid_state.store(2, .release);
+            return sid_buf[0..sid_len];
+        }
+        std.atomic.spinLoopHint();
+    }
+}
+
+pub fn tickMs() u64 {
+    return GetTickCount64();
+}
+
+pub fn createEvent() !Handle {
+    return CreateEventW(null, 1, 0, null) orelse error.EventCreationFailed;
+}
+
+pub fn closeHandle(h: Handle) void {
+    _ = CloseHandle(h);
+}
+
+pub fn serverPid(handle: Handle) ?u32 {
+    var id: u32 = 0;
+    return if (GetNamedPipeServerProcessId(handle, &id) != 0 and id > 0) id else null;
+}
+
+pub fn pipePathWide(a: Allocator, dir: []const u8) ![:0]u16 {
+    const sid = try currentSidSlice();
+    const path = try pipePathForSid(a, sid, dir);
+    defer a.free(path);
+    return std.unicode.utf8ToUtf16LeAllocZ(a, path);
+}
+
+pub fn openPipe(wide: [*:0]const u16, deadline: u64, stop: ?*const Stop) !Handle {
+    while (true) {
+        if (stop) |flag| if (flag.isSet()) return error.Canceled;
+        const ms = try remaining(deadline);
+        const file = CreateFileW(wide, 0xc0000000, 0, null, 3, 0x40000000, null);
+        if (file != invalid) return file;
+        switch (GetLastError()) {
+            2 => return error.DaemonUnavailable,
+            231 => if (WaitNamedPipeW(wide, if (stop == null) ms else @min(ms, 50)) == 0) {
+                if (GetLastError() != 121) return error.DaemonUnavailable;
+            },
+            5 => return error.AccessDenied,
+            else => return error.PipeOpenFailed,
+        }
+    }
 }
 
 fn remaining(deadline: u64) !u32 {
@@ -115,13 +184,14 @@ test "a worker stop interrupts a pending pipe wait and later waits without a rep
     try std.testing.expectError(error.Canceled, waitFor(reply, GetTickCount64() + 1000, &stop));
 }
 
-fn transfer(comptime writing: bool, handle: Handle, event: Handle, data: if (writing) []const u8 else []u8, deadline: u64, stop: ?*const Stop) !void {
+pub fn transferData(comptime writing: bool, handle: Handle, event: Handle, data: if (writing) []const u8 else []u8, deadline: u64, stop: ?*const Stop) !void {
     var offset: usize = 0;
     while (offset < data.len) {
         _ = try remaining(deadline);
         if (stop) |flag| if (flag.isSet()) return error.Canceled;
+        _ = ResetEvent(event);
         var op: Overlapped = .{ .event = event };
-        const n: u32 = @intCast(data.len - offset);
+        const n: u32 = @intCast(@min(data.len - offset, 1 << 20));
         var done: u32 = 0;
         const ok = if (writing) WriteFile(handle, data[offset..].ptr, n, &done, &op) else ReadFile(handle, data[offset..].ptr, n, &done, &op);
         if (ok == 0) {
@@ -145,41 +215,21 @@ pub fn exchange(a: Allocator, dir: []const u8, bytes: []const u8, timeout: u32, 
 
 pub fn exchangeFrames(a: Allocator, dir: []const u8, bytes: []const u8, timeout: u32, stop: ?*const Stop, peer_pid: ?*?u32, context: anytype, comptime receive: anytype) ![]u8 {
     const deadline = GetTickCount64() + timeout;
-    const sid = try currentSid(a);
-    defer a.free(sid);
-    const path = try pipePathForSid(a, sid, dir);
-    defer a.free(path);
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, path);
+    const wide = try pipePathWide(a, dir);
     defer a.free(wide);
-    const handle = while (true) {
-        if (stop) |flag| if (flag.isSet()) return error.Canceled;
-        const ms = try remaining(deadline);
-        const file = CreateFileW(wide.ptr, 0xc0000000, 0, null, 3, 0x40000000, null);
-        if (file != invalid) break file;
-        switch (GetLastError()) {
-            2 => return error.DaemonUnavailable,
-            231 => if (WaitNamedPipeW(wide.ptr, if (stop == null) ms else @min(ms, 50)) == 0) {
-                if (GetLastError() != 121) return error.DaemonUnavailable;
-            },
-            5 => return error.AccessDenied,
-            else => return error.PipeOpenFailed,
-        }
-    };
+    const handle = try openPipe(wide.ptr, deadline, stop);
     defer _ = CloseHandle(handle);
-    if (peer_pid) |pid| {
-        var id: u32 = 0;
-        if (GetNamedPipeServerProcessId(handle, &id) != 0) pid.* = id;
-    }
-    const event = CreateEventW(null, 1, 0, null) orelse return error.EventCreationFailed;
+    if (peer_pid) |pid| pid.* = serverPid(handle);
+    const event = try createEvent();
     defer _ = CloseHandle(event);
-    try transfer(true, handle, event, bytes, deadline, stop);
+    try transferData(true, handle, event, bytes, deadline, stop);
     while (true) {
         const until = if (@TypeOf(receive) == @TypeOf(null)) deadline else std.math.maxInt(u64);
         var header: [4]u8 = undefined;
-        try transfer(false, handle, event, &header, until, stop);
+        try transferData(false, handle, event, &header, until, stop);
         const reply = try a.alloc(u8, try framing.payloadSize(&header));
         errdefer a.free(reply);
-        try transfer(false, handle, event, reply, until, stop);
+        try transferData(false, handle, event, reply, until, stop);
         if (@TypeOf(receive) == @TypeOf(null)) return reply;
         try receive(context, reply);
         a.free(reply);

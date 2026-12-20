@@ -493,28 +493,34 @@ fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.
         if (cell.intersect(p.view).isEmpty()) continue;
 
         const is_busy = active_running and active_prov.len > 0 and std.ascii.eqlIgnoreCase(active_prov, op.id);
-        const is_env = op.connected and std.ascii.eqlIgnoreCase(op.auth_type, "env");
+        const is_expired = op.isExpired();
+        const is_connected = op.isUsable();
+        const is_env = is_connected and std.ascii.eqlIgnoreCase(op.auth_type, "env");
         const border_col = if (is_busy)
             ui.theme.withAlpha(pal.accent, 0.45)
-        else if (op.connected)
+        else if (is_expired)
+            ui.theme.withAlpha(pal.danger, 0.48)
+        else if (is_connected)
             ui.theme.withAlpha(pal.success, 0.30)
         else
             ui.glass.glassCardBorder(pal);
-        try c.border(cell, 10, l.glassTint(pal, 0.42, 0.34), border_col, 1 / c.scale);
+        try c.border(cell, 10, if (is_expired) ui.theme.withAlpha(pal.danger, if (pal.dark) 0.08 else 0.05) else l.glassTint(pal, 0.42, 0.34), border_col, 1 / c.scale);
 
         const ci = cell.inset(.symmetric(11, 8));
-        const dot_col = if (is_busy) pal.accent else if (op.connected) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.38);
+        const dot_col = if (is_busy) pal.accent else if (is_expired) pal.danger else if (is_connected) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.38);
         try c.box(rect(ci.x, ci.y + 5, 7, 7), 3.5, dot_col);
 
         const action_lbl = if (is_busy)
             (if (active_is_logout) s.local("Signing out…", "退出中…") else s.local("Signing in…", "登录中…"))
         else if (is_env)
             "ENV"
-        else if (op.connected)
+        else if (is_expired)
+            s.local("Re-login", "重新登录")
+        else if (is_connected)
             s.local("Sign out", "退出")
         else
             s.local("Sign in", "登录");
-        const btn_w: f32 = if (is_env) 44 else @min(92, @max(58, try l.buttonWidth(c, action_lbl, null)));
+        const btn_w: f32 = if (is_env) 44 else @min(96, @max(58, try l.buttonWidth(c, action_lbl, null)));
         const btn_r = rect(ci.right() - btn_w, ci.y + (ci.h - 26) / 2, btn_w, 26);
 
         const tx = ci.x + 14;
@@ -524,9 +530,9 @@ fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.
             s.local("Install OpenCode 2 to sign in", "安装 OpenCode 2 后可登录")
         else if (is_busy)
             (if (active_is_logout) s.local("Signing out…", "正在退出…") else s.local("Complete sign-in below…", "请在下方完成授权…"))
-        else if (m.equal(op.auth_type, "needs_auth"))
-            s.local("Sign in again", "需要重新登录")
-        else if (op.connected)
+        else if (is_expired)
+            m.fallback(op.status_message, s.local("Expired — sign in again", "登录已失效，请重新登录"))
+        else if (is_connected)
             (if (op.email.len > 0)
                 op.email
             else if (is_env)
@@ -539,7 +545,7 @@ fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.
         try c.labelWeight(rect(tx, ci.y, tw, 17), title, 12.5, w.numericWeight(580), pal.text, false);
         try c.labelStyled(rect(tx, ci.y + 18, tw, 15), sub, .{
             .px = 11,
-            .color = if (is_busy) pal.accent else if (op.connected) pal.success else pal.text_subtle,
+            .color = if (is_busy) pal.accent else if (is_expired) pal.danger else if (is_connected) pal.success else pal.text_subtle,
             .ellipsis = true,
         });
 
@@ -549,9 +555,13 @@ fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.
             try c.labelStyled(pill, "ENV", .{ .px = 10.5, .mono = true, .weight = .medium, .align_x = .center, .color = pal.text_muted });
         } else if (is_busy) {
             try w.badge(c, rect(btn_r.x, btn_r.y + 3, btn_r.w, 20), action_lbl, .accent);
-        } else if (op.connected) {
+        } else if (is_connected) {
             if (try l.glassButton(c, m.keyed(if (is_pi) id("pi.oauth.logout") else id("opencode.oauth.logout"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
                 try f.emit(.{ .runtime_oauth_logout = .{ .runtime = key, .provider = op.id, .credential_id = op.credential_id } });
+            }
+        } else if (is_expired) {
+            if (try l.accentButton(c, m.keyed(if (is_pi) id("pi.oauth.relogin") else id("opencode.oauth.relogin"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
+                try f.emit(.{ .runtime_oauth_login = .{ .runtime = key, .provider = op.id } });
             }
         } else {
             if (try l.glassButton(c, m.keyed(if (is_pi) id("pi.oauth.login") else id("opencode.oauth.login"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
@@ -902,8 +912,11 @@ fn agents(p: *Pane) !void {
         try c.agentTile(key, rect(tile.x + 9, tile.y + 15, 26, 26), selected);
 
         const detail = tile.inset(.{ .left = 42, .right = 8 });
-        // Top-right status indicator: circled up-arrow badge when update available, else status dot
-        const show_upd = rt.Available and rt.UpdateAvailable and !job_running;
+        const card_acct = rt.Account orelse m.protocol.AccountInfo{};
+        const card_is_multi = m.equal(key, "pi") or m.equal(key, "opencode");
+        const card_expired = rt.Available and (card_acct.isExpired() or (card_is_multi and card_acct.hasExpiredOAuthProvider()));
+        // Top-right status indicator: expired dot, circled up-arrow badge when update available, else status dot
+        const show_upd = rt.Available and rt.UpdateAvailable and !job_running and !card_expired;
         const ind_w: f32 = if (show_upd) 19 else 10;
         try c.labelWeight(rect(detail.x, tile.y + 10, @max(20, detail.w - ind_w), 18), name, 13, if (selected) .semibold else .medium, if (selected) pal.text else pal.text_muted, false);
         if (show_upd) {
@@ -911,20 +924,21 @@ fn agents(p: *Pane) !void {
             try c.border(up_r, 7.5, pal.accent_surface, ui.theme.withAlpha(pal.accent, 0.30), 1 / c.scale);
             try c.icon(.arrow_up, l.centered(up_r, 9, 9), pal.accent);
         } else {
-            const dot_col = if (job_running) pal.accent else if (rt.Available) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.42);
+            const dot_col = if (job_running) pal.accent else if (card_expired) pal.danger else if (rt.Available) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.42);
             try c.box(rect(tile.right() - 13, tile.y + 16.5, 6, 6), 3, dot_col);
         }
 
-        // Second line: `{version} · {plan or permission label}` or `未安装`
+        // Second line: `{version} · {plan or permission label}`, expired notice, or `未安装`
         const sub_text = if (job_running)
             (if (m.equal(job.?.action, "update")) s.local("Updating…", "更新中…") else s.local("Installing…", "安装中…"))
         else if (!rt.Available)
             unavailableLabel(s, key, rt)
+        else if (card_expired)
+            (if (card_acct.isVerificationRequired()) s.local("Verify account", "需验证账号") else s.local("Sign in again", "登录已失效"))
         else blk: {
             const card_cfg = if (s.data.settings.runtimes) |map| map.map.get(key) orelse m.protocol.RuntimeConfig{} else m.protocol.RuntimeConfig{};
-            const acct = rt.Account orelse m.protocol.AccountInfo{};
-            const meta = if ((m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy")) and acct.plan.len > 0)
-                acct.plan
+            const meta = if ((m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy")) and card_acct.isUsable() and card_acct.plan.len > 0)
+                card_acct.plan
             else
                 permModeShortLabel(s, normalizePermModeIndex(card_cfg.mode));
             const ver = shortVersion(rt.Version);
@@ -932,7 +946,7 @@ fn agents(p: *Pane) !void {
         };
         try c.labelStyled(rect(detail.x, tile.y + 30, detail.w, 16), sub_text, .{
             .px = 11.5,
-            .color = if (job_running) pal.accent else pal.text_subtle,
+            .color = if (job_running) pal.accent else if (card_expired) pal.danger else pal.text_subtle,
             .ellipsis = true,
         });
     }
@@ -951,8 +965,10 @@ fn agents(p: *Pane) !void {
     const inst_job = findInstallJob(&s.data, key);
     const inst_running = if (inst_job) |j| m.equal(j.state, "running") else false;
     const account = rt.Account orelse m.protocol.AccountInfo{};
-    const logged = account.logged_in;
+    const expired = account.isExpired();
+    const logged = account.isUsable();
     const multi_oauth = m.equal(key, "pi") or m.equal(key, "opencode");
+    const multi_has_expired = multi_oauth and account.hasExpiredOAuthProvider();
     const supports_oauth_card = rt.Available and !multi_oauth and (rt.Account != null or rt.Quota != null or m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy") or m.equal(key, "dim"));
     const is_default_rt = m.equal(s.data.selected_model.provider, key);
 
@@ -985,6 +1001,15 @@ fn agents(p: *Pane) !void {
                 try l.copyText(f, rt.Path);
             }
             right_edge = copy_r.x - 8;
+        }
+        if (multi_oauth and rt.Available) {
+            const chk_r = rect(right_edge - 28, btn_y, 28, 28);
+            if ((try w.iconButton(c, m.keyed(id("runtime.acct.check"), key), chk_r, .refresh_cw, .{
+                .tooltip = s.local("Check account status", "检查账号状态"),
+            })).clicked) {
+                try f.emit(.{ .runtime_check_status = key });
+            }
+            right_edge = chk_r.x - 8;
         }
 
         if (inst_running) {
@@ -1043,13 +1068,20 @@ fn agents(p: *Pane) !void {
             cx += v_w + 7;
         }
 
-        const state_str = if (rt.Available) s.local("Ready", "已就绪") else unavailableLabel(s, key, rt);
+        const state_str = if (!rt.Available)
+            unavailableLabel(s, key, rt)
+        else if (expired)
+            (if (account.isVerificationRequired()) s.local("Verify required", "需要验证") else s.local("Auth expired", "登录已失效"))
+        else if (multi_has_expired)
+            s.local("Auth expired", "账号已失效")
+        else
+            s.local("Ready", "已就绪");
         const st_m = try c.text.measure(state_str, .{ .px = 11 * c.scale, .weight = .medium }, 0);
         const st_w = @min(@max(0, max_x - cx), @ceil(st_m.width / c.scale) + 14);
         if (st_w >= 26) {
             const st_r = rect(cx, inner.y + 2, st_w, 18);
-            const st_bg = if (rt.Available) pal.success_surface else pal.surface;
-            const st_fg = if (rt.Available) pal.success else pal.text_subtle;
+            const st_bg = if (!rt.Available) pal.surface else if (expired or multi_has_expired) pal.danger_surface else pal.success_surface;
+            const st_fg = if (!rt.Available) pal.text_subtle else if (expired or multi_has_expired) pal.danger else pal.success;
             try c.box(st_r, 9, st_bg);
             try c.labelWeight(st_r, state_str, 11, .medium, st_fg, true);
             cx += st_w + 8;
@@ -1080,18 +1112,38 @@ fn agents(p: *Pane) !void {
         {
             const arow_outer = p.spacedRow(60, 0);
             const arow = arow_outer.inset(.symmetric(2, 14));
-            const ink = if (logged) pal.success else pal.warning;
+            const ink = if (expired) pal.danger else if (logged) pal.success else pal.warning;
+            const tile_bg = if (expired) pal.danger_surface else if (logged) pal.success_surface else pal.warning_surface;
             const tile = rect(arow.x, arow.y, 32, 32);
-            try c.border(tile, 8, if (logged) pal.success_surface else pal.warning_surface, ui.theme.withAlpha(ink, 0.24), 1 / c.scale);
-            try c.icon(if (logged) .user_check else .user_x, l.centered(tile, 15, 15), ink);
-            const act_lbl = if (logged) s.local("Sign out", "退出登录") else s.local("Sign in", "登录账号");
+            try c.border(tile, 8, tile_bg, ui.theme.withAlpha(ink, 0.28), 1 / c.scale);
+            try c.icon(if (expired) .alert_triangle else if (logged) .user_check else .user_x, l.centered(tile, 15, 15), ink);
+
+            const check_btn_w: f32 = 28;
+            const act_lbl = if (expired)
+                s.local("Sign in again", "重新登录")
+            else if (logged)
+                s.local("Sign out", "退出登录")
+            else
+                s.local("Sign in", "登录账号");
             const act_w = try l.buttonWidth(c, act_lbl, null);
-            const sw_lbl = s.local("Switch", "切换账号");
-            const sw_w = if (logged) try l.buttonWidth(c, sw_lbl, null) else @as(f32, 0);
-            const right_w = act_w + (if (sw_w > 0) sw_w + 8 else 0);
-            const title = if (logged) m.fallback(account.email, m.fallback(account.workspace, display_name)) else s.local("Signed out", "未登录");
+            const sec_lbl = if (expired) s.local("Sign out", "退出登录") else s.local("Switch", "切换账号");
+            const show_sec = logged or expired;
+            const sec_w = if (show_sec) try l.buttonWidth(c, sec_lbl, null) else @as(f32, 0);
+            const right_w = check_btn_w + 6 + act_w + (if (sec_w > 0) sec_w + 8 else 0);
+
+            const title = if (logged or (expired and (account.email.len > 0 or account.workspace.len > 0)))
+                m.fallback(account.email, m.fallback(account.workspace, display_name))
+            else if (expired)
+                s.local("Session expired", "登录已失效")
+            else
+                s.local("Signed out", "未登录");
             const method_lbl = friendlyAuthMethod(s, account.auth_method);
-            const detail = if (!logged)
+            const detail = if (expired)
+                m.fallback(account.status_message, if (account.isVerificationRequired())
+                    s.local("Account verification required. Sign in again to restore access and models.", "账号需要完成验证，请重新登录以恢复模型与服务。")
+                else
+                    s.local("Session expired or revoked. Sign in again to restore access and models.", "登录凭据已失效，请重新登录以恢复模型与服务。"))
+            else if (!logged)
                 s.local("Sign in with local CLI credentials.", "请使用本地 CLI 凭据登录。")
             else if (account.endpoint.len > 0 and method_lbl.len > 0)
                 try f.fmt("{s} · {s}", .{ method_lbl, account.endpoint })
@@ -1101,37 +1153,63 @@ fn agents(p: *Pane) !void {
                 m.fallback(account.endpoint, m.fallback(method_lbl, s.local("Signed in via local CLI credentials.", "已通过本地 CLI 凭据登录。")));
             const text_left = tile.right() + 11;
             const text_max_w = @max(40, arow.w - 43 - right_w - 10);
-            const show_plan = logged and account.plan.len > 0;
-            if (show_plan) {
+            const badge_lbl: m.Str = if (expired)
+                (if (account.isVerificationRequired()) s.local("Verify required", "需要验证") else s.local("Expired", "已失效"))
+            else if (logged and account.plan.len > 0)
+                account.plan
+            else
+                "";
+            if (badge_lbl.len > 0) {
                 const tm = try c.text.measure(title, .{ .px = 13.5 * c.scale, .weight = w.numericWeight(580) }, 0);
-                const pm = try c.text.measure(account.plan, .{ .px = 11 * c.scale, .weight = .medium }, 0);
+                const pm = try c.text.measure(badge_lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0);
                 const pw = @ceil(pm.width / c.scale) + 12;
                 const tw = @min(@max(30, text_max_w - pw - 8), @ceil(tm.width / c.scale) + 2);
                 try c.labelWeight(rect(text_left, arow.y, tw, 17), title, 13.5, w.numericWeight(580), pal.text, false);
                 const pr = rect(text_left + tw + 6, arow.y, pw, 17);
-                try c.border(pr, 5, pal.accent_surface, ui.theme.withAlpha(pal.accent, 0.24), 1 / c.scale);
-                try c.labelWeight(pr, account.plan, 11, .medium, pal.accent, true);
+                const b_bg = if (expired) pal.danger_surface else pal.accent_surface;
+                const b_fg = if (expired) pal.danger else pal.accent;
+                try c.border(pr, 5, b_bg, ui.theme.withAlpha(b_fg, 0.28), 1 / c.scale);
+                try c.labelWeight(pr, badge_lbl, 11, .medium, b_fg, true);
             } else {
                 try c.labelWeight(rect(text_left, arow.y, text_max_w, 17), title, 13.5, w.numericWeight(580), pal.text, false);
             }
-            try c.labelStyled(rect(text_left, arow.y + 18, text_max_w, 15), detail, .{ .px = 12, .color = pal.text_muted, .ellipsis = true });
+            try c.labelStyled(rect(text_left, arow.y + 18, text_max_w, 15), detail, .{
+                .px = 12,
+                .color = if (expired) pal.danger else pal.text_muted,
+                .ellipsis = true,
+            });
             if (!arow.intersect(p.view).isEmpty()) {
-                if (sw_w > 0) {
-                    const sw_r = rect(arow.right() - act_w - 8 - sw_w, arow.y + 2, sw_w, 28);
-                    if (try l.glassButton(c, m.keyed(id("runtime.acct.switch"), key), sw_r, sw_lbl, null, true)) try f.emit(.{ .runtime_login = key });
-                }
-                const act_r = rect(arow.right() - act_w, arow.y + 2, act_w, 28);
-                if (logged) {
+                var rx = arow.right();
+                const act_r = rect(rx - act_w, arow.y + 2, act_w, 28);
+                rx = act_r.x - 8;
+                if (expired) {
+                    if (try l.accentButton(c, m.keyed(id("runtime.acct.relogin"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_login = key });
+                } else if (logged) {
                     if (try l.glassButton(c, m.keyed(id("runtime.acct.logout"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_logout = key });
                 } else {
                     if (try l.accentButton(c, m.keyed(id("runtime.acct.login"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_login = key });
                 }
+                if (sec_w > 0) {
+                    const sec_r = rect(rx - sec_w, arow.y + 2, sec_w, 28);
+                    rx = sec_r.x - 6;
+                    if (expired) {
+                        if (try l.glassButton(c, m.keyed(id("runtime.acct.logout"), key), sec_r, sec_lbl, null, true)) try f.emit(.{ .runtime_logout = key });
+                    } else {
+                        if (try l.glassButton(c, m.keyed(id("runtime.acct.switch"), key), sec_r, sec_lbl, null, true)) try f.emit(.{ .runtime_login = key });
+                    }
+                }
+                const chk_r = rect(rx - check_btn_w, arow.y + 2, check_btn_w, 28);
+                if ((try w.iconButton(c, m.keyed(id("runtime.acct.check"), key), chk_r, .refresh_cw, .{
+                    .tooltip = s.local("Check account status", "检查账号状态"),
+                })).clicked) {
+                    try f.emit(.{ .runtime_check_status = key });
+                }
             }
-            if (rt.Quota != null and !arow_outer.intersect(p.view).isEmpty()) {
+            if (logged and rt.Quota != null and !arow_outer.intersect(p.view).isEmpty()) {
                 try c.box(rect(arow_outer.x - 16, arow_outer.bottom() - 1, arow_outer.w + 32, 1), 0, pal.border_subtle);
             }
         }
-        if (rt.Quota) |quota| {
+        if (if (logged) rt.Quota else null) |quota| {
             const buckets = quota.buckets orelse &.{};
             const has_header_val = quota.unlimited or quota.credits.len > 0;
             if (has_header_val or buckets.len > 0) {

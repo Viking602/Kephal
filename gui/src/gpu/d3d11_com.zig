@@ -223,6 +223,7 @@ pub const DXGI_ADAPTER_DESC = extern struct {
 };
 
 pub const IID_IDXGIDevice = GUID{ .d1 = 0x54ec77fa, .d2 = 0x1377, .d3 = 0x44e6, .d4 = .{ 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
+pub const IID_IDXGIDevice3 = GUID{ .d1 = 0x6007896c, .d2 = 0x3244, .d3 = 0x4afd, .d4 = .{ 0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23 } };
 pub const IID_IDXGIFactory2 = GUID{ .d1 = 0x50c83a1c, .d2 = 0xe072, .d3 = 0x4c48, .d4 = .{ 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 } };
 pub const IID_ID3D11Texture2D = GUID{ .d1 = 0x6f15aaf2, .d2 = 0xd208, .d3 = 0x4e89, .d4 = .{ 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 
@@ -282,6 +283,16 @@ pub fn dxgiDeviceGetAdapter(obj: *ComObj) !*ComObj {
     var out: ?*ComObj = null;
     try check(f(obj, &out));
     return out orelse return error.D3D11Failed;
+}
+
+/// Ask DXGI 1.3 (`IDXGIDevice3::Trim`) to discard driver-internal temporary GPU
+/// allocations when the window is minimized, occluded, or backgrounded.
+pub fn dxgiDeviceTrim(dev: *ComObj) void {
+    const dxgi3 = query(dev, &IID_IDXGIDevice3) catch return;
+    defer release(dxgi3);
+    const Fn = *const fn (*ComObj) callconv(.winapi) void;
+    const f: Fn = @ptrCast(dxgi3.vtbl[17]);
+    f(dxgi3);
 }
 
 pub fn dxgiAdapterGetDesc(obj: *ComObj, desc: *DXGI_ADAPTER_DESC) !void {

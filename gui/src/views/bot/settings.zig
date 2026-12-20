@@ -80,7 +80,7 @@ pub const Form = struct {
         f.tested = false;
     }
 
-    fn choice(f: *const Form) p.Bot {
+    fn choice(f: *Form) p.Bot {
         var result = f.draft;
         result.name = std.mem.trim(u8, f.name.text(), " \r\n\t");
         result.instructions = f.instructions.text();

@@ -427,6 +427,7 @@ pub const Thread = struct {
     Orchestrator: ?OrchestratorConfig = null,
     RuntimeSessions: ?Map(String) = null,
     RuntimeSessionSeqs: ?Map(i64) = null,
+    RuntimeSessionTokens: ?Map(i64) = null,
     PendingHandoffFrom: String = "",
     ContextWindow: i64 = 0,
     ContextWindowSeq: i64 = 0,
@@ -532,6 +533,7 @@ pub const NavMarker = struct {
     Kind: String = "",
     Title: String = "",
     Preview: String = "",
+    StartedAt: String = "",
 };
 
 pub const ThreadMarkers = struct {

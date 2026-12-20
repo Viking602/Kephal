@@ -53,7 +53,8 @@ fn optional(enabled: bool, value: anytype) ?@TypeOf(value) {
 fn encode(ar: Allocator, route: models.Route, input: Input) ![]u8 {
     const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     const tools = if (input.tools and (route.tool_calling orelse true)) try registry.catalogue(ar, route.wire) else null;
-    const effort = input.effort.len > 0;
+    const effort_val = if (input.effort.len > 0) input.effort else route.default_effort;
+    const effort = effort_val.len > 0;
     const messages = try registry.messages(ar, route.wire, input.instructions, input.prompt, input.exchanges);
     return switch (route.wire) {
         .responses => std.json.Stringify.valueAlloc(ar, .{
@@ -62,14 +63,14 @@ fn encode(ar: Allocator, route: models.Route, input: Input) ![]u8 {
             .input = messages,
             .stream = true,
             .store = false,
-            .reasoning = optional(effort, .{ .effort = input.effort }),
+            .reasoning = optional(effort, .{ .effort = effort_val }),
             .tools = tools,
         }, opts),
         .completions => std.json.Stringify.valueAlloc(ar, .{
             .model = route.model_id,
             .messages = messages,
             .stream = true,
-            .reasoning_effort = optional(effort, input.effort),
+            .reasoning_effort = optional(effort, effort_val),
             .tools = tools,
         }, opts),
         .anthropic => std.json.Stringify.valueAlloc(ar, .{
@@ -78,13 +79,13 @@ fn encode(ar: Allocator, route: models.Route, input: Input) ![]u8 {
             .messages = messages,
             .stream = true,
             .max_tokens = if (route.max_tokens > 0) @min(route.max_tokens, 8192) else 8192,
-            .output_config = optional(effort, .{ .effort = input.effort }),
+            .output_config = optional(effort, .{ .effort = effort_val }),
             .tools = tools,
         }, opts),
         .google => std.json.Stringify.valueAlloc(ar, .{
             .systemInstruction = .{ .parts = .{.{ .text = input.instructions }} },
             .contents = messages,
-            .generationConfig = optional(effort, .{ .thinkingConfig = .{ .thinkingLevel = try std.ascii.allocUpperString(ar, input.effort) } }),
+            .generationConfig = optional(effort, .{ .thinkingConfig = .{ .thinkingLevel = try std.ascii.allocUpperString(ar, effort_val) } }),
             .tools = if (tools) |definitions| .{.{ .functionDeclarations = definitions }} else null,
         }, opts),
     };

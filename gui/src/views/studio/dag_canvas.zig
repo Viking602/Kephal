@@ -1202,9 +1202,11 @@ fn nodePicks(a: std.mem.Allocator, d: *const State) !Picks {
     var models: std.ArrayList([]const u8) = .empty;
     var efforts: std.ArrayList([]const u8) = .empty;
     var chosen: ?[]const []const u8 = null;
-    const typed = std.mem.trim(u8, d.ed_runner.text(), " \t");
+    const typed_raw = try d.ed_runner.dupeRange(.{ .start = 0, .end = d.ed_runner.textLen() }, a);
+    const typed = std.mem.trim(u8, typed_raw, " \t");
     const runner = if (typed.len > 0) runtimeKey(typed) else lead_agents[d.lead_agent];
-    const model = std.mem.trim(u8, d.ed_model.text(), " \t");
+    const model_raw = try d.ed_model.dupeRange(.{ .start = 0, .end = d.ed_model.textLen() }, a);
+    const model = std.mem.trim(u8, model_raw, " \t");
     for (d.runtimes) |rt| {
         const id = runtimeKey(g.fallback(rt.ID, rt.Name));
         if (rt.Available) try addPick(a, &runners, id);

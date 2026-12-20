@@ -244,11 +244,11 @@ pub fn tnumWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !
 }
 
 fn specWidth(c: *C, label: []const u8, spec: ui.text.FontSpec) !f32 {
+    if (label.len == 0) return 0;
     var scaled = spec;
     scaled.px *= c.scale;
-    var line = try c.text.layoutLines(c.temp(), label, scaled, 0, .none, false);
-    defer line.deinit();
-    return @ceil(line.metrics.width / c.scale);
+    const m = try c.text.measure(label, scaled, 0);
+    return @ceil(m.width / c.scale);
 }
 
 /// Filter auto-worktree branches (e.g. `kephal/<tid>`, `wt-<tid>`) like Go's `displayThreadBranch`.
@@ -355,6 +355,8 @@ pub const WorkbenchState = struct {
     workspace_overlay: bool = false,
     /// Runtime catalog supplied by the host's runtime discovery response.
     runtimes: []const p.RuntimeInfo = &.{},
+    /// Provider OAuth statuses (e.g. OpenCode Go) for expiry filtering in the picker/composer.
+    provider_oauth: []const p.ProviderOAuthStatus = &.{},
     /// runtime.commands catalog (plugins, skills, project commands) for
     /// runtime_commands_runtime in the active session. Empty runtime: none yet.
     runtime_commands: []const p.AgentCommand = &.{},
@@ -392,6 +394,8 @@ pub const WorkbenchState = struct {
     stage_inited: bool = false,
     stage_trans_dir: f32 = 1,
     stage_trans_horiz: bool = true,
+    cached_titlebar_y: f32 = 0,
+    cached_sidebar_w: f32 = 0,
     last_error: ?anyerror = null,
     scheduler: ?*core.motion.FrameScheduler = null,
     /// Initialize once and deinit before destroying the window's UiContext.
@@ -679,16 +683,16 @@ pub fn latestThreadRun(runs: []const p.Run, thread_id: []const u8) ?p.Run {
     return best;
 }
 
-fn header(f: *Frame, r: R) !void {
-    if (f.s.bot_active) return bot.header(f, r);
+fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
+    if (f.s.bot_active) return bot.header(f, r, scroll_y, live_glass);
     const c = f.c;
     const s = f.s;
     const p_pal = c.palette;
-    // Translucent stage-tinted header bg matching MyGo `atelier-island-hdr` (0.30 glass tint + 1px bottom hairline).
-    try c.box(r, 0, ui.theme.withAlpha(stageColor(p_pal), ui.theme.glassTint(0.30, p_pal.glass_level)));
-    try c.box(rect(r.x, r.bottom() - 1, r.w, 1), 0, p_pal.border_subtle);
+    try ui.glass.paintIslandHeaderGlass(c, r, scroll_y, live_glass);
+    // Align controls to the 42 DIP visible interior (below the 1px stage border and above the 1px divider).
+    const bar = rect(r.x, r.y + 1, r.w, @max(@as(f32, 0), r.h - 2));
     if (s.mode != .chat) {
-        if ((try w.button(c, id("studio.back"), rect(r.x + 6, r.y + 5, 84, 30), .{ .label = s.tr("Chat", "对话"), .leading = .arrow_left, .variant = .ghost })).clicked) try f.emit(.{ .switch_studio_mode = .chat });
+        if ((try w.button(c, id("studio.back"), rect(bar.x + 6, bar.y + (bar.h - 30) / 2, 84, 30), .{ .label = s.tr("Chat", "对话"), .leading = .arrow_left, .variant = .ghost })).clicked) try f.emit(.{ .switch_studio_mode = .chat });
         const label = switch (s.mode) {
             .board => s.tr("Task Board", "任务看板"),
             .dag => s.tr("DAG Studio", "DAG 编排"),
@@ -696,7 +700,7 @@ fn header(f: *Frame, r: R) !void {
             .models => s.tr("Models", "模型"),
             .chat => unreachable,
         };
-        try c.labelWeight(rect(r.x + 98, r.y, r.w - 114, r.h), label, 13, .medium, p_pal.text, false);
+        try c.labelWeight(rect(bar.x + 98, bar.y, bar.w - 114, bar.h), label, 13, .medium, p_pal.text, false);
         return;
     }
     var needs_reconcile = s.needs_reconcile;
@@ -711,13 +715,13 @@ fn header(f: *Frame, r: R) !void {
     else
         false;
     const ink = if (f.run != null) p_pal.run_accent else if (needs_reconcile) p_pal.wait_accent else if (failed) p_pal.danger else p_pal.accent_fill;
-    const dot = rect(r.x + 16, r.y + (r.h - 7) / 2, 7, 7);
+    const dot = rect(bar.x + 16, bar.y + (bar.h - 7) / 2, 7, 7);
     // Static 7x7 status dot with crisp 2px spread c@0.18 halo (MyGo `atelier-island-hdr`).
     try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, 0.18));
     try c.box(dot, 3.5, ink);
-    var edge = r.right() - 14;
-    edge = try telemetry.paintSessionPill(f, r, edge);
-    if (s.changes.files > 0 and r.w > 230) {
+    var edge = bar.right() - 14;
+    edge = try telemetry.paintSessionPill(f, bar, edge);
+    if (s.changes.files > 0 and bar.w > 230) {
         const labels = [_][]const u8{
             try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
             try std.fmt.allocPrint(c.temp(), "+{d}", .{s.changes.added}),
@@ -730,8 +734,8 @@ fn header(f: *Frame, r: R) !void {
             tw.* = try textWidth(c, label, 11, face_weight);
             width += tw.*;
         }
-        if (edge - width >= r.x + 80) {
-            const pill = rect(edge - width, r.y + (r.h - 24) / 2, width, 24);
+        if (edge - width >= bar.x + 80) {
+            const pill = rect(edge - width, bar.y + (bar.h - 24) / 2, width, 24);
             const v = try c.control(id("header.changes"), pill, true);
             const white = ui.theme.hex(0xffffff);
             const bg = if (p_pal.dark)
@@ -755,18 +759,18 @@ fn header(f: *Frame, r: R) !void {
             edge = pill.x - 7;
         }
     }
-    if (needs_reconcile and edge - r.x > 190) {
+    if (needs_reconcile and edge - bar.x > 190) {
         const lbl = s.tr("Needs reconcile", "待对账");
         const bw = 18 + try textWidth(c, lbl, 11, .medium);
         edge -= bw;
-        try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .warning);
+        try w.badge(c, rect(edge, bar.y + (bar.h - 20) / 2, bw, 20), lbl, .warning);
         edge -= 6;
     }
-    if ((isWorkerRole(f.thread.Role) or f.thread.TaskID.len > 0) and edge - r.x > 170) {
+    if ((isWorkerRole(f.thread.Role) or f.thread.TaskID.len > 0) and edge - bar.x > 170) {
         const lbl = if (f.thread.TaskID.len > 0 or std.ascii.eqlIgnoreCase(f.thread.Role, "worker")) s.tr("Worker", "工作线程") else f.thread.Role;
         const bw = 18 + try textWidth(c, lbl, 11, .medium);
         edge -= bw;
-        try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .info);
+        try w.badge(c, rect(edge, bar.y + (bar.h - 20) / 2, bw, 20), lbl, .info);
         edge -= 6;
     }
     const name = fallback(f.thread.Title, s.tr("New thread", "新会话"));
@@ -775,10 +779,10 @@ fn header(f: *Frame, r: R) !void {
     const show_menu = f.thread.ID.len != 0 and available >= 26;
     const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
     const title_first_item = c.scene.items.items.len;
-    try c.labelWeight(rect(title_x, r.y, title_w, r.h), name, 13, weight(620), c.palette.text, false);
+    try c.labelWeight(rect(title_x, bar.y, title_w, bar.h), name, 13, weight(620), c.palette.text, false);
     try applyGeneratedTitleRise(f, id("header.title.rise"), f.thread, title_first_item);
     if (show_menu) {
-        const button = rect(title_x + title_w + 2, r.y + (r.h - 24) / 2, 24, 24);
+        const button = rect(title_x + title_w + 2, bar.y + (bar.h - 24) / 2, 24, 24);
         const hit = try w.iconButton(c, id("header.session.actions"), button, .ellipsis, .{ .active = s.session_menu_open });
         if (hit.clicked) s.session_menu_open = !s.session_menu_open;
         if (hit.hovered and !s.session_menu_open) try w.tooltip(c, button, s.tr("Session actions", "会话操作"));
@@ -832,6 +836,148 @@ pub fn paintDrawer(c: *C, key: u64, bounds: R, panel: R) !bool {
     return false;
 }
 
+fn titlebarIslandSig(f: *const Frame) u64 {
+    const s = f.s;
+    const c = f.c;
+    var h = std.hash.Wyhash.init(0x7171eba4);
+    const insets = if (c.window) |win| win.titlebarInsets() else ui.platform.TitlebarInsets{};
+    const insets_h: f32 = if (@hasField(@TypeOf(insets), "height")) insets.height else 0;
+    const max_flag: u8 = if (c.window) |win| @intFromBool(win.isMaximized()) else 0;
+    const win_focused: u8 = if (c.window) |win| @intFromBool(win.focused()) else 1;
+    const daemon = if (f.store.daemon) |d| d.value else p.ConnectInfo{};
+    var cli_live: u8 = 0;
+    var cli_ink: ui.theme.Color = @splat(0);
+    for (s.cli_tabs) |tab| if (tab.live and !tab.exited) {
+        cli_live = 1;
+        if (tab.program_status_color) |col| cli_ink = col;
+    };
+    const branch_head = f.branchHead().name;
+    const quota_pct: f32 = if (f.quota_providers.len > 0) (quota_popover.summary(@constCast(f)) orelse -1.0) else -2.0;
+    h.update(&.{
+        @backingInt(s.surface),
+        @backingInt(s.mode),
+        @backingInt(s.side.mode),
+        @intFromBool(s.workspace_open),
+        @intFromBool(s.drawer_open),
+        @intFromBool(s.settings_open),
+        @intFromBool(s.palette_open),
+        @intFromBool(s.bot_active),
+        @intFromBool(s.bot_details_visible),
+        @intFromBool(s.file_explorer_open),
+        @intFromBool(s.quotas_loading),
+        @intFromBool(s.quota_open),
+        @intFromBool(s.monitor.open),
+        @intFromBool(s.chrome.branch_open),
+        @intFromBool(s.branches_loading),
+        @intFromBool(s.restarting),
+        @intFromBool(f.store.connected),
+        @intFromBool(f.store.outdated_version),
+        @intFromBool(f.project.isWorkspace()),
+        @intFromBool(s.side.terminal_open),
+        @intFromBool(s.side.search_open),
+        @intFromBool(insets.native_window_controls),
+        max_flag,
+        win_focused,
+        cli_live,
+    });
+    h.update(std.mem.asBytes(&[3]f32{ insets.left, insets.right, insets_h }));
+    h.update(std.mem.asBytes(&cli_ink));
+    h.update(std.mem.asBytes(&quota_pct));
+    h.update(std.mem.asBytes(&daemon.ActiveJobs));
+    h.update(std.mem.asBytes(&daemon.ActiveRuns));
+    h.update(std.mem.asBytes(&daemon.ActiveDAGRuns));
+    h.update(std.mem.asBytes(&f.store.active_runs.len));
+    h.update(std.mem.asBytes(&f.store.dirty_sidebar));
+    h.update(std.mem.asBytes(&f.quota_providers.len));
+    h.update(std.mem.asBytes(&s.side.nav_index));
+    h.update(std.mem.asBytes(&s.side.nav_history.items.len));
+    if (s.update_state) |upd| {
+        const pct: u32 = @intFromFloat(std.math.clamp(@round(upd.job.progress * 100.0), 0, 100));
+        h.update(&.{ @intFromBool(upd.check.update_available), @intFromBool(upd.job.can_restart) });
+        h.update(std.mem.asBytes(&pct));
+        h.update(upd.job.status);
+        h.update(&.{0});
+        if (upd.check.latest) |rel| {
+            h.update(rel.version);
+            h.update(&.{0});
+            h.update(rel.tag_name);
+        }
+    }
+    if (s.bot_active) if (s.bots.current()) |item| {
+        h.update(&.{@intFromBool(item.invalidated)});
+        h.update(std.mem.asBytes(&s.bots.state.bots.len));
+        h.update(item.id);
+        h.update(&.{0});
+        h.update(item.project_id);
+        h.update(&.{0});
+        h.update(item.avatar);
+    };
+    h.update(f.project.ID);
+    h.update(&.{0});
+    h.update(f.project.Name);
+    h.update(&.{0});
+    h.update(f.project.GitRoot);
+    h.update(&.{0});
+    h.update(f.project.Branch);
+    h.update(&.{0});
+    h.update(f.thread.ID);
+    h.update(&.{0});
+    h.update(f.thread.Branch);
+    h.update(&.{0});
+    h.update(branch_head);
+    return h.final();
+}
+
+fn sidebarCanCache(f: *const Frame) bool {
+    const s = f.s;
+    if (s.bot_active or s.surface.usesSessions()) return false;
+    if (s.side.runs.count() != 0 or s.side.active_run_count != 0) return false;
+    if (s.title_jobs.count() != 0 or s.side.wait_phases.count() != 0) return false;
+    if (s.side.drag_active or s.side.menu or s.side.renaming or s.side.scope_open) return false;
+    if (s.side.archive_confirm_open or s.side.delete_confirm_open or s.side.presets_open) return false;
+    if (s.side.rail_flyout_project != null or s.side.search_open or s.side.focus_search) return false;
+    if (s.side.project_folds.count() != 0 or s.side.overflow_folds.count() != 0) return false;
+    if (s.side.list.motion != .idle or s.side.companions.motion != .idle) return false;
+    if (s.side.list.fade_remaining > 0 or s.side.list.scrollbar_alpha > 0.001) return false;
+    // Allow global sidebar shortcuts (e.g. Ctrl+F / Cmd+F) to bypass replay immediately.
+    for (f.c.events.items) |ev| {
+        if (ev.input == .key and ev.input.key.mods.primary()) return false;
+    }
+    return true;
+}
+
+fn sidebarIslandSig(f: *const Frame, body_w: f32) u64 {
+    const s = f.s;
+    var h = std.hash.Wyhash.init(0x51deba41);
+    const minute_bucket: i64 = @divFloor(@as(i64, @intFromFloat(@max(0, f.c.now))), 60);
+    h.update(&.{
+        @backingInt(s.side.mode),
+        @backingInt(s.surface),
+        @backingInt(s.mode),
+        @intFromBool(s.side.expand_in_compact),
+        @intFromBool(s.side.compact),
+        @intFromBool(s.side.running_only),
+        @intFromBool(s.side.companions_closed),
+        @intFromBool(s.side.suppress_row_hover),
+        @intFromBool(s.workspace_open),
+        @intFromBool(s.workspace_bottom),
+        @intFromBool(f.store.connected),
+    });
+    h.update(std.mem.asBytes(&body_w));
+    h.update(std.mem.asBytes(&s.side.width));
+    h.update(std.mem.asBytes(&s.side.list.scroll_y));
+    h.update(std.mem.asBytes(&s.side.companions.scroll_y));
+    h.update(std.mem.asBytes(&f.store.dirty_sidebar));
+    h.update(std.mem.asBytes(&s.side.filter_hash));
+    h.update(std.mem.asBytes(&s.side.rows.items.len));
+    h.update(std.mem.asBytes(&s.side.seen.count()));
+    h.update(std.mem.asBytes(&minute_bucket));
+    h.update(f.store.active_project);
+    h.update(&.{0});
+    h.update(f.store.active_thread);
+    return h.final();
+}
+
 /// Desktop has already composed the window backdrop and optional wallpaper.
 pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport: R) ![]const WorkbenchAction {
     s.cli_terminal_rect = .{};
@@ -856,9 +1002,39 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         if (event.input == .key and event.input.key.mods.primary() and @backingInt(event.input.key.code) == 'K') try f.emit(.open_command_palette);
     };
     f.quota_providers = try quota_popover.providers(&f);
-    const y = try titlebar.paint(&f, viewport);
+    const tb_t0 = c.beginLap();
+    const tb_bounds = rect(viewport.x, viewport.y, viewport.w, 10 + titlebar.height);
+    const tb_sig = titlebarIslandSig(&f);
+    const y: f32 = if (!s.chrome.branch_open and s.cached_titlebar_y > 0 and try c.tryReplayIsland(id("island.titlebar"), tb_bounds, tb_sig))
+        s.cached_titlebar_y
+    else blk: {
+        const rec = c.beginIslandRecord(id("island.titlebar"), tb_bounds, tb_sig);
+        const painted_y = try titlebar.paint(&f, viewport);
+        s.cached_titlebar_y = painted_y;
+        if (f.actions.items.len == 0) try c.finishIslandRecord(rec) else c.island_recording = false;
+        break :blk painted_y;
+    };
+    c.endLap(.titlebar, tb_t0);
     const body = rect(viewport.x + 10, y + 10, @max(0, viewport.w - 20), @max(0, viewport.bottom() - y - 20));
-    const width = try sidebar.paint(&f, body);
+    const sb_t0 = c.beginLap();
+    const sb_can_cache = sidebarCanCache(&f);
+    const sb_w_hint: f32 = if (s.side.mode == .rail) 48 else @max(s.cached_sidebar_w, s.side.width);
+    const sb_bounds = rect(body.x, body.y, sb_w_hint, body.h);
+    const sb_sig = if (sb_can_cache) sidebarIslandSig(&f, body.w) else 0;
+    const width: f32 = if (sb_can_cache and s.cached_sidebar_w > 0 and try c.tryReplayIsland(id("island.sidebar"), sb_bounds, sb_sig))
+        s.cached_sidebar_w
+    else blk: {
+        const rec = if (sb_can_cache) c.beginIslandRecord(id("island.sidebar"), sb_bounds, sb_sig) else w.IslandRecorder{};
+        const painted_w = try sidebar.paint(&f, body);
+        s.cached_sidebar_w = painted_w;
+        if (f.actions.items.len == 0 and painted_w > 0 and @abs(painted_w - sb_w_hint) < 0.5) {
+            try c.finishIslandRecord(rec);
+        } else if (rec.active) {
+            c.island_recording = false;
+        }
+        break :blk painted_w;
+    };
+    c.endLap(.sidebar, sb_t0);
     // Keep the original project store for the sidebar and workspace. Only
     // the shared conversation surface sees the selected Bot's transcript.
     var conversation: Store = undefined;
@@ -973,9 +1149,19 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         const stage_first_item = c.scene.items.items.len;
         const stage_first_clip = c.scene.clips.items.len;
         var pane = stage;
+        var chat_header_rect: R = .{};
         if (s.mode != .chat or (!s.surface.usesSessions() and f.thread.ID.len > 0)) {
-            const h = @min(pane.h, if (s.bot_active) @as(f32, 56) else 40);
-            try header(&f, rect(pane.x, pane.y, pane.w, h));
+            // 1px outer stage top border + 42 DIP visible header = 43 DIP, matching the
+            // right Workspace island's 42 DIP navigation bar inside `workspace_rect.inset(1)`.
+            const h = @min(pane.h, @as(f32, 43));
+            const hdr = rect(pane.x, pane.y, pane.w, h);
+            if (s.mode == .chat and !s.surface.usesSessions() and f.thread.ID.len > 0) {
+                // Paint Chat/Bot headers after chat.paint so scrolled messages pass softly
+                // behind the translucent Liquid Glass header bar with zero prefix blur stalls.
+                chat_header_rect = hdr;
+            } else {
+                try header(&f, hdr, 0, false);
+            }
             pane.y += h;
             pane.h -= h;
         }
@@ -1037,15 +1223,24 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             const max_ask_h = @min(avail_ask, @max(@as(f32, 220), pane.h * 0.62));
             const ask_h = try chat.askDockHeight(&f, rest_dock.w, max_ask_h);
             const bottom_inset = (pane.bottom() - rest_dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
-            try chat.paint(&f, pane, bottom_inset, plan != null, anchor);
+            const top_inset: f32 = if (!chat_header_rect.isEmpty()) chat_header_rect.h else 0;
+            const chat_t0 = c.beginLap();
+            try chat.paintWithHeader(&f, pane, top_inset, bottom_inset, plan != null, anchor);
             if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
+            c.endLap(.chat, chat_t0);
+            const comp_t0 = c.beginLap();
             try composer.paint(&f, dock);
+            c.endLap(.composer, comp_t0);
+            if (!chat_header_rect.isEmpty()) {
+                try header(&f, chat_header_rect, if (f.thread.Archived) 0 else s.timeline.list.scroll_y, !f.thread.Archived);
+            }
             if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
             if (!s.bot_active) {
                 try chat_annotations.paintSelectionPill(&f);
                 try chat_annotations.paintContextMenu(&f);
             }
         } else {
+            if (!chat_header_rect.isEmpty()) try header(&f, chat_header_rect, 0, false);
             s.compose.resetTransition();
         }
         if (stage_p < 0.999) {

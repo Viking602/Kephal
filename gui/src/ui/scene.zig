@@ -52,6 +52,7 @@ comptime {
 }
 const Clip = struct { rect: Rect, radius: f32, parent: usize, key: u64, bounds: Box, mask: u64 = 0 };
 const none = std.math.maxInt(usize);
+const island_outer_clip = std.math.maxInt(usize) - 1;
 const Item = struct {
     i: gpu.Instance,
     classes: u32,
@@ -288,6 +289,11 @@ pub const Cache = struct {
     submissions: u64 = 0,
     last_renderer: ?*R = null,
     last_submission: u64 = 0,
+    last_damage_rects: u32 = 0,
+    tick_fn: ?*const fn () i64 = null,
+    last_diff_ticks: i64 = 0,
+    last_compile_ticks: i64 = 0,
+    last_submit_ticks: i64 = 0,
     pub fn deinit(c: *Cache) void {
         var scratch = c.scratch.promote(c.allocator);
         scratch.deinit();
@@ -324,6 +330,30 @@ pub const OverlayPose = struct {
         return p.tx == 0 and p.ty == 0 and p.sx == 1 and p.sy == 1 and p.opacity >= 0.9999;
     }
 };
+pub const IslandData = struct {
+    items: []Item = &.{},
+    clips: []Clip = &.{},
+    stops: []Stop = &.{},
+    stamps: []Stamp = &.{},
+    stamps_sigs: ?Scene.AtlasSigs = null,
+    has_images: bool = false,
+
+    pub fn deinit(self: *IslandData, a: A) void {
+        if (self.items.len > 0) a.free(self.items);
+        if (self.clips.len > 0) a.free(self.clips);
+        if (self.stops.len > 0) a.free(self.stops);
+        if (self.stamps.len > 0) a.free(self.stamps);
+        self.* = .{};
+    }
+};
+
+const CachedRun = struct {
+    first: usize,
+    end: usize,
+    data: *IslandData,
+    owner_alloc: A,
+};
+
 pub const Scene = struct {
     a: A,
     width: u32,
@@ -334,6 +364,7 @@ pub const Scene = struct {
     clips: std.ArrayList(Clip) = .empty,
     stops: std.ArrayList(Stop) = .empty,
     waves: std.ArrayList(WaveUniforms) = .empty,
+    cached_runs: std.ArrayList(CachedRun) = .empty,
     active_clip: usize = none,
     // Boundary before a moving list. Retain the window chrome here while
     // scrolling, even when a later glass layer needs a new sample every frame.
@@ -342,6 +373,8 @@ pub const Scene = struct {
     sample_change: ?Box = null,
     moving_column: ?struct { first: usize, right: i32 } = null,
     overlay_pose: ?OverlayPose = null,
+    // Running count of animating stream-reveal glyphs in this frame for adaptive tap/mosaic budgeting.
+    stream_reveal_glyphs: u32 = 0,
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
         return .{ .a = a, .width = w, .height = h, .clear = clear };
     }
@@ -350,6 +383,114 @@ pub const Scene = struct {
         s.clips.deinit(s.a);
         s.stops.deinit(s.a);
         s.waves.deinit(s.a);
+        s.cached_runs.deinit(s.a);
+    }
+    pub fn activeClipKey(s: *const Scene) u64 {
+        return if (s.active_clip == none) 0 else s.clips.items[s.active_clip].key;
+    }
+    pub fn captureIsland(
+        s: *Scene,
+        a: A,
+        first_item: usize,
+        first_clip: usize,
+        first_stop: usize,
+        first_wave: usize,
+        outer_clip: usize,
+    ) !?IslandData {
+        if (s.waves.items.len != first_wave or s.active_clip != outer_clip) return null;
+        if (first_item > s.items.items.len or first_clip > s.clips.items.len or first_stop > s.stops.items.len) return null;
+        const src_items = s.items.items[first_item..];
+        const src_clips = s.clips.items[first_clip..];
+        const src_stops = s.stops.items[first_stop..];
+        var has_images = false;
+        for (src_items) |it| {
+            if (it.effect != 0 or it.overlay_start != null) return null;
+            if (it.clip != none and it.clip != outer_clip and it.clip < first_clip) return null;
+            if (it.stops_len > 0 and it.stops_start < first_stop) return null;
+            if (it.image != 0 or it.textures[0] != 0 or it.textures[1] != 0) has_images = true;
+        }
+        for (src_clips) |cl| {
+            if (cl.parent != none and cl.parent != outer_clip and cl.parent < first_clip) return null;
+        }
+        var out = IslandData{ .has_images = has_images };
+        errdefer out.deinit(a);
+        if (src_items.len > 0) {
+            out.items = try a.alloc(Item, src_items.len);
+            for (src_items, out.items) |src, *dst| {
+                dst.* = src;
+                dst.clip = if (src.clip == outer_clip)
+                    island_outer_clip
+                else if (src.clip == none)
+                    none
+                else
+                    src.clip - first_clip;
+                if (src.stops_len > 0) dst.stops_start = src.stops_start - first_stop;
+            }
+        }
+        if (src_clips.len > 0) {
+            out.clips = try a.alloc(Clip, src_clips.len);
+            for (src_clips, out.clips) |src, *dst| {
+                dst.* = src;
+                dst.parent = if (src.parent == outer_clip)
+                    island_outer_clip
+                else if (src.parent == none)
+                    none
+                else
+                    src.parent - first_clip;
+            }
+        }
+        if (src_stops.len > 0) {
+            out.stops = try a.dupe(Stop, src_stops);
+        }
+        return out;
+    }
+
+    pub fn registerCachedRun(s: *Scene, owner_alloc: A, first: usize, end: usize, data: *IslandData) !void {
+        if (end <= first or data.has_images) return;
+        try s.cached_runs.append(s.a, .{ .first = first, .end = end, .data = data, .owner_alloc = owner_alloc });
+    }
+
+    pub fn replayIsland(s: *Scene, owner_alloc: A, data: *IslandData) !void {
+        const base_item = s.items.items.len;
+        const base_clip = s.clips.items.len;
+        const base_stop = s.stops.items.len;
+        const outer_clip = s.active_clip;
+        if (data.stops.len > 0) try s.stops.appendSlice(s.a, data.stops);
+        if (data.clips.len > 0) {
+            try s.clips.ensureUnusedCapacity(s.a, data.clips.len);
+            for (data.clips) |src| {
+                var cl = src;
+                cl.parent = if (src.parent == island_outer_clip)
+                    outer_clip
+                else if (src.parent == none)
+                    none
+                else
+                    base_clip + src.parent;
+                s.clips.appendAssumeCapacity(cl);
+            }
+        }
+        if (data.items.len > 0) {
+            try s.items.ensureUnusedCapacity(s.a, data.items.len);
+            for (data.items) |src| {
+                var it = src;
+                it.clip = if (src.clip == island_outer_clip)
+                    outer_clip
+                else if (src.clip == none)
+                    none
+                else
+                    base_clip + src.clip;
+                if (src.stops_len > 0) it.stops_start = base_stop + src.stops_start;
+                s.items.appendAssumeCapacity(it);
+            }
+            if (!data.has_images) {
+                try s.cached_runs.append(s.a, .{
+                    .first = base_item,
+                    .end = base_item + data.items.len,
+                    .data = data,
+                    .owner_alloc = owner_alloc,
+                });
+            }
+        }
     }
     pub fn pushClip(s: *Scene, q: Rect, radius: f32) !void {
         const parent = s.active_clip;
@@ -988,6 +1129,9 @@ pub const Scene = struct {
         _ = arena.reset(.{ .retain_with_limit = 512 * 1024 });
         defer c.scratch = arena.state;
         const a = arena.allocator();
+        c.last_diff_ticks = 0;
+        c.last_compile_ticks = 0;
+        c.last_submit_ticks = 0;
         var frame = s.*;
         defer if (frame.overlay_pose == null) {
             s.overlay_pose = null;
@@ -1029,6 +1173,7 @@ pub const Scene = struct {
         sb.end = out.items.len;
         for (rest) |source| if (try s.columnItem(source, right, true)) |it| try out.append(a, it);
         s.items = out;
+        s.cached_runs = .empty;
         sb.recompose_window = true;
         s.moving_column = null;
     }
@@ -1044,6 +1189,7 @@ pub const Scene = struct {
             }
         }
         if (ca_overlay_box == null) s.materializeOverlayPose();
+        const diff_t0: i64 = if (c.tick_fn) |tf| tf() else 0;
         const base = hash(hash(hash(0, s.clear), s.width), s.height);
         var full = base;
         var regions: ?u64 = null;
@@ -1070,16 +1216,19 @@ pub const Scene = struct {
             coverage: ScrollCoverage,
             uniform: bool,
             layer_clear: Vec4,
+            base_layer_key: u64,
             layer_key: u64,
             scroll_y_px: i32,
             clip_key: u64,
+            layered_clip_ok: bool,
         };
         var bands: ?ScrollBands = null;
         const collapse_blit: ?BlitPrep = blk: {
             const sb = s.scroll_blit orelse break :blk null;
             const sbase = s.scroll_base orelse break :blk null;
-            // Metal can repair the sidebar in the prefix without replaying the scrolling chat.
-            if (s.moving_column != null and !(gpu.tracks_drawables and sb.recompose_window and sb.first == sbase)) break :blk null;
+            // All backends can repair the sidebar spinner in the retained prefix backdrop
+            // while keeping the scrolling chat collapsed into its ring-buffered scroll layer.
+            if (s.moving_column != null and !(sb.recompose_window and sb.first == sbase)) break :blk null;
             if (sb.first < sbase or sb.end <= sb.first or sb.end > s.items.items.len) break :blk null;
             if (s.items.items[s.items.items.len - 1].overlay_start != null) break :blk null;
             const sb_clip = if (sb.clip != none and sb.clip < s.clips.items.len) sb.clip else none;
@@ -1108,15 +1257,17 @@ pub const Scene = struct {
             // The timeline has a stable texture extent. Only the populated
             // region moves pixels or invalidates a glass sample. Other lists
             // can have fixed edge decorations spanning the full clip.
-            const trim_rows = sb.recompose_window and sb_clip == none;
+            const trim_rows = sb.recompose_window and !sb.sidebar;
             var coverage = ScrollCoverage{};
-            if (gpu.tracks_drawables and trim_rows) {
+            if (trim_rows) {
                 // A wide row above the glass must not enlarge the blur region
                 // for a short reply beneath it. Include the filter's halo.
+                const mid = view.top + @divTrunc(view.bottom - view.top, 2);
                 for (s.items.items[sb.end..]) |*lens| {
                     if (lens.effect != 1 or lens.i.uv[2] > 0 or lens.blur <= 0) continue;
                     const clip = s.clipBounds(lens.clip);
-                    if (lens.area.intersect(clip).intersect(view).empty()) continue;
+                    const hit = lens.area.intersect(clip).intersect(view);
+                    if (hit.empty() or hit.top < mid) continue;
                     coverage.sample_top = backdrop(lens.i.rect, clip, lens.blur).down.origin[1];
                     break;
                 }
@@ -1134,7 +1285,8 @@ pub const Scene = struct {
                 if (sb.row_clip >= s.clips.items.len or !sb.recompose_window) break :blk2 false;
                 const h: u32 = @intCast(view.bottom - view.top);
                 if (h > ScrollBands.count * ScrollBlit.prefetch_px or r.scrollRingHeight(h) < h + 2 * ScrollBlit.prefetch_px) break :blk2 false;
-                if (!std.meta.eql(view.intersect(s.clipBounds(sb.row_clip)), view) or !s.opaqueClips(sb.row_clip, view)) break :blk2 false;
+                if (sb_clip != none and !isAncestorClip(s.clips.items, sb.row_clip, sb_clip)) break :blk2 false;
+                if (!std.meta.eql(view.intersect(s.clipBounds(sb.row_clip)), view) or !s.opaqueClipsUntil(sb.row_clip, sb_clip, view)) break :blk2 false;
                 for (s.items.items[sb.first..sb.end]) |it| if (!isAncestorClip(s.clips.items, it.clip, sb.row_clip)) break :blk2 false;
                 break :blk2 true;
             } else false;
@@ -1150,15 +1302,23 @@ pub const Scene = struct {
                 .coverage = coverage,
                 .uniform = uniform,
                 .layer_clear = layer_clear,
+                .base_layer_key = layer_key,
                 .layer_key = if (bands) |*b| hash(layer_key, b.keys) else layer_key,
                 .scroll_y_px = sb.scroll_y_px,
                 .clip_key = clip_key,
+                .layered_clip_ok = opaque_clip or s.layeredClipSafe(sb_clip, view, &coverage),
             };
         };
         const stamp_cap = if (collapse_blit) |cb| s.items.items.len - (cb.end - cb.first) + cb.coverage.count else s.items.items.len;
         const stamps_buf = try a.alloc(Stamp, stamp_cap);
         const stamp_items = try a.alloc(usize, stamp_cap);
+        const chunk_shift = 6;
+        const chunk_size: usize = 1 << chunk_shift;
+        const chunk_cap = (stamp_cap + chunk_size - 1) >> chunk_shift;
+        const chunk_bounds = try a.alloc(Box, chunk_cap);
+        @memset(chunk_bounds, std.mem.zeroes(Box));
         var stamp_len: usize = 0;
+        var run_cursor: usize = 0;
         var j: usize = 0;
         while (j < s.items.items.len) : (j += 1) {
             if (s.scroll_base == j) {
@@ -1173,9 +1333,42 @@ pub const Scene = struct {
                     for (cb.coverage.boxes[0..cb.coverage.count]) |region| {
                         stamps_buf[stamp_len] = .{ .key = scroll_stamp_key, .area = region };
                         stamp_items[stamp_len] = none;
+                        if (!region.empty()) {
+                            const cb_slot = &chunk_bounds[stamp_len >> chunk_shift];
+                            cb_slot.* = if (cb_slot.empty()) region else combine(cb_slot.*, region);
+                        }
                         stamp_len += 1;
                     }
                     j = cb.end - 1;
+                    continue;
+                }
+            }
+            while (run_cursor < s.cached_runs.items.len and s.cached_runs.items[run_cursor].first < j) : (run_cursor += 1) {}
+            if (run_cursor < s.cached_runs.items.len and s.cached_runs.items[run_cursor].first == j) {
+                const run = s.cached_runs.items[run_cursor];
+                const run_len = run.end - run.first;
+                const overlaps_scroll = if (collapse_blit) |cb| !(run.end <= cb.first or run.first >= cb.end) else false;
+                const splits_scroll_base = if (s.scroll_base) |sb| (sb > run.first and sb < run.end) else false;
+                if (!overlaps_scroll and !splits_scroll_base and run.end <= s.items.items.len and
+                    !run.data.has_images and run.data.stamps.len == run_len and
+                    std.meta.eql(run.data.stamps_sigs, sigs))
+                {
+                    if (overlay_start != null) {
+                        layer_underlay = full;
+                        overlay_start = null;
+                    }
+                    @memcpy(stamps_buf[stamp_len..][0..run_len], run.data.stamps);
+                    for (run.data.stamps, 0..) |st, offset| {
+                        stamp_items[stamp_len + offset] = j + offset;
+                        if (!st.area.empty()) {
+                            full = hash(full, st.key);
+                            const cb_slot = &chunk_bounds[(stamp_len + offset) >> chunk_shift];
+                            cb_slot.* = if (cb_slot.empty()) st.area else combine(cb_slot.*, st.area);
+                        }
+                    }
+                    stamp_len += run_len;
+                    j = run.end - 1;
+                    run_cursor += 1;
                     continue;
                 }
             }
@@ -1202,21 +1395,47 @@ pub const Scene = struct {
                 var deps = if (anchored) hash(hash(hash(base, source_rect), clip), it.blur) else hash(base, k);
                 var uniform_color = s.clear;
                 var uniform = s.clear[3] == 1;
-                for (stamps_buf[0..stamp_len], stamp_items[0..stamp_len]) |prior, src_idx| {
-                    if (prior.area.intersect(sample).empty()) continue;
-                    deps = hash(deps, prior.key);
-                    if (src_idx == none) {
-                        uniform = false;
-                        continue;
+                var chunk_start: usize = 0;
+                while (chunk_start < stamp_len) : (chunk_start += chunk_size) {
+                    if (chunk_bounds[chunk_start >> chunk_shift].intersect(sample).empty()) continue;
+                    const chunk_end = @min(stamp_len, chunk_start + chunk_size);
+                    for (stamps_buf[chunk_start..chunk_end], stamp_items[chunk_start..chunk_end]) |prior, src_idx| {
+                        if (prior.area.intersect(sample).empty()) continue;
+                        if (src_idx == none) {
+                            uniform = false;
+                            if (bands) |*b| {
+                                const cb = collapse_blit.?;
+                                const hit = prior.area.intersect(sample).intersect(cb.view);
+                                if (!hit.empty()) {
+                                    // Hash only the content-aligned ScrollBands that actually overlap
+                                    // this glass surface's sample footprint so distant streaming bands
+                                    // never trigger redundant header/composer blur passes.
+                                    const b_start: usize = @intCast(std.math.clamp(@divFloor(hit.top - cb.view.top + b.phase, b.height), 0, b.len));
+                                    const b_end: usize = @intCast(std.math.clamp(@divFloor(hit.bottom - 1 - cb.view.top + b.phase, b.height) + 1, 0, b.len));
+                                    var any_band = false;
+                                    var band_h = hash(hash(cb.base_layer_key, cb.view), cb.clip_key);
+                                    for (b.keys[b_start..b_end]) |bk_v| {
+                                        if (bk_v != 0) any_band = true;
+                                        band_h = hash(band_h, bk_v);
+                                    }
+                                    if (any_band) band_h = hash(hash(band_h, b.phase), b.first);
+                                    deps = hash(deps, band_h);
+                                }
+                            } else {
+                                deps = hash(deps, prior.key);
+                            }
+                            continue;
+                        }
+                        deps = hash(deps, prior.key);
+                        const source = s.items.items[src_idx];
+                        // A flat opaque box covering the entire footprint hides
+                        // all preceding variation, including rounded/AA edges.
+                        const inside = bounds(source.i.rect, -(@abs(source.i.radii[0]) + 1));
+                        uniform = source.classes == 2 and source.effect == 0 and source.flags == 0 and
+                            source.i.params[0] == 0 and source.i.color[3] == 1 and source.i.params[3] == 1 and
+                            source.i.transform0[3] == 0 and source.clip == none and std.meta.eql(inside.intersect(sample), sample);
+                        if (uniform) uniform_color = source.i.color;
                     }
-                    const source = s.items.items[src_idx];
-                    // A flat opaque box covering the entire footprint hides
-                    // all preceding variation, including rounded/AA edges.
-                    const inside = bounds(source.i.rect, -(@abs(source.i.radii[0]) + 1));
-                    uniform = source.classes == 2 and source.effect == 0 and source.flags == 0 and
-                        source.i.params[0] == 0 and source.i.color[3] == 1 and source.i.params[3] == 1 and
-                        source.i.transform0[3] == 0 and source.clip == none and std.meta.eql(inside.intersect(sample), sample);
-                    if (uniform) uniform_color = source.i.color;
                 }
                 if (!anchored and !uniform and bk.has_blur != 0) lens_input = .{ .index = j, .stamp_index = stamp_len, .key = k };
                 it.uniform_blur = uniform and it.effect == 2;
@@ -1261,6 +1480,8 @@ pub const Scene = struct {
             full = hash(full, k);
             stamps_buf[stamp_len] = .{ .key = k, .area = output, .hollow = hollowCenter(it) };
             stamp_items[stamp_len] = j;
+            const cb_slot = &chunk_bounds[stamp_len >> chunk_shift];
+            cb_slot.* = if (cb_slot.empty()) output else combine(cb_slot.*, output);
             stamp_len += 1;
             if (split == j + 1) prefix_content = full;
         }
@@ -1278,10 +1499,25 @@ pub const Scene = struct {
             }
         }
         const stamps = stamps_buf[0..stamp_len];
+        // Populate precomputed stamps for newly captured islands so subsequent replays skip keyWithSigs.
+        if (s.cached_runs.items.len > 0) {
+            for (s.cached_runs.items) |run| {
+                const run_len = run.end - run.first;
+                const aligned = if (collapse_blit) |cb| run.end <= cb.first else true;
+                if (!aligned or run.data.has_images or run.end > stamps.len) continue;
+                if (run.data.stamps.len == run_len and std.meta.eql(run.data.stamps_sigs, sigs)) continue;
+                if (run.data.stamps.len > 0) run.owner_alloc.free(run.data.stamps);
+                run.data.stamps = run.owner_alloc.dupe(Stamp, stamps[run.first..run.end]) catch &.{};
+                run.data.stamps_sigs = if (run.data.stamps.len == run_len) sigs else null;
+            }
+        }
         try r.reserveSamples(effects);
         for (0..effects) |ei| r.touchSample(ei);
         const retained = c.last_renderer == r and c.last_submission == r.submission_id and !(present and r.present_whole);
-        if (retained and c.full == full and r.valid_surface and r.cb == null and (present or r.pending_count == 0)) return .unchanged;
+        if (retained and c.full == full and r.valid_surface and r.cb == null and (present or r.pending_count == 0)) {
+            if (c.tick_fn) |tf| c.last_diff_ticks = tf() - diff_t0;
+            return .unchanged;
+        }
         const retained_base = retained and c.base == base and r.valid_surface;
         // Reuse the existing backdrop image. The same change tracking that
         // repairs overlays also handles a moving sidebar, wallpaper or resize.
@@ -1343,8 +1579,10 @@ pub const Scene = struct {
         // outside it is stale. takeStaleAreas repairs the complete damage
         // (including pending_surface) before the overlay is drawn.
         const direct_overlay = overlay_underlay != null and samples_match;
-        const direct_scroll = scrolling and !repair and
-            (samples_match or (timeline_lens and sample_inputs.items.len == 1 and scroll_inputs == 0));
+        const post_lenses = scrolling and dynamic_effects > 0 and scroll_inputs == 0 and
+            lens_input != null and lens_input.?.index >= orig_scroll_base.? and
+            sample_inputs.items.len <= dynamic_effects;
+        const direct_scroll = scrolling and !repair and (samples_match or post_lenses);
         const direct_suffix = samples_match and !repair;
         const direct_partial = !capture and !frozen and !update_prefix and mode != .whole and sample_inputs.items.len == 0;
         // A Metal drawable starts undefined. It needs a current background
@@ -1493,6 +1731,7 @@ pub const Scene = struct {
         try c.previous.ensureTotalCapacity(c.allocator, stamps.len);
         const changed_capture = capture or update_prefix or (repair and c.captured_content != prefix_content);
         if (changed_capture) try c.captured_prefix.ensureTotalCapacity(c.allocator, split);
+        if (c.tick_fn) |tf| c.last_diff_ticks = tf() - diff_t0;
         errdefer if (r.cb != null) r.abandon();
 
         var layered_submitted = false;
@@ -1639,7 +1878,7 @@ pub const Scene = struct {
             }
 
             // Fast path 3: Hardware multi-layer scroll (Base on root, ScrollRing IOSurface, fused 1-pass glass dock).
-            if (!layered_submitted and present and r.canCompositeLayers() and complete_scroll and s.overlay_pose == null and !capture and (frozen or update_prefix)) {
+            if (!layered_submitted and present and r.canCompositeLayers() and complete_scroll and collapse_blit.?.layered_clip_ok and s.overlay_pose == null and !capture and (frozen or update_prefix)) {
                 if (update_prefix or repair) {
                     if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
                     repaired_needed = if (update_prefix) blk: {
@@ -1757,9 +1996,16 @@ pub const Scene = struct {
             }
             if (r.cb == null) try r.begin();
             if (capture) {
+                const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
                 const pre = try s.compile(r, a, s.items.items[0..split], true, null);
                 const post = try s.compile(r, a, s.items.items[split..], true, null);
+                const st0: i64 = if (c.tick_fn) |tf| blk: {
+                    const now = tf();
+                    c.last_compile_ticks +|= now - ct0;
+                    break :blk now;
+                } else 0;
                 try r.submitFrame(2, &pre, &post, &.{}, present);
+                if (c.tick_fn) |tf| c.last_submit_ticks +|= tf() - st0;
                 c.stale_prefix.clearRetainingCapacity();
             } else if (frozen or update_prefix) {
                 if (!prefix_repaired and (update_prefix or repair or c.stale_prefix.items.len > 0)) {
@@ -1777,18 +2023,39 @@ pub const Scene = struct {
                         break :blk c.stale_prefix.items;
                     } else try takeStaleAreas(a, c, damage.items);
                     if (needed.len > 0) {
+                        const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
                         const prefix = try s.compile(r, a, s.items.items[0..split], true, needed);
+                        const st0: i64 = if (c.tick_fn) |tf| blk: {
+                            const now = tf();
+                            c.last_compile_ticks +|= now - ct0;
+                            break :blk now;
+                        } else 0;
                         try r.repairBackdrop(&prefix, needed);
+                        if (c.tick_fn) |tf| c.last_submit_ticks +|= tf() - st0;
                     }
                     if (update_prefix) c.stale_prefix.clearRetainingCapacity();
                 }
                 const post_items = if (prepared_scroll) |ps| ps.items else if (try s.prepareScrollBlit(a, r, c, split, item_shift, bands)) |ps| ps.items else s.items.items[split..];
+                const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
                 const post = try s.compile(r, a, post_items, true, if (direct and rebuild_drawable) null else damage.items);
+                const st0: i64 = if (c.tick_fn) |tf| blk: {
+                    const now = tf();
+                    c.last_compile_ticks +|= now - ct0;
+                    break :blk now;
+                } else 0;
                 try r.submitFrozen(@backingInt(mode), &post, damage.items, c.stale_prefix.items.len == 0, present, direct);
+                if (c.tick_fn) |tf| c.last_submit_ticks +|= tf() - st0;
             } else {
                 c.scroll_blit_valid = false;
+                const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
                 const list = try s.compile(r, a, s.items.items, true, if (mode == .whole) null else damage.items);
+                const st0: i64 = if (c.tick_fn) |tf| blk: {
+                    const now = tf();
+                    c.last_compile_ticks +|= now - ct0;
+                    break :blk now;
+                } else 0;
                 if (mode == .whole) try r.submitFrame(0, &list, null, &.{}, present) else try r.submitPartialDirect(@backingInt(mode), &list, damage.items, present, direct);
+                if (c.tick_fn) |tf| c.last_submit_ticks +|= tf() - st0;
             }
         }
         if (changed_capture) {
@@ -1818,6 +2085,7 @@ pub const Scene = struct {
             };
         }
         c.base = base;
+        c.last_damage_rects = @intCast(damage.items.len);
         c.previous.clearRetainingCapacity();
         c.previous.appendSliceAssumeCapacity(stamps);
         c.submissions += 1;
@@ -2469,12 +2737,34 @@ pub const Scene = struct {
         const y = @min(number(area.top) - q[1], q[1] + q[3] - number(area.bottom));
         return @min(x, y) >= 2 and @max(x, y) >= clip.radius + 2;
     }
-    fn opaqueClips(s: *const Scene, first: usize, area: Box) bool {
+    fn opaqueClipsUntil(s: *const Scene, first: usize, stop: usize, area: Box) bool {
         var idx = first;
-        while (idx != none) {
+        while (idx != none and idx != stop) {
             const clip = s.clips.items[idx];
             if (!opaqueClip(clip, area)) return false;
             idx = clip.parent;
+        }
+        return true;
+    }
+    fn opaqueClips(s: *const Scene, first: usize, area: Box) bool {
+        return s.opaqueClipsUntil(first, none, area);
+    }
+    fn layeredClipSafe(s: *const Scene, first: usize, view: Box, coverage: *const ScrollCoverage) bool {
+        var idx = first;
+        while (idx != none and idx < s.clips.items.len) {
+            const clip = s.clips.items[idx];
+            idx = clip.parent;
+            if (clip.radius == 0) continue;
+            if (clip.radius < 0) return false;
+            const q = clip.rect;
+            if (number(view.left) < q[0] or number(view.top) < q[1] or
+                number(view.right) > q[0] + q[2] or number(view.bottom) > q[1] + q[3]) return false;
+            for (coverage.boxes[0..coverage.count]) |region| {
+                if (region.empty()) continue;
+                const x = @min(number(region.left) - q[0], q[0] + q[2] - number(region.right));
+                const y = @min(number(region.top) - q[1], q[1] + q[3] - number(region.bottom));
+                if (@min(x, y) < 0 or @max(x, y) < clip.radius + 1) return false;
+            }
         }
         return true;
     }
@@ -2986,6 +3276,74 @@ fn addStampDamage(a: A, damage: *std.ArrayList(Box), st: Stamp) !void {
     try addArea(a, damage, st.area);
 }
 
+const StampIndex = struct {
+    base: usize,
+    head: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    next: []usize = &.{},
+
+    fn deinit(self: *StampIndex, a: A) void {
+        self.head.deinit(a);
+        if (self.next.len > 0) a.free(self.next);
+        self.* = .{ .base = 0 };
+    }
+
+    fn build(a: A, stamps: []const Stamp, start: usize, end: usize) !StampIndex {
+        const len = end - start;
+        const next = try a.alloc(usize, len);
+        errdefer a.free(next);
+        var head: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        errdefer head.deinit(a);
+        try head.ensureTotalCapacity(a, @intCast(@min(len, 65536)));
+        // Insert in reverse so head points to the earliest index and next chains forward.
+        var idx = len;
+        while (idx > 0) {
+            idx -= 1;
+            const st = stamps[start + idx];
+            if (st.key == 0 or st.area.empty()) {
+                next[idx] = none;
+                continue;
+            }
+            const gop = try head.getOrPut(a, st.key);
+            if (gop.found_existing) {
+                next[idx] = gop.value_ptr.*;
+                gop.value_ptr.* = start + idx;
+            } else {
+                next[idx] = none;
+                gop.value_ptr.* = start + idx;
+            }
+        }
+        return .{ .base = start, .head = head, .next = next };
+    }
+
+    /// Find the earliest matching stamp at index > min_idx (within max_shift).
+    /// When possible, require a 2-stamp confirmation to avoid false resync on repeated single items.
+    fn findMatch(idx: *StampIndex, haystack: []const Stamp, end: usize, needle: Stamp, needle_next: ?Stamp, min_idx: usize, max_shift: usize) ?usize {
+        if (needle.key == 0 or needle.area.empty()) return null;
+        const head_ptr = idx.head.getPtr(needle.key) orelse return null;
+        var cur = head_ptr.*;
+        // Advance list head past indices <= min_idx so repeated queries stay amortized O(1).
+        while (cur != none and cur <= min_idx) {
+            cur = idx.next[cur - idx.base];
+        }
+        head_ptr.* = cur;
+        var fallback_single: ?usize = null;
+        var steps: usize = 0;
+        while (cur != none and steps < 16) : (steps += 1) {
+            if (cur - min_idx > max_shift) break;
+            if (cur < end and std.meta.eql(haystack[cur], needle)) {
+                if (needle_next) |nn| {
+                    if (cur + 1 < end and std.meta.eql(haystack[cur + 1], nn)) return cur;
+                    if (fallback_single == null) fallback_single = cur;
+                } else {
+                    return cur;
+                }
+            }
+            cur = idx.next[cur - idx.base];
+        }
+        return fallback_single;
+    }
+};
+
 fn changedAreas(a: A, damage: *std.ArrayList(Box), old: []const Stamp, new: []const Stamp) !void {
     var i: usize = 0;
     while (i < @min(old.len, new.len) and std.meta.eql(old[i], new[i])) i += 1;
@@ -2996,22 +3354,51 @@ fn changedAreas(a: A, damage: *std.ArrayList(Box), old: []const Stamp, new: []co
         old_end -= 1;
         new_end -= 1;
     }
+    var old_index: ?StampIndex = null;
+    defer if (old_index) |*idx| idx.deinit(a);
+    var new_index: ?StampIndex = null;
+    defer if (new_index) |*idx| idx.deinit(a);
     // Only skip a subsequence in paint order. Reordered items are emitted
     // as removals/insertions, including when identical stamps occur twice.
     while (i < old_end and j < new_end) {
         if (!std.meta.eql(old[i], new[j])) {
+            var synced = false;
             for (1..17) |shift| {
                 if (shift < new_end - j and std.meta.eql(old[i], new[j + shift])) {
                     for (new[j..][0..shift]) |st| try addStampDamage(a, damage, st);
                     j += shift;
+                    synced = true;
                     break;
                 }
                 if (shift < old_end - i and std.meta.eql(old[i + shift], new[j])) {
                     for (old[i..][0..shift]) |st| try addStampDamage(a, damage, st);
                     i += shift;
+                    synced = true;
                     break;
                 }
-            } else {
+            }
+            if (!synced and (old_end - i > 16 or new_end - j > 16)) {
+                if (old_index == null) {
+                    old_index = try StampIndex.build(a, old, i, old_end);
+                    new_index = try StampIndex.build(a, new, j, new_end);
+                }
+                const old_next = if (i + 1 < old_end) old[i + 1] else null;
+                const new_next = if (j + 1 < new_end) new[j + 1] else null;
+                const ins_at = new_index.?.findMatch(new, new_end, old[i], old_next, j, 2048);
+                const del_at = old_index.?.findMatch(old, old_end, new[j], new_next, i, 2048);
+                const ins_shift = if (ins_at) |pos| pos - j else std.math.maxInt(usize);
+                const del_shift = if (del_at) |pos| pos - i else std.math.maxInt(usize);
+                if (ins_shift <= del_shift and ins_shift < std.math.maxInt(usize)) {
+                    for (new[j..][0..ins_shift]) |st| try addStampDamage(a, damage, st);
+                    j += ins_shift;
+                    synced = true;
+                } else if (del_shift < std.math.maxInt(usize)) {
+                    for (old[i..][0..del_shift]) |st| try addStampDamage(a, damage, st);
+                    i += del_shift;
+                    synced = true;
+                }
+            }
+            if (!synced) {
                 try addStampDamage(a, damage, old[i]);
                 try addStampDamage(a, damage, new[j]);
             }
@@ -4117,6 +4504,59 @@ test "live scroll repairs edits and removals across ring wrap with a moving side
     }
 }
 
+test "live streaming scroll-blit skips distant top header blur on stationary bottom edits and matches whole render" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 360, 320, 1);
+    defer r.close();
+    const reference = try R.open(null, 360, 320, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    const pal = theme.palette(.spring_missive, true);
+
+    // Frames 0..1: seed at scroll_y=20. Frames 2..4: bottom streaming line grows with dy=0 (top header must NOT re-blur!).
+    // Frame 5: auto-follow scrolls by 8px (top header MUST update and match renderWhole bit-for-bit).
+    const scroll_ys = [_]i32{ 20, 20, 20, 20, 20, 28 };
+    for (scroll_ys, 0..) |sy, frame| {
+        var s = Scene.init(a, 360, 320, .{ 0.08, 0.09, 0.12, 1 });
+        defer s.deinit();
+        // Rotating sidebar spinner in prefix before scroll_base.
+        s.moving_column = .{ .first = 0, .right = 64 };
+        try s.box(.{ 18, 24 + number(frame % 3), 10, 10 }, 5, .{ 0.9, 0.4, 0.2, 1 });
+
+        s.scroll_base = s.items.items.len;
+        try s.pushClip(.{ 72, 10, 276, 296 }, 0);
+        for (0..10) |row| {
+            const top = 16 + number(row) * 28 - number(sy);
+            const w: f32 = if (row == 8) 90 + number(frame) * 18 else 180;
+            try s.box(.{ 84, top, w, 16 }, 4, .{ 0.3, 0.55, 0.85, 1 });
+        }
+        try s.popClip();
+        s.scroll_blit = .{
+            .first = s.scroll_base.?,
+            .end = s.items.items.len,
+            .rect = .{ .left = 72, .top = 10, .right = 348, .bottom = 306 },
+            .scroll_y_px = sy,
+            .content_key = 99,
+            .recompose_window = true,
+            .live = true,
+        };
+        // Top translucent header glass over the top of the scroll area.
+        try s.backdropGlass(.{ 72, 10, 276, 36 }, 8, pal, 1);
+        _ = try s.render(r, &cache, false);
+        if (frame > 0) try std.testing.expect(cache.scroll_blit_valid and cache.scroll_bands != null);
+        // Frames 2..4 only mutated row 8 near y=220 with dy=0: top header glass (y=10..46) must reuse cached blur!
+        if (frame >= 2 and frame <= 4) {
+            try std.testing.expectEqual(@as(u32, 0), r.stats.blur_passes);
+        }
+        // Frame 5 scrolled by 8px: top header glass must refresh and match whole render!
+        if (frame == 5) {
+            try std.testing.expect(r.stats.blur_passes > 0);
+        }
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
 test "scroll coverage skips empty bands and coalesces dense text across odd boundaries" {
     const view = Box{ .left = 40, .top = 13, .right = 840, .bottom = 1014 };
     var sparse = ScrollCoverage{};
@@ -4296,4 +4736,124 @@ test "transparent premultiplied scroll-blit works over radial gradient glass bac
         }
         try std.testing.expect(max_diff <= 1);
     }
+}
+
+test "scroll-blit inside a 1px-inset rounded island clip leaves no horizontal strip seams" {
+    const a = std.testing.allocator;
+    const w = 480;
+    const h = 360;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const reference = try R.open(null, w, h, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    const offsets = [_]i32{ 0, 22, 41, 58, 73, 86, 97, 106, 113, 118, 95, 60 };
+    for (offsets, 0..) |scroll_y, frame| {
+        var s = Scene.init(a, w, h, .{ 0.96, 0.95, 0.92, 1 });
+        defer s.deinit();
+        // Non-uniform atmospheric backdrop so the scroll layer is premultiplied transparent.
+        try s.gradient(.{ 0, 0, w, h }, 0, false, .{ 0, 0, w, h }, &.{
+            .{ .at = 0, .color = .{ 0.97, 0.96, 0.93, 1 } },
+            .{ .at = 1, .color = .{ 0.92, 0.93, 0.96, 1 } },
+        });
+        // Outer rounded island clip (inset 1.25px from the 20..340 pane, simulating fractional DPI).
+        try s.pushClip(.{ 21.25, 21.25, 437.5, 317.5 }, 16.25);
+        const island_clip = s.active_clip;
+        const list_first = s.items.items.len;
+        s.scroll_base = list_first;
+        // Row list clip extends 1.25px below the rounded island clip (matching paint_below = bottom_inset).
+        try s.pushClip(.{ 20, 60, 440, 280 }, 0);
+        const row_clip = s.active_clip;
+        // Tall solid bubble spanning multiple scroll frames (like a long Bot reply).
+        try s.box(.{ 44, 72 - number(scroll_y), 320, 420 }, 16, .{ 0.87, 0.87, 0.86, 1 });
+        for (0..18) |line| {
+            const ly = 92 + number(line * 22) - number(scroll_y);
+            try s.box(.{ 64, ly, 240, 8 }, 2, .{ 0.16, 0.18, 0.22, 1 });
+        }
+        try s.popClip();
+        const rows_end = s.items.items.len;
+        s.scroll_blit = .{
+            .first = list_first,
+            .end = rows_end,
+            .rect = .{ .left = 20, .top = 60, .right = 460, .bottom = 340 },
+            .clip = island_clip,
+            .row_clip = row_clip,
+            .recompose_window = true,
+            .scroll_y_px = scroll_y,
+            .content_key = 0x77bb4321,
+        };
+        try s.popClip();
+        _ = try s.render(r, &c, false);
+        if (frame > 0) try std.testing.expect(c.scroll_blit_valid);
+        const actual = try a.alloc(u8, w * h * 4);
+        defer a.free(actual);
+        try r.readback(actual, w * 4);
+        try reference.begin();
+        try s.renderWhole(reference, false);
+        const expected = try a.alloc(u8, w * h * 4);
+        defer a.free(expected);
+        try reference.readback(expected, w * 4);
+        var max_interior_diff: u8 = 0;
+        var max_fringe_diff: u8 = 0;
+        for (0..h) |py| {
+            for (0..w) |px| {
+                const off = (py * w + px) * 4;
+                for (0..4) |ch| {
+                    const av = actual[off + ch];
+                    const ev = expected[off + ch];
+                    const d: u8 = if (av > ev) av - ev else ev - av;
+                    // On the single fractional AA boundary pixel of `island_clip` (y=338, bottom=338.75),
+                    // group-composited scroll_blit avoids double-blending overlapping items (differing by a few LSB).
+                    // Everywhere inside the island (0..338), scroll_blit must match whole render within 1 LSB.
+                    if (py == 338) {
+                        if (d > max_fringe_diff) max_fringe_diff = d;
+                    } else if (d > max_interior_diff) {
+                        max_interior_diff = d;
+                    }
+                }
+            }
+        }
+        try std.testing.expect(max_interior_diff <= 1);
+        try std.testing.expect(max_fringe_diff <= 8);
+    }
+}
+
+test "large middle insertion resynchronizes damage across distant edits without damaging untouched middle" {
+    const a = std.testing.allocator;
+    var old_stamps: std.ArrayList(Stamp) = .empty;
+    defer old_stamps.deinit(a);
+    var new_stamps: std.ArrayList(Stamp) = .empty;
+    defer new_stamps.deinit(a);
+
+    // 1. Top region (y = 0..40): new frame inserts 48 extra glyphs here (> 16 lookahead).
+    for (0..10) |idx| {
+        const st = Stamp{ .key = 100 + idx, .area = .{ .left = @intCast(idx * 8), .top = 0, .right = @intCast(idx * 8 + 8), .bottom = 20 } };
+        try old_stamps.append(a, st);
+        try new_stamps.append(a, st);
+    }
+    for (0..48) |idx| {
+        try new_stamps.append(a, .{ .key = 9000 + idx, .area = .{ .left = @intCast(80 + idx * 4), .top = 10, .right = @intCast(84 + idx * 4), .bottom = 28 } });
+    }
+    // 2. Large untouched middle region (y = 100..600): 400 identical stamps.
+    for (0..400) |idx| {
+        const y: i32 = 100 + @as(i32, @intCast(idx));
+        const st = Stamp{ .key = 2000 + idx, .area = .{ .left = 20, .top = y, .right = 300, .bottom = y + 1 } };
+        try old_stamps.append(a, st);
+        try new_stamps.append(a, st);
+    }
+    // 3. Distant edited caret at bottom (y = 760..780): breaks common suffix trimming.
+    try old_stamps.append(a, .{ .key = 50001, .area = .{ .left = 40, .top = 760, .right = 42, .bottom = 780 } });
+    try new_stamps.append(a, .{ .key = 50002, .area = .{ .left = 40, .top = 760, .right = 42, .bottom = 780 } });
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var damage: std.ArrayList(Box) = .empty;
+    try changedAreas(arena.allocator(), &damage, old_stamps.items, new_stamps.items);
+
+    const middle = Box{ .left = 20, .top = 100, .right = 300, .bottom = 500 };
+    for (damage.items) |box| {
+        try std.testing.expect(box.intersect(middle).empty());
+    }
+    try std.testing.expect(damage.items.len >= 2);
 }

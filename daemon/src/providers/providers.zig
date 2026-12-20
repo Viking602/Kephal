@@ -342,7 +342,96 @@ pub const ProviderConfig = struct {
     id: []u8,
     base_url: []u8,
     api_key: []u8,
+    headers: []EnvPair = &.{},
+
+    fn deinit(self: ProviderConfig, a: Allocator) void {
+        a.free(self.id);
+        a.free(self.base_url);
+        a.free(self.api_key);
+        for (self.headers) |h| {
+            a.free(h.key);
+            a.free(h.value);
+        }
+        if (self.headers.len > 0) a.free(self.headers);
+    }
 };
+
+fn isSafeUrlPathToken(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    for (s) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn parseBridgeTarget(rest: []const u8) struct { pid: []const u8, path_session: []const u8 } {
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const pid = rest[0..slash];
+    const tail = rest[slash..];
+    if (std.mem.startsWith(u8, tail, "/_ses/")) {
+        const after = tail["/_ses/".len..];
+        const end = std.mem.indexOfScalar(u8, after, '/') orelse after.len;
+        const cand = after[0..end];
+        if (isSafeUrlPathToken(cand)) return .{ .pid = pid, .path_session = cand };
+    }
+    return .{ .pid = pid, .path_session = "" };
+}
+
+fn isReservedProxyHeader(name: []const u8) bool {
+    const reserved = [_][]const u8{
+        "content-type",
+        "authorization",
+        "x-api-key",
+        "anthropic-version",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        proxy_token_header,
+    };
+    for (reserved) |r| if (std.ascii.eqlIgnoreCase(name, r)) return true;
+    return false;
+}
+
+fn appendHeaderIfMissing(a: Allocator, list: *std.ArrayList(http.HeaderKV), name: []const u8, value: []const u8) !void {
+    const k = std.mem.trim(u8, name, " \t\r\n");
+    const v = std.mem.trim(u8, value, " \t\r\n");
+    if (k.len == 0 or v.len == 0) return;
+    if (std.mem.indexOfAny(u8, k, "\r\n") != null or std.mem.indexOfAny(u8, v, "\r\n") != null) return;
+    for (list.items) |existing| {
+        if (std.ascii.eqlIgnoreCase(existing.name, k)) return;
+    }
+    try list.append(a, .{ .name = k, .value = v });
+}
+
+fn appendBridgeHeaders(
+    a: Allocator,
+    list: *std.ArrayList(http.HeaderKV),
+    req: http.HttpRequest,
+    prov_headers: []const EnvPair,
+    path_session: []const u8,
+) !void {
+    // 1. Incoming per-request OpenCode routing headers take highest precedence so concurrent
+    // threads sharing one provider entry keep isolated session IDs.
+    if (req.header("x-opencode-session")) |ses| {
+        try appendHeaderIfMissing(a, list, "x-opencode-session", ses);
+    }
+    if (req.header("x-opencode-org-id")) |org| {
+        try appendHeaderIfMissing(a, list, "x-opencode-org-id", org);
+    }
+    // 2. Provider-configured custom headers (+ OAuth org), never overriding reserved auth/framing
+    // headers or an incoming per-request header.
+    for (prov_headers) |ph| {
+        if (isReservedProxyHeader(ph.key)) continue;
+        try appendHeaderIfMissing(a, list, ph.key, ph.value);
+    }
+    // 3. Fallback to the loopback URL `/_ses/<id>` session segment if neither request header
+    // nor user-configured provider header provided `x-opencode-session`.
+    if (path_session.len > 0) {
+        try appendHeaderIfMissing(a, list, "x-opencode-session", path_session);
+    }
+}
 
 pub const ProviderProxy = struct {
     allocator: Allocator,
@@ -377,11 +466,7 @@ pub const ProviderProxy = struct {
         self.stopping.store(true, .release);
         if (self.server) |s| s.stop();
         var it = self.providers.valueIterator();
-        while (it.next()) |p| {
-            self.allocator.free(p.id);
-            self.allocator.free(p.base_url);
-            self.allocator.free(p.api_key);
-        }
+        while (it.next()) |p| p.deinit(self.allocator);
         self.providers.deinit(self.allocator);
         self.allocator.free(self.home_dir);
         self.allocator.destroy(self);
@@ -393,20 +478,81 @@ pub const ProviderProxy = struct {
     }
 
     pub fn registerProvider(self: *ProviderProxy, id: []const u8, base_url: []const u8, api_key: []const u8) !void {
+        return self.registerProviderWithHeaders(id, base_url, api_key, &.{});
+    }
+
+    pub fn registerProviderWithHeaders(
+        self: *ProviderProxy,
+        id: []const u8,
+        base_url: []const u8,
+        api_key: []const u8,
+        headers: []const EnvPair,
+    ) !void {
+        const a = self.allocator;
+        const id_c = try a.dupe(u8, id);
+        errdefer a.free(id_c);
+        const url_c = try a.dupe(u8, base_url);
+        errdefer a.free(url_c);
+        const key_c = try a.dupe(u8, api_key);
+        errdefer a.free(key_c);
+        var hdrs_c: []EnvPair = &.{};
+        var copied: usize = 0;
+        errdefer {
+            for (hdrs_c[0..copied]) |h| {
+                a.free(h.key);
+                a.free(h.value);
+            }
+            if (hdrs_c.len > 0) a.free(hdrs_c);
+        }
+        if (headers.len > 0) {
+            hdrs_c = try a.alloc(EnvPair, headers.len);
+            for (headers) |h| {
+                const k = try a.dupe(u8, h.key);
+                errdefer a.free(k);
+                const v = try a.dupe(u8, h.value);
+                hdrs_c[copied] = .{ .key = k, .value = v };
+                copied += 1;
+            }
+        }
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.providers.fetchRemove(id)) |old| {
-            self.allocator.free(old.value.id);
-            self.allocator.free(old.value.base_url);
-            self.allocator.free(old.value.api_key);
+        if (!self.providers.contains(id)) try self.providers.ensureUnusedCapacity(a, 1);
+        if (self.providers.fetchRemove(id)) |old| old.value.deinit(a);
+        self.providers.putAssumeCapacity(id_c, .{ .id = id_c, .base_url = url_c, .api_key = key_c, .headers = hdrs_c });
+    }
+
+    fn snapshotProviderAlloc(self: *ProviderProxy, a: Allocator, pid: []const u8) !?ProviderConfig {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const prov = self.providers.get(pid) orelse return null;
+        const id_c = try a.dupe(u8, prov.id);
+        errdefer a.free(id_c);
+        const url_c = try a.dupe(u8, prov.base_url);
+        errdefer a.free(url_c);
+        const key_c = try a.dupe(u8, prov.api_key);
+        errdefer a.free(key_c);
+        var hdrs_c: []EnvPair = &.{};
+        var copied: usize = 0;
+        errdefer {
+            for (hdrs_c[0..copied]) |h| {
+                a.free(h.key);
+                a.free(h.value);
+            }
+            if (hdrs_c.len > 0) a.free(hdrs_c);
         }
-        const id_c = try self.allocator.dupe(u8, id);
-        errdefer self.allocator.free(id_c);
-        const url_c = try self.allocator.dupe(u8, base_url);
-        errdefer self.allocator.free(url_c);
-        const key_c = try self.allocator.dupe(u8, api_key);
-        try self.providers.put(self.allocator, id_c, .{ .id = id_c, .base_url = url_c, .api_key = key_c });
+        if (prov.headers.len > 0) {
+            hdrs_c = try a.alloc(EnvPair, prov.headers.len);
+            for (prov.headers) |h| {
+                const k = try a.dupe(u8, h.key);
+                errdefer a.free(k);
+                const v = try a.dupe(u8, h.value);
+                hdrs_c[copied] = .{ .key = k, .value = v };
+                copied += 1;
+            }
+        }
+        return .{ .id = id_c, .base_url = url_c, .api_key = key_c, .headers = hdrs_c };
     }
 
     fn extractRequestToken(req: http.HttpRequest) []const u8 {
@@ -470,44 +616,39 @@ pub const ProviderProxy = struct {
         // Anthropic Messages -> OpenAI Chat Completions bridge (`/_kephal/anthropic-openai/{providerID}/...`)
         // so Claude Code can execute OpenAI-compatible third-party custom providers seamlessly.
         if (std.mem.startsWith(u8, req.target, "/_kephal/anthropic-openai/")) {
-            const rest = req.target["/_kephal/anthropic-openai/".len..];
-            const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-            const pid = rest[0..slash];
-            const io = std.Io.Threaded.global_single_threaded.io();
-            self.mu.lockUncancelable(io);
-            const prov = self.providers.get(pid);
-            const up_url = if (prov) |p| std.fmt.allocPrint(a, "{s}/chat/completions", .{std.mem.trimEnd(u8, p.base_url, "/")}) catch null else null;
-            const up_key = if (prov) |p| a.dupe(u8, p.api_key) catch null else null;
-            self.mu.unlock(io);
-            defer if (up_url) |u| a.free(u);
-            defer if (up_key) |k| a.free(k);
-            if (up_url == null) {
+            const target_info = parseBridgeTarget(req.target["/_kephal/anthropic-openai/".len..]);
+            const prov = (self.snapshotProviderAlloc(a, target_info.pid) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 500, "application/json", "{\"error\":\"out of memory\"}");
+                return;
+            }) orelse {
                 http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"unknown provider\"}");
                 return;
-            }
+            };
+            defer prov.deinit(a);
+            const up_url = std.fmt.allocPrint(a, "{s}/chat/completions", .{std.mem.trimEnd(u8, prov.base_url, "/")}) catch return;
+            defer a.free(up_url);
             const translated = translateAnthropicToChatRequestAlloc(a, req.body) catch {
                 http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"invalid anthropic messages payload\"}");
                 return;
             };
             defer a.free(translated);
-            var req_hdrs: [2]http.HeaderKV = undefined;
-            var hdr_n: usize = 0;
-            req_hdrs[hdr_n] = .{ .name = "Content-Type", .value = "application/json" };
-            hdr_n += 1;
-            const auth_hdr = if (up_key.?.len > 0) (std.fmt.allocPrint(a, "Bearer {s}", .{up_key.?}) catch return) else null;
+            var req_hdrs: std.ArrayList(http.HeaderKV) = .empty;
+            defer req_hdrs.deinit(a);
+            req_hdrs.append(a, .{ .name = "Content-Type", .value = "application/json" }) catch return;
+            const auth_hdr = if (prov.api_key.len > 0) (std.fmt.allocPrint(a, "Bearer {s}", .{prov.api_key}) catch return) else null;
             defer if (auth_hdr) |ah| a.free(ah);
             if (auth_hdr) |ah| {
-                req_hdrs[hdr_n] = .{ .name = "Authorization", .value = ah };
-                hdr_n += 1;
+                req_hdrs.append(a, .{ .name = "Authorization", .value = ah }) catch return;
             }
+            appendBridgeHeaders(a, &req_hdrs, req, prov.headers, target_info.path_session) catch return;
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayChatToAnthropicStream(a, cfd, up_url.?, req_hdrs[0..hdr_n], translated, &self.stopping);
+                relayChatToAnthropicStream(a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
                 .method = "POST",
-                .url = up_url.?,
-                .headers = req_hdrs[0..hdr_n],
+                .url = up_url,
+                .headers = req_hdrs.items,
                 .body = translated,
                 .timeout_ms = 60_000,
                 .cancel = &self.stopping,
@@ -527,50 +668,44 @@ pub const ProviderProxy = struct {
         // Codex Responses -> Anthropic Messages bridge (`/_kephal/codex-anthropic/{providerID}/...`)
         // so Codex can also execute Anthropic-protocol third-party custom providers.
         if (std.mem.startsWith(u8, req.target, "/_kephal/codex-anthropic/")) {
-            const rest = req.target["/_kephal/codex-anthropic/".len..];
-            const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-            const pid = rest[0..slash];
-            const io = std.Io.Threaded.global_single_threaded.io();
-            self.mu.lockUncancelable(io);
-            const prov = self.providers.get(pid);
-            const up_url = if (prov) |p| blk: {
-                const trimmed = std.mem.trimEnd(u8, p.base_url, "/");
-                if (std.ascii.endsWithIgnoreCase(trimmed, "/v1")) {
-                    break :blk std.fmt.allocPrint(a, "{s}/messages", .{trimmed}) catch null;
-                }
-                break :blk std.fmt.allocPrint(a, "{s}/v1/messages", .{trimmed}) catch null;
-            } else null;
-            const up_key = if (prov) |p| a.dupe(u8, p.api_key) catch null else null;
-            self.mu.unlock(io);
-            defer if (up_url) |u| a.free(u);
-            defer if (up_key) |k| a.free(k);
-            if (up_url == null) {
+            const target_info = parseBridgeTarget(req.target["/_kephal/codex-anthropic/".len..]);
+            const prov = (self.snapshotProviderAlloc(a, target_info.pid) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 500, "application/json", "{\"error\":\"out of memory\"}");
+                return;
+            }) orelse {
                 http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"unknown provider\"}");
                 return;
-            }
+            };
+            defer prov.deinit(a);
+            const up_url = blk: {
+                const trimmed = std.mem.trimEnd(u8, prov.base_url, "/");
+                if (std.ascii.endsWithIgnoreCase(trimmed, "/v1")) {
+                    break :blk std.fmt.allocPrint(a, "{s}/messages", .{trimmed}) catch return;
+                }
+                break :blk std.fmt.allocPrint(a, "{s}/v1/messages", .{trimmed}) catch return;
+            };
+            defer a.free(up_url);
             const translated = translateResponsesToAnthropicRequestAlloc(a, req.body) catch {
                 http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"invalid responses payload\"}");
                 return;
             };
             defer a.free(translated);
-            var req_hdrs: [3]http.HeaderKV = undefined;
-            var hdr_n: usize = 0;
-            req_hdrs[hdr_n] = .{ .name = "Content-Type", .value = "application/json" };
-            hdr_n += 1;
-            req_hdrs[hdr_n] = .{ .name = "anthropic-version", .value = "2023-06-01" };
-            hdr_n += 1;
-            if (up_key.?.len > 0) {
-                req_hdrs[hdr_n] = .{ .name = "x-api-key", .value = up_key.? };
-                hdr_n += 1;
+            var req_hdrs: std.ArrayList(http.HeaderKV) = .empty;
+            defer req_hdrs.deinit(a);
+            req_hdrs.append(a, .{ .name = "Content-Type", .value = "application/json" }) catch return;
+            req_hdrs.append(a, .{ .name = "anthropic-version", .value = "2023-06-01" }) catch return;
+            if (prov.api_key.len > 0) {
+                req_hdrs.append(a, .{ .name = "x-api-key", .value = prov.api_key }) catch return;
             }
+            appendBridgeHeaders(a, &req_hdrs, req, prov.headers, target_info.path_session) catch return;
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayAnthropicToResponsesStream(a, cfd, up_url.?, req_hdrs[0..hdr_n], translated, &self.stopping);
+                relayAnthropicToResponsesStream(a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
                 .method = "POST",
-                .url = up_url.?,
-                .headers = req_hdrs[0..hdr_n],
+                .url = up_url,
+                .headers = req_hdrs.items,
                 .body = translated,
                 .timeout_ms = 60_000,
                 .cancel = &self.stopping,
@@ -588,46 +723,41 @@ pub const ProviderProxy = struct {
             return;
         }
         if (std.mem.startsWith(u8, req.target, "/_kephal/codex-chat/")) {
-            const rest = req.target["/_kephal/codex-chat/".len..];
-            const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-            const pid = rest[0..slash];
-            const io = std.Io.Threaded.global_single_threaded.io();
-            self.mu.lockUncancelable(io);
-            const prov = self.providers.get(pid);
-            const up_url = if (prov) |p| std.fmt.allocPrint(a, "{s}/chat/completions", .{std.mem.trimEnd(u8, p.base_url, "/")}) catch null else null;
-            const up_key = if (prov) |p| a.dupe(u8, p.api_key) catch null else null;
-            self.mu.unlock(io);
-            defer if (up_url) |u| a.free(u);
-            defer if (up_key) |k| a.free(k);
-            if (up_url == null) {
+            const target_info = parseBridgeTarget(req.target["/_kephal/codex-chat/".len..]);
+            const prov = (self.snapshotProviderAlloc(a, target_info.pid) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 500, "application/json", "{\"error\":\"out of memory\"}");
+                return;
+            }) orelse {
                 http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"unknown provider\"}");
                 return;
-            }
+            };
+            defer prov.deinit(a);
+            const up_url = std.fmt.allocPrint(a, "{s}/chat/completions", .{std.mem.trimEnd(u8, prov.base_url, "/")}) catch return;
+            defer a.free(up_url);
             const translated = translateResponsesToChatRequestAlloc(a, req.body) catch {
                 http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"invalid responses payload\"}");
                 return;
             };
             defer a.free(translated);
-            var req_hdrs: [2]http.HeaderKV = undefined;
-            var hdr_n: usize = 0;
-            req_hdrs[hdr_n] = .{ .name = "Content-Type", .value = "application/json" };
-            hdr_n += 1;
-            const auth_hdr = if (up_key.?.len > 0) (std.fmt.allocPrint(a, "Bearer {s}", .{up_key.?}) catch return) else null;
+            var req_hdrs: std.ArrayList(http.HeaderKV) = .empty;
+            defer req_hdrs.deinit(a);
+            req_hdrs.append(a, .{ .name = "Content-Type", .value = "application/json" }) catch return;
+            const auth_hdr = if (prov.api_key.len > 0) (std.fmt.allocPrint(a, "Bearer {s}", .{prov.api_key}) catch return) else null;
             defer if (auth_hdr) |ah| a.free(ah);
             if (auth_hdr) |ah| {
-                req_hdrs[hdr_n] = .{ .name = "Authorization", .value = ah };
-                hdr_n += 1;
+                req_hdrs.append(a, .{ .name = "Authorization", .value = ah }) catch return;
             }
+            appendBridgeHeaders(a, &req_hdrs, req, prov.headers, target_info.path_session) catch return;
             // Codex asks for a stream; answer with Responses API events as
             // upstream chunks arrive.
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayStream(a, cfd, up_url.?, req_hdrs[0..hdr_n], translated, &self.stopping);
+                relayStream(a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
                 .method = "POST",
-                .url = up_url.?,
-                .headers = req_hdrs[0..hdr_n],
+                .url = up_url,
+                .headers = req_hdrs.items,
                 .body = translated,
                 .timeout_ms = 60_000,
                 .cancel = &self.stopping,
@@ -2570,11 +2700,73 @@ fn computeRouteFingerprint(args: []const []const u8, env_vars: []const EnvPair, 
 /// Responses endpoint) and Chat Completions (`openai-completions` / `multi`
 /// bridged through the local loopback proxy).
 /// Returns null when no enabled custom provider serves `model`.
+fn hasCustomHeaderFold(item_obj: std.json.ObjectMap, name: []const u8) bool {
+    const hv = item_obj.get("headers") orelse return false;
+    if (hv != .object) return false;
+    var it = hv.object.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* != .string) continue;
+        const hk = std.mem.trim(u8, kv.key_ptr.*, " \t\r\n");
+        const hv_s = std.mem.trim(u8, kv.value_ptr.string, " \t\r\n");
+        if (hk.len > 0 and hv_s.len > 0 and std.ascii.eqlIgnoreCase(hk, name)) return true;
+    }
+    return false;
+}
+
+fn formatOpenCodeSessionHeaderAlloc(a: Allocator, session_hint: []const u8) !?[]u8 {
+    const clean = std.mem.trim(u8, session_hint, " \t\r\n");
+    if (clean.len == 0 or std.mem.indexOfAny(u8, clean, "\r\n") != null) return null;
+    if (std.mem.startsWith(u8, clean, "ses_")) return try a.dupe(u8, clean);
+    return try std.fmt.allocPrint(a, "ses_{s}", .{clean});
+}
+
+fn collectStaticProviderHeadersAlloc(a: Allocator, item_obj: std.json.ObjectMap, oauth_org: []const u8) ![]EnvPair {
+    var list: std.ArrayList(EnvPair) = .empty;
+    errdefer {
+        for (list.items) |h| {
+            a.free(h.key);
+            a.free(h.value);
+        }
+        list.deinit(a);
+    }
+    var has_org = false;
+    if (item_obj.get("headers")) |hv| if (hv == .object) {
+        var hit = hv.object.iterator();
+        while (hit.next()) |kv| {
+            if (kv.value_ptr.* != .string) continue;
+            const hk = std.mem.trim(u8, kv.key_ptr.*, " \t\r\n");
+            const hv_str = std.mem.trim(u8, kv.value_ptr.string, " \t\r\n");
+            if (hk.len == 0 or hv_str.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(hk, "x-opencode-org-id")) has_org = true;
+            const kd = try a.dupe(u8, hk);
+            errdefer a.free(kd);
+            const vd = try a.dupe(u8, hv_str);
+            try list.append(a, .{ .key = kd, .value = vd });
+        }
+    };
+    if (oauth_org.len > 0 and !has_org) {
+        const kd = try a.dupe(u8, "x-opencode-org-id");
+        errdefer a.free(kd);
+        const vd = try a.dupe(u8, oauth_org);
+        try list.append(a, .{ .key = kd, .value = vd });
+    }
+    return list.toOwnedSlice(a);
+}
+
+fn freeEnvPairs(a: Allocator, pairs: []const EnvPair) void {
+    for (pairs) |p| {
+        a.free(p.key);
+        a.free(p.value);
+    }
+    if (pairs.len > 0) a.free(pairs);
+}
+
 pub fn codexRouteAlloc(
     a: Allocator,
     data_dir: []const u8,
     settings_json: []const u8,
     model: []const u8,
+    session_hint: []const u8,
     child_env: ?*const std.process.Environ.Map,
 ) !?CodexRoute {
     if (model.len == 0) return null;
@@ -2637,7 +2829,8 @@ pub fn codexRouteAlloc(
         const use_direct_responses = is_responses or (is_multi and (resp_proto_url.len > 0 or is_magpie or modelPrefersResponses(m_obj)));
 
         // Resolve API credential (OAuth for OpenCode Go or API key / $ENV ref).
-        const adapter = detectQuotaAdapter(pid, if (base_url.len > 0) base_url else resp_proto_url);
+        const adapter_url = if (base_url.len > 0) base_url else if (resp_proto_url.len > 0) resp_proto_url else chat_proto_url;
+        const adapter = detectQuotaAdapter(pid, adapter_url);
         const is_oauth = std.ascii.eqlIgnoreCase(qJsonStr(item.object, "auth_mode"), "oauth");
         var resolved_key: []u8 = &.{};
         defer if (resolved_key.len > 0) a.free(resolved_key);
@@ -2712,10 +2905,18 @@ pub fn codexRouteAlloc(
                 try env_vars.append(a, .{ .key = env_key_name, .value = env_val });
             }
 
-            // Forward custom headers (+ x-opencode-org-id when OAuth org is present).
+            // Forward custom headers (+ x-opencode-org-id when OAuth org is present + x-opencode-session for OpenCode Go).
+            const is_opencode_go = std.mem.eql(u8, adapter, "opencode-go");
+            const oc_session = if (is_opencode_go and !hasCustomHeaderFold(item.object, "x-opencode-session"))
+                try formatOpenCodeSessionHeaderAlloc(a, session_hint)
+            else
+                null;
+            defer if (oc_session) |s| a.free(s);
+
             var hdr_buf: std.ArrayList(u8) = .empty;
             defer hdr_buf.deinit(a);
             var hdr_count: usize = 0;
+            const has_org = hasCustomHeaderFold(item.object, "x-opencode-org-id");
             if (item.object.get("headers")) |hv| if (hv == .object) {
                 var hit = hv.object.iterator();
                 while (hit.next()) |kv| {
@@ -2734,11 +2935,19 @@ pub fn codexRouteAlloc(
                     hdr_count += 1;
                 }
             };
-            if (oauth_org.len > 0) {
+            if (oauth_org.len > 0 and !has_org) {
                 const qv = try tomlQuoteAlloc(a, oauth_org);
                 defer a.free(qv);
                 if (hdr_count > 0) try hdr_buf.appendSlice(a, ", ");
                 try hdr_buf.appendSlice(a, "\"x-opencode-org-id\" = ");
+                try hdr_buf.appendSlice(a, qv);
+                hdr_count += 1;
+            }
+            if (oc_session) |ses| {
+                const qv = try tomlQuoteAlloc(a, ses);
+                defer a.free(qv);
+                if (hdr_count > 0) try hdr_buf.appendSlice(a, ", ");
+                try hdr_buf.appendSlice(a, "\"x-opencode-session\" = ");
                 try hdr_buf.appendSlice(a, qv);
                 hdr_count += 1;
             }
@@ -2776,20 +2985,53 @@ pub fn codexRouteAlloc(
             break :blk base_url;
         } else continue;
 
+        const static_hdrs = try collectStaticProviderHeadersAlloc(a, item.object, oauth_org);
+        defer freeEnvPairs(a, static_hdrs);
         const proxy = try sharedProxy(data_dir);
-        try proxy.registerProvider(pid, upstream_url, resolved_key);
+        try proxy.registerProviderWithHeaders(pid, upstream_url, resolved_key, static_hdrs);
         const base = try proxy.baseUrlAlloc(a);
         defer a.free(base);
         const proxy_route = if (is_anthropic) "codex-anthropic" else "codex-chat";
+
+        const is_opencode_go = std.mem.eql(u8, adapter, "opencode-go");
+        const oc_session = if (is_opencode_go and !hasCustomHeaderFold(item.object, "x-opencode-session"))
+            try formatOpenCodeSessionHeaderAlloc(a, session_hint)
+        else
+            null;
+        defer if (oc_session) |s| a.free(s);
+
+        var hdr_buf: std.ArrayList(u8) = .empty;
+        defer hdr_buf.deinit(a);
+        try hdr_buf.print(a, "\"{s}\" = \"{s}\"", .{ proxy_token_header, @as([]const u8, &proxy.token) });
+        if (oauth_org.len > 0 and !hasCustomHeaderFold(item.object, "x-opencode-org-id")) {
+            const qv = try tomlQuoteAlloc(a, oauth_org);
+            defer a.free(qv);
+            try hdr_buf.appendSlice(a, ", \"x-opencode-org-id\" = ");
+            try hdr_buf.appendSlice(a, qv);
+        }
+        if (oc_session) |ses| {
+            const qv = try tomlQuoteAlloc(a, ses);
+            defer a.free(qv);
+            try hdr_buf.appendSlice(a, ", \"x-opencode-session\" = ");
+            try hdr_buf.appendSlice(a, qv);
+        }
+        const bridge_base = if (oc_session) |ses|
+            (if (isSafeUrlPathToken(ses))
+                try std.fmt.allocPrint(a, "{s}/_kephal/{s}/{s}/_ses/{s}", .{ base, proxy_route, pid, ses })
+            else
+                try std.fmt.allocPrint(a, "{s}/_kephal/{s}/{s}", .{ base, proxy_route, pid }))
+        else
+            try std.fmt.allocPrint(a, "{s}/_kephal/{s}/{s}", .{ base, proxy_route, pid });
+        defer a.free(bridge_base);
 
         const q_name = try tomlQuoteAlloc(a, display_name);
         defer a.free(q_name);
         const values = [_][]u8{
             try std.fmt.allocPrint(a, "model_provider=\"kephal-{s}\"", .{pid}),
             try std.fmt.allocPrint(a, "model_providers.kephal-{s}.name={s}", .{ pid, q_name }),
-            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.base_url=\"{s}/_kephal/{s}/{s}\"", .{ pid, base, proxy_route, pid }),
+            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.base_url=\"{s}\"", .{ pid, bridge_base }),
             try std.fmt.allocPrint(a, "model_providers.kephal-{s}.wire_api=\"responses\"", .{pid}),
-            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.http_headers={{ \"{s}\" = \"{s}\" }}", .{ pid, proxy_token_header, @as([]const u8, &proxy.token) }),
+            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.http_headers={{ {s} }}", .{ pid, hdr_buf.items }),
         };
         for (values) |v| {
             try args.append(a, try a.dupe(u8, "-c"));
@@ -2839,6 +3081,7 @@ pub fn claudeRouteAlloc(
     data_dir: []const u8,
     settings_json: []const u8,
     model: []const u8,
+    session_hint: []const u8,
     child_env: ?*const std.process.Environ.Map,
 ) !?ClaudeRoute {
     if (model.len == 0) return null;
@@ -2943,6 +3186,13 @@ pub fn claudeRouteAlloc(
             env_vars.deinit(a);
         }
 
+        const is_opencode_go = std.mem.eql(u8, adapter, "opencode-go");
+        const oc_session = if (is_opencode_go and !hasCustomHeaderFold(item.object, "x-opencode-session"))
+            try formatOpenCodeSessionHeaderAlloc(a, session_hint)
+        else
+            null;
+        defer if (oc_session) |s| a.free(s);
+
         if (direct_anthropic) {
             const target_url: []const u8 = if (anth_proto_url.len > 0)
                 anth_proto_url
@@ -2961,6 +3211,7 @@ pub fn claudeRouteAlloc(
             }
             var hdrs: std.ArrayList(u8) = .empty;
             defer hdrs.deinit(a);
+            const has_org = hasCustomHeaderFold(item.object, "x-opencode-org-id");
             if (item.object.get("headers")) |hv| if (hv == .object) {
                 var hit = hv.object.iterator();
                 while (hit.next()) |kv| {
@@ -2972,9 +3223,13 @@ pub fn claudeRouteAlloc(
                     try hdrs.print(a, "{s}: {s}", .{ hk, hv_str });
                 }
             };
-            if (oauth_org.len > 0) {
+            if (oauth_org.len > 0 and !has_org) {
                 if (hdrs.items.len > 0) try hdrs.append(a, '\n');
                 try hdrs.print(a, "x-opencode-org-id: {s}", .{oauth_org});
+            }
+            if (oc_session) |ses| {
+                if (hdrs.items.len > 0) try hdrs.append(a, '\n');
+                try hdrs.print(a, "x-opencode-session: {s}", .{ses});
             }
             if (hdrs.items.len > 0) {
                 try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_CUSTOM_HEADERS"), .value = try a.dupe(u8, hdrs.items) });
@@ -2988,12 +3243,33 @@ pub fn claudeRouteAlloc(
                 bridge_owned = try std.fmt.allocPrint(a, "{s}/openai", .{base_url});
                 break :blk bridge_owned.?;
             } else base_url;
+            const static_hdrs = try collectStaticProviderHeadersAlloc(a, item.object, oauth_org);
+            defer freeEnvPairs(a, static_hdrs);
             const proxy = try sharedProxy(data_dir);
-            try proxy.registerProvider(pid, bridge_url, resolved_key);
+            try proxy.registerProviderWithHeaders(pid, bridge_url, resolved_key, static_hdrs);
             const base = try proxy.baseUrlAlloc(a);
             defer a.free(base);
-            try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_BASE_URL"), .value = try std.fmt.allocPrint(a, "{s}/_kephal/anthropic-openai/{s}", .{ base, pid }) });
+            const anth_url = if (oc_session) |ses|
+                (if (isSafeUrlPathToken(ses))
+                    try std.fmt.allocPrint(a, "{s}/_kephal/anthropic-openai/{s}/_ses/{s}", .{ base, pid, ses })
+                else
+                    try std.fmt.allocPrint(a, "{s}/_kephal/anthropic-openai/{s}", .{ base, pid }))
+            else
+                try std.fmt.allocPrint(a, "{s}/_kephal/anthropic-openai/{s}", .{ base, pid });
+            try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_BASE_URL"), .value = anth_url });
             try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_AUTH_TOKEN"), .value = try a.dupe(u8, &proxy.token) });
+            var hdrs: std.ArrayList(u8) = .empty;
+            defer hdrs.deinit(a);
+            if (oauth_org.len > 0 and !hasCustomHeaderFold(item.object, "x-opencode-org-id")) {
+                try hdrs.print(a, "x-opencode-org-id: {s}", .{oauth_org});
+            }
+            if (oc_session) |ses| {
+                if (hdrs.items.len > 0) try hdrs.append(a, '\n');
+                try hdrs.print(a, "x-opencode-session: {s}", .{ses});
+            }
+            if (hdrs.items.len > 0) {
+                try env_vars.append(a, .{ .key = try a.dupe(u8, "ANTHROPIC_CUSTOM_HEADERS"), .value = try a.dupe(u8, hdrs.items) });
+            }
         }
 
         const up_model = try a.dupe(u8, matched_id);
@@ -3065,6 +3341,7 @@ pub fn piRouteAlloc(
     data_dir: []const u8,
     settings_json: []const u8,
     model: []const u8,
+    session_hint: []const u8,
     child_env: ?*const std.process.Environ.Map,
 ) !?PiRoute {
     if (model.len == 0 or data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return null;
@@ -3114,7 +3391,15 @@ pub fn piRouteAlloc(
                     }
                     const m_obj = matched_obj orelse continue;
 
-                    const adapter = detectQuotaAdapter(pid, base_url);
+                    const pi_probe_url = if (base_url.len > 0)
+                        base_url
+                    else if (protocolUrl(item.object, "openai-responses").len > 0)
+                        protocolUrl(item.object, "openai-responses")
+                    else if (protocolUrl(item.object, "openai-completions").len > 0)
+                        protocolUrl(item.object, "openai-completions")
+                    else
+                        protocolUrl(item.object, "anthropic-messages");
+                    const adapter = detectQuotaAdapter(pid, pi_probe_url);
                     const is_oauth = std.ascii.eqlIgnoreCase(qJsonStr(item.object, "auth_mode"), "oauth");
                     var resolved_key: []u8 = &.{};
                     defer if (resolved_key.len > 0) a.free(resolved_key);
@@ -3210,7 +3495,14 @@ pub fn piRouteAlloc(
                     try rb.fieldString(a, &of, "baseUrl", target_url);
                     try rb.fieldString(a, &of, "api", pi_api);
                     try rb.fieldString(a, &of, "apiKey", key_out);
-                    if (oauth_org.len > 0 or (item.object.get("headers") != null and item.object.get("headers").? == .object)) {
+                    const is_opencode_go = std.mem.eql(u8, adapter, "opencode-go");
+                    const oc_session = if (is_opencode_go and !hasCustomHeaderFold(item.object, "x-opencode-session"))
+                        try formatOpenCodeSessionHeaderAlloc(a, session_hint)
+                    else
+                        null;
+                    defer if (oc_session) |s| a.free(s);
+                    const has_org = hasCustomHeaderFold(item.object, "x-opencode-org-id");
+                    if (oauth_org.len > 0 or oc_session != null or (item.object.get("headers") != null and item.object.get("headers").? == .object)) {
                         try rb.fieldKey(a, &of, "headers");
                         var hf = true;
                         try rb.beginObject(a);
@@ -3223,7 +3515,8 @@ pub fn piRouteAlloc(
                                 if (hk.len > 0 and hv_s.len > 0) try rb.fieldString(a, &hf, hk, hv_s);
                             }
                         };
-                        if (oauth_org.len > 0) try rb.fieldString(a, &hf, "x-opencode-org-id", oauth_org);
+                        if (oauth_org.len > 0 and !has_org) try rb.fieldString(a, &hf, "x-opencode-org-id", oauth_org);
+                        if (oc_session) |ses| try rb.fieldString(a, &hf, "x-opencode-session", ses);
                         try rb.endObject(a);
                     }
                     try rb.fieldKey(a, &of, "models");
@@ -3462,7 +3755,8 @@ fn detectQuotaAdapter(id: []const u8, base_url: []const u8) []const u8 {
     if (std.ascii.endsWithIgnoreCase(host, "opencode.ai") or
         std.ascii.startsWithIgnoreCase(path, "/inference/go") or
         std.ascii.startsWithIgnoreCase(path, "/zen/go") or
-        std.ascii.eqlIgnoreCase(id, "opencode-go"))
+        std.ascii.eqlIgnoreCase(id, "opencode-go") or
+        std.ascii.startsWithIgnoreCase(id, "opencode-go-"))
     {
         return "opencode-go";
     }
@@ -3740,6 +4034,13 @@ fn fetchProviderQuotaEntryJsonAlloc(
 
 /// Fetches live quota/balance telemetry for enabled custom model providers (60s cache unless `force`).
 pub fn fetchProviderQuotasJsonAlloc(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8, force: bool) ![]u8 {
+    return fetchProviderQuotasJsonAllocMode(a, data_dir, settings_wrapper_json, force, false);
+}
+
+/// Fetches quota/balance telemetry for enabled custom model providers.
+/// When `cached_only` is true and a cache entry exists for the current settings,
+/// returns the cached snapshot immediately from RAM without network I/O.
+pub fn fetchProviderQuotasJsonAllocMode(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8, force: bool, cached_only: bool) ![]u8 {
     if (std.mem.eql(u8, data_dir, ":memory:")) {
         return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
     }
@@ -3752,7 +4053,7 @@ pub fn fetchProviderQuotasJsonAlloc(a: Allocator, data_dir: []const u8, settings
         g_quota_cache.mu.lockUncancelable(io);
         defer g_quota_cache.mu.unlock(io);
         if (g_quota_cache.json) |cached| {
-            if (g_quota_cache.cfg_hash == cfg_hash and (now_ms - g_quota_cache.cached_at_ms) < 60_000) {
+            if (g_quota_cache.cfg_hash == cfg_hash and (cached_only or (now_ms - g_quota_cache.cached_at_ms) < 60_000)) {
                 return a.dupe(u8, cached);
             }
         }
@@ -4067,7 +4368,7 @@ test "Issue #24: codexRouteAlloc routes openai-responses custom providers direct
     ;
 
     // 1. Bare model ID matches openai-responses provider and routes directly (not via local chat proxy).
-    const route1 = (try codexRouteAlloc(a, ":memory:", settings, "gpt-5.4", &env)) orelse return error.ExpectedRoute;
+    const route1 = (try codexRouteAlloc(a, ":memory:", settings, "gpt-5.4", "", &env)) orelse return error.ExpectedRoute;
     defer route1.deinit(a);
     const joined = try std.mem.join(a, "\n", route1.args);
     defer a.free(joined);
@@ -4084,12 +4385,12 @@ test "Issue #24: codexRouteAlloc routes openai-responses custom providers direct
     try std.testing.expectEqualStrings("gpt-5.4", route1.upstream_model.?);
 
     // 2. Prefixed provider/model strips the provider prefix for upstream model ID.
-    const route2 = (try codexRouteAlloc(a, ":memory:", settings, "opencode-go/gpt-5.4", &env)) orelse return error.ExpectedRoute;
+    const route2 = (try codexRouteAlloc(a, ":memory:", settings, "opencode-go/gpt-5.4", "", &env)) orelse return error.ExpectedRoute;
     defer route2.deinit(a);
     try std.testing.expectEqualStrings("gpt-5.4", route2.upstream_model.?);
 
     // 3. Provider scoped to non-codex agent is ignored.
-    try std.testing.expect((try codexRouteAlloc(a, ":memory:", settings, "only-claude", &env)) == null);
+    try std.testing.expect((try codexRouteAlloc(a, ":memory:", settings, "only-claude", "", &env)) == null);
 }
 
 test "Issue #23: OpenCode Go quota strips protocol path suffixes and reports diagnosable HTTP errors" {
@@ -4377,24 +4678,24 @@ test "provider policy: codexRouteAlloc and claudeRouteAlloc support all protocol
     defer stopSharedProxy();
 
     // Codex can route Anthropic & Google custom providers through local bridge.
-    const c_anth = (try codexRouteAlloc(a, ":memory:", settings, "anth/claude-sonnet-4-6", &env)) orelse return error.ExpectedRoute;
+    const c_anth = (try codexRouteAlloc(a, ":memory:", settings, "anth/claude-sonnet-4-6", "", &env)) orelse return error.ExpectedRoute;
     defer c_anth.deinit(a);
     const c_anth_joined = try std.mem.join(a, "\n", c_anth.args);
     defer a.free(c_anth_joined);
     try std.testing.expect(std.mem.indexOf(u8, c_anth_joined, "/_kephal/codex-anthropic/anth") != null);
 
-    const c_gem = (try codexRouteAlloc(a, ":memory:", settings, "gem/gemini-2.5-pro", &env)) orelse return error.ExpectedRoute;
+    const c_gem = (try codexRouteAlloc(a, ":memory:", settings, "gem/gemini-2.5-pro", "", &env)) orelse return error.ExpectedRoute;
     defer c_gem.deinit(a);
     const c_gem_joined = try std.mem.join(a, "\n", c_gem.args);
     defer a.free(c_gem_joined);
     try std.testing.expect(std.mem.indexOf(u8, c_gem_joined, "/_kephal/codex-chat/gem") != null);
 
     // Claude can route multi-protocol DeepSeek natively via /anthropic and Google via /_kephal/anthropic-openai.
-    const cl_ds = (try claudeRouteAlloc(a, ":memory:", settings, "ds/deepseek-chat", &env)) orelse return error.ExpectedRoute;
+    const cl_ds = (try claudeRouteAlloc(a, ":memory:", settings, "ds/deepseek-chat", "", &env)) orelse return error.ExpectedRoute;
     defer cl_ds.deinit(a);
     try std.testing.expectEqualStrings("https://api.deepseek.com/anthropic", cl_ds.env_vars[0].value);
 
-    const cl_gem = (try claudeRouteAlloc(a, ":memory:", settings, "gem/gemini-2.5-pro", &env)) orelse return error.ExpectedRoute;
+    const cl_gem = (try claudeRouteAlloc(a, ":memory:", settings, "gem/gemini-2.5-pro", "", &env)) orelse return error.ExpectedRoute;
     defer cl_gem.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, cl_gem.env_vars[0].value, "/_kephal/anthropic-openai/gem") != null);
 
@@ -4423,6 +4724,171 @@ test "provider policy: only Codex OAuth can be shared and is enabled by default"
     try std.testing.expectEqualStrings("gpt-5.4", codexOAuthModelId("gpt-5.4").?);
     try std.testing.expect(codexOAuthModelId("claude-sonnet-4-6") == null);
     try std.testing.expect(codexOAuthModelId("gemini-4-neon") == null);
+}
+
+test "Issue #59: OpenCode Go routes inject x-opencode-session for Claude, Codex, Pi and forward through loopback bridges" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    defer stopSharedProxy();
+
+    const settings =
+        \\{"settings":{"model_providers":[
+        \\  {"id":"opencode-go","name":"OpenCode Go","api":"openai-completions","base_url":"https://opencode.ai/zen/go/v1","api_key":"sk-go","enabled":true,"models":[{"id":"subq-savant-1.4-free","enabled":true}]},
+        \\  {"id":"opencode-go-resp","name":"OpenCode Go Resp","api":"openai-responses","base_url":"https://opencode.ai/inference/go/openai/v1","api_key":"sk-go","enabled":true,"models":[{"id":"gpt-5.4","enabled":true}]},
+        \\  {"id":"opencode-go-custom","name":"OpenCode Go Custom","api":"openai-responses","base_url":"https://opencode.ai/inference/go/openai/v1","api_key":"sk-go","headers":{"X-OpenCode-Session":"ses_user_fixed"},"enabled":true,"models":[{"id":"fixed-model","enabled":true}]},
+        \\  {"id":"other","name":"Other","api":"openai-completions","base_url":"https://api.example.invalid/v1","api_key":"sk-other","enabled":true,"models":[{"id":"plain-model","enabled":true}]}
+        \\]}}
+    ;
+
+    // 1. Claude -> OpenAI bridge under OpenCode Go injects x-opencode-session via ANTHROPIC_CUSTOM_HEADERS and /_ses/ path.
+    const cl_go = (try claudeRouteAlloc(a, ":memory:", settings, "opencode-go/subq-savant-1.4-free", "thr-59", &env)) orelse return error.ExpectedRoute;
+    defer cl_go.deinit(a);
+    var cl_url: []const u8 = "";
+    var cl_hdrs: []const u8 = "";
+    for (cl_go.env_vars) |ev| {
+        if (std.mem.eql(u8, ev.key, "ANTHROPIC_BASE_URL")) cl_url = ev.value;
+        if (std.mem.eql(u8, ev.key, "ANTHROPIC_CUSTOM_HEADERS")) cl_hdrs = ev.value;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, cl_url, "/_kephal/anthropic-openai/opencode-go/_ses/ses_thr-59") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cl_hdrs, "x-opencode-session: ses_thr-59") != null);
+
+    // 2. Non-OpenCode-Go provider stays unchanged (no x-opencode-session, no /_ses/).
+    const cl_other = (try claudeRouteAlloc(a, ":memory:", settings, "other/plain-model", "thr-59", &env)) orelse return error.ExpectedRoute;
+    defer cl_other.deinit(a);
+    for (cl_other.env_vars) |ev| {
+        try std.testing.expect(std.mem.indexOf(u8, ev.value, "x-opencode-session") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ev.value, "/_ses/") == null);
+    }
+
+    // 3. Codex direct Responses (API-key-only, no OAuth org) + Codex->Chat bridge both inject x-opencode-session.
+    const cx_direct = (try codexRouteAlloc(a, ":memory:", settings, "opencode-go-resp/gpt-5.4", "thr-59", &env)) orelse return error.ExpectedRoute;
+    defer cx_direct.deinit(a);
+    const cx_direct_joined = try std.mem.join(a, "\n", cx_direct.args);
+    defer a.free(cx_direct_joined);
+    try std.testing.expect(std.mem.indexOf(u8, cx_direct_joined, "\"x-opencode-session\" = \"ses_thr-59\"") != null);
+
+    const cx_bridge = (try codexRouteAlloc(a, ":memory:", settings, "opencode-go/subq-savant-1.4-free", "run-59", &env)) orelse return error.ExpectedRoute;
+    defer cx_bridge.deinit(a);
+    const cx_bridge_joined = try std.mem.join(a, "\n", cx_bridge.args);
+    defer a.free(cx_bridge_joined);
+    try std.testing.expect(std.mem.indexOf(u8, cx_bridge_joined, "/_kephal/codex-chat/opencode-go/_ses/ses_run-59") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cx_bridge_joined, "\"x-opencode-session\" = \"ses_run-59\"") != null);
+
+    // 4. Existing user-configured x-opencode-session header is preserved and never overwritten.
+    const cx_fixed = (try codexRouteAlloc(a, ":memory:", settings, "opencode-go-custom/fixed-model", "thr-59", &env)) orelse return error.ExpectedRoute;
+    defer cx_fixed.deinit(a);
+    const cx_fixed_joined = try std.mem.join(a, "\n", cx_fixed.args);
+    defer a.free(cx_fixed_joined);
+    try std.testing.expect(std.mem.indexOf(u8, cx_fixed_joined, "ses_user_fixed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cx_fixed_joined, "ses_thr-59") == null);
+
+    // 5. Pi route writes x-opencode-session into isolated models.json for OpenCode Go only.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_dir);
+    const pi_go = (try piRouteAlloc(a, tmp_dir, settings, "opencode-go/subq-savant-1.4-free", "thr-59", &env)) orelse return error.ExpectedRoute;
+    defer pi_go.deinit(a);
+    const pi_models_path = try std.fs.path.join(a, &.{ pi_go.agent_dir, "models.json" });
+    defer a.free(pi_models_path);
+    const pi_models_raw = try std.Io.Dir.cwd().readFileAlloc(io, pi_models_path, a, .limited(64 * 1024));
+    defer a.free(pi_models_raw);
+    try std.testing.expect(std.mem.indexOf(u8, pi_models_raw, "\"x-opencode-session\":\"ses_thr-59\"") != null);
+
+    // 6. Live loopback bridge test: both /_kephal/anthropic-openai and /_kephal/codex-chat forward
+    // x-opencode-session (via header or /_ses/ path fallback) and x-opencode-org-id to upstream.
+    if (builtin.os.tag != .windows) {
+        const Upstream = struct {
+            last_session: [128]u8 = @splat(0),
+            last_session_len: usize = 0,
+            last_org: [128]u8 = @splat(0),
+            last_org_len: usize = 0,
+            fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.last_session_len = 0;
+                self.last_org_len = 0;
+                if (req.header("x-opencode-session")) |v| {
+                    const n = @min(v.len, self.last_session.len);
+                    @memcpy(self.last_session[0..n], v[0..n]);
+                    self.last_session_len = n;
+                }
+                if (req.header("x-opencode-org-id")) |v| {
+                    const n = @min(v.len, self.last_org.len);
+                    @memcpy(self.last_org[0..n], v[0..n]);
+                    self.last_org_len = n;
+                }
+                http.LoopbackServer.writeResponse(
+                    std.heap.page_allocator,
+                    cfd,
+                    200,
+                    "application/json",
+                    "{\"id\":\"c1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
+                );
+            }
+        };
+        var up: Upstream = .{};
+        const up_srv = try http.LoopbackServer.start(a, &up, Upstream.handle);
+        defer up_srv.stop();
+        const up_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{up_srv.port});
+        defer a.free(up_base);
+
+        const proxy = try ProviderProxy.start(a, tmp_dir);
+        defer proxy.stop();
+        try proxy.registerProviderWithHeaders("opencode-go", up_base, "sk-go", &.{
+            .{ .key = "x-opencode-org-id", .value = "org-42" },
+        });
+        const base = try proxy.baseUrlAlloc(a);
+        defer a.free(base);
+
+        // Claude bridge with /_ses/ fallback (no incoming x-opencode-session header).
+        const anth_url = try std.fmt.allocPrint(a, "{s}/_kephal/anthropic-openai/opencode-go/_ses/ses_thr-59/v1/messages", .{base});
+        defer a.free(anth_url);
+        const r1 = try http.fetch(a, .{
+            .method = "POST",
+            .url = anth_url,
+            .headers = &.{
+                .{ .name = "x-api-key", .value = &proxy.token },
+                .{ .name = "Content-Type", .value = "application/json" },
+            },
+            .body = "{\"model\":\"subq-savant-1.4-free\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            .timeout_ms = 5000,
+        });
+        defer r1.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), r1.status);
+        try std.testing.expectEqualStrings("ses_thr-59", up.last_session[0..up.last_session_len]);
+        try std.testing.expectEqualStrings("org-42", up.last_org[0..up.last_org_len]);
+
+        // Codex-chat bridge with explicit incoming x-opencode-session header overriding path fallback.
+        const cx_url = try std.fmt.allocPrint(a, "{s}/_kephal/codex-chat/opencode-go/responses", .{base});
+        defer a.free(cx_url);
+        const r2 = try http.fetch(a, .{
+            .method = "POST",
+            .url = cx_url,
+            .headers = &.{
+                .{ .name = proxy_token_header, .value = &proxy.token },
+                .{ .name = "Content-Type", .value = "application/json" },
+                .{ .name = "x-opencode-session", .value = "ses_codex-99" },
+            },
+            .body = "{\"model\":\"subq-savant-1.4-free\",\"input\":\"hi\"}",
+            .timeout_ms = 5000,
+        });
+        defer r2.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), r2.status);
+        try std.testing.expectEqualStrings("ses_codex-99", up.last_session[0..up.last_session_len]);
+        try std.testing.expectEqualStrings("org-42", up.last_org[0..up.last_org_len]);
+
+        // Verify snapshotProviderAlloc cleans up all partial allocations on any OOM point.
+        const OomCheck = struct {
+            fn run(alloc: Allocator, p: *ProviderProxy) !void {
+                if (try p.snapshotProviderAlloc(alloc, "opencode-go")) |snap| {
+                    defer snap.deinit(alloc);
+                }
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, OomCheck.run, .{proxy});
+    }
 }
 
 test {
