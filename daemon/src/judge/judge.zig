@@ -59,6 +59,14 @@ pub const Response = struct {
     input_tokens: i64 = 0,
     output_tokens: i64 = 0,
     latency_ms: i64 = 0,
+
+    /// Only an explicit probability may authorize an action.
+    pub fn probability(self: *const Response, key: []const u8) ?f64 {
+        const answer = self.answers.get(key) orelse return null;
+        if (answer.type.len != 0 and !std.mem.eql(u8, answer.type, "noul")) return null;
+        const p = answer.noul orelse return null;
+        return if (p >= 0 and p <= 1) p else null;
+    }
 };
 
 fn trim(s: []const u8) []const u8 {
@@ -157,6 +165,12 @@ fn buildProvider(ar: Allocator, obj: std.json.ObjectMap, preferred_model: []cons
 /// Resolve the active Jev provider and opt-in feature flags from daemon `settings_json`.
 /// All returned slices live in `ar`.
 pub fn resolveConfig(ar: Allocator, settings_json: []const u8) Config {
+    return resolveForModel(ar, settings_json, "");
+}
+
+/// A named provider is an endpoint constraint. Only unqualified requests
+/// without a configured provider may select the first available Jev endpoint.
+pub fn resolveForModel(ar: Allocator, settings_json: []const u8, model_override: []const u8) Config {
     const trimmed = trim(settings_json);
     if (trimmed.len < 2 or trimmed[0] != '{') return .{};
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, ar, trimmed, .{ .allocate = .alloc_always }) catch return .{};
@@ -174,59 +188,25 @@ pub fn resolveConfig(ar: Allocator, settings_json: []const u8) Config {
         cfg.bot_approval_enabled = jsonBool(jv.object, "bot_approval_enabled", false);
     };
 
+    const model = trim(model_override);
+    if (std.mem.indexOfScalar(u8, model, '/')) |slash| {
+        preferred_provider = trim(model[0..slash]);
+        preferred_model = trim(model[slash + 1 ..]);
+        if (preferred_provider.len == 0 or preferred_model.len == 0) return cfg;
+    } else if (model.len != 0) {
+        preferred_model = model;
+    }
     const mp = root.get("model_providers") orelse return cfg;
     if (mp != .array) return cfg;
 
-    var first_match: ?std.json.ObjectMap = null;
-    var exact_match: ?std.json.ObjectMap = null;
     for (mp.array.items) |it| {
         if (it != .object) continue;
         if (!jsonBool(it.object, "enabled", false)) continue;
         if (catalog.normalizeApi(jsonStr(it.object, "api")) != .jev) continue;
         if (catalog.Url.parse(jsonStr(it.object, "base_url")) == null) continue;
-        if (first_match == null) first_match = it.object;
-        if (preferred_provider.len > 0 and std.ascii.eqlIgnoreCase(jsonStr(it.object, "id"), preferred_provider)) {
-            exact_match = it.object;
-            break;
-        }
-    }
-    const chosen = exact_match orelse first_match orelse return cfg;
-    cfg.provider = buildProvider(ar, chosen, preferred_model);
-    return cfg;
-}
-
-/// Resolve a specific Jev provider/model override (e.g. a DAG node selecting `"typesafe-jev/jev-1.16.0"`).
-pub fn resolveForModel(ar: Allocator, settings_json: []const u8, model_override: []const u8) Config {
-    var cfg = resolveConfig(ar, settings_json);
-    const trimmed_model = trim(model_override);
-    if (trimmed_model.len == 0 or cfg.provider == null) return cfg;
-
-    // If model_override specifies "<provider_id>/<model_id>", prefer that enabled Jev provider.
-    if (std.mem.indexOfScalar(u8, trimmed_model, '/')) |slash| {
-        const pid = trim(trimmed_model[0..slash]);
-        const mid = trim(trimmed_model[slash + 1 ..]);
-        if (pid.len > 0 and mid.len > 0) {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, ar, trim(settings_json), .{ .allocate = .alloc_always }) catch null;
-            if (parsed != null and parsed.? == .object) {
-                const root = if (parsed.?.object.get("settings")) |s| (if (s == .object) s.object else parsed.?.object) else parsed.?.object;
-                if (root.get("model_providers")) |mp| if (mp == .array) {
-                    for (mp.array.items) |it| {
-                        if (it != .object or !jsonBool(it.object, "enabled", false)) continue;
-                        if (catalog.normalizeApi(jsonStr(it.object, "api")) != .jev) continue;
-                        if (std.ascii.eqlIgnoreCase(jsonStr(it.object, "id"), pid)) {
-                            if (buildProvider(ar, it.object, mid)) |p| {
-                                cfg.provider = p;
-                                return cfg;
-                            }
-                        }
-                    }
-                };
-            }
-        }
-    }
-
-    if (cfg.provider) |*p| {
-        p.model = stripProviderPrefix(p.id, trimmed_model);
+        if (preferred_provider.len != 0 and !std.ascii.eqlIgnoreCase(jsonStr(it.object, "id"), preferred_provider)) continue;
+        cfg.provider = buildProvider(ar, it.object, preferred_model);
+        break;
     }
     return cfg;
 }
@@ -412,6 +392,39 @@ test "resolveConfig enforces configured Jev provider gate and parses URL, auth, 
     try t.expectEqualStrings("openjev", enabled.provider.?.id);
     try t.expectEqualStrings("http://127.0.0.1:8790/v1/systemone", enabled.provider.?.endpoint);
     try t.expectEqualStrings("openjev-9b", enabled.provider.?.model);
+}
+
+test "explicit Jev endpoints cannot fall back to another provider" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const settings =
+        \\{"jev":{"provider_id":"local","dag_judge_enabled":true},"model_providers":[
+        \\ {"id":"local","api":"jev","base_url":"http://localhost:8790","enabled":true},
+        \\ {"id":"off","api":"jev","base_url":"https://disabled.invalid","enabled":false},
+        \\ {"id":"bad","api":"jev","base_url":"","enabled":true},
+        \\ {"id":"other","api":"jev","base_url":"https://other.invalid","enabled":true}]}
+    ;
+    for ([_][]const u8{ "missing/m", "off/m", "bad/m", "local/", "/m" }) |name| {
+        try std.testing.expect(!resolveForModel(ar, settings, name).canUseForDag());
+    }
+    const selected = resolveForModel(ar, settings, "other/m").provider.?;
+    try std.testing.expectEqualStrings("other", selected.id);
+    try std.testing.expectEqualStrings("m", selected.model);
+    try std.testing.expectEqualStrings("local", resolveForModel(ar, settings, "m").provider.?.id);
+}
+
+test "partial Jev approvals never imply zero risk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const resp = try parseResponse(arena.allocator(),
+        \\{"answers":{"decision":{"choice":"acceptForSession","confidence":0.98},
+        \\ "wrong":{"type":"choice","noul":0},"invalid":{"noul":-1},"safe":{"type":"noul","noul":0}}}
+    , 0);
+    for ([_][]const u8{ "is_dangerous", "decision", "wrong", "invalid" }) |key| {
+        try std.testing.expect(resp.probability(key) == null);
+    }
+    try std.testing.expectEqual(@as(f64, 0), resp.probability("safe").?);
 }
 
 test "parseResponse decodes choice, noul, probabilities, confidence, and usage" {
