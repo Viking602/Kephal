@@ -565,7 +565,7 @@ test "navigator tooltip carries consistent local timestamps for unloaded and loa
     const ts_run_fb = b.chat.timestamp("2026-12-19T15:01:02Z").?;
     const now_unix = @divFloor(b.chat.timestamp("2026-12-19T15:16:27Z").?, 1_000_000);
 
-    // Distinct full local timestamps (`YYYY-MM-DD HH:MM:SS`) separate day-before-yesterday, yesterday, and today.
+    // Distinct local timestamps (`MM-DD HH:MM:SS`) separate day-before-yesterday, yesterday, and today.
     const lbl_prev2 = try b.chat.formatLocalTimestamp(a, ts_prev2);
     defer a.free(lbl_prev2);
     const lbl_prev1 = try b.chat.formatLocalTimestamp(a, ts_prev1);
@@ -574,9 +574,9 @@ test "navigator tooltip carries consistent local timestamps for unloaded and loa
     defer a.free(lbl_today);
     try t.expect(!std.mem.eql(u8, lbl_prev2, lbl_prev1));
     try t.expect(!std.mem.eql(u8, lbl_prev1, lbl_today));
-    try t.expectEqual(@as(usize, 19), lbl_prev2.len); // YYYY-MM-DD HH:MM:SS
-    try t.expectEqual(@as(usize, 19), lbl_prev1.len); // YYYY-MM-DD HH:MM:SS
-    try t.expectEqual(@as(usize, 19), lbl_today.len); // YYYY-MM-DD HH:MM:SS
+    try t.expectEqual(@as(usize, 14), lbl_prev2.len); // MM-DD HH:MM:SS
+    try t.expectEqual(@as(usize, 14), lbl_prev1.len); // MM-DD HH:MM:SS
+    try t.expectEqual(@as(usize, 14), lbl_today.len); // MM-DD HH:MM:SS
 
     const c = try b.C.init(a, null);
     defer c.deinit();

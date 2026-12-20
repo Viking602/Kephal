@@ -4624,13 +4624,12 @@ fn formatLocalHHMM(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) });
 }
 
-/// Format a microsecond UTC timestamp in local time (`YYYY-MM-DD HH:MM:SS`)
+/// Format a microsecond UTC timestamp in local time (`MM-DD HH:MM:SS`)
 /// for hover-revealed turn/message and navigator timestamps.
 pub fn formatLocalTimestamp(a: std.mem.Allocator, us: i64) ![]const u8 {
     const secs = @divFloor(us, 1_000_000);
     const t = clockAt(secs) orelse return "";
-    return std.fmt.allocPrint(a, "{d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
-        t.year + 1900,
+    return std.fmt.allocPrint(a, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
         @as(u8, @intCast(t.mon + 1)),
         @as(u8, @intCast(t.mday)),
         @as(u8, @intCast(t.hour)),
@@ -7860,24 +7859,23 @@ test "hovering turn header shows right-aligned start time and hovering user bubb
     const now_same_day = @divFloor(timestamp("2026-12-19T15:05:00Z").?, 1_000_000);
     const same_day_str = try formatLocalTimestamp(a, ts_same_day);
     defer a.free(same_day_str);
-    try t.expectEqual(@as(usize, 19), same_day_str.len); // YYYY-MM-DD HH:MM:SS
-    try t.expectEqual(@as(u8, '-'), same_day_str[4]);
-    try t.expectEqual(@as(u8, '-'), same_day_str[7]);
-    try t.expectEqual(@as(u8, ' '), same_day_str[10]);
-    try t.expectEqual(@as(u8, ':'), same_day_str[13]);
-    try t.expectEqual(@as(u8, ':'), same_day_str[16]);
+    try t.expectEqual(@as(usize, 14), same_day_str.len); // MM-DD HH:MM:SS
+    try t.expectEqual(@as(u8, '-'), same_day_str[2]);
+    try t.expectEqual(@as(u8, ' '), same_day_str[5]);
+    try t.expectEqual(@as(u8, ':'), same_day_str[8]);
+    try t.expectEqual(@as(u8, ':'), same_day_str[11]);
 
     const ts_prev_day = timestamp("2026-12-18T14:58:56Z").?;
     const prev_day_str = try formatLocalTimestamp(a, ts_prev_day);
     defer a.free(prev_day_str);
-    try t.expectEqual(@as(usize, 19), prev_day_str.len); // YYYY-MM-DD HH:MM:SS
+    try t.expectEqual(@as(usize, 14), prev_day_str.len); // MM-DD HH:MM:SS
     try t.expect(!std.mem.eql(u8, same_day_str, prev_day_str));
 
-    const ts_prev_year = timestamp("2025-12-18T14:58:56Z").?;
-    const prev_year_str = try formatLocalTimestamp(a, ts_prev_year);
-    defer a.free(prev_year_str);
-    try t.expectEqual(@as(usize, 19), prev_year_str.len); // YYYY-MM-DD HH:MM:SS
-    try t.expect(!std.mem.eql(u8, prev_day_str, prev_year_str));
+    const ts_prev_month = timestamp("2025-11-18T14:58:56Z").?;
+    const prev_month_str = try formatLocalTimestamp(a, ts_prev_month);
+    defer a.free(prev_month_str);
+    try t.expectEqual(@as(usize, 14), prev_month_str.len); // MM-DD HH:MM:SS
+    try t.expect(!std.mem.eql(u8, prev_day_str, prev_month_str));
 
     const c = try b.C.init(a, null);
     defer c.deinit();
