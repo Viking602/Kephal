@@ -29,6 +29,18 @@ case "$host_arch" in
     *) host_zig_target="" ;;
 esac
 
+macos_sdk=""
+if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
+    macos_sdk="${KEPHAL_MACOS_SDK:-${SDKROOT:-}}"
+    if [ -z "$macos_sdk" ]; then
+        macos_sdk=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)
+    fi
+    if [ -z "$macos_sdk" ]; then
+        echo "error: unable to locate macOS SDK for cross-compiling $KEPHAL_ZIG_TARGET" >&2
+        exit 1
+    fi
+fi
+
 (
     cd "$root/gui"
     if [ "${KEPHAL_GUI_FAST_BUILD:-0}" = "1" ]; then
@@ -37,7 +49,7 @@ esac
         set -- build gui "-Doptimize=${KEPHAL_OPTIMIZE:-ReleaseFast}" --search-prefix "$prefix"
     fi
     if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
-        set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
+        set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET" "-Dmacos-sdk=$macos_sdk"
     fi
     if [ -n "${KEPHAL_VERSION:-}" ]; then
         ver="${KEPHAL_VERSION#v}"
@@ -111,7 +123,7 @@ if [ "$gui_only" = false ]; then
         cd "$root/daemon"
         set -- build "-Doptimize=${KEPHAL_DAEMON_OPTIMIZE:-${KEPHAL_OPTIMIZE:-ReleaseFast}}"
         if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
-            set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
+            set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET" "-Dmacos-sdk=$macos_sdk"
         fi
         if [ -n "${KEPHAL_VERSION:-}" ]; then
             ver="${KEPHAL_VERSION#v}"

@@ -51,6 +51,7 @@ pub fn build(b: *std.Build) void {
     const hot_opt: std.builtin.OptimizeMode = if (fast_build) .ReleaseFast else optimize;
     const view_opt: std.builtin.OptimizeMode = if (fast_build) .ReleaseSmall else optimize;
     const os_tag = target.result.os.tag;
+    const macos_sdk = resolveMacOsSdk(b, target);
 
     const dep = b.dependency("zui", .{ .target = target, .optimize = hot_opt });
     // Only the Vulkan backend needs Vulkan headers and translate-C step.
@@ -186,6 +187,7 @@ pub fn build(b: *std.Build) void {
     });
     gpu_mod.addImport("zui", zui);
     if (os_tag == .macos) {
+        addMacOsSdk(b, gpu_mod, macos_sdk);
         gpu_mod.linkSystemLibrary("objc", .{});
         gpu_mod.linkFramework("CoreFoundation", .{});
         gpu_mod.linkFramework("Foundation", .{});
@@ -206,6 +208,7 @@ pub fn build(b: *std.Build) void {
         .optimize = view_opt,
         .link_libc = true,
     });
+    if (os_tag == .macos) addMacOsSdk(b, app_mod, macos_sdk);
 
     var core_mod: *std.Build.Module = undefined;
     var rich_mod: *std.Build.Module = undefined;
@@ -220,6 +223,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         if (os_tag == .macos and std.mem.eql(u8, name, "rich")) {
+            addMacOsSdk(b, module, macos_sdk);
             module.linkFramework("ImageIO", .{});
             module.linkFramework("CoreGraphics", .{});
             module.linkFramework("CoreFoundation", .{});
@@ -261,12 +265,14 @@ pub fn build(b: *std.Build) void {
             platform.linkSystemLibrary(lib_name, .{ .use_pkg_config = .no });
         }
     } else if (os_tag == .macos) {
+        addMacOsSdk(b, platform, macos_sdk);
         platform.addCSourceFile(.{
             .file = b.path("src/platform/macos.m"),
             .flags = &.{"-fobjc-arc"},
         });
         // Opt-in: this test opens a real AppKit window and needs a GUI session.
         const window_test = b.createModule(.{ .target = target, .optimize = view_opt, .link_libc = true });
+        addMacOsSdk(b, window_test, macos_sdk);
         window_test.addCSourceFile(.{
             .file = b.path("src/platform/macos_window_test.m"),
             .flags = &.{"-fobjc-arc"},
@@ -291,6 +297,7 @@ pub fn build(b: *std.Build) void {
         .optimize = hot_opt,
         .link_libc = true,
     });
+    if (os_tag == .macos) addMacOsSdk(b, ui, macos_sdk);
     ui.addImport("platform", platform);
     ui.addImport("gpu", gpu_mod);
     ui.addImport("zui", zui);
@@ -444,6 +451,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    if (os_tag == .macos) addMacOsSdk(b, bench_mod, macos_sdk);
     inline for (.{ "core", "rich", "app", "ui", "workbench", "workspace", "unicode" }) |m| {
         bench_mod.addImport(m, app_mod.import_table.get(m).?);
     }
@@ -472,6 +480,35 @@ pub fn build(b: *std.Build) void {
     } else {
         smoke_step.dependOn(&b.addFail("Live GPU smoke test requires Windows or macOS display session").step);
     }
+}
+
+fn resolveMacOsSdk(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
+    const opt = b.option([]const u8, "macos-sdk", "Path to macOS SDK (used when cross-compiling for macOS)");
+    if (target.result.os.tag != .macos) return null;
+    if (opt) |sdk| {
+        if (sdk.len > 0) return sdk;
+    }
+    if (b.graph.environ_map.get("KEPHAL_MACOS_SDK")) |sdk| {
+        if (sdk.len > 0) return sdk;
+    }
+    if (!target.query.isNative()) {
+        if (b.graph.environ_map.get("SDKROOT")) |sdk| {
+            if (sdk.len > 0) return sdk;
+        }
+        if (b.graph.host.result.os.tag == .macos) {
+            if (std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result)) |sdk| {
+                if (sdk.len > 0) return sdk;
+            }
+        }
+    }
+    return null;
+}
+
+fn addMacOsSdk(b: *std.Build, mod: *std.Build.Module, macos_sdk: ?[]const u8) void {
+    const sdk = macos_sdk orelse return;
+    mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
+    mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
+    mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
 }
 
 /// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.

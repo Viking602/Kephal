@@ -20,6 +20,7 @@ pub fn build(b: *std.Build) void {
     const qr_lib = tp_dep.artifact("kephal_qrcodegen");
 
     const version = b.option([]const u8, "version", "Application version stamped into the binary") orelse "0.2.0";
+    const macos_sdk = resolveMacOsSdk(b, target);
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
     const deps: ModuleDeps = .{
@@ -29,6 +30,7 @@ pub fn build(b: *std.Build) void {
         .assets = assets_mod,
         .build_options = build_options,
         .libs = &.{ sqlite_lib, zstd_lib, qr_lib },
+        .macos_sdk = macos_sdk,
     };
     const daemon_mod = daemonModule(b, deps);
 
@@ -88,7 +90,37 @@ const ModuleDeps = struct {
     assets: *std.Build.Module,
     build_options: *std.Build.Step.Options,
     libs: []const *std.Build.Step.Compile,
+    macos_sdk: ?[]const u8,
 };
+
+fn resolveMacOsSdk(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
+    const opt = b.option([]const u8, "macos-sdk", "Path to macOS SDK (used when cross-compiling for macOS)");
+    if (target.result.os.tag != .macos) return null;
+    if (opt) |sdk| {
+        if (sdk.len > 0) return sdk;
+    }
+    if (b.graph.environ_map.get("KEPHAL_MACOS_SDK")) |sdk| {
+        if (sdk.len > 0) return sdk;
+    }
+    if (!target.query.isNative()) {
+        if (b.graph.environ_map.get("SDKROOT")) |sdk| {
+            if (sdk.len > 0) return sdk;
+        }
+        if (b.graph.host.result.os.tag == .macos) {
+            if (std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result)) |sdk| {
+                if (sdk.len > 0) return sdk;
+            }
+        }
+    }
+    return null;
+}
+
+fn addMacOsSdk(b: *std.Build, mod: *std.Build.Module, macos_sdk: ?[]const u8) void {
+    const sdk = macos_sdk orelse return;
+    mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
+    mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
+    mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
+}
 
 /// The daemon root module (src/main.zig) with its imports and libraries.
 fn daemonModule(b: *std.Build, deps: ModuleDeps) *std.Build.Module {
@@ -108,6 +140,7 @@ fn daemonModule(b: *std.Build, deps: ModuleDeps) *std.Build.Module {
             mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }
     } else if (os_tag == .macos or os_tag == .linux) {
+        if (os_tag == .macos) addMacOsSdk(b, mod, deps.macos_sdk);
         mod.linkSystemLibrary("curl", .{});
     }
     return mod;

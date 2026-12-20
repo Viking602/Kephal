@@ -105,8 +105,16 @@ case "$HOST_ARCH" in
 esac
 ZIG_TARGET="${ZIG_ARCH}-macos"
 ZIG_TARGET_FLAGS=()
+DAEMON_SDK_FLAGS=()
+MACOS_SDK=""
 if [[ "$ZIG_TARGET" != "$HOST_ZIG_TARGET" ]]; then
   ZIG_TARGET_FLAGS=("-Dtarget=${ZIG_TARGET}")
+  MACOS_SDK="${KEPHAL_MACOS_SDK:-${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)}}"
+  if [[ -z "$MACOS_SDK" ]]; then
+    echo "error: unable to locate macOS SDK for cross-compiling ${ZIG_TARGET}" >&2
+    exit 1
+  fi
+  DAEMON_SDK_FLAGS=("-Dmacos-sdk=${MACOS_SDK}")
 fi
 
 if [[ "$DEV_MODE" -eq 1 ]]; then
@@ -177,6 +185,7 @@ rm -f "$MACOS_DIR/kephal-browser-engine"
 PIDS=()
 (
   KEPHAL_ZIG_TARGET="$ZIG_TARGET" \
+  KEPHAL_MACOS_SDK="$MACOS_SDK" \
   KEPHAL_GUI_FAST_BUILD="$GUI_FAST_ENV" \
   KEPHAL_SKIP_CODESIGN=1 \
     /bin/sh "$ROOT/scripts/build-gui-macos.sh" --gui-only "$MACOS_DIR"
@@ -185,7 +194,7 @@ PIDS+=($!)
 
 (
   cd "$ROOT/daemon"
-  "${ZIG:-zig}" build "-Doptimize=${DAEMON_OPT}" "-Dversion=$APP_VERSION" ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+  "${ZIG:-zig}" build "-Doptimize=${DAEMON_OPT}" "-Dversion=$APP_VERSION" ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"} ${DAEMON_SDK_FLAGS[@]+"${DAEMON_SDK_FLAGS[@]}"}
   cp -f "zig-out/bin/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
   chmod 0755 "$MACOS_DIR/$BIN_NAME"
 ) &
