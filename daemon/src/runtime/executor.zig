@@ -1263,17 +1263,96 @@ pub fn buildDesktopGuardCommandAlloc(a: Allocator, self_exe: []const u8, runtime
     });
 }
 
+fn claudeRouteHasEnv(env_vars: []const providers.EnvPair, key: []const u8) bool {
+    for (env_vars) |ev| {
+        if (std.mem.eql(u8, ev.key, key)) return true;
+    }
+    return false;
+}
+
 /// Build inline `--settings` JSON for Claude Code containing the PreToolUse
 /// desktop-input guard hook (`kephal guard-desktop-input`).
 pub fn buildClaudeDesktopGuardSettingsJsonAlloc(a: Allocator, self_exe: []const u8, computer_use_enabled: bool) ![]u8 {
-    const cmd = try buildDesktopGuardCommandAlloc(a, self_exe, "claude", computer_use_enabled);
-    defer a.free(cmd);
+    return buildClaudeSettingsJsonAlloc(a, self_exe, computer_use_enabled, null);
+}
+
+/// Build Claude Code `--settings` JSON combining the optional PreToolUse desktop-input
+/// guard hook with custom-provider `env` overrides. Passing route env via `--settings`
+/// is required because Claude Code applies `~/.claude/settings.json`'s `env` block on
+/// top of inherited process environment variables, which would otherwise overwrite
+/// `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CUSTOM_HEADERS`, and
+/// default model aliases when routing to OpenCode Go or other custom providers.
+pub fn buildClaudeSettingsJsonAlloc(
+    a: Allocator,
+    self_exe: []const u8,
+    computer_use_enabled: bool,
+    route: ?providers.ClaudeRoute,
+) ![]u8 {
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
-    try rb.appendRaw(a, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":");
-    try rb.appendQuoted(a, cmd);
-    try rb.appendRaw(a, ",\"timeout\":5}]}]}}");
+    var top_first = true;
+    try rb.beginObject(a);
+    if (self_exe.len > 0) {
+        const cmd = try buildDesktopGuardCommandAlloc(a, self_exe, "claude", computer_use_enabled);
+        defer a.free(cmd);
+        try rb.fieldKey(a, &top_first, "hooks");
+        try rb.appendRaw(a, "{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":");
+        try rb.appendQuoted(a, cmd);
+        try rb.appendRaw(a, ",\"timeout\":5}]}]}");
+    }
+    if (route) |r| {
+        try rb.fieldKey(a, &top_first, "env");
+        var ef = true;
+        try rb.beginObject(a);
+        for (r.strip_env) |k| {
+            if (!claudeRouteHasEnv(r.env_vars, k)) try rb.fieldString(a, &ef, k, "");
+        }
+        for ([_][]const u8{ "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS" }) |k| {
+            if (!claudeRouteHasEnv(r.env_vars, k)) try rb.fieldString(a, &ef, k, "");
+        }
+        if (r.upstream_model.len > 0) {
+            for ([_][]const u8{
+                "ANTHROPIC_SMALL_FAST_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            }) |k| {
+                if (!claudeRouteHasEnv(r.env_vars, k)) try rb.fieldString(a, &ef, k, r.upstream_model);
+            }
+        }
+        for (r.env_vars) |ev| {
+            try rb.fieldString(a, &ef, ev.key, ev.value);
+        }
+        try rb.endObject(a);
+    }
+    try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
+}
+
+fn stageClaudeRouteSettingsFileAlloc(
+    a: Allocator,
+    io: std.Io,
+    data_dir: []const u8,
+    session_hint: []const u8,
+    settings_json: []const u8,
+) ![]u8 {
+    const dir = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "claude" });
+    defer a.free(dir);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const slot = std.hash.Wyhash.hash(0xC1A0DE5E, if (session_hint.len > 0) session_hint else "default");
+    var name_buf: [32]u8 = undefined;
+    const fname = try std.fmt.bufPrint(&name_buf, "route-{x:0>16}.json", .{slot});
+    const path = try std.fs.path.join(a, &.{ dir, fname });
+    errdefer a.free(path);
+    var file = try cwd.createFileAtomic(io, path, .{
+        .replace = true,
+        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, settings_json);
+    try file.replace(io);
+    return path;
 }
 
 /// Build or merge the `kephal-desktop-input-guard` entry inside AGY's `config/hooks.json`,
@@ -4329,6 +4408,19 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         warm_pool.applyFastStartupEnv(&env);
         if (claude_route) |r| {
             for (r.strip_env) |k| _ = env.swapRemove(k);
+            for ([_][]const u8{ "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS" }) |k| {
+                if (!claudeRouteHasEnv(r.env_vars, k)) _ = env.swapRemove(k);
+            }
+            if (r.upstream_model.len > 0) {
+                for ([_][]const u8{
+                    "ANTHROPIC_SMALL_FAST_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                }) |k| {
+                    if (!claudeRouteHasEnv(r.env_vars, k)) try env.put(k, r.upstream_model);
+                }
+            }
             for (r.env_vars) |ev| try env.put(ev.key, ev.value);
         }
 
@@ -4350,9 +4442,10 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         if (spec.effort.len > 0) try argv.appendSlice(a, &.{ "--effort", spec.effort });
         var claude_mcp_cfg: ?[]u8 = null;
         defer if (claude_mcp_cfg) |cfg| a.free(cfg);
-        var claude_guard_cfg: ?[]u8 = null;
-        defer if (claude_guard_cfg) |cfg| a.free(cfg);
-        if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
+        var claude_settings_arg: ?[]u8 = null;
+        defer if (claude_settings_arg) |cfg| a.free(cfg);
+        const has_daemon_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+        if (has_daemon_mcp) {
             var grant_raw: [32]u8 = undefined;
             io.randomSecure(&grant_raw) catch {};
             const grant = std.fmt.bytesToHex(grant_raw, .lower);
@@ -4390,8 +4483,23 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             claude_mcp_cfg = try a.dupe(u8, rb.bytes());
             try argv.appendSlice(a, &.{ "--mcp-config", claude_mcp_cfg.? });
             if (!claude_full) try argv.appendSlice(a, &.{ "--allowedTools", claudeAllowedMcpTools(spec.permission_mode, cua_enabled) });
-            claude_guard_cfg = buildClaudeDesktopGuardSettingsJsonAlloc(a, daemon.self_exe, cua_enabled) catch null;
-            if (claude_guard_cfg) |guard_json| {
+        }
+        const guard_exe: []const u8 = if (has_daemon_mcp) daemon.self_exe else "";
+        if (claude_route) |r| {
+            const merged_json = try buildClaudeSettingsJsonAlloc(a, guard_exe, cua_enabled, r);
+            defer a.free(merged_json);
+            if (daemon.data_dir.len > 0 and !std.mem.eql(u8, daemon.data_dir, ":memory:")) {
+                // Stage route settings in a private 0600 file under `runtime-profiles/claude/`
+                // so credentials override `~/.claude/settings.json` `env` without exposing tokens on argv.
+                claude_settings_arg = try stageClaudeRouteSettingsFileAlloc(a, io, daemon.data_dir, session_hint, merged_json);
+                try argv.appendSlice(a, &.{ "--settings", claude_settings_arg.? });
+            } else {
+                claude_settings_arg = try a.dupe(u8, merged_json);
+                try argv.appendSlice(a, &.{ "--settings", claude_settings_arg.? });
+            }
+        } else if (guard_exe.len > 0) {
+            claude_settings_arg = buildClaudeDesktopGuardSettingsJsonAlloc(a, guard_exe, cua_enabled) catch null;
+            if (claude_settings_arg) |guard_json| {
                 try argv.appendSlice(a, &.{ "--settings", guard_json });
             }
         }
@@ -6866,6 +6974,46 @@ test "CUA proactive guidance, Claude allowlists, and desktop-input guard hooks" 
     try std.testing.expectEqualStrings("Bash", pre_arr[0].object.get("matcher").?.string);
     const c_cmd = pre_arr[0].object.get("hooks").?.array.items[0].object.get("command").?.string;
     try std.testing.expect(std.mem.indexOf(u8, c_cmd, "guard-desktop-input --runtime claude --enabled=true") != null);
+    try std.testing.expect(cp.value.object.get("env") == null);
+
+    // 3b. Claude custom-provider --settings merges guard hooks + route env overrides (precedence over ~/.claude/settings.json)
+    // and stages cleanly in a private file under runtime-profiles/claude/.
+    const sample_env = [_]providers.EnvPair{
+        .{ .key = "ANTHROPIC_BASE_URL", .value = "https://opencode.ai/inference/go/anthropic" },
+        .{ .key = "ANTHROPIC_AUTH_TOKEN", .value = "tok-go" },
+        .{ .key = "ANTHROPIC_CUSTOM_HEADERS", .value = "x-opencode-org-id: org-1\nx-opencode-session: ses_thr-1" },
+    };
+    const sample_strip = [_][]const u8{ "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX" };
+    const route_cfg = try buildClaudeSettingsJsonAlloc(a, "/opt/kephal", true, .{
+        .env_vars = &sample_env,
+        .strip_env = &sample_strip,
+        .upstream_model = "deepseek-v4.1-flash",
+    });
+    defer a.free(route_cfg);
+    const rp = try std.json.parseFromSlice(std.json.Value, a, route_cfg, .{});
+    defer rp.deinit();
+    try std.testing.expect(rp.value.object.get("hooks") != null);
+    const renv = rp.value.object.get("env").?.object;
+    try std.testing.expectEqualStrings("https://opencode.ai/inference/go/anthropic", renv.get("ANTHROPIC_BASE_URL").?.string);
+    try std.testing.expectEqualStrings("tok-go", renv.get("ANTHROPIC_AUTH_TOKEN").?.string);
+    try std.testing.expectEqualStrings("", renv.get("ANTHROPIC_API_KEY").?.string);
+    try std.testing.expectEqualStrings("", renv.get("CLAUDE_CODE_USE_BEDROCK").?.string);
+    try std.testing.expectEqualStrings("deepseek-v4.1-flash", renv.get("ANTHROPIC_SMALL_FAST_MODEL").?.string);
+    try std.testing.expectEqualStrings("deepseek-v4.1-flash", renv.get("ANTHROPIC_DEFAULT_HAIKU_MODEL").?.string);
+    try std.testing.expectEqualStrings("x-opencode-org-id: org-1\nx-opencode-session: ses_thr-1", renv.get("ANTHROPIC_CUSTOM_HEADERS").?.string);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(tmp_root);
+    const f1 = try stageClaudeRouteSettingsFileAlloc(a, std.testing.io, tmp_root, "thr-1", route_cfg);
+    defer a.free(f1);
+    const f2 = try stageClaudeRouteSettingsFileAlloc(a, std.testing.io, tmp_root, "thr-2", route_cfg);
+    defer a.free(f2);
+    try std.testing.expect(!std.mem.eql(u8, f1, f2));
+    const read_back = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, f1, a, .limited(64 * 1024));
+    defer a.free(read_back);
+    try std.testing.expectEqualStrings(route_cfg, read_back);
 
     // 4. AGY hooks.json merge preserves existing user hooks while updating kephal-desktop-input-guard.
     const merged_agy = try mergeAgyDesktopGuardHooksJsonAlloc(a, "{\"user-hook\":{\"enabled\":true}}", "/opt/kephal", false);
