@@ -174,6 +174,8 @@ const Texture = struct {
 
 const TabCache = struct {
     tab_id: u64,
+    // CEF allocates dialog and menu IDs independently in each tab.
+    handled_ctx_menu_id: u64 = 0,
     texture: Texture = .{},
     uploaded_seq: ?u64 = null,
     pool: ?u64 = null,
@@ -224,8 +226,6 @@ pub const State = struct {
     more_menu_open: bool = false,
     ctx_menu_open: bool = false,
     ctx_menu_anchor: Rect = .{},
-    ctx_menu_link: []const u8 = "",
-    handled_ctx_menu_id: u64 = 0,
     /// The engine page menu that the GUI shows and has not answered, or 0.
     ctx_menu_engine_id: u64 = 0,
     ctx_menu_tab: u64 = 0,
@@ -403,8 +403,15 @@ pub const State = struct {
     /// only. A true return means the event was consumed. The normal widget route
     /// continues to own focus, chrome clicks, text, IME and ordinary page input.
     pub fn forwardNative(self: *State, c: *C, ev: ui.platform.Event, sink: Sink) bool {
-        if (self.presented_tab == 0 or self.active_tab != self.presented_tab or c.layout.focus_trap != null) return false;
+        if (self.presented_tab == 0 or self.active_tab != self.presented_tab) return false;
         const tab = self.presented_tab;
+        // CEF may open the menu on right-down. Finish the already captured
+        // gesture even if that menu now owns focus. Otherwise platformEvent
+        // translates the release into a second context click under the menu.
+        const menu_release = ev == .pointer_up and ev.pointer_up.button == .right and
+            self.ctx_menu_engine_id != 0 and self.ctx_menu_tab == tab and
+            self.captured_buttons & (@as(u8, 1) << @backingInt(ui.platform.Button.right)) != 0;
+        if (c.layout.focus_trap != null and !menu_release) return false;
         switch (ev) {
             .key_down, .key_up => |key| {
                 c.shift_down = key.shift;
@@ -414,6 +421,7 @@ pub const State = struct {
             },
             .pointer_down, .pointer_up => |p| {
                 if (p.button == .left) return false;
+                if (p.button == .right and !self.engine.cef and !menu_release) return false;
                 const x = num(p.at.x) / c.scale;
                 const y = num(p.at.y) / c.scale;
                 const bit = @as(u8, 1) << @intCast(@backingInt(p.button));
@@ -541,10 +549,14 @@ fn routeEvents(c: *C, s: *State, sink: Sink) !void {
                     var release = at;
                     release.kind = .up;
                     sink.emit(.{ .browser_pointer = release });
-                    s.ctx_menu_anchor = rect(p.x, p.y, 1, 1);
-                    s.ctx_menu_link = "";
-                    s.ctx_menu_open = true;
-                    c.requestFrame();
+                    // A CEF page can supply a link, image, edit menu or handle
+                    // the click itself. Never pre-open a second, generic menu.
+                    if (!s.engine.cef) {
+                        s.ctx_menu_tab = tab_id;
+                        s.ctx_menu_anchor = rect(p.x, p.y, 1, 1);
+                        s.ctx_menu_open = true;
+                        c.requestFrame();
+                    }
                 }
             },
             .scroll => |v| sink.emit(.{ .browser_wheel = .{ .tab_id = tab_id, .x = v.at.x - s.viewport.x, .y = v.at.y - s.viewport.y, .dy = -v.dy, .precise = v.source == .trackpad, .mods = c.mods } }),
@@ -1465,7 +1477,7 @@ fn pageMenuThen(s: *State, sink: Sink, action: ws.WorkspaceAction) void {
 fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
     const t = tab.snapshot;
     // The menu of another tab, or a menu the engine closed, ends here.
-    if (s.ctx_menu_engine_id != 0 and s.ctx_menu_tab != t.tab_id) {
+    if (s.ctx_menu_tab != t.tab_id) {
         finishPageMenu(s, sink, "dismiss");
         s.ctx_menu_open = false;
     }
@@ -1476,13 +1488,13 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
     }
     var opened_now = false;
     if (engine_menu) |cm| {
-        if (cm.id != s.handled_ctx_menu_id) {
+        const entry = try s.cache(t.tab_id);
+        if (cm.id != entry.handled_ctx_menu_id) {
             finishPageMenu(s, sink, "dismiss");
-            s.handled_ctx_menu_id = cm.id;
+            entry.handled_ctx_menu_id = cm.id;
             s.ctx_menu_engine_id = cm.id;
             s.ctx_menu_tab = t.tab_id;
             s.ctx_menu_anchor = rect(s.viewport.x + @as(f32, @floatFromInt(cm.x)), s.viewport.y + @as(f32, @floatFromInt(cm.y)), 1, 1);
-            s.ctx_menu_link = cm.link;
             s.ctx_menu_open = true;
             opened_now = true;
         }
@@ -1492,12 +1504,14 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
         return;
     }
     const lang = s.language;
-    if (s.ctx_menu_engine_id != 0) {
+    if (s.ctx_menu_tab != t.tab_id) return;
+    // Keep the same rows during dismissal, even after sending the reply.
+    if (engine_menu) |cm| {
         var buf: [16]MenuRow = undefined;
-        const rows = pageMenuRows(&buf, lang, engine_menu.?, t, s.engine.cef);
+        const rows = pageMenuRows(&buf, lang, cm, t, s.engine.cef);
         var items: [16]w.RichMenuItem = undefined;
         for (rows, 0..) |r, i| items[i] = .{ .label = r.label, .shortcut = r.shortcut, .enabled = r.enabled, .separator_before = r.separator_before };
-        const pick = try w.richContextMenu(c, ctx_menu_id, s.ctx_menu_anchor, items[0..rows.len], &s.ctx_menu_open, .{ .min_width = 236, .opened_this_frame = opened_now });
+        const pick = try w.richContextMenu(c, ctx_menu_id, s.ctx_menu_anchor, items[0..rows.len], &s.ctx_menu_open, .{ .min_width = 236, .opened_this_frame = opened_now, .stagger_rows = false });
         if (pick.changed and pick.index < rows.len) switch (rows[pick.index].act) {
             .command => |cmd| finishPageMenu(s, sink, cmd),
             .copy => |text| {
@@ -1513,7 +1527,8 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
         if (!s.ctx_menu_open) finishPageMenu(s, sink, "dismiss");
         return;
     }
-    // The menu that the GUI opens before the engine reports one.
+    // Only engines without page menu support use the local menu.
+    if (s.engine.cef) return;
     const base_labels = [_][]const u8{
         tr(lang, "Back", "后退"),
         tr(lang, "Forward", "前进"),
@@ -1588,4 +1603,112 @@ pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
     if (show_dl_bar) try downloadsStrip(c, rect(r.x, r.bottom() - dl_h, r.w, dl_h), s, tab, downloads, sink);
     try paintContextMenu(c, s, tab, sink);
+}
+
+const MenuTest = struct {
+    state: *State,
+    down: usize = 0,
+    up: usize = 0,
+    replies: usize = 0,
+    reply: ?ws.BrowserContextMenuReply = null,
+
+    fn dispatch(ctx: ?*anyopaque, action: ws.WorkspaceAction) void {
+        const self: *MenuTest = @ptrCast(@alignCast(ctx.?));
+        switch (action) {
+            .browser_pointer => |ev| if (ev.button == .right) {
+                self.down += @intFromBool(ev.kind == .down);
+                self.up += @intFromBool(ev.kind == .up);
+            },
+            .browser_context_menu => |reply| {
+                self.reply = reply;
+                self.replies += 1;
+            },
+            else => {},
+        }
+    }
+
+    fn sink(self: *MenuTest) Sink {
+        return .{ .context = self, .dispatch = dispatch };
+    }
+
+    fn draw(c: *C, r: Rect) !void {
+        const self: *MenuTest = @ptrCast(@alignCast(c.user_data.?));
+        try paint(c, r, self.state, self.sink());
+    }
+
+    fn send(self: *MenuTest, c: *C, ev: ui.platform.Event) !void {
+        if (!self.state.forwardNative(c, ev, self.sink())) try c.platformEvent(ev);
+    }
+};
+
+test "browser right release after the CEF menu opens cannot synthesize a second click" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    var tabs = [_]Record{.{ .snapshot = .{ .tab_id = 1, .url = "https://example.org/" } }};
+    state.tabs = &tabs;
+    state.engine.cef = true;
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    const right = ui.platform.Pointer{ .button = .right, .at = .{ .x = 135, .y = 142 } };
+    try host.send(tester.ctx, .{ .pointer_down = right });
+    try t.expectEqual(1, host.down);
+    tabs[0].context_menu = .{ .id = 1, .x = 135, .y = 100 };
+    try tester.advance(16);
+    try tester.advance(60);
+    try t.expect(state.ctx_menu_open and tester.ctx.layout.focus_trap != null);
+    try host.send(tester.ctx, .{ .pointer_up = right });
+    try tester.advance(16);
+    try t.expectEqual(1, host.down);
+    try t.expectEqual(1, host.up);
+    try t.expectEqual(0, state.captured_buttons);
+    try t.expectEqual(0, host.replies);
+    try t.expect(state.ctx_menu_open);
+}
+
+test "widget context clicks wait for CEF and dismiss once, including equal menu ids on two tabs" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    var tabs = [_]Record{
+        .{ .snapshot = .{ .tab_id = 1, .url = "https://example.org/" } },
+        .{ .snapshot = .{ .tab_id = 2, .url = "https://example.org/other" } },
+    };
+    state.tabs = &tabs;
+    state.engine.cef = true;
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    try tester.ctx.feed(.{ .context = .{ .x = 140, .y = 142 } });
+    try tester.advance(16);
+    try t.expectEqual(1, host.down);
+    try t.expectEqual(1, host.up);
+    try t.expect(!state.ctx_menu_open and tester.ctx.layout.focus_trap == null);
+    tabs[0].context_menu = .{ .id = 5, .x = 140, .y = 100, .link = "https://example.org/target" };
+    try tester.advance(60);
+    try tester.advance(300);
+    try t.expect(state.ctx_menu_open);
+    try t.expectEqual(1, tester.ctx.root.children.items.len);
+    try tester.keyDown(.escape, .{});
+    try tester.advance(16);
+    try t.expectEqual(1, host.replies);
+    try t.expectEqualStrings("dismiss", host.reply.?.action);
+    try tester.advance(150);
+    try tester.advance(200);
+    try t.expect(!state.ctx_menu_open and tester.ctx.layout.focus_trap == null);
+    try t.expectEqual(1, host.replies);
+    tabs[1].context_menu = .{ .id = 5, .x = 90, .y = 45 };
+    state.active_tab = 2;
+    try tester.advance(16);
+    try t.expect(state.ctx_menu_open and state.ctx_menu_tab == 2);
+    state.active_tab = 1;
+    try tester.advance(16);
+    try t.expectEqual(2, host.replies);
+    try t.expectEqual(2, host.reply.?.tab_id);
+    try t.expect(!state.ctx_menu_open);
 }
