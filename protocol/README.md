@@ -17,6 +17,8 @@
 
 Golden JSON payloads in `protocol/rpc-fixtures/` serve as contract tests verified by `shared`, `daemon`, and `gui` unit suites so daemon serialization and GUI deserialization structs never drift out of sync.
 
+Answers to non-blocking questions can include [`AskReply`](rpc-fixtures/ask_reply.json) in `run.steer` and `run.send`. The runtime receives the original `Text`. The daemon retains the optional metadata on the queued run and timeline entry so the client can display the answer at the corresponding question. `QuestionID` identifies the question within its thread. `QuestionSeq` is the fallback for entries without an ID. `Choices` contains one display string per question in order, with secret answers masked.
+
 ## Bots
 
 All Bot methods take [`BotRequest` parameters](rpc-fixtures/bot_requests.json) and return a [`BotState` result](rpc-fixtures/bot_state.json). The request fixture contains independent examples. Send one method and its parameters per RPC. The shared field definitions live in [protocol.zig](../shared/src/protocol.zig).

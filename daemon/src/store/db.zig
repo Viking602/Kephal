@@ -339,12 +339,14 @@ pub const Store = struct {
             ID: []const u8 = "",
             Seq: i64 = 0,
             Kind: []const u8 = "",
+            AskReply: ?shared.protocol.QuestionReply = null,
             Text: []const u8 = "",
             StartedAt: []const u8 = "",
             RunID: []const u8 = "",
         };
         const parsed = std.json.parseFromSlice(EntryView, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
         defer parsed.deinit();
+        if (parsed.value.AskReply != null) return null;
         const k = parsed.value.Kind;
         if (!std.mem.eql(u8, k, "input") and !std.mem.eql(u8, k, "user") and !std.mem.eql(u8, k, "steer")) return null;
         const seq = if (parsed.value.Seq > 0) parsed.value.Seq else fallback_seq;

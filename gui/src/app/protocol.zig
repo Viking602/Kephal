@@ -193,6 +193,8 @@ pub const AgentMention = struct {
 
 pub const OrchestratorConfig = wire.OrchestratorConfig;
 
+pub const QuestionReply = wire.QuestionReply;
+
 pub const Run = struct {
     ID: String = "",
     ThreadID: String = "",
@@ -200,6 +202,7 @@ pub const Run = struct {
     Runtime: String = "",
     Model: String = "",
     Input: String = "",
+    AskReply: ?QuestionReply = null,
     ProviderID: String = "",
     InstanceID: String = "",
     Detail: String = "",
@@ -238,6 +241,7 @@ pub const Entry = struct {
     Kind: String = "",
     Title: String = "",
     Text: String = "",
+    AskReply: ?QuestionReply = null,
     Status: String = "",
     Attachments: ?[]const Attachment = null,
     Skills: ?[]const SkillInvocation = null,
@@ -966,6 +970,7 @@ pub const TextParams = struct {
     RunID: String = "",
     ThreadID: String = "",
     Text: String = "",
+    AskReply: ?QuestionReply = null,
     Attachments: ?[]const Attachment = null,
     Skills: ?[]const SkillInvocation = null,
     Delegations: ?[]const AgentMention = null,

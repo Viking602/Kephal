@@ -521,6 +521,14 @@ pub const SkillInvocation = struct {
     path: String = "",
 };
 
+/// Presentation metadata for a reply to a non-blocking question. Choices are
+/// in question order, with secret values masked before they leave the form.
+pub const QuestionReply = struct {
+    QuestionID: String = "",
+    QuestionSeq: i64 = 0,
+    Choices: []const String = &.{},
+};
+
 pub const Run = struct {
     ID: String = "",
     ThreadID: String = "",
@@ -529,6 +537,7 @@ pub const Run = struct {
     Model: String = "",
     ProviderID: String = "",
     Input: String = "",
+    AskReply: ?QuestionReply = null,
     Error: String = "",
     Ordinal: i64 = 0,
     Epoch: i64 = 0,
@@ -550,6 +559,7 @@ pub const Entry = struct {
     Title: String = "",
     Status: String = "",
     Text: String = "",
+    AskReply: ?QuestionReply = null,
     OutputHead: String = "",
     OutputTail: String = "",
     ExitCode: ?i32 = null,
