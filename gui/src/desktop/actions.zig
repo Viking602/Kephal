@@ -934,10 +934,11 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 };
                 break :blk try fileUrlFromPath(temp, full);
             };
+            d.pane.launcher_open = false;
             d.pane.tab = .browser;
             pref.WorkspacePage = @backingInt(d.pane.tab);
             if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
-            try d.rpc("browser.open", .{ .thread_id = d.store.active_thread, .url = url, .focused = true });
+            try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = url, .focused = true });
         },
         .load_runtime_commands => |rt| try data.loadRuntimeCommands(d, rt),
         .invoke_host_command => |v| {
@@ -1955,7 +1956,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             d.c.requestFrame();
         },
         .browser_navigate => |v| try d.rpc("browser.navigate", v),
-        .browser_new_tab => try d.rpc("browser.open", .{ .thread_id = tid, .url = "about:blank", .focused = true }),
+        .browser_new_tab => try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = "about:blank", .focused = true }),
         .browser_close_tab => |id| try d.rpc("browser.close", .{ .tab_id = id }),
         .browser_select_tab, .browser_back, .browser_forward, .browser_stop, .browser_reload => |id| try d.rpc("browser.action", .{ .tab_id = id, .action = switch (a) {
             .browser_select_tab => "focus",
@@ -1992,14 +1993,14 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .browser_command => |v| switch (v.command) {
             .open_external => if (v.url.len > 0) try platform.openUrl(d.a, v.url),
-            .open_link_new_tab => try d.rpc("browser.open", .{ .thread_id = tid, .url = wb.fallback(v.url, "about:blank"), .focused = true }),
-            .incognito => try d.rpc("browser.open", .{ .thread_id = tid, .url = "about:blank", .focused = true, .private = true }),
+            .open_link_new_tab => try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = wb.fallback(v.url, "about:blank"), .focused = true }),
+            .incognito => try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = "about:blank", .focused = true, .private = true }),
             .pin, .unpin => try d.rpc("browser.pin_tab", .{ .tab_id = v.tab_id, .pinned = v.command == .pin }),
             .save_pdf => try d.rpc("browser.save_pdf", .{ .tab_id = v.tab_id }),
             .open_download, .reveal_download, .cancel_download => try d.rpc("browser.download_action", .{ .id = v.extra, .action = @tagName(v.command) }),
             .delete_bookmark => try d.rpc("browser.set_bookmark", .{ .url = v.url, .saved = false }),
             .clear_history => try d.rpc("browser.remove_history", .{ .all = true }),
-            .reopen_tab => try d.rpc("browser.reopen_tab", .{ .thread_id = tid }),
+            .reopen_tab => try d.rpc("browser.reopen_tab", .{ .thread_id = data.browserOwner(d) }),
             .devtools => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "dev_tools" }),
             .mute, .unmute => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "set_muted", .muted = v.command == .mute }),
             else => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = @tagName(v.command) }),

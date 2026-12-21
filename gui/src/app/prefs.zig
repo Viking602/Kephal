@@ -71,6 +71,30 @@ fn terminalString(obj: std.json.ObjectMap, key: []const u8, legacy: []const u8, 
     return if (v == .string) v.string else fallback;
 }
 
+pub const WorkspaceTab = enum { files, changes, git_log, github, terminal, browser, runs, handoffs, subagents };
+
+pub const WorkspacePanel = struct {
+    tab: WorkspaceTab = .files,
+    issues: bool = false,
+    browser_id: u64 = 0,
+
+    // Browser IDs are local to the running engine. The daemon restores pinned
+    // pages and can assign different IDs after a restart.
+    pub fn jsonStringify(panel: WorkspacePanel, out: *std.json.Stringify) !void {
+        try out.write(.{ .tab = panel.tab, .issues = panel.issues });
+    }
+};
+
+pub const ProjectWorkspace = struct {
+    open: bool = false,
+    bottom: bool = false,
+    fraction: f32 = 0.38,
+    expanded: bool = false,
+    launcher: bool = false,
+    selected: WorkspacePanel = .{},
+    panels: []WorkspacePanel = &.{},
+};
+
 pub const Prefs = struct {
     LayoutVersion: i32 = 4,
     Thread: []const u8 = "",
@@ -131,6 +155,7 @@ pub const Prefs = struct {
     ActiveCLIBlockID: []const u8 = "",
     WorkspaceTabs: ?[]const i32 = null,
     WorkspacePage: i32 = 0,
+    ProjectWorkspaces: ?p.Map(ProjectWorkspace) = null,
     StreamEffect: []const u8 = "",
     StreamUnit: []const u8 = "",
     StreamSmartContext: ?bool = null,

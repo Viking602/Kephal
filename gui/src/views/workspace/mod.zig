@@ -18,7 +18,7 @@ pub const terminal_view = @import("terminal_view.zig");
 pub const browser_view = @import("browser_view.zig");
 const Editor = @import("core").editor_core.EditorCore;
 
-pub const WorkspaceTab = enum { files, changes, git_log, github, terminal, browser, runs, handoffs, subagents };
+pub const WorkspaceTab = @import("app").prefs.WorkspaceTab;
 
 pub const FileLineTarget = struct { path: []const u8, line: i64, last: i64 = 0 };
 
@@ -382,7 +382,7 @@ pub const close_id = std.hash.Wyhash.hash(0, "workspace.close");
 const ws_reveal_id = std.hash.Wyhash.hash(0x776f726b, "ws.reveal");
 const ws_chrome_id = std.hash.Wyhash.hash(0x776f726b, "ws.chrome");
 
-const DockKey = struct { tab: WorkspaceTab, browser_id: u64 = 0, issues: bool = false };
+const DockKey = @import("app").prefs.WorkspacePanel;
 const PageMotion = struct {
     page: ?DockKey = null,
     rank: u8 = 0,

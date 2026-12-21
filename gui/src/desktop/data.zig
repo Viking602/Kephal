@@ -104,6 +104,10 @@ pub const Models = struct {
     runtime_commands: RuntimeCommands = .{},
     /// The app language last sent to the browser engine.
     browser_language: ?root.workspace.Language = null,
+    // The daemon returns every open tab. Keep the full snapshot in Slot.browser
+    // and expose only records owned by this project to the dock and input path.
+    browser_tabs: []const shm.BrowserTabRecord = &.{},
+    project_tabs: std.ArrayList(shm.BrowserTabRecord) = .empty,
     /// Memory of the browser.site_data reply in d.pane.browser.site_data.
     site_data_arena: ?std.heap.ArenaAllocator = null,
     arenas: [@typeInfo(Slot).@"enum".field_names.len]?std.heap.ArenaAllocator = @splat(null),
@@ -207,6 +211,7 @@ pub const Models = struct {
     subagent_timeline_in_flight: bool = false,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         if (m.surface) |s| s.close();
+        m.project_tabs.deinit(a);
         m.projected_providers.deinit(a);
         m.thread_runs.deinit(a);
         m.rules.deinit(a);
@@ -818,7 +823,51 @@ pub fn refreshBranchesIfNeeded(d: *D) !void {
     try requestBranches(d, d.store.active_project, d.store.active_thread);
 }
 
-pub fn scopeChanged(d: *D, same_workspace: bool) !void {
+// Match the terminal's fallback for projects without a first thread. Actual
+// sessions keep their own IDs so browser tools retain their ownership checks.
+pub fn browserOwner(d: *const D) Str {
+    return fallback(d.store.active_thread, d.store.active_project);
+}
+
+fn belongsToProject(d: *const D, owner: Str) bool {
+    const project_id = d.store.active_project;
+    if (owner.len == 0) return project_id.len == 0;
+    if (same(owner, project_id) or same(owner, d.store.active_thread)) return true;
+    if (d.store.snapshot) |snap| for (snap.value.Threads orelse &.{}) |thread| {
+        if (same(thread.ID, owner)) return same(thread.ProjectID, project_id);
+    };
+    return false;
+}
+
+fn projectBrowserTabs(d: *D, tabs: []const shm.BrowserTabRecord) !void {
+    const visible = &d.catalog.project_tabs;
+    try visible.ensureTotalCapacity(d.a, tabs.len);
+    visible.clearRetainingCapacity();
+    for (tabs) |tab| {
+        if (belongsToProject(d, tab.thread_id)) visible.appendAssumeCapacity(tab);
+    }
+    d.catalog.browser_tabs = tabs;
+    d.pane.browser.tabs = visible.items;
+}
+
+pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
+    try projectBrowserTabs(d, d.catalog.browser_tabs);
+    if (project_changed) {
+        // The old project may have been a multi-repository workspace.
+        d.pane.git.workspace_folders = &.{};
+        d.pane.git.active_repo_index = 0;
+        d.pane.git.clearPendingOp();
+        d.pane.git.repo_open = false;
+        d.pane.git.branch_open = false;
+        d.pane.git.ctx_commit_open = false;
+        d.pane.git.git_ops_open = false;
+        d.pane.git.create_pr_open = false;
+        d.pane.git.hub_state = .open;
+        try d.pane.git.hub_search.setText("");
+        try d.pane.git.log_search.setText("");
+        try d.pane.files.filter.setText("");
+        try d.pane.check_input.setText("");
+    }
     d.pane.closeExternalPreview();
     // HEAD and pending Git operations belong to the worktree, not to the chat.
     if (!same_workspace) {
@@ -2346,6 +2395,7 @@ fn consume(d: *D, node: *const Item) !void {
         d.c.requestFrame();
     }
     if (same(method, "runtime.commands")) return runtimeCommandsReply(d, node);
+    if (std.mem.startsWith(u8, method, "browser.") and node.ticket < d.scope_start) return;
     if (same(method, "browser.site_data")) return siteDataReply(d, node);
     if (same(method, "cli.spawn")) {
         d.cli_spawn_in_flight = false;
@@ -2603,6 +2653,8 @@ fn consume(d: *D, node: *const Item) !void {
                 d.pending_history_target_seq = 0;
             }
         }
+        // Browser state can arrive before the first project/thread snapshot.
+        try projectBrowserTabs(d, m.browser_tabs);
         if (m.first_snapshot and d.store.snapshot != null) {
             m.first_snapshot = false;
             if (d.work.surface.usesSessions()) try refreshCli(d);
@@ -2622,13 +2674,13 @@ fn consume(d: *D, node: *const Item) !void {
                     }
                 } else null else null;
                 if (thread_proj) |pid| {
-                    try d.select(pid, d.store.active_thread);
+                    try d.selectInitialProject(pid, d.store.active_thread);
                 } else {
                     const id = projects[0].ID;
                     const tid = for (threads) |t| {
                         if (!t.Archived and same(t.ProjectID, id)) break t.ID;
                     } else "";
-                    try d.select(id, tid);
+                    try d.selectInitialProject(id, tid);
                 }
             } else if (d.work.workspace_open and d.pane.tab == .files and (d.files_loaded_live or d.files_refresh_ticket != 0)) {
                 try syncTerminal(d);
@@ -3443,8 +3495,8 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
         if (same(method, "browser.status") or same(method, "browser.ensure") or same(method, "browser.open")) {
             const v = try parse(shm.BrowserState, a, bytes);
+            try projectBrowserTabs(d, v.tabs orelse &.{});
             d.pane.browser.engine = v.engine;
-            d.pane.browser.tabs = v.tabs orelse &.{};
             // browser.open returns the state with the newly opened tab appended.
             // A later status poll must never take focus away from a selected tab.
             if (same(method, "browser.open") and d.pane.browser.tabs.len != 0) {
@@ -4128,4 +4180,80 @@ test "matchesCurrentTerminalReply rejects stale tab/session replies and ticket-g
     try t.expectEqual(@as(?u64, 42), pending);
     clearCliStatusPending(&pending, 42);
     try t.expectEqual(@as(?u64, null), pending);
+}
+
+test "project switch isolates workspace visibility and dock while sibling sessions share them" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("project-a", "a1");
+    d.pane.tab = .github;
+    d.pane.git.hub_tab = .issues;
+    try d.pane.panels.append(d.a, .{ .tab = .changes });
+    try d.pane.panels.append(d.a, .{ .tab = .github, .issues = true });
+    d.work.workspace_bottom = true;
+    d.work.workspace_fraction = 0.48;
+    try d.togglePane();
+    try d.select("project-a", "a2");
+    try t.expect(d.work.workspace_open and d.pane.panels.items.len == 2);
+    try d.select("project-b", "b1");
+    try t.expect(!d.work.workspace_open);
+    try t.expect(!d.work.workspace_bottom and d.pane.tab == .files);
+    try t.expectEqual(0, d.pane.panels.items.len);
+    try d.togglePane();
+    try d.pane.panels.append(d.a, .{ .tab = .files });
+    d.pane.launcher_open = true;
+    try d.select("project-a", "a1");
+    try t.expect(d.work.workspace_open and d.work.workspace_bottom);
+    try t.expectApproxEqAbs(@as(f32, 0.48), d.work.workspace_fraction, 0.0001);
+    try t.expect(!d.pane.launcher_open and d.pane.tab == .github and d.pane.git.hub_tab == .issues);
+    try t.expectEqual(2, d.pane.panels.items.len);
+    try t.expect(d.pane.panels.items[0].tab == .changes and d.pane.panels.items[1].issues);
+    try d.togglePane();
+    try d.select("project-b", "");
+    try t.expect(d.work.workspace_open and d.pane.launcher_open);
+    try t.expectEqual(1, d.pane.panels.items.len);
+    try d.select("project-a", "");
+    try t.expect(!d.work.workspace_open);
+}
+
+test "browser replies project only sibling tabs and never focus another project's page" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("project-a", "a1");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a,
+        \\{"Projects":[{"ID":"project-a"},{"ID":"project-b"}],"Threads":[{"ID":"a1","ProjectID":"project-a"},{"ID":"a2","ProjectID":"project-a"},{"ID":"b1","ProjectID":"project-b"}]}
+    ), "a1");
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"b","result":{"tabs":[{"thread_id":"a1","snapshot":{"tab_id":11}},{"thread_id":"a2","snapshot":{"tab_id":12}},{"thread_id":"b1","snapshot":{"tab_id":21}},{"thread_id":"missing","snapshot":{"tab_id":31}}]}}
+    , "b");
+    defer reply.deinit();
+    var job = Item{ .allocator = t.allocator, .ticket = 3, .method = "browser.open", .outcome = .{ .rpc = reply } };
+    try consume(&d, &job);
+    const b = &d.pane.browser;
+    try t.expectEqual(2, b.tabs.len);
+    try t.expectEqual(12, b.active_tab);
+    d.pane.tab = .browser;
+    try d.togglePane();
+    b.presented_tab = 12;
+    b.captured_buttons = 1;
+    b.find_open = true;
+    try b.address.setText("https://a.example");
+    try d.select("project-b", "b1");
+    try t.expectEqual(1, b.tabs.len);
+    try t.expectEqual(21, b.tabs[0].snapshot.tab_id);
+    try t.expect(!b.find_open and b.captured_buttons == 0 and b.presented_tab == 0);
+    try t.expectEqualStrings("", b.address.text());
+    job.method = "browser.status";
+    try consume(&d, &job);
+    try t.expect(b.record(11) == null and b.record(12) == null);
+    d.scope_start = 4;
+    job.method = "browser.open";
+    try consume(&d, &job);
+    try t.expectEqual(1, b.tabs.len);
+    try d.select("project-a", "a2");
+    try t.expect(d.work.workspace_open and d.pane.tab == .browser);
+    try t.expectEqual(12, b.active().snapshot.tab_id);
+    try t.expect(b.record(21) == null);
 }

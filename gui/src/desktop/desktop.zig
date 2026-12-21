@@ -8,6 +8,7 @@ pub const studio = @import("studio");
 const bots = @import("bot.zig");
 const rich = @import("rich");
 const data = @import("data.zig");
+const project_workspace = @import("project_workspace.zig");
 const actions = @import("actions.zig");
 pub const notifications = @import("notifications.zig");
 pub const wallpapers = @import("wallpapers.zig");
@@ -189,16 +190,10 @@ pub const Desktop = struct {
         }
         work.active_cli_block = prefs.value.ActiveCLIBlockID;
         work.drawer_open = prefs.value.ShowChecks and !work.surface.usesSessions();
-        work.workspace_open = prefs.value.ShowWorkspace;
-        work.workspace_bottom = prefs.value.WorkspaceBottom;
-        work.workspace_fraction = std.math.clamp(1 - prefs.value.Main / 100, 0.18, 0.8);
         var pane = try workspace.WorkspaceState.init(a);
         errdefer pane.deinit();
         pane.files.split = prefs.value.DiffSplit;
         pane.git.layout = prefs.value.GitLog;
-        const max_ws_tab: i32 = @intCast(std.enums.values(workspace.WorkspaceTab).len - 1);
-        pane.tab = @fromBackingInt(@intCast(std.math.clamp(prefs.value.WorkspacePage, 0, max_ws_tab)));
-        if ((work.surface.usesSessions() or work.drawer_open) and pane.tab == .terminal) pane.tab = .files;
         var st = try studio.StudioState.init(a);
         errdefer st.deinit();
         var bot_controller = try bots.Controller.init(a);
@@ -235,6 +230,7 @@ pub const Desktop = struct {
             .mermaid_cache = mermaid_cache,
             .fs_watcher = fs_watch.Watcher.init(a, io),
         };
+        try project_workspace.restore(&out);
         out.refreshWallpapers();
         if (config.persist and config.dir.len > 0) {
             out.c.text.fonts.loadFallbackCache(io, config.dir);
@@ -1063,6 +1059,9 @@ pub const Desktop = struct {
     }
     pub fn flush(d: *Desktop) !void {
         if (!d.prefs_dirty) return;
+        // Until the first live snapshot resolves a stale project, a legacy
+        // layout still belongs to whichever project startup actually selects.
+        if (!d.catalog.first_snapshot or d.prefs.value.ProjectWorkspaces != null) try project_workspace.save(d);
         if (d.config.persist) try app.prefs.save(d.a, d.io, d.config.dir, d.prefs.value);
         d.prefs_dirty = false;
     }
@@ -1074,9 +1073,17 @@ pub const Desktop = struct {
         d.c.requestFrame();
     }
     pub fn select(d: *Desktop, project: Str, thread: Str) !void {
+        return d.selectImpl(project, thread, false);
+    }
+    pub fn selectInitialProject(d: *Desktop, project: Str, thread: Str) !void {
+        return d.selectImpl(project, thread, d.prefs.value.ProjectWorkspaces == null);
+    }
+    fn selectImpl(d: *Desktop, project: Str, thread: Str, adopt_legacy: bool) !void {
         bots.leave(d);
         if (wb.same(d.store.active_project, project) and wb.same(d.store.active_thread, thread)) return;
         const same_workspace = d.store.sharesWorkspace(project, thread);
+        const project_changed = !wb.same(d.store.active_project, project);
+        if (project_changed and !adopt_legacy) try project_workspace.save(d);
         const prefs = &d.prefs.value;
         prefs.Project = try d.own(project);
         prefs.Thread = try d.own(thread);
@@ -1092,7 +1099,11 @@ pub const Desktop = struct {
         d.pane_reload_after_ms = 0;
         d.pane.files.files_refreshing = false;
         d.changed();
-        try data.scopeChanged(d, same_workspace);
+        if (project_changed) {
+            try d.pane.browser.leaveProject(d.c, d.pane.sink);
+            try project_workspace.restore(d);
+        }
+        try data.scopeChanged(d, same_workspace, project_changed);
     }
     pub fn loadOlderHistory(d: *Desktop) !void {
         return d.loadOlderHistoryInternal(0);
@@ -1714,7 +1725,11 @@ pub const Desktop = struct {
         });
         h.update(std.mem.asBytes(&d.pane.subagent_count));
         h.update(std.mem.asBytes(&d.pane.subagent_running));
-        h.update(std.mem.asBytes(&d.pane.panels.items.len));
+        h.update(d.store.active_project);
+        for (d.pane.panels.items) |panel| {
+            h.update(&.{ @backingInt(panel.tab), @intFromBool(panel.issues) });
+            h.update(std.mem.asBytes(&panel.browser_id));
+        }
         h.update(std.mem.asBytes(&d.pane.dock_scroll));
         h.update(std.mem.asBytes(&nodes_ptr));
         h.update(std.mem.asBytes(&f.nodes.len));
@@ -2003,6 +2018,10 @@ pub const Desktop = struct {
         if (d.pane.tab == .terminal) d.pane.terminal.hide_header = false;
         if (!d.work.drawer_rect.isEmpty()) try d.paintSurface(d.work.drawer_rect, d.work.stage_rect, .git_log);
         const old_tab = d.pane.tab;
+        const old_launcher = d.pane.launcher_open;
+        const old_panels = d.pane.panels.items.len;
+        const old_expanded = d.pane.expanded;
+        const old_hub = d.pane.git.hub_tab;
         if (!d.work.workspace_rect.isEmpty()) {
             if (d.work.workspace_overlay and try wb.paintDrawer(c, wb.id("workspace.scrim"), d.work.stage_rect, d.work.workspace_rect)) {
                 if (d.work.workspace_open) try d.togglePane();
@@ -2011,6 +2030,8 @@ pub const Desktop = struct {
             if (!d.work.workspace_overlay) try d.splitter();
         }
         const workspace_navigation = old_tab != d.pane.tab;
+        if (old_launcher != d.pane.launcher_open or old_panels != d.pane.panels.items.len or
+            old_expanded != d.pane.expanded or old_hub != d.pane.git.hub_tab) d.prefs_dirty = true;
         const ov_t0 = c.beginLap();
         try bots.paintDialog(d);
         const modal_jobs = try settings.paintSettingsModal(c, c.viewport, &d.modal);
@@ -2568,4 +2589,44 @@ test {
     _ = data;
     _ = bots;
     _ = fs_watch;
+}
+
+test "legacy workspace migrates once and project dock order survives restart without stale browser IDs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "layout.json", .data =
+        \\{"Project":"a","Thread":"a1","ShowWorkspace":true,"WorkspacePage":3,"Main":55,"WorkspaceBottom":true}
+    });
+    {
+        var d = try Desktop.init(t.allocator, t.io, .{ .dir = dir }, null);
+        defer d.deinit();
+        try t.expect(d.work.workspace_open and d.work.workspace_bottom and d.pane.tab == .github);
+        d.pane.git.hub_tab = .issues;
+        d.pane.browser.active_tab = 117;
+        try d.pane.panels.append(d.a, .{ .tab = .browser, .browser_id = 117 });
+        try d.pane.panels.append(d.a, .{ .tab = .github, .issues = true });
+        try d.select("b", "b1");
+        try t.expect(!d.work.workspace_open);
+        d.pane.tab = .changes;
+        try d.togglePane();
+        try d.flush();
+    }
+    {
+        var d = try Desktop.init(t.allocator, t.io, .{ .dir = dir }, null);
+        defer d.deinit();
+        try t.expectEqualStrings("b", d.store.active_project);
+        try t.expect(d.work.workspace_open and !d.work.workspace_bottom and d.pane.tab == .changes);
+        try d.select("a", "a2");
+        try t.expect(d.work.workspace_open and d.work.workspace_bottom and d.pane.tab == .github);
+        try t.expectApproxEqAbs(@as(f32, 0.45), d.work.workspace_fraction, 0.0001);
+        try t.expectEqual(2, d.pane.panels.items.len);
+        try t.expectEqual(0, d.pane.browser.active_tab);
+        try t.expect(d.pane.panels.items[0].tab == .browser and d.pane.panels.items[0].browser_id == 0);
+        try t.expect(d.pane.panels.items[1].issues and d.pane.git.hub_tab == .issues);
+        try d.select("c", "c1");
+        try t.expect(!d.work.workspace_open and d.pane.panels.items.len == 0);
+    }
 }

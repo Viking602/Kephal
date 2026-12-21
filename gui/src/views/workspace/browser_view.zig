@@ -285,6 +285,24 @@ pub const State = struct {
         self.* = undefined;
     }
 
+    /// Drop page input, popovers and frame textures on a project boundary.
+    /// Library data and the engine connection belong to the application.
+    pub fn leaveProject(self: *State, c: *C, sink: Sink) !void {
+        var fresh = try State.init(self.a);
+        fresh.engine = self.engine;
+        fresh.language = self.language;
+        fresh.bookmarks = self.bookmarks;
+        fresh.history = self.history;
+        fresh.downloads = self.downloads;
+        fresh.remember_media = self.remember_media;
+        fresh.sent_visible_tab = self.sent_visible_tab;
+        finishPageMenu(self, sink, "dismiss");
+        if (c.layout.focused == page_id or c.layout.focused == address_id or c.layout.focused == find_id or
+            c.layout.focused == newtab_search_id or c.layout.focused == dialog_input_id) c.layout.focused = null;
+        self.deinit();
+        self.* = fresh;
+    }
+
     pub fn record(self: *const State, tab_id: u64) ?Record {
         for (self.tabs) |tab| if (tab.snapshot.tab_id == tab_id) return tab;
         return null;
