@@ -8,7 +8,7 @@
 //!   terminal protocol frame (`session/prompt`, `turn/completed`, `result`,
 //!   `session.execution.succeeded`, `agent_end`, `turn/end`).
 //!
-//! Safety guarantees (zero false positives on real work):
+//! Safeguards for active work:
 //!   1. Only activates after the agent has already streamed assistant reply text
 //!      (`last_phase == .assistant_reply`, `reply_bytes > 0`) with no subsequent
 //!      new tool start or reasoning step.
@@ -18,8 +18,7 @@
 //!   3. Samples descendant OS process trees without spawning subprocesses (Win32
 //!      Toolhelp32 + GetProcessTimes, Linux `/proc`, macOS `proc_listchildpids` +
 //!      `proc_pid_rusage`): any child spawn/exit or >=50ms CPU progress resets the
-//!      silence timer immediately (so long builds/tests like `zig build test` never
-//!      trigger even when the model wrote an interim status line).
+//!      silence timer, including work spread across multiple polling intervals.
 //!   4. For AGY, additionally tails `transcript.jsonl` (replacing the former
 //!      usage-only tailer): requires the latest step to be a no-tool
 //!      `PLANNER_RESPONSE DONE` with zero non-command background tasks (`schedule` /
@@ -43,9 +42,10 @@ const warm_pool = @import("warm_pool.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_poll_interval_ms: i64 = 2_000;
-pub const default_cmd_prompt_ms: i64 = 60_000;
+// Quiet commands can spend minutes waiting on builds, networks, or timers.
+pub const default_cmd_prompt_ms: i64 = 5 * 60_000;
 pub const default_no_tool_prompt_ms: i64 = 90_000;
-pub const default_grace_ms: i64 = 60_000;
+pub const default_grace_ms: i64 = 2 * 60_000;
 pub const default_no_tool_grace_ms: i64 = 90_000;
 pub const default_cancel_wait_ms: i64 = 3_000;
 
@@ -176,6 +176,15 @@ pub fn hasProcTreeActivity(prev: ProcTreeSample, curr: ProcTreeSample) bool {
     if (prev.descendant_count != curr.descendant_count or prev.pid_hash != curr.pid_hash) return true;
     if (curr.cpu_units > prev.cpu_units and (curr.cpu_units - prev.cpu_units) >= curr.min_active_delta) return true;
     return false;
+}
+
+/// Retain the baseline across small CPU increments. Comparing only adjacent
+/// samples loses all progress from processes using less than 50ms per poll.
+fn observeProcesses(baseline: *ProcTreeSample, sample: ProcTreeSample) bool {
+    const active = hasProcTreeActivity(baseline.*, sample);
+    if (active or !baseline.available or !sample.available or sample.cpu_units < baseline.cpu_units)
+        baseline.* = sample;
+    return active;
 }
 
 fn mixPidHash(acc: u64, pid: u64, start_tag: u64) u64 {
@@ -444,9 +453,10 @@ fn sampleMacosDescendants(child_pid: std.process.Child.Id) ProcTreeSample {
     var child_buf: [256]c_int = undefined;
     while (head < queue.items.len and queue.items.len < 512) : (head += 1) {
         const cur = queue.items[head];
-        const bytes = MacProcApi.proc_listchildpids(cur, &child_buf, @intCast(@sizeOf(@TypeOf(child_buf))));
-        if (bytes <= 0) continue;
-        const count: usize = @min(@as(usize, @intCast(bytes)) / @sizeOf(c_int), child_buf.len);
+        // Buffer capacity is in bytes, but the return value counts PIDs.
+        const n = MacProcApi.proc_listchildpids(cur, &child_buf, @sizeOf(@TypeOf(child_buf)));
+        if (n <= 0) continue;
+        const count: usize = @min(@as(usize, @intCast(n)), child_buf.len);
         for (child_buf[0..count]) |cpid| {
             if (cpid <= 0 or seen.contains(cpid)) continue;
             seen.put(a, cpid, {}) catch break;
@@ -932,7 +942,6 @@ pub const TurnStallWatchdog = struct {
     settled: std.atomic.Value(bool) = .init(false),
 
     // Guarded by `mu`:
-    last_activity_ms: i64 = 0,
     activity_seq: u64 = 0,
     last_phase: enum { initial, working, assistant_reply } = .initial,
     reply_gen: u64 = 0,
@@ -959,7 +968,6 @@ pub const TurnStallWatchdog = struct {
     agy_mode: bool = false,
 
     pub fn init(a: Allocator, io: std.Io, runtime: []const u8, interactive: bool, is_zh: bool, cfg: WatchdogConfig) TurnStallWatchdog {
-        const now = std.Io.Clock.awake.now(io).toMilliseconds();
         return .{
             .a = a,
             .io = io,
@@ -967,7 +975,6 @@ pub const TurnStallWatchdog = struct {
             .interactive = interactive,
             .is_zh = is_zh,
             .cfg = cfg,
-            .last_activity_ms = now,
             .agy_tracker = .{ .a = a },
             .agy_mode = std.ascii.eqlIgnoreCase(runtime, "agy"),
         };
@@ -992,7 +999,6 @@ pub const TurnStallWatchdog = struct {
             return;
         }
         self.hooks = hooks;
-        self.last_activity_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
         self.mu.unlock(self.io);
         self.thread = std.Thread.spawn(.{}, threadMain, .{self}) catch null;
     }
@@ -1107,7 +1113,6 @@ pub const TurnStallWatchdog = struct {
     }
 
     fn touchActivityLocked(self: *TurnStallWatchdog) void {
-        self.last_activity_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
         self.activity_seq +%= 1;
         if (self.active_card_open) {
             const id = self.active_card_id;
@@ -1148,8 +1153,8 @@ pub const TurnStallWatchdog = struct {
             };
             const preview: []u8 = if (raw_preview.len > 0) (self.a.dupe(u8, clipUtf8(raw_preview, 140)) catch &.{}) else &.{};
             return .{
-                .prompt_ms = self.cfg.cmd_prompt_ms,
-                .grace_ms = self.cfg.grace_ms,
+                .prompt_ms = if (has_cmd) self.cfg.cmd_prompt_ms else self.cfg.no_tool_prompt_ms,
+                .grace_ms = if (has_cmd) self.cfg.grace_ms else self.cfg.no_tool_grace_ms,
                 .reply_gen = self.reply_gen,
                 .agy_step = self.agy_tracker.last_final_reply_step,
                 .has_hung_command = has_cmd,
@@ -1203,7 +1208,6 @@ pub const TurnStallWatchdog = struct {
                 }
             }
             const cur_seq = self.activity_seq;
-            const last_act = self.last_activity_ms;
             var cand_opt = self.evaluateCandidateLocked();
             self.mu.unlock(self.io);
 
@@ -1220,9 +1224,7 @@ pub const TurnStallWatchdog = struct {
             // Sample descendant process tree outside mutex (never blocks LiveSink).
             var proc_active = false;
             if (hooks.get_child_pid(hooks.ctx)) |pid| {
-                const curr_proc = sampleDescendantProcessTree(pid);
-                if (hasProcTreeActivity(prev_proc, curr_proc)) proc_active = true;
-                prev_proc = curr_proc;
+                proc_active = observeProcesses(&prev_proc, sampleDescendantProcessTree(pid));
             } else {
                 prev_proc = .{};
             }
@@ -1239,38 +1241,36 @@ pub const TurnStallWatchdog = struct {
             };
 
             const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-            if (stagnant_since_ms == null) {
-                // Seed from the later of last_activity_ms and current check when first becoming eligible.
-                stagnant_since_ms = @min(now, last_act);
-            }
+            // Count continuous eligible silence only. A build, approval or
+            // child task can remain active long after the last text delta.
+            if (stagnant_since_ms == null) stagnant_since_ms = now;
             if (now - stagnant_since_ms.? < cand.prompt_ms) continue;
 
-            // Eligible & verified silent for >= prompt_ms with 0 log growth and 0 descendant CPU!
-            if (self.interactive) {
-                const action = self.runInteractivePrompt(hooks, &cand, &prev_proc, cur_seq);
-                switch (action) {
-                    .settle => {
-                        self.performSettle(hooks, &cand);
-                        return;
-                    },
-                    .keep_waiting => {
-                        self.mu.lockUncancelable(self.io);
-                        self.suppressed_reply_gen = cand.reply_gen;
-                        if (cand.agy_step >= 0) self.suppressed_agy_step = cand.agy_step;
-                        self.mu.unlock(self.io);
-                        stagnant_since_ms = null;
-                    },
-                    .activity_resumed => {
-                        self.mu.lockUncancelable(self.io);
-                        seen_activity_seq = self.activity_seq;
-                        self.mu.unlock(self.io);
-                        stagnant_since_ms = null;
-                    },
-                    .abort => return,
-                }
-            } else {
-                self.performSettle(hooks, &cand);
-                return;
+            const action = if (self.interactive)
+                self.runInteractivePrompt(hooks, &cand, &prev_proc, cur_seq)
+            else
+                PromptOutcome.settle;
+            stagnant_since_ms = null;
+            switch (action) {
+                .settle => {
+                    // Activity can arrive while the card closes, including at
+                    // the exact instant the grace period expires.
+                    if (hooks.is_steer_busy(hooks.ctx) or hooks.has_external_blocker(hooks.ctx, "")) continue;
+                    if (hooks.get_child_pid(hooks.ctx)) |pid| {
+                        if (observeProcesses(&prev_proc, sampleDescendantProcessTree(pid))) continue;
+                    }
+                    if (!self.trySettle(hooks, &cand, cur_seq)) continue;
+                    self.interruptRuntime(hooks);
+                    return;
+                },
+                .keep_waiting => {
+                    self.mu.lockUncancelable(self.io);
+                    self.suppressed_reply_gen = cand.reply_gen;
+                    if (cand.agy_step >= 0) self.suppressed_agy_step = cand.agy_step;
+                    self.mu.unlock(self.io);
+                },
+                .activity_resumed => continue,
+                .abort => return,
             }
         }
     }
@@ -1289,7 +1289,7 @@ pub const TurnStallWatchdog = struct {
         const card_id = std.fmt.bytesToHex(id_raw, .lower);
 
         const gate_a = std.heap.page_allocator;
-        const sum_json = buildPromptSummaryJsonAlloc(gate_a, self.runtime, self.is_zh, cand.has_hung_command, cand.command_preview, cand.prompt_ms, cand.grace_ms) catch return .settle;
+        const sum_json = buildPromptSummaryJsonAlloc(gate_a, self.runtime, self.is_zh, cand.has_hung_command, cand.command_preview, cand.prompt_ms, cand.grace_ms) catch return .keep_waiting;
         defer gate_a.free(sum_json);
 
         var h: [32]u8 = undefined;
@@ -1299,13 +1299,18 @@ pub const TurnStallWatchdog = struct {
         var exp_buf: [32]u8 = undefined;
         const expires_at = formatExpiresAtBuf(self.io, &exp_buf, @max(@as(i64, 5), @divTrunc(cand.grace_ms + 999, 1000)));
 
-        warm_pool.runtime_asks.open(gate_a, &card_id) catch return .settle;
+        warm_pool.runtime_asks.open(gate_a, &card_id) catch return .keep_waiting;
 
         self.mu.lockUncancelable(self.io);
         if (self.stopping) {
             self.mu.unlock(self.io);
             _ = warm_pool.runtime_asks.remove(gate_a, &card_id);
             return .abort;
+        }
+        if (self.activity_seq != start_seq) {
+            self.mu.unlock(self.io);
+            _ = warm_pool.runtime_asks.remove(gate_a, &card_id);
+            return .activity_resumed;
         }
         self.active_card_id = card_id;
         self.active_card_open = true;
@@ -1382,10 +1387,7 @@ pub const TurnStallWatchdog = struct {
             if (probe_now - last_probe_ms >= @min(self.cfg.poll_interval_ms, 1000)) {
                 last_probe_ms = probe_now;
                 if (hooks.get_child_pid(hooks.ctx)) |pid| {
-                    const curr_proc = sampleDescendantProcessTree(pid);
-                    const moved = hasProcTreeActivity(prev_proc.*, curr_proc);
-                    prev_proc.* = curr_proc;
-                    if (moved) {
+                    if (observeProcesses(prev_proc, sampleDescendantProcessTree(pid))) {
                         outcome = .activity_resumed;
                         final_state = "expired";
                         break;
@@ -1410,22 +1412,24 @@ pub const TurnStallWatchdog = struct {
         return outcome;
     }
 
-    fn performSettle(self: *TurnStallWatchdog, hooks: HostHooks, cand: *const StallCandidate) void {
-        if (hooks.is_cancelled(hooks.ctx)) return;
+    /// Commit only while the candidate is still current.
+    fn trySettle(self: *TurnStallWatchdog, hooks: HostHooks, cand: *const StallCandidate, seq: u64) bool {
+        if (hooks.is_cancelled(hooks.ctx)) return false;
         self.mu.lockUncancelable(self.io);
-        if (self.stopping) {
-            self.mu.unlock(self.io);
-            return;
-        }
+        defer self.mu.unlock(self.io);
+        if (self.stopping or self.activity_seq != seq) return false;
+        if (self.agy_mode and self.agy_tracker.path.len > 0 and
+            (self.agy_tracker.pollStateOnly(self.io) or self.agy_tracker.checkTaskLogsActivity(self.io))) return false;
         const msg: []u8 = buildDiagnosticMessageAlloc(self.a, self.runtime, self.is_zh, cand.has_hung_command, cand.command_preview) catch &.{};
         if (self.diagnostic_msg.len > 0) self.a.free(self.diagnostic_msg);
         self.diagnostic_msg = msg;
-        self.mu.unlock(self.io);
-
-        // Publish settled BEFORE signalling the runtime so any cancel/error frame it emits
-        // is recognized as our graceful recovery rather than a turn failure.
+        // Commit under the same lock as the final activity check so a cancel
+        // frame is classified as recovery, never as a new turn failure.
         self.settled.store(true, .release);
+        return true;
+    }
 
+    fn interruptRuntime(self: *TurnStallWatchdog, hooks: HostHooks) void {
         _ = hooks.graceful_interrupt(hooks.ctx);
         {
             self.extra_interrupt_mu.lockUncancelable(self.io);
@@ -1517,19 +1521,19 @@ fn buildPromptSummaryJsonAlloc(
         if (has_hung_command and command_preview.len > 0) {
             break :blk try std.fmt.allocPrint(
                 a,
-                "{s} 已输出最终回复，但更早的后台命令已持续 {d}s 无输出且零 CPU 活动（{s}）。{d}s 后未操作将自动完成本轮并保留回复。",
+                "{s} 已输出回复，后台命令已持续 {d} 秒未检测到进展（{s}）。若未操作，{d} 秒后将自动完成本轮并保留回复。",
                 .{ rt_name, silent_s, command_preview, grace_s },
             );
         } else if (has_hung_command) {
             break :blk try std.fmt.allocPrint(
                 a,
-                "{s} 已输出最终回复，但更早的后台命令已持续 {d}s 无输出且零 CPU 活动。{d}s 后未操作将自动完成本轮并保留回复。",
+                "{s} 已输出回复，后台命令已持续 {d} 秒未检测到进展。若未操作，{d} 秒后将自动完成本轮并保留回复。",
                 .{ rt_name, silent_s, grace_s },
             );
         } else {
             break :blk try std.fmt.allocPrint(
                 a,
-                "{s} 已输出回复，但持续 {d}s 未返回回合结束信号且无进程活动。{d}s 后未操作将自动完成本轮并保留回复。",
+                "{s} 已输出回复，但持续 {d}s 未返回回合结束信号且无进程活动。若未操作，{d} 秒后将自动完成本轮并保留回复。",
                 .{ rt_name, silent_s, grace_s },
             );
         }
@@ -1537,13 +1541,13 @@ fn buildPromptSummaryJsonAlloc(
         if (has_hung_command and command_preview.len > 0) {
             break :blk try std.fmt.allocPrint(
                 a,
-                "{s} has finished replying, but an earlier background command has had 0 output and 0 CPU for {d}s ({s}). Auto-finishing in {d}s if unattended.",
+                "{s} has replied, but no progress was detected from a background command for {d}s ({s}). Auto-finishing in {d}s if unattended.",
                 .{ rt_name, silent_s, command_preview, grace_s },
             );
         } else if (has_hung_command) {
             break :blk try std.fmt.allocPrint(
                 a,
-                "{s} has finished replying, but an earlier background command has had 0 output and 0 CPU for {d}s. Auto-finishing in {d}s if unattended.",
+                "{s} has replied, but no progress was detected from a background command for {d}s. Auto-finishing in {d}s if unattended.",
                 .{ rt_name, silent_s, grace_s },
             );
         } else {
@@ -1557,9 +1561,9 @@ fn buildPromptSummaryJsonAlloc(
     defer a.free(question);
 
     const header = if (is_zh)
-        (if (has_hung_command) "后台命令挂起" else "回合收尾卡住")
+        (if (has_hung_command) "后台命令等待中" else "回合收尾卡住")
     else
-        (if (has_hung_command) "Hung command" else "Turn stalled");
+        (if (has_hung_command) "Waiting for command" else "Turn stalled");
 
     const finish_label = if (is_zh) "立即完成并保留回复" else "Finish turn & keep reply";
     const finish_desc = if (is_zh)
@@ -1614,18 +1618,18 @@ fn buildDiagnosticMessageAlloc(
     const rt_name = runtimeDisplayName(runtime);
     if (is_zh) {
         if (has_hung_command and command_preview.len > 0) {
-            return std.fmt.allocPrint(a, "{s} 已完成最终回复，但更早的后台命令长期无输出且零 CPU 活动（{s}）。已自动结束挂起进程并完整保留回复。", .{ rt_name, command_preview });
+            return std.fmt.allocPrint(a, "{s} 已输出回复，但后台命令长时间未检测到进展（{s}）。已自动结束挂起进程并完整保留回复。", .{ rt_name, command_preview });
         }
         if (has_hung_command) {
-            return std.fmt.allocPrint(a, "{s} 已完成最终回复，但更早的后台命令长期无输出且零 CPU 活动。已自动结束挂起进程并完整保留回复。", .{rt_name});
+            return std.fmt.allocPrint(a, "{s} 已输出回复，但后台命令长时间未检测到进展。已自动结束挂起进程并完整保留回复。", .{rt_name});
         }
         return std.fmt.allocPrint(a, "{s} 已完成回复但长时间未返回结束信号且无进程活动。已自动收尾并完整保留回复。", .{rt_name});
     }
     if (has_hung_command and command_preview.len > 0) {
-        return std.fmt.allocPrint(a, "{s} finished replying, but an earlier background command remained idle with 0 output and 0 CPU ({s}). Stopped the hung process and preserved the reply.", .{ rt_name, command_preview });
+        return std.fmt.allocPrint(a, "{s} replied, but no further progress was detected from a background command ({s}). Stopped the hung process and preserved the reply.", .{ rt_name, command_preview });
     }
     if (has_hung_command) {
-        return std.fmt.allocPrint(a, "{s} finished replying, but an earlier background command remained idle with 0 output and 0 CPU. Stopped the hung process and preserved the reply.", .{rt_name});
+        return std.fmt.allocPrint(a, "{s} replied, but no further progress was detected from a background command. Stopped the hung process and preserved the reply.", .{rt_name});
     }
     return std.fmt.allocPrint(a, "{s} finished replying but did not return turn completion with no process activity. Settled the turn and preserved the reply.", .{rt_name});
 }
@@ -1843,6 +1847,36 @@ test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-w
             };
         }
     };
+
+    // Waiting for an approval can exceed the whole silence window. After it
+    // clears, the command gets a full new window even without another delta.
+    {
+        var h: Harness = .{};
+        h.ext_blocked.store(true, .release);
+        var wd = TurnStallWatchdog.init(a, io, "codex", false, false, .{
+            .poll_interval_ms = 20,
+            .cmd_prompt_ms = 200,
+            .cancel_wait_ms = 40,
+        });
+        defer wd.deinit();
+        wd.syncOpenTools(.{ .command_count = 1 });
+        wd.noteReplyDelta("Final summary");
+        const old = wd.evaluateCandidateLocked().?;
+        const seq = wd.activity_seq;
+        wd.noteActivity();
+        try std.testing.expect(!wd.trySettle(h.hooks(), &old, seq));
+        wd.start(h.hooks());
+        try io.sleep(.fromMilliseconds(300), .awake);
+        try std.testing.expect(!wd.isSettled());
+        h.ext_blocked.store(false, .release);
+        try io.sleep(.fromMilliseconds(100), .awake);
+        try std.testing.expect(!wd.isSettled());
+        for (0..100) |_| {
+            if (wd.isSettled()) break;
+            try io.sleep(.fromMilliseconds(20), .awake);
+        }
+        try std.testing.expect(wd.isSettled());
+    }
 
     // Case 1: Non-AGY (Claude) unattended turn with hung Bash tool auto-settles cleanly.
     {
@@ -2062,6 +2096,50 @@ test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-w
         try std.testing.expectEqual(@as(i64, 30), uev.input_tokens);
         try std.testing.expectEqual(@as(i64, 65), uev.output_tokens);
     }
+}
+
+test "small CPU increments accumulate and command timeouts do not affect tool-free turns" {
+    const t = std.testing;
+    var baseline = ProcTreeSample{ .available = true, .descendant_count = 1, .min_active_delta = 50 };
+    var next = baseline;
+    next.cpu_units = 30;
+    try t.expect(!observeProcesses(&baseline, next));
+    next.cpu_units = 60;
+    try t.expect(observeProcesses(&baseline, next));
+    try t.expect(!observeProcesses(&baseline, next));
+
+    for ([_][]const u8{ "agy", "codex" }) |rt| {
+        var wd = TurnStallWatchdog.init(t.allocator, t.io, rt, true, false, .{});
+        defer wd.deinit();
+        wd.noteReplyEnd(10);
+        const idle = wd.evaluateCandidateLocked().?;
+        try t.expectEqual(default_no_tool_prompt_ms, idle.prompt_ms);
+        try t.expectEqual(default_no_tool_grace_ms, idle.grace_ms);
+        wd.syncOpenTools(.{ .command_count = 1 });
+        const cmd = wd.evaluateCandidateLocked().?;
+        try t.expect(cmd.prompt_ms >= 300_000);
+        try t.expect(cmd.grace_ms >= 120_000);
+    }
+}
+
+test "macOS process sampler sees a single shell child" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "/bin/sleep 5 & wait" },
+        .pgid = thread_lock.child_pgid,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    defer thread_lock.terminateChild(child.id.?, true);
+    for (0..150) |_| {
+        const sample = sampleDescendantProcessTree(child.id.?);
+        if (sample.available and sample.descendant_count == 1) return;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.MissingChildProcess;
 }
 
 test "sampleDescendantProcessTree samples real child process tree cleanly" {

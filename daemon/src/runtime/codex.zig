@@ -62,6 +62,7 @@ pub const TurnUsage = struct {
     spend: Tokens = .{},
     active_agent_msg_id: [128]u8 = undefined,
     active_agent_msg_id_len: usize = 0,
+    active_agent_interim: bool = false,
     active_reasoning_id: [128]u8 = undefined,
     active_reasoning_id_len: usize = 0,
 
@@ -261,7 +262,15 @@ pub const CodexAdapter = struct {
             const delta = getStr(params, "delta");
             const raw_iid = getItemId(params);
             const iid = if (raw_iid.len > 0) raw_iid else tracker.activeAgentMsgId();
-            if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = iid, .text = delta });
+            const phase = getStr(params, "phase");
+            const same_item = std.mem.eql(u8, tracker.activeAgentMsgId(), iid);
+            const interim = std.mem.eql(u8, phase, "commentary") or
+                (phase.len == 0 and same_item and tracker.active_agent_interim);
+            if (phase.len != 0 and iid.len > 0) {
+                if (!same_item) tracker.setActiveAgentMsgId(iid);
+                tracker.active_agent_interim = interim;
+            }
+            if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = iid, .text = delta, .interim = interim });
         } else if (std.mem.eql(u8, method, "item/reasoning/summaryTextDelta") or std.mem.eql(u8, method, "item/reasoning/textDelta")) {
             const delta = getStr(params, "delta");
             const raw_iid = getItemId(params);
@@ -325,17 +334,23 @@ pub const CodexAdapter = struct {
             if (iid.len == 0) return;
 
             if (std.mem.eql(u8, kind, "agentMessage")) {
+                const phase = getStr(item, "phase");
+                const same_item = std.mem.eql(u8, tracker.activeAgentMsgId(), iid);
+                const interim = std.mem.eql(u8, phase, "commentary") or std.mem.eql(u8, getStr(item, "delivery"), "async") or
+                    (done and same_item and phase.len == 0 and tracker.active_agent_interim);
                 if (!done) {
                     tracker.setActiveAgentMsgId(iid);
-                } else if (std.mem.eql(u8, tracker.activeAgentMsgId(), iid)) {
+                    tracker.active_agent_interim = interim;
+                } else if (same_item) {
                     tracker.setActiveAgentMsgId("");
+                    tracker.active_agent_interim = false;
                 }
                 const msg_text = getStr(item, "text");
                 const async_payload = buildAsyncAgentQuestionsAlloc(a, iid, item) catch null;
                 defer if (async_payload) |p| a.free(p);
                 if (async_payload) |payload| {
                     if (done and std.mem.trim(u8, msg_text, " \t\r\n").len > 0) {
-                        sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed" });
+                        sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed", .interim = interim });
                     }
                     var ev_id_buf: [128]u8 = undefined;
                     const ev_id = std.fmt.bufPrint(&ev_id_buf, "async-ask-{s}", .{iid}) catch "async-ask";
@@ -350,7 +365,7 @@ pub const CodexAdapter = struct {
                     return;
                 }
                 if (done) {
-                    sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed" });
+                    sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed", .interim = interim });
                 }
                 return;
             }
@@ -1065,4 +1080,36 @@ test "Codex inherits active agentMessage itemId on deltas and marks subAgentActi
 
     try std.testing.expect(rec.delta_ids_ok);
     try std.testing.expect(rec.subagent_bg);
+}
+
+test "Codex commentary stays interim through deltas and completion, without affecting the next reply" {
+    var adapter = try CodexAdapter.init(std.testing.allocator, "codex");
+    defer adapter.deinit();
+    var tracker: TurnUsage = .{};
+    const Capture = struct {
+        interim: [7]bool = @splat(false),
+        count: usize = 0,
+        fn receive(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind != .text_delta and ev.kind != .text_end) return;
+            self.interim[self.count] = ev.interim;
+            self.count += 1;
+        }
+    };
+    var capture: Capture = .{};
+    const sink: core.TurnSink = .{ .ctx = &capture, .emit_fn = Capture.receive };
+    const lines =
+        \\{"method":"item/started","params":{"item":{"id":"p","type":"agentMessage","phase":"commentary"}}}
+        \\{"method":"item/agentMessage/delta","params":{"delta":"Running tests."}}
+        \\{"method":"item/completed","params":{"item":{"id":"p","type":"agentMessage","text":"Running tests."}}}
+        \\{"method":"item/completed","params":{"item":{"id":"p2","type":"agentMessage","phase":"commentary","text":"Still working."}}}
+        \\{"method":"item/agentMessage/delta","params":{"itemId":"p3","phase":"commentary","delta":"Checking."}}
+        \\{"method":"item/completed","params":{"item":{"id":"p3","type":"agentMessage","text":"Checking."}}}
+        \\{"method":"item/agentMessage/delta","params":{"itemId":"f","delta":"All passed."}}
+        \\{"method":"item/completed","params":{"item":{"id":"f","type":"agentMessage","phase":"final_answer","text":"All passed."}}}
+    ;
+    var it = std.mem.tokenizeScalar(u8, lines, '\n');
+    while (it.next()) |line| try adapter.handleNotificationLine(line, sink, &tracker);
+    try std.testing.expectEqual(7, capture.count);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true, true, true, false, false }, &capture.interim);
 }
