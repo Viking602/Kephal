@@ -377,7 +377,7 @@ pub fn project(d: *D) void {
     view.custom_wallpapers = d.custom_wallpapers;
     if (d.store.daemon) |info| view.active_jobs = info.value.ActiveDAGRuns + info.value.ActiveRuns;
     view.commands = &commands;
-    const restart_busy = d.restarting or d.restart_notice_pending;
+    const restart_busy = d.restart_phase != .idle;
     view.restarting = restart_busy;
     view.storage_maintaining = m.storage_maintaining;
     view.storage_maintain_status = m.storage_maintain_status;
@@ -1236,7 +1236,7 @@ pub fn drainTerminal(d: *D) !void {
         defer node.deinit();
         const result = node.outcome.rpc catch |err| {
             const silent_eof = err == error.Canceled or (d.terminal_ended and err == error.EndOfStream);
-            if (!silent_eof and (!isTransientDaemonError(err) or (d.starter == null and !d.restarting and d.store.connected))) {
+            if (!silent_eof and (!isTransientDaemonError(err) or (d.starter == null and d.restart_phase == .idle and d.store.connected))) {
                 d.notice(@errorName(err));
             }
             stopTerminal(d);
@@ -1675,14 +1675,21 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     const budget_ns: i96 = if (d.quit) 0 else 6 * std.time.ns_per_ms;
     const count = try d.store.drainAsyncResultsBudget(queue, budget_ns);
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
-    if (d.store.connected) {
-        if (d.restart_notice_pending and !d.restarting and d.starter == null and d.store.info_revision > d.restart_info_rev) {
-            d.restart_notice_pending = false;
+    if (d.restart_phase == .reconnecting) {
+        const pid = if (d.store.daemon) |info| info.value.PID else 0;
+        const fresh = d.store.info_revision != d.restart_info_rev and (d.restart_pid <= 0 or (pid > 0 and pid != d.restart_pid));
+        if (d.store.connected and fresh) {
+            d.restart_phase = .idle;
             d.recovering = false;
             d.noticeKindIcon(.success, root.app.i18n.tr(d.modal.language(), .restart_complete), .check_circle);
+        } else if (std.Io.Clock.awake.now(d.io).toMilliseconds() >= d.reconnect_deadline_ms) {
+            d.restart_phase = .idle;
+            d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
         }
+    }
+    if (d.store.connected) {
         if (!prev_connected and d.was_connected) {
-            if (d.recovering and !d.restart_notice_pending) d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
+            if (d.recovering and d.restart_phase == .idle) d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
             // A daemon restart drops all sessions, so terminal mode checks the list again.
             if (d.work.surface == .terminal) d.terminal_ensure = true;
             // A spawn sent before the drop gets no reply.
@@ -1724,9 +1731,6 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.pane_reload_after_ms = 0;
             loadPane(d) catch {};
         }
-    } else if (d.restart_notice_pending and !d.restarting and d.starter == null and d.c.now - d.restart_started_at > 15.0) {
-        d.restart_notice_pending = false;
-        d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
     }
     if (revision != d.store.dirty_any) if (d.store.snapshot) |snap| {
         d.consumePendingNotifiedThread();
@@ -1837,7 +1841,10 @@ pub fn setManualQuotaError(d: *D, msg: Str) void {
 
 pub fn finishManualQuotaRequest(d: *D, err_msg: ?Str) void {
     const m = &d.catalog;
-    if (err_msg) |msg| setManualQuotaError(d, msg);
+    if (err_msg) |msg| {
+        // A refresh interrupted by shutdown has no valid result to display.
+        if (d.restart_phase == .idle) setManualQuotaError(d, msg) else m.manual_quota_had_error = true;
+    }
     m.manual_quota_pending -|= 1;
     if (m.manual_quota_pending == 0) {
         if (!m.manual_quota_had_error) {
@@ -1937,22 +1944,8 @@ pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
     consume(d, node) catch |err| d.notice(@errorName(err));
 }
 pub fn isTransientDaemonError(err: anyerror) bool {
-    return switch (err) {
-        error.FileNotFound,
-        error.ConnectionRefused,
-        error.DaemonUnavailable,
-        error.BrokenPipe,
-        error.ConnectionResetByPeer,
-        error.PipeClosed,
-        error.PipeOpenFailed,
-        error.Timeout,
-        error.DaemonStartTimeout,
-        error.DaemonShutdownTimeout,
-        error.EndOfStream,
-        error.Canceled,
-        => true,
-        else => false,
-    };
+    return root.app.daemon.isTransientIpcError(err) or err == error.DaemonStartTimeout or
+        err == error.DaemonShutdownTimeout or err == error.Canceled;
 }
 
 fn isBootstrapRead(method: Str) bool {
@@ -2381,9 +2374,9 @@ fn consume(d: *D, node: *const Item) !void {
             }
             if ((matches_refresh or !d.files_loaded_live) and node.ticket >= d.scope_start and
                 d.work.workspace_open and d.pane.tab == .files and
-                (isTransientDaemonError(err) or d.starter != null or d.restarting or !d.store.connected))
+                (isTransientDaemonError(err) or d.starter != null or d.restart_phase != .idle or !d.store.connected))
             {
-                if (d.store.connected and d.starter == null and !d.restarting) {
+                if (d.store.connected and d.starter == null and d.restart_phase == .idle) {
                     if (d.pane_reload_retries < 4) {
                         d.pane_reload_pending = true;
                         d.pane_reload_after_ms = std.Io.Clock.awake.now(d.io).toMilliseconds() + 250;
@@ -2421,29 +2414,29 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (settings_patch or project_patch or same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) {
-            if (d.restarting and isTransientDaemonError(err)) {
-                d.ensure(.restart) catch |e| {
-                    d.restarting = false;
-                    d.restart_notice_pending = false;
-                    d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
-                    return e;
-                };
+            if (d.restart_phase != .shutdown) return;
+            if (isTransientDaemonError(err)) {
+                d.restart_phase = .queued;
                 return;
             }
-            d.restarting = false;
-            d.restart_notice_pending = false;
+            d.restart_phase = .idle;
             d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
             return;
         }
         if (attach) stopTerminal(d);
         if (cli_mutation) try refreshCli(d);
         if (isTransientDaemonError(err)) {
+            if (same(method, "ping") and d.restart_phase == .reconnecting and !d.restart_ping_retried) {
+                d.restart_ping_retried = true;
+                d.store.refresh_info = true;
+            }
             if (same(method, "probe")) m.catalog_refresh = true;
-            if (isBootstrapRead(method) or d.starter != null or d.restarting or !d.store.connected) return;
+            if (isBootstrapRead(method) or d.starter != null or d.restart_phase != .idle or !d.store.connected) return;
         }
         return err;
     };
     if (result.response.value.@"error") |err| {
+        if (d.restart_phase != .idle and (same(method, "probe") or same(method, "providers.quotas")) and same(err.message, "Canceled")) return;
         // An older daemon has no layout or markers method; a gone terminal has no layout.
         if (same(method, "terminal.layout") or same(method, "cli.pty.layout") or same(method, "thread.markers")) return;
         // A CLI/session terminal that exited or closed on the daemon while an attach, input,
@@ -2532,8 +2525,8 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (settings_patch or project_patch or same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) {
-            d.restarting = false;
-            d.restart_notice_pending = false;
+            if (d.restart_phase != .shutdown) return;
+            d.restart_phase = .idle;
             d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
             return;
         }
@@ -2553,7 +2546,10 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (same(method, "shutdown")) {
-        if (d.restarting and !d.quit) try d.ensure(.restart);
+        if (d.restart_phase == .shutdown) {
+            if (result.peer_pid) |pid| d.restart_pid = pid;
+            d.restart_phase = .queued;
+        }
         return;
     }
     const bytes = result.response.value.result.bytes;

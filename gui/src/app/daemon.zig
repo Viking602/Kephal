@@ -81,6 +81,28 @@ pub fn ensureDaemon(a: Allocator, exe_path: []const u8, data_dir: []const u8) !v
 }
 
 const StartAction = enum { launch, reuse };
+const shutdown_timeout_ms = 30_000;
+const startup_timeout_ms = 15_000;
+
+pub fn isTransientIpcError(err: anyerror) bool {
+    return switch (err) {
+        error.DaemonUnavailable,
+        error.FileNotFound,
+        error.ConnectionRefused,
+        error.Timeout,
+        error.EndOfStream,
+        error.ConnectionResetByPeer,
+        error.BrokenPipe,
+        error.PipeClosed,
+        error.PipeOpenFailed,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.IoReadFailed,
+        error.IoWriteFailed,
+        => true,
+        else => false,
+    };
+}
 
 // Closing IPC and releasing the instance lock are separate steps. A daemon
 // starting up can also own the lock before it is ready to answer its first ping.
@@ -90,15 +112,15 @@ fn waitForOwner(a: Allocator, client: ipc.Client, replacing_pid: ?i64, timeout_m
     while (true) {
         if (queryInfo(client, a, 250)) |reply| {
             defer reply.deinit();
-            if (replacing_pid == null or reply.value.PID != replacing_pid.?) return .reuse;
+            if (replacing_pid == null or (replacing_pid.? > 0 and reply.value.PID > 0 and reply.value.PID != replacing_pid.?)) return .reuse;
         } else |err| switch (err) {
             error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {
                 if (unix.instanceLockReleased(a, client.data_dir)) return .launch;
             },
-            error.Timeout, error.EndOfStream, error.ConnectionResetByPeer, error.BrokenPipe, error.PipeClosed => {},
-            else => return err,
+            else => if (!isTransientIpcError(err)) return err,
         }
-        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.DaemonStartTimeout;
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return if (replacing_pid != null) error.DaemonShutdownTimeout else error.DaemonStartTimeout;
         try io.sleep(.fromMilliseconds(25), .awake);
     }
 }
@@ -107,6 +129,16 @@ fn waitForOwner(a: Allocator, client: ipc.Client, replacing_pid: ?i64, timeout_m
 /// currently has no active runs/DAG runs/terminals, it automatically restarts the idle daemon
 /// onto `exe_path` so the user never sees a stale-backend alert on startup.
 pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []const u8, expected_build_id: []const u8) !void {
+    return ensure(a, exe_path, data_dir, expected_build_id, null);
+}
+
+/// The desktop already sent shutdown once. A timeout/disconnect can precede
+/// lock release. Never send it again or replace a peer's newly started daemon.
+pub fn startAfterShutdown(a: Allocator, exe_path: []const u8, data_dir: []const u8, previous_pid: i64) !void {
+    return ensure(a, exe_path, data_dir, "", previous_pid);
+}
+
+fn ensure(a: Allocator, exe_path: []const u8, data_dir: []const u8, expected_build_id: []const u8, replacing_pid: ?i64) !void {
     if (data_dir.len == 0 or exe_path.len == 0) return error.InvalidArgument;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -116,7 +148,9 @@ pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []con
     const dir = try std.fs.path.resolveAlloc(a, &.{ cwd, data_dir });
     defer a.free(dir);
     const client: ipc.Client = .{ .io = io, .data_dir = dir };
-    if (queryInfo(client, a, 600)) |pong| {
+    if (replacing_pid) |pid| {
+        if (try waitForOwner(a, client, pid, shutdown_timeout_ms) == .reuse) return;
+    } else if (queryInfo(client, a, 600)) |pong| {
         const old_pid = pong.value.PID;
         const should_replace = expected_build_id.len > 0 and
             @import("store.zig").isOlderBuild(pong.value.BuildID, expected_build_id) and
@@ -129,18 +163,18 @@ pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []con
         // prepare_restart checks for work and stops in one locked step; it refuses a busy daemon.
         if (client.typed(bool, a, "daemon.prepare_restart", "", null, 1500)) |stopped| {
             defer stopped.deinit();
-            if (!stopped.value or try waitForOwner(a, client, old_pid, 8000) == .reuse) return;
+            if (!stopped.value or try waitForOwner(a, client, old_pid, shutdown_timeout_ms) == .reuse) return;
         } else |_| {
             return;
         }
     } else |err| switch (err) {
         error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {
-            if (!unix.instanceLockReleased(a, dir) and try waitForOwner(a, client, null, 8000) == .reuse) return;
+            if (!unix.instanceLockReleased(a, dir) and try waitForOwner(a, client, null, startup_timeout_ms) == .reuse) return;
         },
-        error.Timeout, error.EndOfStream, error.ConnectionResetByPeer, error.BrokenPipe, error.PipeClosed => {
-            if (try waitForOwner(a, client, null, 8000) == .reuse) return;
+        else => {
+            if (!isTransientIpcError(err)) return err;
+            if (try waitForOwner(a, client, null, startup_timeout_ms) == .reuse) return;
         },
-        else => return err,
     }
     var env = try environment(a, io);
     defer env.deinit();
@@ -155,7 +189,7 @@ pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []con
         };
         thread.detach();
     }
-    const until = std.Io.Clock.awake.now(io).toMilliseconds() + 8000;
+    const until = std.Io.Clock.awake.now(io).toMilliseconds() + startup_timeout_ms;
     while (std.Io.Clock.awake.now(io).toMilliseconds() < until) {
         if (queryInfo(client, a, 600)) |pong| {
             pong.deinit();
@@ -177,10 +211,11 @@ test "GUI waits through the gap between IPC closing and daemon ownership release
     {
         var listener = try unix.Listener.bind(a, dir);
         defer listener.close();
-        unix.closeFd(listener.fd);
-        listener.fd = -1;
+        listener.stopAccepting();
+        try std.testing.expectError(error.DaemonUnavailable, unix.dial(a, dir));
+        try std.testing.expect(!unix.instanceLockReleased(a, dir));
         try std.testing.expectError(error.DaemonStartTimeout, waitForOwner(a, client, null, 30));
-        try std.testing.expectError(error.DaemonStartTimeout, waitForOwner(a, client, 1, 30));
+        try std.testing.expectError(error.DaemonShutdownTimeout, waitForOwner(a, client, 1, 30));
     }
     try std.testing.expectEqual(.launch, try waitForOwner(a, client, null, 100));
 }

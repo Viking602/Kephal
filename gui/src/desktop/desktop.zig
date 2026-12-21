@@ -67,9 +67,10 @@ pub const Desktop = struct {
     starter: ?std.Thread = null,
     start_done: std.atomic.Value(bool) = .init(false),
     start_error: ?anyerror = null,
-    restarting: bool = false,
-    restart_notice_pending: bool = false,
-    restart_started_at: f64 = 0,
+    restart_phase: enum { idle, shutdown, queued, launching, reconnecting } = .idle,
+    restart_pid: i64 = 0,
+    restart_ping_retried: bool = false,
+    reconnect_deadline_ms: i64 = 0,
     restart_info_rev: u64 = 0,
     recovery_due: bool = false,
     recovering: bool = false,
@@ -708,19 +709,11 @@ pub const Desktop = struct {
     }
     fn startDaemon(d: *Desktop, mode: Launch) void {
         d.start_error = null;
-        start: {
-            if (mode == .restart) {
-                const client: app.ipc_client.Client = .{ .io = d.io, .data_dir = d.config.dir };
-                const end = std.Io.Clock.awake.now(d.io).toMilliseconds() + 10000;
-                while (std.Io.Clock.awake.now(d.io).toMilliseconds() < end) {
-                    const alive = client.typed(app.protocol.ConnectInfo, d.a, "ping", "", null, 300) catch break;
-                    alive.deinit();
-                    d.io.sleep(.fromMilliseconds(50), .awake) catch break;
-                } else {
-                    d.start_error = error.DaemonShutdownTimeout;
-                    break :start;
-                }
-            }
+        if (mode == .restart) {
+            app.daemon.startAfterShutdown(d.a, d.config.daemon_exe, d.config.dir, d.restart_pid) catch |err| {
+                d.start_error = err;
+            };
+        } else {
             // Reconnection must never replace a live daemon, even if it is older.
             const build = if (mode == .recover) "" else d.store.local_build;
             app.daemon.ensureDaemonWithBuild(d.a, d.config.daemon_exe, d.config.dir, build) catch |err| {
@@ -753,11 +746,9 @@ pub const Desktop = struct {
         if (d.starter != null and d.start_done.load(.acquire)) {
             d.starter.?.join();
             d.starter = null;
-            const was_restarting = d.restarting;
-            d.restarting = false;
             if (d.start_error) |err| {
-                if (was_restarting or d.restart_notice_pending) {
-                    d.restart_notice_pending = false;
+                if (d.restart_phase == .launching) {
+                    d.restart_phase = .idle;
                     var nbuf: [256]u8 = undefined;
                     const prefix = app.i18n.tr(d.modal.language(), .restart_failed);
                     const msg = std.fmt.bufPrint(&nbuf, "{s}: {s}", .{ prefix, @errorName(err) }) catch prefix;
@@ -766,6 +757,12 @@ pub const Desktop = struct {
                     d.notice(@errorName(err));
                 }
             } else {
+                if (d.restart_phase == .launching) {
+                    d.restart_phase = .reconnecting;
+                    d.restart_ping_retried = false;
+                    d.restart_info_rev = d.store.info_revision;
+                    d.reconnect_deadline_ms = std.Io.Clock.awake.now(d.io).toMilliseconds() + 15_000;
+                }
                 d.store.refresh_info = true;
                 d.store.refresh_snapshot = true;
                 d.store.refresh_settings = true;
@@ -789,8 +786,18 @@ pub const Desktop = struct {
         if (d.worker) |q| {
             const before = d.store.dirty_any;
             _ = try data.drainStore(d, q);
+            // A shutdown reply may race the startup/recovery launcher. Start
+            // exactly once after the previous launcher has been joined.
+            if (d.restart_phase == .queued and !d.quit and d.starter == null) {
+                d.restart_phase = .launching;
+                d.ensure(.restart) catch |err| {
+                    d.restart_phase = .idle;
+                    d.noticeKind(.err, app.i18n.tr(d.modal.language(), .restart_failed));
+                    return err;
+                };
+            }
             // A successful poll in the same batch supersedes an earlier failure.
-            if (d.recovery_due and !d.quit and !d.store.connected and !d.restarting and d.starter == null) {
+            if (d.recovery_due and !d.quit and !d.store.connected and d.restart_phase == .idle and d.starter == null) {
                 if (!d.recovering) d.c.requestFrame();
                 d.recovering = true;
                 d.ensure(.recover) catch |err| d.notice(@errorName(err));
@@ -2013,7 +2020,7 @@ pub const Desktop = struct {
         d.disconnect_retry_clicked = false;
         var toast_buf: [4]w.Toast = undefined;
         var toast_count: usize = 0;
-        const restart_busy = d.restarting or d.restart_notice_pending;
+        const restart_busy = d.restart_phase != .idle;
         if (restart_busy) {
             toast_buf[toast_count] = .{
                 .text = app.i18n.tr(d.modal.language(), .restarting),
@@ -2215,6 +2222,53 @@ test "Windows runtime monitor samples real D3D11 GPU utilization, adapter name, 
     try t.expect(second.device_gpu_percent != null);
     try t.expect(second.device_gpu_percent.? >= 0 and second.device_gpu_percent.? <= 100.0);
     try t.expect(second.total_gpu_percent > 0 and second.total_gpu_percent <= 100.0);
+}
+
+test "desktop restart waits for a new daemon and leaves other clients' replacement running" {
+    const t = std.testing;
+    const exe = std.mem.span(std.c.getenv("KEPHAL_TEST_DAEMON_EXE") orelse return error.SkipZigTest);
+    if (exe.len == 0) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    defer _ = app.daemon.shutdownIfIdle(t.allocator, t.io, dir);
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false, .daemon_exe = exe, .dir = dir }, null);
+    defer d.deinit();
+    d.bind(null);
+    try d.connect();
+
+    const waitReady = struct {
+        fn wait(desk: *Desktop) !i64 {
+            const deadline = std.Io.Clock.awake.now(t.io).toMilliseconds() + 15_000;
+            while (std.Io.Clock.awake.now(t.io).toMilliseconds() < deadline) {
+                try desk.drain();
+                if (desk.starter == null and desk.store.connected and desk.restart_phase == .idle) {
+                    if (desk.store.daemon) |pong| return pong.value.PID;
+                }
+                try t.io.sleep(.fromMilliseconds(10), .awake);
+            }
+            return error.DaemonStartTimeout;
+        }
+    }.wait;
+    const old = try waitReady(&d);
+    try t.expect(old > 0);
+    data.beginManualQuotaRefresh(&d, 1);
+    try actions.workAction(&d, .restart_daemon);
+    try actions.workAction(&d, .restart_daemon);
+    data.finishManualQuotaRequest(&d, "Canceled");
+    try t.expect(!d.work.quotas_loading and !d.catalog.quotas_refresh_ok and d.catalog.quotas_refresh_error.len == 0);
+    // Simulate a long delay before the launcher completes. The reconnect
+    // deadline must be relative to readiness, independent of frame time.
+    d.c.now += 60;
+    const current = try waitReady(&d);
+    try t.expect(current > 0 and current != old);
+    try t.expect(d.reconnect_deadline_ms > 0);
+    try app.daemon.startAfterShutdown(t.allocator, "invalid-exe", dir, old);
+    const client: app.ipc_client.Client = .{ .io = t.io, .data_dir = dir };
+    const info = try client.ping(t.allocator);
+    defer info.deinit();
+    try t.expectEqual(current, info.value.PID);
 }
 
 test "cold start with file explorer open loads, recovers from startup races, and renders files cleanly" {

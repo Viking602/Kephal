@@ -80,14 +80,12 @@ pub fn projectSelect(d: *D, id: Str) !void {
     try d.select(id, "");
 }
 fn restart(d: *D) !void {
-    if (d.restarting or d.restart_notice_pending) return;
-    d.restarting = true;
-    d.restart_notice_pending = true;
-    d.restart_started_at = d.c.now;
-    d.restart_info_rev = d.store.info_revision;
+    if (d.restart_phase != .idle) return;
+    d.restart_phase = .shutdown;
+    d.restart_pid = if (d.store.daemon) |info| info.value.PID else 0;
+    if (d.restart_pid <= 0) d.restart_pid = d.store.daemon_pid orelse 0;
     d.rpc("shutdown", null) catch |err| {
-        d.restarting = false;
-        d.restart_notice_pending = false;
+        d.restart_phase = .idle;
         d.c.requestFrame();
         return err;
     };
