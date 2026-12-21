@@ -1004,11 +1004,19 @@ fn distToSegSq(pt: Point, a: Point, b: Point) f32 {
 
 const Kind = enum { agent, shell, judge, human_gate };
 fn kind(n: p.DAGNode) Kind {
-    if (eq(u8, n.kind, "human_gate") or eq(u8, n.kind, "gate") or eq(u8, n.runner, "human")) return .human_gate;
-    if (eq(u8, n.kind, "shell") or eq(u8, n.kind, "exec")) return .shell;
-    if (eq(u8, n.kind, "judge") or isJevNode(n)) return .judge;
-    return .agent;
+    return switch (p.dagExecution(n.kind, n.runner)) {
+        .agent => .agent,
+        .shell => .shell,
+        .judge => .judge,
+        .human => .human_gate,
+    };
 }
+
+fn displayRunner(n: p.DAGNode) []const u8 {
+    const resolved = p.dagRunner(n.kind, n.runner, "");
+    return if (kind(n) == .agent or (kind(n) == .judge and !isJevRunner(resolved))) n.runner else resolved;
+}
+
 fn kindLabel(lang: studio.Language, k: Kind) []const u8 {
     return switch (k) {
         .agent => tr(lang, "Agent", "智能体"),
@@ -1154,7 +1162,7 @@ fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
         try c.label(rect(r.right() - 107 * z, y - 10 * z, 103 * z, 20 * z), out, 11.5 * z, c.palette.text_muted, true);
     }
 
-    const runtime = g.fallback(if (isJevNode(n)) "jev" else n.runner, if (k == .human_gate) tr(s.language, "Human", "人工") else kindLabel(s.language, k));
+    const runtime = g.fallback(displayRunner(n), if (k == .human_gate) tr(s.language, "Human", "人工") else kindLabel(s.language, k));
     const badge = if (n.model.len == 0) runtime else try std.fmt.allocPrint(c.temp(), "{s} / {s}", .{ runtime, n.model });
     try g.pill(c, rect(r.x + 12 * z, r.bottom() - 32 * z, r.w - 100 * z, 22 * z), badge, accent, 11.5 * z);
     try c.label(rect(r.right() - 80 * z, r.bottom() - 32 * z, 73 * z, 22 * z), statusLabel(s.language, run.status), 11.5 * z, tint, true);
@@ -1176,14 +1184,9 @@ fn setNodeKind(d: *State, n: *p.DAGNode, next: Kind) !void {
         .human_gate => "gate",
     };
     // A stale runner can override the new kind in the workflow engine.
-    if ((isJevRunner(n.runner) and next != .judge) or
-        (std.ascii.eqlIgnoreCase(n.runner, "human") and next != .human_gate) or
-        ((std.ascii.eqlIgnoreCase(n.runner, "shell") or std.ascii.eqlIgnoreCase(n.runner, "exec")) and next != .shell))
-    {
-        n.runner = "";
-    }
+    if (kind(n.*) != next) n.runner = "";
     try resetJevModel(d, n, was_jev);
-    try d.ed_runner.setText(if (isJevNode(n.*)) "jev" else n.runner);
+    try d.ed_runner.setText(displayRunner(n.*));
     d.pick_open = @splat(false);
     if (next == .human_gate and (n.outputs == null or n.outputs.?.len < 2)) {
         n.outputs = &.{ "approved", "rejected" };
@@ -1192,7 +1195,7 @@ fn setNodeKind(d: *State, n: *p.DAGNode, next: Kind) !void {
 
 fn syncNodeEditors(d: *State, n: p.DAGNode) !void {
     try d.ed_title.setText(n.title);
-    try d.ed_runner.setText(if (isJevNode(n)) "jev" else n.runner);
+    try d.ed_runner.setText(displayRunner(n));
     try d.ed_model.setText(n.model);
     try d.ed_effort.setText(n.effort);
     try d.ed_sandbox.setText(n.sandbox);
@@ -1494,7 +1497,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     y += 28;
     try c.labelWeight(rect(x, y, w, 26), g.fallback(n.title, n.id), 13.5, .semibold, c.palette.text, false);
     y += 28;
-    try c.label(rect(x, y, w, 19), g.fallback(if (isJevNode(n)) "jev" else n.runner, tr(lang, "Default runtime", "默认运行时")), 12.5, c.palette.text_muted, false);
+    try c.label(rect(x, y, w, 19), g.fallback(displayRunner(n), tr(lang, "Default runtime", "默认运行时")), 12.5, c.palette.text_muted, false);
     y += 20;
     try c.label(rect(x, y, w, 19), g.fallback(n.model, tr(lang, "Default model", "默认模型")), 12.5, c.palette.text_muted, false);
     y += 22;
@@ -2205,6 +2208,11 @@ test "Jev service nodes do not launch terminal agents" {
         try std.testing.expectEqual(Kind.judge, kind(n));
     }
     try std.testing.expect(!isJevNode(.{ .kind = "judge", .runner = "claude" }));
+    for ([_][]const u8{ "human", "shell", "exec" }) |r| {
+        const n: p.DAGNode = .{ .kind = "jev", .runner = r };
+        try std.testing.expect(!isJevNode(n));
+        try std.testing.expectEqualStrings(if (eq(u8, r, "human")) "human" else "shell", displayRunner(n));
+    }
 }
 
 test "DAG nodePicks exposes jev runner and Jev models only when jev_dag_enabled is true" {

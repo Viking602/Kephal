@@ -352,6 +352,7 @@ pub const custom_provider_agents = [_]String{ "codex", "claude", "dim", "pi", "o
 pub const isJevApi = wire.isJevApi;
 pub const isJevRunner = wire.isJevRunner;
 pub const dagRunner = wire.dagRunner;
+pub const dagExecution = wire.dagExecution;
 
 /// True iff at least one enabled Jev (System One) provider with a valid base URL is configured.
 pub fn hasConfiguredJevProvider(providers: ?[]const ProviderConfig) bool {
