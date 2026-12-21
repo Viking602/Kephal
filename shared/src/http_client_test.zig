@@ -710,14 +710,18 @@ test "batch bounds and mixed-protocol cancellation release every slot" {
     try t.expectError(error.InvalidBatchSize, client.fetchBatch(a, &.{req}, &responses));
     try t.expectError(error.ClientBusy, client.fetchBatch(a, &.{ req, req, req }, &responses));
     const requests = [_]Client.Request{ req, .{ .url = path, .protocol = .http1 } };
-    var batch = try client.startBatch(a, &requests, responses[0..2]);
-    const first = try server.accept(t.io);
-    defer first.close(t.io);
-    const second = try server.accept(t.io);
-    defer second.close(t.io);
-    try t.expectError(error.Canceled, batch.cancel(t.io));
-    try t.expectEqual(0, client.stats().active);
-    try t.expectEqual(0, client.stats().idle);
+    // Cancel as the workers enter their first read. A single round can
+    // miss the race between task cancellation and a blocking recvmsg.
+    for (0..32) |_| {
+        var batch = try client.startBatch(a, &requests, responses[0..2]);
+        const first = try server.accept(t.io);
+        defer first.close(t.io);
+        const second = try server.accept(t.io);
+        defer second.close(t.io);
+        try t.expectError(error.Canceled, batch.cancel(t.io));
+        try t.expectEqual(0, client.stats().active);
+        try t.expectEqual(0, client.stats().idle);
+    }
 }
 
 test "receivers can stop after a split prefix and still obtain the response head" {

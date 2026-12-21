@@ -481,7 +481,7 @@ const Worker = struct {
             w.ready.waitUncancelable(io);
             w.ready.reset();
             const p = w.pending orelse return;
-            p.result = p.client.exchange(p.allocator, w.req, null, true);
+            p.result = p.client.exchange(p.allocator, w.req, null, true, p.workerSocket());
             w.pending = null;
             w.req = undefined;
             if (!p.complete()) return;
@@ -506,10 +506,43 @@ const Worker = struct {
     }
 };
 
+// On macOS a task cancellation racing the first read can leave recvmsg
+// asleep. Pin only the worker's exclusive HTTP/1 socket while interrupting
+// that read. Multiplexed connections must still cancel individual streams.
+const WorkerSocket = struct {
+    const needed = @import("builtin").os.tag == .macos;
+
+    mutex: Io.Mutex = .init,
+    stream: ?*Io.net.Stream = null,
+    stopped: bool = false,
+
+    fn attach(w: *WorkerSocket, io: Io, stream: *Io.net.Stream) !void {
+        w.mutex.lockUncancelable(io);
+        defer w.mutex.unlock(io);
+        if (w.stopped) return error.Canceled;
+        w.stream = stream;
+    }
+
+    fn detach(w: *WorkerSocket, io: Io, reusable: *bool) void {
+        w.mutex.lockUncancelable(io);
+        defer w.mutex.unlock(io);
+        w.stream = null;
+        if (w.stopped) reusable.* = false;
+    }
+
+    fn stop(w: *WorkerSocket, io: Io) void {
+        w.mutex.lockUncancelable(io);
+        defer w.mutex.unlock(io);
+        w.stopped = true;
+        if (w.stream) |socket| interruptExpired(socket, io);
+    }
+};
+
 const Pending = struct {
     client: *Client,
     allocator: Allocator,
     worker: ?*Worker = null,
+    worker_socket: if (WorkerSocket.needed) WorkerSocket else void = if (WorkerSocket.needed) .{} else {},
     queue: ?*CompletionQueue = null,
     queue_node: std.DoublyLinkedList.Node = .{},
     tag: usize = undefined,
@@ -528,6 +561,10 @@ const Pending = struct {
 
     fn init(c: *Client, a: Allocator, req: Request, end: ?Io.Timestamp) Pending {
         return .{ .client = c, .allocator = a, .end = end, .flag = req.cancel, .progress = .{ .io = c.io, .ms = req.idle_timeout_ms } };
+    }
+
+    fn workerSocket(p: *Pending) ?*WorkerSocket {
+        return if (WorkerSocket.needed) &p.worker_socket else null;
     }
 
     fn monitored(p: *Pending) bool {
@@ -620,7 +657,10 @@ const Pending = struct {
             interruptExpired(socket, c.io);
         } else if (p.session) |s| {
             s.abort(&p.stream, reason);
-        } else p.worker.?.task.cancel(c.io);
+        } else {
+            if (p.workerSocket()) |w| w.stop(c.io);
+            p.worker.?.task.cancel(c.io);
+        }
         c.mutex.lockUncancelable(c.io);
         if (p.queue) |q| q.publishLocked(p);
         p.done.set(c.io);
@@ -768,7 +808,7 @@ pub fn fetch(self: *Client, a: Allocator, req: Request) !Response {
 
 fn run(self: *Client, a: Allocator, req: Request, end: ?Io.Timestamp) anyerror!Response {
     defer self.release();
-    if (end == null and req.cancel == null and req.idle_timeout_ms == 0) return self.exchange(a, req, null, true);
+    if (end == null and req.cancel == null and req.idle_timeout_ms == 0) return self.exchange(a, req, null, true, null);
     var p = Pending.init(self, a, req, end);
     const progress = &p.progress;
     const transfer = progress.attach(req);
@@ -790,8 +830,11 @@ fn run(self: *Client, a: Allocator, req: Request, end: ?Io.Timestamp) anyerror!R
         }
     }
     var done: Io.Event = .unset;
-    var worker = try self.io.concurrent(exchange, .{ self, a, transfer, &done, allow_cached });
-    errdefer if (worker.cancel(self.io)) |res| res.deinit(a) else |_| {};
+    var worker = try self.io.concurrent(exchange, .{ self, a, transfer, &done, allow_cached, p.workerSocket() });
+    errdefer {
+        if (p.workerSocket()) |w| w.stop(self.io);
+        if (worker.cancel(self.io)) |res| res.deinit(a) else |_| {}
+    }
     try waitFor(self.io, &done, transfer, end);
     return worker.await(self.io);
 }
@@ -1421,7 +1464,7 @@ fn timedReuse(self: *Client, p: *Pending, tcp: *Connection, target: Endpoint, re
         p.direct = &tcp.stream;
         p.armLocked();
     }
-    const result = self.http1(tcp, p.allocator, req, target, true, &reusable);
+    const result = self.http1(tcp, p.allocator, req, target, true, &reusable, null);
     self.mutex.lockUncancelable(self.io);
     if (p.reason) |reason| {
         self.mutex.unlock(self.io);
@@ -1441,7 +1484,7 @@ fn timedReuse(self: *Client, p: *Pending, tcp: *Connection, target: Endpoint, re
     return result;
 }
 
-fn exchange(self: *Client, a: Allocator, req: Request, done: ?*Io.Event, allow_cached: bool) anyerror!Response {
+fn exchange(self: *Client, a: Allocator, req: Request, done: ?*Io.Event, allow_cached: bool, socket: ?*WorkerSocket) anyerror!Response {
     defer if (done) |e| e.set(self.io);
     try self.io.checkCancel();
     var buf: [Host.max_len]u8 = undefined;
@@ -1462,12 +1505,12 @@ fn exchange(self: *Client, a: Allocator, req: Request, done: ?*Io.Event, allow_c
         try self.connect(route, proxy, .http1);
     var reusable = false;
     defer if (reusable) self.recycle(c) else c.close(self);
-    if (try self.http1(c, a, req, target, cached != null, &reusable)) |r| return r;
+    if (try self.http1(c, a, req, target, cached != null, &reusable, socket)) |r| return r;
     try self.io.checkCancel();
     const fresh = try self.connect(route, proxy, .http1);
     c.close(self);
     c = fresh;
-    return (try self.http1(c, a, req, target, false, &reusable)).?;
+    return (try self.http1(c, a, req, target, false, &reusable, socket)).?;
 }
 
 /// Pull-based HTTP/1.1 GET, e.g. a subscription that must be established
@@ -1560,7 +1603,9 @@ fn requestHead(self: *Client, c: *Connection, reader: *std.http.Reader, a: Alloc
     return head;
 }
 
-fn http1(self: *Client, c: *Connection, a: Allocator, req: Request, target: Endpoint, reused: bool, reusable: *bool) !?Response {
+fn http1(self: *Client, c: *Connection, a: Allocator, req: Request, target: Endpoint, reused: bool, reusable: *bool, socket: ?*WorkerSocket) !?Response {
+    if (socket) |w| try w.attach(self.io, &c.stream);
+    defer if (socket) |w| w.detach(self.io, reusable);
     var reader = c.reader();
     const head = try self.requestHead(c, &reader, a, req, target, reused) orelse return null;
     var result: Response = .{ .status = @backingInt(head.status), .borrowed_body = req.response_buffer != null };
