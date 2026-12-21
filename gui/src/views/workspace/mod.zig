@@ -20,7 +20,7 @@ const Editor = @import("core").editor_core.EditorCore;
 
 pub const WorkspaceTab = enum { files, changes, git_log, github, terminal, browser, runs, handoffs, subagents };
 
-pub const FileLineTarget = struct { path: []const u8, line: i64 };
+pub const FileLineTarget = struct { path: []const u8, line: i64, last: i64 = 0 };
 
 pub const GitLogQuery = struct {
     branch: []const u8 = "",

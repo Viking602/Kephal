@@ -237,19 +237,6 @@ test "local preview URLs preserve literal path characters after a single decode"
     try std.testing.expectEqualStrings("file:///C:/repo/a%20b.html", try fileUrlFromPath(a, "C:\\repo\\a b.html"));
 }
 
-const FileLines = struct { first: usize, last: usize };
-
-fn citationLines(url: Str) FileLines {
-    var first: usize = 0;
-    var last: usize = 0;
-    if (std.mem.indexOf(u8, url, "#L")) |i| {
-        var range = std.mem.splitScalar(u8, url[i + 2 ..], '-');
-        first = std.fmt.parseInt(usize, range.first(), 10) catch 0;
-        last = if (range.next()) |end| std.fmt.parseInt(usize, std.mem.trimStart(u8, end, "L"), 10) catch first else first;
-    }
-    return .{ .first = first, .last = last };
-}
-
 fn showFiles(d: *D) !void {
     d.pane.launcher_open = false;
     d.pane.tab = .files;
@@ -258,10 +245,9 @@ fn showFiles(d: *D) !void {
     d.changed();
 }
 
-fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
+fn openWorkspaceCitation(d: *D, lines: wb.markdown_view.FileLocation, path: Str) !void {
     d.pane.closeExternalPreview();
     try showFiles(d);
-    const lines = citationLines(url);
     if (same(d.pane.files.path, path)) {
         d.pane.files.file_list_visible = false;
         d.pane.files.revealLines(lines.first, lines.last);
@@ -269,7 +255,10 @@ fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
     }
     if (d.pane.files.dirty()) {
         d.pane.files.file_list_visible = false;
-        return d.pane.files.setPendingOpen(path);
+        try d.pane.files.setPendingOpen(path);
+        d.pane.files.pending_first = lines.first;
+        d.pane.files.pending_last = lines.last;
+        return;
     }
     const ticket = try d.submit("file", p.FileParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Path = path });
     d.citation = .{ .ticket = ticket, .first = lines.first, .last = lines.last };
@@ -331,10 +320,10 @@ fn preferSystemViewer(path: Str) bool {
 }
 
 fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
-    if (wb.markdown_view.fileTarget(url) == null) {
+    const lines = wb.markdown_view.fileLocation(url) orelse {
         if (mode == .reveal) return error.InvalidFilePath;
         return platform.openUrl(d.a, url);
-    }
+    };
     const temp = d.c.temp();
     const root_dir = workspaceRoot(d) catch "";
     const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
@@ -342,7 +331,7 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
         if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, url)) |path| {
             if (mode == .reveal) return workspaceAction(d, .{ .reveal_file = path });
             if (mode == .external) return workspaceAction(d, .{ .open_external_file = path });
-            return openWorkspaceCitation(d, url, path);
+            return openWorkspaceCitation(d, lines, path);
         } else |err| switch (err) {
             error.FileOutsideWorkspace => {},
             else => return err,
@@ -367,10 +356,8 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
         }
     }
     try previewFile(d, path, 0, false);
-    const lines = citationLines(url);
     const preview = &d.pane.external_preview.?;
     if (!preview.preview_page.?.hex and lines.first > 0) {
-        preview.markdown_preview = false;
         preview.revealLines(lines.first, lines.last);
     }
     try showFiles(d);
@@ -410,6 +397,38 @@ test "clicked image links resolve from the worktree but passive loads remain con
         const automatic = try wb.markdown_view.externalFile(a, worktree, projects, "../web/link.png");
         try t.expectError(error.FileOutsideWorkspace, automatic.checkedPath(a, t.io));
     }
+}
+
+test "chat links open source lines in the workspace editor and external preview" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "repo");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other file.md", .data = "first\nsecond\nthird" });
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.c.beginFrame(800, 600, 1, 0);
+    const a = d.c.temp();
+    const repo = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
+    const snap = try std.json.Stringify.valueAlloc(a, p.Snapshot{
+        .Projects = &.{.{ .ID = "p", .Path = repo }},
+        .Threads = &.{.{ .ID = "t", .ProjectID = "p", .Worktree = repo }},
+    }, .{});
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, t.allocator, snap), "t");
+    const path = "daemon/src/runtime/executor.zig";
+    const blank: [1751]u8 = @splat('\n');
+    try d.pane.files.loadDocument(.{ .Path = path, .Text = &blank ++ "target\nnext\nlast" });
+    try openChatLink(&d, try std.mem.concat(a, u8, &.{ repo, "/", path, ":1752" }), .normal);
+    try t.expect(d.work.workspace_open and d.pane.tab == .files);
+    try t.expectEqualStrings("target", d.pane.files.editor.selectedText());
+    try openChatLink(&d, path ++ ":1753:2", .normal);
+    try t.expectEqualStrings("next", d.pane.files.editor.selectedText());
+    try openChatLink(&d, path ++ "#L1752-L1753", .normal);
+    try t.expectEqualStrings("target\nnext", d.pane.files.editor.selectedText());
+    try openChatLink(&d, "../other%20file.md:2", .normal);
+    try t.expectEqualStrings("second", d.pane.external_preview.?.editor.selectedText());
+    try t.expect(!d.pane.external_preview.?.markdown_preview);
 }
 
 test "chat opens any external file without replacing the workspace editor or making a file RPC" {
@@ -459,7 +478,8 @@ test "chat opens any external file without replacing the workspace editor or mak
     try t.expect(d.pane.external_preview == null);
     try t.expect(d.pane.files.dirty());
     try t.expectEqualStrings("unsaved", d.pane.files.editor.text());
-    try openChatLink(&d, "other.zig", .normal);
+    try openChatLink(&d, "other.zig:1752", .normal);
+    try t.expectEqual(1752, d.pane.files.pending_first);
     try t.expectEqualStrings("other.zig", d.pane.files.pending_open_path.?);
 }
 
@@ -1719,11 +1739,12 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             d.prefs.value.WorkspacePage = @backingInt(d.pane.tab);
             if (!d.work.workspace_open) try d.togglePane();
             const line: usize = @intCast(@max(1, v.line));
+            const last: usize = @intCast(@max(v.line, v.last));
             if (same(d.pane.files.path, v.path)) {
-                d.pane.files.revealLines(line, line);
+                d.pane.files.revealLines(line, last);
             } else {
                 const ticket = try d.submit("file", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = v.path });
-                d.citation = .{ .ticket = ticket, .first = line, .last = line };
+                d.citation = .{ .ticket = ticket, .first = line, .last = last };
             }
         },
         .cancel_run => |run_id| try d.rpc("run.cancel", p.RunParams{ .RunID = run_id }),

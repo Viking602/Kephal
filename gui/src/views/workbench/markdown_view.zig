@@ -427,18 +427,50 @@ pub fn isSafeImageUrl(raw: []const u8) bool {
     return isLocalImagePath(target);
 }
 
-pub fn fileTarget(url: []const u8) ?[]const u8 {
+pub const FileLocation = struct {
+    path: []const u8,
+    first: usize = 0,
+    last: usize = 0,
+};
+
+fn sourceNumber(raw: []const u8) ?usize {
+    if (raw.len == 0) return null;
+    for (raw) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(u32, raw, 10) catch null;
+}
+
+/// Split :line[:column] on the raw path so encoded colons stay literal.
+/// A bare scheme like javascript:123 must never turn into a local file.
+pub fn fileLocation(url: []const u8) ?FileLocation {
     const scheme = std.ascii.startsWithIgnoreCase(url, "file://");
-    const path = url[if (scheme) @as(usize, 7) else 0 .. std.mem.findAny(u8, url, "#?") orelse url.len];
-    if (path.len == 0) return null;
-    if (scheme) return path;
-    if (std.mem.startsWith(u8, path, "//")) return null;
-    if (std.mem.indexOfScalar(u8, path, ':')) |i| {
-        if (!(i == 1 and std.ascii.isAlphabetic(path[0]) and path.len > 2 and (path[2] == '/' or path[2] == '\\'))) return null;
+    const end = std.mem.findAny(u8, url, "#?") orelse url.len;
+    var path = url[if (scheme) @as(usize, 7) else 0..end];
+    if (path.len == 0 or (!scheme and std.mem.startsWith(u8, path, "//"))) return null;
+    var first: usize = 0;
+    for (0..2) |_| {
+        const i = std.mem.lastIndexOfScalar(u8, path, ':') orelse break;
+        if (std.mem.findAny(u8, path[0..i], "/\\.") == null) break;
+        first = sourceNumber(path[i + 1 ..]) orelse break;
+        path = path[0..i];
     }
-    // A local Markdown destination can be a dotfile, README or an arbitrary
-    // artifact. Its suffix is useful for rendering, not for recognizing a link.
-    return path;
+    if (!scheme) {
+        if (std.mem.indexOfScalar(u8, path, ':')) |i| {
+            if (!(i == 1 and std.ascii.isAlphabetic(path[0]) and path.len > 2 and (path[2] == '/' or path[2] == '\\'))) return null;
+        }
+    }
+    var last = first;
+    if (std.mem.find(u8, url[end..], "#L")) |i| {
+        var range = std.mem.splitScalar(u8, url[end + i + 2 ..], '-');
+        if (sourceNumber(range.first())) |line| {
+            first = line;
+            last = if (range.next()) |to| sourceNumber(std.mem.trimStart(u8, to, "L")) orelse first else first;
+        }
+    }
+    return .{ .path = path, .first = first, .last = last };
+}
+
+pub fn fileTarget(url: []const u8) ?[]const u8 {
+    return (fileLocation(url) orelse return null).path;
 }
 
 fn isAbsoluteNormalized(path: []const u8) bool {
@@ -2154,6 +2186,27 @@ test "clicked paths keep extensionless and encoded local targets distinct from n
     try t.expectError(error.NoActiveProject, clickedFile(a, "", "../README"));
 }
 
+test "local file links split source positions before decoding paths" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = if (@import("builtin").os.tag == .windows) "C:/repo" else "/repo";
+    for ([_][]const u8{
+        base ++ "/daemon/src/runtime/executor.zig:1752",
+        "daemon/src/runtime/executor.zig:1752:4",
+        "daemon/src/runtime/executor.zig#L1752-L1758",
+    }) |url| {
+        try t.expectEqualStrings("daemon/src/runtime/executor.zig", try workspaceFile(a, base, url));
+    }
+    try t.expectEqualStrings("executor.zig", fileTarget("executor.zig:1752").?);
+    try t.expectEqualStrings("C:\\a\\b.zig", fileTarget("C:\\a\\b.zig:15:2").?);
+    try t.expectEqualStrings("/tmp/a b.zig", try decodeLocalFileUrl(a, "file:///tmp/a%20b.zig:7:12"));
+    try t.expectEqualStrings("/tmp/a:12", try decodeLocalFileUrl(a, "/tmp/a%3A12"));
+    for ([_][]const u8{ "javascript:123", "data:123", "https://host:443", "https://host/a.zig:42", "//host/file:10", "file:123" }) |url|
+        try t.expect(fileTarget(url) == null);
+}
+
 test "image links can reach registered sibling projects and folders only from the active root" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -2905,7 +2958,7 @@ test "clicking links keeps the original destinations while streaming and after t
         "https://github.com/Viking602/Kephal/pull/70",
         "https://github.com/Viking602/Kephal/actions/runs/50739177414?check_suite_focus=true",
         "https://github.com/Viking602/Kephal/pull/70#discussion_r4997438659",
-        "src/example%20file.zig#L12",
+        "/Users/viking/GolandProjects/Kephal/daemon/src/runtime/executor.zig:1752",
     };
     const Test = struct {
         work: b.WorkbenchState,
@@ -2931,7 +2984,7 @@ test "clicking links keeps the original destinations while streaming and after t
         .store = try b.Store.init(a, "links"),
         .doc = try md.parse(a, "推送到 [PR #70](" ++ targets[0] ++ ")，查看 [CI](" ++ targets[1] ++ ")。  \n" ++
             "进度更新  \n下一步  \n" ++
-            "[原先的超时问题](" ++ targets[2] ++ ") 和 [文件](" ++ targets[3] ++ ")"),
+            "[原先的超时问题](" ++ targets[2] ++ ") 和 [executor.zig](<" ++ targets[3] ++ ">)"),
     };
     defer fixture.state.deinit(a);
     defer fixture.work.deinit();
