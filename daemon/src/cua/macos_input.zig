@@ -5,6 +5,8 @@ const str = @import("shared").fields.string;
 const eql = std.mem.eql;
 
 pub const Delivery = enum { none, window, foreground };
+pub const approval_timeout_s = 60;
+pub const idle_timeout_ms = 3000;
 
 /// Desktop targets use the physical pointer even if the caller never names a
 /// delivery mode. Window input must explicitly opt out of driver escalation.
@@ -104,7 +106,7 @@ pub fn waitForIdle(delivery: Delivery, args: std.json.ObjectMap) bool {
     const target = if (delivery == .foreground) null else pid(args);
     if (builtin.is_test) return test_active_pid == null or !conflicts(target, test_active_pid, 0, false);
     const io = std.Io.Threaded.global_single_threaded.io();
-    const until = std.Io.Clock.awake.now(io).toMilliseconds() + 3000;
+    const until = std.Io.Clock.awake.now(io).toMilliseconds() + idle_timeout_ms;
     while (busy(target)) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= until) return false;
         io.sleep(.fromMilliseconds(100), .awake) catch return false;

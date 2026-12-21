@@ -84,6 +84,7 @@ const computer_tools = [_]ToolSpec{
     .{
         .name = "call_tool",
         .ipc_method = "computer.call_tool",
+        .timeout_ms = @import("../cua/driver_mcp.zig").ipc_timeout_ms,
         .description = "Invoke a local desktop computer-use tool (status, check_permissions, list_windows, list_apps, launch_app, get_window_state, click, set_value, type_text, press_key, hotkey, scroll, invoke_menu, etc.). After status/permission checks, include session_goal in the first call's args as a short English name for the overall objective (not the current step); omit it thereafter. Arguments are validated and adapted before dispatching to the host driver. A refused or undelivered input is a result to report, not to work around with shell-simulated keys.",
         .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Tool name from list_tools\",\"enum\":[" ++ computer_tool_names_enum ++ "]},\"args\":{\"type\":\"object\",\"description\":\"Arguments object for the selected computer-use tool\"}},\"required\":[\"name\"]}",
     },

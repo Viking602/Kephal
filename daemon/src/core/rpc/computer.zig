@@ -22,8 +22,6 @@ pub const methods = [_]rpc.Method{
     .{ .method = "computer.call_tool", .handle = callTool, .blocking = true },
 };
 
-/// Share one budget across the action, reconnect and readback. IPC times out at 120 s.
-const driver_timeout_ms: i64 = 90_000;
 var foreground_busy = std.atomic.Value(bool).init(false);
 
 /// A tool failure that the agent can read and act on (not an RPC error).
@@ -583,7 +581,6 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
     const saved_wid: ?i64 = if (work_args.get("window_id")) |v| (if (v == .integer) v.integer else null) else null;
 
     // 4. Checkout persistent driver session (reuses live `cua-driver mcp` per thread!)
-    const deadline = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds() + driver_timeout_ms;
     var sess = driver_mcp.checkoutSession(p.value.ThreadID, bin) catch |err|
         return failAlloc(out_a, name, "DRIVER_FAILED", @errorName(err), null);
     var healthy = true;
@@ -660,7 +657,9 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
         }
     }
 
-    // 7. Dispatch to pooled driver (read-only retries once on disconnect; write never replays)
+    // 7. Start the shared action, reconnect and readback deadline only after
+    // approval and physical input checks. A write is never replayed.
+    const deadline = std.Io.Clock.awake.now(sess.io).toMilliseconds() + driver_mcp.action_timeout_ms;
     const raw_result = driver_mcp.callWithRetryAlloc(&sess, a, name, args_json, read_only, deadline) catch |err| {
         healthy = false;
         if (err == driver_mcp.Error.ActionOutcomeUnknown) {

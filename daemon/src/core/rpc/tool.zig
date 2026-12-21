@@ -529,7 +529,8 @@ fn waitForCard(ctx: *const rpc.Ctx, thread: []const u8, ask_id: []const u8, meth
 
 pub fn confirmForeground(ctx: *const rpc.Ctx, thread: []const u8, ask_id: []const u8, summary: []const u8) !?u64 {
     if (thread.len == 0) return null;
-    const result = waitForCard(ctx, thread, ask_id, "computer.foreground", summary, 60) catch |err| switch (err) {
+    const timeout_s = @import("../../cua/macos_input.zig").approval_timeout_s;
+    const result = waitForCard(ctx, thread, ask_id, "computer.foreground", summary, timeout_s) catch |err| switch (err) {
         error.InvalidState => return null,
         else => return err,
     };

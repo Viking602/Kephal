@@ -23,6 +23,13 @@ pub const Error = error{
 const max_pooled_sessions: usize = 8;
 const handshake_timeout_ms: i64 = 15_000;
 const tools_list_timeout_ms: i64 = 5_000;
+pub const action_timeout_ms: u32 = 90_000;
+
+// The bridge also waits for a cold session, possible macOS user interaction
+// and the IPC reply. A retry still shares the original action deadline.
+const mac_input = @import("macos_input.zig");
+const user_wait_ms = if (builtin.os.tag == .macos) mac_input.approval_timeout_s * 1000 + mac_input.idle_timeout_ms else 0;
+pub const ipc_timeout_ms: u32 = handshake_timeout_ms + tools_list_timeout_ms + user_wait_ms + action_timeout_ms + 10_000;
 
 /// One-shot helper kept for standalone unit tests: starts `<bin> mcp`, runs `initialize`
 /// and a single `tools/call`, then stops the driver process.
