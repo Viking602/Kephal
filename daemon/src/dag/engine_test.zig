@@ -1169,9 +1169,11 @@ test "DAG Jev judge node requires configured provider + opt-in toggle and routes
 
     const JevMock = struct {
         calls: std.atomic.Value(usize) = .init(0),
+        hold: std.atomic.Value(bool) = .init(false),
         fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
+            while (self.hold.load(.acquire)) io().sleep(.fromMilliseconds(10), .awake) catch {};
             const auth = req.header("Authorization") orelse "";
             if (!std.mem.eql(u8, auth, "Bearer jv_dag_key")) {
                 return http.LoopbackServer.writeResponse(std.heap.c_allocator, fd, 401, "application/json", "{\"error\":\"bad key\"}");
@@ -1187,7 +1189,7 @@ test "DAG Jev judge node requires configured provider + opt-in toggle and routes
 
     try e.saveWorkflow(
         \\{"id":"jev-flow","nodes":[
-        \\  {"id":"j1","kind":"judge","runner":"jev","model":"typesafe-jev/jev-1.16.0","prompt":"Should this PR be accepted?","outputs":["accepted","retry"]},
+        \\  {"id":"j1","kind":"jev","model":"typesafe-jev/jev-1.16.0","prompt":"Should this PR be accepted?","outputs":["accepted","retry"]},
         \\  {"id":"ok_node","kind":"shell","runner":"shell","prompt":"echo accepted","outputs":["done"]}
         \\],"edges":[{"from":"j1","fromPort":"accepted","to":"ok_node","label":"All checks pass"}]}
     );
@@ -1213,4 +1215,19 @@ test "DAG Jev judge node requires configured provider + opt-in toggle and routes
     defer s1.deinit();
     try std.testing.expectEqualStrings("completed", s1.run().state);
     try std.testing.expectEqual(@as(usize, 1), mock.calls.load(.acquire));
+
+    // Cancellation must release the worker even while the server withholds its response.
+    mock.hold.store(true, .release);
+    defer mock.hold.store(false, .release);
+    const pending = try e.start("jev-flow");
+    defer pending.deinit();
+    for (0..500) |_| {
+        if (mock.calls.load(.acquire) == 2) break;
+        io().sleep(.fromMilliseconds(10), .awake) catch {};
+    } else return error.JevRequestNotStarted;
+    a.free(try e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{pending.run().id}));
+    for (0..300) |_| {
+        if (e.subs.dag.workers.load(.acquire) == 0) break;
+        io().sleep(.fromMilliseconds(10), .awake) catch {};
+    } else return error.JevWorkerNotCancelled;
 }

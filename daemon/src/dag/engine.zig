@@ -955,7 +955,7 @@ pub const Engine = struct {
                 j.sandbox = try self.shellSandbox(ja, r, n);
             },
             .agent, .judge => {
-                const runtime = if (n.runner.len > 0 and !std.ascii.eqlIgnoreCase(n.runner, "agent")) n.runner else if (r.lead_agent.len > 0) r.lead_agent else "codex";
+                const runtime = model.resolveRunner(n, r.lead_agent);
                 const is_jev = j.exec == .judge and model.isJevRunner(runtime);
                 var jev_settings: []const u8 = "";
                 var jev_state: []const u8 = "";
@@ -1412,13 +1412,15 @@ fn runJevJudge(j: *Job, req: AgentJob) Outcome {
     else
         judge.default_timeout_ms;
 
-    const resp = judge.decide(ja, prov, rb.buf.items, timeout_ms) catch |err| {
+    const resp = judge.decideWithCancel(ja, prov, rb.buf.items, timeout_ms, &j.cancel) catch |err| {
+        if (j.cancel.load(.acquire)) return .cancelled;
         if (sched.contains(req.outputs, "human")) {
             const summary = std.fmt.allocPrint(ja, "Jev unavailable ({s}); escalated to human", .{@errorName(err)}) catch "Jev unavailable; escalated to human";
             return .{ .ok = .{ .port = "human", .summary = summary } };
         }
         return .{ .failed = std.fmt.allocPrint(ja, "Jev request failed: {s}", .{@errorName(err)}) catch "Jev request failed" };
     };
+    if (j.cancel.load(.acquire)) return .cancelled;
     const resp_model = if (resp.model.len > 0) resp.model else prov.model;
 
     if (req.outputs.len >= 2) {
