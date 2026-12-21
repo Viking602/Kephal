@@ -2886,10 +2886,12 @@ test "wrapped file link pill renders as one unified pill with one icon and one c
         }
         try std.testing.expectEqual(@as(usize, 2), pill_borders);
 
-        // Count file icon quads (15x15 atlas icon rects inside the pill).
+        // CJK glyphs can also be 15x15. Only count icon masks, which lack
+        // the text coverage flag set by Scene.glyph.
         var icon_items: usize = 0;
         for (t.ctx.scene.items.items) |item| {
-            if (item.classes != 4 and @abs(item.i.rect[2] - 15.0 * t.ctx.scale) < 0.5 and @abs(item.i.rect[3] - 15.0 * t.ctx.scale) < 0.5) {
+            if (item.classes != 16 or item.i.inner[0] != 0) continue;
+            if (@abs(item.i.rect[2] - 15.0 * t.ctx.scale) < 0.5 and @abs(item.i.rect[3] - 15.0 * t.ctx.scale) < 0.5) {
                 icon_items += 1;
             }
         }
