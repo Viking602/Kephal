@@ -146,7 +146,10 @@ pub fn paint(p: *Pane) !void {
     const status_pw = try pillWidth(c, status_lbl, 11, 8);
     const master_r = try p.flatRow(
         s.local("Enable desktop automation", "启用桌面自动化"),
-        s.local("Allow connected agents to view windows, click, type, and verify native desktop apps.", "允许已接入的智能体查看窗口画面、点击按钮、输入内容并验证桌面应用状态。"),
+        if (builtin.os.tag == .macos)
+            s.local("Agents work in the background. Each foreground action needs your approval.", "智能体默认在后台操作，每次切到前台都需要你单独允许。")
+        else
+            s.local("Allow connected agents to view windows, click, type, and verify native desktop apps.", "允许已接入的智能体查看窗口画面、点击按钮、输入内容并验证桌面应用状态。"),
         status_pw + 10 + 32,
         28,
         true,

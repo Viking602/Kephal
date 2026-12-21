@@ -141,6 +141,7 @@ fn daemonModule(b: *std.Build, deps: ModuleDeps) *std.Build.Module {
         }
     } else if (os_tag == .macos) {
         addMacOsSdk(b, mod, deps.macos_sdk);
+        mod.linkFramework("ApplicationServices", .{});
     }
     return mod;
 }

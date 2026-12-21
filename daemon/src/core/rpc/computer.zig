@@ -13,6 +13,8 @@ const shared = @import("shared");
 const rpc = @import("registry.zig");
 const cua = @import("../../cua/cua.zig");
 const driver_mcp = @import("../../cua/driver_mcp.zig");
+const mac_input = @import("../../cua/macos_input.zig");
+const is_macos = @import("builtin").os.tag == .macos;
 const Allocator = std.mem.Allocator;
 const RawBuilder = shared.json_raw.RawBuilder;
 
@@ -22,6 +24,7 @@ pub const methods = [_]rpc.Method{
 
 /// Share one budget across the action, reconnect and readback. IPC times out at 120 s.
 const driver_timeout_ms: i64 = 90_000;
+var foreground_busy = std.atomic.Value(bool).init(false);
 
 /// A tool failure that the agent can read and act on (not an RPC error).
 fn failAlloc(a: Allocator, tool: []const u8, code: []const u8, message: []const u8, hint: ?[]const u8) ![]u8 {
@@ -472,7 +475,7 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const P = struct { ThreadID: []const u8 = "", name: []const u8 = "", args: ?std.json.Value = null };
+    const P = struct { ThreadID: []const u8 = "", AskID: []const u8 = "", name: []const u8 = "", args: ?std.json.Value = null };
     const p = try ctx.parse(P);
     defer p.deinit();
     const name = std.mem.trim(u8, p.value.name, " \t\r\n");
@@ -616,9 +619,46 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
         }
     }
 
-    // 6. Adapt arguments to the installed driver's advertised schema
+    // 6. Check the original request before compatibility filtering can strip an
+    // explicit delivery mode. An older driver must not silently weaken it.
+    const delivery = if (is_macos and !read_only)
+        mac_input.prepare(a, name, &work_args, driver_schema.hasProp("delivery_mode")) catch |err| switch (err) {
+            error.InvalidTarget => return failAlloc(out_a, name, "INVALID_ARGS", "Invalid delivery mode or target. Use an exact pid and window_id for window input.", null),
+            error.BackgroundUnavailable => return failAlloc(out_a, name, "BACKGROUND_UNAVAILABLE", "Strict background delivery is unavailable for this action or driver. Nothing was sent.", "Use a native control or browser tool. Do not retry in the foreground."),
+            else => return err,
+        }
+    else
+        mac_input.Delivery.none;
     try adaptDriverArgs(a, name, &work_args, driver_schema);
     const args_json = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = work_args }, .{});
+
+    var granted_epoch: ?u64 = null;
+    if (is_macos and delivery == .foreground) {
+        const summary = try mac_input.summary(a, name, work_args);
+        granted_epoch = try @import("tool.zig").confirmForeground(ctx, p.value.ThreadID, p.value.AskID, summary) orelse
+            return failAlloc(out_a, name, "FOREGROUND_NOT_APPROVED", "No one-time approval for this action. Nothing was sent.", "Continue in the background. Do not repeat the request.");
+        if (foreground_busy.swap(true, .acq_rel))
+            return failAlloc(out_a, name, "FOREGROUND_BUSY", "Another approved action is in progress. Nothing was sent.", null);
+    }
+    defer if (granted_epoch != null) foreground_busy.store(false, .release);
+    if (is_macos and delivery != .none) {
+        if (!mac_input.waitForIdle(delivery, work_args))
+            return failAlloc(out_a, name, "USER_INPUT_ACTIVE", "The user is working in the target app or using the desktop. Nothing was sent.", "Continue with unrelated background work. Do not replay this input.");
+        // Settings and the active turn can change while the user reviews the card.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        if (!std.mem.eql(u8, settings, d.settings_json)) {
+            const current = try cua.extractConfigAlloc(a, d.settings_json);
+            if (!current.cfg.enabled or !std.mem.eql(u8, current.cfg.driver_path, ex.cfg.driver_path))
+                return failAlloc(out_a, name, "DISABLED", "Desktop automation settings changed. Nothing was sent.", null);
+        }
+        if (granted_epoch) |epoch| {
+            const lease = d.thread_leases.get(p.value.ThreadID);
+            if (lease == null or lease.?.epoch != epoch or lease.?.cancelling or d.isRunCancelled(lease.?.run_id))
+                return failAlloc(out_a, name, "FOREGROUND_NOT_APPROVED", "The approved turn ended. Nothing was sent.", null);
+        }
+    }
 
     // 7. Dispatch to pooled driver (read-only retries once on disconnect; write never replays)
     const raw_result = driver_mcp.callWithRetryAlloc(&sess, a, name, args_json, read_only, deadline) catch |err| {

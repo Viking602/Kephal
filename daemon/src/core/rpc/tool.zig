@@ -394,6 +394,7 @@ const AskRow = struct {
     thread_id: []const u8,
     run_id: []const u8,
     epoch: i64,
+    method: []const u8,
     summary: []const u8,
     expires_at: []const u8,
 };
@@ -410,7 +411,7 @@ fn askApprovalJsonAlloc(a: Allocator, row: AskRow, state: []const u8, decision: 
     try rb.fieldString(a, &f, "RunID", row.run_id);
     try rb.fieldString(a, &f, "InstanceID", "");
     try rb.fieldString(a, &f, "ItemID", row.id[0..@min(row.id.len, 8)]);
-    try rb.fieldString(a, &f, "Method", ask_method);
+    try rb.fieldString(a, &f, "Method", row.method);
     try rb.fieldString(a, &f, "Summary", row.summary);
     try rb.fieldString(a, &f, "Digest", &digest);
     try rb.fieldString(a, &f, "State", state);
@@ -434,41 +435,39 @@ fn saveAskLocked(d: *Daemon, a: Allocator, row: AskRow, state: []const u8, decis
 
 const ask_questions = @import("../../runtime/ask_questions.zig");
 
-/// Show structured questions to the person as a card and wait for the answer.
-/// Result Status: "answered" (Answers maps question ID to the chosen values),
-/// "declined", "expired" (no answer before the timeout) or "cancelled" (the
-/// calling run ended, or the MCP client cancelled the request through
-/// tool.ask_user_cancel). `AskID` is optional: the MCP bridge sets it, so it
-/// can name the question in tool.ask_user_cancel while this call waits.
-fn askUser(ctx: *const rpc.Ctx) ![]u8 {
+const CardResult = struct {
+    id: [32]u8,
+    epoch: i64,
+    decision: ?[]u8,
+    status: []const u8,
+};
+
+/// Both cards belong to one live run. The bridge supplies an ID so a cancelled
+/// MCP request can wake the waiter without holding the actor lock.
+fn waitForCard(ctx: *const rpc.Ctx, thread: []const u8, ask_id: []const u8, method: []const u8, summary: []const u8, wait_s: i64) !CardResult {
     const a = ctx.a;
     const d = ctx.daemon;
-    const P = struct { ThreadID: []const u8 = "", AskID: []const u8 = "", questions: ?std.json.Value = null, timeout_seconds: ?i64 = null };
-    const p = try ctx.parse(P);
-    defer p.deinit();
-    try requireThread(p.value.ThreadID);
-    const norm = try ask_questions.normalize(a, p.value.questions, .rpc);
-    defer a.free(norm.json);
-    const summary = norm.json;
-    const wait_s = clampWait(p.value.timeout_seconds, max_wait_seconds);
-
+    const question = std.mem.eql(u8, method, ask_method);
+    try requireThread(thread);
     var id = randomHex(16);
-    if (isAskId(p.value.AskID)) @memcpy(&id, p.value.AskID);
+    if (isAskId(ask_id)) @memcpy(&id, ask_id);
     var run_id_buf: [64]u8 = undefined;
     var expires_buf: [32]u8 = undefined;
     const row: AskRow = blk: {
         d.actor_mu.lockUncancelable(io());
         defer d.actor_mu.unlock(io());
         // The approval row references the calling run, so a question needs one.
-        const run = (try loadObject(a, try d.store.getActiveRunJsonForThreadAlloc(p.value.ThreadID))) orelse return error.InvalidState;
+        const run = (try loadObject(a, try d.store.getActiveRunJsonForThreadAlloc(thread))) orelse return error.InvalidState;
         defer run.deinit();
+        if (!question and !std.mem.eql(u8, getStr(run.value.object, "State"), "running")) return error.InvalidState;
         const rid = getStr(run.value.object, "ID");
         if (rid.len == 0 or rid.len > run_id_buf.len) return error.InvalidState;
         @memcpy(run_id_buf[0..rid.len], rid);
         const now_s = std.Io.Clock.real.now(io()).toSeconds();
         const r: AskRow = .{
             .id = &id,
-            .thread_id = p.value.ThreadID,
+            .thread_id = thread,
+            .method = method,
             .run_id = run_id_buf[0..rid.len],
             .epoch = getInt(run.value.object, "Epoch"),
             .summary = summary,
@@ -484,7 +483,7 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
     const deadline = std.Io.Clock.awake.now(io()).toMilliseconds() + wait_s * 1000;
     var status: []const u8 = "expired";
     var decision: ?[]u8 = null;
-    defer if (decision) |dec| d.allocator.free(dec);
+    errdefer if (decision) |dec| d.allocator.free(dec);
     while (true) {
         const now = std.Io.Clock.awake.now(io()).toMilliseconds();
         if (now >= deadline) break;
@@ -507,11 +506,10 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
         decision = ctx.subs.collab.asks.take(d.allocator, &id, 0);
     }
 
-    var answers: []const u8 = "{}";
     if (decision) |dec| {
-        if (std.mem.startsWith(u8, dec, "answer:")) {
+        const accepted = if (question) std.mem.startsWith(u8, dec, "answer:") else std.mem.eql(u8, dec, "accept") or std.mem.eql(u8, dec, "allow_once");
+        if (accepted) {
             status = "answered";
-            answers = dec["answer:".len..];
         } else if (std.mem.eql(u8, dec, ask_cancel_decision)) {
             status = "cancelled";
         } else {
@@ -521,9 +519,36 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
     {
         d.actor_mu.lockUncancelable(io());
         defer d.actor_mu.unlock(io());
+        if (!question and (row.epoch <= 0 or !d.isCurrentWriterLocked(thread, row.run_id, @intCast(row.epoch)) or
+            d.isRunCancelled(row.run_id) or std.Io.Clock.awake.now(io()).toMilliseconds() >= deadline)) status = "cancelled";
         const row_state = if (std.mem.eql(u8, status, "answered") or std.mem.eql(u8, status, "declined")) "resolved" else status;
         try saveAskLocked(d, a, row, row_state, decision orelse "");
     }
+    return .{ .id = id, .epoch = row.epoch, .status = status, .decision = decision };
+}
+
+pub fn confirmForeground(ctx: *const rpc.Ctx, thread: []const u8, ask_id: []const u8, summary: []const u8) !?u64 {
+    if (thread.len == 0) return null;
+    const result = waitForCard(ctx, thread, ask_id, "computer.foreground", summary, 60) catch |err| switch (err) {
+        error.InvalidState => return null,
+        else => return err,
+    };
+    defer if (result.decision) |dec| ctx.daemon.allocator.free(dec);
+    return if (std.mem.eql(u8, result.status, "answered")) @intCast(result.epoch) else null;
+}
+
+fn askUser(ctx: *const rpc.Ctx) ![]u8 {
+    const a = ctx.a;
+    const P = struct { ThreadID: []const u8 = "", AskID: []const u8 = "", questions: ?std.json.Value = null, timeout_seconds: ?i64 = null };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    const norm = try ask_questions.normalize(a, p.value.questions, .rpc);
+    defer a.free(norm.json);
+    const result = try waitForCard(ctx, p.value.ThreadID, p.value.AskID, ask_method, norm.json, clampWait(p.value.timeout_seconds, max_wait_seconds));
+    defer if (result.decision) |dec| ctx.daemon.allocator.free(dec);
+    const status = result.status;
+    const id = result.id;
+    const answers = if (std.mem.eql(u8, status, "answered")) result.decision.?["answer:".len..] else "{}";
 
     var rb: RawBuilder = .{};
     errdefer rb.deinit(a);

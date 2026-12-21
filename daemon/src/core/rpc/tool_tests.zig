@@ -395,14 +395,19 @@ test "bridge artifact_read lets a sibling read by owner and keeps other projects
 
 const AskCall = struct {
     b: *Bridge,
+    tool: []const u8 = "ask_user",
     args: []const u8,
     reply: ?ToolReply = null,
     fn run(self: *AskCall) void {
-        self.reply = callTool(self.b, "ask_user", self.args) catch null;
+        self.reply = callTool(self.b, self.tool, self.args) catch null;
     }
 };
 
 fn pendingAskIdAlloc(env: *Env) !?[]u8 {
+    return pendingCardIdAlloc(env, "item/tool/requestUserInput");
+}
+
+fn pendingCardIdAlloc(env: *Env, method: []const u8) !?[]u8 {
     env.d.actor_mu.lockUncancelable(io());
     defer env.d.actor_mu.unlock(io());
     const rows = try env.d.store.cachedApprovals();
@@ -410,7 +415,7 @@ fn pendingAskIdAlloc(env: *Env) !?[]u8 {
     defer parsed.deinit();
     for (parsed.value.array.items) |row| {
         const m = row.object.get("Method") orelse continue;
-        if (!std.mem.eql(u8, m.string, "item/tool/requestUserInput")) continue;
+        if (!std.mem.eql(u8, m.string, method)) continue;
         return try env.a.dupe(u8, row.object.get("ID").?.string);
     }
     return null;
@@ -898,6 +903,15 @@ test "bridge computer call_tool runs one tool on the driver" {
     try std.testing.expect(r.has("\"ok\":true"));
     try std.testing.expect(r.has("apps: Finder"));
 
+    if (@import("builtin").os.tag == .macos) {
+        const legacy = try callTool(&b, "call_tool", "{\"name\":\"click\",\"args\":{\"pid\":10,\"window_id\":101}}");
+        defer legacy.deinit(a);
+        try std.testing.expect(legacy.is_error and legacy.has("BACKGROUND_UNAVAILABLE"));
+        const no_run = try callTool(&b, "call_tool", "{\"name\":\"bring_to_front\",\"args\":{\"pid\":10}}");
+        defer no_run.deinit(a);
+        try std.testing.expect(no_run.is_error and no_run.has("FOREGROUND_NOT_APPROVED"));
+    }
+
     const unknown = try callTool(&b, "call_tool", "{\"name\":\"fly_drone\",\"args\":{}}");
     defer unknown.deinit(a);
     try std.testing.expect(unknown.has("UNKNOWN_TOOL"));
@@ -915,7 +929,7 @@ const stateful_strict_driver =
     \\      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"tools\":{}}}}"
     \\      ;;
     \\    *'"method":"tools/list"'*)
-    \\      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"list_windows\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"on_screen_only\":{\"type\":\"boolean\"}},\"additionalProperties\":false}},{\"name\":\"click\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pid\":{\"type\":\"integer\"},\"window_id\":{\"type\":\"integer\"},\"element_token\":{\"type\":\"string\"}},\"additionalProperties\":false}},{\"name\":\"get_window_state\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pid\":{\"type\":\"integer\"},\"window_id\":{\"type\":\"integer\"},\"include_screenshot\":{\"type\":\"boolean\"},\"max_elements\":{\"type\":\"integer\"},\"max_depth\":{\"type\":\"integer\"},\"tree_format\":{\"type\":\"string\"}},\"additionalProperties\":false}}]}}"
+    \\      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"list_windows\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"on_screen_only\":{\"type\":\"boolean\"}},\"additionalProperties\":false}},{\"name\":\"click\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pid\":{\"type\":\"integer\"},\"window_id\":{\"type\":\"integer\"},\"element_token\":{\"type\":\"string\"},\"delivery_mode\":{\"type\":\"string\"}},\"additionalProperties\":false}},{\"name\":\"get_window_state\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pid\":{\"type\":\"integer\"},\"window_id\":{\"type\":\"integer\"},\"include_screenshot\":{\"type\":\"boolean\"},\"max_elements\":{\"type\":\"integer\"},\"max_depth\":{\"type\":\"integer\"},\"tree_format\":{\"type\":\"string\"}},\"additionalProperties\":false}}]}}"
     \\      ;;
     \\    *'"name":"list_windows"'*)
     \\      calls=$((calls + 1))
@@ -931,8 +945,14 @@ const stateful_strict_driver =
     \\    *'"name":"click"'*)
     \\      calls=$((calls + 1))
     \\      case "$line" in
-    \\        *observe*|*delivery_mode*|*element_index*)
+    \\        *observe*|*element_index*)
     \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"unexpected facade arg\"}]}}"
+    \\          ;;
+    \\        *'"delivery_mode":"foreground"'*)
+    \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"foreground call=$calls\"}]}}"
+    \\          ;;
+    \\        *'"element_token":"strict"'*'"delivery_mode":"background"'*)
+    \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"background call=$calls\"}]}}"
     \\          ;;
     \\        *'"element_token":"snap1:3"'*)
     \\          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"clicked call=$calls\"}]}}"
@@ -988,7 +1008,7 @@ test "bridge computer facade adapts args, filters windows host-side, blocks lock
     try std.testing.expect(!lw.has("Scratchpad"));
     try std.testing.expect(lw.has("\\\"calls\\\":1"));
 
-    // 3. click adapts element_index+snapshot_id -> element_token, drops delivery_mode/observe,
+    // 3. click adapts element_index+snapshot_id -> element_token, drops observe,
     //    reuses the SAME live driver process (call=2), and auto-observes get_window_state (call=3).
     const ck = try callTool(&b, "call_tool", "{\"name\":\"click\",\"args\":{\"pid\":10,\"window_id\":101,\"snapshot_id\":\"snap1\",\"element_index\":3,\"delivery_mode\":\"background\",\"observe\":{}}}");
     defer ck.deinit(a);
@@ -1016,6 +1036,86 @@ test "bridge computer facade adapts args, filters windows host-side, blocks lock
     try std.testing.expect(!lt.is_error);
     try std.testing.expect(lt.has("\"workflow\":"));
     try std.testing.expect(lt.has("\"enabled\":true"));
+}
+
+test "macOS foreground approval is per action and cancelled or rejected requests never reach the driver" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const env = try Env.create(a, test_tmp.path("b1-cua-approval"));
+    defer env.destroy();
+    const thread = try env.createThread(env.project_id, "Desktop");
+    defer a.free(thread);
+    a.free(try env.startRun(thread));
+    var b = env.bridge(.computer, thread);
+    defer b.deinit();
+    const drv = test_tmp.path("b1-cua-approval-driver");
+    {
+        var f = try std.Io.Dir.cwd().createFile(io(), drv, .{});
+        defer f.close(io());
+        try f.writeStreamingAll(io(), stateful_strict_driver);
+        try f.setPermissions(io(), .executable_file);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io(), drv) catch {};
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .computer_use = .{ .enabled = true, .driver_path = drv } }, .{});
+    defer a.free(settings);
+    try setSettings(env, settings);
+
+    const click =
+        \\{"name":"click","args":{"pid":10,"window_id":101,"element_token":"strict"}}
+    ;
+    const mac = @import("../../cua/macos_input.zig");
+    mac.test_active_pid = 10;
+    defer mac.test_active_pid = null;
+    const blocked = try callTool(&b, "call_tool", click);
+    defer blocked.deinit(a);
+    try std.testing.expect(blocked.is_error and blocked.has("USER_INPUT_ACTIVE"));
+    mac.test_active_pid = 11;
+    const bg = try callTool(&b, "call_tool", click);
+    defer bg.deinit(a);
+    try std.testing.expect(bg.has("background call=1"));
+    mac.test_active_pid = null;
+
+    for ([_][]const u8{ "acceptForSession", "accept", "decline", "cancel" }) |choice| {
+        var call: AskCall = .{
+            .b = &b,
+            .tool = "call_tool",
+            .args =
+            \\{"name":"click","args":{"pid":10,"window_id":101,"delivery_mode":"foreground","x":20,"y":10,"approved":true}}
+            ,
+        };
+        const th = try std.Thread.spawn(.{}, AskCall.run, .{&call});
+        var pending: ?[]u8 = null;
+        for (0..600) |_| {
+            pending = try pendingCardIdAlloc(env, "computer.foreground");
+            if (pending != null) break;
+            io().sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+        const id = pending orelse {
+            b.cancelRequest(null);
+            th.join();
+            if (call.reply) |r| r.deinit(a);
+            return error.ForegroundCardNeverShown;
+        };
+        defer a.free(id);
+        if (std.mem.eql(u8, choice, "cancel")) {
+            b.cancelRequest(null);
+            th.join();
+            try std.testing.expect(call.reply == null);
+        } else {
+            const decision = try std.json.Stringify.valueAlloc(a, .{ .ID = id, .Decision = choice }, .{});
+            defer a.free(decision);
+            a.free(try env.rpc("approval.decide", decision));
+            th.join();
+            const reply = call.reply orelse return error.NoReply;
+            defer reply.deinit(a);
+            if (std.mem.eql(u8, choice, "accept")) {
+                try std.testing.expect(!reply.is_error and reply.has("foreground call=2"));
+            } else try std.testing.expect(reply.is_error and reply.has("FOREGROUND_NOT_APPROVED"));
+        }
+    }
+    const again = try callTool(&b, "call_tool", click);
+    defer again.deinit(a);
+    try std.testing.expect(again.has("background call=3"));
 }
 
 // -- seams with the restart guard and thread delete ----------------------------

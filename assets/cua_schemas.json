@@ -257,7 +257,7 @@
   },
   {
     "name": "bring_to_front",
-    "description": "Restore and activate a target window to the OS foreground (e.g. a minimized window that needs screenshots or foreground input).",
+    "description": "Activate a target window and leave it in front. On macOS this requires one-time user approval. Do not use it to retry a failed background action.",
     "readOnly": false,
     "inputSchema": {
       "additionalProperties": false,

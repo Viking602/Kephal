@@ -220,7 +220,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
   - 并行会话与跨项目交接：`thread_list`、`session_claim_files`、`session_release_files`、`message_send`、`session_messages`、`task_status`、`artifact_read`、`artifact_publish`
   - 无头 DAG 工作流：`flow_list`、`flow_run`、`flow_status`、`flow_wait`、`flow_confirm_timeout`、`flow_resolve`、`flow_cancel`
 - **`kephal_browser`** — 基于 CEF 158 的渐进式浏览器自动化工具（`list_tools`、`call_tool`），支持带稳定元素引用的无障碍树快照与密码/敏感字段自动脱敏。
-- **`kephal_computer`** — 渐进式桌面自动化工具（`list_tools`、`call_tool`），内置操作系统级密码与安全输入模式防护。
+- **`kephal_computer`** — 渐进式桌面自动化工具（`list_tools`、`call_tool`），内置操作系统级密码与安全输入模式防护。在 macOS 上，窗口输入默认严格后台执行。窗口置前、前台输入、桌面点击或拖动、轨迹回放都需要单次授权，60 秒内未确认即取消。用户正在操作目标应用时，冲突动作最多等待 3 秒，仍有输入就停止。其他应用的后台任务可以继续。
 
 ## 配置与数据目录
 

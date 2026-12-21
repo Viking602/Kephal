@@ -44,6 +44,7 @@ const computer_instructions =
     \\- Use `kephal_computer` proactively whenever a task involves checking or verifying a native/desktop GUI app, locating running windows, reading accessibility trees or window screenshots, launching desktop apps, or performing UI steps—instead of asking the user to inspect or click manually.
     \\- Workflow: call `list_tools` (pass `names` such as `["status","list_windows","get_window_state","click","set_value"]` for exact schemas, or omit `names` for the compact tool index and workflow guide), then invoke tools via `call_tool`.
     \\- Start read-only (`status` / `check_permissions` → `list_windows` or `list_apps` → `get_window_state`), then act with `observe:{}` (or `observe:{include_screenshot:true}`) to get the post-action snapshot in the same call. Prefer background delivery, `element_token`, `set_value` (for text fields), and `invoke_menu` over stealing foreground focus.
+    \\- On macOS use strict background input. Never promote a failed action to foreground. Only request foreground control when essential. Kephal asks the user to approve each such action. If refused or busy, stop that action.
 ;
 
 const browser_tool_names_enum =
@@ -382,8 +383,9 @@ pub const Bridge = struct {
                 if (self.thread_id.len > 0) try pbuf.fieldString(self.allocator, &pf, "ThreadID", self.thread_id);
                 const browser_index = self.mode == .browser and std.mem.eql(u8, tool_name, "list_tools");
                 if (browser_index) try pbuf.fieldBool(self.allocator, &pf, "compact", true);
-                // ask_user gets an ID from the bridge, so a cancel can name it.
-                const is_ask = std.mem.eql(u8, spec.?.name, "ask_user");
+                // Both questions and foreground approvals can wait on an interactive card.
+                const is_ask = std.mem.eql(u8, spec.?.name, "ask_user") or
+                    (is_macos and std.mem.eql(u8, spec.?.ipc_method, "computer.call_tool"));
                 // Without a random ID the daemon picks one; the call then
                 // cannot be cancelled.
                 const ask_id: ?[32]u8 = if (is_ask) randomAskId() else null;
