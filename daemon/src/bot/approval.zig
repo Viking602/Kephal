@@ -443,6 +443,8 @@ fn tryEvaluateWithJevLocked(j: *Job, ar: Allocator, ap: Pending) !?Verdict {
 /// Returns `.accept` / `.decline` on high-confidence verdicts, or `null` to fall back to
 /// interactive human approval in the Bot UI.
 pub fn evaluateBotEditLocked(j: *Job, ar: Allocator, edit: wire.BotApproval) !?Verdict {
+    // The evaluator must see the entire edit. Larger changes need human review.
+    if (edit.old_text.len > 4000 or edit.new_text.len > 4000) return null;
     const d = j.daemon;
     var temp = std.heap.ArenaAllocator.init(d.allocator);
     defer temp.deinit();
@@ -452,23 +454,14 @@ pub fn evaluateBotEditLocked(j: *Job, ar: Allocator, edit: wire.BotApproval) !?V
     if (!cfg.canUseForBotApproval()) return null;
     const prov = cfg.provider.?;
 
-    const clip = struct {
-        fn s(raw: Str, max: usize) Str {
-            if (raw.len <= max) return raw;
-            var n = max;
-            while (n > 0 and (raw[n] & 0xc0) == 0x80) n -= 1;
-            return raw[0..n];
-        }
-    };
-
     const payload = try json(ta, .{
         .model = prov.model,
         .state = .{
             .user_request = j.request,
             .project = edit.project,
             .path = edit.path,
-            .old_text = clip.s(edit.old_text, 4000),
-            .new_text = clip.s(edit.new_text, 4000),
+            .old_text = edit.old_text,
+            .new_text = edit.new_text,
         },
         .questions = .{
             .decision = .{
@@ -769,5 +762,8 @@ test "bot Jev approval respects opt-in gate, auto-approves safe actions, and blo
 
     const edit_v = (try evaluateBotEditLocked(&job, ar, .{ .project = "demo", .path = "README.md", .old_text = "a", .new_text = "b" })) orelse return error.MissingJevVerdict;
     try t.expectEqualStrings("accept", edit_v.decision);
+    const large: [4001]u8 = @splat('a');
+    try t.expect(try evaluateBotEditLocked(&job, ar, .{ .path = "README.md", .old_text = &large, .new_text = "x" }) == null);
+    try t.expect(try evaluateBotEditLocked(&job, ar, .{ .path = "README.md", .old_text = "x", .new_text = &large }) == null);
     try t.expectEqual(@as(usize, 3), mock.calls.load(.acquire));
 }

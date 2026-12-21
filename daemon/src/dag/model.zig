@@ -101,6 +101,12 @@ pub fn isJevRunner(raw: []const u8) bool {
         eq(r, "mude-1.0") or eq(r, "openjev-9b") or eq(r, "openjev");
 }
 
+pub fn resolveRunner(n: Node, lead_agent: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(n.kind, "jev")) return "jev";
+    if (n.runner.len > 0 and !std.ascii.eqlIgnoreCase(n.runner, "agent")) return n.runner;
+    return if (lead_agent.len > 0) lead_agent else "codex";
+}
+
 pub fn execOf(n: Node) Exec {
     const eq = std.ascii.eqlIgnoreCase;
     if (eq(n.kind, "human_gate") or eq(n.kind, "gate") or eq(n.kind, "human") or eq(n.runner, "human")) return .human;
@@ -137,6 +143,9 @@ test "execOf follows the GUI kind rule" {
     try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "judge", .runner = "claude" }));
     try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "jev", .runner = "jev" }));
     try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "agent", .runner = "mude-1.0" }));
+    try std.testing.expectEqualStrings("jev", resolveRunner(.{ .kind = "jev" }, "codex"));
+    try std.testing.expectEqualStrings("jev", resolveRunner(.{ .kind = "jev", .runner = "agent" }, "claude"));
+    try std.testing.expectEqualStrings("claude", resolveRunner(.{ .kind = "judge" }, "claude"));
     try std.testing.expect(isJevRunner("jev") and isJevRunner("openjev-9b") and !isJevRunner("claude"));
     try std.testing.expectEqual(Exec.agent, execOf(.{ .kind = "agent", .runner = "codex" }));
 }
