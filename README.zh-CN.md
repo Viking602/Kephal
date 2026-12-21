@@ -9,7 +9,7 @@
 <p><strong>使用纯 Zig 构建的原生本地多 Agent 开发工作台。</strong></p>
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-38BE9A.svg" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
   <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1">
   <img src="https://img.shields.io/badge/Windows-0078D4.svg?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTIgMmg5LjN2OS4zSDJWMnptMTAuNyAwSDIydjkuM2gtOS4zVjJ6TTIgMTIuN2g5LjNWMjJIMnYtOS4zem0xMC43IDBIMjJWMjJoLTkuM3YtOS4zeiIvPjwvc3ZnPg%3D%3D" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-2B2B2B.svg?logo=apple&logoColor=white" alt="macOS">
@@ -48,6 +48,8 @@
 | **Pi** | 原生无头 JSONL RPC（`pi --mode rpc`） | 多供应商 OAuth、API Key 与共享 Codex OAuth；`--agent-dir` 零侵入隔离 | `KEPHAL_PI` |
 | **DimAgent** | 多路复用 `dim-app-server` JSON-RPC 2.0 NDJSON | 原生 CLI OAuth、共享 Codex OAuth 与自定义供应商；独立配置档 daemon | `KEPHAL_DIM` |
 | **OpenCode** | App Server（`opencode serve` 本地回环 HTTP/1.1 + SSE） | `opencode auth login`、内置免费模型、自动合并 OpenCode Go 与共享 Codex OAuth；XDG 配置/数据/缓存/状态目录隔离在 Kephal 配置档内；原生 `permission.asked` 审批 | `KEPHAL_OPENCODE` |
+
+Kephal 启动的 Codex 将会话和 SQLite 状态保存在 `<dataDir>/runtime-profiles/codex/`。工作台对话使用 `home`，专用 Codex 终端使用 `cli`，标题与看板任务使用 `ephemeral`，模型与用量探测使用 `probe`。文件登录可通过 `auth.json` 链接复用。旧对话若无法直接恢复，Kephal 会从工作台历史补回上下文，保留原生 Codex 中的既有记录。普通 Shell 中手动启动的 Codex 仍沿用 Shell 自身的配置。
 
 ## 快速开始
 
@@ -220,9 +222,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
   - 并行会话与跨项目交接：`thread_list`、`session_claim_files`、`session_release_files`、`message_send`、`session_messages`、`task_status`、`artifact_read`、`artifact_publish`
   - 无头 DAG 工作流：`flow_list`、`flow_run`、`flow_status`、`flow_wait`、`flow_confirm_timeout`、`flow_resolve`、`flow_cancel`
 - **`kephal_browser`** — 基于 CEF 158 的渐进式浏览器自动化工具（`list_tools`、`call_tool`），支持带稳定元素引用的无障碍树快照与密码/敏感字段自动脱敏。
-- **`kephal_computer`** — 渐进式桌面自动化工具（`list_tools`、`call_tool`），内置操作系统级密码与安全输入模式防护。
-  - macOS 下调用 `agent_display` 并传入 `{"action":"create"}` 创建虚拟显示器。用 `set_window_frame` 把专用测试窗口移到返回的坐标范围内，输入保持 `background` 模式。`{"action":"list"}` 只列出当前驱动会话创建的显示器。关闭测试窗口或恢复原位置后，用返回的 ID 调用 `{"action":"remove","display_id":42}`。虚拟显示器仍与主屏共享系统键盘焦点。
-  - macOS 下，只有当前会话的任务创建了虚拟屏，且本次任务通过 CUA 读取或操作过的窗口在屏上可见时，Kephal 才会在应用内显示「智能体桌面」只读预览。仅创建虚拟屏不会弹出预览或录屏授权提示。切换会话、任务结束或移走最后一个目标窗口时，预览自动消失。预览随主窗口移动和最小化，默认位于输入框右侧，空间不足时移到输入框上方。可拖动、双击缩放，或用标题栏按钮暂停和关闭预览，后台任务会继续执行。预览需给 Kephal 授予屏幕录制权限，画面仅保留在本机内存中。
+- **`kephal_computer`** — 渐进式桌面自动化工具（`list_tools`、`call_tool`），内置操作系统级密码与安全输入模式防护。在 macOS 上，窗口输入默认严格后台执行。窗口置前、前台输入、桌面点击或拖动、轨迹回放都需要单次授权，60 秒内未确认即取消。用户正在操作目标应用时，冲突动作最多等待 3 秒，仍有输入就停止。其他应用的后台任务可以继续。
 
 ## 配置与数据目录
 
@@ -310,6 +310,8 @@ make test           # 全部测试套件（支持单独执行 test-shared、test
 - [共享 HTTP 客户端与性能对比](docs/http-client.md)
 - [V1 实施验收记录（`docs/acceptance.md`）](docs/acceptance.md)
 
-## 开源协议
+## 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源。Copyright © 2026 Viking602.
+Kephal 采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。Copyright © 2026 Viking602.
+
+协议第 2 条将 Anthropic, PBC 及该条定义的其他主体排除在授权范围之外。第三方代码和资源保留各自的许可协议。

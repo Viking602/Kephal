@@ -242,7 +242,7 @@ pub const CachedFlow = struct {
                 if (s.url) |url| {
                     const link_id = b.w.childId(s.control, 0);
                     hit = try c.control(link_id, pill_box.intersect(bounds), true);
-                    if (c.contextClick(link_id) != null) f.context_link = url;
+                    if (c.contextClick(link_id) != null) try f.setContextLink(url);
                     if (hit.clicked) {
                         if (s.preview_web) {
                             try f.emit(.{ .preview_local_web = url });
@@ -260,7 +260,7 @@ pub const CachedFlow = struct {
             if (s.url) |url| {
                 const link_id = b.w.childId(s.control, frag.start - frag.run.control_start);
                 hit = try c.control(link_id, box.intersect(bounds), true);
-                if (c.contextClick(link_id) != null) f.context_link = url;
+                if (c.contextClick(link_id) != null) try f.setContextLink(url);
                 if (hit.clicked) {
                     try f.emit(.{ .open_link = url });
                 }
@@ -271,7 +271,7 @@ pub const CachedFlow = struct {
                     std.ascii.startsWithIgnoreCase(code, "mailto:") or
                     (ext.len > 1 and std.ascii.isAlphabetic(ext[1]) and std.mem.indexOfAny(u8, code, " \t") == null))
                 {
-                    f.context_link = code;
+                    try f.setContextLink(code);
                 }
             }
             if (s.code) {
@@ -1548,7 +1548,7 @@ pub const Flow = struct {
                 if (s.url) |url| {
                     const link_id = b.w.childId(s.control, 0);
                     hit = try c.control(link_id, pill_box.intersect(bounds), true);
-                    if (c.contextClick(link_id) != null) flow.f.context_link = url;
+                    if (c.contextClick(link_id) != null) try flow.f.setContextLink(url);
                     if (hit.clicked) {
                         if (s.preview_web) {
                             try flow.f.emit(.{ .preview_local_web = url });
@@ -1568,7 +1568,7 @@ pub const Flow = struct {
             if (s.url) |url| {
                 const link_id = b.w.childId(s.control, frag.start - frag.run.control_start);
                 hit = try c.control(link_id, box.intersect(bounds), true);
-                if (c.contextClick(link_id) != null) flow.f.context_link = url;
+                if (c.contextClick(link_id) != null) try flow.f.setContextLink(url);
                 if (hit.clicked) {
                     try flow.f.emit(.{ .open_link = url });
                 }
@@ -1580,7 +1580,7 @@ pub const Flow = struct {
                     std.ascii.startsWithIgnoreCase(code, "mailto:") or
                     (ext.len > 1 and std.ascii.isAlphabetic(ext[1]) and std.mem.indexOfAny(u8, code, " \t") == null))
                 {
-                    flow.f.context_link = code;
+                    try flow.f.setContextLink(code);
                 }
             }
             const first = c.scene.items.items.len;

@@ -1046,8 +1046,17 @@ pub fn paintExitingCard(f: *b.Frame, r: b.R, card: *const ExitingCard) !void {
 fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64, key: u64) !f32 {
     const c = f.c;
     const is_perm = isPermissionApproval(a.Method);
+    const foreground = b.same(a.Method, "computer.foreground");
     const doc = try t.payload(c.temp(), a.Summary);
-    const content = b.fallback(
+    const content = if (foreground) try std.fmt.allocPrint(c.temp(), "{s}\n{s}", .{
+        a.Summary,
+        if (std.mem.startsWith(u8, a.Summary, "bring_to_front"))
+            f.s.tr("This window will stay in front and receive your keyboard input.", "目标窗口会保留在前台，并接收你的键盘输入。")
+        else if (b.same(a.Summary, "replay_trajectory"))
+            f.s.tr("Replaying the entire recording may take over your keyboard and pointer.", "将回放整段操作记录，可能占用你的键盘和鼠标。")
+        else
+            f.s.tr("This action may switch windows or move your pointer.", "本次操作可能切换窗口或移动你的鼠标。"),
+    }) else b.fallback(
         t.string(doc.args, &.{ "command", "cmd", "commandLine", "reason", "description", "summary", "path" }),
         b.fallback(doc.trailing, b.fallback(a.Summary, a.Method)),
     );
@@ -1099,7 +1108,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
         }
     }
 
-    const heading = if (bot_edit) f.s.tr("Review file change", "确认文件修改") else if (is_perm) f.s.tr("Permission request", "权限请求") else f.s.tr("Approval required", "请求批准执行");
+    const heading = if (foreground) f.s.tr("Allow foreground control?", "允许前台操作？") else if (bot_edit) f.s.tr("Review file change", "确认文件修改") else if (is_perm) f.s.tr("Permission request", "权限请求") else f.s.tr("Approval required", "请求批准执行");
     try c.labelWeight(rect(r.x + 36, r.y, @max(0, badge_edge - r.x - 40), 38), heading, 14, .semibold, c.palette.text, false);
 
     // Permission scope pills
@@ -1155,7 +1164,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
 
     const session_lbl = f.s.tr("Allow for session", "本会话允许");
     const session_w = @min(@max(0, decline_r.x - bx - 8), 34 + try b.textWidth(c, session_lbl, 12, b.weight(560)));
-    if (!bot_edit and session_w >= 80) {
+    if (!bot_edit and !foreground and session_w >= 80) {
         if ((try b.w.button(c, b.keyId(key, "session"), rect(bx, btn_y, session_w, btn_h), .{ .label = session_lbl, .leading = .shield_check, .variant = .secondary })).clicked) {
             try decision(f, a, "acceptForSession");
             try state.markDecided(id, key, c.now);
@@ -1846,6 +1855,7 @@ test "human approval and question cards remain idle throughout a running turn" {
     var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{}, .run = .{ .ID = "r", .State = "running" }, .thread_model = .{ .model = "", .runtime = "codex" } };
     for ([_]b.p.Approval{
         .{ .ID = "tool", .Method = "shell", .Summary = "{\"command\":\"pwd\"}" },
+        .{ .ID = "foreground", .Method = "computer.foreground", .Summary = "bring_to_front  ·  Finder (PID 23)" },
         .{ .ID = "ask", .Method = "item/tool/requestUserInput", .Summary = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"}]}]}" },
     }, 0..) |item, i| {
         try c.beginFrame(640, 480, 1, b.num(i + 1));

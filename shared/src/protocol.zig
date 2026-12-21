@@ -658,12 +658,6 @@ pub const SandboxTestResult = struct {
     duration_ms: i64 = 0,
 };
 
-pub const ComputerDisplays = struct {
-    epoch: u64 = 0,
-    display_ids: []const u32,
-    window_ids: []const u32 = &.{},
-};
-
 pub const ComputerPermissionState = struct {
     platform: String = "",
     required: bool = false,

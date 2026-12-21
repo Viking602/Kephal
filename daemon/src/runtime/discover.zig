@@ -1385,12 +1385,15 @@ fn probeCodexModelsJsonAlloc(
     path: []const u8,
     base_env: *const std.process.Environ.Map,
     settings: ?std.json.Value,
+    data_dir: []const u8,
     timeout_ms: i64,
 ) ![]u8 {
     const io = workspace.sharedProcIo();
 
     var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
     defer env.deinit();
+    const sqlite_home = try @import("codex_profile.zig").configureServer(a, io, data_dir, .probe, &env);
+    defer a.free(sqlite_home);
 
     // Run `codex debug models` concurrently to retrieve exact context window limits per slug.
     const DebugJob = struct {
@@ -1450,7 +1453,7 @@ fn probeCodexModelsJsonAlloc(
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const argv = try buildBatchOrDirectArgvAlloc(arena.allocator(), &env, path, &.{ "app-server", "--listen", "stdio://" });
+    const argv = try buildBatchOrDirectArgvAlloc(arena.allocator(), &env, path, &.{ "app-server", "--listen", "stdio://", "-c", sqlite_home });
 
     var child = try std.process.spawn(io, .{
         .argv = argv,
@@ -2537,7 +2540,7 @@ fn probeRuntimeAlloc(
                     break :blk &.{};
                 };
             } else if (std.mem.eql(u8, self.spec.id, "codex")) {
-                self.out = probeCodexModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch |err| blk: {
+                self.out = probeCodexModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.data_dir, self.timeout_ms) catch |err| blk: {
                     if (err == error.AuthFailed) self.auth_error = .expired;
                     break :blk &.{};
                 };

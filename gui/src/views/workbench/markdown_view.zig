@@ -427,18 +427,50 @@ pub fn isSafeImageUrl(raw: []const u8) bool {
     return isLocalImagePath(target);
 }
 
-pub fn fileTarget(url: []const u8) ?[]const u8 {
+pub const FileLocation = struct {
+    path: []const u8,
+    first: usize = 0,
+    last: usize = 0,
+};
+
+fn sourceNumber(raw: []const u8) ?usize {
+    if (raw.len == 0) return null;
+    for (raw) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(u32, raw, 10) catch null;
+}
+
+/// Split :line[:column] on the raw path so encoded colons stay literal.
+/// A bare scheme like javascript:123 must never turn into a local file.
+pub fn fileLocation(url: []const u8) ?FileLocation {
     const scheme = std.ascii.startsWithIgnoreCase(url, "file://");
-    const path = url[if (scheme) @as(usize, 7) else 0 .. std.mem.findAny(u8, url, "#?") orelse url.len];
-    if (path.len == 0) return null;
-    if (scheme) return path;
-    if (std.mem.startsWith(u8, path, "//")) return null;
-    if (std.mem.indexOfScalar(u8, path, ':')) |i| {
-        if (!(i == 1 and std.ascii.isAlphabetic(path[0]) and path.len > 2 and (path[2] == '/' or path[2] == '\\'))) return null;
+    const end = std.mem.findAny(u8, url, "#?") orelse url.len;
+    var path = url[if (scheme) @as(usize, 7) else 0..end];
+    if (path.len == 0 or (!scheme and std.mem.startsWith(u8, path, "//"))) return null;
+    var first: usize = 0;
+    for (0..2) |_| {
+        const i = std.mem.lastIndexOfScalar(u8, path, ':') orelse break;
+        if (std.mem.findAny(u8, path[0..i], "/\\.") == null) break;
+        first = sourceNumber(path[i + 1 ..]) orelse break;
+        path = path[0..i];
     }
-    // A local Markdown destination can be a dotfile, README or an arbitrary
-    // artifact. Its suffix is useful for rendering, not for recognizing a link.
-    return path;
+    if (!scheme) {
+        if (std.mem.indexOfScalar(u8, path, ':')) |i| {
+            if (!(i == 1 and std.ascii.isAlphabetic(path[0]) and path.len > 2 and (path[2] == '/' or path[2] == '\\'))) return null;
+        }
+    }
+    var last = first;
+    if (std.mem.find(u8, url[end..], "#L")) |i| {
+        var range = std.mem.splitScalar(u8, url[end + i + 2 ..], '-');
+        if (sourceNumber(range.first())) |line| {
+            first = line;
+            last = if (range.next()) |to| sourceNumber(std.mem.trimStart(u8, to, "L")) orelse first else first;
+        }
+    }
+    return .{ .path = path, .first = first, .last = last };
+}
+
+pub fn fileTarget(url: []const u8) ?[]const u8 {
+    return (fileLocation(url) orelse return null).path;
 }
 
 fn isAbsoluteNormalized(path: []const u8) bool {
@@ -2046,7 +2078,7 @@ fn imageFooter(f: *b.Frame, img: InlineImage) !bool {
     const label = rect(r.x + 2, r.y, @max(0, action.x - r.x - 6), 24);
     const file_id = b.keyId(img.key, "filename");
     const file = try c.control(file_id, label, true);
-    if (c.contextClick(file_id) != null) f.context_link = img.url;
+    if (c.contextClick(file_id) != null) try f.setContextLink(img.url);
     const active = file.hovered or (file.focused and c.focus_visible);
     try c.label(label, std.fs.path.basename(img.path), 11.5, if (active) c.palette.accent else c.palette.text_subtle, false);
     return file.clicked;
@@ -2082,7 +2114,7 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
     if (draw) for (images) |img| {
         const hit = try c.control(img.key, img.box, true);
         const filename_clicked = try imageFooter(f, img);
-        if (c.contextClick(img.key) != null) f.context_link = b.fallback(img.link, img.url);
+        if (c.contextClick(img.key) != null) try f.setContextLink(b.fallback(img.link, img.url));
         if (img.texture) |tex| {
             if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) {
                 f.s.lightbox.origin_rect = img.box;
@@ -2152,6 +2184,27 @@ test "clicked paths keep extensionless and encoded local targets distinct from n
     try t.expectError(error.FileOutsideWorkspace, clickedFile(a, base, "file://server/share"));
     try t.expectError(error.FileOutsideWorkspace, clickedFile(a, base, "%5C%5Cserver/share"));
     try t.expectError(error.NoActiveProject, clickedFile(a, "", "../README"));
+}
+
+test "local file links split source positions before decoding paths" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = if (@import("builtin").os.tag == .windows) "C:/repo" else "/repo";
+    for ([_][]const u8{
+        base ++ "/daemon/src/runtime/executor.zig:1752",
+        "daemon/src/runtime/executor.zig:1752:4",
+        "daemon/src/runtime/executor.zig#L1752-L1758",
+    }) |url| {
+        try t.expectEqualStrings("daemon/src/runtime/executor.zig", try workspaceFile(a, base, url));
+    }
+    try t.expectEqualStrings("executor.zig", fileTarget("executor.zig:1752").?);
+    try t.expectEqualStrings("C:\\a\\b.zig", fileTarget("C:\\a\\b.zig:15:2").?);
+    try t.expectEqualStrings("/tmp/a b.zig", try decodeLocalFileUrl(a, "file:///tmp/a%20b.zig:7:12"));
+    try t.expectEqualStrings("/tmp/a:12", try decodeLocalFileUrl(a, "/tmp/a%3A12"));
+    for ([_][]const u8{ "javascript:123", "data:123", "https://host:443", "https://host/a.zig:42", "//host/file:10", "file:123" }) |url|
+        try t.expect(fileTarget(url) == null);
 }
 
 test "image links can reach registered sibling projects and folders only from the active root" {
@@ -2362,16 +2415,16 @@ fn paintSingleBlock(
                     const src_start = @min(src_end, block.source.start);
                     bh.update(doc.source[src_start..src_end]);
                     const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
-                    const cached = if (lookupCachedFlow(c, state, block_key, ck, c.serial)) |hit| blk: {
-                        if (ms.prose_streams.fetchRemove(block_key)) |gone| gone.value.destroy();
-                        break :blk hit;
-                    } else blk: {
+                    // Materialized fragments borrow file paths and URLs from the
+                    // stream until storeCachedFlow copies them into its own buffer.
+                    const stream = ms.prose_streams.fetchRemove(block_key);
+                    defer if (stream) |entry| entry.value.destroy();
+                    const cached = if (lookupCachedFlow(c, state, block_key, ck, c.serial)) |hit| hit else blk: {
                         var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
                         flow.capture = true;
                         try spans(&flow, doc, block.spans, size, weight, prose, opts);
-                        if (ms.prose_streams.fetchRemove(block_key)) |gone| {
-                            defer gone.value.destroy();
-                            try flow.layoutWithStreamingCache(gone.value, makeStreamingLayoutKey(c, flow_area.w, line_h, prose));
+                        if (stream) |entry| {
+                            try flow.layoutWithStreamingCache(entry.value, makeStreamingLayoutKey(c, flow_area.w, line_h, prose));
                         } else {
                             try flow.layout(false);
                         }
@@ -2886,14 +2939,89 @@ test "wrapped file link pill renders as one unified pill with one icon and one c
         }
         try std.testing.expectEqual(@as(usize, 2), pill_borders);
 
-        // Count file icon quads (15x15 atlas icon rects inside the pill).
+        // CJK glyphs can also be 15x15. Only count icon masks, which lack
+        // the text coverage flag set by Scene.glyph.
         var icon_items: usize = 0;
         for (t.ctx.scene.items.items) |item| {
-            if (item.classes != 4 and @abs(item.i.rect[2] - 15.0 * t.ctx.scale) < 0.5 and @abs(item.i.rect[3] - 15.0 * t.ctx.scale) < 0.5) {
+            if (item.classes != 16 or item.i.inner[0] != 0) continue;
+            if (@abs(item.i.rect[2] - 15.0 * t.ctx.scale) < 0.5 and @abs(item.i.rect[3] - 15.0 * t.ctx.scale) < 0.5) {
                 icon_items += 1;
             }
         }
         try std.testing.expectEqual(@as(usize, 2), icon_items);
+    }
+}
+
+test "clicking links keeps the original destinations while streaming and after the paragraph settles" {
+    const a = std.testing.allocator;
+    const targets = [_][]const u8{
+        "https://github.com/Viking602/Kephal/pull/70",
+        "https://github.com/Viking602/Kephal/actions/runs/50739177414?check_suite_focus=true",
+        "https://github.com/Viking602/Kephal/pull/70#discussion_r4997438659",
+        "/Users/viking/GolandProjects/Kephal/daemon/src/runtime/executor.zig:1752",
+    };
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        state: MarkdownState = .{ .streaming_key = 712 },
+        clicked: ?[]const u8 = null,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var f = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            const area = rect(12, 12, 480, 0);
+            _ = try paintWithState(&f, 712, &self.doc, area, false, &self.state);
+            _ = try paintWithState(&f, 712, &self.doc, area, true, &self.state);
+            self.clicked = null;
+            for (f.actions.items) |action| if (action == .open_link) {
+                try std.testing.expect(self.clicked == null);
+                self.clicked = action.open_link;
+                // A later streaming block can evict this cache before the
+                // desktop consumes the click at the end of the frame.
+                self.state.clearProseStreams();
+            };
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "links"),
+        .doc = try md.parse(a, "推送到 [PR #70](" ++ targets[0] ++ ")，查看 [CI](" ++ targets[1] ++ ")。  \n" ++
+            "进度更新  \n下一步  \n" ++
+            "[原先的超时问题](" ++ targets[2] ++ ") 和 [executor.zig](<" ++ targets[3] ++ ">)"),
+    };
+    defer fixture.state.deinit(a);
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+    const t = try b.ui.tester.Tester.init(a, 530, 300, true);
+    defer t.deinit();
+    t.setView(Test.draw, &fixture);
+    for ([_]bool{ true, false }) |streaming| {
+        fixture.state.streaming_key = if (streaming) 712 else null;
+        t.ctx.requestFrame();
+        try t.frame();
+        try std.testing.expectEqual(@as(usize, @intFromBool(streaming)), fixture.state.prose_streams.count());
+        var links: [targets.len]b.R = undefined;
+        var count: usize = 0;
+        for (t.ctx.layout.regions.items) |reg| {
+            if (reg.selectable or !reg.focusable) continue;
+            try std.testing.expect(count < links.len);
+            links[count] = reg.rect;
+            count += 1;
+        }
+        try std.testing.expectEqual(links.len, count);
+        for (links, targets) |box, url| {
+            try t.click(box.x + box.w / 2, box.y + box.h / 2);
+            try t.frame();
+            try std.testing.expectEqualStrings(url, fixture.clicked orelse return error.LinkNotOpened);
+        }
+        if (streaming) {
+            // Rebuild the stream so the next frame exercises the transfer
+            // from streamed fragments to the settled cache.
+            t.ctx.requestFrame();
+            try t.frame();
+            try std.testing.expectEqual(1, fixture.state.prose_streams.count());
+        }
     }
 }
 

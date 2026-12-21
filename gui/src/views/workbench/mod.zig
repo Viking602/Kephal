@@ -514,7 +514,17 @@ pub const Frame = struct {
     }
 
     pub fn emit(f: *Frame, action: WorkbenchAction) !void {
-        try f.actions.append(f.c.temp(), action);
+        // Link targets can belong to Markdown caches evicted later in this frame.
+        const a = f.c.temp();
+        try f.actions.append(a, switch (action) {
+            .open_link => |url| .{ .open_link = try a.dupe(u8, url) },
+            .preview_local_web => |url| .{ .preview_local_web = try a.dupe(u8, url) },
+            else => action,
+        });
+    }
+
+    pub fn setContextLink(f: *Frame, url: []const u8) !void {
+        f.context_link = try f.c.temp().dupe(u8, url);
     }
 };
 

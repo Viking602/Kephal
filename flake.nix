@@ -13,7 +13,13 @@
       mkPackages =
         system:
         let
-          pkgs = import nixpkgs { inherit system; };
+          pkgs = import nixpkgs {
+            inherit system;
+            config.allowUnfreePackages = [
+              "kephal"
+              "kephal-lite"
+            ];
+          };
           kephal = pkgs.callPackage ./packaging/nix/kephal.nix {
             src = self;
             withBrowser = true;

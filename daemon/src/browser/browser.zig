@@ -24,6 +24,7 @@ pub const BrowserTabState = struct {
     thread_id: []u8,
     url: []u8,
     title: []u8,
+    favicon: []u8 = &.{},
     loading: bool = false,
     can_go_back: bool = false,
     can_go_forward: bool = false,
@@ -55,6 +56,7 @@ pub const BrowserTabState = struct {
         a.free(t.thread_id);
         a.free(t.url);
         a.free(t.title);
+        a.free(t.favicon);
         a.free(t.cursor);
         a.free(t.load_error);
         a.free(t.find_query);
@@ -238,6 +240,7 @@ const EngineEvent = struct {
         tab_id: u64 = 0,
         url: []const u8 = "",
         title: []const u8 = "",
+        favicon: []const u8 = "",
         loading: bool = false,
         can_go_back: bool = false,
         can_go_forward: bool = false,
@@ -882,6 +885,7 @@ pub const BrowserManager = struct {
             const title_changed = snap.title.len > 0 and !std.mem.eql(u8, t.title, snap.title);
             if (snap.url.len > 0) try replaceOwned(a, &t.url, snap.url);
             if (snap.title.len > 0) try replaceOwned(a, &t.title, snap.title);
+            try replaceOwned(a, &t.favicon, snap.favicon);
             if (snap.cursor.len > 0) try replaceOwned(a, &t.cursor, snap.cursor);
             try replaceOwned(a, &t.load_error, snap.load_error);
             t.loading = snap.loading;
@@ -1373,8 +1377,8 @@ pub const BrowserManager = struct {
         defer self.mu.unlock(io);
         for (self.tabs.items) |*t| {
             if (t.tab_id == tab_id) {
-                a.free(t.url);
-                t.url = try a.dupe(u8, url);
+                if (!std.mem.eql(u8, siteOrigin(t.url), siteOrigin(url))) try replaceOwned(a, &t.favicon, "");
+                try replaceOwned(a, &t.url, url);
                 self.revision += 1;
                 break;
             }
@@ -2107,6 +2111,7 @@ pub const BrowserManager = struct {
             if (t.fullscreen) try rb.fieldBool(a, &sf, "fullscreen", true);
             if (t.muted) try rb.fieldBool(a, &sf, "muted", true);
             try rb.fieldString(a, &sf, "title", t.title);
+            if (t.favicon.len > 0) try rb.fieldString(a, &sf, "favicon", t.favicon);
             try rb.fieldBool(a, &sf, "loading", t.loading);
             try rb.fieldBool(a, &sf, "can_go_back", t.can_go_back);
             try rb.fieldBool(a, &sf, "can_go_forward", t.can_go_forward);
@@ -2151,6 +2156,22 @@ test "BrowserManager policy gate, tab lifecycle, and state serialization" {
     defer a.free(js);
     try std.testing.expect(std.mem.indexOf(u8, js, "https://example.com") != null);
     try std.testing.expect(bm.closeTab(id));
+}
+
+test "BrowserManager relays a page favicon and clears it when the same tab navigates away" {
+    const a = std.testing.allocator;
+    var bm = try BrowserManager.init(a, ":memory:", "");
+    defer bm.deinit();
+    const id = try bm.openTab("t1", "about:blank");
+    try bm.navigateTab(id, "https://www.google.com");
+    const icon = "data:image/png;base64,iVBORw0KGgo=";
+    try std.testing.expect(try bm.applyEventLocked(.{ .type = "tab_update", .tab = .{ .tab_id = id, .favicon = icon } }));
+    const js = try bm.stateJsonAlloc();
+    defer a.free(js);
+    try std.testing.expect(std.mem.indexOf(u8, js, "\"favicon\":\"" ++ icon ++ "\"") != null);
+    try bm.navigateTab(id, "https://example.com");
+    try std.testing.expectEqual(1, bm.tabs.items.len);
+    try std.testing.expectEqual(0, bm.tabs.items[0].favicon.len);
 }
 
 test "BrowserManager explicit disconnect detaches tabs for the next engine" {

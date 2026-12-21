@@ -14,16 +14,16 @@ const cef_lib = @import("cef_lib.zig");
 const Allocator = std.mem.Allocator;
 
 const site_permission_names = [_][]const u8{
-    "augmented reality",        "camera controls",         "camera",
-    "screen capture controls",  "clipboard-read",          "storage access",
-    "disk quota",               "local fonts",             "location",
-    "hand tracking",            "identity provider",       "idle detection",
-    "microphone",               "MIDI",                    "multiple downloads",
-    "notifications",            "keyboard lock",           "pointer lock",
-    "protected media",          "protocol handler",        "storage access",
-    "virtual reality",          "app installation",        "window management",
-    "file system access",       "local network access",    "local network access",
-    "loopback network access",  "sensors",                 "browser sign-in",
+    "augmented reality",       "camera controls",      "camera",
+    "screen capture controls", "clipboard-read",       "storage access",
+    "disk quota",              "local fonts",          "location",
+    "hand tracking",           "identity provider",    "idle detection",
+    "microphone",              "MIDI",                 "multiple downloads",
+    "notifications",           "keyboard lock",        "pointer lock",
+    "protected media",         "protocol handler",     "storage access",
+    "virtual reality",         "app installation",     "window management",
+    "file system access",      "local network access", "local network access",
+    "loopback network access", "sensors",              "browser sign-in",
 };
 
 const RenderWrap = struct { h: t.RenderHandler = .{}, backend: *CefBackend, tab_id: u64 };
@@ -81,6 +81,7 @@ const TabHandlers = struct {
         cef_lib.initBase(&th.display.h.base, @sizeOf(t.DisplayHandler));
         th.display.h.on_address_change = cbOnAddressChange;
         th.display.h.on_title_change = cbOnTitleChange;
+        th.display.h.on_favicon_urlchange = cbOnFaviconUrlChange;
         th.display.h.on_cursor_change = cbOnCursorChange;
         th.display.h.on_fullscreen_mode_change = cbOnFullscreenModeChange;
 
@@ -208,6 +209,7 @@ const OwnedTabSnap = struct {
     tab_id: u64,
     url: []u8,
     title: []u8,
+    favicon: []u8 = &.{},
     loading: bool = false,
     can_go_back: bool = false,
     can_go_forward: bool = false,
@@ -241,6 +243,7 @@ const OwnedTabSnap = struct {
     fn deinit(self: *OwnedTabSnap, a: Allocator) void {
         a.free(self.url);
         a.free(self.title);
+        a.free(self.favicon);
         a.free(self.load_error);
         a.free(self.context_kind);
         a.free(self.context_workspace);
@@ -252,6 +255,7 @@ const OwnedTabSnap = struct {
             .tab_id = self.tab_id,
             .url = self.url,
             .title = self.title,
+            .favicon = self.favicon,
             .loading = self.loading,
             .can_go_back = self.can_go_back,
             .can_go_forward = self.can_go_forward,
@@ -295,6 +299,7 @@ pub const CefTab = struct {
     popup: ?PendingPopupInfo = null,
 
     snap: OwnedTabSnap,
+    favicon_source: ?u64 = null,
     ring: shm.TabRing,
 
     next_dialog_id: u64 = 0,
@@ -1911,6 +1916,99 @@ fn cbOnTitleChange(self: *t.DisplayHandler, _: ?*t.Browser, title_ptr: ?*const t
     dw.backend.emitTabUpdate(tab);
 }
 
+// CEF can finish after a navigation or tab close. The request owns its
+// callback until CEF releases it and never retains a pointer to the tab.
+const FaviconRequest = struct {
+    callback: t.DownloadImageCallback = .{
+        .base = .{
+            .size = @sizeOf(t.DownloadImageCallback),
+            .add_ref = addRef,
+            .release = release,
+            .has_one_ref = hasOneRef,
+            .has_at_least_one_ref = hasRef,
+        },
+        .on_download_image_finished = finished,
+    },
+    refs: std.atomic.Value(u32) = .init(1),
+    backend: *CefBackend,
+    tab_id: u64,
+    document: u64,
+    source: u64,
+
+    fn fromBase(base: *t.BaseRefCounted) *FaviconRequest {
+        const cb: *t.DownloadImageCallback = @fieldParentPtr("base", base);
+        return @fieldParentPtr("callback", cb);
+    }
+    fn addRef(base: *t.BaseRefCounted) callconv(.c) void {
+        _ = fromBase(base).refs.fetchAdd(1, .monotonic);
+    }
+    fn release(base: *t.BaseRefCounted) callconv(.c) c_int {
+        const req = fromBase(base);
+        if (req.refs.fetchSub(1, .acq_rel) != 1) return 0;
+        std.heap.c_allocator.destroy(req);
+        return 1;
+    }
+    fn hasOneRef(base: *t.BaseRefCounted) callconv(.c) c_int {
+        return @intFromBool(fromBase(base).refs.load(.acquire) == 1);
+    }
+    fn hasRef(base: *t.BaseRefCounted) callconv(.c) c_int {
+        return @intFromBool(fromBase(base).refs.load(.acquire) != 0);
+    }
+
+    fn start(tab: *CefTab, url: []const u8) void {
+        const host = tab.host orelse return;
+        const download = host.download_image orelse return;
+        const lib = tab.backend.lib orelse return;
+        const source = std.hash.Wyhash.hash(0, url);
+        if (tab.favicon_source == source) return;
+        const req = std.heap.c_allocator.create(FaviconRequest) catch return;
+        req.* = .{ .backend = tab.backend, .tab_id = tab.tab_id, .document = tab.snap.document, .source = source };
+        tab.favicon_source = source;
+        var src = lib.toCefString(url);
+        defer lib.clearCefString(&src);
+        download(host, &src, 1, 32, 0, &req.callback);
+    }
+
+    fn finished(cb: *t.DownloadImageCallback, _: ?*const t.StringUtf16, _: c_int, result: ?*t.Image) callconv(.c) void {
+        const req: *FaviconRequest = @fieldParentPtr("callback", cb);
+        const img = result orelse return;
+        defer t.release(img);
+        const tab = req.backend.tabs.get(req.tab_id) orelse return;
+        if (tab.snap.document != req.document or tab.favicon_source != req.source) return;
+        var width: c_int = 0;
+        var height: c_int = 0;
+        const png = img.get_as_png(img, 1, 1, &width, &height) orelse return;
+        defer t.release(png);
+        const len = png.get_size(png);
+        if (len == 0 or len > 64 * 1024 or width <= 0 or height <= 0 or width > 128 or height > 128) return;
+        const data = png.get_raw_data(png) orelse return;
+        const prefix = "data:image/png;base64,";
+        const encoder = std.base64.standard.Encoder;
+        const icon = tab.a.alloc(u8, prefix.len + encoder.calcSize(len)) catch return;
+        @memcpy(icon[0..prefix.len], prefix);
+        _ = encoder.encode(icon[prefix.len..], data[0..len]);
+        tab.a.free(tab.snap.favicon);
+        tab.snap.favicon = icon;
+        req.backend.emitTabUpdate(tab);
+    }
+};
+
+fn cbOnFaviconUrlChange(self: *t.DisplayHandler, _: ?*t.Browser, urls: ?*anyopaque) callconv(.c) void {
+    const dw: *DisplayWrap = @fieldParentPtr("h", self);
+    const tab = dw.backend.tabs.get(dw.tab_id) orelse return;
+    const lib = dw.backend.lib orelse return;
+    const candidates = lib.readStringListAlloc(tab.a, urls) catch return;
+    defer {
+        for (candidates) |url| tab.a.free(url);
+        tab.a.free(candidates);
+    }
+    for (candidates) |url| {
+        if (policy.sitePermissionOrigin(url).len == 0 and !std.ascii.startsWithIgnoreCase(url, "data:image/")) continue;
+        FaviconRequest.start(tab, url);
+        break;
+    }
+}
+
 fn cbOnCursorChange(self: *t.DisplayHandler, _: ?*t.Browser, _: ?*anyopaque, cursor_type: c_int, _: ?*const anyopaque) callconv(.c) c_int {
     const dw: *DisplayWrap = @fieldParentPtr("h", self);
     const tab = dw.backend.lookupTab(dw.tab_id) orelse return 1;
@@ -1952,6 +2050,13 @@ fn cbOnLoadingStateChange(self: *t.LoadHandler, _: ?*t.Browser, loading_in: c_in
     tab.snap.loading = loading;
     tab.snap.can_go_back = can_back != 0;
     tab.snap.can_go_forward = can_fwd != 0;
+    if (loading_in == 0 and tab.favicon_source == null and tab.snap.load_error.len == 0) {
+        const origin = policy.sitePermissionOrigin(tab.snap.url);
+        if (origin.len != 0) {
+            var buf: [512]u8 = undefined;
+            if (std.fmt.bufPrint(&buf, "{s}/favicon.ico", .{origin})) |url| FaviconRequest.start(tab, url) else |_| {}
+        }
+    }
     if (!loading and tab.snap.zoom > 0 and tab.snap.zoom != 1.0) tab.applyZoom(tab.snap.zoom);
     lw.backend.emitTabUpdate(tab);
 }
@@ -1964,6 +2069,9 @@ fn cbOnLoadStart(self: *t.LoadHandler, _: ?*t.Browser, frame: ?*t.Frame, _: c_in
     tab.answerFilePicker(tab.file_picker.id, &.{});
     tab.answerPermission(tab.permission.id, false, true);
     tab.snap.document += 1;
+    tab.a.free(tab.snap.favicon);
+    tab.snap.favicon = &.{};
+    tab.favicon_source = null;
     if (tab.snap.load_error.len > 0) {
         tab.a.free(tab.snap.load_error);
         tab.snap.load_error = tab.a.dupe(u8, "") catch &.{};

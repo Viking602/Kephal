@@ -39,7 +39,6 @@ fn isIdempotentRead(method: []const u8) bool {
         "runtime.install.status",
         "computer.status",
         "computer.list_tools",
-        "computer.displays",
         "computer.install.status",
         "computer.check_update",
         "extensions.get",

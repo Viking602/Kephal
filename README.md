@@ -9,7 +9,7 @@
 <p><strong>A native, local-first multi-agent engineering workbench written in pure Zig.</strong></p>
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-38BE9A.svg" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
   <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1">
   <img src="https://img.shields.io/badge/Windows-0078D4.svg?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTIgMmg5LjN2OS4zSDJWMnptMTAuNyAwSDIydjkuM2gtOS4zVjJ6TTIgMTIuN2g5LjNWMjJIMnYtOS4zem0xMC43IDBIMjJWMjJoLTkuM3YtOS4zeiIvPjwvc3ZnPg%3D%3D" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-2B2B2B.svg?logo=apple&logoColor=white" alt="macOS">
@@ -48,6 +48,8 @@
 | **Pi** | Headless JSONL RPC (`pi --mode rpc`) | Multi-provider OAuth, API keys & shared Codex OAuth; `--agent-dir` isolation | `KEPHAL_PI` |
 | **DimAgent** | Multiplexed `dim-app-server` JSON-RPC 2.0 NDJSON | Native CLI OAuth, shared Codex OAuth & custom providers; isolated profile daemon | `KEPHAL_DIM` |
 | **OpenCode** | App Server (`opencode serve` loopback HTTP/1.1 + SSE) | `opencode auth login`, built-in free models, merged OpenCode Go & shared Codex OAuth; XDG config/data/cache/state isolated inside the Kephal profile; native `permission.asked` approvals | `KEPHAL_OPENCODE` |
+
+Kephal stores Codex sessions and SQLite state under `<dataDir>/runtime-profiles/codex/`. Workbench conversations use `home`, dedicated Codex terminals use `cli`, title and board tasks use `ephemeral`, and model and usage checks use `probe`. File-based sign-in can reuse a linked `auth.json`. If an older conversation cannot resume directly, Kephal restores context from the workbench history and leaves the original native Codex record in place. Codex started manually in a regular shell still uses that shell's configuration.
 
 ## Getting Started
 
@@ -220,9 +222,7 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
   - Sibling session & handoff collaboration: `thread_list`, `session_claim_files`, `session_release_files`, `message_send`, `session_messages`, `task_status`, `artifact_read`, `artifact_publish`
   - Headless DAG workflows: `flow_list`, `flow_run`, `flow_status`, `flow_wait`, `flow_confirm_timeout`, `flow_resolve`, `flow_cancel`
 - **`kephal_browser`** — Progressive-disclosure embedded browser tools (`list_tools`, `call_tool`) backed by the CEF 158 sidecar with accessibility tree refs and automatic password/secret redaction.
-- **`kephal_computer`** — Progressive-disclosure desktop automation tools (`list_tools`, `call_tool`) with OS-level password and secure-input protection.
-  - On macOS, call `agent_display` with `{"action":"create"}` to get a virtual display. Use `set_window_frame` to place a dedicated test window inside the returned bounds and keep input in `background` mode. `{"action":"list"}` shows displays owned by this driver session. Close or restore the test window before calling `{"action":"remove","display_id":42}` with the returned ID. A separate display shares the desktop's keyboard focus.
-  - On macOS, the read-only **Agent Desktop** preview appears inside Kephal when the current run creates a virtual display and uses a window on it through Computer Use. Creating an empty display shows no preview or permission prompt. Switching threads, ending the run, or moving the last target window off the display hides the preview. It sits beside the composer or above it on smaller windows. Drag to move, double-click to resize, or use the title bar to pause or close the preview without stopping the agent. Kephal needs its own Screen Recording permission. Frames stay in memory on your Mac.
+- **`kephal_computer`** — Progressive-disclosure desktop automation tools (`list_tools`, `call_tool`) with OS-level password and secure-input protection. On macOS, window input defaults to strict background delivery. Raising a window, foreground input, desktop clicks or drags, and trajectory replay each require one-time approval within 60 seconds. Conflicting actions wait up to three seconds for input to stop, then cancel if you are still active. Background tasks in other apps can continue.
 
 ## Configuration & Data Directories
 
@@ -312,4 +312,6 @@ Additional technical documentation:
 
 ## License
 
-Released under the [MIT License](LICENSE). Copyright © 2026 Viking602.
+Kephal is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Copyright © 2026 Viking602.
+
+Section 2 excludes Anthropic, PBC and the other parties defined there. Third-party code and assets retain their respective licenses.

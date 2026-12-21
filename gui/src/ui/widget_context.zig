@@ -16,6 +16,7 @@ pub const LabelOptions = struct {
     px: f32 = 14,
     weight: FontWeight = .regular,
     mono: bool = false,
+    tnum: bool = false,
     color: ?Color = null,
     align_x: enum { left, center, right } = .left,
     ellipsis: bool = true,
@@ -1717,7 +1718,7 @@ pub const UiContext = struct {
         if (text.len == 0 or r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
         const q = c.pixels(r);
         const single_line = if (opts.ellipsis) text else text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
-        const spec = fonts.FontSpec{ .px = opts.px * c.scale, .weight = opts.weight, .mono = opts.mono };
+        const spec = fonts.FontSpec{ .px = opts.px * c.scale, .weight = opts.weight, .mono = opts.mono, .tnum = opts.tnum };
         const ink = opts.color orelse c.palette.text;
         if (!containsHardBreak(single_line)) {
             var shaped = try c.text.shapeSingleLine(single_line, spec);

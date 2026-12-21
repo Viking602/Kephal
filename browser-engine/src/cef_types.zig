@@ -436,7 +436,7 @@ pub const DisplayHandler = extern struct {
     base: BaseRefCounted = .{},
     on_address_change: ?*const fn (*DisplayHandler, ?*Browser, ?*Frame, ?*const StringUtf16) callconv(.c) void = null,
     on_title_change: ?*const fn (*DisplayHandler, ?*Browser, ?*const StringUtf16) callconv(.c) void = null,
-    on_favicon_urlchange: ?*anyopaque = null,
+    on_favicon_urlchange: ?*const fn (*DisplayHandler, ?*Browser, ?*anyopaque) callconv(.c) void = null,
     on_fullscreen_mode_change: ?*const fn (*DisplayHandler, ?*Browser, c_int) callconv(.c) void = null,
     on_tooltip: ?*anyopaque = null,
     on_status_message: ?*anyopaque = null,
@@ -707,6 +707,40 @@ pub const Browser = extern struct {
     get_frame_names: ?*anyopaque = null,
 };
 
+pub const DownloadImageCallback = extern struct {
+    base: BaseRefCounted,
+    on_download_image_finished: *const fn (*DownloadImageCallback, ?*const StringUtf16, c_int, ?*Image) callconv(.c) void,
+};
+
+pub const Image = extern struct {
+    base: BaseRefCounted,
+    is_empty: ?*anyopaque,
+    is_same: ?*anyopaque,
+    add_bitmap: ?*anyopaque,
+    add_png: ?*anyopaque,
+    add_jpeg: ?*anyopaque,
+    get_width: ?*anyopaque,
+    get_height: ?*anyopaque,
+    has_representation: ?*anyopaque,
+    remove_representation: ?*anyopaque,
+    get_representation_info: ?*anyopaque,
+    get_as_bitmap: ?*anyopaque,
+    get_as_png: *const fn (*Image, f32, c_int, *c_int, *c_int) callconv(.c) ?*BinaryValue,
+    get_as_jpeg: ?*anyopaque,
+};
+
+pub const BinaryValue = extern struct {
+    base: BaseRefCounted,
+    is_valid: ?*anyopaque,
+    is_owned: ?*anyopaque,
+    is_same: ?*anyopaque,
+    is_equal: ?*anyopaque,
+    copy: ?*anyopaque,
+    get_raw_data: *const fn (*BinaryValue) callconv(.c) ?[*]const u8,
+    get_size: *const fn (*BinaryValue) callconv(.c) usize,
+    get_data: ?*anyopaque,
+};
+
 pub const BrowserHost = extern struct {
     base: BaseRefCounted = .{},
     get_browser: ?*anyopaque = null,
@@ -727,7 +761,7 @@ pub const BrowserHost = extern struct {
     set_zoom_level: ?*const fn (*BrowserHost, f64) callconv(.c) void = null,
     run_file_dialog: ?*anyopaque = null,
     start_download: ?*const fn (*BrowserHost, *const StringUtf16) callconv(.c) void = null,
-    download_image: ?*anyopaque = null,
+    download_image: ?*const fn (*BrowserHost, *const StringUtf16, c_int, u32, c_int, *DownloadImageCallback) callconv(.c) void = null,
     print: ?*const fn (*BrowserHost) callconv(.c) void = null,
     print_to_pdf: ?*anyopaque = null,
     find: ?*const fn (*BrowserHost, *const StringUtf16, c_int, c_int, c_int) callconv(.c) void = null,
@@ -854,6 +888,9 @@ pub fn release(ptr: anytype) void {
 test "CEF 158 64-bit ABI struct sizes and offsets match official headers" {
     if (@sizeOf(usize) != 8) return;
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(BaseRefCounted));
+    try std.testing.expectEqual(48, @sizeOf(DownloadImageCallback));
+    try std.testing.expectEqual(128, @offsetOf(Image, "get_as_png"));
+    try std.testing.expectEqual(80, @offsetOf(BinaryValue, "get_raw_data"));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Rect));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(WheelInputEvent));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(WheelInputEvent, "size"));

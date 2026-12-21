@@ -395,6 +395,8 @@ pub const State = struct {
     md_content_h: f32 = 0,
     md_content_w: f32 = 0,
     pending_open_path: ?[]u8 = null,
+    pending_first: usize = 0,
+    pending_last: usize = 0,
     tree_ctx_open: bool = false,
     tree_ctx_anchor: Rect = .{},
     tree_ctx_opened_serial: u64 = 0,
@@ -426,6 +428,8 @@ pub const State = struct {
     pub fn clearPendingOpen(self: *State) void {
         if (self.pending_open_path) |p| self.allocator.free(p);
         self.pending_open_path = null;
+        self.pending_first = 0;
+        self.pending_last = 0;
     }
     pub fn setPendingOpen(self: *State, path: []const u8) !void {
         const copy = try self.allocator.dupe(u8, path);
@@ -737,6 +741,7 @@ pub const State = struct {
     }
     pub fn revealLines(self: *State, first: usize, last: usize) void {
         if (first == 0 or self.binary) return;
+        self.markdown_preview = false;
         const limit = self.editor.lineCount() - 1;
         const start = @min(first - 1, limit);
         const end = @min(@max(first, last) - 1, limit);
@@ -1972,16 +1977,18 @@ fn paintUnsavedBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
     const discard_r = rect(cancel_r.x - discard_w - 4, bar.y + 5, discard_w, 28);
     const save_r = rect(discard_r.x - save_w - 4, bar.y + 5, save_w, 28);
     try c.label(rect(bar.x + 32, bar.y, @max(0, save_r.x - bar.x - 38), bar.h), msg, 12, p.text, false);
-    if ((try w.button(c, ids.unsaved_save, save_r, .{ .variant = .primary, .label = tr(s.ui_language, "Save & Switch", "保存并切换") })).clicked) {
-        requestSave(s, sink);
-        const path_copy = try c.temp().dupe(u8, target);
+    const save = (try w.button(c, ids.unsaved_save, save_r, .{ .variant = .primary, .label = tr(s.ui_language, "Save & Switch", "保存并切换") })).clicked;
+    const discard = (try w.button(c, ids.unsaved_discard, discard_r, .{ .variant = .danger, .label = tr(s.ui_language, "Discard", "放弃") })).clicked;
+    if (save or discard) {
+        if (save) requestSave(s, sink);
+        const path = try c.temp().dupe(u8, target);
+        const action: ws.WorkspaceAction = if (s.pending_first > 0) .{ .open_file_line = .{
+            .path = path,
+            .line = @intCast(s.pending_first),
+            .last = @intCast(s.pending_last),
+        } } else .{ .open_file = path };
         s.clearPendingOpen();
-        sink.emit(.{ .open_file = path_copy });
-        c.requestFrame();
-    } else if ((try w.button(c, ids.unsaved_discard, discard_r, .{ .variant = .danger, .label = tr(s.ui_language, "Discard", "放弃") })).clicked) {
-        const path_copy = try c.temp().dupe(u8, target);
-        s.clearPendingOpen();
-        sink.emit(.{ .open_file = path_copy });
+        sink.emit(action);
         c.requestFrame();
     } else if ((try w.button(c, ids.unsaved_cancel, cancel_r, .{ .variant = .ghost, .label = tr(s.ui_language, "Cancel", "取消") })).clicked) {
         s.clearPendingOpen();

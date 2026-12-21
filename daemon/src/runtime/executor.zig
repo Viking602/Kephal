@@ -11,6 +11,7 @@ const build_info = @import("../build_info.zig");
 const reg = @import("registry.zig");
 const discover = @import("discover.zig");
 const auth_probe = @import("auth.zig");
+const codex_profile = @import("codex_profile.zig");
 const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
 const turn_watchdog = @import("turn_watchdog.zig");
@@ -1758,8 +1759,8 @@ fn runCodexLive(
     const route_fp: u64 = if (route) |r| r.fingerprint else 0;
 
     const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
-    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}", .{
-        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp, @intFromBool(cua_enabled),
+    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}", .{
+        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp, @intFromBool(cua_enabled), daemon.data_dir,
     });
     defer a.free(pool_key);
 
@@ -1859,6 +1860,9 @@ fn runCodexLive(
             try argv.appendSlice(a, r.args);
             for (r.env_vars) |ev| try env.put(ev.key, ev.value);
         }
+        const sqlite_home = try codex_profile.configureServer(a, io, daemon.data_dir, .home, env);
+        defer a.free(sqlite_home);
+        try argv.appendSlice(a, &.{ "-c", sqlite_home });
         var child = try std.process.spawn(io, .{
             .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
@@ -6133,7 +6137,7 @@ test "runCodexLive evicts warm session and retries thread/resume, falling back t
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(cwd);
 
-    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", cwd);
+    const d = try Daemon.init(a, cwd, "0.2.0-zig", "release:1:1", cwd);
     defer d.deinit();
 
     const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/codex-resume-test\",\"Name\":\"CodexResume\"}", false);
@@ -6513,7 +6517,7 @@ test "codex turn with a custom chat provider reaches the upstream through the da
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(cwd);
 
-    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    const d = try Daemon.init(a, cwd, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
     defer d.deinit();
     defer providers.stopSharedProxy();
     const settings = try std.fmt.allocPrint(a, "{{\"settings\":{{\"model_providers\":[{{\"id\":\"fake\",\"api\":\"openai-completions\",\"base_url\":\"http://127.0.0.1:{d}/v1\",\"api_key\":\"sk-upstream\",\"enabled\":true,\"models\":[{{\"id\":\"fake-chat\",\"enabled\":true}}]}}]}}}}", .{up_srv.port});
@@ -6855,7 +6859,7 @@ test "runCodexLive enables ask flags, replies nested answers, handles non-blocki
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(cwd);
 
-    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", cwd);
+    const d = try Daemon.init(a, cwd, "0.2.0-zig", "release:1:1", cwd);
     defer d.deinit();
     const router = @import("../core/router.zig");
     const subs = try router.Subsystems.init(a, "0.2.0-zig", cwd, cwd, &d.store);
@@ -6882,6 +6886,8 @@ test "runCodexLive enables ask flags, replies nested answers, handles non-blocki
     const script = try std.fmt.allocPrint(
         a,
         \\#!/bin/sh
+        \\test "$CODEX_HOME" = "$PWD/runtime-profiles/codex/home" || exit 41
+        \\test "$CODEX_SQLITE_HOME" = "$CODEX_HOME" || exit 42
         \\printf '%s\n' "$@" > '{s}'
         \\while IFS= read -r line; do
         \\  case "$line" in

@@ -1588,7 +1588,7 @@ fn companionSection(f: *b.Frame, area: b.R, y: f32) !f32 {
     const hover = try c.tween(b.id("side.companions.hover"), if (hit.pressed) 1 else if (hit.hovered) 0.7 else 0, 0.15, .softEase);
     if (hover > 0) try c.box(head, 7, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, hover * c.palette.sidebar_row_hover[3]));
     if (hit.focused and c.focus_visible) try c.border(head, 7, @splat(0), c.palette.focus, 1.5);
-    const label = if (count == 0) f.s.tr("New bot", "新建 Bot") else f.s.tr("Companions", "伙伴");
+    const label = if (count == 0) f.s.tr("New bot", "新建 Bot") else f.s.tr("Assistants", "助手");
     const expansion = try c.tweenInteractive(b.id("side.companions.show"), if (s.companions_closed) 0 else 1, 0.20, .softEase);
     const mark = rect(head.x + 4, head.y + 6, 14, 14);
     if (count == 0) try c.icon(.bot, mark, b.ui.theme.mix(c.palette.icon_muted, c.palette.accent, hover)) else try b.live_shimmer.paintChevron(c, mark, expansion);

@@ -643,7 +643,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         .{
             .title = tr(lang, "Avg Turn Latency", "平均回合耗时"),
             .val = if (avg_turn_ms) |ms|
-                (if (ms >= 1000) try std.fmt.allocPrint(c.temp(), "{d:.1}s", .{@as(f64, @floatFromInt(ms)) / 1000.0}) else try std.fmt.allocPrint(c.temp(), "{d} ms", .{ms}))
+                (if (ms >= 1000) try std.fmt.allocPrint(c.temp(), "{d}s", .{@divTrunc(ms, 1000)}) else try std.fmt.allocPrint(c.temp(), "{d} ms", .{ms}))
             else
                 "—",
             .sub = tr(lang, "End-to-end turn time", "端到端响应延迟"),

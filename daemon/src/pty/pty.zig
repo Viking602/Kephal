@@ -85,6 +85,7 @@ const unix_pty = if (!is_windows) struct {
     pub extern "c" fn waitpid(pid: std.c.pid_t, status: ?*c_int, options: c_int) std.c.pid_t;
     pub extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
     pub extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    pub extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
     pub const TIOCSWINSZ: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
     pub const TIOCSCTTY: c_ulong = if (builtin.os.tag == .macos) 0x20007461 else 0x540E;
@@ -613,6 +614,9 @@ pub const PtySession = struct {
             for (opts.env_overrides) |pair| {
                 if (unix_pty.setenv(pair.key.ptr, pair.value.ptr, 1) != 0) std.c._exit(127);
             }
+            if (std.ascii.eqlIgnoreCase(opts.agent_kind, "codex")) {
+                if (unix_pty.unsetenv("CODEX_THREAD_ID") != 0 or unix_pty.unsetenv("CODEX_SESSION_ID") != 0) std.c._exit(127);
+            }
 
             if (agent_cmd_z) |cmd| {
                 if (agent_is_nu) {
@@ -834,6 +838,10 @@ pub const PtySession = struct {
             var env = try (std.process.Environ{ .block = .global }).createMap(a);
             defer env.deinit();
             for (opts.env_overrides) |pair| try env.put(pair.key, pair.value);
+            if (std.ascii.eqlIgnoreCase(opts.agent_kind, "codex")) {
+                _ = env.swapRemove("CODEX_THREAD_ID");
+                _ = env.swapRemove("CODEX_SESSION_ID");
+            }
             if (opts.pane_key.len > 0) {
                 const pane_value = try std.fmt.allocPrint(a, "{s}:{s}:{d}", .{ opts.pane_scope, opts.pane_key, opts.pane_id });
                 defer a.free(pane_value);
@@ -2686,6 +2694,25 @@ pub const PtyManager = struct {
         return self.spawnCliTabSized(project_id, cwd, agent_kind_in, initial_prompt, parent_id, 80, 24);
     }
 
+    // A reopen or an attach without a live session starts a new CLI process too.
+    fn spawnCliPtyLocked(self: *PtyManager, block_id: []const u8, options: SpawnOptions) !*PtySession {
+        const a = self.allocator;
+        var opts = options;
+        opts.data_dir = self.data_dir;
+        if (!std.ascii.eqlIgnoreCase(opts.agent_kind, "codex")) return PtySession.spawnEx(a, block_id, opts);
+
+        var host = try discover.Env.initProcess(a);
+        defer host.deinit();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const home = try @import("../runtime/codex_profile.zig").prepare(a, io, self.data_dir, .cli, &host.map);
+        defer a.free(home);
+        opts.env_overrides = &.{
+            .{ .key = "CODEX_HOME", .value = home },
+            .{ .key = "CODEX_SQLITE_HOME", .value = home },
+        };
+        return PtySession.spawnEx(a, block_id, opts);
+    }
+
     pub fn spawnCliTabSized(
         self: *PtyManager,
         project_id: []const u8,
@@ -2712,11 +2739,10 @@ pub const PtyManager = struct {
         const resolved_cwd = if (cwd.len > 0) cwd else homeDir();
         const ksock = try self.keeperSockAllocLocked(a, block_id);
         defer if (ksock) |k| a.free(k);
-        const sess = try PtySession.spawnEx(a, block_id, .{
+        const sess = try self.spawnCliPtyLocked(block_id, .{
             .shell_path = sh.path,
             .cwd = resolved_cwd,
             .agent_kind = agent_kind,
-            .data_dir = self.data_dir,
             .initial_prompt = initial_prompt,
             .custom_args = sh.custom_args,
             .title = title,
@@ -2843,7 +2869,7 @@ pub const PtyManager = struct {
             defer sh.deinit(self.allocator);
             const ksock = try self.keeperSockAllocLocked(self.allocator, tab.block_id);
             defer if (ksock) |k| self.allocator.free(k);
-            tab.session = try PtySession.spawnEx(self.allocator, tab.block_id, .{
+            tab.session = try self.spawnCliPtyLocked(tab.block_id, .{
                 .shell_path = sh.path,
                 .cwd = tab.cwd,
                 .agent_kind = tab.agent_kind,
@@ -2878,7 +2904,7 @@ pub const PtyManager = struct {
             }
             const sh = try self.resolvedShellLocked(self.allocator);
             defer sh.deinit(self.allocator);
-            tab.session = try PtySession.spawnEx(self.allocator, tab.block_id, .{
+            tab.session = try self.spawnCliPtyLocked(tab.block_id, .{
                 .shell_path = sh.path,
                 .cwd = tab.cwd,
                 .agent_kind = tab.agent_kind,
@@ -3670,6 +3696,59 @@ test "ConPtyOsc133AFilter strips OSC 133;A across split chunks while keeping oth
     var f3: PtySession.ConPtyOsc133AFilter = .{};
     const other = "\x1b]133;AB;x=1\x1b\\ok\x1b[32mhi";
     try t.expectEqualStrings(other, f3.filterBuf(other, &out));
+}
+
+test "Codex CLI uses its private profile on open, reopen and fresh attach" {
+    if (is_windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    // This shell checks the child environment without executing a real agent.
+    {
+        const file = try tmp.dir.createFile(t.io, "check-profile", .{});
+        defer file.close(t.io);
+        try file.writeStreamingAll(t.io,
+            \\#!/bin/sh
+            \\test "$CODEX_HOME" = "$PWD/runtime-profiles/codex/cli" &&
+            \\test "$CODEX_SQLITE_HOME" = "$CODEX_HOME" &&
+            \\test -z "$CODEX_THREAD_ID$CODEX_SESSION_ID" && echo PRIVATE_PROFILE
+            \\read -r done
+            \\
+        );
+        try file.setPermissions(t.io, .executable_file);
+    }
+    const shell = try tmp.dir.realPathFileAlloc(t.io, "check-profile", a);
+    defer a.free(shell);
+    var mgr: PtyManager = .{ .allocator = a, .data_dir = dir };
+    defer mgr.deinit();
+    const config = try std.json.Stringify.valueAlloc(a, .{ .shell = "custom", .custom_shell_path = shell }, .{});
+    defer a.free(config);
+    a.free(try mgr.saveConfigJsonAlloc(a, config));
+    const id = try mgr.spawnCliTab("", dir, "codex", "", "");
+    defer a.free(id);
+    for (0..3) |step| {
+        if (step == 1) try t.expect(try mgr.reopenCliTab(id, 80, 24));
+        if (step == 2) {
+            // Model a restored tab whose original PTY is gone.
+            mgr.mu.lockUncancelable(t.io);
+            const old = mgr.cli_tabs.items[0].session.?;
+            mgr.cli_tabs.items[0].session = null;
+            mgr.mu.unlock(t.io);
+            old.stop(true);
+            old.release();
+            try t.expect(try mgr.attachCliPty(id, 80, 24));
+        }
+        const sess = mgr.retainCliSession(id) orelse return error.MissingCliSession;
+        defer sess.release();
+        for (0..80) |_| {
+            const delta = try sess.readDeltaAlloc(a, 0, 50);
+            defer a.free(delta.bytes);
+            if (std.mem.indexOf(u8, delta.bytes, "PRIVATE_PROFILE") != null) break;
+        } else return error.MissingCodexProfile;
+    }
 }
 
 test "PtyManager.deinit waits for recently closed CLI tabs before returning" {

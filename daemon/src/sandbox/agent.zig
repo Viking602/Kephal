@@ -12,10 +12,8 @@
 //! - Title turns stay on the host (no tools, no project access).
 //! - A DAG agent node uses the sandbox_cfg of its node, like a DAG shell node.
 //!
-//! The Zig runtimes keep their configuration in the default host locations
-//! (~/.claude, ~/.codex, ~/.pi/agent) instead of the profiles that Go stages in
-//! the data dir. Those locations are exposed writable as runtime profiles, like
-//! the Go profile dirs.
+//! Codex uses a private runtime profile. The sandbox resolves its login
+//! link at launch without mounting the native Codex history as writable.
 const std = @import("std");
 const builtin = @import("builtin");
 const launch = @import("launch.zig");
@@ -186,7 +184,7 @@ fn profileDirs(a: Allocator, runtime: []const u8, env: *const discover.Env, data
             try out.append(a, try std.fs.path.join(a, &.{ home, ".claude.json" }));
         }
     } else if (std.mem.eql(u8, runtime, "codex")) {
-        if (H.envOr(env, "CODEX_HOME")) |v| try out.append(a, v) else if (home.len > 0) try out.append(a, try std.fs.path.join(a, &.{ home, ".codex" }));
+        if (data_dir.len > 0) try out.append(a, try @import("../runtime/codex_profile.zig").pathAlloc(a, data_dir, .home));
     } else if (std.mem.eql(u8, runtime, "pi")) {
         if (H.envOr(env, "PI_CODING_AGENT_DIR")) |v| try out.append(a, v) else if (home.len > 0) try out.append(a, try std.fs.path.join(a, &.{ home, ".pi", "agent" }));
     } else if (std.mem.eql(u8, runtime, "agy")) {
@@ -221,7 +219,6 @@ fn dagNode(a: Allocator, daemon: *Daemon, thread_id: []const u8, req: *Request) 
     req.node = ns.node;
     req.run_dir = ns.run_dir;
 }
-
 
 // -- tests ------------------------------------------------------------------
 

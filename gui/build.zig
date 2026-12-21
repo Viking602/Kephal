@@ -278,8 +278,7 @@ pub fn build(b: *std.Build) void {
             .flags = &.{"-fobjc-arc"},
         });
         for ([_][]const u8{
-            "Cocoa",            "QuartzCore", "Metal",     "Foundation", "CoreGraphics", "CoreText", "CoreFoundation", "UserNotifications", "IOKit",
-            "ScreenCaptureKit", "CoreMedia",  "CoreVideo",
+            "Cocoa", "QuartzCore", "Metal", "Foundation", "CoreGraphics", "CoreText", "CoreFoundation", "UserNotifications", "IOKit",
         }) |fw| {
             platform.linkFramework(fw, .{});
             window_test.linkFramework(fw, .{});

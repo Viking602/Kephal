@@ -521,8 +521,7 @@ pub const EphemeralOpts = struct {
     timeout_ms: i64 = title_gen_timeout_ms,
     /// Codex only: developer instructions of the ephemeral thread.
     instructions: []const u8 = title_gen_developer_instructions,
-    /// Daemon data dir. OpenCode reads its runtime profile (OAuth, config) from
-    /// `<data_dir>/runtime-profiles/opencode`.
+    /// Daemon data dir for the Codex and OpenCode runtime profiles.
     data_dir: []const u8 = "",
 };
 
@@ -544,7 +543,7 @@ pub fn runEphemeralTurnAlloc(
     defer collector.deinit();
 
     if (std.mem.eql(u8, runtime_id, "codex")) {
-        try runCodexTitle(a, exe, model, cwd, prompt, &collector);
+        try runCodexTitle(a, exe, opts.data_dir, model, cwd, prompt, &collector);
     } else if (std.mem.eql(u8, runtime_id, "claude")) {
         try runClaudeTitle(a, exe, model, cwd, prompt, &collector);
     } else if (std.mem.eql(u8, runtime_id, "pi")) {
@@ -560,13 +559,14 @@ pub fn runEphemeralTurnAlloc(
     return a.dupe(u8, collector.buf.items);
 }
 
-fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8, prompt: []const u8, collector: *TitleCollector) !void {
+fn runCodexTitle(a: Allocator, exe: []const u8, data_dir: []const u8, model: []const u8, cwd: []const u8, prompt: []const u8, collector: *TitleCollector) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
 
     var env = try executor.buildChildEnv(a);
     defer env.deinit();
+    const sqlite_home = try @import("codex_profile.zig").configureServer(a, io, data_dir, .ephemeral, &env);
+    defer a.free(sqlite_home);
 
-    // Matches Go `backend/internal/runtime/codex/codex.go:97-124` 1:1
     const argv = [_][]const u8{
         exe,
         "app-server",
@@ -586,6 +586,8 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
         "features.plugins=false",
         "-c",
         "features.hooks=false",
+        "-c",
+        sqlite_home,
     };
 
     var child = try std.process.spawn(io, .{
@@ -695,6 +697,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
                 rb.beginObject(st.a) catch return;
                 rb.fieldString(st.a, &pf, "approvalPolicy", "never") catch return;
                 rb.fieldString(st.a, &pf, "sandbox", "read-only") catch return;
+                rb.fieldBool(st.a, &pf, "ephemeral", true) catch return;
                 rb.fieldString(st.a, &pf, "developerInstructions", st.collector.instructions) catch return;
                 if (st.cwd.len > 0) rb.fieldString(st.a, &pf, "cwd", st.cwd) catch return;
                 if (st.model.len > 0) rb.fieldString(st.a, &pf, "model", st.model) catch return;

@@ -2062,7 +2062,6 @@ fn segments(f: *b.Frame) !usize {
             const tm = tool_meta.?;
             g.calls += 1;
             if (tm.category == .edit) g.edits += 1;
-            const status = Status.from(e, active);
             if (tm.is_subagent) {
                 g.subagents.add(tm.agent_runtime, tm.agent_status);
                 if (active) {
@@ -2070,7 +2069,8 @@ fn segments(f: *b.Frame) !usize {
                     if (tm.agent_status == .running) s.latest_subagent = i;
                 }
             }
-            if (active and !tm.is_subagent and e.EndedAt.len == 0 and (status == .running or status == .waiting)) s.latest_tool = i;
+            // A completed call still belongs to the execution phase until reasoning or a reply arrives.
+            if (active) s.latest_tool = i;
         } else if (kind == .reasoning) {
             g.notes += 1;
             g.duration_us += elapsed(e.StartedAt, e.EndedAt);
@@ -2314,22 +2314,6 @@ fn replying(f: *b.Frame) Activity {
     return .{ .phase = .streaming, .verb = f.s.tr("Replying", "正在回复") };
 }
 
-fn toolActivity(f: *b.Frame, index: usize) !Activity {
-    const e = f.store.timeline[index];
-    const tm = try cachedToolMeta(f, f.c.temp(), e, true);
-    const info = tm.asToolInfo();
-    const phase = info.livePhase(e.Title);
-    const verb = switch (phase) {
-        .tool_search => if (info.category == .read) f.s.tr("Reading", "正在读取") else f.s.tr("Searching", "正在搜索"),
-        .tool_edit => f.s.tr("Editing", "正在编辑"),
-        .tool_web => f.s.tr("Fetching", "正在检索"),
-        .tool_test => f.s.tr("Testing", "正在测试"),
-        .tool_wait => f.s.tr("Waiting for subagent", "等待子智能体"),
-        else => f.s.tr("Running", "正在运行"),
-    };
-    return .{ .phase = phase, .verb = verb, .detail = info.target };
-}
-
 fn tailActivity(f: *b.Frame) !Activity {
     if (f.s.needs_reconcile or (f.run != null and b.same(f.run.?.State, "needs_reconcile"))) return .{ .phase = .confirm, .verb = f.s.tr("Needs confirmation", "需要确认") };
     const s = &f.s.timeline;
@@ -2358,7 +2342,7 @@ fn tailActivity(f: *b.Frame) !Activity {
             try std.fmt.allocPrint(f.c.temp(), "等待 {d} 个子智能体", .{s.live_agents.running});
         return .{ .phase = .tool_wait, .verb = verb, .detail = detail };
     }
-    if (s.latest_tool) |i| return toolActivity(f, i);
+    if (s.latest_tool != null) return .{ .phase = .tool_shell, .verb = f.s.tr("Executing", "执行中") };
     if (s.latest) |i| {
         const e = f.store.timeline[i];
         if (b.same(e.Kind, "assistant")) return replying(f);
@@ -2611,13 +2595,25 @@ const ToolArrival = struct {
     group: u64,
     at: f64,
     const duration = 0.24;
+    const pulse_duration = 0.60;
 
     fn finished(self: ToolArrival, now: f64) bool {
-        return now - self.at >= duration;
+        return now - self.at >= pulse_duration;
     }
 
     fn progress(self: ToolArrival, now: f64) f32 {
         return @floatCast(b.core.motion.Easing.sample(.softEase, std.math.clamp((now - self.at) / duration, 0, 1)));
+    }
+
+    // Keep a brief pulse even when start and completion arrive in one snapshot.
+    fn paintPulse(self: ToolArrival, c: *b.C, tile: b.R, failed: bool) !void {
+        const t: f32 = @floatCast(std.math.clamp((c.now - self.at) / pulse_duration, 0, 1));
+        if (t >= 1) return;
+        c.animateSubtle();
+        const ink = if (failed) c.palette.fail_accent else c.palette.run_accent;
+        const radius = 7 + 6 * t;
+        const ring = rect(tile.x + 12 - radius, tile.y + 14 - radius, radius * 2, radius * 2);
+        try c.border(ring, radius, b.ui.theme.withAlpha(ink, 0.16 * (1 - t)), b.ui.theme.withAlpha(ink, 0.50 * (1 - t)), 1);
     }
 };
 
@@ -2935,10 +2931,7 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const label = item.verb;
     const moving = b.isAnimatingRun(f, f.run) and item.phase != .approval and item.phase != .confirm;
     if (active) {
-        const post_thinking = item.phase == .thinking and g.calls > 0;
-        const glyph: w.IconId = if (!moving) .clock else if (item.phase == .thinking and !post_thinking) .brain else .loader;
-        const size: f32 = if (glyph != .loader) 13.5 else if (post_thinking) 12.5 else 13;
-        try b.live_shimmer.paintActivity(f, icon, size, glyph, moving);
+        try b.live_shimmer.paintActivity(f, icon, 13.5, if (moving) .loader else .clock, moving);
     } else try b.live_shimmer.paintGlyph(c, .wrench, icon.inset(.all(3.25)), c.palette.icon_muted);
     const bar = rect(head.x, head.y, head.w - 18, head.h);
     const weight: w.FontWeight = if (active) .medium else b.weight(450);
@@ -3055,7 +3048,7 @@ fn overlaps(a: b.p.Entry, other: b.p.Entry, live: bool) bool {
 // folded groups and off-screen tools start directly at their current state.
 const ToolMotion = struct {
     seen: u64 = 0,
-    arrival: ?f64 = null,
+    arrival: ?ToolArrival = null,
     from: Phase = .{},
     to: Phase = .{},
     start: f64 = 0,
@@ -3209,10 +3202,10 @@ const ToolLabel = struct {
     }
 };
 
-fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: tools.ToolInfo, status: Status, raw: []const u8, live: bool) !void {
+fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: tools.ToolInfo, status: Status, e: b.p.Entry, live: bool) !void {
     const c = f.c;
-    const p = try motion.update(f, status, raw);
-    const current = try ToolLabel.init(f, info, status, raw, live);
+    const p = try motion.update(f, status, e.Status);
+    const current = try ToolLabel.init(f, info, status, e.Status, live);
     const old = if (p < 1) try ToolLabel.init(f, info, motion.from.status, motion.from.custom, true) else current;
     const strength = if (current.running) p else if (old.running) 1 - p else 0;
     const failed_strength = if (current.failed) p else if (old.failed) 1 - p else 0;
@@ -3221,7 +3214,15 @@ fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: 
     const ink = b.ui.theme.mix(base_ink, c.palette.fail_accent, failed_strength);
     const size = 13.5 - 4 * p * (1 - p);
     const icon_slot = rect(tile.x + 2, tile.y + 4, 20, 20);
-    if (current.failed) {
+    if (current.running and !c.scheduler.reduce_motion and motionAllowed(f)) {
+        const phase = info.livePhase(e.Title);
+        const kind = switch (info.category) {
+            .mcp, .computer, .other, .plan => .loader,
+            else => b.ui.kubai_motion.kindForPhase(phase),
+        };
+        const time = b.live_shimmer.indicatorTime(f, c.workbench_time);
+        try b.live_shimmer.paintTimedIcon(c, kind, b.live_shimmer.centered(icon_slot, 17), time, b.ui.kubai_motion.resolveThemeColors(c.palette, phase), 1, true);
+    } else if (current.failed) {
         try b.live_shimmer.paintGlyph(c, .x, b.live_shimmer.centered(icon_slot, size), ink);
     } else {
         var painted_favicon = false;
@@ -3301,7 +3302,8 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         next += 1;
         while (next < g.end and hiddenEntry(f.store.timeline[next])) next += 1;
         const key = toolStepKey(f, e);
-        const progress = if (s.tool_arrivals.get(key)) |a| a.progress(c.now) else 1;
+        const arrival = s.tool_arrivals.get(key);
+        const progress = if (arrival) |a| a.progress(c.now) else 1;
         const tile = rect(r.x + 18, y, r.w - 20, 28);
         const inspected = s.inspected.contains(key);
         const visible = !tile.intersect(c.layer.clip).isEmpty();
@@ -3322,8 +3324,8 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         const tm = try cachedToolMeta(f, c.temp(), e, active);
         const info = tm.asToolInfo();
         const delegation = tm.is_subagent;
-        const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
-        const status = Status.from(e, step_active);
+        var status = Status.from(e, g.live and s.latest == index);
+        if (status == .running and e.EndedAt.len > 0) status = .complete;
         const side_key = if (delegation) b.w.childId(b.id("subagent.drawer.item"), entryKey(f.store.active_thread, e)) else 0;
         const side_active = delegation and f.s.subagent_drawer.open and f.s.subagent_drawer.selected_key == side_key;
         const v: w.Interaction = if (visible and interactive and progress >= 1) try c.control(key, tile, true) else .{};
@@ -3335,9 +3337,10 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             } else if (inspected) {
                 try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
             }
+            if (arrival) |a| try a.paintPulse(c, tile, status == .failed);
             if (delegation) {
                 try agentHeading(f, key, tile, agentIdentity(tm), side_active);
-            } else try paintToolStatus(f, key, tile, &tm.motion, info, status, e.Status, g.live);
+            } else try paintToolStatus(f, key, tile, &tm.motion, info, status, e, g.live);
         }
         y += reveal.heightWithSlide(c, tile.h, 6);
         if (delegation) {
@@ -3647,9 +3650,12 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
                     }
                     const motion = (try s.child_tools.getOrPutValue(f.s.allocator, step_id, .{})).value_ptr;
                     if (continuing and conv.running and abs_idx >= previous_len and motion.seen == 0 and motionAllowed(f) and !c.scheduler.reduce_motion)
-                        motion.arrival = c.now;
-                    const progress = if (motion.arrival) |at| (ToolArrival{ .group = work_key, .at = at }).progress(c.now) else 1;
-                    if (progress < 1) c.animateAmbient() else motion.arrival = null;
+                        motion.arrival = .{ .group = work_key, .at = c.now };
+                    if (motion.arrival) |a| {
+                        if (a.finished(c.now) or c.scheduler.reduce_motion or !motionAllowed(f)) motion.arrival = null;
+                    }
+                    const progress = if (motion.arrival) |a| a.progress(c.now) else 1;
+                    if (progress < 1) c.animateAmbient();
                     const hit: w.Interaction = if (visible and progress >= 1) try c.control(step_id, row_r, true) else .{};
                     const row_start_y = inner_h;
                     {
@@ -3663,7 +3669,8 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
                             }
                             var status = Status.from(se, step_live);
                             if (status == .running and !step_live) status = if (!conv.running or se.EndedAt.len > 0) .complete else .stopped;
-                            try paintToolStatus(f, step_id, row_r, motion, infos[si], status, se.Status, step_live);
+                            if (motion.arrival) |a| try a.paintPulse(c, row_r, status == .failed);
+                            try paintToolStatus(f, step_id, row_r, motion, infos[si], status, se, step_live);
                         }
                         inner_h += srev.heightWithSlide(c, row_r.h, 6);
                     }
@@ -3694,7 +3701,7 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
                 const icon_r = rect(act_r.x + 2, act_r.y + 3, 20, 20);
                 const moving = motionAllowed(f);
                 try b.live_shimmer.paintActivity(f, icon_r, 13, .brain, moving);
-                const verb = f.s.tr("Thinking…", "正在思考…");
+                const verb = if (isFoldableWorkRow(last)) f.s.tr("Executing", "执行中") else f.s.tr("Thinking", "思考中");
                 const vw = @min(@max(0, act_r.w - 32), 2 + try b.tnumWidth(c, verb, 12.5, .medium));
                 try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "side.live"), rect(act_r.x + 28, act_r.y, vw, act_r.h), verb, 12.5, .medium, c.palette.text_muted, c.palette.run_accent, moving);
             }
@@ -3872,6 +3879,68 @@ const ChatTestView = struct {
         return false;
     }
 };
+
+test "tool bursts keep one execution label and animate each new call once" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    const t = try b.ui.tester.Tester.init(a, 860, 480, true);
+    defer t.deinit();
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const start =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","State":"running"}],
+        \\"Timeline":[{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Question"}
+    ;
+    const first = start ++
+        \\,{"Seq":2,"ID":"cmd","Kind":"tool","RunID":"r","Title":"shell","Text":"pwd","Status":"completed"}
+    ;
+    const batch = first ++
+        \\,{"Seq":3,"ID":"read","Kind":"tool","RunID":"r","Title":"read","Text":"{}","Status":"completed"}
+        \\,{"Seq":4,"ID":"mcp","Kind":"tool","RunID":"r","Title":"MCP","Text":"{}","Status":"running"}
+    ;
+    const arrivals = &work.timeline.tool_arrivals;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, first ++ "]}"), "a");
+    try t.frame();
+    try std.testing.expectEqual(0, arrivals.count());
+    try std.testing.expectEqualStrings("执行中", (try tailActivity(&f)).verb);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, batch ++ "]}"), "a");
+    try t.advance(16);
+    const activity = try tailActivity(&f);
+    try std.testing.expectEqualStrings("执行中", activity.verb);
+    try std.testing.expectEqualStrings("", activity.detail);
+    try std.testing.expectEqual(2, arrivals.count());
+    const quick = arrivals.get(toolStepKey(&f, store.timeline[2])).?;
+    const live = arrivals.get(toolStepKey(&f, store.timeline[3])).?;
+    try std.testing.expect(quick.at < live.at);
+    try t.advance(300);
+    try std.testing.expect(quick.progress(t.ctx.now) == 1 and !quick.finished(t.ctx.now));
+    try std.testing.expect(ChatTestView.visible(t, toolStepKey(&f, store.timeline[3])));
+    try t.advance(400);
+    try std.testing.expectEqual(0, arrivals.count());
+    const thinking = first ++
+        \\,{"Seq":3,"ID":"read","Kind":"tool","RunID":"r","Title":"read","Status":"completed"}
+        \\,{"Seq":4,"ID":"mcp","Kind":"tool","RunID":"r","Title":"MCP","Status":"completed"}
+        \\,{"Seq":5,"ID":"note","Kind":"reasoning","RunID":"r","Text":"Checking."}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, thinking ++ "]}"), "a");
+    try t.advance(16);
+    try std.testing.expectEqualStrings("思考中", (try tailActivity(&f)).verb);
+    try std.testing.expectEqual(0, arrivals.count());
+    t.ctx.scheduler.reduce_motion = true;
+    const next = thinking ++
+        \\,{"Seq":6,"ID":"search","Kind":"tool","RunID":"r","Title":"search","Status":"running"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, next), "a");
+    try t.advance(16);
+    try std.testing.expectEqualStrings("执行中", (try tailActivity(&f)).verb);
+    try std.testing.expectEqual(0, arrivals.count());
+}
 
 test "reply completion keeps the footer until the last glyph and eases the list to its final height" {
     const a = std.testing.allocator;
@@ -4452,31 +4521,45 @@ const UsageLine = struct {
     y: f32,
     draw: bool,
 
-    fn part(line: *UsageLine, c: *b.C, label: []const u8, px: f32, weight: w.FontWeight, ink: w.Color, background: ?w.Color, activity: bool) !void {
-        var shaped = try c.text.shapeSingleLine(label, .{ .px = px * c.scale, .weight = weight, .tnum = true });
+    fn part(line: *UsageLine, c: *b.C, label: []const u8, kind: enum { speed, metric, badge }) !void {
+        const p = c.palette;
+        const px: f32 = if (kind == .badge) 11.5 else 12;
+        var shaped = try c.text.shapeSingleLine(label, .{ .px = px * c.scale, .weight = .medium, .tnum = true });
         defer shaped.deinit();
-        const padding: f32 = if (background != null) 6 else 0;
-        const icon_space: f32 = if (activity) 15.5 else 0;
+        const padding: f32 = if (kind == .badge) 8 else 0;
+        const icon_space: f32 = if (kind == .speed) 19 else 0;
         const width = shaped.width / c.scale + padding * 2 + icon_space;
-        if (line.x > line.area.x and line.x + width > line.area.right()) {
-            line.x = line.area.x;
-            line.y += 22;
+        if (line.x > line.area.x) {
+            const gap: f32 = if (kind == .badge) 16 else 22;
+            if (line.x + gap + width > line.area.right()) {
+                line.x = line.area.x;
+                line.y += line.area.h + 6;
+            } else {
+                if (line.draw and kind != .badge)
+                    try c.box(rect(line.x + gap / 2 - 1.5, line.y + 9.5, 3, 3), 1.5, p.icon_muted);
+                line.x += gap;
+            }
         }
-        if (!line.draw) {
-            line.x += width + 5;
-            return;
+        const x = line.x;
+        line.x += width;
+        if (!line.draw) return;
+        const ink = switch (kind) {
+            .speed => p.text_muted,
+            .metric => p.text_subtle,
+            .badge => if (p.dark) b.ui.theme.withAlpha(p.success, 0.86) else p.success,
+        };
+        if (kind == .badge) {
+            const bg = if (p.dark) b.ui.theme.withAlpha(p.success, 0.10) else b.ui.theme.withAlpha(p.success_surface, 0.78);
+            try c.box(rect(x, line.y + 1, width, 20), 6, bg);
         }
-        if (background) |bg| try c.box(rect(line.x, line.y + 2, width, 18), 5, bg);
-        if (activity) try b.live_shimmer.paintGlyph(c, .activity, rect(line.x, line.y + 5.25, 11.5, 11.5), c.palette.icon_muted);
-        try shaped.emit(c.scene, (line.x + padding + icon_space) * c.scale, (line.y + 11) * c.scale + (shaped.ascent - shaped.descent) / 2, ink);
-        line.x += width + 5;
+        if (kind == .speed) try b.live_shimmer.paintGlyph(c, .activity, rect(x, line.y + 4.5, 13, 13), p.icon_muted);
+        try shaped.emit(c.scene, (x + padding + icon_space) * c.scale, (line.y + 11) * c.scale + (shaped.ascent - shaped.descent) / 2, ink);
     }
 };
 
 fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry, draw: bool) !f32 {
     const c = f.c;
     const a = c.temp();
-    const p = c.palette;
     const doc = try tools.payload(a, e.Text);
     const nested = tools.field(doc.args, &.{"usage"});
     const usage = if (nested == .object) nested else doc.args;
@@ -4496,40 +4579,56 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry, draw: bool) !f32 {
     const total = if (reported_total > 0) reported_total else if (usage == .null) std.fmt.parseInt(usize, tools.trim(e.Text), 10) catch 0 else prompt +| out_tok;
     const known = tools.field(usage, &.{"cache_known"});
     const cache_known = (known == .bool and known.bool) or inclusive_cache or cached_tok > 0 or write_tok > 0;
-    const dur_ms = @max(tools.number(doc.args, &.{"duration_ms"}), tools.number(usage, &.{"duration_ms"}));
-    const seconds = @as(f64, @floatFromInt(dur_ms)) / 1000;
+    const duration_keys = &.{ "duration_ms", "durationMs" };
+    const dur_ms = @max(tools.number(doc.args, duration_keys), tools.number(usage, duration_keys));
     const rate = b.telemetry.captionRate(doc.args, entryRuntime(f, e));
     var line = UsageLine{ .area = r, .x = r.x, .y = r.y, .draw = draw };
     if (rate > 0) {
         const tps = if (rate >= 100) try std.fmt.allocPrint(a, "{d:.0} tok/s", .{rate}) else try std.fmt.allocPrint(a, "{d:.1} tok/s", .{rate});
-        try line.part(c, tps, 11, .medium, p.text_muted, null, true);
+        try line.part(c, tps, .speed);
     }
-    var parts: std.ArrayList([]const u8) = .empty;
-    if (out_tok > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ f.s.tr("Output", "输出"), try b.app.i18n.compactTokens(a, out_tok, f.s.language, "k") }));
-    if (total > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s} tok", .{ f.s.tr("Total", "总计"), try b.app.i18n.compactTokens(a, total, f.s.language, "k") }));
-    if (seconds > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d:.1}s", .{seconds}));
-    for (parts.items) |part| {
-        const txt = if (line.x > r.x) try std.mem.concat(a, u8, &.{ "· ", part }) else part;
-        try line.part(c, txt, 11, .medium, p.text_subtle, null, false);
-    }
+    if (out_tok > 0) try line.part(c, try std.fmt.allocPrint(a, "{s} {s}", .{ f.s.tr("Output", "输出"), try b.app.i18n.compactTokens(a, out_tok, f.s.language, "k") }), .metric);
+    if (total > 0) try line.part(c, try std.fmt.allocPrint(a, "{s} {s} tok", .{ f.s.tr("Total", "总计"), try b.app.i18n.compactTokens(a, total, f.s.language, "k") }), .metric);
+    if (dur_ms > 0) try line.part(c, try b.telemetry.captionDuration(f, dur_ms), .metric);
     if (prompt > 0 and cache_known) {
         const pct = 100 * @as(f64, @floatFromInt(cached_tok)) / @as(f64, @floatFromInt(prompt));
         const lbl = if (f.s.language == .en) try std.fmt.allocPrint(a, "{d:.1}% cache", .{pct}) else try std.fmt.allocPrint(a, "命中 {d:.1}%", .{pct});
-        if (pct >= 50) {
-            const bg = if (p.dark) b.ui.theme.withAlpha(p.success, 0.10) else b.ui.theme.withAlpha(p.success_surface, 0.78);
-            try line.part(c, lbl, 10.5, .medium, if (p.dark) b.ui.theme.withAlpha(p.success, 0.86) else p.success, bg, false);
-        } else {
-            try line.part(c, if (line.x > r.x) try std.mem.concat(a, u8, &.{ "· ", lbl }) else lbl, 11, .medium, p.text_subtle, null, false);
-        }
+        try line.part(c, lbl, if (pct >= 50) .badge else .metric);
     }
-    return if (line.x == r.x) 0 else line.y - r.y + 22;
+    return if (line.x == r.x) 0 else line.y - r.y + r.h;
+}
+
+test "usage caption fits the minimum conversation column and wraps whole metrics consistently" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "usage-caption");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    const entry = b.p.Entry{ .Runtime = "codex", .Text =
+        \\{"duration_ms":552600,"usage":{"input_tokens":3488400,"output_tokens":10700,"total_tokens":3499100,"cached_input_tokens":3394200}}
+    };
+    try c.beginFrame(800, 600, 1, 1);
+    const width = b.columnWidth(rect(0, 0, b.min_conversation_width, 0)) - 56;
+    for ([_]b.app.i18n.Language{ .zh_CN, .en }, 0..) |lang, i| {
+        state.language = lang;
+        const wide = rect(20, 10 + 150 * b.num(i), width, 22);
+        const narrow = rect(wide.x, wide.y + 30, 280, 22);
+        try t.expectEqual(wide.h, try usageCaption(&f, wide, entry, true));
+        const measured = try usageCaption(&f, narrow, entry, false);
+        try t.expect(measured > narrow.h);
+        try t.expectEqual(measured, try usageCaption(&f, narrow, entry, true));
+    }
+    _ = try c.finishFrame(false);
 }
 
 fn receiptHeight(f: *b.Frame, g: Segment, area: b.R, draw: bool) !f32 {
     const s = &f.s.timeline;
     if (s.markdown.streaming_key != g.key) if (s.usage.get(g.start)) |i| {
         const caption = try usageCaption(f, rect(area.x, area.y + 2, @max(0, area.w - 56), 22), f.store.timeline[i], draw);
-        if (caption > 0) return @max(caption, 24);
+        if (caption > 0) return 2 + caption;
     };
     return if (betweenSteps(s, g) and b.same(f.store.timeline[g.start].Kind, "assistant")) 0 else 6;
 }

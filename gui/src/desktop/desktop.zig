@@ -116,6 +116,7 @@ pub const Desktop = struct {
     /// A `cli.spawn` has no reply yet. While true, a `cli.status` reply with 0 tabs keeps `work.cli_starting`.
     cli_spawn_in_flight: bool = false,
     subagent_pane_jobs: []const wb.WorkbenchAction = &.{},
+    workspace_link: ?Str = null,
     disconnect_retry_clicked: bool = false,
     toast: [384]u8 = undefined,
     toast_len: usize = 0,
@@ -145,8 +146,6 @@ pub const Desktop = struct {
     /// Highest `layout_rev` that a layout request was sent for.
     terminal_layout_asked: i64 = -1,
     request_id: u64 = 0,
-    preview_epoch: u64 = 0,
-    preview_ticket: u64 = 0,
     // Incremented when changing workspace context, used to reject old replies.
     scope_start: u64 = 0,
     files_refresh_ticket: u64 = 0,
@@ -548,11 +547,9 @@ pub const Desktop = struct {
         const d: *Desktop = @ptrCast(@alignCast(ctx orelse return));
         const trimmed = std.mem.trim(u8, raw_url, " \t\r\n");
         if (trimmed.len == 0) return;
-        if (std.ascii.startsWithIgnoreCase(trimmed, "https://") or std.ascii.startsWithIgnoreCase(trimmed, "http://")) {
-            platform.openUrl(d.a, trimmed) catch {};
-            return;
-        }
-        workspaceSink(d, .{ .open_file = trimmed });
+        // Switching the panel can destroy the Markdown snippet being painted.
+        // Dispatch after finishFrame, alongside links from the chat timeline.
+        d.workspace_link = d.c.temp().dupe(u8, trimmed) catch |err| return d.noticeError(err);
     }
     fn workspaceSink(ptr: ?*anyopaque, action: workspace.WorkspaceAction) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
@@ -1964,6 +1961,7 @@ pub const Desktop = struct {
         d.pane.subagent_running = sa_stats.running;
         d.pane.paint_subagents = paintSubagentsInWorkspace;
         d.subagent_pane_jobs = &.{};
+        d.workspace_link = null;
         c.wallpaper_visible = d.work.wallpaper_visible;
         d.work.bots = d.bots.chatView();
         d.work.bots.data_dir = d.config.dir;
@@ -2087,13 +2085,6 @@ pub const Desktop = struct {
             wnd.title_height = 10 + wb.titlebar.height;
             wnd.caption_buttons_width = 0;
             wnd.modal = d.overlay();
-            const hide_preview = wnd.modal or c.layout.focus_trap != null or d.work.workspace_overlay or d.modal.menu != null or
-                d.work.mode != .chat or d.stageTerminal() or d.work.bot_active;
-            const dock: w.Rect = if (d.work.compose.prev_new_session != null)
-                d.work.compose.dock_rect.united(d.work.timeline.ask_dock_rect)
-            else
-                .{};
-            platform.layoutAgentPreviews(wnd, if (hide_preview) .{} else d.work.content_rect, dock);
             if (c.layout.hitTest(c.pointer.x, c.pointer.y)) |hit| wnd.setCursor(switch (hit.cursor) {
                 .pointer => .hand,
                 .text => .ibeam,
@@ -2103,6 +2094,10 @@ pub const Desktop = struct {
             }) else wnd.setCursor(.arrow);
         }
         for (work_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);
+        if (d.workspace_link) |url| {
+            d.workspace_link = null;
+            actions.workAction(d, .{ .open_link = url }) catch |err| d.noticeError(err);
+        }
         const subagent_jobs = d.subagent_pane_jobs;
         d.subagent_pane_jobs = &.{};
         for (subagent_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);

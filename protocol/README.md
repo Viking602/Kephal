@@ -17,10 +17,6 @@
 
 Golden JSON payloads in `protocol/rpc-fixtures/` serve as contract tests verified by `shared`, `daemon`, and `gui` unit suites so daemon serialization and GUI deserialization structs never drift out of sync.
 
-## Agent display previews
-
-The macOS GUI calls `computer.displays` with `{"ThreadID":"…"}` when selecting a running thread or receiving its `ComputerDisplaysChanged` event. A response such as `{"epoch":7,"display_ids":[42,57],"window_ids":[315]}` lists displays created by the current run and windows it successfully targeted through Computer Use after creating a display. An empty thread ID or an inactive or cancelling run yields `{"epoch":0,"display_ids":[],"window_ids":[]}`. The GUI discards stale replies, checks locally which displays contain a visible target window, and removes previews when the run or selection changes. No frames cross IPC. The agent-facing `agent_display` list and remove operations retain driver-session ownership across runs.
-
 ## Bots
 
 All Bot methods take [`BotRequest` parameters](rpc-fixtures/bot_requests.json) and return a [`BotState` result](rpc-fixtures/bot_state.json). The request fixture contains independent examples. Send one method and its parameters per RPC. The shared field definitions live in [protocol.zig](../shared/src/protocol.zig).

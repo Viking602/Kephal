@@ -861,6 +861,8 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     d.pane.git.pull_requests = &.{};
     d.pane.git.issues = &.{};
     d.pane.git.checks = &.{};
+    d.pane.git.clearPRLink();
+    d.pane.git.pr_detail = null;
     d.pane.git.selected_item = null;
     d.pane.git.parent_issue = null;
     d.pane.git.clearSnippets();
@@ -1144,6 +1146,57 @@ pub fn gitHubList(d: *D, kind: hub.HubTab) !void {
 pub fn gitHubDetail(d: *D, item: hub.ItemKey) !void {
     if (item.kind == .checks or d.pane.git.detail_load.status == .loading) return;
     try d.rpc(if (item.kind == .issues) "github.issue.detail" else "github.pr.detail", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Number = item.number });
+}
+
+pub fn openWebLink(d: *D, url: Str) !void {
+    const link = hub.PRLink.parse(url) orelse return root.ui.platform.openUrl(d.a, url);
+    if (d.worker == null or d.work.bot_active or !d.work.surface.chrome().workspace_pane or
+        (d.store.active_project.len == 0 and d.store.active_thread.len == 0))
+        return root.ui.platform.openUrl(d.a, url);
+    const git = &d.pane.git;
+    if (d.catalog.pr_detail) |pr| {
+        if (hub.PRLink.parse(pr.URL)) |known| {
+            if (!std.ascii.eqlIgnoreCase(known.repo, link.repo)) return root.ui.platform.openUrl(d.a, url);
+        }
+    }
+    const owned = try git.allocator.dupe(u8, url);
+    const ticket = d.submit("github.pr.detail", .{
+        .ProjectID = d.store.active_project,
+        .ThreadID = d.store.active_thread,
+        .Number = link.number,
+    }) catch {
+        git.allocator.free(owned);
+        return root.ui.platform.openUrl(d.a, url);
+    };
+    try showPRLink(d, link, owned, ticket);
+}
+
+fn showPRLink(d: *D, link: hub.PRLink, owned: []u8, ticket: u64) !void {
+    const git = &d.pane.git;
+    git.clearPRLink();
+    git.pending_pr_link = owned;
+    git.clearSnippets();
+    git.parent_issue = null;
+    git.issue_more = false;
+    git.hub_tab = .pull_requests;
+    git.selected_item = .{ .kind = .pull_requests, .number = link.number };
+    git.pr_detail_tab = link.tab;
+    git.detail_height = 0;
+    git.detail_offset = 0;
+    git.detail_load = .{ .ticket = ticket, .status = .loading, .started = d.c.now };
+    d.pane.launcher_open = false;
+    d.pane.tab = .github;
+    d.prefs.value.WorkspacePage = @backingInt(d.pane.tab);
+    if (!d.work.workspace_open) try d.togglePane() else try loadPane(d);
+    d.changed();
+}
+
+fn matchesPRLink(d: *D, url: Str, node: *const Item) bool {
+    const link = hub.PRLink.parse(url) orelse return false;
+    const result = node.outcome.rpc catch return false;
+    if (result.response.value.@"error" != null) return false;
+    const pr = parse(struct { Number: i64, URL: Str }, d.c.temp(), result.response.value.result.bytes) catch return false;
+    return pr.Number == link.number and link.matches(pr.URL);
 }
 
 fn setGitHubConversation(a: std.mem.Allocator, items: []const hub.Item, number: i64, body: Str, source: []const p.GitHubComment, related: ?[]const hub.RelatedPR, now: f64) !void {
@@ -1621,19 +1674,6 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     const revision = d.store.dirty_any;
     const budget_ns: i96 = if (d.quit) 0 else 6 * std.time.ns_per_ms;
     const count = try d.store.drainAsyncResultsBudget(queue, budget_ns);
-    if (builtin.os.tag == .macos) {
-        const epoch = d.store.previewEpoch();
-        if (epoch != d.preview_epoch or !d.store.connected) {
-            if (d.preview_epoch != 0) if (d.window) |window| root.ui.platform.syncAgentPreviews(window, &.{}, &.{}, false);
-            d.preview_epoch = epoch;
-            d.preview_ticket = 0;
-            d.store.refresh_displays = epoch != 0;
-        }
-        if (d.store.refresh_displays and epoch != 0) {
-            d.preview_ticket = try d.submit("computer.displays", .{ .ThreadID = d.store.active_thread });
-            d.store.refresh_displays = false;
-        }
-    }
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
     if (d.store.connected) {
         if (d.restart_notice_pending and !d.restarting and d.starter == null and d.store.info_revision > d.restart_info_rev) {
@@ -2269,6 +2309,21 @@ fn consume(d: *D, node: *const Item) !void {
         if (load == &d.pane.git.detail_load) {
             const selected = d.pane.git.selected_item orelse return;
             if ((selected.kind == .issues) != same(method, "github.issue.detail")) return;
+            if (d.pane.git.pending_pr_link) |url| {
+                defer d.pane.git.clearPRLink();
+                if (!matchesPRLink(d, url, node)) {
+                    d.pane.git.selected_item = null;
+                    load.* = .{};
+                    d.c.requestFrame();
+                    // A different repo or an unavailable gh login must not
+                    // redirect the user to an unrelated PR with the same ID.
+                    if (d.work.workspace_open and d.pane.tab == .github) {
+                        try root.ui.platform.openUrl(d.a, url);
+                        try loadPane(d);
+                    }
+                    return;
+                }
+            }
         }
         // Decode failures and remote errors must leave a retryable state.
         if (load.ticket != 0) load.status = .failed;
@@ -2429,7 +2484,7 @@ fn consume(d: *D, node: *const Item) !void {
             showUpdateHint(d);
             return;
         }
-        if (same(method, "computer.list_tools") or same(method, "computer.displays") or same(method, "thread.markers")) return;
+        if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
         if (same(method, "files")) {
             const matches_refresh = d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket;
             if (matches_refresh) {
@@ -2502,13 +2557,6 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     const bytes = result.response.value.result.bytes;
-    if (same(method, "computer.displays")) {
-        if (node.ticket != d.preview_ticket or d.preview_epoch == 0 or d.preview_epoch != d.store.previewEpoch()) return;
-        const state = try parse(p.ComputerDisplays, d.c.temp(), bytes);
-        const ids = if (state.epoch == d.preview_epoch) state.display_ids else &.{};
-        if (d.window) |window| root.ui.platform.syncAgentPreviews(window, ids, state.window_ids, d.modal.language() != .en);
-        return;
-    }
     if ((d.work.bot_active or d.bots.view.open) and (settings_patch or same(method, "probe") or same(method, "providers.oauth.logout") or same(method, "providers.oauth.start"))) try bots.refresh(d);
     if (settings_patch) {
         // A compact acknowledgement avoids putting a full, potentially
@@ -3397,10 +3445,16 @@ fn consume(d: *D, node: *const Item) !void {
             return refreshCli(d);
         }
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
-        if (same(method, "browser.status") or same(method, "browser.ensure")) {
+        if (same(method, "browser.status") or same(method, "browser.ensure") or same(method, "browser.open")) {
             const v = try parse(shm.BrowserState, a, bytes);
             d.pane.browser.engine = v.engine;
             d.pane.browser.tabs = v.tabs orelse &.{};
+            // browser.open returns the state with the newly opened tab appended.
+            // A later status poll must never take focus away from a selected tab.
+            if (same(method, "browser.open") and d.pane.browser.tabs.len != 0) {
+                const opened = d.pane.browser.tabs[d.pane.browser.tabs.len - 1];
+                d.pane.browser.select(d.c, opened.snapshot.tab_id, .{});
+            }
             const engine_ready = same(v.engine.status, "ready") and v.engine.socket_path.len != 0;
             const forced_ensure = same(method, "browser.ensure") and std.mem.indexOf(u8, node.params_json, "\"force\":true") != null;
             if (!engine_ready or forced_ensure) {
@@ -3893,6 +3947,45 @@ pub fn drainFileWatcher(d: *D) !void {
         d.last_watch_changes_at = d.c.now;
         d.refresh_change_summary = true;
     }
+}
+
+test "PR links select the sidebar, verify the repository and ignore stale detail replies" {
+    const t = std.testing;
+    const url = "https://github.com/Viking602/Kephal/pull/70";
+    const link = hub.PRLink.parse(url).?;
+    try t.expect(link.tab == .conversation);
+    try t.expect(link.matches("https://github.com/viking602/kephal/pull/70/"));
+    try t.expect(!link.matches("https://github.com/another/Kephal/pull/70"));
+    try t.expect(!link.matches("https://github.com/Viking602/Kephal/pull/71"));
+    try t.expect(hub.PRLink.parse(url ++ "/checks").?.tab == .checks);
+    try t.expect(hub.PRLink.parse(url ++ "/files").?.tab == .files);
+    for ([_]Str{
+        url ++ "#discussion_r123",                url ++ "/files#diff-abc",              url ++ "?check_run_id=12",
+        "https://github.com/a/b/actions/runs/42", "https://github.com.evil/a/b/pull/70", "https://github.com/a/b/pull/0",
+        "https://github.com/a/b/pull/-7",         "https://github.com/a/b/pull/1_2",
+    }) |external| try t.expect(hub.PRLink.parse(external) == null);
+
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.c.beginFrame(960, 700, 1, 0);
+    d.pane.git.hub_tab = .issues;
+    d.work.workspace_open = false;
+    try showPRLink(&d, link, try t.allocator.dupe(u8, url), 8);
+    try t.expect(d.work.workspace_open and d.pane.tab == .github);
+    try t.expect(d.pane.git.hub_tab == .pull_requests);
+    try t.expectEqual(70, d.pane.git.selected_item.?.number);
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"pr","result":{"Number":70,"URL":"https://github.com/Viking602/Kephal/pull/70","Title":"target"}}
+    , "pr");
+    defer reply.deinit();
+    var job = Item{ .allocator = t.allocator, .ticket = 7, .method = "github.pr.detail", .outcome = .{ .rpc = reply } };
+    try t.expect(!matchesPRLink(&d, "https://github.com/another/Kephal/pull/70", &job));
+    try consume(&d, &job);
+    try t.expect(d.pane.git.pending_pr_link != null and d.catalog.pr_detail == null);
+    job.ticket = 8;
+    try consume(&d, &job);
+    try t.expect(d.pane.git.pending_pr_link == null and d.pane.git.detail_load.status == .ready);
+    try t.expectEqualStrings("target", d.catalog.pr_detail.?.Title);
 }
 
 test "an unchanged driver status supersedes older installation progress" {

@@ -44,7 +44,8 @@ const computer_instructions =
     \\- Use `kephal_computer` proactively whenever a task involves checking or verifying a native/desktop GUI app, locating running windows, reading accessibility trees or window screenshots, launching desktop apps, or performing UI steps—instead of asking the user to inspect or click manually.
     \\- Workflow: call `list_tools` (pass `names` such as `["status","list_windows","get_window_state","click","set_value"]` for exact schemas, or omit `names` for the compact tool index and workflow guide), then invoke tools via `call_tool`.
     \\- Start read-only (`status` / `check_permissions` → `list_windows` or `list_apps` → `get_window_state`), then act with `observe:{}` (or `observe:{include_screenshot:true}`) to get the post-action snapshot in the same call. Prefer background delivery, `element_token`, `set_value` (for text fields), and `invoke_menu` over stealing foreground focus.
-++ (if (is_macos) "\n- On macOS, use agent_display with set_window_frame for a dedicated off-screen window. Keep background delivery and remove the display when finished." else "");
+    \\- On macOS use strict background input. Never promote a failed action to foreground. Only request foreground control when essential. Kephal asks the user to approve each such action. If refused or busy, stop that action.
+;
 
 const browser_tool_names_enum =
     \\"browser_status","browser_open","browser_navigate","browser_snapshot","browser_click","browser_type","browser_screenshot","browser_close"
@@ -52,7 +53,7 @@ const browser_tool_names_enum =
 
 const computer_tool_names_enum =
     \\"status","check_permissions","get_accessibility_tree","launch_app","list_apps","list_windows","get_window_state","bring_to_front","invoke_menu","set_window_frame","get_desktop_state","verify_state","click","double_click","right_click","drag","type_text","set_value","press_key","hotkey","scroll","zoom","get_screen_size","get_cursor_position","move_cursor","get_agent_cursor_state","start_recording","stop_recording","replay_trajectory"
-++ (if (is_macos) ",\"agent_display\"" else "");
+;
 
 const ToolSpec = tool_files.ToolSpec;
 
@@ -83,6 +84,7 @@ const computer_tools = [_]ToolSpec{
     .{
         .name = "call_tool",
         .ipc_method = "computer.call_tool",
+        .timeout_ms = @import("../cua/driver_mcp.zig").ipc_timeout_ms,
         .description = "Invoke a local desktop computer-use tool (status, check_permissions, list_windows, list_apps, launch_app, get_window_state, click, set_value, type_text, press_key, hotkey, scroll, invoke_menu, etc.). After status/permission checks, include session_goal in the first call's args as a short English name for the overall objective (not the current step); omit it thereafter. Arguments are validated and adapted before dispatching to the host driver. A refused or undelivered input is a result to report, not to work around with shell-simulated keys.",
         .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Tool name from list_tools\",\"enum\":[" ++ computer_tool_names_enum ++ "]},\"args\":{\"type\":\"object\",\"description\":\"Arguments object for the selected computer-use tool\"}},\"required\":[\"name\"]}",
     },
@@ -222,11 +224,11 @@ pub const Bridge = struct {
                     self.v2_client = null;
                     // The daemon may already have dispatched the action before the reply was lost.
                     if (std.mem.eql(u8, method, "computer.call_tool")) {
-                        const Call = struct { name: []const u8, args: ?std.json.Value = null };
+                        const Call = struct { name: []const u8 };
                         const call = try std.json.parseFromSlice(Call, self.allocator, params_json, .{ .ignore_unknown_fields = true });
                         defer call.deinit();
                         const name = std.mem.trim(u8, call.value.name, " \t\r\n");
-                        if (!(try cua.toolReadOnly(self.allocator, name, call.value.args) orelse false)) {
+                        if (!(try cua.toolReadOnly(self.allocator, name) orelse false)) {
                             return self.allocator.dupe(u8,
                                 \\{"ok":false,"errorCode":"ACTION_OUTCOME_UNKNOWN","message":"Lost the daemon reply. The action was not replayed. Check the target state before continuing."}
                             );
@@ -382,8 +384,9 @@ pub const Bridge = struct {
                 if (self.thread_id.len > 0) try pbuf.fieldString(self.allocator, &pf, "ThreadID", self.thread_id);
                 const browser_index = self.mode == .browser and std.mem.eql(u8, tool_name, "list_tools");
                 if (browser_index) try pbuf.fieldBool(self.allocator, &pf, "compact", true);
-                // ask_user gets an ID from the bridge, so a cancel can name it.
-                const is_ask = std.mem.eql(u8, spec.?.name, "ask_user");
+                // Both questions and foreground approvals can wait on an interactive card.
+                const is_ask = std.mem.eql(u8, spec.?.name, "ask_user") or
+                    (is_macos and std.mem.eql(u8, spec.?.ipc_method, "computer.call_tool"));
                 // Without a random ID the daemon picks one; the call then
                 // cannot be cancelled.
                 const ask_id: ?[32]u8 = if (is_ask) randomAskId() else null;
@@ -840,10 +843,10 @@ test "MCP ask_user schema defines items on questions and options and advertises 
     try std.testing.expect(found);
 }
 
-test "MCP lost display creation reply does not replay through v1" {
+test "MCP lost click reply does not replay through v1" {
     if (!is_macos) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const dir = @import("../test_tmp.zig").path("mcp-lost-display");
+    const dir = @import("../test_tmp.zig").path("mcp-lost-click");
     var ln = try shared.transport.Listener.bind(a, dir);
     const DropReply = struct {
         fn run(listener: *shared.transport.Listener) void {
@@ -855,10 +858,10 @@ test "MCP lost display creation reply does not replay through v1" {
     };
     const server = try std.Thread.spawn(.{}, DropReply.run, .{&ln});
     defer server.join();
-    var bridge: Bridge = .{ .allocator = a, .mode = .computer, .data_dir = dir, .token = "0123456789012345678901234567890123456789", .thread_id = "test-display" };
+    var bridge: Bridge = .{ .allocator = a, .mode = .computer, .data_dir = dir, .token = "0123456789012345678901234567890123456789", .thread_id = "test-click" };
     defer bridge.deinit();
     const reply = (try bridge.handleJsonRpcLine(
-        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"agent_display","args":{"action":"create"}}}}
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"click","args":{"pid":123,"window_id":1,"x":30,"y":40}}}}
     )).?;
     defer a.free(reply);
     try std.testing.expect(bridge.prefer_v2);
@@ -883,7 +886,7 @@ test "MCP computer and browser bridges emit initialize instructions and enum too
         try std.testing.expect(std.mem.indexOf(u8, init_resp, "\"instructions\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, init_resp, "kephal_computer") != null);
         try std.testing.expect(std.mem.indexOf(u8, init_resp, "get_window_state") != null);
-        try std.testing.expectEqual(is_macos, std.mem.indexOf(u8, init_resp, "agent_display") != null);
+        try std.testing.expect(std.mem.indexOf(u8, init_resp, "agent_display") == null);
 
         const list_resp = (try comp.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
         defer a.free(list_resp);
