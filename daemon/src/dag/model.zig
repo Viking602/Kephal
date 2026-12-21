@@ -94,17 +94,10 @@ pub const Plugin = struct {
 /// gui/src/views/studio/dag_canvas.zig fn kind).
 pub const Exec = enum { agent, shell, judge, human };
 
-pub fn isJevRunner(raw: []const u8) bool {
-    const r = std.mem.trim(u8, raw, " \t\r\n");
-    const eq = std.ascii.eqlIgnoreCase;
-    return eq(r, "jev") or eq(r, "systemone") or eq(r, "jev-systemone") or
-        eq(r, "mude-1.0") or eq(r, "openjev-9b") or eq(r, "openjev");
-}
+pub const isJevRunner = shared.protocol.isJevRunner;
 
 pub fn resolveRunner(n: Node, lead_agent: []const u8) []const u8 {
-    if (std.ascii.eqlIgnoreCase(n.kind, "jev")) return "jev";
-    if (n.runner.len > 0 and !std.ascii.eqlIgnoreCase(n.runner, "agent")) return n.runner;
-    return if (lead_agent.len > 0) lead_agent else "codex";
+    return shared.protocol.dagRunner(n.kind, n.runner, lead_agent);
 }
 
 pub fn execOf(n: Node) Exec {

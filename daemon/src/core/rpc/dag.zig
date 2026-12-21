@@ -221,11 +221,15 @@ fn nodeLaunch(ctx: *const rpc.Ctx) anyerror![]u8 {
     const p = try ctx.parse(P);
     defer p.deinit();
     const v = p.value;
-    const exec = model.execOf(.{ .kind = v.kind, .runner = v.runner });
-    const agent_kind: []const u8 = switch (exec) {
+    const node = model.Node{ .kind = v.kind, .runner = v.runner };
+    const agent_kind: []const u8 = switch (model.execOf(node)) {
         .shell => "shell",
         .human => return error.InvalidParams,
-        .agent, .judge => if (v.runner.len > 0 and !std.ascii.eqlIgnoreCase(v.runner, "agent")) v.runner else "codex",
+        .agent, .judge => blk: {
+            const runtime = model.resolveRunner(node, "");
+            if (model.isJevRunner(runtime)) return error.InvalidParams;
+            break :blk runtime;
+        },
     };
     const cwd = try ctx.daemon.store.resolveWorkspaceDirAlloc(v.project_id, "");
     defer if (cwd) |c| ctx.daemon.store.allocator.free(c);
