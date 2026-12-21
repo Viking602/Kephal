@@ -223,15 +223,21 @@ fn resolvePublic(host: Host, io: Io) !Ip {
     var buffer: [32]Host.LookupResult = undefined;
     var queue: Io.Queue(Host.LookupResult) = .init(&buffer);
     try host.lookup(io, &queue, .{ .port = 443 });
-    var first: ?Ip = null;
+    return firstPublicAddress(io, &queue);
+}
+
+// The HTTP client connects to this exact address and revalidates each redirect.
+// A private answer for one address family need not block a public alternative.
+fn firstPublicAddress(io: Io, queue: *Io.Queue(Host.LookupResult)) !Ip {
+    var rejected = false;
     while (queue.getOne(io)) |item| switch (item) {
         .address => |addr| {
-            if (!publicAddress(addr)) return error.PrivateAddress;
-            if (first == null) first = addr;
+            if (publicAddress(addr)) return addr;
+            rejected = true;
         },
         .canonical_name => {},
     } else |err| if (err != error.Closed) return err;
-    return first orelse error.UnknownHostName;
+    return if (rejected) error.PrivateAddress else error.UnknownHostName;
 }
 
 pub fn fetch(a: std.mem.Allocator, client: *http.Client, url: []const u8) ![]u8 {
@@ -258,6 +264,27 @@ test "remote Markdown images require public resolved addresses" {
     for ([_][]const u8{ "127.0.0.1", "172.31.5.2", "169.254.169.254", "[::ffff:192.168.1.1]", "[::1]", "[fc00::1]" }) |ip|
         try std.testing.expect(!publicAddress(try Ip.parseLiteral(ip)));
     try std.testing.expect(publicAddress(try Ip.parseLiteral("8.8.8.8")));
+}
+
+test "remote images pin only a public address from mixed DNS answers" {
+    const t = std.testing;
+    const lookup = struct {
+        fn select(answers: []const []const u8) !Ip {
+            var buffer: [4]Host.LookupResult = undefined;
+            var queue: Io.Queue(Host.LookupResult) = .init(&buffer);
+            for (answers) |raw| try queue.putOne(t.io, .{ .address = try Ip.parseLiteral(raw) });
+            queue.close(t.io);
+            return firstPublicAddress(t.io, &queue);
+        }
+    };
+    const v4 = "8.8.8.8:443";
+    const v6 = "[2606:4700:4700::1111]:443";
+    const private = "[fd27:712::1]:443";
+    for ([_][2][]const u8{ .{ v4, private }, .{ private, v4 } }) |answers|
+        try t.expect((try lookup.select(&answers)).eql(&try Ip.parseLiteral(v4)));
+    try t.expect((try lookup.select(&.{ "127.0.0.1:443", v6 })).eql(&try Ip.parseLiteral(v6)));
+    try t.expectError(error.PrivateAddress, lookup.select(&.{ private, "192.168.0.1:443", "[::ffff:127.0.0.1]:443" }));
+    try t.expectError(error.UnknownHostName, lookup.select(&.{}));
 }
 
 test "extractFaviconUrl resolves site head links and looksLikeImage rejects HTML pages" {
