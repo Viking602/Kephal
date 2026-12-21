@@ -48,9 +48,7 @@ const win = if (is_windows) struct {
     pub extern "kernel32" fn Sleep(ms: DWORD) callconv(.winapi) void;
 } else struct {};
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 /// One bidirectional byte stream to the Dim daemon.
 pub const Conn = struct {

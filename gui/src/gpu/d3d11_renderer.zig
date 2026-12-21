@@ -1,5 +1,6 @@
 //! 100% pure-Zig native Direct3D 11 + DXGI `Present1(DirtyRects)` rendering backend for Windows.
 const std = @import("std");
+const common = @import("renderer_common.zig");
 pub const FrameTimer = @import("frame_timer.zig");
 pub const tracks_drawables = false;
 const builtin = @import("builtin");
@@ -426,30 +427,11 @@ pub const Resources = struct {
     }
 
     pub fn sweep(r: *Resources, max_idle: u64) !void {
-        return r.sweepKind(max_idle, true);
+        return common.sweep(r, max_idle, true);
     }
 
     pub fn sweepCanvases(r: *Resources, max_idle: u64) !void {
-        return r.sweepKind(max_idle, false);
-    }
-
-    fn sweepKind(r: *Resources, max_idle: u64, include_textures: bool) !void {
-        var stale: [64]u64 = undefined;
-        while (true) {
-            var n: usize = 0;
-            var iter = r.textures.iterator();
-            while (iter.next()) |e| {
-                if (e.value_ptr.kind == .blurred) continue;
-                if (!include_textures and e.value_ptr.kind == .texture) continue;
-                if (r.frame -| e.value_ptr.last_frame > max_idle) {
-                    stale[n] = e.key_ptr.*;
-                    n += 1;
-                    if (n == stale.len) break;
-                }
-            }
-            if (n == 0) break;
-            for (stale[0..n]) |handle| try r.drop(handle);
-        }
+        return common.sweep(r, max_idle, false);
     }
 
     pub fn deinit(r: *Resources) void {
@@ -1416,26 +1398,7 @@ pub const Renderer = struct {
     }
 
     fn dirty(r: *Renderer, boxes: []const Scissor, full: Scissor) ![]const Scissor {
-        r.damage.clearRetainingCapacity();
-        for (boxes) |box| {
-            const clipped = box.intersect(full);
-            if (clipped.empty()) continue;
-            r.fragments.clearRetainingCapacity();
-            try r.fragments.append(alloc, clipped);
-            for (r.damage.items) |existing| {
-                var i = r.fragments.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    const a = r.fragments.items[i];
-                    const hit = a.intersect(existing);
-                    if (hit.empty()) continue;
-                    _ = r.fragments.swapRemove(i);
-                    for (a.outside(hit)) |piece| if (!piece.empty()) try r.fragments.append(alloc, piece);
-                }
-            }
-            try r.damage.appendSlice(alloc, r.fragments.items);
-        }
-        return r.damage.items;
+        return common.disjoint(alloc, &r.fragments, &r.damage, boxes, full, &.{});
     }
 
     pub fn repairBackdrop(r: *Renderer, prefix: *const DrawList, boxes: []const Scissor) !void {
@@ -1630,3 +1593,7 @@ pub const Renderer = struct {
         }
     }
 };
+
+test {
+    _ = common;
+}

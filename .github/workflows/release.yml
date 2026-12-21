@@ -205,7 +205,6 @@ jobs:
             pkg-config \
             bzip2 \
             curl \
-            libcurl4-openssl-dev \
             librsvg2-bin
 
       - name: Ensure Vulkan 1.4 headers (Linux ${{ matrix.arch }})
@@ -476,7 +475,6 @@ jobs:
             pkg-config \
             bzip2 \
             curl \
-            libcurl4-openssl-dev \
             librsvg2-bin
 
       - name: Ensure Vulkan 1.4 headers (Arch / Linux amd64)

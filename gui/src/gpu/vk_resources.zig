@@ -1,4 +1,5 @@
 const std = @import("std");
+const common = @import("renderer_common.zig");
 const vk = @import("vulkan");
 const ext = @import("vk_ext.zig");
 const alloc = ext.alloc;
@@ -624,7 +625,7 @@ pub const Resources = struct {
     }
 
     pub fn sweep(r: *Resources, max_idle: u64) !void {
-        return r.sweepKind(max_idle, true);
+        return common.sweep(r, max_idle, true);
     }
 
     /// Reclaim only renderer-owned offscreen targets (`.canvas` and `.mask_canvas`),
@@ -632,27 +633,7 @@ pub const Resources = struct {
     /// Externally owned `.texture` handles (glyph atlases, wallpapers, avatars, images)
     /// are explicitly managed by their owners and must never be silently invalidated.
     pub fn sweepCanvases(r: *Resources, max_idle: u64) !void {
-        return r.sweepKind(max_idle, false);
-    }
-
-    fn sweepKind(r: *Resources, max_idle: u64, include_textures: bool) !void {
-        // Collect stale handles first so removing from `textures` during iteration is always safe.
-        var stale: [64]u64 = undefined;
-        while (true) {
-            var n: usize = 0;
-            var iter = r.textures.iterator();
-            while (iter.next()) |e| {
-                if (e.value_ptr.kind == .blurred) continue;
-                if (!include_textures and e.value_ptr.kind == .texture) continue;
-                if (r.frame -| e.value_ptr.last_frame > max_idle) {
-                    stale[n] = e.key_ptr.*;
-                    n += 1;
-                    if (n == stale.len) break;
-                }
-            }
-            if (n == 0) break;
-            for (stale[0..n]) |handle| try r.drop(handle);
-        }
+        return common.sweep(r, max_idle, false);
     }
 
     pub fn deinit(r: *Resources) void {

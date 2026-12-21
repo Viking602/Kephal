@@ -12,7 +12,6 @@
   bzip2,
   xz,
   # Build-time and core runtime dependencies
-  curl,
   freetype,
   harfbuzz,
   vulkan-headers,
@@ -86,7 +85,19 @@ let
         "$out/bin/zig" version
       '';
 
-  # Only external Zig dependency (gui/build.zig.zon): zui 0.1.2.
+  # Zig --system resolves packages by their build.zig.zon hashes.
+  # shared/vendor/h3 is local and shares hpack with h2.
+  h2Hash = "h2-0.0.0--ngLt3paAwAQ-uHQ-iI5k5VsIYc3EGztzQF-c2OBj1Z_";
+  h2Tarball = fetchurl {
+    url = "https://codeload.github.com/zoxy-io/h2/tar.gz/0bf1c5dae993a8cd81770606da72403395526621";
+    sha256 = "7e3b1bd0494f3286361ebf2c1274863ed7fbe10a123aabb789925b124defaa8f";
+  };
+  hpackHash = "hpack-0.0.0-rFnmJ4OjAwA-jppLCaKRg4DQCJooEkRQNjPQhOU3RG4R";
+  hpackTarball = fetchurl {
+    url = "https://codeload.github.com/zoxy-io/hpack/tar.gz/2fd3820c199de0399f3b829eecc933f8b818d2dd";
+    sha256 = "635879a7a09ceddf60f8a8b7a780f0fd9b6c7e600014d797f8d573f1bf8d8d73";
+  };
+
   zuiHash = "zui-0.1.2-lz4cWg_xBgDAeL_AJpaTCToS5zYT9FDR2eWo7lykMZAq";
   zuiTarball = fetchurl {
     url = "https://github.com/bintis/zui/releases/download/v0.1.2/zui-0.1.2.tar.gz";
@@ -102,7 +113,9 @@ let
         ];
       }
       ''
-        mkdir -p "$out/${zuiHash}"
+        mkdir -p "$out/${h2Hash}" "$out/${hpackHash}" "$out/${zuiHash}"
+        tar -xzf ${h2Tarball} --strip-components=1 -C "$out/${h2Hash}"
+        tar -xzf ${hpackTarball} --strip-components=1 -C "$out/${hpackHash}"
         tar -xzf ${zuiTarball} --strip-components=1 -C "$out/${zuiHash}"
       '';
 
@@ -244,7 +257,6 @@ stdenv.mkDerivation {
   ];
 
   buildInputs = [
-    curl
     freetype
     harfbuzz
     vulkan-headers
@@ -279,7 +291,7 @@ stdenv.mkDerivation {
     echo "Building kephal daemon (${version}, ${system})..."
     (
       cd daemon
-      zig build -Doptimize=ReleaseFast -Dcpu=baseline "-Dversion=${version}"
+      zig build -Doptimize=ReleaseFast -Dcpu=baseline "-Dversion=${version}" --system "${zigDeps}"
     )
 
     echo "Building kephal-gui (${version}, ${system})..."
@@ -292,7 +304,7 @@ stdenv.mkDerivation {
       echo "Building kephal-browser-engine (${version}, ${system})..."
       (
         cd browser-engine
-        zig build -Doptimize=ReleaseFast -Dcpu=baseline "-Dversion=${version}"
+        zig build -Doptimize=ReleaseFast -Dcpu=baseline "-Dversion=${version}" --system "${zigDeps}"
       )
     ''}
 

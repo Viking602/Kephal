@@ -88,6 +88,7 @@ pub const Desktop = struct {
     backdrop_items: usize = 0,
     last_mem_trim_at: f64 = 0,
     last_alloc_reclaim_at: f64 = 0,
+    last_run_active_at: f64 = -1000,
     last_scroll_blit_at: f64 = -10,
     wallpaper: u64 = 0,
     wallpaper_size: [2]f32 = .{ 1, 1 },
@@ -280,7 +281,19 @@ pub const Desktop = struct {
         var out = snap;
         out.TimelineDelta = false;
         const full_tl = out.Timeline orelse &.{};
-        var keep: usize = @min(full_tl.len, 48);
+        const max_keep: usize = @min(full_tl.len, 48);
+        // Pre-size the tail window from raw entry byte lengths so large tool outputs
+        // settle in a single stringify pass instead of repeatedly encoding >4 MiB buffers.
+        const pre_budget: usize = (bootstrap_cache.max_snapshot_bytes * 3) / 4;
+        var est_bytes: usize = 0;
+        var keep: usize = 0;
+        while (keep < max_keep) {
+            const entry = full_tl[full_tl.len - 1 - keep];
+            const entry_bytes = entry.ID.len + entry.Title.len + entry.Text.len + entry.OutputHead.len + entry.OutputTail.len + 256;
+            if (keep > 0 and est_bytes + entry_bytes > pre_budget) break;
+            est_bytes += entry_bytes;
+            keep += 1;
+        }
         while (true) {
             if (keep < full_tl.len) {
                 out.Timeline = full_tl[full_tl.len - keep ..];
@@ -294,6 +307,29 @@ pub const Desktop = struct {
             a.free(json_bytes);
             if (keep == 0) return null;
             keep = if (keep > 1) keep / 2 else 0;
+        }
+    }
+
+    fn maybeFlushBootstrapAsync(d: *Desktop, force_idle: bool) void {
+        d.bootstrap.pollFinished();
+        if (d.bootstrap.isSaving()) return;
+        const busy = d.store.active_runs.len > 0 or d.work.timeline.isCompletionAnimating(d.c.now);
+        if (busy) {
+            d.last_run_active_at = d.c.now;
+            return;
+        }
+        if (!(d.config.persist and d.bootstrap.dirty and d.store.connected and !d.catalog.first_snapshot and
+            !d.store.timeline_pending and !d.store.bootstrap_hydrated and d.store.settings != null and d.catalog.runtimes.len > 0))
+            return;
+        const first_flush = !d.bootstrap.flushed_live;
+        const quiet_settled = force_idle or (d.c.now - d.last_run_active_at >= 2.5);
+        const idle_flush = quiet_settled and (force_idle or d.c.now - d.bootstrap.last_save_at >= 15.0);
+        if (first_flush or idle_flush) {
+            d.syncBootstrapSnapshot();
+            if (d.bootstrap.saveAsync(d.a, d.io, d.config.dir)) {
+                d.bootstrap.flushed_live = true;
+                d.bootstrap.last_save_at = d.c.now;
+            }
         }
     }
 
@@ -767,16 +803,7 @@ pub const Desktop = struct {
         }
         data.syncSubagentTimeline(d) catch |err| d.notice(@errorName(err));
         d.drainNotifications();
-        if (d.config.persist and d.bootstrap.dirty and d.store.connected and !d.catalog.first_snapshot and !d.store.timeline_pending and !d.store.bootstrap_hydrated and d.store.settings != null and d.catalog.runtimes.len > 0) {
-            const first_flush = !d.bootstrap.flushed_live;
-            const idle_flush = d.store.active_runs.len == 0 and (d.c.now - d.bootstrap.last_save_at >= 15.0);
-            if (first_flush or idle_flush) {
-                d.syncBootstrapSnapshot();
-                d.bootstrap.save(d.a, d.io, d.config.dir);
-                d.bootstrap.flushed_live = true;
-                d.bootstrap.last_save_at = d.c.now;
-            }
-        }
+        d.maybeFlushBootstrapAsync(false);
         try data.drainTerminal(d);
         try data.drainFileWatcher(d);
         data.syncFileWatcher(d);
@@ -1803,6 +1830,7 @@ pub const Desktop = struct {
             }
         }
         d.work.timeline.markdown.trimStaleFlows(d.c.serial, 60);
+        d.maybeFlushBootstrapAsync(true);
         platform.reclaimAllocatorMemory();
     }
 
@@ -2044,7 +2072,9 @@ pub const Desktop = struct {
                 d.last_mem_trim_at = now;
             }
         };
-        if (now - d.last_alloc_reclaim_at >= 15.0) {
+        if (d.store.active_runs.len > 0 or d.work.timeline.isCompletionAnimating(now)) {
+            d.last_run_active_at = now;
+        } else if (now - d.last_run_active_at >= 2.5 and now - d.last_alloc_reclaim_at >= 15.0) {
             platform.reclaimAllocatorMemory();
             d.last_alloc_reclaim_at = now;
         }
@@ -2485,6 +2515,7 @@ pub fn dagProjectId(d: *const Desktop) []const u8 {
 }
 
 test {
+    _ = bootstrap_cache;
     _ = data;
     _ = bots;
     _ = fs_watch;

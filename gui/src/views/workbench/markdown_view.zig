@@ -6,8 +6,9 @@ const inline_flow = @import("inline_flow.zig");
 const Flow = inline_flow.Flow;
 const Style = inline_flow.Style;
 const md = b.rich.markdown;
+const html = b.rich.html;
 const syntax = b.rich.syntax;
-const mermaid = @import("mermaid_view.zig");
+const mermaid = b.mermaid_view;
 const alpha = b.ui.theme.withAlpha;
 
 const DocScanMeta = struct {
@@ -298,8 +299,11 @@ fn lookupCachedFlow(c: *b.C, state: ?*MarkdownState, cache_id: u64, ck: inline_f
     return null;
 }
 
-fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_id: u64, flow: *const Flow, ck: inline_flow.CacheKey, serial: u64) !?*inline_flow.CachedFlow {
-    const s = state orelse return null;
+fn insertCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_id: u64, next: *inline_flow.CachedFlow, serial: u64) !?*inline_flow.CachedFlow {
+    const s = state orelse {
+        next.release();
+        return null;
+    };
     const max_cached_flows: usize = 2048;
     if (s.flow_cache.count() >= max_cached_flows and !s.flow_cache.contains(cache_id)) {
         // Batch-evict the oldest quarter of off-screen entries in one scan so
@@ -330,12 +334,19 @@ fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_i
             }
         }
     }
-    const next = try flow.toCached(allocator, ck, serial);
-    errdefer next.release();
-    const slot = try s.flow_cache.getOrPut(allocator, cache_id);
+    const slot = s.flow_cache.getOrPut(allocator, cache_id) catch |err| {
+        next.release();
+        return err;
+    };
     if (slot.found_existing) slot.value_ptr.*.release();
     slot.value_ptr.* = next;
     return next;
+}
+
+fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_id: u64, flow: *const Flow, ck: inline_flow.CacheKey, serial: u64) !?*inline_flow.CachedFlow {
+    if (state == null) return null;
+    const next = try flow.toCached(allocator, ck, serial);
+    return insertCachedFlow(state, allocator, cache_id, next, serial);
 }
 const rect = b.rect;
 const Ink = b.w.Color;
@@ -844,6 +855,94 @@ fn prepareStreamingCode(
     } };
 }
 
+fn promoteStreamingCodeToCached(
+    f: *b.Frame,
+    key: u64,
+    area: b.R,
+    src: []const u8,
+    lang: []const u8,
+    ms: *MarkdownState,
+    ck: inline_flow.CacheKey,
+    cache_id: u64,
+) !?*inline_flow.CachedFlow {
+    if (std.ascii.eqlIgnoreCase(lang, "mermaid")) return null;
+    const last_nl = std.mem.lastIndexOfScalar(u8, src, '\n') orelse return null;
+    const stream_id = b.keyId(key, "code.stream");
+    const entry = ms.code_tokens.get(stream_id) orelse return null;
+    const c = f.c;
+    const lang_id = syntax.normalizeLanguage(lang);
+    const settled_end = last_nl + 1;
+    const lk = makeStreamingLayoutKey(c, area.w, 19, c.palette.text);
+    const layout_matches = if (entry.flow.layout_key) |prev_lk| std.meta.eql(prev_lk, lk) else false;
+    if (!layout_matches or entry.lang != lang_id or entry.flow.laid_lines == 0 or
+        entry.settled_bytes == 0 or entry.settled_bytes > settled_end or
+        entry.prefix_hash != prefixSignature(src[0..entry.settled_bytes]))
+        return null;
+
+    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    f.s.timeline.shapes.begin(c.serial);
+    if (entry.settled_bytes < settled_end) {
+        var scratch_toks: std.ArrayList(syntax.Token) = .empty;
+        defer scratch_toks.deinit(c.temp());
+        const arena_a = entry.arena.allocator();
+        var pos = entry.settled_bytes;
+        while (pos < settled_end) {
+            const nl = std.mem.indexOfScalarPos(u8, src, pos, '\n') orelse settled_end;
+            const raw = src[pos..nl];
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            scratch_toks.clearRetainingCapacity();
+            try syntax.tokenizeLineInto(c.temp(), lang_id, line, &entry.line_state, &scratch_toks);
+            const duped = try arena_a.dupe(syntax.Token, scratch_toks.items);
+            try entry.lines.append(f.s.allocator, .{ .start = pos, .end = nl, .tokens = duped });
+            pos = nl + 1;
+        }
+        entry.settled_bytes = settled_end;
+        entry.prefix_hash = prefixSignature(src[0..settled_end]);
+    }
+    if (entry.flow.laid_lines < entry.lines.items.len) {
+        try entry.ensureUniqueFlow(f.s.allocator);
+        for (entry.lines.items[entry.flow.laid_lines..]) |cl| {
+            const raw = src[cl.start..cl.end];
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            var line_flow = Flow.init(f, key, rect(0, 0, area.w, 0), 19, false);
+            line_flow.capture = true;
+            line_flow.source_cursor = 0;
+            try emitCoalescedTokens(&line_flow, c, line, cl.tokens, style);
+            try line_flow.layout(false);
+            try entry.flow.appendLineFlow(&line_flow, cl.start);
+            entry.layout_line_builds += 1;
+        }
+    }
+
+    const raw_tail = src[settled_end..];
+    var tail_opt: ?Flow = null;
+    if (raw_tail.len > 0) {
+        var tail_ls = entry.line_state;
+        const tail_line = std.mem.trimEnd(u8, raw_tail, "\r");
+        const tail_tokens = try syntax.tokenizeLine(c.temp(), lang_id, tail_line, &tail_ls);
+        var tail_flow = Flow.init(f, key, rect(0, 0, area.w, 0), 19, false);
+        tail_flow.capture = true;
+        tail_flow.source_cursor = 0;
+        try emitCoalescedTokens(&tail_flow, c, tail_line, tail_tokens, style);
+        try tail_flow.layout(false);
+        tail_opt = tail_flow;
+    }
+
+    const promoted = try entry.flow.toCached(
+        f.s.allocator,
+        src,
+        if (tail_opt) |*tf| tf else null,
+        settled_end,
+        ck,
+        c.serial,
+    );
+    const stored = try insertCachedFlow(ms, f.s.allocator, cache_id, promoted, c.serial);
+    if (ms.code_tokens.fetchRemove(stream_id)) |gone| {
+        gone.value.destroy(f.s.allocator);
+    }
+    return stored;
+}
+
 fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool, state: ?*MarkdownState, opts: ProseOptions, start: usize, source_end: usize, block_closed: bool) !PreparedCode {
     const c = f.c;
     const can_cache = state != null and block_closed and opts.blockSettled(source_end);
@@ -856,6 +955,11 @@ fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []co
         const cache_id = b.keyId(key, "code.body");
         if (lookupCachedFlow(c, state, cache_id, ck, c.serial)) |cached| {
             return .{ .cached = cached };
+        }
+        if (state) |ms| {
+            if (try promoteStreamingCodeToCached(f, key, area, src, lang, ms, ck, cache_id)) |cached| {
+                return .{ .cached = cached };
+            }
         }
         var flow = Flow.init(f, key, rect(0, 0, area.w, 0), 19, false);
         flow.capture = true;
@@ -1493,40 +1597,6 @@ fn directive(a: std.mem.Allocator, src: []const u8, streaming: bool) !?Directive
     return .{ .text = out.written(), .len = i };
 }
 
-fn extractHtmlAttr(tag: []const u8, attr: []const u8) []const u8 {
-    var i: usize = 0;
-    while (i + attr.len + 1 < tag.len) : (i += 1) {
-        if (i > 0 and (std.ascii.isAlphanumeric(tag[i - 1]) or tag[i - 1] == '-' or tag[i - 1] == '_')) continue;
-        if (!std.ascii.startsWithIgnoreCase(tag[i..], attr)) continue;
-        var j = i + attr.len;
-        while (j < tag.len and std.ascii.isWhitespace(tag[j])) j += 1;
-        if (j >= tag.len or tag[j] != '=') continue;
-        j += 1;
-        while (j < tag.len and std.ascii.isWhitespace(tag[j])) j += 1;
-        if (j >= tag.len) return "";
-        const q = tag[j];
-        if (q == '"' or q == '\'') {
-            j += 1;
-            const start = j;
-            while (j < tag.len and tag[j] != q) j += 1;
-            return tag[start..j];
-        } else {
-            const start = j;
-            while (j < tag.len and !std.ascii.isWhitespace(tag[j]) and tag[j] != '>' and tag[j] != '/') j += 1;
-            return tag[start..j];
-        }
-    }
-    return "";
-}
-
-fn firstSrcsetUrl(srcset: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, srcset, " \t\r\n");
-    const first_item = if (std.mem.indexOfScalar(u8, trimmed, ',')) |ci| trimmed[0..ci] else trimmed;
-    const item = std.mem.trim(u8, first_item, " \t\r\n");
-    const end = std.mem.indexOfAny(u8, item, " \t") orelse item.len;
-    return item[0..end];
-}
-
 /// Rewrites `<picture>` (selecting dark/light `<source>` for `dark`) and `<img>` tags
 /// outside fenced code blocks into standard Markdown `![alt](src)` image syntax.
 pub fn normalizePictureHtml(a: std.mem.Allocator, src: []const u8, dark: bool) ![]const u8 {
@@ -1570,36 +1640,9 @@ fn normalizePictures(a: std.mem.Allocator, src: []const u8, dark: bool, mapping:
         if (src[i] == '<' and std.ascii.startsWithIgnoreCase(src[i..], "<picture")) {
             if (std.ascii.findIgnoreCase(src[i..], "</picture>")) |rel_end| {
                 const block = src[i .. i + rel_end + 10];
-                var dark_src: []const u8 = "";
-                var light_src: []const u8 = "";
-                var fallback_src: []const u8 = "";
-                var alt_text: []const u8 = "";
-                var p: usize = 0;
-                while (p < block.len) {
-                    const lt = std.mem.indexOfScalarPos(u8, block, p, '<') orelse break;
-                    const gt = std.mem.indexOfScalarPos(u8, block, lt + 1, '>') orelse break;
-                    const tag = block[lt .. gt + 1];
-                    if (std.ascii.startsWithIgnoreCase(tag, "<source")) {
-                        const media = extractHtmlAttr(tag, "media");
-                        const srcset = firstSrcsetUrl(extractHtmlAttr(tag, "srcset"));
-                        if (srcset.len > 0) {
-                            if (b.contains(media, "dark")) dark_src = srcset else if (b.contains(media, "light")) light_src = srcset;
-                        }
-                    } else if (std.ascii.startsWithIgnoreCase(tag, "<img")) {
-                        fallback_src = extractHtmlAttr(tag, "src");
-                        alt_text = extractHtmlAttr(tag, "alt");
-                    }
-                    p = gt + 1;
-                }
+                const picked = html.picture(block, dark, .streaming);
                 const start = out.items.len;
-                const chosen = if (dark) b.fallback(dark_src, fallback_src) else b.fallback(light_src, fallback_src);
-                if (chosen.len > 0) {
-                    try out.appendSlice(a, "![");
-                    try out.appendSlice(a, alt_text);
-                    try out.appendSlice(a, "](");
-                    try out.appendSlice(a, chosen);
-                    try out.append(a, ')');
-                }
+                if (picked.src.len > 0) try picked.appendMarkdown(a, &out);
                 if (mapping) |m| try m.pictures.append(a, .{ .start = start, .end = out.items.len, .original_start = i, .original_end = i + rel_end + 10 });
                 i += rel_end + 10;
                 continue;
@@ -1608,15 +1651,10 @@ fn normalizePictures(a: std.mem.Allocator, src: []const u8, dark: bool, mapping:
         if (src[i] == '<' and std.ascii.startsWithIgnoreCase(src[i..], "<img")) {
             if (std.mem.indexOfScalarPos(u8, src, i + 4, '>')) |gt| {
                 const tag = src[i .. gt + 1];
-                const img_src = extractHtmlAttr(tag, "src");
-                const alt_text = extractHtmlAttr(tag, "alt");
-                if (img_src.len > 0) {
+                const img = html.image(tag, .streaming);
+                if (img.src.len > 0) {
                     const start = out.items.len;
-                    try out.appendSlice(a, "![");
-                    try out.appendSlice(a, alt_text);
-                    try out.appendSlice(a, "](");
-                    try out.appendSlice(a, img_src);
-                    try out.append(a, ')');
+                    try img.appendMarkdown(a, &out);
                     if (mapping) |m| try m.pictures.append(a, .{ .start = start, .end = out.items.len, .original_start = i, .original_end = gt + 1 });
                     i = gt + 1;
                     continue;
@@ -2317,7 +2355,6 @@ fn paintSingleBlock(
             const show_text = images.gallery.items.len == 0 or images.has_text;
             y += if (show_text) text_block: {
                 if (state) |ms| if (opts.blockCanCache(block.source.end, last)) {
-                    if (ms.prose_streams.fetchRemove(block_key)) |gone| gone.value.destroy();
                     var bh = std.hash.Wyhash.init(0xbf10c4);
                     bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
                     bh.update(std.mem.asBytes(&size));
@@ -2325,11 +2362,19 @@ fn paintSingleBlock(
                     const src_start = @min(src_end, block.source.start);
                     bh.update(doc.source[src_start..src_end]);
                     const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
-                    const cached = lookupCachedFlow(c, state, block_key, ck, c.serial) orelse blk: {
+                    const cached = if (lookupCachedFlow(c, state, block_key, ck, c.serial)) |hit| blk: {
+                        if (ms.prose_streams.fetchRemove(block_key)) |gone| gone.value.destroy();
+                        break :blk hit;
+                    } else blk: {
                         var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
                         flow.capture = true;
                         try spans(&flow, doc, block.spans, size, weight, prose, opts);
-                        try flow.layout(false);
+                        if (ms.prose_streams.fetchRemove(block_key)) |gone| {
+                            defer gone.value.destroy();
+                            try flow.layoutWithStreamingCache(gone.value, makeStreamingLayoutKey(c, flow_area.w, line_h, prose));
+                        } else {
+                            try flow.layout(false);
+                        }
                         break :blk try storeCachedFlow(state, f.s.allocator, block_key, &flow, ck, c.serial);
                     };
                     if (cached) |cf| {
@@ -2448,6 +2493,29 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
             }
 
             if (ms.doc_layouts.getPtr(key)) |cached| {
+                // Streaming -> settled incremental promotion: preserve all already-settled
+                // prefix offsets and only measure the remaining tail blocks (typically 1..2)
+                // instead of re-scanning the entire document from block 0 on turn completion.
+                if (use_settled and !cached.has_dynamic and
+                    cached.settled_blocks < doc.blocks.len and
+                    cached.matchesPrefix(cfg, doc, doc.blocks.len))
+                {
+                    cached.touched = c.serial;
+                    const valid_settled = cached.settled_blocks;
+                    cached.offsets.shrinkRetainingCapacity(valid_settled + 1);
+                    try cached.offsets.ensureTotalCapacity(f.s.allocator, doc.blocks.len + 1);
+                    var y = cached.offsets.items[valid_settled];
+                    var i = valid_settled;
+                    while (i < doc.blocks.len) : (i += 1) {
+                        const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, false, state, base, prose, opts);
+                        y += res.height;
+                        if (res.has_dynamic) cached.has_dynamic = true;
+                        cached.offsets.appendAssumeCapacity(y);
+                    }
+                    cached.doc_sig = cur_doc_sig;
+                    commitSettledPrefixMeta(cached, doc, doc.blocks.len);
+                }
+
                 // Fast path A: fully settled document exact match.
                 if (use_settled and std.meta.eql(cached.cfg, cfg) and
                     cached.settled_blocks == doc.blocks.len and
@@ -2911,10 +2979,86 @@ test "streaming Markdown skips settled off-screen blocks, never pollutes flow_ca
     try std.testing.expectEqual(uncached_h, fixture.last_measure_h);
     try std.testing.expectEqual(uncached_h, fixture.last_paint_h);
 
-    // 5) Settling destroys StreamingProseCache cleanly and promotes the final paragraph to flow_cache.
+    // 5) Settling destroys StreamingProseCache cleanly, promotes DocBlockLayout incrementally
+    //    without touching the 36 off-screen settled blocks, and promotes the final paragraph.
     fixture.streaming = false;
     t.ctx.requestFrame();
     try t.frame();
+    const settle_work = t.ctx.profiler.snapshot(8333).last_work;
+    try std.testing.expect(settle_work.flow_hits < 18);
     try std.testing.expectEqual(@as(usize, 0), fixture.md_state.prose_streams.count());
+    try std.testing.expectEqual(uncached_h, fixture.last_paint_h);
+}
+
+test "streaming code block promotes directly to CachedFlow on close without re-laying settled lines" {
+    const a = std.testing.allocator;
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        md_state: MarkdownState = .{},
+        streaming: bool = true,
+        last_measure_h: f32 = 0,
+        last_paint_h: f32 = 0,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            self.md_state.streaming_key = if (self.streaming) 0x57ea77 else null;
+            self.last_measure_h = try paintProse(&frame, 0x57ea77, &self.doc, rect(12, 0, 560, 0), false, &self.md_state, 15, c.palette.text, .{});
+            const sy = -@max(0.0, self.last_measure_h - 420.0);
+            self.last_paint_h = try paintProse(&frame, 0x57ea77, &self.doc, rect(12, sy, 560, 0), true, &self.md_state, 15, c.palette.text, .{});
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "test"),
+        .doc = md.Document.init(a),
+    };
+    defer fixture.md_state.deinit(a);
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+
+    var line_buf: [128]u8 = undefined;
+    for (0..24) |i| {
+        const s = try std.fmt.bufPrint(&line_buf, "Preceding paragraph #{d} before the code block.\n\n", .{i});
+        try fixture.doc.feed(s);
+    }
+    try fixture.doc.feed("```zig\n");
+    for (0..120) |i| {
+        const s = try std.fmt.bufPrint(&line_buf, "pub fn compute_{d}(x: usize) usize {{ return x + {d}; }}\n", .{ i, i });
+        try fixture.doc.feed(s);
+    }
+
+    const t = try b.ui.tester.Tester.init(a, 620, 480, true);
+    defer t.deinit();
+    t.ctx.profiler.setEnabled(true);
+    t.setView(Test.draw, &fixture);
+
+    // Stream frame with open 120-line code block populates StreamingCodeState.
+    try t.frame();
+    try std.testing.expectEqual(@as(usize, 1), fixture.md_state.code_tokens.count());
+    const builds_before_close = blk: {
+        var it = fixture.md_state.code_tokens.valueIterator();
+        break :blk it.next().?.*.layout_line_builds;
+    };
+    try std.testing.expectEqual(@as(usize, 120), builds_before_close);
+
+    // Close fence + end stream: must promote StreamingFlow directly into CachedFlow
+    // without touching the 24 off-screen preceding blocks or re-shaping 120 lines.
+    try fixture.doc.feed("```\n");
+    fixture.streaming = false;
+    t.ctx.requestFrame();
+    try t.frame();
+
+    const settle_work = t.ctx.profiler.snapshot(8333).last_work;
+    try std.testing.expect(settle_work.flow_hits < 12);
+    try std.testing.expectEqual(@as(usize, 0), fixture.md_state.code_tokens.count());
+    try std.testing.expectEqual(fixture.last_measure_h, fixture.last_paint_h);
+
+    // Exact height parity against a fresh uncached parse/layout of the closed code block.
+    var verify_frame = b.Frame{ .c = t.ctx, .s = &fixture.work, .store = &fixture.store, .snap = .{} };
+    const uncached_h = try paintProse(&verify_frame, 0x888888, &fixture.doc, rect(12, 0, 560, 0), false, null, 15, t.ctx.palette.text, .{});
+    try std.testing.expectEqual(uncached_h, fixture.last_measure_h);
     try std.testing.expectEqual(uncached_h, fixture.last_paint_h);
 }

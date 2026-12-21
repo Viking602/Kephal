@@ -81,7 +81,7 @@ test:
 	rc=0; for p in $$p1 $$p2 $$p3 $$p4 $$p5; do wait $$p || rc=1; done; exit $$rc
 
 test-shared:
-	cd shared && zig build test --test-timeout $(TEST_TIMEOUT)
+	cd shared && zig build test test-h3 --test-timeout $(TEST_TIMEOUT)
 
 test-daemon:
 	cd daemon && zig build test --test-timeout $(TEST_TIMEOUT)

@@ -38,14 +38,23 @@ fn firstNonEmpty(a: []const u8, b: []const u8) []const u8 {
     return if (ta.len > 0) ta else trim(b);
 }
 
-/// Port of Go domain.NormalizePermissionMode. Empty and unknown values give "full-access".
-pub fn normalizeMode(raw: []const u8) []const u8 {
+/// Strict parser for values entering via thread.create, thread.config and thread.mode.
+/// Empty means no choice. The caller decides which default is appropriate.
+pub fn parseMode(raw: []const u8) ?[]const u8 {
     const m = trim(raw);
     const eq = std.ascii.eqlIgnoreCase;
+    if (m.len == 0) return "";
+    if (eq(m, "full-access") or eq(m, "bypass") or eq(m, "bypasspermissions") or eq(m, "yolo")) return "full-access";
     if (eq(m, "approval-required") or eq(m, "default") or eq(m, "ask") or eq(m, "supervised") or eq(m, "plan")) return "approval-required";
     if (eq(m, "auto-accept-edits") or eq(m, "acceptedits") or eq(m, "accept-edits") or eq(m, "auto_edit")) return "auto-accept-edits";
     if (eq(m, "auto") or eq(m, "auto-review")) return "auto";
-    return "full-access";
+    return null;
+}
+
+/// Preserve the historical preview default for old threads and settings.
+pub fn normalizeMode(raw: []const u8) []const u8 {
+    const mode = parseMode(raw) orelse return "full-access";
+    return if (mode.len == 0) "full-access" else mode;
 }
 
 /// Port of Go domain.EffectiveMode.
@@ -100,10 +109,7 @@ pub fn configFromSettings(settings: ?std.json.Value, runtime_id: []const u8) Con
     };
 }
 
-fn strField(o: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = o.get(key) orelse return "";
-    return if (v == .string) trim(v.string) else "";
-}
+const strField = @import("shared").fields.trimmedString;
 
 const Args = std.ArrayList([]const u8);
 
@@ -148,7 +154,7 @@ pub fn formatCommandAlloc(a: Allocator, exe: []const u8, args: []const []const u
     return out.toOwnedSlice(a);
 }
 
-fn isDimAppServerPath(path: []const u8) bool {
+pub fn isDimAppServerPath(path: []const u8) bool {
     var base = std.fs.path.basename(path);
     if (std.ascii.endsWithIgnoreCase(base, ".exe")) base = base[0 .. base.len - 4];
     return std.ascii.eqlIgnoreCase(base, "dim-app-server");

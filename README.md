@@ -266,7 +266,7 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
 │   ├── github/              # PR & Issue panels backed by `gh` CLI queries
 │   ├── sandbox/             # OS sandbox detection, policy preview & self-test
 │   ├── judge/               # System-1 judgment HTTP client
-│   ├── net/                 # Outbound HTTP/HTTP2/SSE client (libcurl / WinHTTP) & proxy detection
+│   ├── net/                 # Outbound HTTP, SSE, WebSocket adapters and proxy detection
 │   ├── mcp/                 # MCP stdio <-> IPC bridges (`mcp`, `browser-mcp`, `computer-mcp`)
 │   └── updater/             # GitHub release check, SHA-256 verification & atomic self-replace
 ├── gui/src/                 # Pure-Zig `kephal-gui` desktop app (Direct3D 11 on Windows, Metal on macOS, Vulkan 1.3 on Linux)
@@ -280,7 +280,7 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
 │   └── platform/            # Windows (Win32 + WinRT Toast), macOS & Linux (Wayland) backends
 ├── browser-engine/src/      # Pure-Zig out-of-process CEF 158 engine (`kephal-browser-engine`)
 ├── installer/src/           # Pure-Zig single-file self-extracting Windows installer
-├── shared/src/              # Shared IPC transport, framing, protocol types, model display-name resolver & SHM ring buffer
+├── shared/src/              # HTTP/1.1, HTTP/2, HTTP/3 over QUIC, WebSocket, IPC, model names and SHM ring buffer
 ├── protocol/                # IPC wire contract & RPC golden fixtures
 ├── assets/                  # Brand marks, icons, provider catalog & CUA tool schemas
 ├── third_party/             # Vendored C sources: sqlite3, zstd & qrcodegen
@@ -307,6 +307,7 @@ Additional technical documentation:
 - [Lifecycle Hooks (`docs/lifecycle-hooks.md`)](docs/lifecycle-hooks.md)
 - [OS Sandboxing (`docs/sandboxing.md`)](docs/sandboxing.md)
 - [Terminal Panes (`docs/terminal-panes.md`)](docs/terminal-panes.md)
+- [Shared HTTP client and benchmarks (Chinese)](docs/http-client.md)
 - [Acceptance Notes (`docs/acceptance.md`)](docs/acceptance.md)
 
 ## License

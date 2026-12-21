@@ -468,6 +468,139 @@ pub const StreamingFlow = struct {
         self.laid_lines += 1;
     }
 
+    /// Promote an incrementally laid-out streaming code block (plus its optional
+    /// trailing unterminated line) directly into an immutable `CachedFlow` without
+    /// re-tokenizing, re-shaping, or re-wrapping already-settled lines.
+    pub fn toCached(
+        self: *const StreamingFlow,
+        allocator: A,
+        full_bytes: []const u8,
+        tail_flow: ?*const Flow,
+        tail_byte_offset: usize,
+        cache_key: CacheKey,
+        touched: u64,
+    ) !*CachedFlow {
+        const cached_flow = try allocator.create(CachedFlow);
+        errdefer allocator.destroy(cached_flow);
+
+        const base_frags = self.fragments.items;
+        const base_rows = self.rows.items;
+        const tail_frags = if (tail_flow) |tf| tf.fragments.items else &.{};
+        const tail_rows = if (tail_flow) |tf| tf.rows.items else &.{};
+        const total_frags = base_frags.len + tail_frags.len;
+        const total_rows = base_rows.len + tail_rows.len;
+
+        const frag_off: usize = 0;
+        const row_off = std.mem.alignForward(usize, frag_off + total_frags * @sizeOf(Fragment), @alignOf(Row));
+        const bytes_off = row_off + total_rows * @sizeOf(Row);
+        var str_off = bytes_off + full_bytes.len;
+        for (base_frags) |src| {
+            if (src.run.style.file) |p| str_off += p.len;
+            if (src.run.style.url) |u| str_off += u.len;
+        }
+        for (tail_frags) |src| {
+            if (src.run.style.file) |p| str_off += p.len;
+            if (src.run.style.url) |u| str_off += u.len;
+        }
+        const backing: []align(cached_flow_align) u8 = if (str_off > 0)
+            try allocator.alignedAlloc(u8, .fromByteUnits(cached_flow_align), str_off)
+        else
+            &.{};
+        errdefer if (backing.len > 0) allocator.free(backing);
+
+        const frags: []Fragment = if (total_frags > 0)
+            @as([*]Fragment, @ptrCast(@alignCast(backing.ptr + frag_off)))[0..total_frags]
+        else
+            &.{};
+        const rows: []Row = if (total_rows > 0)
+            @as([*]Row, @ptrCast(@alignCast(backing.ptr + row_off)))[0..total_rows]
+        else
+            &.{};
+        const bytes: []u8 = if (full_bytes.len > 0)
+            backing[bytes_off..][0..full_bytes.len]
+        else
+            &.{};
+        if (full_bytes.len > 0) @memcpy(bytes, full_bytes);
+        if (base_rows.len > 0) @memcpy(rows[0..base_rows.len], base_rows);
+        for (tail_rows, rows[base_rows.len..]) |r, *dst_r| {
+            dst_r.* = .{
+                .start = r.start + tail_byte_offset,
+                .first = r.first + base_frags.len,
+                .end = r.end + base_frags.len,
+            };
+        }
+
+        var cursor = bytes_off + full_bytes.len;
+        for (base_frags, frags[0..base_frags.len]) |src, *dst| {
+            dst.* = src;
+            if (src.run.style.file) |p| {
+                const copy = backing[cursor..][0..p.len];
+                @memcpy(copy, p);
+                cursor += p.len;
+                dst.run.style.file = copy;
+            }
+            if (src.run.style.url) |u| {
+                const copy = backing[cursor..][0..u.len];
+                @memcpy(copy, u);
+                cursor += u.len;
+                dst.run.style.url = copy;
+            }
+            dst.tabbed = if (src.tabbed != null) bytes[dst.start..dst.end] else null;
+            dst.line = src.line.retain();
+        }
+        if (tail_flow) |tf| {
+            for (tail_frags, frags[base_frags.len..]) |src, *dst| {
+                dst.* = src;
+                dst.start += tail_byte_offset;
+                dst.end += tail_byte_offset;
+                dst.run.start += tail_byte_offset;
+                dst.run.end += tail_byte_offset;
+                dst.run.control_start += tail_byte_offset;
+                dst.run.source_start += tail_byte_offset;
+                dst.x -= tf.area.x;
+                dst.box.x -= tf.area.x;
+                dst.box.y = (src.box.y - tf.area.y) + self.height;
+                dst.baseline = (src.baseline - tf.area.y) + self.height;
+                if (src.run.style.file) |p| {
+                    const copy = backing[cursor..][0..p.len];
+                    @memcpy(copy, p);
+                    cursor += p.len;
+                    dst.run.style.file = copy;
+                }
+                if (src.run.style.url) |u| {
+                    const copy = backing[cursor..][0..u.len];
+                    @memcpy(copy, u);
+                    cursor += u.len;
+                    dst.run.style.url = copy;
+                }
+                dst.tabbed = if (src.tabbed != null) bytes[dst.start..dst.end] else null;
+                dst.line = src.line.retain();
+            }
+        }
+
+        const tail_h: f32 = if (tail_flow) |tf| tf.height else 0;
+        const first_baseline: f32 = if (base_rows.len > 0)
+            self.first_baseline
+        else if (tail_flow) |tf|
+            tf.first_baseline - tf.area.y
+        else
+            0;
+        cached_flow.* = .{
+            .allocator = allocator,
+            .backing = backing,
+            .refs = 1,
+            .key = cache_key,
+            .touched = touched,
+            .bytes = bytes,
+            .rows = rows,
+            .fragments = frags,
+            .height = self.height + tail_h,
+            .first_baseline = first_baseline,
+            .line = self.line,
+        };
+        return cached_flow;
+    }
+
     fn emitCodeFragment(
         f: *b.Frame,
         frag: Fragment,

@@ -507,15 +507,74 @@ pub const CefTab = struct {
         }
     }
 
-    fn sendMouseMove(self: *CefTab, x: i32, y: i32, mods: u32, leave: bool) void {
+    fn heldMouseButton(mods: u32) i32 {
+        if ((mods & t.event_flag_left_mouse_button) != 0) return t.mbt_left;
+        if ((mods & t.event_flag_right_mouse_button) != 0) return t.mbt_right;
+        if ((mods & t.event_flag_middle_mouse_button) != 0) return t.mbt_middle;
+        return t.mouse_button_none;
+    }
+
+    fn sendMouseMove(self: *CefTab, x_in: f32, y_in: f32, mods: u32, leave: bool) void {
         const h = self.host orelse return;
-        const ev: t.MouseEvent = .{ .x = x, .y = y, .modifiers = mods };
+        const x = finiteF32(x_in);
+        const y = finiteF32(y_in);
+        if (h.send_mouse_event) |send_fn| {
+            const ev: t.MouseInputEvent = .{
+                .size = @sizeOf(t.MouseInputEvent),
+                .type = if (leave) t.mouse_event_leave else t.mouse_event_move,
+                .modifiers = mods,
+                .timestamp = 0,
+                .x = x,
+                .y = y,
+                .screen_x = x,
+                .screen_y = y,
+                .button = if (leave) t.mouse_button_none else heldMouseButton(mods),
+                .click_count = 0,
+                .pointer_type = t.pointer_type_mouse,
+                .pointer_id = std.math.maxInt(i32),
+                .pressure = std.math.nan(f32),
+                .device_id = -1,
+            };
+            send_fn(h, &ev);
+            return;
+        }
+        const ev: t.MouseEvent = .{
+            .x = @intFromFloat(@round(x)),
+            .y = @intFromFloat(@round(y)),
+            .modifiers = mods,
+        };
         if (h.send_mouse_move_event) |f| f(h, &ev, if (leave) 1 else 0);
     }
 
-    fn sendMouseClick(self: *CefTab, x: i32, y: i32, btn: c_int, up: bool, clicks: c_int, mods: u32) void {
+    fn sendMouseClick(self: *CefTab, x_in: f32, y_in: f32, btn: c_int, up: bool, clicks: c_int, mods: u32) void {
         const h = self.host orelse return;
-        const ev: t.MouseEvent = .{ .x = x, .y = y, .modifiers = mods };
+        const x = finiteF32(x_in);
+        const y = finiteF32(y_in);
+        if (h.send_mouse_event) |send_fn| {
+            const ev: t.MouseInputEvent = .{
+                .size = @sizeOf(t.MouseInputEvent),
+                .type = if (up) t.mouse_event_up else t.mouse_event_down,
+                .modifiers = mods,
+                .timestamp = 0,
+                .x = x,
+                .y = y,
+                .screen_x = x,
+                .screen_y = y,
+                .button = btn,
+                .click_count = @max(1, clicks),
+                .pointer_type = t.pointer_type_mouse,
+                .pointer_id = std.math.maxInt(i32),
+                .pressure = std.math.nan(f32),
+                .device_id = -1,
+            };
+            send_fn(h, &ev);
+            return;
+        }
+        const ev: t.MouseEvent = .{
+            .x = @intFromFloat(@round(x)),
+            .y = @intFromFloat(@round(y)),
+            .modifiers = mods,
+        };
         if (h.send_mouse_click_event) |f| f(h, &ev, btn, if (up) 1 else 0, clicks);
     }
 
@@ -1027,6 +1086,7 @@ pub const CefBackend = struct {
         if (std.mem.eql(u8, msg.type, "hello")) {
             const role: hub_mod.Role = if (std.mem.eql(u8, msg.role, "surface")) .surface else .control;
             self.hub.setRole(client_id, role);
+            platform.debugLog(self.a, "hello cid={d} role={s} pid={d} tabs={d}", .{ client_id, @tagName(role), msg.pid, self.tabs.count() });
             var buf: [256]u8 = undefined;
             if (std.fmt.bufPrint(
                 &buf,
@@ -1065,8 +1125,14 @@ pub const CefBackend = struct {
             return true;
         }
         if (std.mem.eql(u8, msg.type, "focus_tab")) {
-            self.focused_tab = msg.tab_id;
-            if (self.tabs.get(msg.tab_id)) |tab| tab.setFocus(msg.focused or true);
+            const focused = msg.focused orelse true;
+            if (focused) {
+                self.focused_tab = msg.tab_id;
+            } else if (self.focused_tab == msg.tab_id) {
+                self.focused_tab = 0;
+            }
+            platform.debugLog(self.a, "focus_tab cid={d} tab={d} focused={}", .{ client_id, msg.tab_id, focused });
+            if (self.tabs.get(msg.tab_id)) |tab| tab.setFocus(focused);
             return true;
         }
         if (std.mem.eql(u8, msg.type, "set_visible_tabs")) {
@@ -1182,7 +1248,7 @@ pub const CefBackend = struct {
         }
         if (std.mem.eql(u8, msg.type, "mouse_move")) {
             if (self.tabs.get(msg.tab_id)) |tab| {
-                tab.sendMouseMove(@intFromFloat(@round(msg.x)), @intFromFloat(@round(msg.y)), cefMods(msg.mods) | tab.held_buttons, msg.leave);
+                tab.sendMouseMove(msg.x, msg.y, cefMods(msg.mods) | tab.held_buttons, msg.leave);
             }
             return true;
         }
@@ -1204,7 +1270,12 @@ pub const CefBackend = struct {
                     tab.setFocus(true);
                 }
                 const clicks: c_int = if (msg.clicks == 0) 1 else @intCast(msg.clicks);
-                tab.sendMouseClick(@intFromFloat(@round(msg.x)), @intFromFloat(@round(msg.y)), mbt, msg.up, clicks, cefMods(msg.mods) | tab.held_buttons);
+                platform.debugLog(self.a, "mouse_button cid={d} tab={d} btn={s} up={} clicks={d} pos=({d:.1},{d:.1}) view=({d:.0}x{d:.0}@{d:.2}) host={}", .{
+                    client_id, msg.tab_id, msg.button, msg.up, clicks, msg.x, msg.y, tab.width_pt, tab.height_pt, tab.scale, tab.host != null,
+                });
+                tab.sendMouseClick(msg.x, msg.y, mbt, msg.up, clicks, cefMods(msg.mods) | tab.held_buttons);
+            } else {
+                platform.debugLog(self.a, "mouse_button DROPPED unknown tab={d} cid={d}", .{ msg.tab_id, client_id });
             }
             return true;
         }
@@ -1315,7 +1386,8 @@ pub const CefBackend = struct {
         const zoom: f64 = if (msg.factor > 0) msg.factor else 1.0;
         const trimmed_url = std.mem.trim(u8, msg.url, " \t\r\n");
         const is_blank = trimmed_url.len == 0 or std.ascii.eqlIgnoreCase(trimmed_url, "about:blank");
-        const is_awake = msg.focused or self.visible_tabs.contains(msg.tab_id) or self.unthrottled_tabs.contains(msg.tab_id);
+        const is_focused = msg.focused orelse false;
+        const is_awake = is_focused or self.visible_tabs.contains(msg.tab_id) or self.unthrottled_tabs.contains(msg.tab_id);
 
         const shm_dir = std.fs.path.join(self.a, &.{ self.profile_dir, "shm" }) catch return;
         defer self.a.free(shm_dir);
@@ -1352,7 +1424,7 @@ pub const CefBackend = struct {
             tab.destroy();
             return;
         };
-        if (msg.focused) self.focused_tab = msg.tab_id;
+        if (is_focused) self.focused_tab = msg.tab_id;
 
         const init_url = if (self.language.len > 0 and !is_blank) "" else msg.url;
         const br = lib.createBrowserSync(&handlers.client.h, init_url, self.pane_fps, req_ctx);
@@ -1364,7 +1436,7 @@ pub const CefBackend = struct {
             return;
         }
         tab.attachBrowser(br.?);
-        if (msg.focused and is_awake) tab.setFocus(true);
+        if (is_focused and is_awake) tab.setFocus(true);
         self.applyPageLanguage(tab);
         self.sendInternalCdpRaw(tab, "Runtime.enable", "{}");
         self.sendInternalCdpRaw(tab, "Log.enable", "{}");

@@ -1,6 +1,7 @@
 const std = @import("std");
 const b = @import("mod.zig");
 const Str = []const u8;
+const policy = b.app.model_policy;
 
 pub fn canonical(raw: Str) Str {
     return b.fallback(b.p.canonicalRuntimeId(raw), raw);
@@ -11,7 +12,7 @@ pub fn runtimeID(rt: b.p.RuntimeInfo) Str {
 }
 
 /// Runtime ids in display order. The model picker and the terminal "+" menu read this one list.
-pub const runtime_order = [_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" };
+pub const runtime_order = policy.runtime_order;
 
 pub fn runtimeName(id: Str) Str {
     inline for (.{ .{ "codex", "OpenAI (Codex)" }, .{ "agy", "AGY" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "Pi" }, .{ "opencode", "OpenCode" } }) |pair| {
@@ -134,37 +135,24 @@ pub const Row = struct {
 pub const custom_provider_agents = b.p.custom_provider_agents;
 
 /// Agents permitted to reuse shared Codex OAuth sessions (ONLY Codex OAuth may be shared; never `agy`).
-pub const codex_oauth_shared_agents = [_]Str{ "dim", "pi", "opencode" };
+pub const codex_oauth_shared_agents = policy.codex_oauth_shared_agents;
 
 pub fn opencodeInstalled(f: *const b.Frame) bool {
-    for (f.s.runtimes) |rt| {
-        if (b.same(runtimeID(rt), "opencode") and rt.Available) return true;
-    }
-    return false;
+    return policy.opencodeInstalled(f.s.runtimes);
 }
 
-pub fn isOpenCodeGoId(raw: Str) bool {
-    const t = std.mem.trim(u8, raw, " \t\r\n");
-    return std.ascii.eqlIgnoreCase(t, "opencode-go") or std.ascii.startsWithIgnoreCase(t, "opencode-go-");
-}
+pub const isOpenCodeGoProvider = policy.isOpenCodeGoProvider;
 
-pub fn isOpenCodeGoUrl(raw: Str) bool {
-    const u = std.mem.trim(u8, raw, " \t\r\n");
-    if (u.len == 0) return false;
-    return b.contains(u, "/inference/go") or b.contains(u, "/zen/go");
-}
-
-pub fn isOpenCodeGoProvider(p: b.p.ProviderConfig) bool {
-    return isOpenCodeGoId(p.id) or isOpenCodeGoUrl(p.base_url);
+fn accounts(f: *const b.Frame) policy.Accounts {
+    return .{
+        .runtimes = f.s.runtimes,
+        .providers = if (f.store.settings) |sets| sets.value.settings.model_providers orelse &.{} else &.{},
+        .oauth = f.s.provider_oauth,
+    };
 }
 
 pub fn isOpenCodeGoProviderId(f: *const b.Frame, provider_id: Str) bool {
-    if (provider_id.len == 0) return false;
-    if (isOpenCodeGoId(provider_id)) return true;
-    if (f.store.settings) |sets| for (sets.value.settings.model_providers orelse &.{}) |p| {
-        if (b.same(p.id, provider_id)) return isOpenCodeGoProvider(p);
-    };
-    return false;
+    return policy.isOpenCodeGoProviderId(accounts(f).providers, provider_id);
 }
 
 pub fn providerDisplayName(f: *const b.Frame, provider_id: Str) Str {
@@ -174,15 +162,7 @@ pub fn providerDisplayName(f: *const b.Frame, provider_id: Str) Str {
     return provider_id;
 }
 
-fn modelAllowsRuntime(m: b.p.CustomModelEntry, runtime: Str) bool {
-    if (m.agents) |agents| if (agents.len > 0) {
-        for (agents) |allowed| {
-            if (b.same(runtime, canonical(allowed))) return true;
-        }
-        return false;
-    };
-    return true;
-}
+const modelAllowsRuntime = policy.modelAllowsRuntime;
 
 fn appendProviderModelRow(
     cat: *Catalog,
@@ -221,85 +201,16 @@ pub const Group = struct {
     rows: std.ArrayList(Row) = .empty,
 };
 
-pub fn officialAccount(runtime_id: Str, account: b.p.AccountInfo) bool {
-    if (!account.isUsable()) return false;
-    const method = std.mem.trim(u8, account.auth_method, " \r\n\t");
-    const endpoint = std.mem.trim(u8, account.endpoint, " \r\n\t");
-    if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return false;
-    for ([_]Str{
-        "custom_providers", "custom_provider",   "codex_bridge",
-        "auth_token",       "api_key",           "apikey",
-        "openai_api_key",   "anthropic_api_key", "gemini-api-key",
-        "gemini_api_key",   "bearer",            "token",
-        "none",             "unknown",
-    }) |blocked| {
-        if (std.ascii.eqlIgnoreCase(method, blocked)) return false;
-    }
-    return true;
-}
-
-fn providerConfigExpired(f: *const b.Frame, provider_id: Str) bool {
-    if (provider_id.len == 0) return false;
-    if (f.store.settings) |sets| for (sets.value.settings.model_providers orelse &.{}) |p| {
-        if (b.same(p.id, provider_id)) return b.p.providerOAuthExpired(p, f.s.provider_oauth);
-    };
-    for (f.s.provider_oauth) |st| {
-        if (b.same(st.provider_id, provider_id)) return st.isExpired();
-    }
-    return false;
-}
+pub const officialAccount = policy.officialAccount;
 
 pub fn selectionAccountExpired(f: *const b.Frame, selected: b.Model) bool {
-    if (selected.provider.len > 0) return providerConfigExpired(f, selected.provider);
-    const rt_id = canonical(selected.runtime);
-    if (std.ascii.startsWithIgnoreCase(selected.model, "openai-codex/")) {
-        // Shared Codex OAuth model on dim/pi/opencode (or Pi's own openai-codex OAuth).
-        if (b.same(rt_id, "pi")) {
-            for (f.s.runtimes) |rt| {
-                if (b.same(runtimeID(rt), "pi")) {
-                    if (rt.Account) |acc| {
-                        if (b.p.modelBelongsToExpiredOAuthProvider("pi", selected.model, acc)) return true;
-                        for (acc.oauth_providers orelse &.{}) |op| {
-                            if (b.same(op.id, "openai-codex") and op.isUsable()) return false;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        for (f.s.runtimes) |rt| {
-            if (!b.same(runtimeID(rt), "codex")) continue;
-            if (rt.Account) |acc| return acc.isExpired() or !officialAccount("codex", acc);
-            return false;
-        }
-    }
-    for (f.s.runtimes) |rt| {
-        if (!b.same(runtimeID(rt), rt_id)) continue;
-        const acc = rt.Account orelse return false;
-        if (b.same(rt_id, "opencode")) {
-            return b.p.modelBelongsToExpiredOAuthProvider(rt_id, selected.model, acc);
-        }
-        if (b.same(rt_id, "pi")) {
-            if (acc.isExpired()) return true;
-            return b.p.modelBelongsToExpiredOAuthProvider(rt_id, selected.model, acc);
-        }
-        return acc.isExpired();
-    }
-    return false;
+    const state = accounts(f);
+    if (selected.provider.len > 0) return state.providerExpired(selected.provider);
+    return state.runtimeExpired(canonical(selected.runtime), selected.model);
 }
 
-pub fn modelUsableForRuntime(f: *const b.Frame, rt: b.p.RuntimeInfo, m: b.p.ModelInfo) bool {
-    const id = runtimeID(rt);
-    if (m.custom_provider_id.len > 0) {
-        return !providerConfigExpired(f, m.custom_provider_id);
-    }
-    const acc = rt.Account orelse return true;
-    if (b.same(id, "opencode")) {
-        return !b.p.modelBelongsToExpiredOAuthProvider(id, m.id, acc);
-    }
-    if (!rt.Available or acc.isExpired() or !officialAccount(id, acc)) return false;
-    if (b.same(id, "pi") and b.p.modelBelongsToExpiredOAuthProvider(id, m.id, acc)) return false;
-    return true;
+pub fn modelUsableForRuntime(f: *const b.Frame, rt: b.p.RuntimeInfo, model: b.p.ModelInfo) bool {
+    return accounts(f).usable(rt, model);
 }
 
 pub const Catalog = struct {

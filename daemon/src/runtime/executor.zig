@@ -13,6 +13,7 @@ const discover = @import("discover.zig");
 const auth_probe = @import("auth.zig");
 const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
+const turn_watchdog = @import("turn_watchdog.zig");
 const dim_live = @import("dim_live.zig");
 const dim_steer = @import("dim_steer.zig");
 pub const session_handoff = @import("handoff.zig");
@@ -69,6 +70,10 @@ pub const LiveTurnSpec = struct {
     branch: bool = false,
     /// Planned handoff mode/watermark resolved before executing the turn.
     handoff_plan: session_handoff.Plan = .{},
+    /// Optional background handoff prefetch (overlapped with child spawn & handshake; not owned by LiveTurnSpec.deinit).
+    handoff_prefetch: ?*session_handoff.Prefetch = null,
+    /// Byte length of `<kephal_*>` / native-cache prefix prepended ahead of the user prompt.
+    handoff_prefix_len: usize = 0,
     /// Pre-handoff user prompt slice preserved for Codex `thread/inject_items` and resume-failure upgrade.
     raw_prompt: []const u8 = "",
     /// OS sandbox of the agent CLI for this turn (set by runLiveTurnThread, not owned).
@@ -224,6 +229,7 @@ const LiveSink = struct {
     model: []const u8 = "",
     epoch: u64 = 0,
     turn_start_ms: i64 = 0,
+    watchdog: ?*turn_watchdog.TurnStallWatchdog = null,
     outcome: ExecutionOutcome = .{},
     assistant_seq: i64 = 0,
     assistant_id: [64]u8 = undefined,
@@ -261,6 +267,10 @@ const LiveSink = struct {
     usage_has_data: bool = false,
     tool_seqs: std.StringHashMapUnmanaged(ToolState) = .empty,
     plan_seqs: std.StringHashMapUnmanaged(PlanState) = .empty,
+    /// Item-ID-tracked streaming text/reasoning messages (e.g. Codex `itemId`, OpenCode part ID)
+    /// so out-of-band tool updates or background subagent events never split one message mid-sentence.
+    assistant_items: std.StringHashMapUnmanaged(TextItemState) = .empty,
+    reasoning_items: std.StringHashMapUnmanaged(TextItemState) = .empty,
     /// Set atomically by `tryDeliverSteer` so post-steer output closes any open
     /// pre-steer assistant/reasoning bubble and opens a fresh block strictly below
     /// the steering bubble in chronological order.
@@ -295,6 +305,36 @@ const LiveSink = struct {
         started_len: usize = 0,
     };
 
+    const TextItemState = struct {
+        seq: i64,
+        id: [64]u8 = undefined,
+        id_len: usize = 0,
+        started_at: [32]u8 = undefined,
+        started_len: usize = 0,
+        buf: std.ArrayList(u8) = .empty,
+        last_persist_ms: i64 = 0,
+        dirty: bool = false,
+        done: bool = false,
+    };
+
+    fn deinitTextItems(self: *LiveSink, map: *std.StringHashMapUnmanaged(TextItemState)) void {
+        var it = map.iterator();
+        while (it.next()) |kv| {
+            self.a.free(kv.key_ptr.*);
+            kv.value_ptr.buf.deinit(self.a);
+        }
+        map.deinit(self.a);
+    }
+
+    fn clearTextItems(self: *LiveSink, map: *std.StringHashMapUnmanaged(TextItemState)) void {
+        var it = map.iterator();
+        while (it.next()) |kv| {
+            self.a.free(kv.key_ptr.*);
+            kv.value_ptr.buf.deinit(self.a);
+        }
+        map.clearRetainingCapacity();
+    }
+
     fn deinit(self: *LiveSink) void {
         self.flushDirtyStreaming();
         self.assistant_buf.deinit(self.a);
@@ -302,6 +342,8 @@ const LiveSink = struct {
         if (self.assistant_item_id.len > 0) self.a.free(self.assistant_item_id);
         if (self.reasoning_item_id.len > 0) self.a.free(self.reasoning_item_id);
         if (self.usage_json.len > 0) self.a.free(self.usage_json);
+        self.deinitTextItems(&self.assistant_items);
+        self.deinitTextItems(&self.reasoning_items);
         var it = self.tool_seqs.iterator();
         while (it.next()) |kv| {
             self.a.free(kv.key_ptr.*);
@@ -322,6 +364,37 @@ const LiveSink = struct {
         slot.* = if (id.len > 0) (self.a.dupe(u8, id) catch &.{}) else &.{};
     }
 
+    fn isWatchdogSettled(self: *const LiveSink) bool {
+        return if (self.watchdog) |wd| wd.isSettled() else false;
+    }
+
+    fn syncWatchdogOpenTools(self: *LiveSink) void {
+        const wd = self.watchdog orelse return;
+        var summary: turn_watchdog.OpenToolsSummary = .{};
+        var it = self.tool_seqs.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.done) continue;
+            if (turn_watchdog.isCommandToolTitle(kv.value_ptr.title)) {
+                summary.command_count += 1;
+                if (summary.sample_command.len == 0) summary.sample_command = kv.value_ptr.title;
+            } else {
+                summary.other_count += 1;
+            }
+        }
+        wd.syncOpenTools(summary);
+    }
+
+    fn emitDiagnosticWarning(self: *LiveSink, msg: []const u8) void {
+        const trimmed = std.mem.trim(u8, msg, " \t\r\n");
+        if (trimmed.len == 0) return;
+        const seq = self.allocSeq();
+        var eid_buf: [64]u8 = undefined;
+        const eid = std.fmt.bufPrint(&eid_buf, "{s}-diag-{d}", .{ self.run_id, seq }) catch "diag";
+        var ts_buf: [32]u8 = undefined;
+        const ts = formatIsoNowBuf(&ts_buf);
+        self.upsertEntry(eid, seq, "diagnostic", "warning", trimmed, "completed", ts, ts, null);
+    }
+
     fn onEvent(ctx_ptr: *anyopaque, ev: core.TurnEvent) void {
         const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
         switch (ev.kind) {
@@ -329,6 +402,8 @@ const LiveSink = struct {
                 if (self.pending_steer_split.swap(false, .acq_rel)) {
                     self.finishReasoningIfOpen();
                     self.finishAssistantIfOpen();
+                    self.clearTextItems(&self.reasoning_items);
+                    self.clearTextItems(&self.assistant_items);
                 }
             },
             else => {},
@@ -342,19 +417,65 @@ const LiveSink = struct {
             },
             .stream_activity => {
                 self.noteStreamDelta();
+                if (self.watchdog) |wd| wd.noteActivity();
             },
             .stream_pause => {
                 self.closeStreamSpan();
                 self.flushDirtyStreaming();
+                if (self.watchdog) |wd| wd.noteActivity();
             },
             .text_delta => {
                 if (ev.text.len == 0) return;
                 self.finishReasoningIfOpen();
-                if (self.assistant_seq != 0 and ev.id.len > 0 and self.assistant_item_id.len > 0 and !std.mem.eql(u8, ev.id, self.assistant_item_id)) {
-                    self.finishAssistantIfOpen();
-                }
                 self.noteStreamDelta();
                 self.outcome.text_bytes += ev.text.len;
+                if (self.watchdog) |wd| wd.noteReplyDelta(ev.text);
+                if (ev.id.len > 0) {
+                    self.finishAnonymousAssistantIfOpen();
+                    const existed = self.assistant_items.contains(ev.id);
+                    if (!existed) {
+                        self.finishOpenTextItems(&self.assistant_items, "assistant", "", ev.id);
+                    }
+                    const gop = self.assistant_items.getOrPut(self.a, ev.id) catch return;
+                    const newly_started = !gop.found_existing;
+                    if (newly_started) {
+                        const k_dup = self.a.dupe(u8, ev.id) catch {
+                            _ = self.assistant_items.remove(ev.id);
+                            return;
+                        };
+                        gop.key_ptr.* = k_dup;
+                        const seq = self.allocSeq();
+                        var item: TextItemState = .{ .seq = seq };
+                        const s = std.fmt.bufPrint(&item.id, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
+                        item.id_len = s.len;
+                        const ts = formatIsoNowBuf(&item.started_at);
+                        item.started_len = ts.len;
+                        gop.value_ptr.* = item;
+                    } else {
+                        gop.value_ptr.done = false;
+                    }
+                    gop.value_ptr.buf.appendSlice(self.a, ev.text) catch return;
+                    const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                    if (newly_started or now_ms - gop.value_ptr.last_persist_ms >= stream_persist_interval_ms) {
+                        gop.value_ptr.dirty = false;
+                        gop.value_ptr.last_persist_ms = now_ms;
+                        self.upsertEntry(
+                            gop.value_ptr.id[0..gop.value_ptr.id_len],
+                            gop.value_ptr.seq,
+                            "assistant",
+                            "",
+                            gop.value_ptr.buf.items,
+                            "inProgress",
+                            gop.value_ptr.started_at[0..gop.value_ptr.started_len],
+                            "",
+                            null,
+                        );
+                    } else {
+                        gop.value_ptr.dirty = true;
+                    }
+                    return;
+                }
+                self.finishOpenTextItems(&self.assistant_items, "assistant", "", "");
                 const newly_started = self.assistant_seq == 0;
                 if (newly_started) {
                     self.assistant_buf.clearRetainingCapacity();
@@ -363,9 +484,7 @@ const LiveSink = struct {
                     self.assistant_id_len = s.len;
                     const ts = formatIsoNowBuf(&self.assistant_started_at);
                     self.assistant_started_len = ts.len;
-                    self.setItemId(&self.assistant_item_id, ev.id);
-                } else if (self.assistant_item_id.len == 0 and ev.id.len > 0) {
-                    self.setItemId(&self.assistant_item_id, ev.id);
+                    self.setItemId(&self.assistant_item_id, "");
                 }
                 self.assistant_buf.appendSlice(self.a, ev.text) catch return;
                 const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
@@ -390,12 +509,64 @@ const LiveSink = struct {
             .text_end => {
                 if (self.stream_span_start_ms > 0) self.noteStreamDelta();
                 self.finishReasoningIfOpen();
-                if (self.assistant_seq != 0) {
+                if (ev.id.len > 0) {
+                    if (self.assistant_items.getPtr(ev.id)) |item| {
+                        if (item.buf.items.len == 0 and ev.text.len > 0) {
+                            self.outcome.text_bytes += ev.text.len;
+                            item.buf.appendSlice(self.a, ev.text) catch {};
+                        }
+                        if (!item.done or item.dirty) {
+                            item.done = true;
+                            item.dirty = false;
+                            self.closeStreamSpan();
+                            var end_buf: [32]u8 = undefined;
+                            const ended = formatIsoNowBuf(&end_buf);
+                            self.upsertEntry(
+                                item.id[0..item.id_len],
+                                item.seq,
+                                "assistant",
+                                "",
+                                item.buf.items,
+                                "completed",
+                                item.started_at[0..item.started_len],
+                                ended,
+                                null,
+                            );
+                        }
+                    } else if (self.assistant_seq != 0) {
+                        if (self.assistant_buf.items.len == 0 and ev.text.len > 0) {
+                            self.outcome.text_bytes += ev.text.len;
+                            self.assistant_buf.appendSlice(self.a, ev.text) catch {};
+                        }
+                        self.finishAnonymousAssistantIfOpen();
+                    } else {
+                        self.closeStreamSpan();
+                        if (ev.text.len > 0) {
+                            self.outcome.text_bytes += ev.text.len;
+                            const seq = self.allocSeq();
+                            var item: TextItemState = .{ .seq = seq, .done = true };
+                            const eid = std.fmt.bufPrint(&item.id, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
+                            item.id_len = eid.len;
+                            const ts = formatIsoNowBuf(&item.started_at);
+                            item.started_len = ts.len;
+                            self.upsertEntry(item.id[0..item.id_len], seq, "assistant", "", ev.text, "completed", ts, ts, null);
+                            if (self.a.dupe(u8, ev.id)) |k_dup| {
+                                item.buf.appendSlice(self.a, ev.text) catch {};
+                                self.assistant_items.put(self.a, k_dup, item) catch {
+                                    self.a.free(k_dup);
+                                    item.buf.deinit(self.a);
+                                };
+                            } else |_| {}
+                        }
+                    }
+                } else if (self.assistant_seq != 0) {
                     if (self.assistant_buf.items.len == 0 and ev.text.len > 0) {
                         self.outcome.text_bytes += ev.text.len;
                         self.assistant_buf.appendSlice(self.a, ev.text) catch {};
                     }
-                    self.finishAssistantIfOpen();
+                    self.finishAnonymousAssistantIfOpen();
+                } else if (self.hasOpenTextItems(&self.assistant_items)) {
+                    self.finishOpenTextItems(&self.assistant_items, "assistant", "", "");
                 } else {
                     self.closeStreamSpan();
                     if (ev.text.len > 0) {
@@ -408,15 +579,60 @@ const LiveSink = struct {
                         self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, null);
                     }
                 }
+                if (self.watchdog) |wd| wd.noteReplyEnd(self.outcome.text_bytes);
             },
             .reasoning_delta => {
                 if (ev.text.len == 0) return;
                 self.finishAssistantIfOpen();
-                if (self.reasoning_seq != 0 and ev.id.len > 0 and self.reasoning_item_id.len > 0 and !std.mem.eql(u8, ev.id, self.reasoning_item_id)) {
-                    self.finishReasoningIfOpen();
-                }
                 self.noteStreamDelta();
                 self.outcome.reasoning_bytes += ev.text.len;
+                if (self.watchdog) |wd| wd.noteWorkingEvent();
+                if (ev.id.len > 0) {
+                    self.finishAnonymousReasoningIfOpen();
+                    const existed = self.reasoning_items.contains(ev.id);
+                    if (!existed) {
+                        self.finishOpenTextItems(&self.reasoning_items, "reasoning", "Thinking", ev.id);
+                    }
+                    const gop = self.reasoning_items.getOrPut(self.a, ev.id) catch return;
+                    const newly_started = !gop.found_existing;
+                    if (newly_started) {
+                        const k_dup = self.a.dupe(u8, ev.id) catch {
+                            _ = self.reasoning_items.remove(ev.id);
+                            return;
+                        };
+                        gop.key_ptr.* = k_dup;
+                        const seq = self.allocSeq();
+                        var item: TextItemState = .{ .seq = seq };
+                        const s = std.fmt.bufPrint(&item.id, "{s}-reason-{d}", .{ self.run_id, seq }) catch "reason";
+                        item.id_len = s.len;
+                        const ts = formatIsoNowBuf(&item.started_at);
+                        item.started_len = ts.len;
+                        gop.value_ptr.* = item;
+                    } else {
+                        gop.value_ptr.done = false;
+                    }
+                    gop.value_ptr.buf.appendSlice(self.a, ev.text) catch return;
+                    const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                    if (newly_started or now_ms - gop.value_ptr.last_persist_ms >= stream_persist_interval_ms) {
+                        gop.value_ptr.dirty = false;
+                        gop.value_ptr.last_persist_ms = now_ms;
+                        self.upsertEntry(
+                            gop.value_ptr.id[0..gop.value_ptr.id_len],
+                            gop.value_ptr.seq,
+                            "reasoning",
+                            "Thinking",
+                            gop.value_ptr.buf.items,
+                            "inProgress",
+                            gop.value_ptr.started_at[0..gop.value_ptr.started_len],
+                            "",
+                            null,
+                        );
+                    } else {
+                        gop.value_ptr.dirty = true;
+                    }
+                    return;
+                }
+                self.finishOpenTextItems(&self.reasoning_items, "reasoning", "Thinking", "");
                 const newly_started = self.reasoning_seq == 0;
                 if (newly_started) {
                     self.reasoning_buf.clearRetainingCapacity();
@@ -425,9 +641,7 @@ const LiveSink = struct {
                     self.reasoning_id_len = s.len;
                     const ts = formatIsoNowBuf(&self.reasoning_started_at);
                     self.reasoning_started_len = ts.len;
-                    self.setItemId(&self.reasoning_item_id, ev.id);
-                } else if (self.reasoning_item_id.len == 0 and ev.id.len > 0) {
-                    self.setItemId(&self.reasoning_item_id, ev.id);
+                    self.setItemId(&self.reasoning_item_id, "");
                 }
                 self.reasoning_buf.appendSlice(self.a, ev.text) catch return;
                 const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
@@ -451,12 +665,64 @@ const LiveSink = struct {
             },
             .reasoning_end => {
                 if (self.stream_span_start_ms > 0) self.noteStreamDelta();
-                if (self.reasoning_seq != 0) {
+                if (ev.id.len > 0) {
+                    if (self.reasoning_items.getPtr(ev.id)) |item| {
+                        if (item.buf.items.len == 0 and ev.text.len > 0) {
+                            self.outcome.reasoning_bytes += ev.text.len;
+                            item.buf.appendSlice(self.a, ev.text) catch {};
+                        }
+                        if (!item.done or item.dirty) {
+                            item.done = true;
+                            item.dirty = false;
+                            self.closeStreamSpan();
+                            var end_buf: [32]u8 = undefined;
+                            const ended = formatIsoNowBuf(&end_buf);
+                            self.upsertEntry(
+                                item.id[0..item.id_len],
+                                item.seq,
+                                "reasoning",
+                                "Thinking",
+                                item.buf.items,
+                                "completed",
+                                item.started_at[0..item.started_len],
+                                ended,
+                                null,
+                            );
+                        }
+                    } else if (self.reasoning_seq != 0) {
+                        if (self.reasoning_buf.items.len == 0 and ev.text.len > 0) {
+                            self.outcome.reasoning_bytes += ev.text.len;
+                            self.reasoning_buf.appendSlice(self.a, ev.text) catch {};
+                        }
+                        self.finishAnonymousReasoningIfOpen();
+                    } else {
+                        self.closeStreamSpan();
+                        if (ev.text.len > 0) {
+                            self.outcome.reasoning_bytes += ev.text.len;
+                            const seq = self.allocSeq();
+                            var item: TextItemState = .{ .seq = seq, .done = true };
+                            const eid = std.fmt.bufPrint(&item.id, "{s}-reason-{d}", .{ self.run_id, seq }) catch "reason";
+                            item.id_len = eid.len;
+                            const ts = formatIsoNowBuf(&item.started_at);
+                            item.started_len = ts.len;
+                            self.upsertEntry(item.id[0..item.id_len], seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, null);
+                            if (self.a.dupe(u8, ev.id)) |k_dup| {
+                                item.buf.appendSlice(self.a, ev.text) catch {};
+                                self.reasoning_items.put(self.a, k_dup, item) catch {
+                                    self.a.free(k_dup);
+                                    item.buf.deinit(self.a);
+                                };
+                            } else |_| {}
+                        }
+                    }
+                } else if (self.reasoning_seq != 0) {
                     if (self.reasoning_buf.items.len == 0 and ev.text.len > 0) {
                         self.outcome.reasoning_bytes += ev.text.len;
                         self.reasoning_buf.appendSlice(self.a, ev.text) catch {};
                     }
-                    self.finishReasoningIfOpen();
+                    self.finishAnonymousReasoningIfOpen();
+                } else if (self.hasOpenTextItems(&self.reasoning_items)) {
+                    self.finishOpenTextItems(&self.reasoning_items, "reasoning", "Thinking", "");
                 } else {
                     self.closeStreamSpan();
                     if (ev.text.len > 0) {
@@ -469,16 +735,23 @@ const LiveSink = struct {
                         self.upsertEntry(eid, seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, null);
                     }
                 }
+                if (self.watchdog) |wd| wd.noteActivity();
             },
             .tool_start, .tool_update, .tool_end => {
                 self.outcome.tool_events += 1;
                 const tid = if (ev.id.len > 0) ev.id else "tool";
                 const gop = self.tool_seqs.getOrPut(self.a, tid) catch return;
                 if (!gop.found_existing) {
-                    // Close open text/reasoning blocks BEFORE allocating the tool seq so
-                    // timeline order strictly stays `[asst 1] -> [tool] -> [asst 2]`.
-                    self.finishAssistantIfOpen();
-                    self.finishReasoningIfOpen();
+                    // Close open anonymous (ID-less) text/reasoning blocks BEFORE allocating the tool
+                    // seq so sequential `[asst 1] -> [tool] -> [asst 2]` stays ordered, while never
+                    // severing an item-tracked streaming message (e.g. Codex `agentMessage`) or any
+                    // open message on out-of-band `.tool_update` / `background` subagent events.
+                    if (!ev.background and ev.kind != .tool_update) {
+                        self.finishAnonymousAssistantIfOpen();
+                        self.finishAnonymousReasoningIfOpen();
+                        self.flushDirtyTextItems(&self.assistant_items, "assistant", "");
+                        self.flushDirtyTextItems(&self.reasoning_items, "reasoning", "Thinking");
+                    }
                     const k_dup = self.a.dupe(u8, tid) catch {
                         _ = self.tool_seqs.remove(tid);
                         return;
@@ -507,6 +780,10 @@ const LiveSink = struct {
                 if (ev.exit_code) |ec| gop.value_ptr.exit_code = ec;
                 const is_done = ev.kind == .tool_end;
                 if (is_done) gop.value_ptr.done = true;
+                if (!gop.found_existing) {
+                    if (self.watchdog) |wd| wd.noteWorkingEvent();
+                }
+                self.syncWatchdogOpenTools();
 
                 const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
                 const must_persist = !gop.found_existing or ev.kind == .tool_start or is_done or
@@ -551,6 +828,7 @@ const LiveSink = struct {
             },
             // A plan card, or a titled status card (Kind "event", e.g. compaction).
             .plan_update, .event => {
+                if (self.watchdog) |wd| wd.noteActivity();
                 const is_event = ev.kind == .event;
                 const pid = if (ev.id.len > 0) ev.id else "turn-plan";
                 const gop = self.plan_seqs.getOrPut(self.a, pid) catch return;
@@ -588,6 +866,7 @@ const LiveSink = struct {
                 );
             },
             .usage => {
+                if (self.watchdog) |wd| wd.noteActivity();
                 // Merge partial usage updates (e.g., mid-turn `usage_update` carrying context_tokens/context_window
                 // followed by final `session/prompt` result.usage carrying input/output/cache totals) so neither
                 // overwrites the other, and emit canonical snake_case JSON matching telemetry.zig.
@@ -670,8 +949,10 @@ const LiveSink = struct {
                 }
             },
             .completed => {
+                if (self.isWatchdogSettled()) return;
                 self.finishReasoningIfOpen();
-                if (self.assistant_seq != 0) {
+                const had_open_asst = self.assistant_seq != 0 or self.hasOpenTextItems(&self.assistant_items);
+                if (had_open_asst) {
                     self.finishAssistantIfOpen();
                 } else if (ev.text.len > 0 and self.outcome.text_bytes == 0) {
                     self.outcome.text_bytes += ev.text.len;
@@ -686,6 +967,7 @@ const LiveSink = struct {
                 self.outcome.completed = true;
             },
             .failed => {
+                if (self.isWatchdogSettled()) return;
                 self.finishReasoningIfOpen();
                 self.finishAssistantIfOpen();
                 self.finishOpenTools("failed");
@@ -723,6 +1005,63 @@ const LiveSink = struct {
         return self.stream_active_ms +| open;
     }
 
+    fn hasOpenTextItems(self: *const LiveSink, map: *const std.StringHashMapUnmanaged(TextItemState)) bool {
+        _ = self;
+        var it = map.valueIterator();
+        while (it.next()) |item| {
+            if (!item.done) return true;
+        }
+        return false;
+    }
+
+    fn flushDirtyTextItems(self: *LiveSink, map: *std.StringHashMapUnmanaged(TextItemState), kind: []const u8, title: []const u8) void {
+        var it = map.valueIterator();
+        while (it.next()) |item| {
+            if (!item.dirty or item.done) continue;
+            item.dirty = false;
+            self.upsertEntry(
+                item.id[0..item.id_len],
+                item.seq,
+                kind,
+                title,
+                item.buf.items,
+                "inProgress",
+                item.started_at[0..item.started_len],
+                "",
+                null,
+            );
+        }
+    }
+
+    fn finishOpenTextItems(self: *LiveSink, map: *std.StringHashMapUnmanaged(TextItemState), kind: []const u8, title: []const u8, exclude_id: []const u8) void {
+        var end_buf: [32]u8 = undefined;
+        var ended: ?[]const u8 = null;
+        var it = map.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.done) continue;
+            if (exclude_id.len > 0 and std.mem.eql(u8, kv.key_ptr.*, exclude_id)) continue;
+            kv.value_ptr.done = true;
+            kv.value_ptr.dirty = false;
+            self.closeStreamSpan();
+            const ts = ended orelse blk: {
+                const s = formatIsoNowBuf(&end_buf);
+                ended = s;
+                break :blk s;
+            };
+            self.upsertEntry(
+                kv.value_ptr.id[0..kv.value_ptr.id_len],
+                kv.value_ptr.seq,
+                kind,
+                title,
+                kv.value_ptr.buf.items,
+                "completed",
+                kv.value_ptr.started_at[0..kv.value_ptr.started_len],
+                ts,
+                null,
+            );
+        }
+    }
+
     fn flushDirtyStreaming(self: *LiveSink) void {
         if (self.assistant_dirty and self.assistant_seq != 0) {
             self.assistant_dirty = false;
@@ -738,6 +1077,7 @@ const LiveSink = struct {
                 null,
             );
         }
+        self.flushDirtyTextItems(&self.assistant_items, "assistant", "");
         if (self.reasoning_dirty and self.reasoning_seq != 0) {
             self.reasoning_dirty = false;
             self.upsertEntry(
@@ -752,6 +1092,7 @@ const LiveSink = struct {
                 null,
             );
         }
+        self.flushDirtyTextItems(&self.reasoning_items, "reasoning", "Thinking");
         var it = self.tool_seqs.iterator();
         while (it.next()) |kv| {
             if (!kv.value_ptr.dirty or kv.value_ptr.done) continue;
@@ -772,7 +1113,7 @@ const LiveSink = struct {
         }
     }
 
-    fn finishAssistantIfOpen(self: *LiveSink) void {
+    fn finishAnonymousAssistantIfOpen(self: *LiveSink) void {
         if (self.assistant_seq != 0) {
             self.assistant_dirty = false;
             self.closeStreamSpan();
@@ -795,7 +1136,12 @@ const LiveSink = struct {
         }
     }
 
-    fn finishReasoningIfOpen(self: *LiveSink) void {
+    fn finishAssistantIfOpen(self: *LiveSink) void {
+        self.finishAnonymousAssistantIfOpen();
+        self.finishOpenTextItems(&self.assistant_items, "assistant", "", "");
+    }
+
+    fn finishAnonymousReasoningIfOpen(self: *LiveSink) void {
         if (self.reasoning_seq != 0) {
             self.reasoning_dirty = false;
             self.closeStreamSpan();
@@ -816,6 +1162,11 @@ const LiveSink = struct {
             self.reasoning_buf.clearRetainingCapacity();
             self.setItemId(&self.reasoning_item_id, "");
         }
+    }
+
+    fn finishReasoningIfOpen(self: *LiveSink) void {
+        self.finishAnonymousReasoningIfOpen();
+        self.finishOpenTextItems(&self.reasoning_items, "reasoning", "Thinking", "");
     }
 
     fn finishOpenTools(self: *LiveSink, status: []const u8) void {
@@ -901,9 +1252,13 @@ const LiveSink = struct {
 };
 
 pub fn writeJsonLine(io: std.Io, file: *std.Io.File, line: []const u8) !void {
-    var w = file.writerStreaming(io, &.{});
+    // Keep small control messages and their delimiter in one pipe write.
+    // Some Windows readers return as soon as a short write is available.
+    var buf: [4096]u8 = undefined;
+    var w = file.writerStreaming(io, &buf);
     try w.interface.writeAll(line);
-    try w.interface.writeAll("\n");
+    try w.interface.writeByte('\n');
+    try w.interface.flush();
 }
 
 pub fn writeRaw(io: std.Io, file: *std.Io.File, data: []const u8) !void {
@@ -1013,89 +1368,12 @@ pub fn formatCodexUserInputAnswersAlloc(a: Allocator, dec_opt: ?[]const u8) ![]u
 /// `ask_question`, Claude `AskUserQuestion`) into Kephal's canonical Ask Card
 /// summary JSON `{"questions":[...]}` with guaranteed `id` and `isOther`.
 fn normalizeRuntimeQuestionsAlloc(a: Allocator, params_obj: ?std.json.ObjectMap) !?[]u8 {
-    const po = params_obj orelse return null;
-    const qv = po.get("questions") orelse return null;
-    if (qv != .array or qv.array.items.len == 0) return null;
-
-    var rb: shared.json_raw.RawBuilder = .{};
-    errdefer rb.deinit(a);
-    try rb.appendRaw(a, "{\"questions\":[");
-    var count: usize = 0;
-    for (qv.array.items) |q| {
-        if (count >= 8) break;
-        if (q != .object) continue;
-        const qo = q.object;
-        const q_text = std.mem.trim(u8, jsonObjStr(qo, "question"), " \t\r\n");
-        if (q_text.len == 0) continue;
-
-        if (count > 0) try rb.appendByte(a, ',');
-        count += 1;
-        var qid_buf: [24]u8 = undefined;
-        const raw_id = std.mem.trim(u8, jsonObjStr(qo, "id"), " \t\r\n");
-        const qid = if (raw_id.len > 0) raw_id else (std.fmt.bufPrint(&qid_buf, "q{d}", .{count}) catch "q1");
-        const header = std.mem.trim(u8, jsonObjStr(qo, "header"), " \t\r\n");
-        const getBool = struct {
-            fn f(m: std.json.ObjectMap, k: []const u8) ?bool {
-                const v = m.get(k) orelse return null;
-                return if (v == .bool) v.bool else null;
-            }
-        }.f;
-        const multi = (getBool(qo, "multiSelect") orelse false) or
-            (getBool(qo, "multi_select") orelse false) or
-            (getBool(qo, "is_multi_select") orelse false) or
-            (getBool(qo, "isMultiSelect") orelse false);
-        const secret = (getBool(qo, "isSecret") orelse false) or (getBool(qo, "secret") orelse false);
-        var allow_other = getBool(qo, "isOther") orelse getBool(qo, "allow_custom") orelse getBool(qo, "is_other") orelse true;
-
-        var ob: shared.json_raw.RawBuilder = .{};
-        defer ob.deinit(a);
-        var opt_count: usize = 0;
-        if (qo.get("options")) |ov| {
-            if (ov == .array) {
-                try ob.beginArray(a);
-                for (ov.array.items) |opt| {
-                    if (opt_count >= 12) break;
-                    var lbl: []const u8 = "";
-                    var desc: []const u8 = "";
-                    if (opt == .string) {
-                        lbl = std.mem.trim(u8, opt.string, " \t\r\n");
-                    } else if (opt == .object) {
-                        lbl = std.mem.trim(u8, jsonObjStr(opt.object, "label"), " \t\r\n");
-                        if (lbl.len == 0) lbl = std.mem.trim(u8, jsonObjStr(opt.object, "title"), " \t\r\n");
-                        if (lbl.len == 0) lbl = std.mem.trim(u8, jsonObjStr(opt.object, "value"), " \t\r\n");
-                        desc = std.mem.trim(u8, jsonObjStr(opt.object, "description"), " \t\r\n");
-                    }
-                    if (lbl.len == 0) continue;
-                    if (opt_count > 0) try ob.appendByte(a, ',');
-                    var of = true;
-                    try ob.beginObject(a);
-                    try ob.fieldString(a, &of, "label", lbl);
-                    if (desc.len > 0) try ob.fieldString(a, &of, "description", desc);
-                    try ob.endObject(a);
-                    opt_count += 1;
-                }
-                try ob.endArray(a);
-            }
-        }
-        if (opt_count == 0) allow_other = true;
-
-        var qf = true;
-        try rb.beginObject(a);
-        try rb.fieldString(a, &qf, "id", qid);
-        if (header.len > 0) try rb.fieldString(a, &qf, "header", header);
-        try rb.fieldString(a, &qf, "question", q_text);
-        try rb.fieldBool(a, &qf, "isOther", allow_other);
-        if (multi) try rb.fieldBool(a, &qf, "multiSelect", true);
-        if (secret) try rb.fieldBool(a, &qf, "isSecret", true);
-        if (opt_count > 0) try rb.fieldRaw(a, &qf, "options", ob.bytes());
-        try rb.endObject(a);
-    }
-    try rb.appendRaw(a, "]}");
-    if (count == 0) {
-        rb.deinit(a);
-        return null;
-    }
-    return try rb.buf.toOwnedSlice(a);
+    const params = params_obj orelse return null;
+    const norm = @import("ask_questions.zig").normalize(a, params.get("questions"), .runtime) catch |err| switch (err) {
+        error.InvalidParams => return null,
+        else => return err,
+    };
+    return norm.json;
 }
 
 /// Format Claude Code's `AskUserQuestion` `control_response` `updatedInput.answers`
@@ -1438,6 +1716,25 @@ test "AGY guard sync never replaces an unreadable or malformed hooks file" {
     }
 }
 
+fn canReuseWarmEntry(daemon: *Daemon, spec: *const LiveTurnSpec, sink: *const LiveSink) bool {
+    return sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and !sink.isWatchdogSettled();
+}
+
+/// Read stderr before destroying the child. Retain its PID to reap descendants
+/// after cancellation or a watchdog timeout.
+fn discardWarmEntry(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, sink: *LiveSink, entry: *warm_pool.WarmEntry) void {
+    const group_pid = entry.child.id;
+    if (!sink.outcome.completed and !sink.outcome.failed and !sink.isWatchdogSettled() and sink.outcome.error_message.len == 0) {
+        if (entry.stderr) |se| {
+            const detail = se.copySummaryAlloc(a);
+            if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
+        }
+    }
+    if (group_pid) |gp| if (sink.isWatchdogSettled()) thread_lock.terminateChild(gp, true);
+    entry.killAndDestroy();
+    if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id) or sink.isWatchdogSettled()) thread_lock.killCancelledGroup(gp);
+}
+
 /// Drive a live Codex `app-server --listen stdio://` turn via native JSON-RPC 2.0 handshake.
 fn runCodexLive(
     a: Allocator,
@@ -1583,19 +1880,11 @@ fn runCodexLive(
     defer {
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
-        if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and save_thread_id.len > 0) {
+        if (canReuseWarmEntry(daemon, spec, sink) and save_thread_id.len > 0) {
             warm_pool.WarmEntry.setStr(&entry.session_id, save_thread_id);
             warm_pool.release(entry);
         } else {
-            const group_pid = entry.child.id;
-            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                if (entry.stderr) |se| {
-                    const detail = se.copySummaryAlloc(a);
-                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
-                }
-            }
-            entry.killAndDestroy();
-            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+            discardWarmEntry(a, daemon, spec, sink, entry);
         }
     }
 
@@ -1920,9 +2209,7 @@ fn runCodexLive(
         fn sendInjectItems(st: *@This()) bool {
             const opts = st.codexHandoffOpts() orelse return false;
             const clean_prompt = if (st.spec.raw_prompt.len > 0) st.spec.raw_prompt else st.spec.prompt;
-            var bundle = (session_handoff.buildHandoffBundleAlloc(st.a, st.daemon, st.spec, clean_prompt, opts) catch return false) orelse return false;
-            defer bundle.deinit(st.a);
-            const items_json = session_handoff.renderCodexInjectItemsJsonAlloc(st.a, &bundle) catch return false;
+            const items_json = (session_handoff.buildCodexInjectItemsFromSpecAlloc(st.a, st.daemon, st.spec, clean_prompt, opts) catch return false) orelse return false;
             defer st.a.free(items_json);
 
             var rb: shared.json_raw.RawBuilder = .{};
@@ -2250,31 +2537,13 @@ fn runCodexLive(
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
     var buf: [8192]u8 = undefined;
-    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id)) {
+    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id) and !sink.isWatchdogSettled()) {
         const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
         if (n == 0) break;
         try scanner.feed(a, buf[0..n], &st, State.onLine);
     }
     daemon.unregisterCodexControl(spec.run_id);
     if (st.bound_thread_id.len > 0) save_thread_id = a.dupe(u8, st.bound_thread_id) catch &.{};
-}
-
-fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
-fn isSafeAgySessionId(sid: []const u8) bool {
-    if (sid.len == 0 or sid.len > 128) return false;
-    for (sid) |ch| {
-        if (ch == '/' or ch == '\\' or ch == 0) return false;
-    }
-    return std.mem.indexOf(u8, sid, "..") == null;
 }
 
 fn stripAgyWarningPrefix(raw: []const u8) ?[]const u8 {
@@ -2333,7 +2602,7 @@ fn isAgyWarningBanner(msg: []const u8) bool {
         "context length exceeded",
         "prompt is too long",
     }) |kw| {
-        if (containsIgnoreCaseAscii(msg, kw)) return true;
+        if (std.ascii.findIgnoreCase(msg, kw) != null) return true;
     }
     return false;
 }
@@ -2355,7 +2624,7 @@ fn isAgyNonRecoverableAccountOrQuotaError(msg: []const u8) bool {
         "unauthenticated",
         "you are not logged into",
     }) |kw| {
-        if (containsIgnoreCaseAscii(msg, kw)) return true;
+        if (std.ascii.findIgnoreCase(msg, kw) != null) return true;
     }
     return false;
 }
@@ -2392,7 +2661,7 @@ fn isAgyRecoverableSessionError(msg: []const u8) bool {
         "failed to load",
         "cannot load",
     }) |kw| {
-        if (containsIgnoreCaseAscii(msg, kw)) return true;
+        if (std.ascii.findIgnoreCase(msg, kw) != null) return true;
     }
     return false;
 }
@@ -2514,7 +2783,7 @@ fn prepareAgyProfileDirAlloc(
     }
 
     // Bridge any existing session saved in `~/.gemini/antigravity-cli` into `state/` when missing.
-    if (isSafeAgySessionId(provider_id)) {
+    if (turn_watchdog.isSafeAgySessionId(provider_id)) {
         const db_name = try std.fmt.allocPrint(a, "{s}.db", .{provider_id});
         defer a.free(db_name);
         const state_db = try std.fs.path.join(a, &.{ state_root, "conversations", db_name });
@@ -2625,6 +2894,48 @@ pub fn buildTurnPromptAlloc(a: Allocator, daemon: *Daemon, spec: *const LiveTurn
     return linked;
 }
 
+/// Compute the expected handoff build options for this turn without running any
+/// network or heavy SQLite work, so `runLiveTurnThread` can prefetch the handoff
+/// bundle (including Jev `/v1/systemone` pruning) concurrently with target agent startup.
+fn plannedHandoffOpts(daemon: *const Daemon, spec: *const LiveTurnSpec, base_prompt: []const u8) ?session_handoff.BuildOptions {
+    if (spec.handoff_plan.mode == .none) return null;
+    const user_part = if (spec.user_offset <= base_prompt.len) base_prompt[spec.user_offset..] else base_prompt;
+    if (session_handoff.isPureControlSlashCommand(user_part)) return null;
+    const has_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+    const plan = contextPlan(spec.runtime, spec.provider_id, spec.branch);
+    if (plan == .runner_handoff or plan == .prompt_handoff or plan == .fresh) {
+        return .{
+            .mode = .full,
+            .target_context_window = spec.handoff_plan.target_context_window,
+            .has_history_mcp = has_mcp,
+        };
+    }
+    if (plan == .resume_session and (spec.handoff_plan.mode == .delta or spec.handoff_plan.mode == .full)) {
+        return .{
+            .mode = spec.handoff_plan.mode,
+            .after_seq = spec.handoff_plan.after_seq,
+            .target_context_window = spec.handoff_plan.target_context_window,
+            .parked_context_tokens = spec.handoff_plan.parked_context_tokens,
+            .has_history_mcp = has_mcp,
+        };
+    }
+    return null;
+}
+
+/// Apply the deferred/prefetched `<session_handoff>` right before sending a prompt
+/// to Claude, Pi, OpenCode, or Dim (preserving any leading `<kephal_*>` prefix).
+fn applyDeferredHandoffAlloc(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, prompt: []const u8) !?[]u8 {
+    if (std.mem.indexOf(u8, prompt, "<session_handoff") != null) return null;
+    const prefix_len = @min(spec.handoff_prefix_len, prompt.len);
+    const prefix = prompt[0..prefix_len];
+    const body = prompt[prefix_len..];
+    const opts = plannedHandoffOpts(daemon, spec, body) orelse return null;
+    const rendered = (try session_handoff.buildInlineHandoffAlloc(a, daemon, spec, body, opts)) orelse return null;
+    if (prefix.len == 0) return rendered;
+    defer a.free(rendered);
+    return try std.mem.concat(a, u8, &.{ prefix, rendered });
+}
+
 /// Build a structured, token-bounded `<session_handoff>` prompt from Kephal's persisted
 /// SQLite timeline (`timeline` + warm `timeline_chunks` + cold `.karc` archives).
 pub fn buildSessionHandoffPromptAlloc(
@@ -2647,124 +2958,24 @@ pub fn buildSessionHandoffPromptAlloc(
 /// preserves real usage even if a turn is interrupted mid-way).
 const AgyTranscriptUsageTail = struct {
     a: Allocator,
-    path: []u8 = &.{},
-    offset: u64 = 0,
-    carry: std.ArrayList(u8) = .empty,
-    live_input: i64 = 0,
-    live_output: i64 = 0,
-    live_cache_read: i64 = 0,
-    live_context: i64 = 0,
+    inner: ?turn_watchdog.AgyTranscriptTracker = null,
 
-    const StepUsage = struct {
-        type: []const u8 = "",
-        input_tokens: i64 = 0,
-        cache_read_tokens: i64 = 0,
-        output_tokens: i64 = 0,
-    };
+    fn ensure(self: *AgyTranscriptUsageTail) *turn_watchdog.AgyTranscriptTracker {
+        if (self.inner == null) self.inner = .{ .a = self.a };
+        return &self.inner.?;
+    }
 
     fn deinit(self: *AgyTranscriptUsageTail) void {
-        if (self.path.len > 0) self.a.free(self.path);
-        self.carry.deinit(self.a);
-        self.* = .{ .a = self.a };
+        if (self.inner) |*tr| tr.deinit();
+        self.inner = null;
     }
 
     fn beginTurn(self: *AgyTranscriptUsageTail, io: std.Io, brain_dir: []const u8, session_id: []const u8) void {
-        if (self.path.len > 0) {
-            self.a.free(self.path);
-            self.path = &.{};
-        }
-        self.carry.clearRetainingCapacity();
-        self.offset = 0;
-        self.live_input = 0;
-        self.live_output = 0;
-        self.live_cache_read = 0;
-        self.live_context = 0;
-        if (brain_dir.len == 0 or !isSafeAgySessionId(session_id)) return;
-        self.path = std.fs.path.join(self.a, &.{ brain_dir, session_id, ".system_generated", "logs", "transcript.jsonl" }) catch return;
-        if (std.Io.Dir.cwd().statFile(io, self.path, .{})) |st| {
-            self.offset = st.size;
-        } else |_| {
-            self.offset = 0;
-        }
-    }
-
-    fn parseLine(self: *AgyTranscriptUsageTail, raw_line: []const u8) bool {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len == 0 or std.mem.indexOf(u8, line, "\"PLANNER_RESPONSE\"") == null) return false;
-        if (std.mem.indexOf(u8, line, "\"input_tokens\"") == null and
-            std.mem.indexOf(u8, line, "\"cache_read_tokens\"") == null and
-            std.mem.indexOf(u8, line, "\"output_tokens\"") == null) return false;
-        const parsed = std.json.parseFromSlice(StepUsage, self.a, line, .{ .ignore_unknown_fields = true }) catch return false;
-        defer parsed.deinit();
-        if (!std.mem.eql(u8, parsed.value.type, "PLANNER_RESPONSE")) return false;
-        const inp = @max(0, parsed.value.input_tokens);
-        const cr = @max(0, parsed.value.cache_read_tokens);
-        const out_t = @max(0, parsed.value.output_tokens);
-        if (inp == 0 and cr == 0 and out_t == 0) return false;
-        self.live_input +|= inp;
-        self.live_cache_read +|= cr;
-        self.live_output +|= out_t;
-        if (inp +| cr > 0) self.live_context = inp +| cr;
-        return true;
+        self.ensure().beginTurn(io, brain_dir, session_id);
     }
 
     fn poll(self: *AgyTranscriptUsageTail, io: std.Io, include_context: bool) ?core.TurnEvent {
-        if (self.path.len == 0) return null;
-        const file = std.Io.Dir.cwd().openFile(io, self.path, .{}) catch return null;
-        defer file.close(io);
-        const st = file.stat(io) catch return null;
-        if (st.size < self.offset) {
-            self.offset = 0;
-            self.carry.clearRetainingCapacity();
-        }
-        if (st.size <= self.offset) return null;
-        const unread = st.size - self.offset;
-        const to_read: usize = @intCast(@min(unread, @as(u64, 4 * 1024 * 1024)));
-        const chunk = self.a.alloc(u8, to_read) catch return null;
-        defer self.a.free(chunk);
-        const got = file.readPositionalAll(io, chunk, self.offset) catch return null;
-        if (got == 0) return null;
-        self.offset += got;
-
-        var updated = false;
-        var start: usize = 0;
-        const data = chunk[0..got];
-        while (start < data.len) {
-            if (std.mem.indexOfScalarPos(u8, data, start, '\n')) |nl| {
-                const piece = data[start..nl];
-                if (self.carry.items.len > 0) {
-                    if (self.carry.items.len + piece.len <= 2 * 1024 * 1024) {
-                        self.carry.appendSlice(self.a, piece) catch {};
-                        if (self.parseLine(self.carry.items)) updated = true;
-                    }
-                    self.carry.clearRetainingCapacity();
-                } else {
-                    if (self.parseLine(piece)) updated = true;
-                }
-                start = nl + 1;
-            } else {
-                const tail = data[start..];
-                if (self.carry.items.len + tail.len <= 2 * 1024 * 1024) {
-                    self.carry.appendSlice(self.a, tail) catch {};
-                } else {
-                    self.carry.clearRetainingCapacity();
-                }
-                break;
-            }
-        }
-        if (!updated) return null;
-        const total = self.live_input +| self.live_cache_read +| self.live_output;
-        if (total <= 0) return null;
-        return .{
-            .kind = .usage,
-            .input_tokens = self.live_input,
-            .output_tokens = self.live_output,
-            .cache_read_tokens = self.live_cache_read,
-            .cache_write_tokens = 0,
-            .total_tokens = total,
-            .cache_known = true,
-            .context_tokens = if (include_context) self.live_context else 0,
-        };
+        return self.ensure().poll(io, include_context).usage;
     }
 };
 
@@ -2855,21 +3066,13 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     defer {
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
-        if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and save_session_id.len > 0) {
+        if (canReuseWarmEntry(daemon, spec, sink) and save_session_id.len > 0) {
             warm_pool.WarmEntry.setStr(&entry.session_id, save_session_id);
             warm_pool.WarmEntry.setStr(&entry.active_model, spec.model);
             warm_pool.WarmEntry.setStr(&entry.active_effort, spec.effort);
             warm_pool.release(entry);
         } else {
-            const group_pid = entry.child.id;
-            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                if (entry.stderr) |se| {
-                    const detail = se.copySummaryAlloc(a);
-                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
-                }
-            }
-            entry.killAndDestroy();
-            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+            discardWarmEntry(a, daemon, spec, sink, entry);
         }
     }
 
@@ -2919,6 +3122,12 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         }
 
         fn pollTranscriptUsage(st: *@This()) void {
+            if (st.sink.watchdog) |wd| {
+                if (wd.pollAgyUsage(st.sink.usage_context_tokens == 0)) |uev| {
+                    LiveSink.onEvent(st.sink, uev);
+                }
+                return;
+            }
             if (st.transcript_tail.poll(st.io, st.sink.usage_context_tokens == 0)) |uev| {
                 LiveSink.onEvent(st.sink, uev);
             }
@@ -3014,7 +3223,11 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                 &st.in_flight,
                 &st.sink.pending_steer_split,
             );
-            st.transcript_tail.beginTurn(st.io, st.brain_dir, st.session_id);
+            if (st.sink.watchdog) |wd| {
+                wd.beginAgyTurn(st.brain_dir, st.session_id);
+            } else {
+                st.transcript_tail.beginTurn(st.io, st.brain_dir, st.session_id);
+            }
             st.phase = .wait_prompt;
             writeJsonLine(st.io, st.stdin_f, req) catch {
                 st.in_flight.store(0, .release);
@@ -3120,6 +3333,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                     // Ignore session/update replay notifications while opening/loading a session so
                     // `session/load` history replay is never duplicated into Kephal's live timeline.
                     if (st.phase != .wait_prompt) return;
+                    if (st.sink.watchdog) |wd| wd.noteActivity();
 
                     var poll_transcript = false;
                     if (std.mem.eql(u8, mv.string, "session/update")) {
@@ -3287,6 +3501,12 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                     }
                     return;
                 }
+                if (st.sink.isWatchdogSettled()) {
+                    if (err_msg) |emsg| st.a.free(emsg);
+                    st.pollTranscriptUsage();
+                    st.phase = .done;
+                    return;
+                }
                 if (err_msg) |emsg| {
                     if (!is_steer_resp and !st.tried_fresh and st.sink.outcome.text_bytes == 0 and st.sink.outcome.tool_events == 0 and isAgyRecoverableSessionError(emsg)) {
                         st.a.free(emsg);
@@ -3370,12 +3590,12 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
     var buf: [8192]u8 = undefined;
-    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id)) {
+    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id) and !sink.isWatchdogSettled()) {
         const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
         if (n == 0) break;
         try scanner.feed(a, buf[0..n], &st, State.onLine);
     }
-    if (st.phase != .done) st.pollTranscriptUsage();
+    if (st.phase != .done or sink.isWatchdogSettled()) st.pollTranscriptUsage();
     if (st.session_id.len > 0) save_session_id = a.dupe(u8, st.session_id) catch &.{};
 }
 
@@ -3388,90 +3608,80 @@ fn opencodeJsonInt(v: ?std.json.Value) i64 {
     };
 }
 
-/// Minimal HTTP/1.1 request helper against local `opencode serve` (`127.0.0.1:<port>`).
-/// Connects directly over loopback TCP so system HTTP proxies never intercept local traffic.
+/// One direct client per OpenCode turn. Keep its local credentials and
+/// connections scoped to the server, including concurrent interrupts.
 fn opencodeHttpReq(
     a: Allocator,
-    io: std.Io,
+    client: *shared.HttpClient,
     port: u16,
-    method: []const u8,
+    method: std.http.Method,
     path: []const u8,
     basic: []const u8,
     body: ?[]const u8,
-) !struct { status: u16, body: []u8 } {
-    const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
-    const stream = try addr.connect(io, .{ .mode = .stream });
-    defer stream.close(io);
+) !shared.HttpClient.Response {
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ port, path });
+    defer a.free(url);
+    const auth = try std.fmt.allocPrint(a, "Basic {s}", .{basic});
+    defer a.free(auth);
+    const headers = [_]std.http.Header{
+        .{ .name = "Authorization", .value = auth },
+        .{ .name = "Content-Type", .value = "application/json" },
+    };
+    return client.fetch(a, .{
+        .url = url,
+        .method = method,
+        .headers = if (body == null) headers[0..1] else &headers,
+        .body = body orelse "",
+        .max_body_bytes = 4 << 20,
+        .timeout_ms = 30_000,
+    });
+}
 
-    var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(a);
-    try req.appendSlice(a, method);
-    try req.append(a, ' ');
-    try req.appendSlice(a, path);
-    try req.appendSlice(a, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
-    try req.appendSlice(a, "Authorization: Basic ");
-    try req.appendSlice(a, basic);
-    try req.appendSlice(a, "\r\n");
-    if (body) |b| {
-        var len_buf: [32]u8 = undefined;
-        const len_s = try std.fmt.bufPrint(&len_buf, "{d}", .{b.len});
-        try req.appendSlice(a, "Content-Type: application/json\r\nContent-Length: ");
-        try req.appendSlice(a, len_s);
-        try req.appendSlice(a, "\r\n\r\n");
-        try req.appendSlice(a, b);
-    } else {
-        try req.appendSlice(a, "\r\n");
-    }
+fn selectOpenCodeModel(a: Allocator, client: *shared.HttpClient, port: u16, basic: []const u8, id: []const u8, route: ?providers.OpenCodeRoute, model: []const u8, effort: []const u8) !void {
+    const body = if (route) |r|
+        try opencode.modelRefBodyAlloc(a, r.provider_id, r.model_id, r.variant orelse (if (effort.len > 0) effort else null))
+    else if (model.len > 0)
+        try opencode.modelBodyAllocWithEffort(a, model, effort)
+    else
+        return;
+    defer a.free(body);
+    const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{id});
+    defer a.free(path);
+    const resp = try opencodeHttpReq(a, client, port, .POST, path, basic, body);
+    defer resp.deinit(a);
+    if (resp.status < 200 or resp.status >= 300) return error.OpenCodeModelSelectionFailed;
+}
 
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(req.items);
-    try w.interface.flush();
+/// Wait for the subscription response before submitting the prompt. A
+/// concurrent POST can then use the same client without losing early events.
+fn openCodeEvents(a: Allocator, client: *shared.HttpClient, port: u16, basic: []const u8) !shared.HttpClient.Download {
+    var buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/api/event", .{port});
+    const auth = try std.fmt.allocPrint(a, "Basic {s}", .{basic});
+    defer a.free(auth);
+    var stream = try client.openDownload(.{ .url = url, .headers = &.{
+        .{ .name = "Authorization", .value = auth },
+        .{ .name = "Accept", .value = "text/event-stream" },
+        .{ .name = "Cache-Control", .value = "no-cache" },
+    } });
+    errdefer stream.deinit();
+    if (stream.head.status != .ok or !shared.HttpClient.isEventStream(stream.head)) return error.OpenCodeStreamFailed;
+    return stream;
+}
 
-    var raw: std.ArrayList(u8) = .empty;
-    defer raw.deinit(a);
-    var rbuf: [4096]u8 = undefined;
-    var r = stream.reader(io, &rbuf);
-    var tmp: [4096]u8 = undefined;
-    while (true) {
-        const n = r.interface.readSliceShort(&tmp) catch break;
-        if (n == 0) break;
-        try raw.appendSlice(a, tmp[0..n]);
-        if (raw.items.len > 4 * 1024 * 1024) break;
-    }
-
-    const sep = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return .{ .status = 0, .body = try a.dupe(u8, "") };
-    const head = raw.items[0..sep];
-    const rest = raw.items[sep + 4 ..];
-    var status: u16 = 0;
-    if (std.mem.indexOfScalar(u8, head, ' ')) |sp1| {
-        const after = head[sp1 + 1 ..];
-        if (after.len >= 3) status = std.fmt.parseUnsigned(u16, after[0..3], 10) catch 0;
-    }
-    if (std.ascii.findIgnoreCase(head, "transfer-encoding: chunked") != null) {
-        var dec: std.ArrayList(u8) = .empty;
-        errdefer dec.deinit(a);
-        var pos: usize = 0;
-        while (pos < rest.len) {
-            const crlf = std.mem.indexOfPos(u8, rest, pos, "\r\n") orelse break;
-            const hex_s = std.mem.trim(u8, rest[pos..crlf], " \t");
-            const semi = std.mem.indexOfScalar(u8, hex_s, ';') orelse hex_s.len;
-            const sz = std.fmt.parseUnsigned(usize, hex_s[0..semi], 16) catch break;
-            pos = crlf + 2;
-            if (sz == 0) break;
-            const take = @min(sz, rest.len - pos);
-            try dec.appendSlice(a, rest[pos .. pos + take]);
-            pos += take;
-            if (pos + 2 <= rest.len and rest[pos] == '\r' and rest[pos + 1] == '\n') pos += 2;
-        }
-        return .{ .status = status, .body = try dec.toOwnedSlice(a) };
-    }
-    return .{ .status = status, .body = try a.dupe(u8, rest) };
+fn openCodeDataLine(events: *std.Io.Reader, line: *std.Io.Writer.Allocating) !?[]const u8 {
+    _ = try events.streamDelimiterLimit(&line.writer, '\n', .limited(16 * 1024 * 1024));
+    if (events.bufferedLen() == 0) return error.OpenCodeStreamClosed;
+    events.toss(1);
+    const raw = line.written();
+    return if (std.mem.startsWith(u8, raw, "data:")) raw[5..] else null;
 }
 
 /// Drive a live OpenCode turn natively over `opencode serve` (HTTP/1.1 + SSE app-server).
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
+    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 2 });
+    defer oc_http.deinit();
 
     const settings_snap = try daemon.snapshotSettingsJsonAlloc();
     defer daemon.allocator.free(settings_snap);
@@ -3490,7 +3700,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         if (warm_pool.acquire(pool_key)) |warm| {
             // Verify the parked server is still reachable via a fast loopback check.
             if (warm.port > 0) {
-                if (opencodeHttpReq(a, io, warm.port, "GET", "/api/location", &warm.opencode_basic, null)) |r| {
+                if (opencodeHttpReq(a, &oc_http, warm.port, .GET, "/api/location", &warm.opencode_basic, null)) |r| {
                     a.free(r.body);
                     if (r.status == 200) break :blk warm;
                 } else |_| {}
@@ -3559,18 +3769,10 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     var keep_warm = false;
     defer {
         daemon.unregisterActivePid(spec.run_id);
-        if (keep_warm and sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+        if (keep_warm and canReuseWarmEntry(daemon, spec, sink)) {
             warm_pool.release(entry);
         } else {
-            const group_pid = entry.child.id;
-            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                if (entry.stderr) |se| {
-                    const detail = se.copySummaryAlloc(a);
-                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
-                }
-            }
-            entry.killAndDestroy();
-            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+            discardWarmEntry(a, daemon, spec, sink, entry);
         }
     }
 
@@ -3592,7 +3794,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
             defer a.free(body);
             const path = try std.fmt.allocPrint(a, "/api/experimental/mcp/{s}", .{def.name});
             defer a.free(path);
-            const resp = try opencodeHttpReq(a, io, srv_port, "PUT", path, basic, body);
+            const resp = try opencodeHttpReq(a, &oc_http, srv_port, .PUT, path, basic, body);
             defer a.free(resp.body);
             if (resp.status < 200 or resp.status >= 300) return error.OpenCodeMcpRegistrationFailed;
         }
@@ -3606,7 +3808,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     if (spec.provider_id.len > 0 and !spec.branch and validOpenCodeId(spec.provider_id)) {
         const get_path = try std.fmt.allocPrint(a, "/api/session/{s}", .{spec.provider_id});
         defer a.free(get_path);
-        if (opencodeHttpReq(a, io, srv_port, "GET", get_path, basic, null)) |resp| {
+        if (opencodeHttpReq(a, &oc_http, srv_port, .GET, get_path, basic, null)) |resp| {
             defer a.free(resp.body);
             if (resp.status == 200) {
                 session_id = try a.dupe(u8, spec.provider_id);
@@ -3615,7 +3817,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         } else |_| {}
     }
     if (!resumed) {
-        const resp = try opencodeHttpReq(a, io, srv_port, "POST", "/api/session", basic, "{}");
+        const resp = try opencodeHttpReq(a, &oc_http, srv_port, .POST, "/api/session", basic, "{}");
         defer a.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             sink.outcome.failed = true;
@@ -3634,48 +3836,11 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         LiveSink.onEvent(sink, .{ .kind = .session_bound, .id = session_id });
     }
 
-    if (oc_route) |r| {
-        const eff: ?[]const u8 = r.variant orelse (if (spec.effort.len > 0) spec.effort else null);
-        const body = try opencode.modelRefBodyAlloc(a, r.provider_id, r.model_id, eff);
-        defer a.free(body);
-        const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
-        defer a.free(path);
-        const resp = try opencodeHttpReq(a, io, srv_port, "POST", path, basic, body);
-        defer a.free(resp.body);
-        if (resp.status < 200 or resp.status >= 300) return error.OpenCodeModelSelectionFailed;
-    } else if (spec.model.len > 0) {
-        const body = try opencode.modelBodyAllocWithEffort(a, spec.model, spec.effort);
-        defer a.free(body);
-        const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
-        defer a.free(path);
-        const resp = try opencodeHttpReq(a, io, srv_port, "POST", path, basic, body);
-        defer a.free(resp.body);
-        if (resp.status < 200 or resp.status >= 300) return error.OpenCodeModelSelectionFailed;
-    }
-    // Subscribe before submitting the prompt so that fast replies are not lost.
-    const sse_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = srv_port } };
-    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
-    defer sse_stream.close(io);
-    {
-        var req: std.ArrayList(u8) = .empty;
-        defer req.deinit(a);
-        try req.appendSlice(a, "GET /api/event HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n");
-        try req.appendSlice(a, "Authorization: Basic ");
-        try req.appendSlice(a, basic);
-        try req.appendSlice(a, "\r\n\r\n");
-        var wbuf: [1024]u8 = undefined;
-        var w = sse_stream.writer(io, &wbuf);
-        try w.interface.writeAll(req.items);
-        try w.interface.flush();
-    }
-
-    var rbuf: [8192]u8 = undefined;
-    var r = sse_stream.reader(io, &rbuf);
-    var http: std.http.Reader = .{ .in = &r.interface, .interface = undefined, .state = .ready, .side = .response, .max_head_len = rbuf.len };
-    const head = try http.receiveHead();
-    if (!std.mem.startsWith(u8, head, "HTTP/1.1 200 ") or std.ascii.findIgnoreCase(head, "text/event-stream") == null) return error.OpenCodeStreamFailed;
+    try selectOpenCodeModel(a, &oc_http, srv_port, basic, session_id, oc_route, spec.model, spec.effort);
+    var subscription = try openCodeEvents(a, &oc_http, srv_port, basic);
+    defer subscription.deinit();
     var decoded: [8192]u8 = undefined;
-    const events = http.bodyReader(&decoded, if (std.ascii.findIgnoreCase(head, "transfer-encoding: chunked") != null) .chunked else .none, null);
+    const events = subscription.bodyReader(&decoded);
     const base_text = if (std.mem.trim(u8, spec.prompt, " \t\r\n").len == 0 and spec.attachments.len > 0)
         "Please inspect the attachments."
     else
@@ -3707,14 +3872,17 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         const clean_base = if (spec.raw_prompt.len > 0) spec.raw_prompt else with_att;
         handoff_owned = buildSessionHandoffPromptAlloc(a, daemon, spec, clean_base) catch null;
         break :blk handoff_owned orelse with_att;
-    } else with_att;
+    } else blk: {
+        handoff_owned = applyDeferredHandoffAlloc(a, daemon, spec, with_att) catch null;
+        break :blk handoff_owned orelse with_att;
+    };
 
     const prompt_body = try std.json.Stringify.valueAlloc(a, .{ .text = full_prompt, .files = images.items }, .{});
     defer a.free(prompt_body);
     const prompt_path = try std.fmt.allocPrint(a, "/api/session/{s}/prompt", .{session_id});
     defer a.free(prompt_path);
     {
-        const resp = try opencodeHttpReq(a, io, srv_port, "POST", prompt_path, basic, prompt_body);
+        const resp = try opencodeHttpReq(a, &oc_http, srv_port, .POST, prompt_path, basic, prompt_body);
         defer a.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             sink.outcome.failed = true;
@@ -3722,6 +3890,25 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
             return;
         }
     }
+
+    const OcInterruptCtx = struct {
+        client: *shared.HttpClient,
+        port: u16,
+        basic: []const u8,
+        session_id: []const u8,
+        fn call(ptr: *anyopaque) bool {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            var path_buf: [256]u8 = undefined;
+            const p = std.fmt.bufPrint(&path_buf, "/api/session/{s}/interrupt", .{c.session_id}) catch return false;
+            if (opencodeHttpReq(std.heap.page_allocator, c.client, c.port, .POST, p, c.basic, "{}")) |resp| {
+                std.heap.page_allocator.free(resp.body);
+                return resp.status >= 200 and resp.status < 300;
+            } else |_| return false;
+        }
+    };
+    var oc_int_ctx: OcInterruptCtx = .{ .client = &oc_http, .port = srv_port, .basic = basic, .session_id = session_id };
+    if (sink.watchdog) |wd| wd.setExtraInterrupt(&oc_int_ctx, OcInterruptCtx.call);
+    defer if (sink.watchdog) |wd| wd.setExtraInterrupt(null, null);
 
     var part_lens: std.StringHashMapUnmanaged(usize) = .empty;
     defer {
@@ -3735,20 +3922,17 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     var oc_turn_cw: i64 = 0;
     var oc_turn_total: i64 = 0;
     while (true) {
+        if (sink.isWatchdogSettled()) return;
         if (daemon.isRunCancelled(spec.run_id)) {
             const path = try std.fmt.allocPrint(a, "/api/session/{s}/interrupt", .{session_id});
             defer a.free(path);
-            if (opencodeHttpReq(a, io, srv_port, "POST", path, basic, "{}")) |resp| a.free(resp.body) else |_| {}
+            if (opencodeHttpReq(a, &oc_http, srv_port, .POST, path, basic, "{}")) |resp| a.free(resp.body) else |_| {}
             return;
         }
         var line: std.Io.Writer.Allocating = .init(a);
         defer line.deinit();
-        _ = try events.streamDelimiterLimit(&line.writer, '\n', .limited(16 * 1024 * 1024));
-        if (events.bufferedLen() == 0) return error.OpenCodeStreamClosed;
-        events.toss(1);
-        const raw = line.written();
-        if (!std.mem.startsWith(u8, raw, "data:")) continue;
-        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw[5..], .{ .duplicate_field_behavior = .use_last });
+        const data = try openCodeDataLine(events, &line) orelse continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, data, .{ .duplicate_field_behavior = .use_last });
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const ev_type = jsonObjStr(parsed.value.object, "type");
@@ -3757,10 +3941,11 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         const eq = std.mem.eql;
         if (eq(u8, ev_type, "session.execution.succeeded")) {
             LiveSink.onEvent(sink, .{ .kind = .completed });
-            keep_warm = true;
+            keep_warm = !sink.isWatchdogSettled();
             return;
         }
         if (eq(u8, ev_type, "session.execution.failed") or eq(u8, ev_type, "session.execution.interrupted")) {
+            if (sink.isWatchdogSettled()) return;
             sink.outcome.failed = true;
             const msg = jsonObjStr(ocObject(props, "error"), "message");
             sink.outcome.error_message = try a.dupe(u8, if (msg.len > 0) msg else "OpenCode 2 execution interrupted");
@@ -3875,7 +4060,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
             defer a.free(body);
             const path = try std.fmt.allocPrint(a, "/api/session/{s}/permission/{s}/reply", .{ session_id, perm_id });
             defer a.free(path);
-            const resp = try opencodeHttpReq(a, io, srv_port, "POST", path, basic, body);
+            const resp = try opencodeHttpReq(a, &oc_http, srv_port, .POST, path, basic, body);
             defer a.free(resp.body);
             if (resp.status < 200 or resp.status >= 300) return error.OpenCodePermissionReplyFailed;
         } else if (eq(u8, ev_type, "todo.updated")) {
@@ -3918,7 +4103,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                         const rp = std.fmt.allocPrint(a, "/question/{s}/reply", .{qid}) catch null;
                         const rb = std.fmt.allocPrint(a, "{{\"answers\":{s}}}", .{dec_opt.?["answer:".len..]}) catch null;
                         if (rp != null and rb != null) {
-                            if (opencodeHttpReq(a, io, srv_port, "POST", rp.?, basic, rb.?)) |r2| a.free(r2.body) else |_| {}
+                            if (opencodeHttpReq(a, &oc_http, srv_port, .POST, rp.?, basic, rb.?)) |r2| a.free(r2.body) else |_| {}
                         }
                         if (rp) |x| a.free(x);
                         if (rb) |x| a.free(x);
@@ -3926,7 +4111,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                         const rp = std.fmt.allocPrint(a, "/question/{s}/reject", .{qid}) catch null;
                         if (rp) |x| {
                             defer a.free(x);
-                            if (opencodeHttpReq(a, io, srv_port, "POST", x, basic, "{}")) |r2| a.free(r2.body) else |_| {}
+                            if (opencodeHttpReq(a, &oc_http, srv_port, .POST, x, basic, "{}")) |r2| a.free(r2.body) else |_| {}
                         }
                     }
                 }
@@ -3951,6 +4136,8 @@ pub fn runOpenCodeEphemeral(
     sink: core.TurnSink,
 ) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
+    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 2 });
+    defer oc_http.deinit();
 
     var env = try buildChildEnv(a);
     defer env.deinit();
@@ -4046,7 +4233,7 @@ pub fn runOpenCodeEphemeral(
     var session_id: []u8 = &.{};
     defer if (session_id.len > 0) a.free(session_id);
     {
-        const resp = opencodeHttpReq(a, io, srv_port, "POST", "/api/session", basic, "{}") catch
+        const resp = opencodeHttpReq(a, &oc_http, srv_port, .POST, "/api/session", basic, "{}") catch
             return Fail.emit(sink, &watch, "OpenCode session create failed");
         defer a.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) return Fail.emit(sink, &watch, "OpenCode session create failed");
@@ -4057,51 +4244,13 @@ pub fn runOpenCodeEphemeral(
         if (!validOpenCodeId(sid)) return Fail.emit(sink, &watch, "OpenCode returned an empty session id");
         session_id = try a.dupe(u8, sid);
     }
-    if (oc_route) |r| {
-        const body = try opencode.modelRefBodyAlloc(a, r.provider_id, r.model_id, r.variant);
-        defer a.free(body);
-        const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
-        defer a.free(path);
-        const resp = opencodeHttpReq(a, io, srv_port, "POST", path, basic, body) catch
-            return Fail.emit(sink, &watch, "OpenCode model selection failed");
-        defer a.free(resp.body);
-        if (resp.status < 200 or resp.status >= 300) return Fail.emit(sink, &watch, "OpenCode model selection failed");
-    } else if (model.len > 0) {
-        const body = try opencode.modelBodyAlloc(a, model);
-        defer a.free(body);
-        const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
-        defer a.free(path);
-        const resp = opencodeHttpReq(a, io, srv_port, "POST", path, basic, body) catch
-            return Fail.emit(sink, &watch, "OpenCode model selection failed");
-        defer a.free(resp.body);
-        if (resp.status < 200 or resp.status >= 300) return Fail.emit(sink, &watch, "OpenCode model selection failed");
-    }
-
-    // Subscribe before the prompt so that fast replies are not lost.
-    const sse_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = srv_port } };
-    const sse_stream = sse_addr.connect(io, .{ .mode = .stream }) catch
+    selectOpenCodeModel(a, &oc_http, srv_port, basic, session_id, oc_route, model, "") catch
+        return Fail.emit(sink, &watch, "OpenCode model selection failed");
+    var subscription = openCodeEvents(a, &oc_http, srv_port, basic) catch
         return Fail.emit(sink, &watch, "OpenCode event stream failed");
-    defer sse_stream.close(io);
-    {
-        var req: std.ArrayList(u8) = .empty;
-        defer req.deinit(a);
-        try req.appendSlice(a, "GET /api/event HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n");
-        try req.appendSlice(a, "Authorization: Basic ");
-        try req.appendSlice(a, basic);
-        try req.appendSlice(a, "\r\n\r\n");
-        var wbuf: [1024]u8 = undefined;
-        var w = sse_stream.writer(io, &wbuf);
-        w.interface.writeAll(req.items) catch return Fail.emit(sink, &watch, "OpenCode event stream failed");
-        w.interface.flush() catch return Fail.emit(sink, &watch, "OpenCode event stream failed");
-    }
-    var rbuf: [8192]u8 = undefined;
-    var r = sse_stream.reader(io, &rbuf);
-    var http: std.http.Reader = .{ .in = &r.interface, .interface = undefined, .state = .ready, .side = .response, .max_head_len = rbuf.len };
-    const head = http.receiveHead() catch return Fail.emit(sink, &watch, "OpenCode event stream failed");
-    if (!std.mem.startsWith(u8, head, "HTTP/1.1 200 ") or std.ascii.findIgnoreCase(head, "text/event-stream") == null)
-        return Fail.emit(sink, &watch, "OpenCode event stream failed");
+    defer subscription.deinit();
     var decoded: [8192]u8 = undefined;
-    const events = http.bodyReader(&decoded, if (std.ascii.findIgnoreCase(head, "transfer-encoding: chunked") != null) .chunked else .none, null);
+    const events = subscription.bodyReader(&decoded);
 
     {
         const text_json = try std.json.Stringify.valueAlloc(a, prompt, .{});
@@ -4110,7 +4259,7 @@ pub fn runOpenCodeEphemeral(
         defer a.free(prompt_body);
         const prompt_path = try std.fmt.allocPrint(a, "/api/session/{s}/prompt", .{session_id});
         defer a.free(prompt_path);
-        const resp = opencodeHttpReq(a, io, srv_port, "POST", prompt_path, basic, prompt_body) catch
+        const resp = opencodeHttpReq(a, &oc_http, srv_port, .POST, prompt_path, basic, prompt_body) catch
             return Fail.emit(sink, &watch, "OpenCode 2 prompt failed");
         defer a.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) return Fail.emit(sink, &watch, "OpenCode 2 prompt failed");
@@ -4126,13 +4275,9 @@ pub fn runOpenCodeEphemeral(
     while (true) {
         var line: std.Io.Writer.Allocating = .init(a);
         defer line.deinit();
-        _ = events.streamDelimiterLimit(&line.writer, '\n', .limited(16 * 1024 * 1024)) catch
-            return Fail.emit(sink, &watch, "OpenCode event stream closed");
-        if (events.bufferedLen() == 0) return Fail.emit(sink, &watch, "OpenCode event stream closed");
-        events.toss(1);
-        const raw = line.written();
-        if (!std.mem.startsWith(u8, raw, "data:")) continue;
-        const parsed = std.json.parseFromSlice(std.json.Value, a, raw[5..], .{ .duplicate_field_behavior = .use_last }) catch continue;
+        const data = (openCodeDataLine(events, &line) catch
+            return Fail.emit(sink, &watch, "OpenCode event stream closed")) orelse continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, a, data, .{ .duplicate_field_behavior = .use_last }) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const ev_type = jsonObjStr(parsed.value.object, "type");
@@ -4167,13 +4312,13 @@ pub fn runOpenCodeEphemeral(
             defer a.free(body);
             const path = try std.fmt.allocPrint(a, "/api/session/{s}/permission/{s}/reply", .{ session_id, perm_id });
             defer a.free(path);
-            if (opencodeHttpReq(a, io, srv_port, "POST", path, basic, body)) |resp| a.free(resp.body) else |_| {}
+            if (opencodeHttpReq(a, &oc_http, srv_port, .POST, path, basic, body)) |resp| a.free(resp.body) else |_| {}
         } else if (eq(u8, ev_type, "question.asked")) {
             const qid = jsonObjStr(props, "id");
             if (!validOpenCodeId(qid)) continue;
             const path = try std.fmt.allocPrint(a, "/question/{s}/reject", .{qid});
             defer a.free(path);
-            if (opencodeHttpReq(a, io, srv_port, "POST", path, basic, "{}")) |resp| a.free(resp.body) else |_| {}
+            if (opencodeHttpReq(a, &oc_http, srv_port, .POST, path, basic, "{}")) |resp| a.free(resp.body) else |_| {}
         }
     }
 }
@@ -4189,9 +4334,7 @@ fn ocObject(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
 }
 
 fn jsonObjStr(obj: ?std.json.ObjectMap, key: []const u8) []const u8 {
-    const o = obj orelse return "";
-    const v = o.get(key) orelse return "";
-    return if (v == .string) v.string else "";
+    return @import("shared").fields.string(obj orelse return "", key);
 }
 
 /// Writes one approval row (protocol.Approval shape) and pushes it to subscribers.
@@ -4523,21 +4666,13 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     defer {
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
-        if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+        if (canReuseWarmEntry(daemon, spec, sink)) {
             if (sink.outcome.bound_session_id.len != 0 or spec.provider_id.len != 0) {
                 entry.idle_ms = warm_pool.claude_resume_idle_ms;
             }
             warm_pool.release(entry);
         } else {
-            const group_pid = entry.child.id;
-            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                if (entry.stderr) |se| {
-                    const detail = se.copySummaryAlloc(a);
-                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
-                }
-            }
-            entry.killAndDestroy();
-            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+            discardWarmEntry(a, daemon, spec, sink, entry);
         }
     }
 
@@ -4546,7 +4681,9 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
 
     var claude_in_flight: std.atomic.Value(i32) = .init(1);
     if (entry.child.stdin) |*in_f| {
-        const msg_line = try buildClaudeUserMessageAlloc(a, io, spec.prompt, spec.attachments);
+        const deferred_handoff = applyDeferredHandoffAlloc(a, daemon, spec, spec.prompt) catch null;
+        defer if (deferred_handoff) |dh| a.free(dh);
+        const msg_line = try buildClaudeUserMessageAlloc(a, io, deferred_handoff orelse spec.prompt, spec.attachments);
         defer a.free(msg_line);
         // Keep stdin open so the Claude process accepts live mid-turn steering and remains warm for subsequent turns!
         try writeJsonLine(io, in_f, msg_line);
@@ -4586,7 +4723,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     defer scanner.deinit(a);
     if (entry.child.stdout) |*out_f| {
         var buf: [8192]u8 = undefined;
-        while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+        while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and !sink.isWatchdogSettled()) {
             const n = out_f.readStreaming(io, &.{&buf}) catch break;
             if (n == 0) break;
             try scanner.feed(a, buf[0..n], &cctx, struct {
@@ -4677,9 +4814,10 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     const Ctx = struct {
         daemon: *Daemon,
         spec: *const LiveTurnSpec,
+        sink: *const LiveSink,
         fn cancelled(p: *anyopaque) bool {
             const c: *@This() = @ptrCast(@alignCast(p));
-            return c.daemon.isRunCancelled(c.spec.run_id) or c.daemon.stopping.load(.acquire);
+            return c.daemon.isRunCancelled(c.spec.run_id) or c.daemon.stopping.load(.acquire) or c.sink.isWatchdogSettled();
         }
         fn ask(p: *anyopaque, al: Allocator, method: []const u8, summary_json: []const u8) ?[]u8 {
             const c: *@This() = @ptrCast(@alignCast(p));
@@ -4687,19 +4825,21 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
             return promptRuntimeCardAlloc(al, c.daemon, c.spec, method, summary_json, 600);
         }
     };
-    var ctx: Ctx = .{ .daemon = daemon, .spec = spec };
+    var ctx: Ctx = .{ .daemon = daemon, .spec = spec, .sink = sink };
     const settings = daemon.snapshotSettingsJsonAlloc() catch null;
     defer if (settings) |s| daemon.allocator.free(s);
     var inbox: dim_steer.Inbox = .{ .a = a };
     defer inbox.deinit();
     daemon.registerDimControl(spec.run_id, spec.thread_id, spec.epoch, &inbox, &sink.pending_steer_split);
     defer daemon.unregisterCodexControl(spec.run_id);
+    const deferred_handoff = applyDeferredHandoffAlloc(a, daemon, spec, spec.prompt) catch null;
+    defer if (deferred_handoff) |dh| a.free(dh);
     dim_live.runTurn(a, .{
         .exe = exe,
         .data_dir = daemon.data_dir,
         .env = &env,
         .cwd = spec.cwd,
-        .prompt = spec.prompt,
+        .prompt = deferred_handoff orelse spec.prompt,
         .model = spec.model,
         .effort = spec.effort,
         .permission_mode = spec.permission_mode,
@@ -4787,18 +4927,10 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     defer {
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
-        if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+        if (canReuseWarmEntry(daemon, spec, sink)) {
             warm_pool.release(entry);
         } else {
-            const group_pid = entry.child.id;
-            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                if (entry.stderr) |se| {
-                    const detail = se.copySummaryAlloc(a);
-                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
-                }
-            }
-            entry.killAndDestroy();
-            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+            discardWarmEntry(a, daemon, spec, sink, entry);
         }
     }
 
@@ -4823,28 +4955,12 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         }
         try non_images.append(a, att);
     }
-    const base_msg = if (std.mem.trim(u8, spec.prompt, " \t\r\n").len == 0 and img_inputs.items.len > 0)
-        "Please inspect the attached image(s)."
-    else
-        spec.prompt;
-    const prompt_text = try core.appendAttachmentPathsAlloc(a, base_msg, non_images.items);
-    defer a.free(prompt_text);
     const req_id_s = try std.fmt.allocPrint(a, "p{d}", .{entry.next_rpc_id});
     defer a.free(req_id_s);
     entry.next_rpc_id += 1;
-    const prompt_cmd = try pi_rt.buildPromptCommandWithImagesAlloc(req_id_s, prompt_text, img_inputs.items);
-    defer a.free(prompt_cmd);
 
     const stdin_f = &(entry.child.stdin orelse return error.MissingStdin);
     const stdout_f = &(entry.child.stdout orelse return error.MissingStdout);
-
-    // Warm process already completed `get_state` on turn 1 — send prompt immediately!
-    if (reused_warm) {
-        daemon.registerPiControl(spec.run_id, spec.thread_id, spec.epoch, io, stdin_f, &sink.pending_steer_split);
-        try writeJsonLine(io, stdin_f, prompt_cmd);
-    } else {
-        try writeJsonLine(io, stdin_f, "{\"id\":\"init-state\",\"type\":\"get_state\"}");
-    }
 
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
     const Ctx = struct {
@@ -4855,9 +4971,34 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         stdin_f: *std.Io.File,
         rt: *reg.pi.PiAdapter,
         sink: *LiveSink,
-        prompt_cmd: []const u8,
+        req_id_s: []const u8,
+        img_inputs: []const reg.pi.PiImageInput,
+        non_images: []const core.OwnedAttachment,
         prompt_sent: bool = false,
         full_access: bool,
+
+        fn sendPrompt(c: *@This()) !void {
+            const deferred = applyDeferredHandoffAlloc(c.a, c.daemon, c.spec, c.spec.prompt) catch null;
+            defer if (deferred) |d| c.a.free(d);
+            const raw_prompt = deferred orelse c.spec.prompt;
+            const base_msg = if (std.mem.trim(u8, raw_prompt, " \t\r\n").len == 0 and c.img_inputs.len > 0)
+                "Please inspect the attached image(s)."
+            else
+                raw_prompt;
+            const prompt_text = try core.appendAttachmentPathsAlloc(c.a, base_msg, c.non_images);
+            defer c.a.free(prompt_text);
+            const prompt_cmd = try c.rt.buildPromptCommandWithImagesAlloc(c.req_id_s, prompt_text, c.img_inputs);
+            defer c.a.free(prompt_cmd);
+            c.daemon.registerPiControl(
+                c.spec.run_id,
+                c.spec.thread_id,
+                c.spec.epoch,
+                c.io,
+                c.stdin_f,
+                &c.sink.pending_steer_split,
+            );
+            try writeJsonLine(c.io, c.stdin_f, prompt_cmd);
+        }
 
         fn onLine(ptr: *anyopaque, line: []const u8) void {
             const c: *@This() = @ptrCast(@alignCast(ptr));
@@ -4952,15 +5093,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
                         const ok = if (obj.get("success")) |v| (v == .bool and v.bool) else false;
                         if (std.mem.eql(u8, rid, "init-state") and ok and !c.sink.outcome.failed) {
                             c.prompt_sent = true;
-                            c.daemon.registerPiControl(
-                                c.spec.run_id,
-                                c.spec.thread_id,
-                                c.spec.epoch,
-                                c.io,
-                                c.stdin_f,
-                                &c.sink.pending_steer_split,
-                            );
-                            writeJsonLine(c.io, c.stdin_f, c.prompt_cmd) catch {
+                            c.sendPrompt() catch {
                                 c.sink.outcome.failed = true;
                                 c.sink.outcome.error_message = c.a.dupe(u8, "Failed to write prompt to Pi RPC stdin.") catch &.{};
                             };
@@ -4983,14 +5116,23 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         .stdin_f = stdin_f,
         .rt = &pi_rt,
         .sink = sink,
-        .prompt_cmd = prompt_cmd,
+        .req_id_s = req_id_s,
+        .img_inputs = img_inputs.items,
+        .non_images = non_images.items,
         .prompt_sent = reused_warm,
         .full_access = full_access,
     };
+    // Warm process already completed `get_state` on turn 1 — send prompt immediately;
+    // cold process sends `get_state` first so `HandoffPrefetch` (Jev) runs in parallel!
+    if (reused_warm) {
+        try pctx.sendPrompt();
+    } else {
+        try writeJsonLine(io, stdin_f, "{\"id\":\"init-state\",\"type\":\"get_state\"}");
+    }
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
     var buf: [8192]u8 = undefined;
-    while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+    while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and !sink.isWatchdogSettled()) {
         const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
         if (n == 0) break;
         try scanner.feed(a, buf[0..n], &pctx, Ctx.onLine);
@@ -5102,20 +5244,22 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
 
             var expanded: ?[]u8 = null;
             spec.raw_prompt = original;
-            if (std.mem.eql(u8, rt, "codex")) {
-                // Codex tries native `thread/inject_items` inside runCodexLive and falls back
-                // to inline `<session_handoff>` if unsupported, so only expand `【...】` refs here.
-                expanded = expandLinkedReferencesAlloc(a, daemon, spec) catch null;
-                if (expanded) |prompt| spec.prompt = prompt;
-            } else {
-                expanded = buildTurnPromptAlloc(a, daemon, spec) catch null;
-                if (expanded) |prompt| spec.prompt = prompt;
-            }
+            // Expand lightweight local `【...】` links first, then launch any heavy
+            // cross-agent / delta `<session_handoff>` build (including Jev `/v1/systemone`
+            // pruning) on a background prefetch thread so it overlaps with target agent
+            // process spawn and protocol handshake across all 6 runtimes.
+            expanded = expandLinkedReferencesAlloc(a, daemon, spec) catch null;
+            if (expanded) |prompt| spec.prompt = prompt;
+            var base_len = spec.prompt.len;
+
+            var resumed_from_eviction = false;
             if (contextPlan(rt, spec.provider_id, spec.branch) != .prompt_handoff) {
                 if (@import("native_cache.zig").resumePromptAlloc(a, daemon, spec) catch null) |resumed| {
                     if (expanded) |prompt| a.free(prompt);
                     expanded = resumed;
                     spec.prompt = resumed;
+                    base_len = spec.prompt.len;
+                    resumed_from_eviction = true;
                 }
             }
             const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
@@ -5151,16 +5295,114 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                     } else |_| {}
                 } else |_| {}
             }
-            defer if (expanded) |prompt| {
-                spec.prompt = original;
-                a.free(prompt);
+            spec.handoff_prefix_len = spec.prompt.len -| base_len;
+            defer {
+                spec.handoff_prefix_len = 0;
+                if (expanded) |prompt| {
+                    spec.prompt = original;
+                    a.free(prompt);
+                }
+            }
+
+            const base_after_prefix = spec.prompt[spec.handoff_prefix_len..];
+            if (!resumed_from_eviction and std.mem.indexOf(u8, spec.prompt, "<session_handoff") == null) {
+                if (plannedHandoffOpts(daemon, spec, base_after_prefix)) |pf_opts| {
+                    spec.handoff_prefetch = session_handoff.Prefetch.start(a, daemon, spec, base_after_prefix, pf_opts);
+                }
+            }
+            defer if (spec.handoff_prefetch) |pf| {
+                pf.deinit();
+                spec.handoff_prefetch = null;
             };
+
+            const wd_io = @import("../workspace/workspace.zig").sharedProcIo();
+            const wd_interactive = isInteractiveRole(spec.role) and !daemon.isBotRun(spec.thread_id);
+            const wd_is_zh = turn_watchdog.isZhUiLanguage(a, wd_io, daemon.data_dir);
+            var watchdog = turn_watchdog.TurnStallWatchdog.init(
+                a,
+                wd_io,
+                rt,
+                wd_interactive,
+                wd_is_zh,
+                turn_watchdog.WatchdogConfig.fromEnv(a),
+            );
+            defer {
+                sink.watchdog = null;
+                watchdog.deinit();
+            }
+            sink.watchdog = &watchdog;
+
+            const WatchdogHost = struct {
+                a: Allocator,
+                daemon: *Daemon,
+                spec: *const LiveTurnSpec,
+                sink: *const LiveSink,
+
+                fn isCancelled(p: *anyopaque) bool {
+                    const h: *@This() = @ptrCast(@alignCast(p));
+                    return h.daemon.isRunCancelled(h.spec.run_id) or h.daemon.stopping.load(.acquire);
+                }
+                fn isSteerBusy(p: *anyopaque) bool {
+                    const h: *@This() = @ptrCast(@alignCast(p));
+                    if (h.sink.pending_steer_split.load(.acquire)) return true;
+                    return h.daemon.isRunSteerInFlight(h.spec.run_id);
+                }
+                fn hasExternalBlocker(p: *anyopaque, exclude_card_id: []const u8) bool {
+                    const h: *@This() = @ptrCast(@alignCast(p));
+                    return h.daemon.hasWatchdogExternalBlocker(h.spec.thread_id, h.spec.run_id, exclude_card_id);
+                }
+                fn getChildPid(p: *anyopaque) ?std.process.Child.Id {
+                    const h: *@This() = @ptrCast(@alignCast(p));
+                    return h.daemon.getActivePid(h.spec.run_id);
+                }
+                fn publishCard(
+                    p: *anyopaque,
+                    card_id: []const u8,
+                    summary_json: []const u8,
+                    digest: []const u8,
+                    expires_at: []const u8,
+                    state: []const u8,
+                    decision: []const u8,
+                ) void {
+                    const h: *@This() = @ptrCast(@alignCast(p));
+                    publishRuntimeApproval(
+                        std.heap.page_allocator,
+                        h.daemon,
+                        h.spec,
+                        card_id,
+                        "item/tool/requestUserInput",
+                        summary_json,
+                        digest,
+                        expires_at,
+                        state,
+                        decision,
+                    );
+                }
+                fn gracefulInterrupt(p: *anyopaque) bool {
+                    const h: *@This() = @ptrCast(@alignCast(p));
+                    return h.daemon.sendGracefulTurnInterrupt(h.spec.run_id);
+                }
+                fn hooks(h: *@This()) turn_watchdog.HostHooks {
+                    return .{
+                        .ctx = h,
+                        .is_cancelled = isCancelled,
+                        .is_steer_busy = isSteerBusy,
+                        .has_external_blocker = hasExternalBlocker,
+                        .get_child_pid = getChildPid,
+                        .publish_card = publishCard,
+                        .graceful_interrupt = gracefulInterrupt,
+                    };
+                }
+            };
+            var wd_host: WatchdogHost = .{ .a = a, .daemon = daemon, .spec = spec, .sink = &sink };
 
             const run_err: ?anyerror = blk: {
                 if (sb.err.len > 0) {
                     sink.outcome.error_message = a.dupe(u8, sb.err) catch &.{};
                     break :blk error.SandboxUnavailable;
                 }
+                watchdog.start(wd_host.hooks());
+                defer watchdog.stop();
                 if (std.mem.eql(u8, rt, "codex")) {
                     runCodexLive(a, daemon, spec, exe, &sink, &lock_guard.?) catch |err| break :blk err;
                 } else if (std.mem.eql(u8, rt, "agy")) {
@@ -5186,6 +5428,20 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 sink.finishOpenTools("interrupted");
                 sink.outcome.cancelled = true;
                 sink.outcome.failed = false;
+            } else if (watchdog.isSettled()) {
+                if (sink.outcome.error_message.len > 0) {
+                    a.free(sink.outcome.error_message);
+                    sink.outcome.error_message = &.{};
+                }
+                sink.outcome.failed = false;
+                sink.outcome.cancelled = false;
+                sink.finishReasoningIfOpen();
+                sink.finishAssistantIfOpen();
+                sink.finishOpenTools("interrupted");
+                const diag = watchdog.copyDiagnosticAlloc(a);
+                defer if (diag.len > 0) a.free(diag);
+                if (diag.len > 0) sink.emitDiagnosticWarning(diag);
+                sink.outcome.completed = true;
             } else if (run_err) |err| {
                 sink.finishReasoningIfOpen();
                 sink.finishAssistantIfOpen();
@@ -7124,6 +7380,397 @@ test "cross-agent A -> B -> A switch-back injects delta handoff and auto-downgra
     try std.testing.expect(plan_down.downgraded_from_parked);
 }
 
+test "LiveSink + TurnStallWatchdog tracks open command tools across runtimes and suppresses cancel error frames" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/wd-sink\",\"Name\":\"WdSink\"}", false);
+    defer p.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer pp.deinit();
+    const tc = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"WD\",\"Runtime\":\"claude\"}}", .{pp.value.ID});
+    defer a.free(tc);
+    const t = try d.dispatchRpc("thread.create", "", tc, false);
+    defer t.deinit(a);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer pt.deinit();
+
+    const IntState = struct {
+        interrupted: std.atomic.Value(bool) = .init(false),
+        fn isCancelled(_: *anyopaque) bool {
+            return false;
+        }
+        fn isSteer(_: *anyopaque) bool {
+            return false;
+        }
+        fn hasBlocker(_: *anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn getPid(_: *anyopaque) ?std.process.Child.Id {
+            return null;
+        }
+        fn pubCard(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8, _: []const u8, _: []const u8) void {}
+        fn intr(ptr: *anyopaque) bool {
+            @as(*@This(), @ptrCast(@alignCast(ptr))).interrupted.store(true, .release);
+            return true;
+        }
+    };
+    var ist: IntState = .{};
+
+    var wd = turn_watchdog.TurnStallWatchdog.init(a, io, "claude", false, false, .{
+        .poll_interval_ms = 20,
+        .cmd_prompt_ms = 50,
+        .no_tool_prompt_ms = 50,
+        .grace_ms = 50,
+        .no_tool_grace_ms = 50,
+        .cancel_wait_ms = 40,
+    });
+    defer wd.deinit();
+    wd.start(.{
+        .ctx = &ist,
+        .is_cancelled = IntState.isCancelled,
+        .is_steer_busy = IntState.isSteer,
+        .has_external_blocker = IntState.hasBlocker,
+        .get_child_pid = IntState.getPid,
+        .publish_card = IntState.pubCard,
+        .graceful_interrupt = IntState.intr,
+    });
+
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = pt.value.ID,
+        .run_id = "r-wd-1",
+        .runtime_id = "claude",
+        .epoch = 0,
+        .watchdog = &wd,
+    };
+    defer {
+        sink.watchdog = null;
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+
+    // Earlier hung shell tool stays open while final reply streams.
+    LiveSink.onEvent(&sink, .{ .kind = .tool_start, .id = "bash-1", .title = "Bash · rg -i foo", .status = "inProgress" });
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "Here is the final answer." });
+    LiveSink.onEvent(&sink, .{ .kind = .text_end });
+
+    var waited: usize = 0;
+    while (!wd.isSettled() and waited < 100) : (waited += 1) {
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    try std.testing.expect(wd.isSettled());
+    try std.testing.expect(ist.interrupted.load(.acquire));
+
+    // A cancel-induced `.failed` frame arriving after watchdog settlement must NOT flip outcome.failed.
+    LiveSink.onEvent(&sink, .{ .kind = .failed, .text = "Interrupted by session cancel" });
+    try std.testing.expect(!sink.outcome.failed);
+
+    sink.finishReasoningIfOpen();
+    sink.finishAssistantIfOpen();
+    sink.finishOpenTools("interrupted");
+    const diag = wd.copyDiagnosticAlloc(a);
+    defer a.free(diag);
+    sink.emitDiagnosticWarning(diag);
+
+    const tl = try d.store.queryThreadTimelineRaw(pt.value.ID, 0, 50);
+    defer a.free(tl);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "Here is the final answer.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "\"Status\":\"interrupted\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "\"Kind\":\"diagnostic\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "\"Title\":\"warning\"") != null);
+}
+
+test "runLiveTurnThread watchdog recovers stalled AGY and Claude turns cleanly on POSIX" {
+    if (builtin.os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    // Override watchdog thresholds via env for fast deterministic execution.
+    const SetEnv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_POLL_MS", "25", 1);
+    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_PROMPT_MS", "80", 1);
+    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_GRACE_MS", "80", 1);
+    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_CANCEL_WAIT_MS", "300", 1);
+    defer {
+        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_POLL_MS");
+        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_PROMPT_MS");
+        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_GRACE_MS");
+        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_CANCEL_WAIT_MS");
+    }
+
+    // Mock Claude stream-json binary: opens Bash tool, streams final reply, then hangs until interrupt!
+    const claude_script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"subtype":"interrupt"'*)
+        \\      printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"interrupted"}'
+        \\      exit 0
+        \\      ;;
+        \\    *'"type":"user"'*)
+        \\      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_hung","name":"Bash","input":{"command":"rg foo"}}}}'
+        \\      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}'
+        \\      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"CLAUDE_FINAL_ANSWER_PRESERVED"}}}'
+        \\      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":1}}'
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    const claude_path = try std.fs.path.join(a, &.{ cwd, "mock-claude-stall" });
+    defer a.free(claude_path);
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, claude_path, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, claude_script);
+    }
+    const mock_z = try a.dupeSentinel(u8, claude_path, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const data_dir = try std.fs.path.join(a, &.{ cwd, "data" });
+    defer a.free(data_dir);
+    try std.Io.Dir.cwd().createDirPath(io, data_dir);
+
+    const d = try Daemon.init(a, data_dir, "0.2.0-zig", "release:1:1", "");
+    defer d.deinit();
+    {
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        a.free(d.probe_json);
+        d.probe_json = try std.fmt.allocPrint(a, "{{\"claude\":{{\"Available\":true,\"Path\":\"{s}\"}}}}", .{claude_path});
+    }
+
+    const po_params = try std.fmt.allocPrint(a, "{{\"Path\":\"{s}\",\"Name\":\"Stall\"}}", .{cwd});
+    defer a.free(po_params);
+    const p = try d.dispatchRpc("project.open", "", po_params, false);
+    defer p.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer pp.deinit();
+    const tc = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Claude Stall\",\"Runtime\":\"claude\"}}", .{pp.value.ID});
+    defer a.free(tc);
+    const t = try d.dispatchRpc("thread.create", "", tc, false);
+    defer t.deinit(a);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer pt.deinit();
+
+    try d.store.upsertRun("r-claude-stall", pt.value.ID, "running", 1, "{\"ID\":\"r-claude-stall\",\"ThreadID\":\"\",\"State\":\"running\"}", "{\"ID\":\"r-claude-stall\",\"State\":\"running\"}");
+    const spec = try a.create(LiveTurnSpec);
+    spec.* = .{
+        .thread_id = try a.dupe(u8, pt.value.ID),
+        .run_id = try a.dupe(u8, "r-claude-stall"),
+        .writer_id = try a.dupe(u8, "w-stall"),
+        .epoch = 0,
+        .runtime = try a.dupe(u8, "claude"),
+        .model = try a.dupe(u8, ""),
+        .effort = try a.dupe(u8, ""),
+        .permission_mode = try a.dupe(u8, "full-access"),
+        .service_tier = try a.dupe(u8, ""),
+        .role = try a.dupe(u8, "dag-node"), // unattended mode auto-settles without waiting for card click
+        .provider_id = try a.dupe(u8, ""),
+        .cwd = try a.dupe(u8, cwd),
+        .prompt = try a.dupe(u8, "Check the repo"),
+        .created_at = try a.dupe(u8, "2026-12-20T00:00:00Z"),
+        .started_at = try a.dupe(u8, "2026-12-20T00:00:00Z"),
+    };
+    _ = d.active_runs.fetchAdd(1, .acq_rel);
+    runLiveTurnThread(d, spec);
+
+    const run_raw = (try d.store.getRunJsonAlloc("r-claude-stall")).?;
+    defer a.free(run_raw);
+    try std.testing.expect(std.mem.indexOf(u8, run_raw, "\"State\":\"completed\"") != null);
+
+    const tl = try d.store.queryThreadTimelineRaw(pt.value.ID, 0, 50);
+    defer a.free(tl);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "CLAUDE_FINAL_ANSWER_PRESERVED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "\"Status\":\"interrupted\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "\"Kind\":\"diagnostic\"") != null);
+}
+
+test "applyDeferredHandoffAlloc preserves leading kephal context prefixes and consumes Prefetch" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/defer-h\",\"Name\":\"DeferH\"}", false);
+    defer p.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer pp.deinit();
+    const tc = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"DeferH\",\"Runtime\":\"codex\"}}", .{pp.value.ID});
+    defer a.free(tc);
+    const t = try d.dispatchRpc("thread.create", "", tc, false);
+    defer t.deinit(a);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer pt.deinit();
+
+    try d.store.upsertTimelineEntry("dh1", pt.value.ID, "r1", 1, "{\"ID\":\"dh1\",\"RunID\":\"r1\",\"Runtime\":\"codex\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"Fix TLS pool\"}");
+    try d.store.upsertTimelineEntry("dh2", pt.value.ID, "r1", 2, "{\"ID\":\"dh2\",\"RunID\":\"r1\",\"Runtime\":\"codex\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"Pooled WinHTTP session handle.\"}");
+
+    const prefix = "<kephal_interactive_ask>\nUse ask_user.\n</kephal_interactive_ask>\n\n";
+    const body = "Now optimize parallel handoff";
+    const combined = try std.mem.concat(a, u8, &.{ prefix, body });
+    defer a.free(combined);
+
+    var spec: LiveTurnSpec = .{
+        .run_id = @constCast("r2"),
+        .thread_id = @constCast(pt.value.ID),
+        .writer_id = @constCast("w1"),
+        .epoch = 2,
+        .runtime = @constCast("claude"),
+        .model = @constCast("claude-sonnet-4-6"),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast("/tmp/defer-h"),
+        .prompt = combined,
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+        .handoff_plan = .{ .mode = .full, .target_context_window = 200_000 },
+        .handoff_prefix_len = prefix.len,
+    };
+    const pf_opts = plannedHandoffOpts(d, &spec, body) orelse return error.MissingOpts;
+    spec.handoff_prefetch = session_handoff.Prefetch.start(a, d, &spec, body, pf_opts);
+    defer if (spec.handoff_prefetch) |pf| {
+        pf.deinit();
+        spec.handoff_prefetch = null;
+    };
+
+    const rendered = (try applyDeferredHandoffAlloc(a, d, &spec, spec.prompt)) orelse return error.MissingRendered;
+    defer a.free(rendered);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, prefix));
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<session_handoff source_agent=\"Codex\" target_agent=\"Claude Code\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Pooled WinHTTP session handle.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Now optimize parallel handoff") != null);
+}
+
+test "LiveSink keeps item-tracked assistant message intact when background or unseen tools interleave mid-sentence" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/split-fix\",\"Name\":\"SplitFix\"}", false);
+    defer p.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer pp.deinit();
+    const tc = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"SplitFix\",\"Runtime\":\"codex\"}}", .{pp.value.ID});
+    defer a.free(tc);
+    const t = try d.dispatchRpc("thread.create", "", tc, false);
+    defer t.deinit(a);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer pt.deinit();
+
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = pt.value.ID,
+        .run_id = "run-split-1",
+        .runtime_id = "codex",
+        .epoch = 0,
+    };
+    defer sink.deinit();
+
+    // Stream one Codex agentMessage while two unseen tool/subagent notifications arrive mid-sentence.
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .id = "msg-1", .text = "吞吐约为 OpenSSL 的 2.4" });
+    LiveSink.onEvent(&sink, .{ .kind = .tool_end, .id = "sub-1", .title = "subAgentActivity", .text = "{}", .status = "completed", .background = true });
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .id = "msg-1", .text = " 到 2.7 倍。8 路场" });
+    LiveSink.onEvent(&sink, .{ .kind = .tool_update, .id = "bg-cmd-99", .title = "Shell", .text = "done\n", .status = "inProgress" });
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .id = "msg-1", .text = "景仍有偶发的延迟抖动。" });
+    LiveSink.onEvent(&sink, .{ .kind = .text_end, .id = "msg-1", .text = "吞吐约为 OpenSSL 的 2.4 到 2.7 倍。8 路场景仍有偶发的延迟抖动。" });
+    LiveSink.onEvent(&sink, .{ .kind = .completed });
+
+    const hist_params = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Limit\":50}}", .{pt.value.ID});
+    defer a.free(hist_params);
+    const hist = try d.dispatchRpc("history", "", hist_params, false);
+    defer hist.deinit(a);
+    const Page = struct { Entries: []const shared.protocol.Entry = &.{} };
+    const parsed = try shared.protocol.parse(Page, a, hist.body);
+    defer parsed.deinit();
+
+    var asst_count: usize = 0;
+    var asst_text: []const u8 = "";
+    var tool_count: usize = 0;
+    for (parsed.value.Entries) |e| {
+        if (std.mem.eql(u8, e.Kind, "assistant")) {
+            asst_count += 1;
+            asst_text = e.Text;
+        } else if (std.mem.eql(u8, e.Kind, "tool")) {
+            tool_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), asst_count);
+    try std.testing.expectEqual(@as(usize, 2), tool_count);
+    try std.testing.expectEqualStrings("吞吐约为 OpenSSL 的 2.4 到 2.7 倍。8 路场景仍有偶发的延迟抖动。", asst_text);
+}
+
+test "LiveSink preserves sequential [asst 1] -> [tool] -> [asst 2] and steer splitting" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/seq-fix\",\"Name\":\"SeqFix\"}", false);
+    defer p.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer pp.deinit();
+    const tc = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"SeqFix\",\"Runtime\":\"claude\"}}", .{pp.value.ID});
+    defer a.free(tc);
+    const t = try d.dispatchRpc("thread.create", "", tc, false);
+    defer t.deinit(a);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer pt.deinit();
+
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = pt.value.ID,
+        .run_id = "run-seq-1",
+        .runtime_id = "claude",
+        .epoch = 0,
+    };
+    defer sink.deinit();
+
+    // Anonymous runtime: tool_start splits [asst 1] -> [tool] -> [asst 2]; orphaned tool_update does not.
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "First " });
+    LiveSink.onEvent(&sink, .{ .kind = .tool_update, .id = "orphan-1", .text = "bg" });
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "sentence." });
+    LiveSink.onEvent(&sink, .{ .kind = .tool_start, .id = "cmd-1", .title = "Shell · ls" });
+    LiveSink.onEvent(&sink, .{ .kind = .tool_end, .id = "cmd-1", .title = "Shell · ls", .text = "ok" });
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "Second sentence." });
+    LiveSink.onEvent(&sink, .{ .kind = .completed });
+
+    const hist_params = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Limit\":50}}", .{pt.value.ID});
+    defer a.free(hist_params);
+    const hist = try d.dispatchRpc("history", "", hist_params, false);
+    defer hist.deinit(a);
+    const Page = struct { Entries: []const shared.protocol.Entry = &.{} };
+    const parsed = try shared.protocol.parse(Page, a, hist.body);
+    defer parsed.deinit();
+
+    var assts: [4][]const u8 = undefined;
+    var asst_n: usize = 0;
+    for (parsed.value.Entries) |e| {
+        if (std.mem.eql(u8, e.Kind, "assistant")) {
+            if (asst_n < assts.len) assts[asst_n] = e.Text;
+            asst_n += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), asst_n);
+    try std.testing.expectEqualStrings("First sentence.", assts[0]);
+    try std.testing.expectEqualStrings("Second sentence.", assts[1]);
+}
+
 test {
     _ = session_handoff;
+    _ = turn_watchdog;
 }

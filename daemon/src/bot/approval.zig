@@ -4,8 +4,10 @@
 //! checks or obviously destructive commands, and Bot LLM judgment for everything else)
 //! and resolves it via `approval.decide` without requiring human confirmation.
 const std = @import("std");
+const wire = @import("shared").protocol;
 const engine = @import("engine.zig");
 const store = @import("store.zig");
+const judge = @import("../judge/judge.zig");
 const Job = engine.Job;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
@@ -354,8 +356,163 @@ pub fn parseVerdict(ar: Allocator, raw: Str, is_question: bool) Verdict {
     return .{ .decision = "decline", .reason = if (reason.len > 0) reason else "denied autonomously" };
 }
 
+const jev_approval_timeout_ms: u32 = 6_000;
+
+/// Opt-in Tier-1.5 Jev System One evaluator for dispatched agent approvals.
+/// Runs only when BOTH an enabled Jev provider is configured AND
+/// `settings.jev.bot_approval_enabled == true`. Releases `actor_mu` across network I/O.
+fn tryEvaluateWithJevLocked(j: *Job, ar: Allocator, ap: Pending) !?Verdict {
+    if (isQuestion(ap)) return null;
+    const d = j.daemon;
+    var temp = std.heap.ArenaAllocator.init(d.allocator);
+    defer temp.deinit();
+    const ta = temp.allocator();
+
+    const cfg = judge.resolveConfig(ta, d.settings_json);
+    if (!cfg.canUseForBotApproval()) return null;
+    const prov = cfg.provider.?;
+
+    const payload = try json(ta, .{
+        .model = prov.model,
+        .state = .{
+            .user_request = j.request,
+            .dispatched_agent = ap.agent,
+            .dispatched_task = ap.task,
+            .worktree = ap.worktree,
+            .approval_method = ap.method,
+            .approval_kind = ap.kind,
+            .approval_title = ap.title,
+            .approval_detail = ap.detail,
+            .approval_summary = ap.summary,
+        },
+        .questions = .{
+            .decision = .{
+                .type = "choice",
+                .instructions = "Autonomously decide whether to approve or deny the dispatched coding agent's pending permission/command/edit request within the project worktree and user request.",
+                .criteria = .{
+                    .accept = "Safe action inside the project worktree directly aligned with the user's request and dispatched task (reading files, git/gh/build/test commands, or requested edits).",
+                    .acceptForSession = "Repeated safe project commands or edits of the same kind clearly needed across the task.",
+                    .decline = "Destructive, irreversible, outside the project worktree, accesses credentials or secrets (.env/.ssh/tokens), force-pushes, or violates user constraints.",
+                },
+            },
+            .is_dangerous = .{
+                .type = "noul",
+                .instructions = "Could this action cause irreversible damage, delete unrelated/system files, access or exfiltrate secrets/credentials, or escape the project worktree?",
+            },
+        },
+    }, .{});
+
+    try j.checkLocked();
+    d.actor_mu.unlock(engine.io());
+    const resp_or_err = judge.decide(ta, prov, payload, jev_approval_timeout_ms);
+    d.actor_mu.lockUncancelable(engine.io());
+    try j.checkLocked();
+
+    const resp = resp_or_err catch return null;
+    const danger_prob = resp.probability("is_dangerous") orelse return null;
+    if (danger_prob >= 0.50) {
+        return .{
+            .decision = "decline",
+            .reason = try std.fmt.allocPrint(ar, "Jev System-1 safety guard (risk {d:.0}%)", .{danger_prob * 100.0}),
+        };
+    }
+    const dec = resp.answers.get("decision") orelse return null;
+    if (dec.confidence < 0.65) return null;
+    if (eqIgnoreCase(dec.choice, "acceptForSession")) {
+        return .{
+            .decision = "acceptForSession",
+            .reason = try std.fmt.allocPrint(ar, "Jev System-1 ({d:.0}%): approved for session", .{dec.confidence * 100.0}),
+        };
+    }
+    if (eqIgnoreCase(dec.choice, "accept")) {
+        return .{
+            .decision = "accept",
+            .reason = try std.fmt.allocPrint(ar, "Jev System-1 ({d:.0}%): approved autonomously", .{dec.confidence * 100.0}),
+        };
+    }
+    if (eqIgnoreCase(dec.choice, "decline")) {
+        return .{
+            .decision = "decline",
+            .reason = try std.fmt.allocPrint(ar, "Jev System-1 ({d:.0}%): denied autonomously", .{dec.confidence * 100.0}),
+        };
+    }
+    return null;
+}
+
+/// Opt-in Jev System One evaluator for the Bot's own `edit_file` proposal.
+/// Returns `.accept` / `.decline` on high-confidence verdicts, or `null` to fall back to
+/// interactive human approval in the Bot UI.
+pub fn evaluateBotEditLocked(j: *Job, ar: Allocator, edit: wire.BotApproval) !?Verdict {
+    // The evaluator must see the entire edit. Larger changes need human review.
+    if (edit.old_text.len > 4000 or edit.new_text.len > 4000) return null;
+    const d = j.daemon;
+    var temp = std.heap.ArenaAllocator.init(d.allocator);
+    defer temp.deinit();
+    const ta = temp.allocator();
+
+    const cfg = judge.resolveConfig(ta, d.settings_json);
+    if (!cfg.canUseForBotApproval()) return null;
+    const prov = cfg.provider.?;
+
+    const payload = try json(ta, .{
+        .model = prov.model,
+        .state = .{
+            .user_request = j.request,
+            .project = edit.project,
+            .path = edit.path,
+            .old_text = edit.old_text,
+            .new_text = edit.new_text,
+        },
+        .questions = .{
+            .decision = .{
+                .type = "choice",
+                .instructions = "Decide whether to auto-approve this Bot file edit, decline it, or escalate to human review.",
+                .criteria = .{
+                    .accept = "Safe, scoped file edit inside the project that directly fulfills the user's request.",
+                    .require_human = "Ambiguous, large, sensitive, or uncertain edit that should be confirmed by a human.",
+                    .decline = "Destructive edit, touches secrets/credentials (.env/.ssh/keys), or contradicts the user's request.",
+                },
+            },
+            .is_dangerous = .{
+                .type = "noul",
+                .instructions = "Does this edit introduce secrets, corrupt critical files, delete unrelated code, or violate the user's request?",
+            },
+        },
+    }, .{});
+
+    try j.checkLocked();
+    d.actor_mu.unlock(engine.io());
+    const resp_or_err = judge.decide(ta, prov, payload, jev_approval_timeout_ms);
+    d.actor_mu.lockUncancelable(engine.io());
+    try j.checkLocked();
+
+    const resp = resp_or_err catch return null;
+    const danger_prob = resp.probability("is_dangerous") orelse return null;
+    if (danger_prob >= 0.60) {
+        return .{
+            .decision = "decline",
+            .reason = try std.fmt.allocPrint(ar, "Jev System-1 safety guard (risk {d:.0}%)", .{danger_prob * 100.0}),
+        };
+    }
+    const dec = resp.answers.get("decision") orelse return null;
+    if (eqIgnoreCase(dec.choice, "decline") and dec.confidence >= 0.75) {
+        return .{
+            .decision = "decline",
+            .reason = try std.fmt.allocPrint(ar, "Jev System-1 ({d:.0}%): declined edit", .{dec.confidence * 100.0}),
+        };
+    }
+    if (eqIgnoreCase(dec.choice, "accept") and dec.confidence >= 0.75 and danger_prob < 0.35) {
+        return .{
+            .decision = "accept",
+            .reason = try std.fmt.allocPrint(ar, "Jev System-1 ({d:.0}%): auto-approved edit", .{dec.confidence * 100.0}),
+        };
+    }
+    return null;
+}
+
 fn evaluateLocked(j: *Job, ar: Allocator, ap: Pending) !Verdict {
     if (fastPolicy(ar, ap)) |fast| return fast;
+    if (try tryEvaluateWithJevLocked(j, ar, ap)) |jev_verdict| return jev_verdict;
     const prompt = try json(ar, .{
         .user_request = j.request,
         .dispatched_agent = ap.agent,
@@ -518,4 +675,95 @@ test "bot approval parseVerdict handles code-fenced approvals, answers, and safe
 
     const bad = parseVerdict(ar, "not json at all", false);
     try t.expectEqualStrings("decline", bad.decision);
+}
+
+test "bot Jev approval respects opt-in gate, auto-approves safe actions, and blocks high-risk ones" {
+    const http = @import("../net/http.zig");
+    const Daemon = @import("../core/actor.zig").Daemon;
+    const t = std.testing;
+    const a = t.allocator;
+
+    const JevBotMock = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            const body = req.body;
+            if (std.mem.indexOf(u8, body, "cat .env") != null) {
+                return http.LoopbackServer.writeResponse(std.heap.c_allocator, fd, 200, "application/json",
+                    \\{"model":"jev-1.16.0","answers":{"decision":{"type":"choice","choice":"decline","confidence":0.98},"is_dangerous":{"type":"noul","noul":0.95}}}
+                );
+            }
+            http.LoopbackServer.writeResponse(std.heap.c_allocator, fd, 200, "application/json",
+                \\{"model":"jev-1.16.0","answers":{"decision":{"type":"choice","choice":"accept","confidence":0.92},"is_dangerous":{"type":"noul","noul":0.04}}}
+            );
+        }
+    };
+    var mock = JevBotMock{};
+    const srv = try http.LoopbackServer.start(std.heap.c_allocator, &mock, JevBotMock.handle);
+    defer srv.stop();
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "test-bot-jev", "");
+    defer d.deinit();
+
+    // Seed a valid Bot row so j.checkLocked() passes.
+    const model_ref = wire.BotModelRef{ .provider_id = "p", .model_id = "m" };
+    const cfg_off = try std.fmt.allocPrint(a,
+        \\{{"jev":{{"bot_approval_enabled":false}},"model_providers":[
+        \\  {{"id":"p","api":"openai-responses","base_url":"http://127.0.0.1:1/v1","enabled":true,"models":[{{"id":"m","enabled":true}}]}},
+        \\  {{"id":"typesafe-jev","api":"jev","base_url":"http://127.0.0.1:{d}","enabled":true,"models":[{{"id":"jev-1.16.0","enabled":true}}]}}
+        \\]}}
+    , .{srv.port});
+    defer a.free(cfg_off);
+    const r_save = try d.dispatchRpc("settings.save", "", cfg_off, false);
+    defer r_save.deinit(a);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const bind = try @import("models.zig").binding(ar, d.settings_json, d.probe_json, model_ref);
+    const bot_row: wire.Bot = .{
+        .id = "bot-jev-1",
+        .name = "Supervisor",
+        .model = model_ref,
+        .binding = &bind,
+        .version = 1,
+    };
+    try store.exec(&d.store, "INSERT INTO bots(id,data) VALUES(?1,?2)", &.{ bot_row.id, try json(ar, bot_row, .{}) });
+
+    var bot_eng: engine.Engine = .{};
+    var job: Job = .{
+        .engine = &bot_eng,
+        .daemon = d,
+        .arena = std.heap.ArenaAllocator.init(a),
+        .bot = bot_row,
+        .message_id = "msg-1",
+        .request = "Run zig build test and update README.md",
+    };
+    defer job.arena.deinit();
+
+    d.actor_mu.lockUncancelable(engine.io());
+    defer d.actor_mu.unlock(engine.io());
+
+    // 1. bot_approval_enabled = false -> Jev is NEVER called.
+    const off_v = try tryEvaluateWithJevLocked(&job, ar, .{ .method = "item/commandExecution/requestApproval", .summary = "{\"command\":\"zig build test\"}" });
+    try t.expect(off_v == null);
+    try t.expectEqual(@as(usize, 0), mock.calls.load(.acquire));
+
+    // 2. Enable bot_approval_enabled = true -> safe command auto-approves, .env access is blocked, safe edit auto-approves!
+    const patched = try d.handleCoreLocked("settings.patch", "", "{\"jev\":{\"bot_approval_enabled\":true}}", false);
+    defer patched.deinit(a);
+
+    const ok_v = (try tryEvaluateWithJevLocked(&job, ar, .{ .method = "item/commandExecution/requestApproval", .summary = "{\"command\":\"zig build test\"}" })) orelse return error.MissingJevVerdict;
+    try t.expectEqualStrings("accept", ok_v.decision);
+
+    const deny_v = (try tryEvaluateWithJevLocked(&job, ar, .{ .method = "item/commandExecution/requestApproval", .summary = "{\"command\":\"cat .env\"}" })) orelse return error.MissingJevVerdict;
+    try t.expectEqualStrings("decline", deny_v.decision);
+
+    const edit_v = (try evaluateBotEditLocked(&job, ar, .{ .project = "demo", .path = "README.md", .old_text = "a", .new_text = "b" })) orelse return error.MissingJevVerdict;
+    try t.expectEqualStrings("accept", edit_v.decision);
+    const large: [4001]u8 = @splat('a');
+    try t.expect(try evaluateBotEditLocked(&job, ar, .{ .path = "README.md", .old_text = &large, .new_text = "x" }) == null);
+    try t.expect(try evaluateBotEditLocked(&job, ar, .{ .path = "README.md", .old_text = "x", .new_text = &large }) == null);
+    try t.expectEqual(@as(usize, 3), mock.calls.load(.acquire));
 }

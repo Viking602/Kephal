@@ -94,6 +94,9 @@ pub const Decoded = union(enum) {
     usage: std.json.Parsed(p.UsageStats),
     storage: std.json.Parsed(p.StorageStats),
     cli_capabilities: std.json.Parsed(p.CliTerminalCapabilities),
+    files: std.json.Parsed(?[]const p.FileNode),
+    changes: std.json.Parsed(?[]const p.Change),
+    file_diff: std.json.Parsed(p.FileDiff),
 
     pub fn deinit(self: Decoded) void {
         switch (self) {
@@ -718,6 +721,15 @@ pub const AsyncWorker = struct {
         }
         if (std.mem.eql(u8, method, "cli.config.get") or std.mem.eql(u8, method, "cli.config.save")) {
             return .{ .cli_capabilities = res.decode(p.CliTerminalCapabilities, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "files")) {
+            return .{ .files = res.decode(?[]const p.FileNode, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "changes")) {
+            return .{ .changes = res.decode(?[]const p.Change, a) catch return .none };
+        }
+        if (std.mem.eql(u8, method, "diff") or std.mem.eql(u8, method, "git.commit.diff")) {
+            return .{ .file_diff = res.decode(p.FileDiff, a) catch return .none };
         }
         return .none;
     }

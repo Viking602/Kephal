@@ -642,7 +642,7 @@ pub const ProviderProxy = struct {
             }
             appendBridgeHeaders(a, &req_hdrs, req, prov.headers, target_info.path_session) catch return;
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayChatToAnthropicStream(a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
+                relayTranslatedStream(ChatToAnthropicSse, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
@@ -699,7 +699,7 @@ pub const ProviderProxy = struct {
             }
             appendBridgeHeaders(a, &req_hdrs, req, prov.headers, target_info.path_session) catch return;
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayAnthropicToResponsesStream(a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
+                relayTranslatedStream(AnthropicToResponsesSse, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
@@ -751,7 +751,7 @@ pub const ProviderProxy = struct {
             // Codex asks for a stream; answer with Responses API events as
             // upstream chunks arrive.
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayStream(a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
+                relayTranslatedStream(ChatToResponsesSse, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
@@ -784,15 +784,105 @@ const client_read_timeout_ms: u32 = 30_000;
 /// Upper bound for a buffered upstream error body.
 const max_error_body: usize = 1 << 20;
 
-/// Relays one streamed Chat Completions request to the loopback client.
-/// Each upstream `data:` line becomes a Responses API SSE event, which goes
-/// to the client before the next upstream chunk is read. The stream always
-/// ends with `response.completed`, also when upstream fails after the first
-/// event (Go bridgeChatSSEToResponsesSSE completes the response on a read error).
-fn relayStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
-    var relay: SseRelay = .{ .a = a, .cfd = cfd };
-    defer relay.deinit();
-    const sink: http.StreamSink = .{ .ctx = &relay, .on_chunk = SseRelay.onChunk, .on_status = SseRelay.onStatus };
+const ChatToResponsesSse = struct {
+    a: Allocator,
+    done: bool = false,
+
+    fn feedLine(self: *@This(), raw: []const u8, out: *std.ArrayList(u8)) !void {
+        const l = std.mem.trim(u8, raw, " \r");
+        if (!std.mem.startsWith(u8, l, "data:")) return;
+        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        if (std.mem.eql(u8, data, "[DONE]")) self.done = true;
+        const event = try translateChatSseLineToResponsesAlloc(self.a, data) orelse return;
+        std.debug.assert(out.capacity == 0);
+        out.* = .fromOwnedSlice(event);
+    }
+
+    fn finish(self: *@This(), out: *std.ArrayList(u8)) !void {
+        try self.feedLine("data: [DONE]", out);
+    }
+};
+
+/// Stream translated events immediately, keeping only the unfinished input line.
+fn relayTranslatedStream(comptime Translation: type, a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+    const Relay = struct {
+        a: Allocator,
+        cfd: std.c.fd_t,
+        status: u16 = 0,
+        started: bool = false,
+        failed: bool = false,
+        sse: Translation,
+        pending: std.ArrayList(u8) = .empty,
+        err_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            if (@hasDecl(Translation, "deinit")) self.sse.deinit();
+            self.pending.deinit(self.a);
+            self.err_body.deinit(self.a);
+        }
+        fn onStatus(ctx: *anyopaque, status: u16) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.status = status;
+            if (status == 200 and !self.started) self.start();
+        }
+        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.status != 200) {
+                const room = max_error_body -| self.err_body.items.len;
+                self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
+                return true;
+            }
+            self.pending.appendSlice(self.a, chunk) catch return false;
+            var used: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, self.pending.items, used, '\n')) |nl| {
+                self.line(self.pending.items[used..nl]);
+                used = nl + 1;
+            }
+            if (used > 0) self.pending.replaceRangeAssumeCapacity(0, used, &.{});
+            return !self.failed;
+        }
+        fn start(self: *@This()) void {
+            self.started = true;
+            self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+            if (@hasDecl(Translation, "initial_event")) self.write(Translation.initial_event);
+        }
+        fn finish(self: *@This()) void {
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.finish(&out) catch {
+                self.failed = true;
+                return;
+            };
+            if (out.items.len > 0) self.write(out.items);
+        }
+        fn line(self: *@This(), raw: []const u8) void {
+            if (self.failed or self.sse.done) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            self.sse.feedLine(raw, &out) catch {
+                self.failed = true;
+                return;
+            };
+            if (out.items.len > 0) self.write(out.items);
+        }
+        fn write(self: *@This(), bytes: []const u8) void {
+            if (self.failed) return;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
+            var wbuf: [1024]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            w.interface.writeAll(bytes) catch {
+                self.failed = true;
+                return;
+            };
+            w.interface.flush() catch {
+                self.failed = true;
+            };
+        }
+    };
+    var r: Relay = .{ .a = a, .cfd = cfd, .sse = .{ .a = a } };
+    defer r.deinit();
     const status = http.fetchStream(a, .{
         .method = "POST",
         .url = url,
@@ -801,105 +891,25 @@ fn relayStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const 
         .timeout_ms = stream_timeout_ms,
         .idle_timeout_ms = upstream_idle_timeout_ms,
         .cancel = cancel,
-    }, sink) catch {
-        if (!relay.started) {
+    }, .{ .ctx = &r, .on_chunk = Relay.onChunk, .on_status = Relay.onStatus }) catch {
+        if (!r.started) {
             http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
             return;
         }
-        // The SSE head is out: drop the partial upstream line and complete the
-        // response, as Go does, so the client does not wait for more events.
-        if (relay.status == 200 and !relay.done) relay.line("data: [DONE]");
+        // Headers are already on the wire. Discard the partial line and
+        // send the protocol's closing events even after an upstream failure.
+        if (r.status == 200) r.finish();
         return;
     };
     if (status != 200) {
-        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", relay.err_body.items);
+        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", r.err_body.items);
         return;
     }
-    // libcurl skips the status callback when the body is empty.
-    if (!relay.started) relay.start();
-    if (relay.pending.items.len > 0) relay.line(relay.pending.items);
-    if (!relay.done) relay.line("data: [DONE]");
+    // An empty response body may skip the status callback.
+    if (!r.started) r.start();
+    if (r.pending.items.len > 0) r.line(r.pending.items);
+    r.finish();
 }
-
-const SseRelay = struct {
-    a: Allocator,
-    cfd: std.c.fd_t,
-    status: u16 = 0,
-    /// The SSE response head went to the client.
-    started: bool = false,
-    /// The client went away or memory ran out; stop reading upstream.
-    failed: bool = false,
-    /// Upstream sent `[DONE]`, so `response.completed` went out.
-    done: bool = false,
-    /// Bytes after the last newline of the upstream stream.
-    pending: std.ArrayList(u8) = .empty,
-    /// Upstream body of a non-200 answer, sent as is.
-    err_body: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *SseRelay) void {
-        self.pending.deinit(self.a);
-        self.err_body.deinit(self.a);
-    }
-
-    fn onStatus(ctx: *anyopaque, status: u16) void {
-        const self: *SseRelay = @ptrCast(@alignCast(ctx));
-        self.status = status;
-        if (status == 200 and !self.started) self.start();
-    }
-
-    fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
-        const self: *SseRelay = @ptrCast(@alignCast(ctx));
-        if (self.status != 200) {
-            const room = max_error_body -| self.err_body.items.len;
-            self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
-            return true;
-        }
-        self.pending.appendSlice(self.a, chunk) catch return false;
-        var used: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, self.pending.items, used, '\n')) |nl| {
-            self.line(self.pending.items[used..nl]);
-            used = nl + 1;
-        }
-        if (used > 0) self.pending.replaceRangeAssumeCapacity(0, used, &.{});
-        return !self.failed;
-    }
-
-    fn start(self: *SseRelay) void {
-        self.started = true;
-        self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-    }
-
-    /// Translates one upstream SSE line and sends the event, if any.
-    fn line(self: *SseRelay, raw: []const u8) void {
-        if (self.failed or self.done) return;
-        const l = std.mem.trim(u8, raw, " \r");
-        if (!std.mem.startsWith(u8, l, "data:")) return;
-        const data = std.mem.trim(u8, l["data:".len..], " \t");
-        if (std.mem.eql(u8, data, "[DONE]")) self.done = true;
-        const ev = (translateChatSseLineToResponsesAlloc(self.a, data) catch {
-            self.failed = true;
-            return;
-        }) orelse return;
-        defer self.a.free(ev);
-        self.write(ev);
-    }
-
-    /// Writes and flushes at once, so the client gets each event without delay.
-    fn write(self: *SseRelay, bytes: []const u8) void {
-        if (self.failed) return;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
-        var wbuf: [1024]u8 = undefined;
-        var w = stream.writer(io, &wbuf);
-        w.interface.writeAll(bytes) catch {
-            self.failed = true;
-            return;
-        };
-        w.interface.flush() catch {
-            self.failed = true;
-        };
-    }
-};
 
 fn relayRawPassthroughStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
     const Passthrough = struct {
@@ -1900,109 +1910,6 @@ const AnthropicToResponsesSse = struct {
     }
 };
 
-fn relayAnthropicToResponsesStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
-    const Relay = struct {
-        a: Allocator,
-        cfd: std.c.fd_t,
-        status: u16 = 0,
-        started: bool = false,
-        failed: bool = false,
-        sse: AnthropicToResponsesSse,
-        pending: std.ArrayList(u8) = .empty,
-        err_body: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.sse.deinit();
-            self.pending.deinit(self.a);
-            self.err_body.deinit(self.a);
-        }
-        fn onStatus(ctx: *anyopaque, status: u16) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.status = status;
-            if (status == 200 and !self.started) self.start();
-        }
-        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.status != 200) {
-                const room = max_error_body -| self.err_body.items.len;
-                self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
-                return true;
-            }
-            self.pending.appendSlice(self.a, chunk) catch return false;
-            var used: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, self.pending.items, used, '\n')) |nl| {
-                self.line(self.pending.items[used..nl]);
-                used = nl + 1;
-            }
-            if (used > 0) self.pending.replaceRangeAssumeCapacity(0, used, &.{});
-            return !self.failed;
-        }
-        fn start(self: *@This()) void {
-            self.started = true;
-            self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-        }
-        fn finish(self: *@This()) void {
-            if (self.failed or self.sse.done) return;
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(self.a);
-            self.sse.finish(&out) catch {
-                self.failed = true;
-                return;
-            };
-            if (out.items.len > 0) self.write(out.items);
-        }
-        fn line(self: *@This(), raw: []const u8) void {
-            if (self.failed or self.sse.done) return;
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(self.a);
-            self.sse.feedLine(raw, &out) catch {
-                self.failed = true;
-                return;
-            };
-            if (out.items.len > 0) self.write(out.items);
-        }
-        fn write(self: *@This(), bytes: []const u8) void {
-            if (self.failed) return;
-            const io = std.Io.Threaded.global_single_threaded.io();
-            const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
-            var wbuf: [1024]u8 = undefined;
-            var w = stream.writer(io, &wbuf);
-            w.interface.writeAll(bytes) catch {
-                self.failed = true;
-                return;
-            };
-            w.interface.flush() catch {
-                self.failed = true;
-            };
-        }
-    };
-    var r: Relay = .{ .a = a, .cfd = cfd, .sse = .{ .a = a } };
-    defer r.deinit();
-    const status = http.fetchStream(a, .{
-        .method = "POST",
-        .url = url,
-        .headers = headers,
-        .body = body,
-        .timeout_ms = stream_timeout_ms,
-        .idle_timeout_ms = upstream_idle_timeout_ms,
-        .cancel = cancel,
-    }, .{ .ctx = &r, .on_chunk = Relay.onChunk, .on_status = Relay.onStatus }) catch {
-        if (!r.started) {
-            http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
-            return;
-        }
-        if (r.status == 200) r.finish();
-        return;
-    };
-    if (status != 200) {
-        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", r.err_body.items);
-        return;
-    }
-    if (!r.started) r.start();
-    if (r.pending.items.len > 0) r.line(r.pending.items);
-    r.finish();
-}
-
 /// Translates an Anthropic `/v1/messages` request body into an OpenAI Chat Completions payload
 /// (preserving system prompts, text, tools, tool_use, tool_result, and base64 images).
 pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []const u8) ![]u8 {
@@ -2303,6 +2210,8 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
 /// so interleaved tool-call argument chunks stay intact and emit as valid sequential Anthropic
 /// `tool_use` content blocks.
 const ChatToAnthropicSse = struct {
+    const initial_event = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
+
     const ToolSlot = struct {
         slot: i64,
         id: std.ArrayList(u8) = .empty,
@@ -2454,112 +2363,6 @@ const ChatToAnthropicSse = struct {
         try out.appendSlice(self.a, msg);
     }
 };
-
-fn relayChatToAnthropicStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
-    const Relay = struct {
-        a: Allocator,
-        cfd: std.c.fd_t,
-        status: u16 = 0,
-        started: bool = false,
-        failed: bool = false,
-        sse: ChatToAnthropicSse,
-        pending: std.ArrayList(u8) = .empty,
-        err_body: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.sse.deinit();
-            self.pending.deinit(self.a);
-            self.err_body.deinit(self.a);
-        }
-        fn onStatus(ctx: *anyopaque, status: u16) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.status = status;
-            if (status == 200 and !self.started) self.start();
-        }
-        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.status != 200) {
-                const room = max_error_body -| self.err_body.items.len;
-                self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
-                return true;
-            }
-            self.pending.appendSlice(self.a, chunk) catch return false;
-            var used: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, self.pending.items, used, '\n')) |nl| {
-                self.line(self.pending.items[used..nl]);
-                used = nl + 1;
-            }
-            if (used > 0) self.pending.replaceRangeAssumeCapacity(0, used, &.{});
-            return !self.failed;
-        }
-        fn start(self: *@This()) void {
-            self.started = true;
-            self.write(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" ++
-                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
-            );
-        }
-        fn finish(self: *@This()) void {
-            if (self.failed or self.sse.done) return;
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(self.a);
-            self.sse.finish(&out) catch {
-                self.failed = true;
-                return;
-            };
-            if (out.items.len > 0) self.write(out.items);
-        }
-        fn line(self: *@This(), raw: []const u8) void {
-            if (self.failed or self.sse.done) return;
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(self.a);
-            self.sse.feedLine(raw, &out) catch {
-                self.failed = true;
-                return;
-            };
-            if (out.items.len > 0) self.write(out.items);
-        }
-        fn write(self: *@This(), bytes: []const u8) void {
-            if (self.failed) return;
-            const io = std.Io.Threaded.global_single_threaded.io();
-            const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
-            var wbuf: [1024]u8 = undefined;
-            var w = stream.writer(io, &wbuf);
-            w.interface.writeAll(bytes) catch {
-                self.failed = true;
-                return;
-            };
-            w.interface.flush() catch {
-                self.failed = true;
-            };
-        }
-    };
-    var r: Relay = .{ .a = a, .cfd = cfd, .sse = .{ .a = a } };
-    defer r.deinit();
-    const status = http.fetchStream(a, .{
-        .method = "POST",
-        .url = url,
-        .headers = headers,
-        .body = body,
-        .timeout_ms = stream_timeout_ms,
-        .idle_timeout_ms = upstream_idle_timeout_ms,
-        .cancel = cancel,
-    }, .{ .ctx = &r, .on_chunk = Relay.onChunk, .on_status = Relay.onStatus }) catch {
-        if (!r.started) {
-            http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
-            return;
-        }
-        if (r.status == 200) r.finish();
-        return;
-    };
-    if (status != 200) {
-        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", r.err_body.items);
-        return;
-    }
-    if (!r.started) r.start();
-    if (r.pending.items.len > 0) r.line(r.pending.items);
-    r.finish();
-}
 
 // -- Shared proxy for custom providers ---------------------------------------
 // One proxy serves the whole daemon. It starts on the first Codex turn that
@@ -2791,6 +2594,7 @@ pub fn codexRouteAlloc(
         const pid = qJsonStr(item.object, "id");
         const api_raw = qJsonStr(item.object, "api");
         const api = if (api_raw.len == 0) "openai-responses" else api_raw;
+        if (catalog.normalizeApi(api) == .jev) continue;
         const base_url = std.mem.trimEnd(u8, qJsonStr(item.object, "base_url"), "/");
         if (!safeProviderKey(pid)) continue;
         const is_responses = std.mem.eql(u8, api, "openai-responses");
@@ -3107,6 +2911,7 @@ pub fn claudeRouteAlloc(
         if (!safeProviderKey(pid)) continue;
         const api_raw = qJsonStr(item.object, "api");
         const api = if (api_raw.len == 0) "openai-responses" else api_raw;
+        if (catalog.normalizeApi(api) == .jev) continue;
         const base_url = std.mem.trimEnd(u8, qJsonStr(item.object, "base_url"), "/");
         const models = item.object.get("models") orelse continue;
         if (models != .array) continue;
@@ -3368,6 +3173,7 @@ pub fn piRouteAlloc(
                     if (!safeProviderKey(pid)) continue;
                     const api_raw = qJsonStr(item.object, "api");
                     const api = if (api_raw.len == 0) "openai-completions" else api_raw;
+                    if (catalog.normalizeApi(api) == .jev) continue;
                     const base_url = std.mem.trimEnd(u8, qJsonStr(item.object, "base_url"), "/");
                     const models = item.object.get("models") orelse continue;
                     if (models != .array) continue;
@@ -3593,10 +3399,7 @@ const ProviderQuotaCache = struct {
 };
 var g_quota_cache = ProviderQuotaCache{};
 
-fn qJsonStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
-}
+const qJsonStr = @import("shared").fields.trimmedString;
 
 fn qJsonFloat(v: std.json.Value) ?f64 {
     return switch (v) {
@@ -3616,16 +3419,6 @@ fn qJsonInt(v: std.json.Value) ?i64 {
     };
 }
 
-fn qDaysFromCivil(y_in: i32, mo: u8, d: u8) i64 {
-    const y: i64 = @as(i64, y_in) - @as(i64, @intFromBool(mo <= 2));
-    const era = @divFloor(y, 400);
-    const yoe: u64 = @intCast(y - era * 400);
-    const m_adj: u64 = if (mo > 2) @as(u64, mo) - 3 else @as(u64, mo) + 9;
-    const doy = (153 * m_adj + 2) / 5 + @as(u64, d) - 1;
-    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
-}
-
 fn parseQuotaTimestamp(v: std.json.Value) i64 {
     switch (v) {
         .integer => |i| return if (i >= 1_000_000_000_000) @divTrunc(i, 1000) else i,
@@ -3639,71 +3432,16 @@ fn parseQuotaTimestamp(v: std.json.Value) i64 {
             if (std.fmt.parseInt(i64, s, 10)) |i| {
                 return if (i >= 1_000_000_000_000) @divTrunc(i, 1000) else i;
             } else |_| {}
-            if (s.len < 19 or s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != ' ') or s[13] != ':' or s[16] != ':') return 0;
-            const yr = std.fmt.parseInt(i32, s[0..4], 10) catch return 0;
-            const mo = std.fmt.parseInt(u8, s[5..7], 10) catch return 0;
-            const da = std.fmt.parseInt(u8, s[8..10], 10) catch return 0;
-            const hh = std.fmt.parseInt(i64, s[11..13], 10) catch return 0;
-            const mm = std.fmt.parseInt(i64, s[14..16], 10) catch return 0;
-            const ss = std.fmt.parseInt(i64, s[17..19], 10) catch return 0;
-            if (mo < 1 or mo > 12 or da < 1 or da > 31 or yr < 1970) return 0;
-            var i: usize = 19;
-            if (i < s.len and s[i] == '.') {
-                i += 1;
-                while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
-            }
-            var tz_off: i64 = 0;
-            if (i < s.len and (s[i] == '+' or s[i] == '-')) {
-                const sign: i64 = if (s[i] == '-') -1 else 1;
-                const rem = s[i + 1 ..];
-                if (rem.len >= 5 and rem[2] == ':') {
-                    const tzh = std.fmt.parseInt(i64, rem[0..2], 10) catch 0;
-                    const tzm = std.fmt.parseInt(i64, rem[3..5], 10) catch 0;
-                    tz_off = sign * (tzh * 3600 + tzm * 60);
-                }
-            }
-            return qDaysFromCivil(yr, mo, da) * 86400 + hh * 3600 + mm * 60 + ss - tz_off;
+            return (@import("shared").time.parseStored(s) orelse return 0).seconds;
         },
         else => return 0,
     }
 }
 
 fn openCodeGoRootAlloc(a: Allocator, base_url: []const u8) !?[]u8 {
-    var trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, base_url, " \t\r\n"), "/");
-    if (trimmed.len == 0) return null;
-    // Strip OpenCode Go protocol-specific suffixes (e.g. `/openai/v1`, `/anthropic`,
-    // `/google/v1beta`, `/v1/responses`, `/v1`) so usage always resolves against the Go root.
-    const suffixes = [_][]const u8{
-        "/openai/v1/responses",
-        "/openai/v1/chat/completions",
-        "/openai/v1",
-        "/openai",
-        "/anthropic/v1/messages",
-        "/anthropic/v1",
-        "/anthropic",
-        "/google/v1beta",
-        "/google/v1",
-        "/google",
-        "/v1/responses",
-        "/v1/chat/completions",
-        "/v1/messages",
-        "/v1/usage",
-        "/v1beta",
-        "/v1",
-    };
-    var stripped = true;
-    while (stripped) {
-        stripped = false;
-        for (suffixes) |sfx| {
-            if (trimmed.len > sfx.len and std.ascii.endsWithIgnoreCase(trimmed, sfx)) {
-                trimmed = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - sfx.len], "/");
-                stripped = true;
-                break;
-            }
-        }
-    }
-    if (trimmed.len == 0) return null;
-    return try a.dupe(u8, trimmed);
+    const root = catalog.stripOpenCodeGoSuffixes(base_url);
+    if (root.len == 0) return null;
+    return try a.dupe(u8, root);
 }
 
 fn openCodeGoFallbackRootAlloc(a: Allocator, root: []const u8) !?[]u8 {
@@ -4132,6 +3870,61 @@ test "providers catalog @embedFile, Responses<->Chat translation, and authentica
     const auth = try http.fetch(a, .{ .url = url, .headers = &.{.{ .name = proxy_token_header, .value = &proxy.token }}, .timeout_ms = 5000 });
     defer auth.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), auth.status);
+}
+
+test "provider proxy handles missing and malformed headers and retains credentials during body growth" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const proxy = try ProviderProxy.start(a, "");
+    defer proxy.stop();
+
+    // Send exact request heads, including a request with no fields. The
+    // normal outbound client deliberately won't construct invalid headers.
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(proxy.server.?.port) };
+    const Case = struct { fields: []const u8, status: []const u8 };
+    for ([_]Case{
+        .{ .fields = "", .status = "401" },
+        .{ .fields = "Authorization:  \t\r\n", .status = "401" },
+        .{ .fields = "X-Other: value\r\n", .status = "401" },
+        .{ .fields = "MissingColon\r\n", .status = "400" },
+        .{ .fields = ": empty-name\r\n", .status = "400" },
+        .{ .fields = "X-Foo: a\x00b\r\n", .status = "400" },
+        .{ .fields = "Content-Length: -1\r\n", .status = "400" },
+        .{ .fields = "Content-Length: 1\r\nContent-Length: 0\r\n", .status = "400" },
+        .{ .fields = "Transfer-Encoding: chunked\r\n", .status = "400" },
+        .{ .fields = "Content-Length: 33554432\r\n", .status = "413" },
+    }) |case| {
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var buf: [512]u8 = undefined;
+        var output = stream.writer(io, &buf);
+        try output.interface.print("GET /_kephal/health HTTP/1.1\r\n{s}\r\n", .{case.fields});
+        try output.interface.flush();
+        var input = stream.reader(io, &buf);
+        const line = try input.interface.takeDelimiterExclusive('\n');
+        try std.testing.expect(std.mem.startsWith(u8, line, "HTTP/1.1 "));
+        try std.testing.expectEqualStrings(case.status, line[9..12]);
+    }
+
+    // Reuse the same proxy after all failures. The body spans many reads
+    // and exceeds the initial allocation containing the authentication token.
+    const body = try a.alloc(u8, 128 * 1024);
+    defer a.free(body);
+    @memset(body, 'x');
+    const base = try proxy.baseUrlAlloc(a);
+    defer a.free(base);
+    const url = try std.fmt.allocPrint(a, "{s}/_kephal/health", .{base});
+    defer a.free(url);
+    const reply = try http.fetch(a, .{
+        .url = url,
+        .method = "POST",
+        .headers = &.{.{ .name = proxy_token_header, .value = &proxy.token }},
+        .body = body,
+        .timeout_ms = 5000,
+    });
+    defer reply.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), reply.status);
+    try std.testing.expectEqualStrings("{\"ok\":true}", reply.body);
 }
 
 test "provider proxy streams Responses events before upstream finishes" {

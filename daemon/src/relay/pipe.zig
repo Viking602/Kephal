@@ -69,30 +69,58 @@ pub const Pipe = struct {
         timeout,
     };
 
+    fn takeLocked(self: *Pipe) ?Read {
+        if (self.head < self.chunks.items.len) {
+            const c = self.chunks.items[self.head];
+            self.head += 1;
+            if (self.head == self.chunks.items.len) {
+                self.chunks.clearRetainingCapacity();
+                self.head = 0;
+            }
+            return .{ .data = c };
+        }
+        if (self.closed) {
+            if (self.err_msg) |m| return .{ .failed = m };
+            return .eof;
+        }
+        return null;
+    }
+
+    /// A blocked HTTP upload must wake on transport cancellation even
+    /// when no further mux frames arrive.
+    pub fn readCancelable(self: *Pipe, reader_io: std.Io) std.Io.Cancelable!Read {
+        try self.mu.lock(reader_io);
+        defer self.mu.unlock(reader_io);
+        while (true) {
+            if (self.takeLocked()) |result| return result;
+            try self.cv.wait(reader_io, &self.mu);
+        }
+    }
+
     /// Waits for the next chunk. timeout_ms 0 waits without limit.
     pub fn read(self: *Pipe, timeout_ms: u64) Read {
         const start = std.Io.Clock.awake.now(io()).toMilliseconds();
         self.mu.lockUncancelable(io());
         defer self.mu.unlock(io());
         while (true) {
-            if (self.head < self.chunks.items.len) {
-                const c = self.chunks.items[self.head];
-                self.head += 1;
-                if (self.head == self.chunks.items.len) {
-                    self.chunks.clearRetainingCapacity();
-                    self.head = 0;
-                }
-                return .{ .data = c };
-            }
-            if (self.closed) {
-                if (self.err_msg) |m| return .{ .failed = m };
-                return .eof;
-            }
+            if (self.takeLocked()) |result| return result;
             if (timeout_ms > 0 and std.Io.Clock.awake.now(io()).toMilliseconds() - start >= @as(i64, @intCast(timeout_ms))) return .timeout;
             self.cv.waitTimeout(io(), &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
         }
     }
 };
+
+test "pipe: upload blocked waiting for its producer can be cancelled" {
+    const t = std.testing;
+    var p = Pipe.init(t.allocator);
+    defer p.deinit();
+    var reader = try t.io.concurrent(Pipe.readCancelable, .{ &p, t.io });
+    try t.expectError(error.Canceled, reader.cancel(t.io));
+    try p.write("after cancellation");
+    const pending = try p.readCancelable(t.io);
+    defer t.allocator.free(pending.data);
+    try t.expectEqualStrings("after cancellation", pending.data);
+}
 
 test "pipe: chunks in order, then EOF or the error" {
     const a = std.testing.allocator;

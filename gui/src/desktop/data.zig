@@ -16,6 +16,7 @@ const SettingsProjection = struct {
     settings: struct {
         title_generator: ?p.TitleGeneratorConfig = null,
         notifications: ?p.NotificationConfig = null,
+        jev: ?p.JevConfig = null,
     },
 };
 const Slot = enum {
@@ -247,6 +248,7 @@ pub const Models = struct {
             if (m.settings_projection) |v| {
                 if (v.value.settings.title_generator) |cfg| view.settings.title_generator = cfg;
                 if (v.value.settings.notifications) |cfg| view.settings.notifications = cfg;
+                if (v.value.settings.jev) |cfg| view.settings.jev = cfg;
             }
         }
         inline for (@typeInfo(p.NotificationConfig).@"struct".field_names) |name| {
@@ -517,6 +519,7 @@ pub fn project(d: *D) void {
     d.studio.dag.run_history = m.dag_runs;
     d.studio.dag.runtimes = m.runtimes;
     d.studio.dag.providers = if (d.store.settings) |v| v.value.settings.model_providers orelse &.{} else &.{};
+    d.studio.dag.jev_dag_enabled = p.hasConfiguredJevProvider(d.studio.dag.providers) and d.modal.data.settings.jev.dag_judge_enabled;
     d.studio.host_connected = d.store.connected;
     if (store_changed) d.studio.hud.readStore(&d.store);
     d.studio.hud.setClock(d.work.now_unix, d.c.now);
@@ -1171,6 +1174,9 @@ pub fn drainTerminal(d: *D) !void {
         s.close();
         d.catalog.surface = null;
         d.notice(@errorName(err));
+        if (d.store.connected and d.work.workspace_open and d.pane.tab == .browser and same(d.pane.browser.engine.status, "ready")) {
+            browserStatus(d) catch {};
+        }
     };
     const q = d.terminal_worker orelse return;
     while (q.take()) |node| {
@@ -2948,7 +2954,10 @@ fn consume(d: *D, node: *const Item) !void {
             if (node.ticket < d.scope_start) return;
             const FilesReq = struct { Path: Str = "" };
             const req: FilesReq = parse(FilesReq, a, node.params_json) catch .{};
-            const incoming = (try parse(?[]const p.FileNode, a, bytes)) orelse &.{};
+            const incoming = if (node.decoded == .files)
+                (node.decoded.files.value orelse &.{})
+            else
+                ((try parse(?[]const p.FileNode, a, bytes)) orelse &.{});
             const nodes = try reconcileFileNodes(a, d.pane.files.nodes, req.Path, incoming);
             var paths: std.ArrayList(Str) = .empty;
             for (nodes) |file| if (!file.Directory and file.Path.len > 0) try paths.append(a, file.Path);
@@ -3000,7 +3009,20 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "changes")) {
-            const changes = (try parse(?[]const p.Change, a, bytes)) orelse &.{};
+            const changes: []const p.Change = if (node.decoded == .changes) blk: {
+                const src = node.decoded.changes.value orelse &.{};
+                const dst = try a.alloc(p.Change, src.len);
+                for (src, dst) |ch, *out_ch| {
+                    out_ch.* = .{
+                        .Path = if (ch.Path.len > 0) try a.dupe(u8, ch.Path) else "",
+                        .Status = if (ch.Status.len > 0) try a.dupe(u8, ch.Status) else "",
+                        .Added = ch.Added,
+                        .Removed = ch.Removed,
+                        .Binary = ch.Binary,
+                    };
+                }
+                break :blk dst;
+            } else ((try parse(?[]const p.Change, a, bytes)) orelse &.{});
             d.pane.files.refreshing = false;
             d.work.changes = .{ .files = changes.len };
             for (changes) |change| {
@@ -3020,7 +3042,10 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .changes;
         }
         if (same(method, "diff")) {
-            const diff = try parse(p.FileDiff, a, bytes);
+            const diff = if (node.decoded == .file_diff)
+                node.decoded.file_diff.value
+            else
+                try parse(p.FileDiff, a, bytes);
             const raw = try patch(a, diff);
             {
                 const val = try d.a.dupe(u8, raw);
@@ -3115,7 +3140,10 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "git.commit.diff")) {
             const req = try parse(struct { Hash: Str }, a, node.params_json);
-            const diff = try parse(p.FileDiff, a, bytes);
+            const diff = if (node.decoded == .file_diff)
+                node.decoded.file_diff.value
+            else
+                try parse(p.FileDiff, a, bytes);
             const raw = try patch(a, diff);
             if (m.commit_hash) |active_hash| {
                 if (same(active_hash, req.Hash)) {
@@ -3369,11 +3397,24 @@ fn consume(d: *D, node: *const Item) !void {
             return refreshCli(d);
         }
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
-        if (same(method, "browser.status")) {
+        if (same(method, "browser.status") or same(method, "browser.ensure")) {
             const v = try parse(shm.BrowserState, a, bytes);
             d.pane.browser.engine = v.engine;
             d.pane.browser.tabs = v.tabs orelse &.{};
-            if (d.work.workspace_open and d.pane.tab == .browser and v.engine.socket_path.len != 0 and m.surface == null) {
+            const engine_ready = same(v.engine.status, "ready") and v.engine.socket_path.len != 0;
+            const forced_ensure = same(method, "browser.ensure") and std.mem.indexOf(u8, node.params_json, "\"force\":true") != null;
+            if (!engine_ready or forced_ensure) {
+                if (m.surface) |s| {
+                    s.close();
+                    m.surface = null;
+                }
+            } else if (m.surface) |s| {
+                if (!same(s.path, v.engine.socket_path)) {
+                    s.close();
+                    m.surface = null;
+                }
+            }
+            if (d.work.workspace_open and d.pane.tab == .browser and engine_ready and m.surface == null) {
                 post_commit = .browser_surface_open;
             }
             break :out .browser;
@@ -3533,7 +3574,7 @@ fn consume(d: *D, node: *const Item) !void {
         .dag_run_list => try loadDagRuns(d),
         .settings_get => try d.rpc("settings.get", null),
         .browser_surface_open => {
-            if (d.work.workspace_open and d.pane.tab == .browser and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {
+            if (d.work.workspace_open and d.pane.tab == .browser and same(d.pane.browser.engine.status, "ready") and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {
                 m.surface = try browser.Surface.open(d, d.pane.browser.engine.socket_path);
                 d.pane.browser.last_size = null;
             }

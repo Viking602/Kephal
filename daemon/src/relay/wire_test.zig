@@ -2,7 +2,6 @@
 //! pair with a code, connect with the saved credential, ping, proxy HTTP to a local target,
 //! reject an unknown peer, and serve the local proxy of `relay connect --listen`.
 const std = @import("std");
-const builtin = @import("builtin");
 const relay = @import("relay.zig");
 const host_mod = @import("host.zig");
 const client_mod = @import("client.zig");
@@ -145,7 +144,6 @@ fn disconnectedAtLeast(ev: *Events, n: u32) bool {
 }
 
 test "relay wire: pair, connect, ping and proxy HTTP through a fake relay" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const fake = try FakeRelay.start(a);
     defer fake.stop();
@@ -282,7 +280,6 @@ test "relay wire: pair, connect, ping and proxy HTTP through a fake relay" {
 }
 
 test "relay wire: a host without target answers 501 and stream opens fail" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const fake = try FakeRelay.start(a);
     defer fake.stop();

@@ -41,22 +41,7 @@ pub fn runtimeSupportsSpeed(id: []const u8) bool {
 pub fn isOrchestratorModel(model_id: []const u8) bool {
     const trimmed = std.mem.trim(u8, model_id, " \t\r\n");
     if (trimmed.len < "orchestrator".len) return false;
-    return asciiIndexOfIgnoreCase(trimmed, "orchestrator") != null;
-}
-
-fn asciiIndexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0) return 0;
-    if (haystack.len < needle.len) return null;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
-    }
-    return null;
-}
-
-fn asciiStartsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
-    if (haystack.len < prefix.len) return false;
-    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+    return std.ascii.findIgnoreCase(trimmed, "orchestrator") != null;
 }
 
 fn lowerDupAlloc(a: Allocator, s: []const u8) ![]u8 {
@@ -144,15 +129,15 @@ pub fn pickFastTitleModel(models: []const ModelEntry) []const u8 {
     for (models) |m| {
         const id = std.mem.trim(u8, m.id, " \t\r\n");
         if (id.len == 0 or isOrchestratorModel(id)) continue;
-        const sc: i32 = if (asciiIndexOfIgnoreCase(id, "flash-lite") != null or asciiIndexOfIgnoreCase(id, "nano") != null)
+        const sc: i32 = if (std.ascii.findIgnoreCase(id, "flash-lite") != null or std.ascii.findIgnoreCase(id, "nano") != null)
             100
-        else if (asciiIndexOfIgnoreCase(id, "haiku") != null)
+        else if (std.ascii.findIgnoreCase(id, "haiku") != null)
             95
-        else if (asciiIndexOfIgnoreCase(id, "flash") != null)
+        else if (std.ascii.findIgnoreCase(id, "flash") != null)
             90
-        else if (asciiIndexOfIgnoreCase(id, "mini") != null or asciiIndexOfIgnoreCase(id, "spark") != null)
+        else if (std.ascii.findIgnoreCase(id, "mini") != null or std.ascii.findIgnoreCase(id, "spark") != null)
             85
-        else if (asciiIndexOfIgnoreCase(id, "sonnet") != null)
+        else if (std.ascii.findIgnoreCase(id, "sonnet") != null)
             60
         else if (m.is_default)
             50
@@ -388,7 +373,7 @@ pub fn sanitizeGeneratedTitleAlloc(a: Allocator, raw: []const u8) ![]u8 {
         "\xE4\xBB\xBB\xE5\x8A\xA1\xE6\xA0\x87\xE9\xA2\x98:", // 任务标题:
     };
     for (label_prefixes) |pref| {
-        if (asciiStartsWithIgnoreCase(candidate, pref)) {
+        if (std.ascii.startsWithIgnoreCase(candidate, pref)) {
             candidate = std.mem.trim(u8, candidate[pref.len..], " \t");
         }
     }

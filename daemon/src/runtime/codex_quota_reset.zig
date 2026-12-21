@@ -269,10 +269,7 @@ fn fillAccountBlanks(a: Allocator, acc: *auth.AccountInfo, local: *const auth.Ac
     };
 }
 
-fn trimmedStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
-}
+const trimmedStr = @import("shared").fields.trimmedString;
 
 // ── Probe cache merge ───────────────────────────────────────────────────────
 
@@ -383,10 +380,7 @@ fn bucketLess(x: std.json.ObjectMap, y: std.json.ObjectMap) bool {
     return wx != 0 and wy != 0 and wx < wy;
 }
 
-fn objStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const objStr = @import("shared").fields.string;
 
 fn objBool(obj: std.json.ObjectMap, key: []const u8) bool {
     const v = obj.get(key) orelse return false;

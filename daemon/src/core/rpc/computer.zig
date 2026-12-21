@@ -350,10 +350,7 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
-fn objStrField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    if (obj.get(key)) |v| if (v == .string) return v.string;
-    return "";
-}
+const objStrField = @import("shared").fields.string;
 
 const DisplayAction = enum { create, list, remove };
 

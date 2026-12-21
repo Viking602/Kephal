@@ -8,10 +8,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 
-fn getStr(o: ObjectMap, k: []const u8) []const u8 {
-    const v = o.get(k) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const getStr = @import("shared").fields.string;
 
 fn trim(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
@@ -363,135 +360,11 @@ fn modelEntryServes(p: ObjectMap, m: ObjectMap, id: []const u8) bool {
 }
 
 fn providerServesDim(p: ObjectMap) bool {
+    if (catalog.normalizeApi(getStr(p, "api")) == .jev) return false;
     return enabled(p) and agentsAllowDim(p.get("agents"));
 }
 
-const Wire = enum { responses, completions, anthropic, google };
-
-fn wireFor(api: catalog.Api) ?Wire {
-    return switch (api) {
-        .openai_responses => .responses,
-        .openai_completions => .completions,
-        .anthropic => .anthropic,
-        .google => .google,
-        else => null,
-    };
-}
-
-fn wireFromKey(k: []const u8) ?Wire {
-    return wireFor(catalog.normalizeApi(k));
-}
-
-/// Go CustomModelEntry.PreferredNativeAPI.
-fn preferredNative(m: ObjectMap) ?Wire {
-    const eps = m.get("native_endpoints") orelse return null;
-    if (eps != .array) return null;
-    for (eps.array.items) |e| if (e == .string) {
-        var buf: [64]u8 = undefined;
-        const t = trim(e.string);
-        if (t.len > buf.len) continue;
-        const low = std.ascii.lowerString(&buf, t);
-        const table = [_]struct { w: Wire, names: []const []const u8 }{
-            .{ .w = .anthropic, .names = &.{ "/v1/messages", "messages", "anthropic-messages", "anthropic_messages" } },
-            .{ .w = .responses, .names = &.{ "/v1/responses", "responses", "openai-responses" } },
-            .{ .w = .completions, .names = &.{ "/v1/chat/completions", "chat-completions", "openai-completions" } },
-            .{ .w = .google, .names = &.{ "/v1beta/generatecontent", "generate-content", "interactions", "google-generative-ai" } },
-        };
-        for (table) |row| for (row.names) |n| if (std.mem.eql(u8, low, n)) return row.w;
-    };
-    return null;
-}
-
-/// Go CustomModelEntry.PrefersAnthropicNative.
-fn prefersAnthropic(m: ObjectMap) bool {
-    const eps = m.get("native_endpoints") orelse return false;
-    if (eps != .array) return false;
-    var messages = false;
-    var responses = false;
-    for (eps.array.items) |e| if (e == .string) {
-        const t = trim(e.string);
-        for ([_][]const u8{ "/v1/messages", "anthropic-messages", "anthropic_messages" }) |n| {
-            if (std.ascii.eqlIgnoreCase(t, n)) messages = true;
-        }
-        for ([_][]const u8{ "/v1/responses", "responses", "openai-responses" }) |n| {
-            if (std.ascii.eqlIgnoreCase(t, n)) responses = true;
-        }
-    };
-    return messages and !responses;
-}
-
-const Endpoint = struct { wire: Wire, url: []const u8 };
-
-/// Go ResolveMagpieModelEndpointForRuntime for runtime "dim". Dim supports
-/// all four wires; Magpie and multi-protocol providers prefer Responses.
-fn endpointFor(ar: Allocator, p: ObjectMap, m: ObjectMap) ?Endpoint {
-    const api = if (catalog.isMagpieProvider(getStr(p, "id"), getStr(p, "api"))) catalog.Api.magpie else catalog.normalizeApi(getStr(p, "api"));
-    const base = std.mem.trimEnd(u8, trim(getStr(p, "base_url")), "/");
-    switch (api) {
-        .magpie => {
-            const root = catalog.magpieRoot(base);
-            if (root.len == 0) return null;
-            if (prefersAnthropic(m)) return .{ .wire = .anthropic, .url = root };
-            return .{ .wire = .responses, .url = std.fmt.allocPrint(ar, "{s}/v1", .{root}) catch return null };
-        },
-        .multi => {
-            var urls: [4][]const u8 = .{ "", "", "", "" };
-            if (p.get("protocol_urls")) |pu| if (pu == .object) {
-                var it = pu.object.iterator();
-                while (it.next()) |kv| if (kv.value_ptr.* == .string) {
-                    if (wireFromKey(kv.key_ptr.*)) |w| urls[@backingInt(w)] = trim(kv.value_ptr.string);
-                };
-            };
-            // Derive standard multi-protocol URLs for known hosts when `protocol_urls` is omitted.
-            if (base.len > 0) {
-                if (catalog.Url.parse(base)) |u| {
-                    const h = u.host;
-                    const o = u.origin;
-                    if (catalog.isOpenCodeHost(h)) {
-                        const oai = std.fmt.allocPrint(ar, "{s}/openai/v1", .{base}) catch "";
-                        const anth = std.fmt.allocPrint(ar, "{s}/anthropic", .{base}) catch "";
-                        const goog = std.fmt.allocPrint(ar, "{s}/google/v1beta", .{base}) catch "";
-                        if (urls[@backingInt(Wire.responses)].len == 0) urls[@backingInt(Wire.responses)] = oai;
-                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = oai;
-                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = anth;
-                        if (urls[@backingInt(Wire.google)].len == 0) urls[@backingInt(Wire.google)] = goog;
-                    } else if (std.ascii.eqlIgnoreCase(h, "api.deepseek.com")) {
-                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/v1", .{o}) catch "";
-                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/anthropic", .{o}) catch "";
-                    } else if (std.ascii.eqlIgnoreCase(h, "openrouter.ai") or std.ascii.eqlIgnoreCase(h, "www.openrouter.ai")) {
-                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/api/v1", .{o}) catch "";
-                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/api", .{o}) catch "";
-                    } else if (std.ascii.eqlIgnoreCase(h, "api.minimaxi.com") or std.ascii.eqlIgnoreCase(h, "api.minimax.io")) {
-                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/v1", .{o}) catch "";
-                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/anthropic", .{o}) catch "";
-                    } else if (std.ascii.eqlIgnoreCase(h, "open.bigmodel.cn") or std.ascii.eqlIgnoreCase(h, "api.z.ai")) {
-                        const coding = std.ascii.findIgnoreCase(u.path, "/coding") != null;
-                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}{s}", .{ o, if (coding) "/api/coding/paas/v4" else "/api/paas/v4" }) catch "";
-                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/api/anthropic", .{o}) catch "";
-                    } else if ((std.ascii.eqlIgnoreCase(h, "api.kimi.com") or std.ascii.eqlIgnoreCase(h, "api.kimi.ai")) and std.ascii.findIgnoreCase(u.path, "/coding") != null) {
-                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/coding/v1", .{o}) catch "";
-                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = std.fmt.allocPrint(ar, "{s}/coding", .{o}) catch "";
-                    } else if (std.ascii.eqlIgnoreCase(h, "api.siliconflow.cn") or std.ascii.eqlIgnoreCase(h, "api.siliconflow.com")) {
-                        if (urls[@backingInt(Wire.completions)].len == 0) urls[@backingInt(Wire.completions)] = std.fmt.allocPrint(ar, "{s}/v1", .{o}) catch "";
-                        if (urls[@backingInt(Wire.anthropic)].len == 0) urls[@backingInt(Wire.anthropic)] = o;
-                    }
-                }
-            }
-            if (preferredNative(m)) |w| if (urls[@backingInt(w)].len > 0) return .{ .wire = w, .url = urls[@backingInt(w)] };
-            if (std.ascii.findIgnoreCase(getStr(m, "id"), "claude") != null and urls[@backingInt(Wire.anthropic)].len > 0)
-                return .{ .wire = .anthropic, .url = urls[@backingInt(Wire.anthropic)] };
-            for ([_]Wire{ .responses, .completions, .anthropic, .google }) |w| {
-                if (urls[@backingInt(w)].len > 0) return .{ .wire = w, .url = urls[@backingInt(w)] };
-            }
-            if (base.len > 0) return .{ .wire = .completions, .url = base };
-            return null;
-        },
-        else => {
-            if (base.len == 0) return null;
-            return .{ .wire = wireFor(api).?, .url = base };
-        },
-    }
-}
+const endpoint = @import("../providers/endpoint.zig");
 
 const Hit = struct { p: ObjectMap, m: ObjectMap };
 
@@ -569,7 +442,7 @@ pub fn resolveCustomModelWithDataDir(ar: Allocator, data_dir: []const u8, settin
         return null;
     }
     const matched = hit.?;
-    const ep = endpointFor(ar, matched.p, matched.m) orelse return null;
+    const ep = (endpoint.resolve(ar, matched.p, matched.m, .dim) catch return null) orelse return null;
 
     const raw_key = catalog.resolveKeyRefAlloc(ar, getStr(matched.p, "api_key")) catch return null;
     var key: []const u8 = raw_key;

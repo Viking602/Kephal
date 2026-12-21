@@ -243,6 +243,68 @@ pub const StorageConfig = struct {
     disable_native_cache_gc: bool = false,
 };
 
+/// Opt-in System One (Jev) integration switches. Every consumer requires both an
+/// enabled `api = "jev"` provider in `model_providers` AND its explicit toggle.
+pub const JevConfig = struct {
+    provider_id: String = "",
+    model: String = "",
+    dag_judge_enabled: bool = false,
+    handoff_prune_enabled: bool = false,
+    bot_approval_enabled: bool = false,
+};
+
+pub fn isJevRunner(raw: String) bool {
+    const r = std.mem.trim(u8, raw, " \t\r\n");
+    const eq = std.ascii.eqlIgnoreCase;
+    return eq(r, "jev") or eq(r, "systemone") or eq(r, "jev-systemone") or
+        eq(r, "mude-1.0") or eq(r, "openjev-9b") or eq(r, "openjev");
+}
+
+pub const DagExecution = enum { agent, shell, judge, human };
+
+/// Legacy workflows can carry conflicting kind and runner fields. The
+/// scheduler, terminal launcher and Studio must all use this precedence.
+pub fn dagExecution(kind: String, runner: String) DagExecution {
+    const eq = std.ascii.eqlIgnoreCase;
+    const r = std.mem.trim(u8, runner, " \t\r\n");
+    if (eq(kind, "human_gate") or eq(kind, "gate") or eq(kind, "human") or eq(r, "human")) return .human;
+    if (eq(kind, "shell") or eq(kind, "exec") or eq(r, "shell") or eq(r, "exec")) return .shell;
+    if (eq(kind, "judge") or eq(kind, "evaluator") or eq(kind, "jev") or isJevRunner(r)) return .judge;
+    return .agent;
+}
+
+pub fn dagRunner(kind: String, runner: String, lead: String) String {
+    switch (dagExecution(kind, runner)) {
+        .human => return "human",
+        .shell => return "shell",
+        .judge => if (std.ascii.eqlIgnoreCase(kind, "jev") or isJevRunner(runner)) return "jev",
+        .agent => {},
+    }
+    const selected = std.mem.trim(u8, runner, " \t\r\n");
+    if (selected.len > 0 and !std.ascii.eqlIgnoreCase(selected, "agent")) return selected;
+    return if (lead.len > 0) lead else "codex";
+}
+
+test "DAG kind and runner resolution agree on conflicting saved configurations" {
+    for ([_]String{ "human", "shell", "exec", " SHELL " }) |r| {
+        const human = std.mem.eql(u8, r, "human");
+        try std.testing.expectEqual(if (human) DagExecution.human else DagExecution.shell, dagExecution("jev", r));
+        try std.testing.expectEqualStrings(if (human) "human" else "shell", dagRunner("jev", r, "codex"));
+    }
+    try std.testing.expectEqualStrings("human", dagRunner("gate", "jev", "codex"));
+    try std.testing.expectEqualStrings("shell", dagRunner("exec", "systemone", "codex"));
+    try std.testing.expectEqualStrings("jev", dagRunner("jev", "claude", "codex"));
+    try std.testing.expectEqualStrings("claude", dagRunner("judge", "agent", "claude"));
+}
+
+pub fn isJevApi(raw: String) bool {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(t, "jev") or
+        std.ascii.eqlIgnoreCase(t, "systemone") or
+        std.ascii.eqlIgnoreCase(t, "jev-systemone") or
+        std.ascii.eqlIgnoreCase(t, "typesafe-jev");
+}
+
 /// Small receipt for settings.patch, runtimes.save and providers.save/delete.
 pub const SettingsChange = struct {
     probe: bool = false,

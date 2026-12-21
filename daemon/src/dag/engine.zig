@@ -26,6 +26,7 @@ const workspace = @import("../workspace/workspace.zig");
 const thread_lock = @import("../runtime/thread_lock.zig");
 const launch = @import("../sandbox/launch.zig");
 const discover = @import("../runtime/discover.zig");
+const judge = @import("../judge/judge.zig");
 const Daemon = @import("../core/actor.zig").Daemon;
 const Store = @import("../store/db.zig").Store;
 const Allocator = std.mem.Allocator;
@@ -69,6 +70,12 @@ pub const AgentJob = struct {
     /// Soft timeout window in seconds (0 = off): past it the run asks the
     /// waiting caller to confirm, and the turn keeps running.
     soft_timeout_sec: i64 = 0,
+    /// Snapshot of daemon settings_json + System One criteria when running a Jev judge node.
+    jev_settings_json: []const u8 = "",
+    jev_state_json: []const u8 = "",
+    jev_instructions: []const u8 = "",
+    jev_criteria: []const [2][]const u8 = &.{},
+    jev_min_confidence: f64 = 0,
 };
 
 /// Default agent_soft_timeout_sec (30 minutes).
@@ -948,7 +955,20 @@ pub const Engine = struct {
                 j.sandbox = try self.shellSandbox(ja, r, n);
             },
             .agent, .judge => {
-                const runtime = if (n.runner.len > 0 and !std.ascii.eqlIgnoreCase(n.runner, "agent")) n.runner else if (r.lead_agent.len > 0) r.lead_agent else "codex";
+                const runtime = model.resolveRunner(n, r.lead_agent);
+                const is_jev = j.exec == .judge and model.isJevRunner(runtime);
+                var jev_settings: []const u8 = "";
+                var jev_state: []const u8 = "";
+                var jev_instructions: []const u8 = "";
+                var jev_criteria: []const [2][]const u8 = &.{};
+                var jev_min_conf: f64 = 0;
+                if (is_jev) {
+                    if (self.daemon) |d| jev_settings = try ja.dupe(u8, d.settings_json);
+                    jev_state = try buildJevStateJson(ja, r, i);
+                    jev_instructions = try ja.dupe(u8, if (n.prompt.len > 0) n.prompt else if (n.desc.len > 0) n.desc else if (n.title.len > 0) n.title else "Choose the next output port for this workflow node.");
+                    jev_criteria = try buildJevCriteria(ja, r, i, j.outputs);
+                    jev_min_conf = extractMinConfidence(n);
+                }
                 j.agent = .{
                     .project_id = r.project_id,
                     .cwd = r.cwd,
@@ -960,7 +980,12 @@ pub const Engine = struct {
                     .outputs = j.outputs,
                     .judge = j.exec == .judge,
                     .timeout_sec = n.timeout_sec,
-                    .soft_timeout_sec = softTimeoutOf(n.agent_soft_timeout_sec, r.wf.agent_soft_timeout_sec),
+                    .soft_timeout_sec = if (is_jev) 0 else softTimeoutOf(n.agent_soft_timeout_sec, r.wf.agent_soft_timeout_sec),
+                    .jev_settings_json = jev_settings,
+                    .jev_state_json = jev_state,
+                    .jev_instructions = jev_instructions,
+                    .jev_criteria = jev_criteria,
+                    .jev_min_confidence = jev_min_conf,
                 };
             },
             .human => unreachable,
@@ -1240,7 +1265,11 @@ fn workerMain(j: *Job) void {
     const outcome: Outcome = switch (j.exec) {
         .shell => runShell(j),
         .agent, .judge => blk: {
-            const res = eng.agent_fn(eng, j, j.agent.?);
+            const req = j.agent.?;
+            if (j.exec == .judge and model.isJevRunner(req.runtime)) {
+                break :blk runJevJudge(j, req);
+            }
+            const res = eng.agent_fn(eng, j, req);
             const report = eng.takeReport(j);
             defer if (report) |rep| rep.deinit(eng.allocator);
             const ja = j.arena.allocator();
@@ -1279,6 +1308,163 @@ fn workerMain(j: *Job) void {
     j.arena.deinit();
     eng.allocator.destroy(j);
     _ = eng.workers.fetchSub(1, .acq_rel);
+}
+
+fn extractMinConfidence(n: model.Node) f64 {
+    for ([_]?std.json.Value{ n.prop_values, n.extra }) |maybe_v| {
+        const v = maybe_v orelse continue;
+        if (v != .object) continue;
+        if (v.object.get("min_confidence")) |mc| {
+            return switch (mc) {
+                .float => |f| std.math.clamp(f, 0.0, 1.0),
+                .integer => |iv| std.math.clamp(@as(f64, @floatFromInt(iv)), 0.0, 1.0),
+                .string => |s| std.math.clamp(std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t")) catch 0.0, 0.0, 1.0),
+                else => 0.0,
+            };
+        }
+    }
+    return 0.0;
+}
+
+fn buildJevStateJson(a: Allocator, r: *Run, i: usize) ![]const u8 {
+    const n = r.node(i);
+    var rb: shared.json_raw.RawBuilder = .{};
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &f, "workflow", if (r.wf.name.len > 0) r.wf.name else r.wf.id);
+    try rb.fieldString(a, &f, "goal", r.goal);
+    try rb.fieldString(a, &f, "node_id", n.id);
+    try rb.fieldString(a, &f, "node_title", if (n.title.len > 0) n.title else n.id);
+    try rb.fieldKey(a, &f, "upstream");
+    try rb.beginObject(a);
+    var uf = true;
+    for (r.g.edges) |e| if (!e.back and e.to == i and r.nodes[e.from].state == .done and r.extra[e.from].summary.len > 0) {
+        try rb.fieldString(a, &uf, r.g.ids[e.from], r.extra[e.from].summary);
+    };
+    try rb.endObject(a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+fn buildJevCriteria(a: Allocator, r: *Run, i: usize, outputs: []const []const u8) ![]const [2][]const u8 {
+    var list: std.ArrayList([2][]const u8) = .empty;
+    for (outputs) |port| {
+        var desc: []const u8 = port;
+        for (r.wf.edges orelse &.{}) |e| {
+            if (std.mem.eql(u8, e.from, r.g.ids[i]) and std.mem.eql(u8, e.fromPort, port) and std.mem.trim(u8, e.label, " \t\r\n").len > 0) {
+                desc = std.mem.trim(u8, e.label, " \t\r\n");
+                break;
+            }
+        }
+        try list.append(a, .{ try a.dupe(u8, port), try a.dupe(u8, desc) });
+    }
+    return list.toOwnedSlice(a);
+}
+
+fn runJevJudge(j: *Job, req: AgentJob) Outcome {
+    const ja = j.arena.allocator();
+    if (j.cancel.load(.seq_cst)) return .cancelled;
+
+    const cfg = judge.resolveForModel(ja, req.jev_settings_json, req.model);
+    if (!cfg.isConfigured()) {
+        return .{ .failed = "Jev provider is not configured or enabled in Settings > Model Providers" };
+    }
+    if (!cfg.canUseForDag()) {
+        return .{ .failed = "Jev DAG judge is disabled; enable it manually in Settings > Model Providers" };
+    }
+    const prov = cfg.provider.?;
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    var f = true;
+    rb.beginObject(ja) catch return .{ .failed = "out of memory" };
+    rb.fieldString(ja, &f, "model", prov.model) catch return .{ .failed = "out of memory" };
+    rb.fieldRaw(ja, &f, "state", if (req.jev_state_json.len > 0) req.jev_state_json else "{}") catch return .{ .failed = "out of memory" };
+    rb.fieldKey(ja, &f, "questions") catch return .{ .failed = "out of memory" };
+    rb.beginObject(ja) catch return .{ .failed = "out of memory" };
+    var qf = true;
+    if (req.outputs.len >= 2) {
+        rb.fieldKey(ja, &qf, "route") catch return .{ .failed = "out of memory" };
+        rb.beginObject(ja) catch return .{ .failed = "out of memory" };
+        var rf = true;
+        rb.fieldString(ja, &rf, "type", "choice") catch return .{ .failed = "out of memory" };
+        rb.fieldString(ja, &rf, "instructions", req.jev_instructions) catch return .{ .failed = "out of memory" };
+        rb.fieldKey(ja, &rf, "criteria") catch return .{ .failed = "out of memory" };
+        rb.beginObject(ja) catch return .{ .failed = "out of memory" };
+        var cf = true;
+        for (req.jev_criteria) |pair| {
+            rb.fieldString(ja, &cf, pair[0], pair[1]) catch return .{ .failed = "out of memory" };
+        }
+        rb.endObject(ja) catch return .{ .failed = "out of memory" };
+        rb.endObject(ja) catch return .{ .failed = "out of memory" };
+    } else {
+        rb.fieldKey(ja, &qf, "proceed") catch return .{ .failed = "out of memory" };
+        rb.beginObject(ja) catch return .{ .failed = "out of memory" };
+        var rf = true;
+        rb.fieldString(ja, &rf, "type", "noul") catch return .{ .failed = "out of memory" };
+        rb.fieldString(ja, &rf, "instructions", req.jev_instructions) catch return .{ .failed = "out of memory" };
+        rb.endObject(ja) catch return .{ .failed = "out of memory" };
+    }
+    rb.endObject(ja) catch return .{ .failed = "out of memory" };
+    rb.endObject(ja) catch return .{ .failed = "out of memory" };
+
+    const timeout_ms: u32 = if (req.timeout_sec > 0)
+        @intCast(@min(@as(i64, 300_000), req.timeout_sec * 1000))
+    else
+        judge.default_timeout_ms;
+
+    const resp = judge.decideWithCancel(ja, prov, rb.buf.items, timeout_ms, &j.cancel) catch |err| {
+        if (j.cancel.load(.acquire)) return .cancelled;
+        if (sched.contains(req.outputs, "human")) {
+            const summary = std.fmt.allocPrint(ja, "Jev unavailable ({s}); escalated to human", .{@errorName(err)}) catch "Jev unavailable; escalated to human";
+            return .{ .ok = .{ .port = "human", .summary = summary } };
+        }
+        return .{ .failed = std.fmt.allocPrint(ja, "Jev request failed: {s}", .{@errorName(err)}) catch "Jev request failed" };
+    };
+    if (j.cancel.load(.acquire)) return .cancelled;
+    const resp_model = if (resp.model.len > 0) resp.model else prov.model;
+
+    if (req.outputs.len >= 2) {
+        const ans = resp.answers.get("route") orelse return .{ .failed = "Jev response missing route answer" };
+        var chosen = ans.choice;
+        if (!sched.contains(req.outputs, chosen)) {
+            const mapped = mapDecision(req.outputs, chosen);
+            if (!sched.contains(req.outputs, mapped)) {
+                return .{ .failed = std.fmt.allocPrint(ja, "Jev selected undeclared port \"{s}\"", .{chosen}) catch "undeclared port" };
+            }
+            chosen = mapped;
+        }
+        if (req.jev_min_confidence > 0 and ans.confidence < req.jev_min_confidence and sched.contains(req.outputs, "human")) {
+            const summary = std.fmt.allocPrint(ja, "Jev ({s}) confidence {d:.1}% < {d:.1}%; escalated to human ({d}ms)", .{
+                resp_model, ans.confidence * 100.0, req.jev_min_confidence * 100.0, resp.latency_ms,
+            }) catch "Jev low confidence; escalated to human";
+            return .{ .ok = .{ .port = "human", .summary = summary } };
+        }
+        const summary = std.fmt.allocPrint(ja, "Jev ({s}) -> {s} (confidence {d:.1}%, {d}ms)", .{
+            resp_model, chosen, ans.confidence * 100.0, resp.latency_ms,
+        }) catch "Jev routed";
+        return .{ .ok = .{ .port = chosen, .summary = summary } };
+    }
+
+    const p_ok = resp.probability("proceed") orelse return .{ .failed = "Jev response missing a valid proceed probability" };
+    if (!jevMayProceed(p_ok, req.jev_min_confidence)) {
+        return .{ .failed = std.fmt.allocPrint(ja, "Jev did not authorize proceeding ({d:.1}%)", .{p_ok * 100.0}) catch "Jev did not authorize proceeding" };
+    }
+    const port = if (req.outputs.len > 0) req.outputs[0] else "";
+    const summary = std.fmt.allocPrint(ja, "Jev ({s}) noul={d:.1}% ({d}ms)", .{
+        resp_model, p_ok * 100.0, resp.latency_ms,
+    }) catch "Jev evaluated";
+    return .{ .ok = .{ .port = port, .summary = summary } };
+}
+
+fn jevMayProceed(probability: f64, min_confidence: f64) bool {
+    return probability > 0.5 and probability >= min_confidence;
+}
+
+test "single-output Jev judge requires affirmative probability and configured confidence" {
+    try std.testing.expect(!jevMayProceed(0.1, 0));
+    try std.testing.expect(!jevMayProceed(0.5, 0));
+    try std.testing.expect(!jevMayProceed(0.7, 0.8));
+    try std.testing.expect(jevMayProceed(0.8, 0.8));
 }
 
 fn watchdog(j: *Job, deadline_ms: i64) void {

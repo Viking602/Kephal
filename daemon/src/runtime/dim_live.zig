@@ -83,9 +83,7 @@ pub const Hooks = struct {
     ask: ?*const fn (ctx: *anyopaque, a: Allocator, method: []const u8, summary_json: []const u8) ?[]u8 = null,
 };
 
-fn nowMs() i64 {
-    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
-}
+const nowMs = @import("shared").time.awakeMs;
 
 fn sleepMs(ms: i64) void {
     std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(ms), .awake) catch {};
@@ -274,12 +272,6 @@ fn ensurePrivateDir(io: std.Io, a: Allocator, path: []const u8) !void {
     if (comptime !transport.is_windows) _ = std.c.chmod(z, 0o700);
 }
 
-fn isAppServerBinary(path: []const u8) bool {
-    var base = std.fs.path.basename(path);
-    if (std.ascii.endsWithIgnoreCase(base, ".exe")) base = base[0 .. base.len - 4];
-    return std.ascii.eqlIgnoreCase(base, "dim-app-server");
-}
-
 /// Go daemonManager.connect: reuse the daemon of the product home, or spawn a
 /// detached `dim-app-server` and wait until it answers `hello`.
 /// On failure, detail gets an owned message for the user.
@@ -320,7 +312,7 @@ fn connect(a: Allocator, opts: Options, detail: *[]u8) !Client {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(a);
     try argv.append(a, opts.exe);
-    if (!isAppServerBinary(opts.exe)) try argv.append(a, "app-server");
+    if (!preview.isDimAppServerPath(opts.exe)) try argv.append(a, "app-server");
     try argv.appendSlice(a, &.{ transport.endpoint_flag, endpoint, "--no-ws", "--home", native, "--product-home", base });
     // Go spawnAndAwaitDaemon: pass the npm package companions when present.
     var comp_arena = std.heap.ArenaAllocator.init(a);

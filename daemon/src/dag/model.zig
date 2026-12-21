@@ -89,17 +89,16 @@ pub const Plugin = struct {
     builtin: bool = false,
 };
 
-/// How the engine executes a node. The GUI writes kind and runner as free
-/// text; this is the one place that maps them (same rule as
-/// gui/src/views/studio/dag_canvas.zig fn kind).
-pub const Exec = enum { agent, shell, judge, human };
+pub const Exec = shared.protocol.DagExecution;
+
+pub const isJevRunner = shared.protocol.isJevRunner;
+
+pub fn resolveRunner(n: Node, lead_agent: []const u8) []const u8 {
+    return shared.protocol.dagRunner(n.kind, n.runner, lead_agent);
+}
 
 pub fn execOf(n: Node) Exec {
-    const eq = std.ascii.eqlIgnoreCase;
-    if (eq(n.kind, "human_gate") or eq(n.kind, "gate") or eq(n.kind, "human") or eq(n.runner, "human")) return .human;
-    if (eq(n.kind, "shell") or eq(n.kind, "exec") or eq(n.runner, "shell") or eq(n.runner, "exec")) return .shell;
-    if (eq(n.kind, "judge") or eq(n.kind, "evaluator")) return .judge;
-    return .agent;
+    return shared.protocol.dagExecution(n.kind, n.runner);
 }
 
 pub fn outputsOf(n: Node) []const []const u8 {
@@ -128,6 +127,12 @@ test "execOf follows the GUI kind rule" {
     try std.testing.expectEqual(Exec.human, execOf(.{ .kind = "agent", .runner = "human" }));
     try std.testing.expectEqual(Exec.shell, execOf(.{ .kind = "shell", .runner = "shell" }));
     try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "judge", .runner = "claude" }));
+    try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "jev", .runner = "jev" }));
+    try std.testing.expectEqual(Exec.judge, execOf(.{ .kind = "agent", .runner = "mude-1.0" }));
+    try std.testing.expectEqualStrings("jev", resolveRunner(.{ .kind = "jev" }, "codex"));
+    try std.testing.expectEqualStrings("jev", resolveRunner(.{ .kind = "jev", .runner = "agent" }, "claude"));
+    try std.testing.expectEqualStrings("claude", resolveRunner(.{ .kind = "judge" }, "claude"));
+    try std.testing.expect(isJevRunner("jev") and isJevRunner("openjev-9b") and !isJevRunner("claude"));
     try std.testing.expectEqual(Exec.agent, execOf(.{ .kind = "agent", .runner = "codex" }));
 }
 

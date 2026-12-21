@@ -8,6 +8,8 @@ const relay = @import("relay.zig");
 const mux = @import("mux.zig");
 const http1 = @import("http1.zig");
 const Allocator = std.mem.Allocator;
+const WebSocket = @import("shared").HttpClient.WebSocket;
+const Frame = WebSocket.Frame;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -25,19 +27,8 @@ const WsPeer = struct {
         defer self.wmu.unlock(io());
         const w = self.conn.w();
         var hdr: [10]u8 = undefined;
-        hdr[0] = 0x80 | opcode;
-        var n: usize = 2;
-        if (payload.len < 126) {
-            hdr[1] = @intCast(payload.len);
-        } else if (payload.len <= 0xffff) {
-            hdr[1] = 126;
-            std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
-            n = 4;
-        } else {
-            hdr[1] = 127;
-            std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
-            n = 10;
-        }
+        const n = Frame.headerSize(payload.len, false);
+        Frame.putHeader(&hdr, opcode, payload.len, null);
         w.writeAll(hdr[0..n]) catch return;
         w.writeAll(payload) catch return;
         w.flush() catch return;
@@ -61,19 +52,15 @@ const WsPeer = struct {
     fn read(self: *WsPeer, a: Allocator) ?Msg {
         const r = self.conn.r();
         while (true) {
-            const h = r.takeArray(2) catch return null;
-            const op = h[0] & 0x0f;
-            const masked = h[1] & 0x80 != 0;
-            var len: u64 = h[1] & 0x7f;
-            if (len == 126) len = std.mem.readInt(u16, r.takeArray(2) catch return null, .big) else if (len == 127) len = std.mem.readInt(u64, r.takeArray(8) catch return null, .big);
-            var mask: [4]u8 = .{ 0, 0, 0, 0 };
-            if (masked) mask = (r.takeArray(4) catch return null).*;
-            const data = a.alloc(u8, @intCast(len)) catch return null;
+            const header = Frame.readHeader(r, .client) catch return null;
+            const op: u8 = @backingInt(header.opcode);
+            const len = std.math.cast(usize, header.len) orelse return null;
+            const data = a.alloc(u8, len) catch return null;
             r.readSliceAll(data) catch {
                 a.free(data);
                 return null;
             };
-            for (data, 0..) |*b, i| b.* ^= mask[i % 4];
+            Frame.mask(data, data, header.key.?);
             switch (op) {
                 0x8 => {
                     a.free(data);
@@ -202,13 +189,7 @@ pub const FakeRelay = struct {
 
     fn upgrade(conn: *http1.Conn, head: *const http1.Head) bool {
         const key = head.headers.get("sec-websocket-key") orelse return false;
-        var sha: [20]u8 = undefined;
-        var hasher = std.crypto.hash.Sha1.init(.{});
-        hasher.update(key);
-        hasher.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        hasher.final(&sha);
-        var acc: [28]u8 = undefined;
-        _ = std.base64.standard.Encoder.encode(&acc, &sha);
+        const acc = WebSocket.acceptKey(key);
         const w = conn.w();
         w.print("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{&acc}) catch return false;
         w.flush() catch return false;

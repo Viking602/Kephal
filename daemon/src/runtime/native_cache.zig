@@ -57,10 +57,7 @@ fn intOf(v: ?std.json.Value) i64 {
     };
 }
 
-fn str(o: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = o.get(key) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
-}
+const str = @import("shared").fields.trimmedString;
 
 pub const GcResult = struct {
     evicted: i64 = 0,

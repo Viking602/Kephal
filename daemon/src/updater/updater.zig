@@ -228,10 +228,7 @@ fn statusJsonLocked(a: Allocator, ctx: Ctx) ![]u8 {
     return rb.buf.toOwnedSlice(a);
 }
 
-fn str(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const str = @import("shared").fields.string;
 
 fn int(obj: std.json.ObjectMap, key: []const u8) i64 {
     const v = obj.get(key) orelse return 0;

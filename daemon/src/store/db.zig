@@ -40,71 +40,13 @@ const UsageLocalTime = extern struct {
     }
 };
 
-fn daysFromCivil(y_in: i32, mo: u8, d: u8) i64 {
-    const y: i64 = @as(i64, y_in) - @as(i64, @intFromBool(mo <= 2));
-    const era = @divFloor(y, 400);
-    const yoe: u64 = @intCast(y - era * 400);
-    const m_adj: u64 = if (mo > 2) @as(u64, mo) - 3 else @as(u64, mo) + 9;
-    const doy = (153 * m_adj + 2) / 5 + @as(u64, d) - 1;
-    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
-}
+const daysFromCivil = @import("shared").time.daysFromCivil;
 
-fn civilFromDays(z_in: i64) struct { y: i32, m: u8, d: u8 } {
-    const z = z_in + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: u64 = @intCast(z - era * 146097);
-    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const y_raw: i64 = @as(i64, @intCast(yoe)) + era * 400;
-    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const mp = (5 * doy + 2) / 153;
-    const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1);
-    const mo: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
-    const y: i32 = @intCast(y_raw + @as(i64, @intFromBool(mo <= 2)));
-    return .{ .y = y, .m = mo, .d = d };
-}
+const civilFromDays = @import("shared").time.civilFromDays;
 
 /// Parses RFC3339 (`2026-12-10T14:23:01.123Z` or `+08:00`) into Unix milliseconds.
 fn parseRfc3339Ms(raw: []const u8) ?i64 {
-    const s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len < 19 or s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != ' ') or s[13] != ':' or s[16] != ':') return null;
-    const yr = std.fmt.parseInt(i32, s[0..4], 10) catch return null;
-    const mo = std.fmt.parseInt(u8, s[5..7], 10) catch return null;
-    const da = std.fmt.parseInt(u8, s[8..10], 10) catch return null;
-    const hh = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
-    const mm = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
-    const ss = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
-    if (mo < 1 or mo > 12 or da < 1 or da > 31 or yr < 1970) return null;
-    var i: usize = 19;
-    var frac_ms: i64 = 0;
-    if (i < s.len and s[i] == '.') {
-        i += 1;
-        var scale: i64 = 100;
-        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
-            if (scale > 0) {
-                frac_ms += @as(i64, s[i] - '0') * scale;
-                scale = @divTrunc(scale, 10);
-            }
-        }
-    }
-    var tz_off_sec: i64 = 0;
-    if (i < s.len) {
-        if (s[i] == '+' or s[i] == '-') {
-            const sign: i64 = if (s[i] == '-') -1 else 1;
-            const rem = s[i + 1 ..];
-            if (rem.len >= 5 and rem[2] == ':') {
-                const tzh = std.fmt.parseInt(i64, rem[0..2], 10) catch 0;
-                const tzm = std.fmt.parseInt(i64, rem[3..5], 10) catch 0;
-                tz_off_sec = sign * (tzh * 3600 + tzm * 60);
-            } else if (rem.len >= 4) {
-                const tzh = std.fmt.parseInt(i64, rem[0..2], 10) catch 0;
-                const tzm = std.fmt.parseInt(i64, rem[2..4], 10) catch 0;
-                tz_off_sec = sign * (tzh * 3600 + tzm * 60);
-            }
-        }
-    }
-    const day_sec = daysFromCivil(yr, mo, da) * 86400 + hh * 3600 + mm * 60 + ss - tz_off_sec;
-    return day_sec * 1000 + frac_ms;
+    return (shared.time.parseStored(raw) orelse return null).milliseconds();
 }
 
 fn formatLocalDateBuf(lt: UsageLocalTime, buf: *[10]u8) []const u8 {
@@ -512,6 +454,89 @@ pub const Store = struct {
         const sql = "INSERT INTO approvals(id,run_id,state,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, data=excluded.data";
         try self.execWrite(sql, &.{ id, run_id, state }, json_data);
         self.cache.approvals.invalidate(self.allocator);
+    }
+
+    /// Returns true if any `pending` approval / ask_user card exists for `run_id` or `thread_id`,
+    /// excluding `exclude_id` (used by TurnStallWatchdog so it ignores its own prompt card).
+    pub fn hasPendingApprovalForThreadOrRun(
+        self: *Store,
+        thread_id: []const u8,
+        run_id: []const u8,
+        exclude_id: []const u8,
+    ) bool {
+        const sql = "SELECT id, run_id, data FROM approvals WHERE state='pending'";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return false;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+            const row_id = sqlite.columnSlice(stmt.?, 0);
+            if (exclude_id.len > 0 and std.mem.eql(u8, row_id, exclude_id)) continue;
+            const row_run_id = sqlite.columnSlice(stmt.?, 1);
+            if (run_id.len > 0 and std.mem.eql(u8, row_run_id, run_id)) return true;
+            if (thread_id.len > 0) {
+                const raw = sqlite.columnSlice(stmt.?, 2);
+                if (jsonStringFieldEquals(raw, "ThreadID", thread_id)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Returns true if `thread_id` has an active delegated child task or worker run in progress.
+    pub fn hasActiveChildTaskForThread(self: *Store, thread_id: []const u8) bool {
+        if (thread_id.len == 0) return false;
+        {
+            const sql =
+                \\SELECT 1 FROM runs
+                \\WHERE state IN ('queued','running')
+                \\  AND thread_id IN (SELECT worker_thread_id FROM tasks WHERE source_thread_id=?1 AND worker_thread_id != '')
+                \\LIMIT 1
+            ;
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                if (sqlite.bindText(stmt.?, 1, thread_id)) |_| {
+                    if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) return true;
+                } else |_| {}
+            }
+        }
+        const sql = "SELECT data FROM tasks WHERE source_thread_id=?1";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return false;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        sqlite.bindText(stmt.?, 1, thread_id) catch return false;
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+            const raw = sqlite.columnSlice(stmt.?, 0);
+            for ([_][]const u8{ "queued", "pending", "running", "implementing", "reviewing", "waiting_approval" }) |st| {
+                if (jsonStringFieldEquals(raw, "State", st)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn jsonStringFieldEquals(raw: []const u8, key: []const u8, expected: []const u8) bool {
+        if (raw.len == 0 or key.len == 0 or expected.len == 0) return false;
+        var pat_buf: [192]u8 = undefined;
+        const pat = std.fmt.bufPrint(&pat_buf, "\"{s}\":\"{s}\"", .{ key, expected }) catch return false;
+        if (std.mem.indexOf(u8, raw, pat) != null) return true;
+        // Fallback when there is whitespace after ':' in formatted JSON.
+        var key_buf: [96]u8 = undefined;
+        const kpat = std.fmt.bufPrint(&key_buf, "\"{s}\"", .{key}) catch return false;
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, raw, pos, kpat)) |idx| {
+            var i = idx + kpat.len;
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) : (i += 1) {}
+            if (i < raw.len and raw[i] == ':') {
+                i += 1;
+                while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) : (i += 1) {}
+                if (i + expected.len + 2 <= raw.len and raw[i] == '"' and raw[i + 1 + expected.len] == '"' and
+                    std.mem.eql(u8, raw[i + 1 .. i + 1 + expected.len], expected))
+                {
+                    return true;
+                }
+            }
+            pos = idx + kpat.len;
+        }
+        return false;
     }
 
     /// Store an artifact body that belongs to a run.

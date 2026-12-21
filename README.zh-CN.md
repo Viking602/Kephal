@@ -266,7 +266,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 │   ├── github/              # 基于 `gh` CLI 的 PR 与 Issue 面板
 │   ├── sandbox/             # 操作系统沙箱探测、策略预览与自检
 │   ├── judge/               # System-1 判断 HTTP 客户端
-│   ├── net/                 # 出站 HTTP / HTTP2 / SSE 客户端（libcurl / WinHTTP）与代理检测
+│   ├── net/                 # HTTP、SSE、WebSocket 业务适配与代理检测
 │   ├── mcp/                 # MCP stdio 与本地 IPC 之间的桥（`mcp`、`browser-mcp`、`computer-mcp`）
 │   └── updater/             # GitHub 发布检查、SHA-256 校验与原子自替换
 ├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Windows 为 Direct3D 11，macOS 为 Metal，Linux 为 Vulkan 1.3）
@@ -280,7 +280,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 │   └── platform/            # Windows（Win32 + WinRT Toast）、macOS 与 Linux（Wayland）后端
 ├── browser-engine/src/      # 纯 Zig 独立进程 CEF 158 引擎（`kephal-browser-engine`）
 ├── installer/src/           # 纯 Zig 单文件自解压 Windows 安装器
-├── shared/src/              # 共享 IPC 传输、分帧、协议类型、模型显示名解析器与共享内存环形缓冲
+├── shared/src/              # HTTP/1.1、HTTP/2、HTTP/3（QUIC）、WebSocket、IPC、模型显示名与共享内存环形缓冲
 ├── protocol/                # IPC 线协议契约与 RPC 黄金样例
 ├── assets/                  # 品牌标识、图标、供应商目录与 CUA 工具 Schema
 ├── third_party/             # 内置 C 源码：sqlite3、zstd 与 qrcodegen
@@ -307,6 +307,7 @@ make test           # 全部测试套件（支持单独执行 test-shared、test
 - [生命周期 Hook 说明（`docs/lifecycle-hooks.md`）](docs/lifecycle-hooks.md)
 - [操作系统沙箱说明（`docs/sandboxing.md`）](docs/sandboxing.md)
 - [终端分屏规范（`docs/terminal-panes.md`）](docs/terminal-panes.md)
+- [共享 HTTP 客户端与性能对比](docs/http-client.md)
 - [V1 实施验收记录（`docs/acceptance.md`）](docs/acceptance.md)
 
 ## 开源协议

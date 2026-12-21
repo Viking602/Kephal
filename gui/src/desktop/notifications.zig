@@ -1092,36 +1092,7 @@ fn truncateRunes(a: std.mem.Allocator, s: []const u8, max_runes: usize) ![]u8 {
 
 /// Minimal RFC3339 UTC timestamp parser (`YYYY-MM-DDTHH:MM:SS[...Z|±HH:MM]`) -> unix seconds.
 fn parseRfc3339Sec(s: []const u8) ?i64 {
-    if (s.len < 19 or s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != 't' and s[10] != ' ') or s[13] != ':' or s[16] != ':') return null;
-    const year = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
-    const month = std.fmt.parseInt(i64, s[5..7], 10) catch return null;
-    const day = std.fmt.parseInt(i64, s[8..10], 10) catch return null;
-    const hour = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
-    const min = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
-    const sec = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
-    if (month < 1 or month > 12 or day < 1 or day > 31 or hour < 0 or hour > 23 or min < 0 or min > 59 or sec < 0 or sec > 60) return null;
-    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
-    const y = year - @as(i64, if (month <= 2) 1 else 0);
-    const era = @divFloor(y, 400);
-    const yoe: u64 = @intCast(y - era * 400);
-    const m_adj: u64 = @intCast(if (month > 2) month - 3 else month + 9);
-    const doy: u64 = (153 * m_adj + 2) / 5 + @as(u64, @intCast(day - 1));
-    const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    const days = era * 146097 + @as(i64, @intCast(doe)) - 719468;
-    var total = days * 86400 + hour * 3600 + min * 60 + sec;
-    // Optional timezone offset after fractional seconds.
-    var idx: usize = 19;
-    if (idx < s.len and s[idx] == '.') {
-        idx += 1;
-        while (idx < s.len and std.ascii.isDigit(s[idx])) idx += 1;
-    }
-    if (idx + 6 <= s.len and (s[idx] == '+' or s[idx] == '-') and s[idx + 3] == ':') {
-        const oh = std.fmt.parseInt(i64, s[idx + 1 .. idx + 3], 10) catch return total;
-        const om = std.fmt.parseInt(i64, s[idx + 4 .. idx + 6], 10) catch return total;
-        const off = oh * 3600 + om * 60;
-        total += if (s[idx] == '+') -off else off;
-    }
-    return total;
+    return (@import("app").time.parse(s, .{ .allow_missing_zone = true, .allow_space = true, .allow_leap_second = true }) orelse return null).seconds;
 }
 
 test "notification ID round-trip, secret sanitization, and UTF-8 rune truncation" {

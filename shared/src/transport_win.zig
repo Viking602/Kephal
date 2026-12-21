@@ -63,11 +63,14 @@ pub fn currentSid(a: Allocator) ![]u8 {
     return std.unicode.utf16LeToUtf8Alloc(a, std.mem.span(sid_string));
 }
 
-pub fn pipePathForSid(a: Allocator, sid: []const u8, data_dir: []const u8) ![]u8 {
+pub fn pipePathForKey(a: Allocator, sid: []const u8, prefix: []const u8, raw_path: []const u8) ![]u8 {
+    if (raw_path.len >= 9 and std.ascii.startsWithIgnoreCase(raw_path, "\\\\.\\pipe\\")) {
+        return a.dupe(u8, raw_path);
+    }
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(sid);
     hash.update("/");
-    const trimmed = std.mem.trimEnd(u8, data_dir, "/\\");
+    const trimmed = std.mem.trimEnd(u8, raw_path, "/\\");
     var it = (try std.unicode.Utf8View.init(trimmed)).iterator();
     while (it.nextCodepoint()) |cp| {
         const norm: u21 = if (cp == '/') '\\' else lower(cp);
@@ -76,13 +79,18 @@ pub fn pipePathForSid(a: Allocator, sid: []const u8, data_dir: []const u8) ![]u8
         hash.update(buf[0..len]);
     }
     const hex = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    return std.fmt.allocPrint(a, "\\\\.\\pipe\\kephal-{s}", .{hex[0..28]});
+    return std.fmt.allocPrint(a, "\\\\.\\pipe\\{s}-{s}", .{ prefix, hex[0..28] });
+}
+
+pub fn pipePathForSid(a: Allocator, sid: []const u8, data_dir: []const u8) ![]u8 {
+    return pipePathForKey(a, sid, "kephal", data_dir);
 }
 
 pub const PipeConn = struct {
     handle: Handle,
     read_ev: Handle,
     write_ev: Handle,
+    stopped: std.atomic.Value(bool) = .init(false),
 
     pub fn init(handle: Handle) !PipeConn {
         const rev = CreateEventW(null, 1, 0, null) orelse return error.EventCreationFailed;
@@ -91,18 +99,33 @@ pub const PipeConn = struct {
         return .{ .handle = handle, .read_ev = rev, .write_ev = wev };
     }
 
+    pub fn readSome(self: *PipeConn, buf: []u8) !usize {
+        if (buf.len == 0 or self.stopped.load(.acquire)) return 0;
+        _ = ResetEvent(self.read_ev);
+        var ov: Overlapped = .{ .event = self.read_ev };
+        var done: u32 = 0;
+        const chunk: u32 = @intCast(@min(buf.len, 1 << 20));
+        if (ReadFile(self.handle, buf.ptr, chunk, &done, &ov) == 0) {
+            const err = GetLastError();
+            if (err == 109 or err == 233 or err == 995) return 0; // BROKEN_PIPE / NOT_CONNECTED / ABORTED
+            if (err != 997) return error.IoReadFailed;
+            // Cancellation may have raced the gap between the check and ReadFile.
+            // Always wait for completion before releasing the stack OVERLAPPED.
+            if (self.stopped.load(.acquire)) _ = CancelIoEx(self.handle, &ov);
+            if (WaitForSingleObject(self.read_ev, 0xFFFF_FFFF) != 0) return error.IoReadFailed;
+            if (GetOverlappedResult(self.handle, &ov, &done, 0) == 0) {
+                const oerr = GetLastError();
+                if (oerr == 109 or oerr == 233 or oerr == 995) return 0;
+                return error.IoReadFailed;
+            }
+        }
+        return done;
+    }
+
     pub fn readExact(self: *PipeConn, buf: []u8) !void {
         var pos: usize = 0;
         while (pos < buf.len) {
-            _ = ResetEvent(self.read_ev);
-            var ov: Overlapped = .{ .event = self.read_ev };
-            var done: u32 = 0;
-            const chunk: u32 = @intCast(@min(buf.len - pos, 1 << 20));
-            if (ReadFile(self.handle, buf[pos..].ptr, chunk, &done, &ov) == 0) {
-                if (GetLastError() != 997) return error.IoReadFailed;
-                if (WaitForSingleObject(self.read_ev, 0xFFFF_FFFF) != 0) return error.IoReadFailed;
-                if (GetOverlappedResult(self.handle, &ov, &done, 0) == 0) return error.IoReadFailed;
-            }
+            const done = try self.readSome(buf[pos..]);
             if (done == 0) return error.EndOfStream;
             pos += done;
         }
@@ -111,12 +134,14 @@ pub const PipeConn = struct {
     pub fn writeAll(self: *PipeConn, buf: []const u8) !void {
         var pos: usize = 0;
         while (pos < buf.len) {
+            if (self.stopped.load(.acquire)) return error.BrokenPipe;
             _ = ResetEvent(self.write_ev);
             var ov: Overlapped = .{ .event = self.write_ev };
             var done: u32 = 0;
             const chunk: u32 = @intCast(@min(buf.len - pos, 1 << 20));
             if (WriteFile(self.handle, buf[pos..].ptr, chunk, &done, &ov) == 0) {
                 if (GetLastError() != 997) return error.IoWriteFailed;
+                if (self.stopped.load(.acquire)) _ = CancelIoEx(self.handle, &ov);
                 if (WaitForSingleObject(self.write_ev, 0xFFFF_FFFF) != 0) return error.IoWriteFailed;
                 if (GetOverlappedResult(self.handle, &ov, &done, 0) == 0) return error.IoWriteFailed;
             }
@@ -126,6 +151,7 @@ pub const PipeConn = struct {
     }
 
     pub fn cancelIo(self: *PipeConn) void {
+        self.stopped.store(true, .release);
         _ = CancelIoEx(self.handle, null);
     }
 
@@ -172,13 +198,11 @@ pub const Listener = struct {
         return h;
     }
 
-    pub fn bind(a: Allocator, data_dir: []const u8) !Listener {
+    pub fn bindPipePath(a: Allocator, pipe_path: []const u8, exclusive_first: bool) !Listener {
         if (!is_supported) return error.UnsupportedPlatform;
         const sid = try currentSid(a);
         defer a.free(sid);
-        const path = try pipePathForSid(a, sid, data_dir);
-        defer a.free(path);
-        const wide_path = try std.unicode.utf8ToUtf16LeAllocZ(a, path);
+        const wide_path = try std.unicode.utf8ToUtf16LeAllocZ(a, pipe_path);
         defer a.free(wide_path);
         const sddl = try std.fmt.allocPrint(a, "D:P(A;;GA;;;{s})", .{sid});
         defer a.free(sddl);
@@ -193,11 +217,20 @@ pub const Listener = struct {
         self.sddl_wide_buf[sddl_wide.len] = 0;
 
         // Pre-create the first listening pipe instance immediately in bind() so:
-        // 1) FILE_FLAG_FIRST_PIPE_INSTANCE enforces single-instance daemon locking on bind.
+        // 1) When exclusive_first is true, FILE_FLAG_FIRST_PIPE_INSTANCE enforces single-instance locking.
         // 2) Clients dialing right after bind() never hit ERROR_FILE_NOT_FOUND.
-        const first = try createPipeInstance(&self.wide_path_buf, &self.sddl_wide_buf, true);
+        const first = try createPipeInstance(&self.wide_path_buf, &self.sddl_wide_buf, exclusive_first);
         self.pending_pipe.store(@intFromPtr(first), .release);
         return self;
+    }
+
+    pub fn bind(a: Allocator, data_dir: []const u8) !Listener {
+        if (!is_supported) return error.UnsupportedPlatform;
+        const sid = try currentSid(a);
+        defer a.free(sid);
+        const path = try pipePathForSid(a, sid, data_dir);
+        defer a.free(path);
+        return bindPipePath(a, path, true);
     }
 
     pub fn accept(self: *Listener) !PipeConn {
@@ -262,13 +295,9 @@ pub const Listener = struct {
     }
 };
 
-pub fn dial(a: Allocator, data_dir: []const u8) !PipeConn {
+pub fn dialPipePath(a: Allocator, pipe_path: []const u8) !PipeConn {
     if (!is_supported) return error.UnsupportedPlatform;
-    const sid = try currentSid(a);
-    defer a.free(sid);
-    const path = try pipePathForSid(a, sid, data_dir);
-    defer a.free(path);
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, path);
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, pipe_path);
     defer a.free(wide);
     var attempts: u32 = 0;
     while (attempts < 40) : (attempts += 1) {
@@ -282,4 +311,13 @@ pub fn dial(a: Allocator, data_dir: []const u8) !PipeConn {
         return error.DaemonUnavailable;
     }
     return error.DaemonUnavailable;
+}
+
+pub fn dial(a: Allocator, data_dir: []const u8) !PipeConn {
+    if (!is_supported) return error.UnsupportedPlatform;
+    const sid = try currentSid(a);
+    defer a.free(sid);
+    const path = try pipePathForSid(a, sid, data_dir);
+    defer a.free(path);
+    return dialPipePath(a, path);
 }

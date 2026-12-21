@@ -100,10 +100,7 @@ fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
     return t_json;
 }
 
-fn str(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const str = @import("shared").fields.string;
 
 test {
     _ = @import("thread_tests.zig");

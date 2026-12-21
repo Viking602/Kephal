@@ -905,9 +905,7 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
     }
 }
 
-fn officialAccount(runtime_id: Str, account: b.p.AccountInfo) bool {
-    return models.officialAccount(runtime_id, account);
-}
+const officialAccount = models.officialAccount;
 
 fn connectedGroup(f: *const b.Frame, group: models.Group) bool {
     if (group.rows.items.len == 0) return false;
@@ -939,10 +937,7 @@ fn connectedGroup(f: *const b.Frame, group: models.Group) bool {
     return false;
 }
 
-fn dedupeKey(a: std.mem.Allocator, provider: Str, model_id: Str) !Str {
-    if (provider.len == 0) return model_id;
-    return std.fmt.allocPrint(a, "{s}\x00{s}", .{ provider, model_id });
-}
+const dedupeKey = b.app.model_policy.dedupeKey;
 
 fn emptyProviderAction(f: *b.Frame, key: u64, r: b.R, text: []const u8, open: bool) !bool {
     const c = f.c;

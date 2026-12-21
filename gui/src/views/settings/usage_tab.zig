@@ -427,29 +427,9 @@ fn parseDateComponents(date: m.Str) ?struct { y: i32, m: u8, d: u8 } {
 }
 
 // Civil days since 1970-01-01 (Howard Hinnant's algorithm)
-fn civilFromDays(z_in: i64) struct { y: i32, m: u8, d: u8 } {
-    const z = z_in + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: u64 = @intCast(z - era * 146097);
-    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const y_raw: i64 = @as(i64, @intCast(yoe)) + era * 400;
-    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const mp = (5 * doy + 2) / 153;
-    const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1);
-    const mo: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
-    const y: i32 = @intCast(y_raw + @as(i64, @intFromBool(mo <= 2)));
-    return .{ .y = y, .m = mo, .d = d };
-}
+const civilFromDays = @import("app").time.civilFromDays;
 
-fn daysFromCivil(y_in: i32, mo: u8, d: u8) i64 {
-    const y: i64 = @as(i64, y_in) - @as(i64, @intFromBool(mo <= 2));
-    const era = @divFloor(y, 400);
-    const yoe: u64 = @intCast(y - era * 400);
-    const m_adj: u64 = if (mo > 2) @as(u64, mo) - 3 else @as(u64, mo) + 9;
-    const doy = (153 * m_adj + 2) / 5 + @as(u64, d) - 1;
-    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
-}
+const daysFromCivil = @import("app").time.daysFromCivil;
 
 // Mon=0 .. Sun=6
 fn weekdayFromDate(date: m.Str) ?usize {

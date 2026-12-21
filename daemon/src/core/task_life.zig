@@ -102,10 +102,7 @@ fn eql(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
-fn str(o: ObjectMap, key: []const u8) []const u8 {
-    const v = o.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const str = @import("shared").fields.string;
 
 fn int(o: ObjectMap, key: []const u8) i64 {
     const v = o.get(key) orelse return 0;
@@ -203,23 +200,7 @@ fn runtimeOf(t: ObjectMap) []const u8 {
 
 /// Seconds since the Unix epoch of "YYYY-MM-DDTHH:MM:SS...", or null.
 fn isoSeconds(s: []const u8) ?i64 {
-    if (s.len < 19 or s[4] != '-' or s[7] != '-' or s[10] != 'T' or s[13] != ':' or s[16] != ':') return null;
-    const y = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
-    const mo = std.fmt.parseInt(i64, s[5..7], 10) catch return null;
-    const day = std.fmt.parseInt(i64, s[8..10], 10) catch return null;
-    const h = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
-    const mi = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
-    const se = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
-    if (mo < 1 or mo > 12 or day < 1 or day > 31) return null;
-    // Days from the civil date (H. Hinnant).
-    const yy = if (mo <= 2) y - 1 else y;
-    const era = @divFloor(yy, 400);
-    const yoe = yy - era * 400;
-    const mp = @mod(mo + 9, 12);
-    const doy = @divFloor(153 * mp + 2, 5) + day - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    const days = era * 146097 + doe - 719468;
-    return days * 86400 + h * 3600 + mi * 60 + se;
+    return (@import("shared").time.parse(s, .{ .allow_missing_zone = true }) orelse return null).seconds;
 }
 
 fn nowSeconds() i64 {

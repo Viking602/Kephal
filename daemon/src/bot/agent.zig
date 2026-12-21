@@ -184,7 +184,12 @@ fn local(j: *Job, call: llm.Call) !Str {
             d.actor_mu.lockUncancelable(engine.io());
             const edit = try prepared;
             try j.checkLocked();
-            try j.approve(.{ .project = p.Name, .path = call.path, .old_text = call.old_text, .new_text = call.new_text });
+            const edit_req: wire.BotApproval = .{ .project = p.Name, .path = call.path, .old_text = call.old_text, .new_text = call.new_text };
+            if (try approval.evaluateBotEditLocked(j, ar, edit_req)) |verdict| {
+                if (std.mem.eql(u8, verdict.decision, "decline")) return error.Declined;
+            } else {
+                try j.approve(edit_req);
+            }
             if (!eq((try project(j, p.ID)).Path, p.Path)) return error.BotProjectRemoved;
             d.actor_mu.unlock(engine.io());
             const wrote = edit.apply(ar, p.Path, call.path);

@@ -589,11 +589,14 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
             } else switch (s.tab) {
                 .cli_terminal => try advanced.terminalActions(f, actions),
                 .model_providers => {
+                    const hdr_tr = try layout.ViewTransition.begin(c, m.id("provider.header.actions.transition"), @intFromBool(s.new_provider != null), actions, 10, 0.22, 0.18);
+                    defer hdr_tr.finish(c);
                     if (s.new_provider != null) {
                         if (try layout.settingsGlassButton(c, m.id("provider.wizard.close"), actions, s.local("Close", "关闭"), .x, true)) {
                             s.new_provider = null;
                             s.provider = null;
                             s.provider_config_open = false;
+                            s.pages[@backingInt(m.SettingsTab.model_providers)].offset = 0;
                             c.requestFrame();
                         }
                     } else {
@@ -607,23 +610,7 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
                             try f.emit(.refresh_models);
                         }
                         if (try layout.accentButton(c, m.id("provider.header.add"), add_r, add_lbl, .plus, true)) {
-                            const saved = s.data.settings.model_providers orelse &.{};
-                            while (true) {
-                                const n = s.next_provider_number;
-                                s.next_provider_number += 1;
-                                const cand = try f.fmt("custom-{d}", .{n});
-                                for (saved) |cfg| {
-                                    if (m.equal(cfg.id, cand)) break;
-                                } else {
-                                    s.new_provider = n;
-                                    s.provider = m.keyed(m.id("catalog.provider"), cand);
-                                    s.provider_config_open = true;
-                                    s.provider_wizard_step = 0;
-                                    s.model_scroll = .{};
-                                    break;
-                                }
-                            }
-                            c.requestFrame();
+                            try advanced.startNewProvider(f);
                         }
                     }
                 },

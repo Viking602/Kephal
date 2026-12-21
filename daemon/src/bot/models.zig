@@ -42,10 +42,7 @@ fn preferredDefaultEffort(efforts: ?[]const Str) Str {
     return "";
 }
 
-fn str(o: Obj, name: Str) Str {
-    const v = o.get(name) orelse return "";
-    return if (v == .string) std.mem.trim(u8, v.string, " \r\n\t") else "";
-}
+const str = @import("shared").fields.trimmedString;
 fn flag(o: Obj, name: Str) ?bool {
     const v = o.get(name) orelse return null;
     return if (v == .bool) v.bool else null;
@@ -134,6 +131,7 @@ const Selection = struct {
             if (prov != .object) continue;
             const p = prov.object;
             if (str(p, "id").len == 0 or !(flag(p, "enabled") orelse false)) continue;
+            if (catalog.normalizeApi(str(p, "api")) == .jev) continue;
             for (array(p, "models")) |model| {
                 if (model == .object and eligible(p, model.object)) try self.add(p, model.object);
             }

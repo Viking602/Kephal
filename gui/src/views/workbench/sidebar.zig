@@ -252,14 +252,7 @@ fn hash(key: []const u8) u64 {
 
 /// Parses an RFC 3339 date prefix (YYYY-MM-DD) into days since Unix epoch.
 fn parseDateDays(raw: []const u8) ?i64 {
-    if (raw.len < 10 or raw[4] != '-' or raw[7] != '-') return null;
-    const year = std.fmt.parseUnsigned(u16, raw[0..4], 10) catch return null;
-    const month = std.fmt.parseUnsigned(u8, raw[5..7], 10) catch return null;
-    const day = std.fmt.parseUnsigned(u8, raw[8..10], 10) catch return null;
-    if (year <= 1 or month == 0 or month > 12 or day == 0 or day > 31) return null;
-    const y = @as(i64, year) - @intFromBool(month <= 2);
-    const mo = @as(i64, month) + (if (month <= 2) @as(i64, 9) else -3);
-    return 365 * y + @divFloor(y, 4) - @divFloor(y, 100) + @divFloor(y, 400) + @divFloor(153 * mo + 2, 5) + day - 719469;
+    return b.app.time.dateDays(raw, 2);
 }
 
 /// Parses an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS...) into Unix seconds.

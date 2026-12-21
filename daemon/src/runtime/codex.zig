@@ -60,9 +60,33 @@ pub const TurnUsage = struct {
     resumed: bool = false,
     previous: ?Tokens = null,
     spend: Tokens = .{},
+    active_agent_msg_id: [128]u8 = undefined,
+    active_agent_msg_id_len: usize = 0,
+    active_reasoning_id: [128]u8 = undefined,
+    active_reasoning_id_len: usize = 0,
 
     pub fn started(self: *TurnUsage, id: []const u8) void {
         if (id.len > 0) self.turn_key = std.hash.Wyhash.hash(0, id);
+    }
+
+    fn setActiveAgentMsgId(self: *TurnUsage, id: []const u8) void {
+        const n = @min(id.len, self.active_agent_msg_id.len);
+        if (n > 0) @memcpy(self.active_agent_msg_id[0..n], id[0..n]);
+        self.active_agent_msg_id_len = n;
+    }
+
+    fn activeAgentMsgId(self: *const TurnUsage) []const u8 {
+        return self.active_agent_msg_id[0..self.active_agent_msg_id_len];
+    }
+
+    fn setActiveReasoningId(self: *TurnUsage, id: []const u8) void {
+        const n = @min(id.len, self.active_reasoning_id.len);
+        if (n > 0) @memcpy(self.active_reasoning_id[0..n], id[0..n]);
+        self.active_reasoning_id_len = n;
+    }
+
+    fn activeReasoningId(self: *const TurnUsage) []const u8 {
+        return self.active_reasoning_id[0..self.active_reasoning_id_len];
     }
 
     pub fn startResponse(self: *TurnUsage, obj: std.json.ObjectMap) []const u8 {
@@ -235,19 +259,24 @@ pub const CodexAdapter = struct {
             tracker.started(note.turn_id);
         } else if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
             const delta = getStr(params, "delta");
-            if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = getStr(params, "itemId"), .text = delta });
+            const raw_iid = getItemId(params);
+            const iid = if (raw_iid.len > 0) raw_iid else tracker.activeAgentMsgId();
+            if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = iid, .text = delta });
         } else if (std.mem.eql(u8, method, "item/reasoning/summaryTextDelta") or std.mem.eql(u8, method, "item/reasoning/textDelta")) {
             const delta = getStr(params, "delta");
-            if (delta.len > 0) sink.emit(.{ .kind = .reasoning_delta, .id = getStr(params, "itemId"), .text = delta });
+            const raw_iid = getItemId(params);
+            const iid = if (raw_iid.len > 0) raw_iid else tracker.activeReasoningId();
+            if (delta.len > 0) sink.emit(.{ .kind = .reasoning_delta, .id = iid, .text = delta });
         } else if (std.mem.eql(u8, method, "item/reasoning/summaryPartAdded")) {
             const idx = getInt(params, "summaryIndex");
-            const iid = getStr(params, "itemId");
+            const raw_iid = getItemId(params);
+            const iid = if (raw_iid.len > 0) raw_iid else tracker.activeReasoningId();
             if (iid.len > 0 and idx > 0) {
                 sink.emit(.{ .kind = .reasoning_delta, .id = iid, .text = "\n\n" });
             }
         } else if (std.mem.eql(u8, method, "item/plan/delta")) {
             const delta = getStr(params, "delta");
-            const iid = getStr(params, "itemId");
+            const iid = getItemId(params);
             if (iid.len > 0 and delta.len > 0) {
                 sink.emit(.{ .kind = .plan_update, .id = iid, .title = "Plan", .text = delta, .status = "inProgress", .replace = false });
             }
@@ -259,12 +288,12 @@ pub const CodexAdapter = struct {
             }
         } else if (std.mem.eql(u8, method, "item/commandExecution/outputDelta") or std.mem.eql(u8, method, "item/fileChange/outputDelta")) {
             const delta = getStr(params, "delta");
-            const iid = getStr(params, "itemId");
+            const iid = getItemId(params);
             if (iid.len > 0 and delta.len > 0) {
                 sink.emit(.{ .kind = .tool_update, .id = iid, .text = delta, .status = "inProgress", .replace = false });
             }
         } else if (std.mem.eql(u8, method, "item/commandExecution/terminalInteraction")) {
-            const iid = getStr(params, "itemId");
+            const iid = getItemId(params);
             const stdin_txt = std.mem.trim(u8, getStr(params, "stdin"), " \t\r\n");
             if (iid.len > 0 and stdin_txt.len > 0) {
                 const msg = std.fmt.allocPrint(a, "\n> {s}\n", .{stdin_txt}) catch return;
@@ -272,7 +301,7 @@ pub const CodexAdapter = struct {
                 sink.emit(.{ .kind = .tool_update, .id = iid, .text = msg, .status = "inProgress", .replace = false });
             }
         } else if (std.mem.eql(u8, method, "item/mcpToolCall/progress")) {
-            const iid = getStr(params, "itemId");
+            const iid = getItemId(params);
             const msg_txt = std.mem.trim(u8, getStr(params, "message"), " \t\r\n");
             if (iid.len > 0 and msg_txt.len > 0) {
                 const msg = std.fmt.allocPrint(a, "\n{s}", .{msg_txt}) catch return;
@@ -280,7 +309,7 @@ pub const CodexAdapter = struct {
                 sink.emit(.{ .kind = .tool_update, .id = iid, .text = msg, .status = "inProgress", .replace = false });
             }
         } else if (std.mem.eql(u8, method, "item/fileChange/patchUpdated")) {
-            const iid = getStr(params, "itemId");
+            const iid = getItemId(params);
             if (iid.len > 0) {
                 const formatted = formatFileChangesAlloc(a, if (params) |pm| pm.get("changes") else null) catch return;
                 defer a.free(formatted);
@@ -296,6 +325,11 @@ pub const CodexAdapter = struct {
             if (iid.len == 0) return;
 
             if (std.mem.eql(u8, kind, "agentMessage")) {
+                if (!done) {
+                    tracker.setActiveAgentMsgId(iid);
+                } else if (std.mem.eql(u8, tracker.activeAgentMsgId(), iid)) {
+                    tracker.setActiveAgentMsgId("");
+                }
                 const msg_text = getStr(item, "text");
                 const async_payload = buildAsyncAgentQuestionsAlloc(a, iid, item) catch null;
                 defer if (async_payload) |p| a.free(p);
@@ -321,7 +355,12 @@ pub const CodexAdapter = struct {
                 return;
             }
             if (std.mem.eql(u8, kind, "reasoning")) {
-                if (done) {
+                if (!done) {
+                    tracker.setActiveReasoningId(iid);
+                } else {
+                    if (std.mem.eql(u8, tracker.activeReasoningId(), iid)) {
+                        tracker.setActiveReasoningId("");
+                    }
                     const summary = extractReasoningTextAlloc(a, item) catch &.{};
                     defer if (summary.len > 0) a.free(summary);
                     sink.emit(.{ .kind = .reasoning_end, .id = iid, .text = summary, .status = "completed" });
@@ -447,10 +486,11 @@ pub const CodexAdapter = struct {
                     .text = if (body.len > 0) body else path_s,
                     .status = status,
                     .replace = body.len > 0 or path_s.len > 0,
+                    .background = std.mem.eql(u8, kind, "subAgentActivity"),
                 });
             }
         } else if (std.mem.eql(u8, method, "item/commandExecution/requestApproval") or std.mem.eql(u8, method, "item/fileChange/requestApproval")) {
-            sink.emit(.{ .kind = .approval_request, .id = getStr(params, "itemId"), .title = method, .text = getStr(params, "command") });
+            sink.emit(.{ .kind = .approval_request, .id = getItemId(params), .title = method, .text = getStr(params, "command") });
         } else if (std.mem.eql(u8, method, "thread/tokenUsage/updated")) {
             if (tracker.sample(params)) |ev| sink.emit(ev);
         } else if (std.mem.eql(u8, method, "turn/completed")) {
@@ -641,6 +681,13 @@ fn getStr(m: ?std.json.ObjectMap, k: []const u8) []const u8 {
     const map = m orelse return "";
     const v = map.get(k) orelse return "";
     return if (v == .string) v.string else "";
+}
+fn getItemId(m: ?std.json.ObjectMap) []const u8 {
+    const camel = getStr(m, "itemId");
+    if (camel.len > 0) return camel;
+    const snake = getStr(m, "item_id");
+    if (snake.len > 0) return snake;
+    return getStr(getObj(m, "item"), "id");
 }
 fn getInt(m: ?std.json.ObjectMap, k: []const u8) i64 {
     const map = m orelse return 0;
@@ -973,4 +1020,49 @@ test "Codex agentMessage with async delivery and questions emits async_user_inpu
     try std.testing.expectEqual(@as(usize, 1), rec.text_ends);
     try std.testing.expectEqual(@as(usize, 3), rec.event_count);
     try std.testing.expectEqualStrings("async-ask-m2", rec.last_id);
+}
+
+test "Codex inherits active agentMessage itemId on deltas and marks subAgentActivity background" {
+    const a = std.testing.allocator;
+    var adapter = try CodexAdapter.init(a, "codex");
+    defer adapter.deinit();
+    var tracker: TurnUsage = .{ .thread_id = "parent" };
+
+    const Rec = struct {
+        delta_ids_ok: bool = true,
+        subagent_bg: bool = false,
+        fn onEv(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind == .text_delta) {
+                if (!std.mem.eql(u8, ev.id, "msg-42")) self.delta_ids_ok = false;
+            }
+            if (ev.kind == .tool_end and std.mem.eql(u8, ev.id, "sub-1")) {
+                self.subagent_bg = ev.background;
+            }
+        }
+    };
+    var rec: Rec = .{};
+    const sink: core.TurnSink = .{ .ctx = &rec, .emit_fn = Rec.onEv };
+
+    try adapter.handleNotificationLine(
+        \\{"method":"turn/started","params":{"threadId":"parent","turn":{"id":"t1"}}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/started","params":{"threadId":"parent","turnId":"t1","item":{"id":"msg-42","type":"agentMessage"}}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/agentMessage/delta","params":{"threadId":"parent","turnId":"t1","delta":"吞吐约为 2.4"}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"threadId":"parent","turnId":"t1","item":{"id":"sub-1","type":"subAgentActivity","kind":"completed","agentThreadId":"child"}}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/agentMessage/delta","params":{"threadId":"parent","turnId":"t1","item_id":"msg-42","delta":" 到 2.7 倍。"}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"threadId":"parent","turnId":"t1","item":{"id":"msg-42","type":"agentMessage","text":"吞吐约为 2.4 到 2.7 倍。"}}}
+    , sink, &tracker);
+
+    try std.testing.expect(rec.delta_ids_ok);
+    try std.testing.expect(rec.subagent_bg);
 }

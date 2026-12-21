@@ -5,10 +5,7 @@ const shared = @import("shared");
 const workspace = @import("../workspace/workspace.zig");
 const Allocator = std.mem.Allocator;
 
-fn strField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const v = obj.get(key) orelse return "";
-    return if (v == .string) v.string else "";
-}
+const strField = @import("shared").fields.string;
 
 fn intField(obj: std.json.ObjectMap, key: []const u8) i64 {
     const v = obj.get(key) orelse return 0;

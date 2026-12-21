@@ -10,7 +10,9 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 
-pub const Wire = enum { responses, completions, anthropic, google };
+const endpoint = @import("endpoint.zig");
+pub const Wire = endpoint.Wire;
+pub const Endpoint = endpoint.Endpoint;
 
 pub const Route = struct {
     /// JSON payload passed via `OPENCODE_CONFIG_CONTENT` to `opencode serve`.
@@ -36,10 +38,7 @@ fn trim(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 
-fn getStr(o: ObjectMap, k: []const u8) []const u8 {
-    const v = o.get(k) orelse return "";
-    return if (v == .string) trim(v.string) else "";
-}
+const getStr = @import("shared").fields.trimmedString;
 
 fn getInt(o: ObjectMap, k: []const u8) i64 {
     const v = o.get(k) orelse return 0;
@@ -74,6 +73,7 @@ fn agentsAllowOpenCode(v: ?Value) bool {
 }
 
 fn providerServesOpenCode(p: ObjectMap) bool {
+    if (catalog.normalizeApi(getStr(p, "api")) == .jev) return false;
     return jsonEnabled(p) and agentsAllowOpenCode(p.get("agents"));
 }
 
@@ -105,181 +105,8 @@ pub fn sanitizeSlugAlloc(ar: Allocator, raw: []const u8) ![]u8 {
     return ar.dupe(u8, trimmed);
 }
 
-fn wireFor(api: catalog.Api) ?Wire {
-    return switch (api) {
-        .openai_responses => .responses,
-        .openai_completions => .completions,
-        .anthropic => .anthropic,
-        .google => .google,
-        else => null,
-    };
-}
-
-fn preferredNative(m: ObjectMap) ?Wire {
-    const eps = m.get("native_endpoints") orelse return null;
-    if (eps != .array) return null;
-    for (eps.array.items) |e| if (e == .string) {
-        var buf: [64]u8 = undefined;
-        const t = trim(e.string);
-        if (t.len > buf.len) continue;
-        const low = std.ascii.lowerString(&buf, t);
-        const table = [_]struct { w: Wire, names: []const []const u8 }{
-            .{ .w = .anthropic, .names = &.{ "/v1/messages", "messages", "anthropic-messages", "anthropic_messages" } },
-            .{ .w = .responses, .names = &.{ "/v1/responses", "responses", "openai-responses" } },
-            .{ .w = .completions, .names = &.{ "/v1/chat/completions", "chat-completions", "openai-completions" } },
-            .{ .w = .google, .names = &.{ "/v1beta/generatecontent", "generate-content", "interactions", "google-generative-ai" } },
-        };
-        for (table) |row| for (row.names) |n| if (std.mem.eql(u8, low, n)) return row.w;
-    };
-    return null;
-}
-
-fn prefersAnthropic(m: ObjectMap) bool {
-    const eps = m.get("native_endpoints") orelse return false;
-    if (eps != .array) return false;
-    var messages = false;
-    var responses = false;
-    for (eps.array.items) |e| if (e == .string) {
-        const t = trim(e.string);
-        for ([_][]const u8{ "/v1/messages", "anthropic-messages", "anthropic_messages" }) |n| {
-            if (std.ascii.eqlIgnoreCase(t, n)) messages = true;
-        }
-        for ([_][]const u8{ "/v1/responses", "responses", "openai-responses" }) |n| {
-            if (std.ascii.eqlIgnoreCase(t, n)) responses = true;
-        }
-    };
-    return messages and !responses;
-}
-
-fn hostIs(host: []const u8, name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(host, name);
-}
-
-fn hostUnder(host: []const u8, domain: []const u8) bool {
-    if (hostIs(host, domain)) return true;
-    return host.len > domain.len + 1 and host[host.len - domain.len - 1] == '.' and std.ascii.endsWithIgnoreCase(host, domain);
-}
-
-fn deriveMultiUrls(ar: Allocator, base_url: []const u8) ![4][]const u8 {
-    var urls: [4][]const u8 = .{ "", "", "", "" };
-    const u = catalog.Url.parse(base_url) orelse return urls;
-    const h = u.host;
-    const o = u.origin;
-
-    if ((catalog.isOpenCodeHost(h) and catalog.isOpenCodeGoPath(u.path)) or catalog.isOpenCodeGoPath(u.path)) {
-        const root = try catalog.openCodeGoRootAlloc(ar, base_url);
-        urls[@backingInt(Wire.responses)] = try std.fmt.allocPrint(ar, "{s}/openai/v1", .{root});
-        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/openai/v1", .{root});
-        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{root});
-        urls[@backingInt(Wire.google)] = try std.fmt.allocPrint(ar, "{s}/google/v1beta", .{root});
-        return urls;
-    }
-    if (hostIs(h, "api.deepseek.com")) {
-        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
-        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{o});
-        return urls;
-    }
-    if (hostIs(h, "openrouter.ai") or hostIs(h, "www.openrouter.ai")) {
-        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/api/v1", .{o});
-        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/api", .{o});
-        return urls;
-    }
-    if (hostIs(h, "open.bigmodel.cn") or hostIs(h, "api.z.ai")) {
-        const coding = std.ascii.findIgnoreCase(u.path, "/coding") != null;
-        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}{s}", .{ o, if (coding) "/api/coding/paas/v4" else "/api/paas/v4" });
-        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/api/anthropic", .{o});
-        return urls;
-    }
-    if (hostIs(h, "api.minimaxi.com") or hostIs(h, "api.minimax.io")) {
-        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
-        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/anthropic", .{o});
-        return urls;
-    }
-    if ((hostIs(h, "api.kimi.com") or hostIs(h, "api.kimi.ai")) and std.ascii.findIgnoreCase(u.path, "/coding") != null) {
-        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/coding/v1", .{o});
-        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/coding", .{o});
-        return urls;
-    }
-    if (hostIs(h, "api.siliconflow.cn") or hostIs(h, "api.siliconflow.com")) {
-        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/v1", .{o});
-        urls[@backingInt(Wire.anthropic)] = o;
-        return urls;
-    }
-    if (hostUnder(h, "dashscope.aliyuncs.com") or hostUnder(h, "maas.aliyuncs.com")) {
-        urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}/compatible-mode/v1", .{o});
-        urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}/apps/anthropic", .{o});
-        return urls;
-    }
-
-    // Generic New API / One API relay: OpenAI at <root>/v1, Anthropic at <root>.
-    var root = catalog.magpieRoot(u.path);
-    if (std.ascii.endsWithIgnoreCase(root, "/anthropic")) {
-        root = std.mem.trimEnd(u8, root[0 .. root.len - "/anthropic".len], "/");
-    }
-    urls[@backingInt(Wire.completions)] = try std.fmt.allocPrint(ar, "{s}{s}/v1", .{ o, root });
-    urls[@backingInt(Wire.anthropic)] = try std.fmt.allocPrint(ar, "{s}{s}", .{ o, root });
-    return urls;
-}
-
-pub const Endpoint = struct { wire: Wire, url: []const u8 };
-
-/// Resolve the provider protocol and base URL without creating any CLI configuration.
 pub fn resolveEndpoint(ar: Allocator, p: ObjectMap, m: ObjectMap) !?Endpoint {
-    const api = if (catalog.isMagpieProvider(getStr(p, "id"), getStr(p, "api"))) catalog.Api.magpie else catalog.normalizeApi(getStr(p, "api"));
-    const base = std.mem.trimEnd(u8, getStr(p, "base_url"), "/");
-    switch (api) {
-        .magpie => {
-            const root = catalog.magpieRoot(base);
-            if (root.len == 0) return null;
-            if (preferredNative(m)) |pref| {
-                return switch (pref) {
-                    .anthropic => .{ .wire = .anthropic, .url = root },
-                    .completions => .{ .wire = .completions, .url = try std.fmt.allocPrint(ar, "{s}/v1", .{root}) },
-                    .google => .{ .wire = .google, .url = try std.fmt.allocPrint(ar, "{s}/v1beta", .{root}) },
-                    .responses => .{ .wire = .responses, .url = try std.fmt.allocPrint(ar, "{s}/v1", .{root}) },
-                };
-            }
-            if (prefersAnthropic(m)) return .{ .wire = .anthropic, .url = root };
-            return .{ .wire = .responses, .url = try std.fmt.allocPrint(ar, "{s}/v1", .{root}) };
-        },
-        .multi => {
-            var urls = if (base.len > 0) try deriveMultiUrls(ar, base) else [4][]const u8{ "", "", "", "" };
-            if (p.get("protocol_urls")) |pu| if (pu == .object) {
-                var it = pu.object.iterator();
-                while (it.next()) |kv| if (kv.value_ptr.* == .string) {
-                    const val = std.mem.trimEnd(u8, trim(kv.value_ptr.string), "/");
-                    if (val.len == 0) continue;
-                    if (wireFor(catalog.normalizeApi(kv.key_ptr.*))) |w| urls[@backingInt(w)] = val;
-                };
-            };
-            if (preferredNative(m)) |w| if (urls[@backingInt(w)].len > 0) return .{ .wire = w, .url = urls[@backingInt(w)] };
-            const mid = getStr(m, "id");
-            if (std.ascii.findIgnoreCase(mid, "claude") != null and urls[@backingInt(Wire.anthropic)].len > 0) {
-                return .{ .wire = .anthropic, .url = urls[@backingInt(Wire.anthropic)] };
-            }
-            if (std.ascii.findIgnoreCase(mid, "gemini") != null and urls[@backingInt(Wire.google)].len > 0) {
-                return .{ .wire = .google, .url = urls[@backingInt(Wire.google)] };
-            }
-            for ([_]Wire{ .responses, .completions, .anthropic, .google }) |w| {
-                if (urls[@backingInt(w)].len > 0) return .{ .wire = w, .url = urls[@backingInt(w)] };
-            }
-            return null;
-        },
-        else => {
-            const w = wireFor(api) orelse return null;
-            if (base.len > 0) return .{ .wire = w, .url = base };
-            if (p.get("protocol_urls")) |pu| if (pu == .object) {
-                var it = pu.object.iterator();
-                while (it.next()) |kv| if (kv.value_ptr.* == .string) {
-                    if (wireFor(catalog.normalizeApi(kv.key_ptr.*)) == w) {
-                        const val = std.mem.trimEnd(u8, trim(kv.value_ptr.string), "/");
-                        if (val.len > 0) return .{ .wire = w, .url = val };
-                    }
-                };
-            };
-            return null;
-        },
-    }
+    return endpoint.resolve(ar, p, m, .opencode);
 }
 
 /// `@opencode/ai/providers/anthropic` appends `/messages` directly to `baseURL`
@@ -615,6 +442,7 @@ fn legacyFullAgents(api: catalog.Api) []const []const u8 {
         .google => &.{ "pi", "dim" },
         .multi, .magpie => &.{ "codex", "claude", "pi", "dim" },
         .openai_responses, .openai_completions => &.{ "codex", "pi", "dim" },
+        .jev => &.{},
     };
 }
 
@@ -664,6 +492,7 @@ pub fn migrateSettingsOpenCodeAgentsAlloc(a: Allocator, raw_settings_json: []con
 
         const api = catalog.normalizeApi(getStr(item.object, "api"));
         const legacy = legacyFullAgents(api);
+        if (legacy.len == 0) continue;
         var has_all_legacy = true;
         for (legacy) |req| {
             if (!arrayHasAgent(agents_ptr.array.items, req)) {

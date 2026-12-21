@@ -130,15 +130,6 @@ fn matchPrefix(line: []const u8, kind: PrefixKind) ?PrefixMatch {
     };
 }
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
 fn isLeadingReadBanner(line: []const u8) bool {
     const t = std.mem.trim(u8, line, " \t");
     if (t.len < 15) return false;
@@ -240,7 +231,7 @@ pub fn parseLines(a: A, raw_in: []const u8, default_start: usize, truncated_in: 
     var start_idx: usize = 0;
     var had_banner = false;
     if (raw_list.items.len >= 2 and isLeadingReadBanner(raw_list.items[0])) {
-        if (containsIgnoreCase(raw_list.items[0], "truncat")) truncated = true;
+        if (std.ascii.findIgnoreCase(raw_list.items[0], "truncat") != null) truncated = true;
         start_idx = 1;
         had_banner = true;
         if (start_idx + 1 < raw_list.items.len and raw_list.items[start_idx].len == 0 and
