@@ -89,10 +89,7 @@ pub const Plugin = struct {
     builtin: bool = false,
 };
 
-/// How the engine executes a node. The GUI writes kind and runner as free
-/// text; this is the one place that maps them (same rule as
-/// gui/src/views/studio/dag_canvas.zig fn kind).
-pub const Exec = enum { agent, shell, judge, human };
+pub const Exec = shared.protocol.DagExecution;
 
 pub const isJevRunner = shared.protocol.isJevRunner;
 
@@ -101,11 +98,7 @@ pub fn resolveRunner(n: Node, lead_agent: []const u8) []const u8 {
 }
 
 pub fn execOf(n: Node) Exec {
-    const eq = std.ascii.eqlIgnoreCase;
-    if (eq(n.kind, "human_gate") or eq(n.kind, "gate") or eq(n.kind, "human") or eq(n.runner, "human")) return .human;
-    if (eq(n.kind, "shell") or eq(n.kind, "exec") or eq(n.runner, "shell") or eq(n.runner, "exec")) return .shell;
-    if (eq(n.kind, "judge") or eq(n.kind, "evaluator") or eq(n.kind, "jev") or isJevRunner(n.runner)) return .judge;
-    return .agent;
+    return shared.protocol.dagExecution(n.kind, n.runner);
 }
 
 pub fn outputsOf(n: Node) []const []const u8 {
