@@ -3397,10 +3397,16 @@ fn consume(d: *D, node: *const Item) !void {
             return refreshCli(d);
         }
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
-        if (same(method, "browser.status") or same(method, "browser.ensure")) {
+        if (same(method, "browser.status") or same(method, "browser.ensure") or same(method, "browser.open")) {
             const v = try parse(shm.BrowserState, a, bytes);
             d.pane.browser.engine = v.engine;
             d.pane.browser.tabs = v.tabs orelse &.{};
+            // browser.open returns the state with the newly opened tab appended.
+            // A later status poll must never take focus away from a selected tab.
+            if (same(method, "browser.open") and d.pane.browser.tabs.len != 0) {
+                const opened = d.pane.browser.tabs[d.pane.browser.tabs.len - 1];
+                d.pane.browser.select(d.c, opened.snapshot.tab_id, .{});
+            }
             const engine_ready = same(v.engine.status, "ready") and v.engine.socket_path.len != 0;
             const forced_ensure = same(method, "browser.ensure") and std.mem.indexOf(u8, node.params_json, "\"force\":true") != null;
             if (!engine_ready or forced_ensure) {

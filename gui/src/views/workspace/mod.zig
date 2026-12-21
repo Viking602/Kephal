@@ -445,7 +445,15 @@ fn ensurePanel(s: *WorkspaceState, key: DockKey) !void {
 fn selectPanel(c: *w.UiContext, s: *WorkspaceState, key: DockKey) void {
     s.tab = key.tab;
     s.launcher_open = false;
-    if (key.tab == .browser and key.browser_id != 0) s.browser.select(c, key.browser_id, s.sink);
+    if (key.tab == .browser) {
+        if (key.browser_id != 0) {
+            s.browser.select(c, key.browser_id, s.sink);
+        } else if (s.browser.tabs.len != 0) {
+            // The first empty panel already acts as a new tab. Create its
+            // engine tab on navigation so a fast shortcut cannot open two.
+            s.sink.emit(.browser_new_tab);
+        }
+    }
     if (key.tab == .github) {
         const target: git_github.HubTab = if (key.issues) .issues else .pull_requests;
         if (target != s.git.hub_tab) {
@@ -547,7 +555,6 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
             else => continue,
         };
         selectPanel(c, s, entries[index].key);
-        if (entries[index].key.tab == .browser) s.sink.emit(.browser_new_tab);
         return;
     };
     var hover_rect: ?w.Rect = null;
@@ -593,10 +600,7 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
             if (after + badge.width <= text_w) try badge.paint(c, x + 47 + after, row.y + 18.5, true);
         }
         try c.labelStyled(w.rect(x + 47, row.y + 29, text_w, 16), tr(s.language, entry.desc, entry.zh_desc), .{ .px = 11.5, .color = c.palette.text_subtle, .ellipsis = true });
-        if (hit.clicked) {
-            selectPanel(c, s, entry.key);
-            if (entry.key.tab == .browser) s.sink.emit(.browser_new_tab);
-        }
+        if (hit.clicked) selectPanel(c, s, entry.key);
     }
 }
 
@@ -648,7 +652,10 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
             if (entry.key.tab == key.tab and entry.key.issues == key.issues) break entry;
         } else unreachable;
         const browser = if (key.tab == .browser) s.browser.record(key.browser_id) else null;
-        const label = if (browser) |tab| (if (tab.snapshot.title.len != 0) tab.snapshot.title else tr(s.language, "New tab", "新标签页")) else tr(s.language, entry.short, entry.zh_short);
+        const label = if (key.tab == .browser) blk: {
+            if (browser) |tab| if (!browser_view.isNewTabUrl(tab.snapshot.url) and tab.snapshot.title.len != 0) break :blk tab.snapshot.title;
+            break :blk tr(s.language, "New tab", "新标签页");
+        } else tr(s.language, entry.short, entry.zh_short);
         const measured = (try c.text.measure(label, .{ .px = 12 * c.scale, .weight = w.numericWeight(580) }, 0)).width / c.scale;
         const pin_w: f32 = if (browser != null and browser.?.pinned) 16 else 0;
         const label_w = if (browser != null) @min(128, measured) else measured;
@@ -889,6 +896,49 @@ test "run clocks normalize offsets across midnight before applying the local tim
     var a: [5]u8 = undefined;
     var b: [5]u8 = undefined;
     try std.testing.expectEqualStrings(runClock("2026-12-09T23:45:35Z", &a), runClock("2026-12-10T05:15:35.501+05:30", &b));
+}
+
+test "browser shortcut opens one tab from the launcher and reuses an existing blank tab" {
+    const t = std.testing;
+    const Actions = struct {
+        opens: usize = 0,
+        navigated: u64 = 0,
+        fn dispatch(ctx: ?*anyopaque, action: WorkspaceAction) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (action) {
+                .browser_new_tab => self.opens += 1,
+                .browser_command => |cmd| if (cmd.command == .open_link_new_tab) {
+                    self.opens += 1;
+                },
+                .browser_navigate => |nav| if (std.mem.eql(u8, nav.url, "https://www.google.com")) {
+                    self.navigated = nav.tab_id;
+                },
+                else => {},
+            }
+        }
+        fn draw(c: *w.UiContext, area: w.Rect) !void {
+            try paint(c, area, @ptrCast(@alignCast(c.user_data.?)));
+        }
+    };
+    var state = try WorkspaceState.init(t.allocator);
+    defer state.deinit();
+    var actions: Actions = .{};
+    state.sink = .{ .context = &actions, .dispatch = Actions.dispatch };
+    const tester = try ui.tester.Tester.init(t.allocator, 520, 700, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    tester.setView(Actions.draw, &state);
+    selectPanel(tester.ctx, &state, .{ .tab = .browser });
+    try t.expectEqual(0, actions.opens);
+    for (0..2) |i| {
+        if (i == 1) state.browser.tabs = &.{.{ .snapshot = .{ .tab_id = 7, .url = "about:blank" } }};
+        try tester.frame();
+        const page = state.browser.viewport;
+        try tester.click(page.x + page.w / 2 + 72, page.y + page.h / 2 + 55);
+        try tester.frame();
+        try t.expectEqual(1, actions.opens);
+    }
+    try t.expectEqual(7, actions.navigated);
 }
 
 test "subagents panel tab has unique dock ID, appears in Add Panel launcher, and invokes host renderer" {

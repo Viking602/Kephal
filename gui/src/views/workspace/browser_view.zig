@@ -85,6 +85,53 @@ fn displayUrl(url: []const u8) []const u8 {
     return if (isNewTabUrl(url)) "" else url;
 }
 
+// Only interpret text typed into the two address fields. Links and RPCs keep
+// their original scheme and still pass through the browser's navigation policy.
+fn addressTarget(a: A, input: []const u8) ![]const u8 {
+    const raw = std.mem.trim(u8, input, " \t\r\n");
+    if (raw.len == 0) return "";
+    if (isNewTabUrl(raw)) return "about:blank";
+    for ([_][]const u8{ "https://", "http://", "kephal-preview://" }) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(raw, prefix))
+            return std.fmt.allocPrint(a, "{s}{s}", .{ prefix, raw[prefix.len..] });
+    }
+    const host_port = raw[0 .. std.mem.indexOfAny(u8, raw, "/?#") orelse raw.len];
+    if (host_port.len == 0 or std.mem.indexOfAny(u8, host_port, "@\\") != null) return raw;
+    const host = host_port[0 .. std.mem.indexOfScalar(u8, host_port, ':') orelse host_port.len];
+    const local = std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.startsWith(u8, host, "127.") or
+        std.mem.startsWith(u8, host_port, "[::1]");
+    const ipv6 = host_port[0] == '[' and std.mem.indexOfScalar(u8, host_port, ']') != null;
+    const domain = std.mem.indexOfScalar(u8, host, '.') != null;
+    if (!ipv6 and host.len < host_port.len) {
+        // Leave explicit schemes (including file:, data: and javascript:) alone.
+        if (!local and !domain) return raw;
+        _ = std.fmt.parseInt(u16, host_port[host.len + 1 ..], 10) catch return raw;
+    }
+    if ((local or domain or ipv6) and std.mem.indexOfAny(u8, host_port, " \t\r\n") == null)
+        return std.fmt.allocPrint(a, "{s}://{s}", .{ if (local) "http" else "https", raw });
+    const query = std.Uri.Component{ .raw = raw };
+    return std.fmt.allocPrint(a, "https://www.google.com/search?q={f}", .{std.fmt.alt(query, .formatEscaped)});
+}
+
+test "browser address bar and new tab resolve hostnames, local servers and queries without rewriting blocked schemes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ " www.google.com ", "https://www.google.com" },
+        .{ "example.com:8443/path?q=1", "https://example.com:8443/path?q=1" },
+        .{ "HTTP://Example.com/A", "http://Example.com/A" },
+        .{ "localhost:5173/a", "http://localhost:5173/a" },
+        .{ "127.0.0.1:8080", "http://127.0.0.1:8080" },
+        .{ "[::1]:3000", "http://[::1]:3000" },
+        .{ "a & b", "https://www.google.com/search?q=a%20%26%20b" },
+        .{ "about:blank", "about:blank" },
+        .{ "javascript:alert(1)", "javascript:alert(1)" },
+        .{ "file:///tmp/test", "file:///tmp/test" },
+        .{ "data:text/html,abc", "data:text/html,abc" },
+    }) |pair| try std.testing.expectEqualStrings(pair[1], try addressTarget(a, pair[0]));
+}
+
 const PromptGuard = struct {
     key: ?struct { tab: u64, document: u64, request: u64 } = null,
     deadline: f64 = 0,
@@ -768,11 +815,12 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     }
     const address = try w.textInput(c, address_id, addr, &s.address, .{ .placeholder = tr(s.language, "Search or enter web address", "搜索或输入网址"), .font = .{ .px = 12.5 } });
     if (address.submitted) {
-        const url = std.mem.trim(u8, s.address.text(), " \t\r\n");
+        const url = try addressTarget(c.temp(), s.address.text());
         if (url.len > 0) {
             s.drawer = null;
             s.zoom_open = false;
             navigate(sink, t.tab_id, url);
+            _ = c.layout.setFocus(page_id);
             c.requestFrame();
         }
     }
@@ -1173,9 +1221,9 @@ fn paintNewTabPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     });
     const clicked = has_query and try iconButton(c, id("newtab.submit"), go, .arrow_right, tr(lang, "Go", "前往"), true, false);
     if (search_res.submitted or clicked) {
-        const raw = std.mem.trim(u8, s.newtab_search.text(), " \t\r\n");
-        if (raw.len > 0) {
-            navigate(sink, tab.snapshot.tab_id, raw);
+        const url = try addressTarget(c.temp(), s.newtab_search.text());
+        if (url.len > 0) {
+            navigate(sink, tab.snapshot.tab_id, url);
             try s.newtab_search.setText("");
             c.requestFrame();
         }
