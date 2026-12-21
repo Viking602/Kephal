@@ -78,6 +78,7 @@ pub const Desktop = struct {
     work: wb.WorkbenchState,
     modal: settings.SettingsState,
     pane: workspace.WorkspaceState,
+    project_drafts: project_workspace.Drafts = .{},
     studio: studio.StudioState,
     bots: bots.Controller,
     c: *w.UiContext,
@@ -406,6 +407,7 @@ pub const Desktop = struct {
         data.stopTerminal(d);
         d.studio.deinit();
         d.bots.deinit();
+        d.project_drafts.deinit(d.a);
         d.pane.deinit();
         if (d.c.renderer) |renderer| d.work.deinitImages(renderer);
         d.work.deinit();
@@ -1085,9 +1087,12 @@ pub const Desktop = struct {
         const project_changed = !wb.same(d.store.active_project, project);
         if (project_changed and !adopt_legacy) try project_workspace.save(d);
         const prefs = &d.prefs.value;
-        prefs.Project = try d.own(project);
-        prefs.Thread = try d.own(thread);
-        try d.store.select(project, thread);
+        const next_project = try d.own(project);
+        const next_thread = try d.own(thread);
+        if (project_changed) try d.project_drafts.change(d, next_project);
+        try d.store.select(next_project, next_thread);
+        prefs.Project = next_project;
+        prefs.Thread = next_thread;
         d.history_at_top = false;
         d.pending_history_target_seq = 0;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;

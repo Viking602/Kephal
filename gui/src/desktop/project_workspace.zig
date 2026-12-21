@@ -87,3 +87,59 @@ pub fn restore(d: *D) !void {
     }
     mirror(p, layout);
 }
+
+// PR and issue numbers are only unique within a repository. Keep editors and
+// their undo stacks in memory per project, never in layout.json. Only owned
+// input state moves here, never a borrowed response, texture or pending action.
+pub const Drafts = struct {
+    const Git = root.workspace.git_github.State;
+    const Editor = @FieldType(root.workspace.WorkspaceState, "check_input");
+    const Inputs = struct {
+        git: Git,
+        filter: Editor,
+        check: Editor,
+
+        fn init(a: std.mem.Allocator) !Inputs {
+            var filter = try Editor.init(a, .{ .multiline = false });
+            errdefer filter.deinit();
+            var check = try Editor.init(a, .{ .multiline = false });
+            errdefer check.deinit();
+            return .{ .git = try Git.init(a), .filter = filter, .check = check };
+        }
+
+        fn exchange(inputs: *Inputs, pane: *root.workspace.WorkspaceState) void {
+            inline for (.{ "drafts", "thread_replies", "watched_prs", "hub_search", "log_search", "hub_state", "pr_title", "pr_body", "pr_draft", "pr_base", "pr_head" }) |field| {
+                std.mem.swap(@FieldType(Git, field), &@field(inputs.git, field), &@field(pane.git, field));
+            }
+            std.mem.swap(Editor, &inputs.filter, &pane.files.filter);
+            std.mem.swap(Editor, &inputs.check, &pane.check_input);
+        }
+    };
+    entries: std.StringHashMapUnmanaged(*Inputs) = .empty,
+
+    pub fn deinit(self: *Drafts, a: std.mem.Allocator) void {
+        var entries = self.entries.valueIterator();
+        while (entries.next()) |slot| {
+            const inputs = slot.*;
+            inputs.git.deinit();
+            inputs.check.deinit();
+            inputs.filter.deinit();
+            a.destroy(inputs);
+        }
+        self.entries.deinit(a);
+    }
+
+    pub fn change(self: *Drafts, d: *D, next: []const u8) !void {
+        const previous = d.prefs.value.Project; // Owned by the preferences arena.
+        const slot = try self.entries.getOrPut(d.a, previous);
+        if (!slot.found_existing) {
+            errdefer _ = self.entries.remove(previous);
+            const inputs = try d.a.create(Inputs);
+            errdefer d.a.destroy(inputs);
+            inputs.* = try Inputs.init(d.a);
+            slot.value_ptr.* = inputs;
+        }
+        slot.value_ptr.*.exchange(&d.pane);
+        if (self.entries.get(next)) |incoming| incoming.exchange(&d.pane);
+    }
+};

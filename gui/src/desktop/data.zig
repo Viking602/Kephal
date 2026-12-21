@@ -862,11 +862,11 @@ pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
         d.pane.git.ctx_commit_open = false;
         d.pane.git.git_ops_open = false;
         d.pane.git.create_pr_open = false;
-        d.pane.git.hub_state = .open;
-        try d.pane.git.hub_search.setText("");
-        try d.pane.git.log_search.setText("");
-        try d.pane.files.filter.setText("");
-        try d.pane.check_input.setText("");
+        d.pane.git.hub_list.scrollTo(0);
+        d.pane.git.commit_list.scrollTo(0);
+        d.pane.git.check_logs = &.{};
+        d.pane.git.expanded_check = null;
+        d.pane.git.issue_more = false;
     }
     d.pane.closeExternalPreview();
     // HEAD and pending Git operations belong to the worktree, not to the chat.
@@ -4256,4 +4256,29 @@ test "browser replies project only sibling tabs and never focus another project'
     try t.expect(d.work.workspace_open and d.pane.tab == .browser);
     try t.expectEqual(12, b.active().snapshot.tab_id);
     try t.expect(b.record(21) == null);
+}
+
+test "equal PR numbers in two projects keep separate draft editors and check commands" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("alpha", "first");
+    const key = hub.ItemKey{ .kind = .pull_requests, .number = 70 };
+    const Editor = @TypeOf(d.pane.check_input);
+    try d.pane.git.drafts.put(d.a, key, try Editor.init(d.a, .{}));
+    try d.pane.git.drafts.getPtr(key).?.setText("alpha review");
+    try d.pane.check_input.setText("make alpha");
+    try d.pane.git.pr_title.setText("alpha draft");
+    try d.select("beta", "second");
+    try t.expect(!d.pane.git.drafts.contains(key));
+    try t.expectEqualStrings("", d.pane.check_input.text());
+    try t.expectEqualStrings("", d.pane.git.pr_title.text());
+    try d.pane.git.drafts.put(d.a, key, try Editor.init(d.a, .{}));
+    try d.pane.git.drafts.getPtr(key).?.setText("beta review");
+    try d.select("alpha", "third");
+    try t.expectEqualStrings("alpha review", d.pane.git.drafts.getPtr(key).?.text());
+    try t.expectEqualStrings("make alpha", d.pane.check_input.text());
+    try t.expectEqualStrings("alpha draft", d.pane.git.pr_title.text());
+    try d.select("beta", "fourth");
+    try t.expectEqualStrings("beta review", d.pane.git.drafts.getPtr(key).?.text());
 }
