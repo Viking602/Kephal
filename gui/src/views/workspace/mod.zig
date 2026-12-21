@@ -251,6 +251,7 @@ pub const WorkspaceAction = union(enum) {
     browser_back: u64,
     browser_forward: u64,
     browser_reload: u64,
+    browser_reload_ignore_cache: u64,
     browser_stop: u64,
     browser_bookmark: u64,
     browser_new_tab,
@@ -448,10 +449,10 @@ fn selectPanel(c: *w.UiContext, s: *WorkspaceState, key: DockKey) void {
     if (key.tab == .browser) {
         if (key.browser_id != 0) {
             s.browser.select(c, key.browser_id, s.sink);
-        } else if (s.browser.tabs.len != 0) {
-            // The first empty panel already acts as a new tab. Create its
-            // engine tab on navigation so a fast shortcut cannot open two.
-            s.sink.emit(.browser_new_tab);
+        } else {
+            s.browser.focus_address = true;
+            // An empty panel acts as the first new tab until navigation.
+            if (s.browser.tabs.len != 0) s.sink.emit(.browser_new_tab);
         }
     }
     if (key.tab == .github) {

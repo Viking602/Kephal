@@ -1956,6 +1956,11 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             d.c.requestFrame();
         },
         .browser_navigate => |v| try d.rpc("browser.navigate", v),
+        .browser_reload_ignore_cache => |tab_id| {
+            if (d.catalog.surface) |surface| {
+                try surface.send(.{ .type = "reload", .tab_id = tab_id, .ignore_cache = true });
+            } else try d.rpc("browser.action", .{ .tab_id = tab_id, .action = "reload" });
+        },
         .browser_new_tab => try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = "about:blank", .focused = true }),
         .browser_close_tab => |id| try d.rpc("browser.close", .{ .tab_id = id }),
         .browser_select_tab, .browser_back, .browser_forward, .browser_stop, .browser_reload => |id| try d.rpc("browser.action", .{ .tab_id = id, .action = switch (a) {

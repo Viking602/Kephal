@@ -1513,6 +1513,11 @@ pub const Desktop = struct {
         d.c.requestFrame();
         return true;
     }
+    pub fn browserOwnsKeyboard(d: *Desktop) bool {
+        return !d.overlay() and !d.work.bot_active and d.work.workspace_open and !d.work.workspace_rect.isEmpty() and
+            d.pane.tab == .browser and !d.pane.launcher_open and d.pane.browser.ownsKeyboard(d.c);
+    }
+
     pub fn event(d: *Desktop, ev: ui.platform.Event) !void {
         const c = d.c;
         switch (ev) {

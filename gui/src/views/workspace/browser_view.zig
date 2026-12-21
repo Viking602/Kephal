@@ -247,6 +247,7 @@ pub const State = struct {
     presented_tab: u64 = 0,
     last_size: ?Resize = null,
     focus_find: bool = false,
+    focus_address: bool = false,
     pointer_inside: bool = false,
     captured_buttons: u8 = 0,
     composing: bool = false,
@@ -403,6 +404,17 @@ pub const State = struct {
 
     pub fn select(self: *State, c: *C, tab_id: u64, sink: Sink) void {
         if (self.active_tab == tab_id) return;
+        // Keep keyboard navigation inside the browser after changing tabs.
+        // A late open response must not take focus back from the composer.
+        if (self.ownsKeyboard(c)) {
+            if (self.record(tab_id)) |next| {
+                if (isNewTabUrl(next.snapshot.url)) {
+                    self.focus_address = true;
+                } else if (c.layout.focused != page_id) {
+                    _ = c.layout.setFocus(tabId(tab_id)) or c.layout.setFocus(page_id);
+                }
+            }
+        }
         self.active_tab = tab_id;
         self.drawer = null;
         self.zoom_open = false;
@@ -417,10 +429,41 @@ pub const State = struct {
         sink.emit(.{ .browser_select_tab = tab_id });
     }
 
+    fn shortcutTarget(self: *const State, target: ?u64) bool {
+        const focus = target orelse return false;
+        return focus == page_id or focus == address_id or focus == find_id or focus == newtab_search_id or
+            focus == id("back") or focus == id("forward") or focus == id("refresh") or focus == find_button_id or
+            (self.active_tab != 0 and focus == tabId(self.active_tab));
+    }
+
+    pub fn ownsKeyboard(self: *const State, c: *const C) bool {
+        return c.layout.focus_trap == null and !self.composing and self.shortcutTarget(c.layout.focused);
+    }
+
     /// Offer native input before UiContext.platformEvent(), on the visible pane
     /// only. A true return means the event was consumed. The normal widget route
     /// continues to own focus, chrome clicks, text, IME and ordinary page input.
     pub fn forwardNative(self: *State, c: *C, ev: ui.platform.Event, sink: Sink) bool {
+        if ((ev == .key_down or ev == .key_up) and self.ownsKeyboard(c)) {
+            const key = if (ev == .key_down) ev.key_down else ev.key_up;
+            const mods = w.Mods{ .ctrl = key.ctrl, .shift = key.shift, .alt = key.alt, .super = key.super };
+            if (key.ctrl and !key.super and !key.alt and key.code == 9) {
+                // Handle Ctrl+Tab before the widget system advances keyboard focus.
+                if (ev == .key_down and self.tabs.len > 1) {
+                    for (self.tabs, 0..) |record_, i| {
+                        if (record_.snapshot.tab_id != self.active_tab) continue;
+                        const n = self.tabs.len;
+                        const next = if (key.shift) (i + n - 1) % n else (i + 1) % n;
+                        self.select(c, self.tabs[next].snapshot.tab_id, sink);
+                        break;
+                    }
+                }
+                return true;
+            }
+            // Queue a single widget key event. Chromium must not also see the
+            // raw key pair, especially on reload, new tab and close tab.
+            if (isShortcut(key.code, mods)) return ev == .key_up or key.repeated;
+        }
         if (self.presented_tab == 0 or self.active_tab != self.presented_tab) return false;
         const tab = self.presented_tab;
         // CEF may open the menu on right-down. Finish the already captured
@@ -434,7 +477,7 @@ pub const State = struct {
             .key_down, .key_up => |key| {
                 c.shift_down = key.shift;
                 c.mods = .{ .ctrl = key.ctrl, .shift = key.shift, .alt = key.alt, .super = key.super };
-                if (c.layout.focused != page_id or self.composing or isShortcut(key.code, key.primary())) return false;
+                if (c.layout.focused != page_id or self.composing) return false;
                 sink.emit(.{ .browser_key = .{ .tab_id = tab, .kind = if (ev == .key_down) .down else .up, .code = key.code, .mods = c.mods, .scan = key.scan, .extended = key.extended, .repeated = key.repeated } });
             },
             .pointer_down, .pointer_up => |p| {
@@ -468,9 +511,13 @@ pub const State = struct {
     }
 };
 
-fn isShortcut(code: u32, ctrl: bool) bool {
-    return ctrl and switch (code) {
-        'F', 'L', 'T', 'W', '0', 187, 189, 107, 109 => true,
+fn isShortcut(code: u32, mods: w.Mods) bool {
+    if (mods.alt) return !mods.primary() and !mods.shift and (code == 37 or code == 39);
+    if (code == 116) return true; // F5, Ctrl+F5 and Shift+F5
+    if (!mods.primary()) return false;
+    return switch (code) {
+        'R', 'T', 187, 189, 107, 109 => true,
+        'F', 'L', 'W', 'P', '0', 0xdb, 0xdd => !mods.shift,
         else => false,
     };
 }
@@ -494,9 +541,18 @@ fn setFind(c: *C, s: *State, open: bool, sink: Sink) !void {
 
 fn shortcut(c: *C, s: *State, tab: Record, key: w.Key, mods: w.Mods, sink: Sink) !bool {
     const code: u32 = @backingInt(key);
-    if (!isShortcut(code, mods.primary())) return false;
+    if (!isShortcut(code, mods)) return false;
     const tab_id = tab.snapshot.tab_id;
     switch (code) {
+        'R', 116 => if (tab_id != 0) {
+            if (mods.shift or (code == 116 and mods.ctrl))
+                sink.emit(.{ .browser_reload_ignore_cache = tab_id })
+            else
+                sink.emit(.{ .browser_reload = tab_id });
+        },
+        37, 0xdb => if (tab.snapshot.can_go_back) sink.emit(.{ .browser_back = tab_id }),
+        39, 0xdd => if (tab.snapshot.can_go_forward) sink.emit(.{ .browser_forward = tab_id }),
+        'P' => if (tab_id != 0 and s.engine.cef) sink.emit(.{ .browser_command = .{ .tab_id = tab_id, .command = .print } }),
         'F' => try setFind(c, s, true, sink),
         'L' => {
             _ = c.layout.setFocus(address_id);
@@ -519,12 +575,14 @@ fn shortcut(c: *C, s: *State, tab: Record, key: w.Key, mods: w.Mods, sink: Sink)
 }
 
 fn routeEvents(c: *C, s: *State, sink: Sink) !void {
-    const tab = s.record(s.presented_tab) orelse return;
+    const tab = s.record(s.presented_tab) orelse Record{};
     const tab_id = tab.snapshot.tab_id;
     for (c.events.items) |e| {
-        if (e.target == address_id or e.target == find_id or e.target == page_id) {
-            if (e.input == .key and try shortcut(c, s, tab, e.input.key.code, e.input.key.mods, sink)) continue;
+        if (e.input == .key and c.layout.focus_trap == null and !s.composing and s.shortcutTarget(e.target)) {
+            const target = s.record(s.active_tab) orelse Record{};
+            if (try shortcut(c, s, target, e.input.key.code, e.input.key.mods, sink)) continue;
         }
+        if (tab_id == 0) continue;
         if (s.pointer_inside and (e.input == .leave or (e.input == .move and e.target != page_id))) {
             s.pointer_inside = false;
             sink.emit(.{ .browser_pointer = .{ .tab_id = tab_id, .kind = .leave } });
@@ -844,6 +902,13 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
         s.synced_tab = t.tab_id;
     }
     const address = try w.textInput(c, address_id, addr, &s.address, .{ .placeholder = tr(s.language, "Search or enter web address", "搜索或输入网址"), .font = .{ .px = 12.5 } });
+    if (s.focus_address) {
+        s.focus_address = false;
+        if (c.layout.focus_trap == null and c.layout.setFocus(address_id)) {
+            s.address.selectAll();
+            c.requestFrame();
+        }
+    }
     if (address.submitted) {
         const url = try addressTarget(c.temp(), s.address.text());
         if (url.len > 0) {
@@ -1628,6 +1693,12 @@ const MenuTest = struct {
     down: usize = 0,
     up: usize = 0,
     replies: usize = 0,
+    hard_reloads: usize = 0,
+    reloads: usize = 0,
+    closes: usize = 0,
+    new_tabs: usize = 0,
+    raw_keys: usize = 0,
+    last_tab: u64 = 0,
     reply: ?ws.BrowserContextMenuReply = null,
 
     fn dispatch(ctx: ?*anyopaque, action: ws.WorkspaceAction) void {
@@ -1636,6 +1707,22 @@ const MenuTest = struct {
             .browser_pointer => |ev| if (ev.button == .right) {
                 self.down += @intFromBool(ev.kind == .down);
                 self.up += @intFromBool(ev.kind == .up);
+            },
+            .browser_reload_ignore_cache => |tab| {
+                self.hard_reloads += 1;
+                self.last_tab = tab;
+            },
+            .browser_reload => |tab| {
+                self.reloads += 1;
+                self.last_tab = tab;
+            },
+            .browser_close_tab => |tab| {
+                self.closes += 1;
+                self.last_tab = tab;
+            },
+            .browser_new_tab => self.new_tabs += 1,
+            .browser_key => |key| if (key.kind == .down or key.kind == .up) {
+                self.raw_keys += 1;
             },
             .browser_context_menu => |reply| {
                 self.reply = reply;
@@ -1729,4 +1816,107 @@ test "widget context clicks wait for CEF and dismiss once, including equal menu 
     try t.expectEqual(2, host.replies);
     try t.expectEqual(2, host.reply.?.tab_id);
     try t.expect(!state.ctx_menu_open);
+}
+
+fn testKey(code: u32, mods: w.Mods) ui.platform.Key {
+    return .{ .code = code, .scan = 0, .extended = false, .repeated = false, .ctrl = mods.ctrl, .alt = mods.alt, .super = mods.super, .shift = mods.shift };
+}
+
+test "browser focus routes reload and tab shortcuts once and leaves unrelated keys alone" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    state.tabs = &.{.{ .snapshot = .{ .tab_id = 7, .url = "https://example.org/" } }};
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    try tester.click(150, 168);
+    try tester.advance(16);
+    const c = tester.ctx;
+    try t.expectEqual(page_id, c.layout.focused.?);
+    const reload = testKey('R', .{ .ctrl = true });
+    try host.send(c, .{ .key_down = reload });
+    try host.send(c, .{ .key_up = reload });
+    try tester.advance(16);
+    try t.expectEqual(1, host.reloads);
+    try t.expectEqual(7, host.last_tab);
+    try t.expectEqual(0, host.raw_keys);
+    try host.send(c, .{ .key_down = testKey('R', .{ .ctrl = true, .shift = true }) });
+    try tester.advance(16);
+    try t.expectEqual(1, host.hard_reloads);
+    try host.send(c, .{ .key_down = testKey(116, .{}) });
+    try host.send(c, .{ .key_down = testKey('R', .{}) });
+    try host.send(c, .{ .key_up = testKey('R', .{}) });
+    try tester.advance(16);
+    try t.expectEqual(2, host.reloads);
+    try t.expectEqual(2, host.raw_keys);
+    try host.send(c, .{ .key_down = testKey('L', .{ .ctrl = true }) });
+    try tester.advance(16);
+    try t.expectEqual(address_id, c.layout.focused.?);
+    try t.expect(state.address.hasSelection());
+    const primary = w.Mods{ .ctrl = @import("builtin").os.tag != .macos, .super = @import("builtin").os.tag == .macos };
+    try host.send(c, .{ .key_down = testKey('R', primary) });
+    try host.send(c, .{ .key_down = testKey('F', primary) });
+    try tester.advance(16);
+    try t.expectEqual(3, host.reloads);
+    try t.expectEqual(find_id, c.layout.focused.?);
+    try host.send(c, .{ .key_down = reload });
+    try host.send(c, .{ .key_down = testKey('W', primary) });
+    try tester.advance(16);
+    try t.expectEqual(4, host.reloads);
+    try t.expectEqual(1, host.closes);
+    c.layout.focused = id("unrelated.input");
+    try host.send(c, .{ .key_down = reload });
+    try host.send(c, .{ .key_down = testKey('T', primary) });
+    try tester.advance(16);
+    try t.expectEqual(4, host.reloads);
+    try t.expectEqual(0, host.new_tabs);
+}
+
+test "the new-tab search box supports shortcuts before the engine creates a tab" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    const c = tester.ctx;
+    try t.expect(c.layout.setFocus(newtab_search_id));
+    try host.send(c, .{ .key_down = testKey('L', .{ .ctrl = true }) });
+    try tester.advance(16);
+    try t.expectEqual(address_id, c.layout.focused.?);
+    try host.send(c, .{ .key_down = testKey('T', .{ .ctrl = true }) });
+    try tester.advance(16);
+    try t.expectEqual(1, host.new_tabs);
+}
+
+test "browser switching and hard reload stay within the visible tab list" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    state.tabs = &.{
+        .{ .snapshot = .{ .tab_id = 7, .url = "https://a.example" } },
+        .{ .snapshot = .{ .tab_id = 13, .url = "https://b.example" } },
+    };
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    const c = tester.ctx;
+    try t.expect(c.layout.setFocus(page_id));
+    try host.send(c, .{ .key_down = testKey(9, .{ .ctrl = true }) });
+    try host.send(c, .{ .key_down = testKey(116, .{ .ctrl = true }) });
+    try tester.advance(16);
+    try t.expectEqual(13, state.active_tab);
+    try t.expectEqual(13, host.last_tab);
+    try t.expectEqual(1, host.hard_reloads);
+    try host.send(c, .{ .key_down = testKey(9, .{ .ctrl = true, .shift = true }) });
+    try tester.advance(16);
+    try t.expectEqual(7, state.active_tab);
+    try t.expectEqual(0, host.raw_keys);
 }
