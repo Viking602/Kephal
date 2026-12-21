@@ -1017,14 +1017,12 @@ pub fn contextPillWidth(f: *b.Frame, st: SessionTelemetry) !f32 {
     const c = f.c;
     const fx = &f.s.context_fx;
     fx.update(f, st);
-    const spec: b.ui.text.FontSpec = .{ .px = 11.5 * c.scale, .weight = b.weight(550), .mono = true, .tnum = true };
-    const m_target = try c.text.measure(try percent(c.temp(), st, false), spec, 120 * c.scale);
-    var text_w = @ceil(m_target.width / c.scale);
+    var text_w = try b.tnumWidth(c, try percent(c.temp(), st, false), 11.5, b.weight(550));
     // Hold the wider of {from, to} during rise/compaction bursts so rolling tabular digits never truncate or jitter siblings.
     if (fx.kind == .rising or fx.kind == .compacted) {
         const max_pct = @max(fx.anim_from_pct, fx.anim_to_pct);
-        const m_peak = try c.text.measure(try formatPctValue(c.temp(), max_pct, 1, st.context_legacy, false), spec, 120 * c.scale);
-        text_w = @max(text_w, @ceil(m_peak.width / c.scale));
+        const peak = try formatPctValue(c.temp(), max_pct, 1, st.context_legacy, false);
+        text_w = @max(text_w, try b.tnumWidth(c, peak, 11.5, b.weight(550)));
     }
     return 7 + 14 + 5.5 + text_w + 8;
 }
@@ -1063,7 +1061,7 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
     };
     const txt_first = c.scene.items.items.len;
     const txt_clips = c.scene.clips.items.len;
-    try b.composer.drawTnumLabel(c, txt_r, try displayPercent(c.temp(), st, fx, false), 11.5, b.weight(550), true, text_ink);
+    try b.composer.drawTnumLabel(c, txt_r, try displayPercent(c.temp(), st, fx, false), 11.5, b.weight(550), false, text_ink);
     if (motion_on) {
         const ty: f32 = switch (fx.kind) {
             .rising => -1.7 * pulseEnvelope(std.math.clamp(fx.progress() / 0.65, 0, 1), 0.22) * fx.intensity,
@@ -1087,7 +1085,7 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
 fn keyValue(c: *b.C, r: b.R, key: []const u8, value: []const u8) !void {
     const kw = @min(r.w * 0.52, try b.textWidth(c, key, 12, .regular));
     try c.label(rect(r.x, r.y, kw + 1, r.h), key, 12, c.palette.text_muted, false);
-    try c.labelStyled(rect(r.x + kw + 6, r.y, @max(0, r.w - kw - 6), r.h), value, .{ .px = 11.5, .weight = .medium, .mono = true, .align_x = .right });
+    try c.labelStyled(rect(r.x + kw + 6, r.y, @max(0, r.w - kw - 6), r.h), value, .{ .px = 11.5, .weight = .medium, .tnum = true, .align_x = .right });
 }
 
 pub fn contextPopover(f: *b.Frame, st: SessionTelemetry) !void {
@@ -1121,27 +1119,25 @@ fn contextContent(c: *b.C, panel: b.R) !void {
         base_ink;
     const r = panel.inset(.symmetric(15, 13));
     const badge = try displayPercent(a, st, fx, true);
-    const bw = 16 + try b.textWidth(c, badge, 11.5, .semibold);
+    const bw = 16 + try b.tnumWidth(c, badge, 11.5, .semibold);
     try ringAnimated(c, rect(r.x, r.y + 2, 16, 16), shown_pct, fx, 2.0);
     try c.labelWeight(rect(r.x + 23, r.y, r.w - bw - 27, 20), s.tr("Context window", "上下文窗口"), 13.5, .semibold, p.text, false);
     const br = rect(r.right() - bw, r.y, bw, 20);
     const badge_boost: f32 = if (fx.kind == .rising or fx.kind == .compacted) pulseEnvelope(fx.progress(), 0.22) * fx.intensity else 0;
     try c.border(br, 10, b.ui.theme.withAlpha(ink, 0.10 + 0.10 * badge_boost), b.ui.theme.withAlpha(ink, 0.24 + 0.34 * badge_boost), 1);
-    try c.labelStyled(br, badge, .{ .px = 11.5, .mono = true, .weight = .semibold, .align_x = .center, .color = ink });
+    try c.labelStyled(br, badge, .{ .px = 11.5, .tnum = true, .weight = .semibold, .align_x = .center, .color = ink });
 
     const card = rect(r.x, r.y + 30, r.w, 102);
     try c.border(card, 11, b.ui.glass.glassCardFill(p), b.ui.glass.glassCardBorder(p), 1);
     const inner = card.inset(.symmetric(12, 10));
     const used = if (st.context_legacy) "—" else try formatCompactContext(a, st.context_tokens);
     const limit = try formatCompactContext(a, st.context_window);
-    const used_metrics = try c.text.measure(used, .{ .px = 18 * c.scale, .weight = .bold, .mono = true, .tnum = true }, inner.w * c.scale);
-    const uw = @ceil(used_metrics.width / c.scale) + 1;
-    try b.composer.drawTnumLabel(c, rect(inner.x, inner.y, uw, 23), used, 18, .bold, true, p.text);
+    const uw = try b.tnumWidth(c, used, 18, .bold) + 1;
+    try b.composer.drawTnumLabel(c, rect(inner.x, inner.y, uw, 23), used, 18, .bold, false, p.text);
     const rem = if (st.context_legacy) "" else try std.fmt.allocPrint(a, "{s} {s}", .{ s.tr("Remaining", "剩余"), try formatCompactContext(a, @max(@as(i64, 0), st.context_window - st.context_tokens)) });
-    const rem_measure = try c.text.measure(rem, .{ .px = 11 * c.scale, .mono = true }, inner.w * c.scale);
-    const rw = @ceil(rem_measure.width / c.scale) + 1;
-    try c.labelStyled(rect(inner.x + uw + 4, inner.y + 3, @max(0, inner.w - uw - rw - 7), 20), try std.fmt.allocPrint(a, "/ {s} tokens", .{limit}), .{ .px = 11.5, .mono = true, .color = p.text_subtle });
-    try c.labelStyled(rect(inner.right() - rw, inner.y + 3, rw, 20), rem, .{ .px = 11, .mono = true, .align_x = .right, .color = p.text_muted });
+    const rw = try b.tnumWidth(c, rem, 11, .regular) + 1;
+    try c.labelStyled(rect(inner.x + uw + 4, inner.y + 3, @max(0, inner.w - uw - rw - 7), 20), try std.fmt.allocPrint(a, "/ {s} tokens", .{limit}), .{ .px = 11.5, .tnum = true, .color = p.text_subtle });
+    try c.labelStyled(rect(inner.right() - rw, inner.y + 3, rw, 20), rem, .{ .px = 11, .tnum = true, .align_x = .right, .color = p.text_muted });
     const bar = rect(inner.x, inner.y + 31, inner.w, 6.5);
     try c.box(bar, 3.25, b.ui.theme.withAlpha(p.border_strong, if (p.dark) 0.55 else 0.32));
     const progress = if (fx.kind == .rising or fx.kind == .compacted)
@@ -1212,7 +1208,7 @@ fn contextContent(c: *b.C, panel: b.R) !void {
     const limit_hit = try c.control(b.id("ctx.model_limit"), limit_btn, f.thread.ID.len > 0);
     try c.label(rect(row.x, row.y, @max(0, limit_btn.x - row.x - 6), row.h), s.tr("Model limit", "模型窗口上限"), 12, p.text_muted, false);
     if (limit_hit.hovered and f.thread.ID.len > 0) try c.border(limit_btn, 6, b.ui.glass.glassHoverBg(p), b.ui.glass.glassHoverBorder(p), 1);
-    try c.labelStyled(rect(limit_btn.x, row.y, limit_btn.w - (if (f.thread.ID.len > 0) @as(f32, 16) else 0), row.h), limit, .{ .px = 11.5, .weight = .medium, .mono = true, .align_x = .right, .color = p.text });
+    try c.labelStyled(rect(limit_btn.x, row.y, limit_btn.w - (if (f.thread.ID.len > 0) @as(f32, 16) else 0), row.h), limit, .{ .px = 11.5, .weight = .medium, .tnum = true, .align_x = .right, .color = p.text });
     if (f.thread.ID.len > 0) try c.icon(.chevron_down, rect(limit_btn.right() - 14, row.y + 4.5, 11, 11), p.icon_muted);
     if (limit_hit.clicked and f.thread.ID.len > 0) {
         const presets = [_]i64{ 128_000, 200_000, 400_000, 1_000_000 };
@@ -1236,29 +1232,22 @@ fn contextContent(c: *b.C, panel: b.R) !void {
 }
 
 fn duration(f: *b.Frame, ms: i64) ![]const u8 {
-    const raw_sec = @divTrunc(ms, 1000);
-    if (raw_sec <= 0 and ms > 0 and f.run == null) return f.s.tr("<1s", "不到 1 秒");
-    const total: u64 = @intCast(@max(0, raw_sec));
-    const en = f.s.language == .en;
-    if (total < 60) {
-        return if (en)
-            std.fmt.allocPrint(f.c.temp(), "{d}s", .{total})
-        else
-            std.fmt.allocPrint(f.c.temp(), "{d} 秒", .{total});
-    }
+    if (ms <= 0 or (ms < 1000 and f.run != null)) return f.s.tr("0s", "0 秒");
+    return captionDuration(f, @intCast(ms));
+}
+
+pub fn captionDuration(f: *b.Frame, ms: u64) ![]const u8 {
+    if (ms < 1000) return f.s.tr("<1s", "不到 1 秒");
+    const total = ms / 1000;
+    const a = f.c.temp();
+    const unit = f.s.tr("s", " 秒");
+    if (total < 60) return std.fmt.allocPrint(a, "{d}{s}", .{ total, unit });
     const h = total / 3600;
     const m = (total / 60) % 60;
     const s = total % 60;
-    if (h > 0) {
-        return if (en)
-            std.fmt.allocPrint(f.c.temp(), "{d}h {d:0>2}m {d:0>2}s", .{ h, m, s })
-        else
-            std.fmt.allocPrint(f.c.temp(), "{d} 小时 {d:0>2} 分 {d:0>2} 秒", .{ h, m, s });
-    }
-    return if (en)
-        std.fmt.allocPrint(f.c.temp(), "{d}m {d:0>2}s", .{ m, s })
-    else
-        std.fmt.allocPrint(f.c.temp(), "{d} 分 {d:0>2} 秒", .{ m, s });
+    const minute = f.s.tr("m", " 分");
+    if (h > 0) return std.fmt.allocPrint(a, "{d}{s} {d:0>2}{s} {d:0>2}{s}", .{ h, f.s.tr("h", " 小时"), m, minute, s, unit });
+    return std.fmt.allocPrint(a, "{d}{s} {d:0>2}{s}", .{ m, minute, s, unit });
 }
 
 fn turnLabel(f: *b.Frame, n: usize) ![]const u8 {
@@ -1295,10 +1284,8 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
         "";
     const green_dot = (hit_rate orelse 0) >= 50;
     const cache_gap: f32 = if (green_dot) 19 else 11;
-    const label_metrics = try c.text.measure(label, .{ .px = 11 * c.scale, .weight = .medium, .mono = !st.running, .tnum = true }, 0);
-    const text_w = @ceil(label_metrics.width / c.scale);
-    const cache_metrics = try c.text.measure(hit_label, .{ .px = 11 * c.scale, .weight = .medium, .mono = true, .tnum = true }, 0);
-    const cache_w = if (hit_label.len > 0) cache_gap + @ceil(cache_metrics.width / c.scale) else 0;
+    const text_w = try b.tnumWidth(c, label, 11, .medium);
+    const cache_w = if (hit_label.len > 0) cache_gap + try b.tnumWidth(c, hit_label, 11, .medium) else 0;
     const available = @max(0, edge - header.x - 35);
     const show_cache = cache_w > 0 and 44 + text_w + cache_w <= available;
     const width = @min(available, 44 + text_w + (if (show_cache) cache_w else 0));
@@ -1317,12 +1304,12 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
     const mark = rect(pill.x + 7, pill.y + 5, 14, 14);
     const orb_rt = if (f.run) |run| b.fallback(run.Runtime, f.thread_model.runtime) else f.thread_model.runtime;
     if (st.running and b.isAnimatingRun(f, f.run)) try b.thinking_orb.paint(f, mark, orb_rt, true) else try c.icon(.activity, mark, p.icon_muted);
-    try b.composer.drawTnumLabel(c, rect(mark.right() + 5, pill.y, @max(0, @min(text_w + 1, pill.w - 42)), pill.h), label, 11, .medium, !st.running, p.text_muted);
+    try b.composer.drawTnumLabel(c, rect(mark.right() + 5, pill.y, @max(0, @min(text_w + 1, pill.w - 42)), pill.h), label, 11, .medium, false, p.text_muted);
     if (show_cache) {
         const x = mark.right() + 6 + text_w;
         try c.label(rect(x, pill.y, 7, pill.h), "·", 11, p.text_subtle, false);
         if (green_dot) try c.box(rect(x + 8, pill.y + 9.75, 4.5, 4.5), 2.25, p.success);
-        try b.composer.drawTnumLabel(c, rect(x + cache_gap - 2, pill.y, cache_w - cache_gap + 1, pill.h), hit_label, 11, .medium, true, if (green_dot) p.ok_text else p.text_muted);
+        try b.composer.drawTnumLabel(c, rect(x + cache_gap - 2, pill.y, cache_w - cache_gap + 1, pill.h), hit_label, 11, .medium, false, if (green_dot) p.ok_text else p.text_muted);
     }
     try b.live_shimmer.paintDownChevron(c, rect(pill.right() - 14, pill.y + 7, 10, 10), try c.tween(b.id("header.telemetry.chevron"), if (s.stats_pop_open) 1 else 0, 0.16, .easeOut), p.icon_muted);
     return pill.x - 6;
@@ -1419,7 +1406,7 @@ const SessionPanel = struct {
             try std.fmt.allocPrint(a, "{d} turns · {d} steps", .{ st.turns, st.steps })
         else
             try std.fmt.allocPrint(a, "{d} 轮 · {d} 步 · {d} 条", .{ st.turns, st.steps, st.records });
-        try c.labelStyled(rect(r.x + r.w * 0.49, r.y, r.w * 0.51, 20), counts, .{ .px = 11, .color = p.text_subtle, .align_x = .right });
+        try c.labelStyled(rect(r.x + r.w * 0.49, r.y, r.w * 0.51, 20), counts, .{ .px = 11, .tnum = true, .color = p.text_subtle, .align_x = .right });
 
         const width = (r.w - 14) / 3;
         var tile = rect(r.x, r.y + 29, width, 52);
@@ -1444,18 +1431,18 @@ const SessionPanel = struct {
             }
         }
         var row = rect(r.x, bar.bottom() + 5, r.w, 18);
-        try c.label(row, try std.fmt.allocPrint(a, "{s} {s}", .{ s.tr("Input", "输入"), try formatCompactContext(a, st.input_tokens) }), 11, p.text_muted, false);
-        try c.labelStyled(row, try std.fmt.allocPrint(a, "{s} {s}", .{ s.tr("Output", "输出"), try formatCompactContext(a, st.output_tokens) }), .{ .px = 11, .align_x = .right, .color = p.text_muted });
+        try c.labelStyled(row, try std.fmt.allocPrint(a, "{s} {s}", .{ s.tr("Input", "输入"), try formatCompactContext(a, st.input_tokens) }), .{ .px = 11, .tnum = true, .color = p.text_muted });
+        try c.labelStyled(row, try std.fmt.allocPrint(a, "{s} {s}", .{ s.tr("Output", "输出"), try formatCompactContext(a, st.output_tokens) }), .{ .px = 11, .tnum = true, .align_x = .right, .color = p.text_muted });
         if (cacheHitRate(st.input_tokens, st.cache_read_tokens, st.cache_write_tokens, st.cache_known)) |pct| {
             row.y += 20;
             try c.box(rect(row.x, row.y + 6, 6, 6), 3, if (pct >= 50) p.success else p.warning);
-            try c.label(rect(row.x + 10, row.y, row.w * 0.48, row.h), try std.fmt.allocPrint(a, "{s} {d:.1}%", .{ s.tr("Cache hit", "缓存命中"), pct }), 11, p.text_muted, false);
+            try c.labelStyled(rect(row.x + 10, row.y, row.w * 0.48, row.h), try std.fmt.allocPrint(a, "{s} {d:.1}%", .{ s.tr("Cache hit", "缓存命中"), pct }), .{ .px = 11, .tnum = true, .color = p.text_muted });
             try c.labelStyled(row, try std.fmt.allocPrint(a, "{s} {s} · {s} {s}", .{
                 s.tr("Read", "读取"),
                 try formatCompactContext(a, st.cache_read_tokens),
                 s.tr("Write", "写入"),
                 try formatCompactContext(a, st.cache_write_tokens),
-            }), .{ .px = 11, .align_x = .right, .color = p.text_subtle });
+            }), .{ .px = 11, .tnum = true, .align_x = .right, .color = p.text_subtle });
         }
         const divider = row.bottom() + 7;
         try c.box(rect(r.x, divider, r.w, 1), 0, p.border_subtle);
@@ -1667,6 +1654,27 @@ test "model window resolution honors capacity, reserved headroom, provider famil
     try std.testing.expectEqualStrings("484.3k", try formatCompactContext(arena.allocator(), 484300));
     try std.testing.expectEqualStrings("1M", try formatCompactContext(arena.allocator(), 1000000));
     try std.testing.expectEqualStrings("1.0M", try formatCompactContext(arena.allocator(), 1048576));
+}
+
+test "telemetry values use right-aligned UI punctuation with tabular digits" {
+    const c = try b.C.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(720, 120, 2, 0);
+    const row = rect(15, 10, 330, 22);
+    const value = "165.7k / 258.4k (64.1%)";
+    const start = c.scene.items.items.len;
+    try keyValue(c, row, "", value);
+    const end = c.scene.items.items.len;
+    try std.testing.expect(end > start);
+
+    var reference = try c.text.shapeSingleLine(value, .{ .px = 11.5 * c.scale, .weight = .medium, .tnum = true });
+    defer reference.deinit();
+    try reference.emit(c.scene, row.right() * c.scale - reference.width, 90, c.palette.text);
+    const items = c.scene.items.items;
+    try std.testing.expectEqual(end - start, items.len - end);
+    for (items[start..end], items[end..]) |actual, expected| {
+        try std.testing.expectEqual(expected.i.rect[0], actual.i.rect[0]);
+    }
 }
 
 test "context and session popovers anchor to their pills and dismiss on Escape and outside click" {
@@ -1949,8 +1957,21 @@ test "duration keeps zero-padded minutes and seconds whenever a higher unit is p
     try t.expectEqualStrings("1 小时 00 分 00 秒", try duration(&f, 3_600_000));
     try t.expectEqualStrings("1 小时 00 分 05 秒", try duration(&f, 3_605_000));
     try t.expectEqualStrings("1 小时 02 分 09 秒", try duration(&f, 3_729_000));
+    try t.expectEqualStrings("不到 1 秒", try captionDuration(&f, 20));
+    try t.expectEqualStrings("59 秒", try captionDuration(&f, 59_999));
+    try t.expectEqualStrings("1 分 00 秒", try captionDuration(&f, 60_000));
+    try t.expectEqualStrings("9 分 12 秒", try captionDuration(&f, 552_600));
+    try t.expectEqualStrings("59 分 59 秒", try captionDuration(&f, 3_599_999));
+    f.run = .{ .State = "running" };
+    try t.expectEqualStrings("0 秒", try duration(&f, 999));
+    try t.expectEqualStrings("1 秒", try duration(&f, 1_000));
+    try t.expectEqualStrings("不到 1 秒", try captionDuration(&f, 999));
+    f.run = null;
 
     state.language = .en;
+    try t.expectEqualStrings("<1s", try captionDuration(&f, 400));
+    try t.expectEqualStrings("9m 12s", try captionDuration(&f, 552_600));
+    try t.expectEqualStrings("1h 02m 09s", try captionDuration(&f, 3_729_500));
     try t.expectEqualStrings("10m 00s", try duration(&f, 600_000));
     try t.expectEqualStrings("10m 04s", try duration(&f, 604_000));
     try t.expectEqualStrings("1h 00m 00s", try duration(&f, 3_600_000));

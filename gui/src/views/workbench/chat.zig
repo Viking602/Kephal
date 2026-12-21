@@ -4521,31 +4521,45 @@ const UsageLine = struct {
     y: f32,
     draw: bool,
 
-    fn part(line: *UsageLine, c: *b.C, label: []const u8, px: f32, weight: w.FontWeight, ink: w.Color, background: ?w.Color, activity: bool) !void {
-        var shaped = try c.text.shapeSingleLine(label, .{ .px = px * c.scale, .weight = weight, .tnum = true });
+    fn part(line: *UsageLine, c: *b.C, label: []const u8, kind: enum { speed, metric, badge }) !void {
+        const p = c.palette;
+        const px: f32 = if (kind == .badge) 11.5 else 12;
+        var shaped = try c.text.shapeSingleLine(label, .{ .px = px * c.scale, .weight = .medium, .tnum = true });
         defer shaped.deinit();
-        const padding: f32 = if (background != null) 6 else 0;
-        const icon_space: f32 = if (activity) 15.5 else 0;
+        const padding: f32 = if (kind == .badge) 8 else 0;
+        const icon_space: f32 = if (kind == .speed) 19 else 0;
         const width = shaped.width / c.scale + padding * 2 + icon_space;
-        if (line.x > line.area.x and line.x + width > line.area.right()) {
-            line.x = line.area.x;
-            line.y += 22;
+        if (line.x > line.area.x) {
+            const gap: f32 = if (kind == .badge) 16 else 22;
+            if (line.x + gap + width > line.area.right()) {
+                line.x = line.area.x;
+                line.y += line.area.h + 6;
+            } else {
+                if (line.draw and kind != .badge)
+                    try c.box(rect(line.x + gap / 2 - 1.5, line.y + 9.5, 3, 3), 1.5, p.icon_muted);
+                line.x += gap;
+            }
         }
-        if (!line.draw) {
-            line.x += width + 5;
-            return;
+        const x = line.x;
+        line.x += width;
+        if (!line.draw) return;
+        const ink = switch (kind) {
+            .speed => p.text_muted,
+            .metric => p.text_subtle,
+            .badge => if (p.dark) b.ui.theme.withAlpha(p.success, 0.86) else p.success,
+        };
+        if (kind == .badge) {
+            const bg = if (p.dark) b.ui.theme.withAlpha(p.success, 0.10) else b.ui.theme.withAlpha(p.success_surface, 0.78);
+            try c.box(rect(x, line.y + 1, width, 20), 6, bg);
         }
-        if (background) |bg| try c.box(rect(line.x, line.y + 2, width, 18), 5, bg);
-        if (activity) try b.live_shimmer.paintGlyph(c, .activity, rect(line.x, line.y + 5.25, 11.5, 11.5), c.palette.icon_muted);
-        try shaped.emit(c.scene, (line.x + padding + icon_space) * c.scale, (line.y + 11) * c.scale + (shaped.ascent - shaped.descent) / 2, ink);
-        line.x += width + 5;
+        if (kind == .speed) try b.live_shimmer.paintGlyph(c, .activity, rect(x, line.y + 4.5, 13, 13), p.icon_muted);
+        try shaped.emit(c.scene, (x + padding + icon_space) * c.scale, (line.y + 11) * c.scale + (shaped.ascent - shaped.descent) / 2, ink);
     }
 };
 
 fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry, draw: bool) !f32 {
     const c = f.c;
     const a = c.temp();
-    const p = c.palette;
     const doc = try tools.payload(a, e.Text);
     const nested = tools.field(doc.args, &.{"usage"});
     const usage = if (nested == .object) nested else doc.args;
@@ -4565,40 +4579,56 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry, draw: bool) !f32 {
     const total = if (reported_total > 0) reported_total else if (usage == .null) std.fmt.parseInt(usize, tools.trim(e.Text), 10) catch 0 else prompt +| out_tok;
     const known = tools.field(usage, &.{"cache_known"});
     const cache_known = (known == .bool and known.bool) or inclusive_cache or cached_tok > 0 or write_tok > 0;
-    const dur_ms = @max(tools.number(doc.args, &.{"duration_ms"}), tools.number(usage, &.{"duration_ms"}));
-    const seconds = @as(f64, @floatFromInt(dur_ms)) / 1000;
+    const duration_keys = &.{ "duration_ms", "durationMs" };
+    const dur_ms = @max(tools.number(doc.args, duration_keys), tools.number(usage, duration_keys));
     const rate = b.telemetry.captionRate(doc.args, entryRuntime(f, e));
     var line = UsageLine{ .area = r, .x = r.x, .y = r.y, .draw = draw };
     if (rate > 0) {
         const tps = if (rate >= 100) try std.fmt.allocPrint(a, "{d:.0} tok/s", .{rate}) else try std.fmt.allocPrint(a, "{d:.1} tok/s", .{rate});
-        try line.part(c, tps, 11, .medium, p.text_muted, null, true);
+        try line.part(c, tps, .speed);
     }
-    var parts: std.ArrayList([]const u8) = .empty;
-    if (out_tok > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ f.s.tr("Output", "输出"), try b.app.i18n.compactTokens(a, out_tok, f.s.language, "k") }));
-    if (total > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s} tok", .{ f.s.tr("Total", "总计"), try b.app.i18n.compactTokens(a, total, f.s.language, "k") }));
-    if (seconds > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d:.1}s", .{seconds}));
-    for (parts.items) |part| {
-        const txt = if (line.x > r.x) try std.mem.concat(a, u8, &.{ "· ", part }) else part;
-        try line.part(c, txt, 11, .medium, p.text_subtle, null, false);
-    }
+    if (out_tok > 0) try line.part(c, try std.fmt.allocPrint(a, "{s} {s}", .{ f.s.tr("Output", "输出"), try b.app.i18n.compactTokens(a, out_tok, f.s.language, "k") }), .metric);
+    if (total > 0) try line.part(c, try std.fmt.allocPrint(a, "{s} {s} tok", .{ f.s.tr("Total", "总计"), try b.app.i18n.compactTokens(a, total, f.s.language, "k") }), .metric);
+    if (dur_ms > 0) try line.part(c, try b.telemetry.captionDuration(f, dur_ms), .metric);
     if (prompt > 0 and cache_known) {
         const pct = 100 * @as(f64, @floatFromInt(cached_tok)) / @as(f64, @floatFromInt(prompt));
         const lbl = if (f.s.language == .en) try std.fmt.allocPrint(a, "{d:.1}% cache", .{pct}) else try std.fmt.allocPrint(a, "命中 {d:.1}%", .{pct});
-        if (pct >= 50) {
-            const bg = if (p.dark) b.ui.theme.withAlpha(p.success, 0.10) else b.ui.theme.withAlpha(p.success_surface, 0.78);
-            try line.part(c, lbl, 10.5, .medium, if (p.dark) b.ui.theme.withAlpha(p.success, 0.86) else p.success, bg, false);
-        } else {
-            try line.part(c, if (line.x > r.x) try std.mem.concat(a, u8, &.{ "· ", lbl }) else lbl, 11, .medium, p.text_subtle, null, false);
-        }
+        try line.part(c, lbl, if (pct >= 50) .badge else .metric);
     }
-    return if (line.x == r.x) 0 else line.y - r.y + 22;
+    return if (line.x == r.x) 0 else line.y - r.y + r.h;
+}
+
+test "usage caption fits the minimum conversation column and wraps whole metrics consistently" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "usage-caption");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    const entry = b.p.Entry{ .Runtime = "codex", .Text =
+        \\{"duration_ms":552600,"usage":{"input_tokens":3488400,"output_tokens":10700,"total_tokens":3499100,"cached_input_tokens":3394200}}
+    };
+    try c.beginFrame(800, 600, 1, 1);
+    const width = b.columnWidth(rect(0, 0, b.min_conversation_width, 0)) - 56;
+    for ([_]b.app.i18n.Language{ .zh_CN, .en }, 0..) |lang, i| {
+        state.language = lang;
+        const wide = rect(20, 10 + 150 * b.num(i), width, 22);
+        const narrow = rect(wide.x, wide.y + 30, 280, 22);
+        try t.expectEqual(wide.h, try usageCaption(&f, wide, entry, true));
+        const measured = try usageCaption(&f, narrow, entry, false);
+        try t.expect(measured > narrow.h);
+        try t.expectEqual(measured, try usageCaption(&f, narrow, entry, true));
+    }
+    _ = try c.finishFrame(false);
 }
 
 fn receiptHeight(f: *b.Frame, g: Segment, area: b.R, draw: bool) !f32 {
     const s = &f.s.timeline;
     if (s.markdown.streaming_key != g.key) if (s.usage.get(g.start)) |i| {
         const caption = try usageCaption(f, rect(area.x, area.y + 2, @max(0, area.w - 56), 22), f.store.timeline[i], draw);
-        if (caption > 0) return @max(caption, 24);
+        if (caption > 0) return 2 + caption;
     };
     return if (betweenSteps(s, g) and b.same(f.store.timeline[g.start].Kind, "assistant")) 0 else 6;
 }
