@@ -1032,7 +1032,14 @@ test "dag: node launch and open_terminal open terminal blocks" {
         try std.testing.expect(std.mem.startsWith(u8, b.value.block_id, "vpty-"));
         a.free(try e.callf("cli.close", "{{\"block_id\":\"{s}\"}}", .{b.value.block_id}));
     }
-    try std.testing.expectError(error.InvalidParams, e.call("dag.node.launch", "{\"kind\":\"human_gate\"}"));
+    for ([_][]const u8{
+        "{\"kind\":\"human_gate\"}",
+        "{\"kind\":\"jev\"}",
+        "{\"kind\":\"jev\",\"runner\":\"agent\"}",
+        "{\"kind\":\"jev\",\"runner\":\"claude\"}",
+        "{\"kind\":\"judge\",\"runner\":\"systemone\"}",
+        "{\"kind\":\"agent\",\"runner\":\"openjev-9b\"}",
+    }) |params| try std.testing.expectError(error.InvalidParams, e.call("dag.node.launch", params));
 }
 
 test "dag: MCP flow tools reach the engine with the bridge argument shapes" {

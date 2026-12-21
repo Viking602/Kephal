@@ -253,6 +253,21 @@ pub const JevConfig = struct {
     bot_approval_enabled: bool = false,
 };
 
+pub fn isJevRunner(raw: String) bool {
+    const r = std.mem.trim(u8, raw, " \t\r\n");
+    const eq = std.ascii.eqlIgnoreCase;
+    return eq(r, "jev") or eq(r, "systemone") or eq(r, "jev-systemone") or
+        eq(r, "mude-1.0") or eq(r, "openjev-9b") or eq(r, "openjev");
+}
+
+/// A Jev judge runs through the HTTP service and has no interactive CLI.
+pub fn dagRunner(kind: String, runner: String, lead: String) String {
+    if (std.ascii.eqlIgnoreCase(kind, "jev")) return "jev";
+    const selected = std.mem.trim(u8, runner, " \t\r\n");
+    if (selected.len > 0 and !std.ascii.eqlIgnoreCase(selected, "agent")) return selected;
+    return if (lead.len > 0) lead else "codex";
+}
+
 pub fn isJevApi(raw: String) bool {
     const t = std.mem.trim(u8, raw, " \t\r\n");
     return std.ascii.eqlIgnoreCase(t, "jev") or
