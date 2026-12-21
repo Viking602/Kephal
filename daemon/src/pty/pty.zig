@@ -2712,11 +2712,21 @@ pub const PtyManager = struct {
         const resolved_cwd = if (cwd.len > 0) cwd else homeDir();
         const ksock = try self.keeperSockAllocLocked(a, block_id);
         defer if (ksock) |k| a.free(k);
+        const codex_home = if (std.ascii.eqlIgnoreCase(agent_kind, "codex")) blk: {
+            var host = try discover.Env.initProcess(a);
+            defer host.deinit();
+            break :blk try @import("../runtime/codex_profile.zig").prepare(a, io, self.data_dir, .cli, &host.map);
+        } else null;
+        defer if (codex_home) |path| a.free(path);
         const sess = try PtySession.spawnEx(a, block_id, .{
             .shell_path = sh.path,
             .cwd = resolved_cwd,
             .agent_kind = agent_kind,
             .data_dir = self.data_dir,
+            .env_overrides = if (codex_home) |path| &.{
+                .{ .key = "CODEX_HOME", .value = path },
+                .{ .key = "CODEX_SQLITE_HOME", .value = path },
+            } else &.{},
             .initial_prompt = initial_prompt,
             .custom_args = sh.custom_args,
             .title = title,

@@ -688,15 +688,19 @@ pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
     return null;
 }
 
-/// Fast read-only lookup of Codex credentials from `$CODEX_HOME/auth.json` (or `~/.codex/auth.json`)
-/// and `OPENAI_API_KEY`.
-pub fn readCodexLocalAccountAlloc(a: Allocator, env: *const std.process.Environ.Map) !?AccountInfo {
-    const auth_path: ?[]u8 = if (getEnvTrimmed(env, "CODEX_HOME")) |ch|
+pub fn codexAuthPathAlloc(a: Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+    return if (getEnvTrimmed(env, "CODEX_HOME")) |ch|
         try std.fs.path.join(a, &.{ ch, "auth.json" })
     else if (homeDirFromEnv(env)) |home|
         try std.fs.path.join(a, &.{ home, ".codex", "auth.json" })
     else
         null;
+}
+
+/// Fast read-only lookup of Codex credentials from `$CODEX_HOME/auth.json` (or `~/.codex/auth.json`)
+/// and `OPENAI_API_KEY`.
+pub fn readCodexLocalAccountAlloc(a: Allocator, env: *const std.process.Environ.Map) !?AccountInfo {
+    const auth_path = try codexAuthPathAlloc(a, env);
     defer if (auth_path) |p| a.free(p);
 
     if (auth_path) |p| {
@@ -932,7 +936,8 @@ pub fn inspectCodexAppServerResponseAlloc(a: Allocator, id_num: i64, root: std.j
 fn probeCodexAppServerAlloc(
     a: Allocator,
     cli_path: []const u8,
-    env: *const std.process.Environ.Map,
+    env: *std.process.Environ.Map,
+    data_dir: []const u8,
 ) CodexAppServerProbe {
     var out: CodexAppServerProbe = .{};
     const io = @import("../workspace/workspace.zig").sharedProcIo();
@@ -940,6 +945,7 @@ fn probeCodexAppServerAlloc(
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
+    const sqlite_home = @import("codex_profile.zig").configureServer(temp, io, data_dir, .probe, env) catch return out;
 
     var batch_env: ?std.process.Environ.Map = null;
     defer if (batch_env) |*e| e.deinit();
@@ -955,7 +961,7 @@ fn probeCodexAppServerAlloc(
     } else {
         argv_list.append(temp, cli_path) catch return out;
     }
-    argv_list.appendSlice(temp, &.{ "app-server", "--listen", "stdio://" }) catch return out;
+    argv_list.appendSlice(temp, &.{ "app-server", "--listen", "stdio://", "-c", sqlite_home }) catch return out;
 
     var child = std.process.spawn(io, .{
         .argv = argv_list.items,
@@ -1038,7 +1044,8 @@ fn probeCodexAppServerAlloc(
 fn probeCodexStatusAlloc(
     a: Allocator,
     cli_path: []const u8,
-    env: *const std.process.Environ.Map,
+    env: *std.process.Environ.Map,
+    data_dir: []const u8,
     allow_cli: bool,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
@@ -1079,7 +1086,7 @@ fn probeCodexStatusAlloc(
     if (acc_opt) |*acc| {
         acc.checked_at = now_s;
         if (acc.isUsable() and allow_cli and cli_path.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "api_key")) {
-            var live = probeCodexAppServerAlloc(a, cli_path, env);
+            var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir);
             defer live.deinit(a);
             if (live.auth_failed) {
                 const msg = if (live.auth_error.len > 0) live.auth_error else "Codex session expired or unauthorized. Sign in again.";
@@ -2668,7 +2675,7 @@ pub fn probeRuntimeStatusAlloc(
     if (std.mem.eql(u8, runtime_id, "codex")) {
         var env = try buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
         defer env.deinit();
-        return probeCodexStatusAlloc(a, cli_path, &env, allow_cli);
+        return probeCodexStatusAlloc(a, cli_path, &env, data_dir, allow_cli);
     }
     if (std.mem.eql(u8, runtime_id, "claude")) {
         return probeClaudeStatusAlloc(a, cli_path, base_env, settings, allow_cli);

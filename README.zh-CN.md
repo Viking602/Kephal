@@ -49,6 +49,8 @@
 | **DimAgent** | 多路复用 `dim-app-server` JSON-RPC 2.0 NDJSON | 原生 CLI OAuth、共享 Codex OAuth 与自定义供应商；独立配置档 daemon | `KEPHAL_DIM` |
 | **OpenCode** | App Server（`opencode serve` 本地回环 HTTP/1.1 + SSE） | `opencode auth login`、内置免费模型、自动合并 OpenCode Go 与共享 Codex OAuth；XDG 配置/数据/缓存/状态目录隔离在 Kephal 配置档内；原生 `permission.asked` 审批 | `KEPHAL_OPENCODE` |
 
+Kephal 启动的 Codex 将会话和 SQLite 状态保存在 `<dataDir>/runtime-profiles/codex/`。工作台对话使用 `home`，专用 Codex 终端使用 `cli`，标题与看板任务使用 `ephemeral`，模型与用量探测使用 `probe`。文件登录可通过 `auth.json` 链接复用。旧对话若无法直接恢复，Kephal 会从工作台历史补回上下文，保留原生 Codex 中的既有记录。普通 Shell 中手动启动的 Codex 仍沿用 Shell 自身的配置。
+
 ## 快速开始
 
 ### 预构建安装包与预发布版本

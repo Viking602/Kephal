@@ -49,6 +49,8 @@
 | **DimAgent** | Multiplexed `dim-app-server` JSON-RPC 2.0 NDJSON | Native CLI OAuth, shared Codex OAuth & custom providers; isolated profile daemon | `KEPHAL_DIM` |
 | **OpenCode** | App Server (`opencode serve` loopback HTTP/1.1 + SSE) | `opencode auth login`, built-in free models, merged OpenCode Go & shared Codex OAuth; XDG config/data/cache/state isolated inside the Kephal profile; native `permission.asked` approvals | `KEPHAL_OPENCODE` |
 
+Kephal stores Codex sessions and SQLite state under `<dataDir>/runtime-profiles/codex/`. Workbench conversations use `home`, dedicated Codex terminals use `cli`, title and board tasks use `ephemeral`, and model and usage checks use `probe`. File-based sign-in can reuse a linked `auth.json`. If an older conversation cannot resume directly, Kephal restores context from the workbench history and leaves the original native Codex record in place. Codex started manually in a regular shell still uses that shell's configuration.
+
 ## Getting Started
 
 ### Prebuilt Releases & Pre-releases
