@@ -39,10 +39,14 @@ const ThreadList = std.ArrayList(*const Thread);
 fn archived(p: *Pane) !void {
     const c = p.f.c;
     const s = p.f.s;
-    for (s.data.threads) |thread| {
-        if (thread.Archived) break;
-    } else {
-        const desc = s.local("Archived sessions are moved here to keep your home sidebar focused.", "已归档的会话会收纳到这里，让左侧栏保持专注。");
+    const has_project = for (s.data.projects) |pr| {
+        if (pr.Archived) break true;
+    } else false;
+    const has_thread = for (s.data.threads) |thread| {
+        if (thread.Archived) break true;
+    } else false;
+    if (!has_project and !has_thread) {
+        const desc = s.local("Projects and sessions you archive will appear here.", "归档的项目和会话会显示在这里。");
         var lines = try c.text.layoutLines(c.temp(), desc, .{ .px = 12.5 * c.scale }, @max(1, p.body.w - 48) * c.scale, .word, false);
         defer lines.deinit();
         const card = p.row(148 + lines.metrics.height / c.scale);
@@ -51,7 +55,7 @@ fn archived(p: *Pane) !void {
         const tile = rect(card.x + (card.w - 40) / 2, card.y + 34, 40, 40);
         try c.border(tile, 10, c.palette.accent_surface, ui.theme.withAlpha(c.palette.accent, 0.24), 1 / c.scale);
         try c.icon(.archive, l.centered(tile, 20, 20), c.palette.accent);
-        try c.labelWeight(rect(card.x, tile.bottom() + 10, card.w, 20), s.local("No archived sessions yet.", "暂无已归档会话"), 14, .semibold, c.palette.text, true);
+        try c.labelWeight(rect(card.x, tile.bottom() + 10, card.w, 20), s.local("Nothing archived yet", "暂无归档"), 14, .semibold, c.palette.text, true);
         try lines.emitGlyphs(c.scene, card.x * c.scale + (card.w * c.scale - lines.metrics.width) / 2, (tile.bottom() + 40) * c.scale, c.palette.text_muted);
         return;
     }
@@ -81,7 +85,10 @@ fn archived(p: *Pane) !void {
     }
     var any = false;
     for (groups, 0..) |group, i| {
-        if (group.items.len == 0) continue;
+        // Archiving a project leaves its sessions intact. Keep a restore action
+        // available even when there are no independently archived sessions.
+        if (group.items.len == 0 and (i == projects.len or !projects[i].Archived or
+            !(matches(projects[i].Name, query) or matches(projects[i].Path, query)))) continue;
         any = true;
         try archiveGroup(p, if (i < projects.len) projects[i] else null, group.items, query.len > 0);
     }
@@ -90,7 +97,7 @@ fn archived(p: *Pane) !void {
         if (card.intersect(p.view).isEmpty()) return;
         try l.glassCard(c, card);
         try c.icon(.search, rect(card.x + (card.w - 20) / 2, card.y + 28, 20, 20), c.palette.icon_muted);
-        try c.labelWeight(rect(card.x, card.y + 58, card.w, 24), s.local("No matching archived sessions.", "没有匹配的归档会话"), 13.5, .semibold, c.palette.text, true);
+        try c.labelWeight(rect(card.x, card.y + 58, card.w, 24), s.local("No matching projects or sessions.", "没有匹配的项目或会话"), 13.5, .semibold, c.palette.text, true);
         const label = s.local("Clear filters", "清除筛选");
         if (try l.glassButton(c, id("archived.clear"), l.centered(rect(card.x, card.y + 90, card.w, 26), try l.buttonWidth(c, label, null), 26), label, null, true)) {
             try editor.setText("");
@@ -114,9 +121,13 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
     const c = p.f.c;
     const s = p.f.s;
     const key = if (project) |pr| m.keyed(id("archived.project"), pr.ID) else id("archived.unassigned");
-    const header = rect(p.body.x, p.y, p.body.w, 46);
-    var expanded = filtering or s.archived_expanded.contains(key);
-    const input = if (!header.intersect(p.view).isEmpty() and !filtering) try c.control(key, header, true) else w.Interaction{};
+    const can_restore = project != null and project.?.Archived;
+    const restore = s.local("Restore project", "恢复项目");
+    const restore_w = if (can_restore) try l.buttonWidth(c, restore, .rotate_ccw) else 0;
+    const header = rect(p.body.x, p.y, p.body.w, 50);
+    const header_hit = header.inset(.{ .right = if (can_restore) restore_w + 20 else 0 });
+    var expanded = threads.len > 0 and (filtering or s.archived_expanded.contains(key));
+    const input = if (threads.len > 0 and !header.intersect(p.view).isEmpty() and !filtering) try c.control(key, header_hit, true) else w.Interaction{};
     if (input.clicked) {
         expanded = !expanded;
         if (expanded) try s.archived_expanded.put(s.allocator, key, {}) else _ = s.archived_expanded.remove(key);
@@ -132,20 +143,21 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
     if (card.intersect(p.view).isEmpty()) return;
     try l.glassCard(c, card);
     if (!header.intersect(p.view).isEmpty()) {
-        if (input.hovered) try l.hoverGlass(c, header.inset(.all(1)), 11);
-        if (input.focused and c.focus_visible) try c.border(header, 11, @splat(0), c.palette.focus, 1 / c.scale);
-        try c.icon(if (expanded) .chevron_down else .chevron_right, rect(header.x + 12, header.y + 16, 14, 14), c.palette.icon_muted);
-        try c.box(rect(header.x + 32, header.y + 13, 20, 20), 6, c.palette.surface_raised);
-        try c.icon(.folder, rect(header.x + 36, header.y + 17, 12, 12), c.palette.icon_muted);
-        const count = try p.f.fmt("{d} {s}", .{ threads.len, s.local("tasks", "个任务") });
-        const width = try l.buttonWidth(c, count, null);
-        try w.badge(c, rect(header.right() - 12 - width, header.y + 12, width, 22), count, .neutral);
-        var body = header.inset(.{ .left = 60, .right = width + 22 });
-        if (project) |pr| if (pr.Archived) {
-            const badge = rect(body.right() - 82, header.y + 13, 80, 19);
-            try w.badge(c, badge, s.tr(.archive), .neutral);
-            body.w = @max(0, body.w - 86);
-        };
+        if (input.hovered) try l.hoverGlass(c, header_hit.inset(.all(1)), 11);
+        if (input.focused and c.focus_visible) try c.border(header_hit, 11, @splat(0), c.palette.focus, 1 / c.scale);
+        if (can_restore and try l.glassButton(c, w.childId(key, 3), rect(header.right() - restore_w - 12, header.y + 11, restore_w, 28), restore, .rotate_ccw, true)) {
+            try p.f.emit(.{ .project_archive = .{ .id = project.?.ID, .enabled = false } });
+        }
+        if (threads.len > 0) try c.icon(if (expanded) .chevron_down else .chevron_right, rect(header.x + 12, header.y + 18, 14, 14), c.palette.icon_muted);
+        const badge = rect(header.x + 32, header.y + 12, 26, 26);
+        if (project) |pr| try sandbox_projects.paintProjectBadge(c, badge, pr) else try c.icon(.folder, l.centered(badge, 16, 16), c.palette.icon_muted);
+        var body = header_hit.inset(.{ .left = 68, .right = 12 });
+        if (threads.len > 0) {
+            const count = try p.f.fmt("{d} {s}", .{ threads.len, s.local(if (threads.len == 1) "session" else "sessions", "个会话") });
+            const width = try l.buttonWidth(c, count, null);
+            try w.badge(c, rect(body.right() - width, header.y + 14, width, 22), count, .neutral);
+            body.w = @max(0, body.w - width - 10);
+        }
         const path = if (project) |pr| pr.Path else "";
         const title = if (project) |pr| m.fallback(pr.Name, s.local("Local folder", "本地文件夹")) else s.local("Other sessions", "其他会话");
         try c.labelWeight(if (path.len > 0) rect(body.x, body.y + 4, body.w, 20) else body, title, 13.5, .semibold, c.palette.text, false);

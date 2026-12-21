@@ -3,7 +3,7 @@ const ui = @import("ui");
 const w = ui.widgets;
 const m = @import("mod.zig");
 const l = @import("controls.zig");
-const g = @import("tabs_general.zig");
+const git = @import("project_git.zig");
 const matches = @import("settings_modal.zig").matches;
 const pcol = m.protocol;
 const Pane = l.Pane;
@@ -76,7 +76,7 @@ fn symbolIcon(name: m.Str) w.IconId {
     return .folder;
 }
 
-fn paintProjectBadge(c: *w.UiContext, r: w.Rect, project: pcol.Project) !void {
+pub fn paintProjectBadge(c: *w.UiContext, r: w.Rect, project: pcol.Project) !void {
     const ic = project.Icon orelse pcol.ProjectIcon{};
     const sw = swatchFor(ic.color, m.fallback(project.Name, project.Path));
     const bg = ui.theme.hex(if (c.palette.dark) sw.dark_bg else sw.light_bg);
@@ -93,13 +93,13 @@ fn paintProjectBadge(c: *w.UiContext, r: w.Rect, project: pcol.Project) !void {
     }
 }
 
-const IconPopCtx = struct {
+const ProjectPopCtx = struct {
     frame: *m.Frame,
     project: pcol.Project,
 };
 
 fn projectIconPopoverBody(c: *w.UiContext, r: w.Rect) !void {
-    const ctx: *IconPopCtx = @ptrCast(@alignCast(c.user_data.?));
+    const ctx: *ProjectPopCtx = @ptrCast(@alignCast(c.user_data.?));
     const f = ctx.frame;
     const s = f.s;
     const proj = ctx.project;
@@ -187,246 +187,359 @@ fn projectIconPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     }
 }
 
+fn projectKey(pr: pcol.Project) u64 {
+    return m.keyed(id("project"), pr.ID);
+}
+
+fn visibleCount(s: *const m.SettingsState) usize {
+    var count: usize = 0;
+    for (s.data.projects) |pr| count += @intFromBool(!pr.Archived);
+    return count;
+}
+
+fn selectProject(s: *m.SettingsState, key: ?u64) void {
+    s.selected_project = key;
+    s.project_archive_target = null;
+    s.project_exit = null;
+    s.project_scope_open = false;
+    s.project_icon_pop_open = false;
+    s.project_confirm_delete = null;
+    s.project_extensions_open = null;
+    s.menu = null;
+    s.pages[@backingInt(m.SettingsTab.projects)] = .{};
+}
+
+// Resolve a selection before Pane.begin so an archive never applies the old
+// scroll offset, popover or remove confirmation to a different project.
+pub fn syncSelection(f: *m.Frame) void {
+    const s = f.s;
+    var first: ?u64 = null;
+    var archived: ?u64 = null;
+    for (s.data.projects) |pr| {
+        const key = projectKey(pr);
+        if (pr.Archived) {
+            if (s.selected_project == key and s.project_archive_target == key) archived = key;
+            continue;
+        }
+        if (s.selected_project == key) return;
+        if (first == null or m.equal(pr.ID, s.data.active_project)) first = key;
+    }
+    if (s.selected_project == first) return;
+    selectProject(s, first);
+    // Start only when the daemon has published the archived project. No
+    // snapshot strings or delayed RPCs are retained across frames.
+    if (archived) |key| {
+        if (!f.c.scheduler.reduce_motion and !f.c.instant_transition)
+            s.project_exit = .{ .key = key, .frame = f.c.serial, .tween = .init(0, 1, 0.38, .linear) };
+    }
+}
+
 fn projectScopes(c: *w.UiContext, r: w.Rect) !void {
     const f = m.Frame.get(c);
     const s = f.s;
     var inner = r.inset(.all(10));
     var q: m.Str = "";
-    if (s.data.projects.len > 3) {
+    if (visibleCount(s) > 3) {
         const key = id("project.scope.query");
         const ed = try s.editor(key, "", false);
         if (c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = key;
         const result = try w.textInput(c, key, rect(inner.x, inner.y, inner.w, 36), ed, .{ .placeholder = s.local("Search projects…", "搜索项目…"), .font = .{ .px = 13 } });
         if (result.changed) s.project_scope_scroll.offset = 0;
-        q = ed.text();
+        q = std.mem.trim(u8, ed.text(), " \t");
         inner = inner.inset(.{ .top = 42 });
     }
     var list = try Pane.begin(f, inner, inner.w, id("project.scope.list"), &s.project_scope_scroll);
     defer list.restore();
-    for ([_]bool{ false, true }) |archived_pass| {
-        var drew_heading = false;
-        for (s.data.projects) |pr| {
-            if (pr.Archived != archived_pass) continue;
-            if (!matches(pr.Name, q) and !matches(pr.Path, q)) continue;
-            if (archived_pass and !drew_heading) {
-                const hdr = list.spacedRow(20, 2);
-                if (!hdr.intersect(inner).isEmpty()) {
-                    try c.labelWeight(hdr.inset(.symmetric(6, 0)), s.local("Archived", "已归档"), 10.5, .medium, c.palette.text_subtle, false);
-                }
-                drew_heading = true;
-            }
-            const key = m.keyed(id("project"), pr.ID);
-            const row = list.spacedRow(42, 2);
-            if (row.intersect(inner).isEmpty()) continue;
-            const hit = try c.control(w.childId(key, 10), row, true);
-            const sel = s.selected_project == key or (s.selected_project == null and s.data.projects.len > 0 and m.equal(s.data.projects[0].ID, pr.ID));
-            if (hit.hovered or sel) try ui.glass.paintGlassRowHighlight(c, row, 8, if (sel) 1 else 0, 1);
-            try paintProjectBadge(c, rect(row.x + 6, row.y + 9, 24, 24), pr);
-            const txt_r = row.inset(.{ .left = 36, .right = if (sel) 26 else 8 });
-            try c.labelWeight(rect(txt_r.x, row.y + 4, txt_r.w, 18), m.fallback(pr.Name, pr.Path), 12.5, .medium, c.palette.text, false);
-            try c.label(rect(txt_r.x, row.y + 22, txt_r.w, 15), pr.Path, 10.5, c.palette.text_subtle, false);
-            if (sel) try c.icon(.check, rect(row.right() - 20, row.y + 14.5, 13, 13), c.palette.accent);
-            if (hit.clicked) {
-                s.selected_project = key;
-                s.project_scope_open = false;
-                s.project_icon_pop_open = false;
-                s.project_confirm_delete = null;
-                c.requestFrame();
-            }
+    for (s.data.projects) |pr| {
+        if (pr.Archived or (!matches(pr.Name, q) and !matches(pr.Path, q))) continue;
+        const key = projectKey(pr);
+        const row = list.spacedRow(42, 2);
+        if (row.intersect(inner).isEmpty()) continue;
+        const hit = try c.control(w.childId(key, 10), row, true);
+        const sel = s.selected_project == key;
+        if (hit.hovered or sel) try ui.glass.paintGlassRowHighlight(c, row, 8, if (sel) 1 else 0, 1);
+        try paintProjectBadge(c, rect(row.x + 6, row.y + 9, 24, 24), pr);
+        const txt_r = row.inset(.{ .left = 38, .right = if (sel) 26 else 8 });
+        try c.labelWeight(rect(txt_r.x, row.y + 4, txt_r.w, 18), m.fallback(pr.Name, pr.Path), 12.5, .medium, c.palette.text, false);
+        try c.label(rect(txt_r.x, row.y + 22, txt_r.w, 15), pr.Path, 10.5, c.palette.text_subtle, false);
+        if (sel) try c.icon(.check, rect(row.right() - 20, row.y + 14.5, 13, 13), c.palette.accent);
+        if (hit.clicked) {
+            selectProject(s, key);
+            c.requestFrame();
         }
     }
+    if (list.y == list.start) try c.label(inner, s.local("No matching projects", "没有匹配的项目"), 12, c.palette.text_muted, true);
     try list.finish();
 }
 
-pub fn paintProjects(p: *Pane) !void {
+fn renameBody(c: *w.UiContext, r: w.Rect) !void {
+    const ctx: *ProjectPopCtx = @ptrCast(@alignCast(c.user_data.?));
+    const f = ctx.frame;
+    const s = f.s;
+    const pr = ctx.project;
+    const key = projectKey(pr);
+    const name_key = w.childId(key, 20);
+    const ed = try s.editor(name_key, pr.Name, false);
+    const inner = r.inset(.all(14));
+    try c.labelWeight(rect(inner.x, inner.y, inner.w, 18), s.local("Project name", "项目名称"), 13, .semibold, c.palette.text, false);
+    if (c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = name_key;
+    const inp = try w.textInput(c, name_key, rect(inner.x, inner.y + 26, inner.w, 32), ed, .{ .font = .{ .px = 13 } });
+    const buttons = rect(inner.x, inner.bottom() - 28, inner.w, 28);
+    const folder = std.fs.path.basename(pr.Path);
+    if (try l.glassButton(c, w.childId(key, 21), l.column(buttons, 0, 2, 8), s.local("Folder name", "使用目录名"), .rotate_ccw, folder.len != 0))
+        try ed.setText(folder);
+    const name = std.mem.trim(u8, ed.text(), " \t");
+    const save = try l.accentButton(c, w.childId(key, 19), l.column(buttons, 1, 2, 8), s.local("Save", "保存"), null, name.len != 0);
+    if ((save or inp.submitted) and name.len != 0) {
+        if (!m.equal(pr.Name, name)) try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .Name = name } });
+        s.menu = null;
+        c.requestFrame();
+    }
+}
+
+fn openProjectFolder(c: *w.UiContext, path: m.Str) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+    dir.close(io);
+    try ui.platform.openPath(c.temp(), path);
+}
+
+fn identity(p: *Pane, r: w.Rect, pr: pcol.Project) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const key = projectKey(pr);
+    const badge = rect(r.x, r.y + 2, 48, 48);
+    const icon_hit = try c.control(w.childId(key, 22), badge, true);
+    try paintProjectBadge(c, badge, pr);
+    if (icon_hit.focused and c.focus_visible) try c.border(badge, 13, @splat(0), c.palette.focus, 1.5);
+    const dot = rect(badge.right() - 14, badge.bottom() - 14, 19, 19);
+    try c.border(dot, 9.5, c.palette.panel_opaque, c.palette.border_subtle, 1 / c.scale);
+    try c.icon(.palette, l.centered(dot, 12, 12), if (icon_hit.hovered) c.palette.accent else c.palette.icon_muted);
+    if (icon_hit.clicked) {
+        s.project_icon_pop_open = !s.project_icon_pop_open;
+        c.requestFrame();
+    }
+    const name = m.fallback(pr.Name, pr.Path);
+    const size = try c.text.measure(name, .{ .px = 17 * c.scale, .weight = .semibold }, 0);
+    const left = badge.right() + 16;
+    const scope = rect(left - 6, r.y - 2, @min(@ceil(size.width / c.scale) + 34, r.right() - left - 26), 29);
+    const switcher = try l.shellButton(c, id("project.scope"), scope);
+    try c.labelWeight(scope.inset(.{ .left = 6, .right = 24 }), name, 17, .semibold, c.palette.text, false);
+    try c.icon(.chevron_down, rect(scope.right() - 19, scope.y + 7.5, 14, 14), c.palette.icon_muted);
+    if (switcher.clicked) {
+        s.project_scope_open = !s.project_scope_open;
+        s.project_scope_scroll = .{};
+        try (try s.editor(id("project.scope.query"), "", false)).setText("");
+        c.requestFrame();
+    }
+    const edit = rect(scope.right() + 2, scope.y + 1, 26, 26);
+    const edit_key = w.childId(key, 18);
+    if ((try w.iconButton(c, edit_key, edit, .pencil, .{ .tooltip = s.local("Rename project", "重命名项目") })).clicked) {
+        try (try s.editor(w.childId(key, 20), pr.Name, false)).setText(pr.Name);
+        s.menu = edit_key;
+        c.requestFrame();
+    }
+    if (pr.Path.len > 0) {
+        const path = try git.pathLabel(f, rect(left, r.y + 27, r.right() - left - 60, 24), pr.Path);
+        const copy = rect(path.right() + 5, path.y - 1, 26, 26);
+        if ((try w.iconButton(c, m.keyed(id("project.checkout.copy"), pr.ID), copy, .copy, .{ .tooltip = s.local("Copy path", "复制路径") })).clicked) try l.copyText(f, pr.Path);
+        const open = rect(copy.right() + 1, copy.y, 26, 26);
+        if ((try w.iconButton(c, m.keyed(id("project.checkout.open"), pr.ID), open, .folder_open, .{ .tooltip = s.local("Open folder", "打开文件夹"), .disabled = !std.fs.path.isAbsolute(pr.Path) })).clicked) {
+            openProjectFolder(c, pr.Path) catch |err| try l.banner(p, @errorName(err), .danger);
+        }
+    }
+
+    const scope_key = id("project.scope.popover");
+    if (s.project_scope_open or w.popoverMounted(c, scope_key)) {
+        const n = visibleCount(s);
+        const height = 28 + @min(300, l.num(n) * 44) + @as(f32, if (n > 3) 42 else 0);
+        _ = try w.popover(c, scope_key, scope, .{ .w = 344, .h = height, .shadow_y = 14, .shadow_blur = 34 }, &s.project_scope_open, projectScopes);
+    }
+    var ctx = ProjectPopCtx{ .frame = f, .project = pr };
+    const old_ud = c.user_data;
+    c.user_data = &ctx;
+    defer c.user_data = old_ud;
+    const icon_pop_id = w.childId(key, 23);
+    if (s.project_icon_pop_open or w.popoverMounted(c, icon_pop_id))
+        _ = try w.popover(c, icon_pop_id, badge, .{ .w = 284, .h = 266 }, &s.project_icon_pop_open, projectIconPopoverBody);
+    const rename_key = w.childId(key, 17);
+    var renaming = s.menu == edit_key;
+    if (renaming or w.popoverMounted(c, rename_key)) {
+        _ = try w.popover(c, rename_key, edit, .{ .w = 316, .h = 126 }, &renaming, renameBody);
+        if (!renaming and s.menu == edit_key) s.menu = null;
+    }
+}
+
+fn projectHeader(p: *Pane, pr: pcol.Project) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    if (s.data.projects.len == 0) {
-        const card = p.row(164);
-        try l.glassCard(c, card);
-        const tile = rect(card.x + (card.w - 40) / 2, card.y + 18, 40, 40);
-        try c.box(tile, 10, c.palette.accent_surface);
-        try c.icon(.folder, l.centered(tile, 20, 20), c.palette.accent);
-        try c.labelWeight(rect(card.x, tile.bottom() + 8, card.w, 22), s.local("No projects yet", "暂无项目"), 14, .semibold, c.palette.text, true);
-        if (try l.glassButton(c, id("projects.add"), l.centered(rect(card.x, tile.bottom() + 40, card.w, 32), 136, 28), s.local("Add project", "添加项目"), .plus, true)) try s.showProjectPicker();
-        return;
-    }
-    // Active project selector strip (when multiple projects exist)
-    var active = s.data.projects[0];
-    if (s.selected_project) |sel_key| {
-        for (s.data.projects) |proj| if (m.keyed(id("project"), proj.ID) == sel_key) {
-            active = proj;
-            break;
-        };
-    }
-    const add_lbl = s.local("Add project", "添加项目");
-    const add_w = try l.buttonWidth(c, add_lbl, .plus);
-    const scope_total = @min(p.body.w, @min(260, p.body.w * 0.48) + 8 + add_w);
-    const scope_row = try p.flatRow(s.local("Applying settings for", "正在设置项目"), "", scope_total, 32, false);
-    const scope = rect(scope_row.x, scope_row.y, @max(110, scope_row.w - add_w - 8), 32);
-    if (!scope_row.intersect(p.view).isEmpty()) {
-        const hit = try c.control(id("project.scope"), scope, true);
-        const pal = c.palette;
-        const fill = if (hit.pressed) pal.surface_pressed else ui.glass.glassControlBg(pal, hit.hovered or s.project_scope_open);
-        const edge = if (hit.focused and c.focus_visible) pal.focus else if (s.project_scope_open) alpha(pal.accent, 0.75) else if (hit.hovered) pal.border_strong else ui.glass.glassCardBorder(pal);
-        try c.border(scope, 8, fill, edge, 1 / c.scale);
-        try paintProjectBadge(c, rect(scope.x + 8, scope.y + 7, 18, 18), active);
-        try c.labelWeight(scope.inset(.{ .left = 32, .right = 26 }), m.fallback(active.Name, active.Path), 12.5, .medium, pal.text, false);
-        try c.icon(.chevron_down, rect(scope.right() - 20, scope.y + (scope.h - 12.5) / 2, 12.5, 12.5), pal.icon_muted);
-        if (hit.clicked) {
-            s.project_scope_open = !s.project_scope_open;
-            s.project_scope_scroll = .{};
-            try (try s.editor(id("project.scope.query"), "", false)).setText("");
+    const key = projectKey(pr);
+    const pin = if (pr.Pinned) s.tr(.unpin) else s.tr(.pin);
+    const pin_w = try l.buttonWidth(c, pin, .pin);
+    const archive = s.tr(.archive);
+    const archive_w = try l.buttonWidth(c, archive, .archive);
+    const tools_w = pin_w + archive_w + 46;
+    const compact = p.body.w < tools_w + 280;
+    p.pad(16);
+    const r = p.spacedRow(if (compact) 94 else 52, 16);
+    if (!r.intersect(p.view).isEmpty()) {
+        try identity(p, rect(r.x, r.y, if (compact) r.w else r.w - tools_w - 16, 52), pr);
+        const actions = rect(if (compact) r.x else r.right() - tools_w, r.y + @as(f32, if (compact) 64 else 11), tools_w, 30);
+        if (try l.glassButton(c, w.childId(key, 0), rect(actions.x, actions.y, pin_w, 30), pin, .pin, true))
+            try f.emit(.{ .project_pin = .{ .id = pr.ID, .enabled = !pr.Pinned } });
+        if (try l.glassButton(c, w.childId(key, 1), rect(actions.x + pin_w + 8, actions.y, archive_w, 30), archive, .archive, true)) {
+            s.project_confirm_delete = null;
+            try f.emit(.{ .project_archive = .{ .id = pr.ID, .enabled = true } });
+            s.project_archive_target = key;
         }
-        const add_r = rect(scope_row.right() - add_w, scope_row.y + 2, add_w, 28);
-        if (try l.glassButton(c, id("projects.add.top"), add_r, add_lbl, .plus, true)) try s.showProjectPicker();
-    }
-    if (s.project_scope_open or w.popoverMounted(c, id("project.scope.popover"))) {
-        const height = 24 + @min(300, l.num(s.data.projects.len) * 44 + 24) + @as(f32, if (s.data.projects.len > 3) 42 else 0);
-        _ = try w.popover(c, id("project.scope.popover"), scope, .{ .w = 312, .h = height, .shadow_y = 14, .shadow_blur = 34 }, &s.project_scope_open, projectScopes);
-    }
-    try l.banner(p, s.local("Project settings override your global defaults for new sessions in this repository.", "项目设置会覆盖此仓库内新建会话的全局默认配置。"), .info);
-
-    // Selected Project Detail: Name, Icon Picker, Default Session Config, Checkouts/Worktrees, Pin/Archive/2-step Delete
-    const pkey = m.keyed(id("project"), active.ID);
-    try p.section(try f.fmt("{s} · {s}", .{ s.local("Project settings", "项目设置"), m.fallback(active.Name, active.Path) }));
-
-    // Editable Project Name
-    const name_key = w.childId(pkey, 20);
-    const name_ed = try s.editor(name_key, active.Name, false);
-    const name_r = try p.flatRow(s.local("Project name", "项目名称"), active.Path, @min(280, p.body.w * 0.55), 32, true);
-    if (!name_r.intersect(p.view).isEmpty()) {
-        const inp = try w.textInput(c, name_key, rect(name_r.x, name_r.y, @min(240, name_r.w - 36), 32), name_ed, .{ .font = .{ .px = 13 } });
-        const focus = try c.memory(w.childId(name_key, 1));
-        const commit = inp.submitted or (focus.flag and !inp.focused);
-        focus.flag = inp.focused;
-        if (try l.glassButton(c, w.childId(pkey, 21), rect(name_r.right() - 32, name_r.y, 32, 32), "", .rotate_ccw, true)) {
-            const folder = std.fs.path.basename(active.Path);
-            try name_ed.setText(folder);
-            try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .Name = folder } });
-        } else if (commit and !m.equal(name_ed.text(), active.Name)) {
-            const trimmed = std.mem.trim(u8, name_ed.text(), " \t");
-            if (trimmed.len > 0) try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .Name = trimmed } });
-        }
-    }
-
-    // Custom Icon Picker
-    const icon_r = try p.flatRow(s.local("Project icon", "项目图标"), s.local("Customize monogram initials, symbol, and badge color.", "自定义字母缩写、符号与徽章配色。"), 156, 30, true);
-    if (!icon_r.intersect(p.view).isEmpty()) {
-        try paintProjectBadge(c, rect(icon_r.x, icon_r.y + 2, 26, 26), active);
-        const trig = rect(icon_r.x + 34, icon_r.y + 1, icon_r.w - 34, 28);
-        if (try l.glassButton(c, w.childId(pkey, 22), trig, s.local("Choose icon", "选择图标"), .palette, true)) {
-            s.project_icon_pop_open = !s.project_icon_pop_open;
+        if ((try w.iconButton(c, w.childId(key, 2), rect(actions.right() - 30, actions.y, 30, 30), .trash, .{ .tooltip = s.local("Remove project", "移除项目"), .active = s.project_confirm_delete == key })).clicked) {
+            s.project_confirm_delete = if (s.project_confirm_delete == key) null else key;
             c.requestFrame();
         }
-        const icon_pop_id = w.childId(pkey, 23);
-        var icon_open = s.project_icon_pop_open;
-        if (icon_open or w.popoverMounted(c, icon_pop_id)) {
-            var pop_ctx = IconPopCtx{ .frame = f, .project = active };
-            const old_ud = c.user_data;
-            c.user_data = &pop_ctx;
-            defer c.user_data = old_ud;
-            _ = try w.popover(c, icon_pop_id, trig, .{ .w = 284, .h = 266 }, &icon_open, projectIconPopoverBody);
-            if (!icon_open and s.project_icon_pop_open) s.project_icon_pop_open = false;
+    }
+    if (s.project_confirm_delete == key) {
+        try p.cardDivider();
+        const cancel = s.tr(.cancel);
+        const remove = s.local("Confirm removal", "确认移除");
+        const cw = try l.buttonWidth(c, cancel, null);
+        const rw = try l.buttonWidth(c, remove, .trash);
+        const area = try p.flatRow(s.local("Remove this project?", "移除此项目？"), s.local("Local files will be kept.", "本地文件会保留。"), cw + rw + 8, 28, false);
+        if (try l.glassButton(c, w.childId(key, 3), rect(area.x, area.y, cw, 28), cancel, null, true)) s.project_confirm_delete = null;
+        if (try l.dangerGlassButton(c, w.childId(key, 4), rect(area.right() - rw, area.y, rw, 28), remove, .trash, true)) {
+            s.project_confirm_delete = null;
+            try f.emit(.{ .project_remove = pr.ID });
         }
     }
+}
 
-    // Default Session Config (runtime / model / effort / service_tier / workspace_mode)
-    const area = try p.flatRow(s.local("Default model and thinking level", "默认模型与思考等级"), "", @min(384, p.body.w), 30, true);
-    const custom = active.DefaultRuntime.len > 0 or active.DefaultModel.len > 0 or active.DefaultEffort.len > 0;
-    if (!area.intersect(p.view).isEmpty() and custom and try l.pickerReset(c, w.childId(pkey, 26), rect(area.right() - 65, area.y + 2, 65, 26), s.local("Reset", "重置"))) try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .ResetModelDefaults = true } });
-    if (try l.modelPicker(p, w.childId(pkey, 24), area.inset(.{ .right = if (custom) 72 else 0 }), .{ .provider = active.DefaultRuntime, .model = active.DefaultModel, .effort = active.DefaultEffort }, s.local("Global default", "全局默认"), true)) |pick| {
-        try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .DefaultRuntime = pick.provider, .DefaultModel = pick.model, .DefaultEffort = pick.effort } });
-    }
+fn defaultField(p: *Pane, r: w.Rect, title: m.Str) !w.Rect {
+    const c = p.f.c;
+    try c.labelWeight(rect(r.x, r.y, r.w, 18), title, 12.5, .medium, c.palette.text, false);
+    return rect(r.x, r.y + 26, r.w, 31);
+}
+
+fn defaults(p: *Pane, pr: pcol.Project) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const key = projectKey(pr);
+    try p.section(s.local("Session defaults", "新会话默认设置"));
+    p.pad(16);
+    const wide = p.body.w >= 650;
+    const row = p.spacedRow(57, 16);
+    const pair = if (wide) row.inset(.{ .left = row.w * 0.37 + 16 }) else p.spacedRow(57, 16);
+    const model = if (wide) rect(row.x, row.y, pair.x - row.x - 16, row.h) else row;
+    const custom = pr.DefaultRuntime.len > 0 or pr.DefaultModel.len > 0 or pr.DefaultEffort.len > 0;
+    const area = try defaultField(p, model, s.local("Model & reasoning", "模型与思考等级"));
+    if (custom and (try w.iconButton(c, w.childId(key, 26), rect(model.right() - 24, model.y - 3, 24, 24), .rotate_ccw, .{ .tooltip = s.local("Reset model defaults", "重置模型默认设置") })).clicked)
+        try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .ResetModelDefaults = true } });
+    if (try l.modelPicker(p, w.childId(key, 24), area, .{ .provider = pr.DefaultRuntime, .model = pr.DefaultModel, .effort = pr.DefaultEffort }, s.local("Global default", "全局默认"), true)) |pick|
+        try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .DefaultRuntime = pick.provider, .DefaultModel = pick.model, .DefaultEffort = pick.effort } });
+
+    const tier = try defaultField(p, l.column(pair, 0, 2, 16), s.tr(.service_tier));
     const tiers = [_]m.Str{ "", "standard", "fast" };
-    const tier_labels = [_]m.Str{ s.local("Default", "默认"), s.local("Standard", "标准"), s.local("Fast", "极速") };
-    if (try p.segmentAt(w.childId(pkey, 28), try p.flatRow(s.tr(.service_tier), "", 210, 30, true), &tier_labels, l.selected(&tiers, active.DefaultServiceTier))) |ti| {
-        try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .DefaultServiceTier = tiers[ti] } });
-    }
-    const is_git_repo = active.GitRoot.len > 0 or active.Branch.len > 0;
-    if (is_git_repo) {
-        const ws_modes = [_]m.Str{ "", "worktree", "local" };
-        const ws_labels = [_]m.Str{ s.local("Auto", "自动"), s.local("Worktree", "工作树"), s.local("Local", "本地目录") };
-        const cur_ws = if (m.equal(active.WorkspaceMode, "direct")) "local" else active.WorkspaceMode;
-        if (try p.segmentAt(w.childId(pkey, 29), try p.flatRow(s.tr(.workspace_mode), "", 220, 31, false), &ws_labels, l.selected(&ws_modes, cur_ws))) |wi| {
-            try f.emit(.{ .project_update = .{ .ProjectID = active.ID, .WorkspaceMode = ws_modes[wi] } });
-        }
+    const labels = [_]m.Str{ s.local("Default", "默认"), s.local("Standard", "标准"), s.local("Fast", "极速") };
+    if (try p.segmentAt(w.childId(key, 28), tier, &labels, l.selected(&tiers, pr.DefaultServiceTier))) |i|
+        try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .DefaultServiceTier = tiers[i] } });
+    const ws = try defaultField(p, l.column(pair, 1, 2, 16), s.tr(.workspace_mode));
+    if (git.isRepository(pr)) {
+        const modes = [_]m.Str{ "", "worktree", "local" };
+        const names = [_]m.Str{ s.local("Auto", "自动"), s.local("Worktree", "工作树"), s.local("Local", "本地目录") };
+        const mode = if (m.equal(pr.WorkspaceMode, "direct")) "local" else pr.WorkspaceMode;
+        if (try p.segmentAt(w.childId(key, 29), ws, &names, l.selected(&modes, mode))) |i|
+            try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .WorkspaceMode = modes[i] } });
     } else {
-        const plain_r = try p.flatRow(s.tr(.workspace_mode), s.local("Non-Git directory runs directly in the local folder.", "非 Git 目录将直接在本地文件夹中运行。"), 148, 24, false);
-        if (!plain_r.intersect(p.view).isEmpty()) {
-            try w.badge(c, rect(plain_r.right() - 136, plain_r.y + 2, 136, 20), s.local("Plain folder mode", "普通文件夹模式"), .neutral);
-        }
+        try c.icon(.folder, rect(ws.x, ws.y + 8, 15, 15), c.palette.icon_muted);
+        try c.label(ws.inset(.{ .left = 22 }), s.local("Local folder", "本地目录"), 12.5, c.palette.text_muted, false);
     }
+    try @import("extensions_tab.zig").projectOverrides(p, pr);
+    try p.endSection();
+}
 
-    try @import("extensions_tab.zig").projectOverrides(p, active);
-    // Checkouts / Worktrees Card
-    try p.section(s.local("Checkouts & worktrees", "Git 检出与工作树"));
-    if (active.Path.len > 0) {
-        const copy = s.local("Copy", "复制");
-        const open = s.local("Open folder", "打开文件夹");
-        const copy_w = try l.buttonWidth(c, copy, .copy);
-        const open_w = try l.buttonWidth(c, open, .folder_open);
-        const action = try p.flatRow(s.local("Local checkout", "本地检出"), active.Path, copy_w + 6 + open_w, 28, true);
-        if (!action.intersect(p.view).isEmpty()) {
-            if (try l.glassButton(c, m.keyed(id("project.checkout.copy"), active.ID), rect(action.x, action.y, copy_w, 28), copy, .copy, true)) try l.copyText(f, active.Path);
-            if (try l.glassButton(c, m.keyed(id("project.checkout.open"), active.ID), rect(action.right() - open_w, action.y, open_w, 28), open, .folder_open, std.fs.path.isAbsolute(active.Path))) {
-                const io = std.Io.Threaded.global_single_threaded.io();
-                if (std.Io.Dir.openDirAbsolute(io, active.Path, .{})) |directory| {
-                    var dir = directory;
-                    dir.close(io);
-                    ui.platform.openPath(c.temp(), active.Path) catch |err| try l.banner(p, @errorName(err), .danger);
-                } else |err| try l.banner(p, @errorName(err), .danger);
+fn details(p: *Pane) !void {
+    const c = p.f.c;
+    const s = p.f.s;
+    for (s.data.projects) |pr| {
+        if (pr.Archived or s.selected_project != projectKey(pr)) continue;
+        try p.beginSection();
+        try projectHeader(p, pr);
+        if (git.isRepository(pr)) try git.paint(p, pr);
+        try p.endSection();
+        try defaults(p, pr);
+        return;
+    }
+    const card = p.row(188);
+    try l.glassCard(c, card);
+    const tile = rect(card.x + (card.w - 40) / 2, card.y + 28, 40, 40);
+    try c.box(tile, 10, c.palette.accent_surface);
+    try c.icon(.folder, l.centered(tile, 20, 20), c.palette.accent);
+    try c.labelWeight(rect(card.x, tile.bottom() + 10, card.w, 22), s.local("No active projects", "暂无活跃项目"), 14, .semibold, c.palette.text, true);
+    if (try l.accentButton(c, id("projects.add"), l.centered(rect(card.x, tile.bottom() + 52, card.w, 32), 136, 30), s.local("Add project", "添加项目"), .plus, true)) try s.showProjectPicker();
+}
+
+pub fn paintProjects(p: *Pane) !void {
+    const c = p.f.c;
+    const s = p.f.s;
+    if (s.project_exit) |*exit| {
+        if (c.scheduler.reduce_motion or c.instant_transition) exit.tween.snap();
+        // The first frame can follow a long idle period or a slow snapshot.
+        if (!c.paused() and c.serial != exit.frame) _ = exit.tween.step(c.dt);
+        if (exit.tween.active) {
+            for (s.data.projects) |pr| {
+                if (pr.Archived and projectKey(pr) == exit.key) {
+                    if (!c.paused()) c.animate();
+                    return archiveTransition(p, pr, @floatCast(exit.tween.value));
+                }
             }
         }
+        s.project_exit = null;
     }
-    if (active.GitRoot.len > 0 and !m.equal(active.GitRoot, active.Path)) try g.detailPair(p, s.local("Git root", "Git 根目录"), active.GitRoot);
-    try g.detailPair(p, s.local("Branch", "当前分支"), m.fallback(active.Branch, "—"));
-    if (active.BaseCommit.len > 0) try g.detailPair(p, s.local("Base commit", "基准提交"), active.BaseCommit[0..@min(active.BaseCommit.len, 10)]);
-    try g.detailPair(p, s.local("Working tree", "工作树状态"), if (active.HasChanges) s.local("Modified", "有未提交更改") else s.local("Clean", "干净"));
-    var wt_count: usize = 0;
-    for (s.data.threads) |th| {
-        if (m.equal(th.ProjectID, active.ID) and th.Worktree.len > 0) {
-            wt_count += 1;
-            const path_row = try p.flatRow(m.fallback(th.Branch, m.fallback(th.Title, th.ID)), th.Worktree, 78, 28, true);
-            if (!path_row.intersect(p.view).isEmpty() and try l.glassButton(c, m.keyed(pkey, th.ID), path_row, s.local("Copy", "复制"), .copy, true)) try l.copyText(f, th.Worktree);
-        }
-    }
-    if (wt_count == 0) try p.note(s.local("No active isolated worktrees for this project.", "该项目暂无活跃的隔离工作树。"));
+    try details(p);
+}
 
-    // Pin / Archive / 2-step Delete confirmation
-    try p.cardDivider();
-    const act_r = p.actionRow(30);
-    if (!act_r.intersect(p.view).isEmpty()) {
-        const c0 = l.column(act_r, 0, 3, 8);
-        const c1 = l.column(act_r, 1, 3, 8);
-        const c2 = l.column(act_r, 2, 3, 8);
-        if (try l.glassButton(c, w.childId(pkey, 0), c0, if (active.Pinned) s.tr(.unpin) else s.tr(.pin), .pin, true)) {
-            try f.emit(.{ .project_pin = .{ .id = active.ID, .enabled = !active.Pinned } });
-        }
-        if (try l.glassButton(c, w.childId(pkey, 1), c1, if (active.Archived) s.local("Unarchive", "取消归档") else s.tr(.archive), .archive, true)) {
-            try f.emit(.{ .project_archive = .{ .id = active.ID, .enabled = !active.Archived } });
-        }
-        const confirming = s.project_confirm_delete == pkey;
-        const del_r = c2;
-        const del_lbl = if (confirming) s.local("Confirm remove", "确认移除") else s.local("Remove", "移除");
-        const del_clicked = if (confirming)
-            try l.dangerGlassButton(c, w.childId(pkey, 2), del_r, del_lbl, .trash, true)
-        else
-            try l.glassButton(c, w.childId(pkey, 2), del_r, del_lbl, .trash, true);
-        if (del_clicked) {
-            if (confirming) {
-                s.project_confirm_delete = null;
-                try f.emit(.{ .project_remove = active.ID });
-            } else {
-                s.project_confirm_delete = pkey;
-                c.requestFrame();
-            }
-        }
+fn archiveTransition(p: *Pane, pr: pcol.Project, progress: f32) !void {
+    const c = p.f.c;
+    const s = p.f.s;
+    const card = rect(p.body.x, p.y, p.body.w, 84);
+    var outgoing = p.*;
+    // No hit targets for the departing card, or the incoming archive button
+    // while it slides into the same position.
+    const num_regions = c.layer.regions.items.len;
+    const events = c.events;
+    c.events = .empty;
+    defer {
+        c.events = events;
+        c.layer.regions.shrinkRetainingCapacity(num_regions);
     }
-    if (s.project_confirm_delete == pkey) {
-        try l.banner(p, s.local("Click Confirm remove again to unregister this project from Kephal (local files are preserved).", "再次点击“确认移除”将从 Kephal 移除此项目（本地文件不会被删除）。"), .warning);
-    }
+    const first = c.scene.items.items.len;
+    const clips = c.scene.clips.items.len;
+    const show = std.math.clamp((progress - 0.46) / 0.54, 0, 1);
+    const rise = (1 - show) * (1 - show);
+    try details(p);
+    c.scene.applyPoseAndOpacity(first, clips, 0, 14 * rise * c.scale, 1, 1, 0, 0, 1 - rise);
+
+    const t = @min(1, progress / 0.65);
+    if (t >= 1) return;
+    const start = c.scene.items.items.len;
+    const clip_start = c.scene.clips.items.len;
+    try outgoing.beginSection();
+    outgoing.pad(card.h);
+    try paintProjectBadge(c, rect(card.x + 16, card.y + 18, 48, 48), pr);
+    try c.labelWeight(card.inset(.{ .left = 80, .right = 156 }), m.fallback(pr.Name, pr.Path), 17, .semibold, c.palette.text, false);
+    const target = rect(card.right() - 132, card.y + 25, 112, 34);
+    try c.box(target, 10, c.palette.accent_surface);
+    try c.icon(.archive, rect(target.x + 12, target.y + 9 + 3 * @sin(t * std.math.pi), 16, 16), c.palette.accent);
+    try c.labelWeight(target.inset(.{ .left = 34, .right = 6 }), s.local("Archived", "已归档"), 12.5, .semibold, c.palette.accent, true);
+    if (git.isRepository(pr)) try git.paint(&outgoing, pr);
+    try outgoing.endSection();
+    const scale = 1 - 0.22 * t * t;
+    c.scene.applyPoseAndOpacity(start, clip_start, 0, 0, scale, scale, (target.x + 20) * c.scale, (target.y + 17) * c.scale, 1 - t * t);
+    const form = c.scene.items.items.len;
+    const form_clips = c.scene.clips.items.len;
+    try defaults(&outgoing, pr);
+    c.scene.applyPoseAndOpacity(form, form_clips, 0, -12 * t * c.scale, 1, 1, 0, 0, (1 - t) * (1 - t));
 }
 
 const Backend = pcol.SandboxBackendOption;
@@ -984,4 +1097,150 @@ pub fn paintSandbox(p: *Pane) !void {
     } else if (should_save) {
         try f.emit(.{ .sandbox_save = cfg });
     }
+}
+
+const ProjectTest = struct {
+    state: *m.SettingsState,
+    archive: ?m.Toggle = null,
+    updates: usize = 0,
+
+    fn paint(c: *w.UiContext, r: w.Rect) !void {
+        const host: *ProjectTest = @ptrCast(@alignCast(c.user_data.?));
+        for (try m.paintSettingsModal(c, r, host.state)) |action| switch (action) {
+            .project_archive => |toggle| {
+                host.archive = toggle;
+                host.updates += 1;
+            },
+            else => {},
+        };
+    }
+
+    fn region(tester: *ui.tester.Tester, key: u64) ?w.Rect {
+        for (tester.ctx.layout.hitRegions()) |hit| {
+            if (hit.id == key) return hit.rect.intersect(hit.clip);
+        }
+        return null;
+    }
+
+    fn click(tester: *ui.tester.Tester, key: u64) !void {
+        const r = region(tester, key) orelse return error.MissingProjectControl;
+        try std.testing.expect(!r.isEmpty());
+        try tester.click(r.x + r.w / 2, r.y + r.h / 2);
+        try tester.advance(16);
+    }
+};
+
+test "project picker excludes archived projects and switches only after confirmed archive" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1150, 740, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = false;
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .projects;
+    var projects = [_]pcol.Project{
+        .{ .ID = "old", .Name = "Old", .Path = "/old", .Archived = true },
+        .{ .ID = "one", .Name = "One", .Path = "/one" },
+        .{ .ID = "two", .Name = "Two", .Path = "/two", .Branch = "main" },
+    };
+    state.data.projects = &projects;
+    state.data.active_project = "two";
+    state.selected_project = projectKey(projects[0]);
+    var host = ProjectTest{ .state = &state };
+    tester.setView(ProjectTest.paint, &host);
+    try tester.frame();
+    try t.expect(state.project_exit == null);
+    try tester.advance(400);
+    const one = projectKey(projects[1]);
+    const two = projectKey(projects[2]);
+    try t.expectEqual(two, state.selected_project.?);
+    try ProjectTest.click(tester, id("project.scope"));
+    try tester.advance(240);
+    try t.expect(ProjectTest.region(tester, w.childId(projectKey(projects[0]), 10)) == null);
+    try ProjectTest.click(tester, w.childId(one, 10));
+    try tester.advance(260);
+    try t.expectEqual(one, state.selected_project.?);
+    const archive = w.childId(one, 1);
+    const button = ProjectTest.region(tester, archive).?;
+    try ProjectTest.click(tester, archive);
+    try t.expect(host.archive.?.enabled and m.equal(host.archive.?.id, "one"));
+    try tester.advance(600);
+    try t.expect(state.project_exit == null and state.selected_project == one);
+    projects[1].Archived = true;
+    try tester.advance(750);
+    try t.expect(state.project_exit != null and state.selected_project == two);
+    try tester.click(button.x + 12, button.y + 12);
+    try tester.advance(100);
+    try t.expect(state.project_exit.?.tween.active);
+    try t.expect(ProjectTest.region(tester, w.childId(two, 1)) == null);
+    try tester.advance(350);
+    try tester.advance(300);
+    try t.expect(state.project_exit == null and ProjectTest.region(tester, w.childId(two, 1)) != null);
+    try t.expectEqual(1, host.updates);
+    try t.expect(!tester.frameRequested());
+
+    tester.ctx.scheduler.reduce_motion = true;
+    try ProjectTest.click(tester, w.childId(two, 1));
+    projects[2].Archived = true;
+    try tester.advance(16);
+    try t.expect(state.selected_project == null and state.project_exit == null);
+    try t.expect(ProjectTest.region(tester, id("project.scope")) == null);
+    try t.expect(ProjectTest.region(tester, id("projects.add")) != null);
+    try ProjectTest.click(tester, @import("settings_modal.zig").tabId(.archived));
+    try tester.advance(300);
+    try ProjectTest.click(tester, w.childId(m.keyed(id("archived.project"), "one"), 3));
+    try t.expect(!host.archive.?.enabled and m.equal(host.archive.?.id, "one"));
+    projects[1].Archived = false;
+    try ProjectTest.click(tester, @import("settings_modal.zig").tabId(.projects));
+    try tester.advance(16);
+    try t.expectEqual(one, state.selected_project.?);
+}
+
+test "project Git details stay bounded and copy complete values across pages" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 840, 720, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .projects;
+    state.prefs.Language = "en";
+    const pr = pcol.Project{ .ID = "project", .Name = "A", .Path = "/a", .GitRoot = "/a", .Branch = "feature/long-branch-name", .BaseCommit = "ab1234567890abcdef" };
+    state.data.projects = &.{pr};
+    var threads: [72]pcol.Thread = undefined;
+    var names: [72][48]u8 = undefined;
+    for (&threads, &names, 0..) |*th, *name, i| th.* = .{ .ProjectID = pr.ID, .Worktree = try std.fmt.bufPrint(name, "/src/trees/topic-{d}", .{i}), .Branch = "topic" };
+    state.data.threads = &threads;
+    var host = ProjectTest{ .state = &state };
+    tester.setView(ProjectTest.paint, &host);
+    try tester.frame();
+    try tester.advance(300);
+    const section = m.keyed(id("project.worktrees"), pr.ID);
+    const first = m.keyed(section, threads[0].Worktree);
+    const fifth = m.keyed(section, threads[4].Worktree);
+    const scroll = &state.pages[@backingInt(m.SettingsTab.projects)];
+    const collapsed = scroll.height;
+    try t.expect(ProjectTest.region(tester, first) == null);
+    try ProjectTest.click(tester, w.childId(section, 5));
+    try t.expectEqualStrings(pr.Branch, tester.clipboard.items);
+    try ProjectTest.click(tester, w.childId(section, 6));
+    try t.expectEqualStrings(pr.BaseCommit, tester.clipboard.items);
+    try ProjectTest.click(tester, section);
+    try tester.advance(16);
+    try t.expect(scroll.height <= collapsed + 210);
+    try t.expect(ProjectTest.region(tester, first) != null and ProjectTest.region(tester, fifth) == null);
+    try ProjectTest.click(tester, w.childId(section, 4));
+    try tester.advance(16);
+    try t.expect(ProjectTest.region(tester, first) == null);
+    try ProjectTest.click(tester, fifth);
+    try t.expectEqualStrings(threads[4].Worktree, tester.clipboard.items);
+    state.data.threads = threads[0..1];
+    try tester.advance(16);
+    try t.expect(ProjectTest.region(tester, first) != null);
+    state.data.threads = &.{};
+    try tester.advance(16);
+    try t.expectEqual(collapsed, scroll.height);
+    try t.expect(ProjectTest.region(tester, section) == null);
 }

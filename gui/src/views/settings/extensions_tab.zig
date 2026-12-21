@@ -1094,13 +1094,14 @@ pub fn projectOverrides(p: *Pane, project: pcol.Project) !void {
     var ov = original.map.get(path) orelse pcol.ProjectExtensionOverride{};
     const count = overrideCount(ov);
     const expanded = s.project_extensions_open == key;
-    try p.section(s.local("Project extension overrides", "项目扩展覆盖"));
+    try p.cardDivider();
     const rst_lbl = s.local("Reset overrides", "重置覆盖");
     const cfg_lbl = if (expanded) s.local("Hide", "收起") else s.local("Configure", "配置");
     const rst_w: f32 = if (count > 0) try l.buttonWidth(c, rst_lbl, .rotate_ccw) else 0;
     const cfg_w: f32 = try l.buttonWidth(c, cfg_lbl, .sliders_horizontal);
     const total_w: f32 = if (count > 0) rst_w + 8 + cfg_w else cfg_w;
-    const row = try p.flatRow(if (count == 0) s.local("Following global extension defaults", "沿用全局扩展默认设置") else try f.fmt("{d} {s}", .{ count, s.local("project-specific overrides", "项覆盖") }), s.local("Override individual skills, MCP servers, plugins or hooks for this repository and its worktrees.", "为此仓库及工作树单独配置技能、MCP、插件和钩子。"), @min(p.body.w, total_w), 28, expanded);
+    const summary = if (count == 0) s.local("Skills, MCP, plugins and hooks follow global settings.", "技能、MCP、插件和钩子沿用全局设置。") else try f.fmt("{d} {s}", .{ count, s.local("project-specific overrides", "项使用项目设置") });
+    const row = try p.flatRow(s.local("Project extensions", "项目扩展"), summary, @min(p.body.w, total_w), 28, expanded);
     var changed = false;
     if (!row.intersect(p.view).isEmpty()) {
         const cw = @min(row.w, cfg_w);
@@ -1151,7 +1152,6 @@ pub fn projectOverrides(p: *Pane, project: pcol.Project) !void {
             .legacy = config,
         } });
     }
-    try p.endSection();
 }
 fn listTitle(s: *m.SettingsState, kind: Kind) m.Str {
     return switch (kind) {

@@ -664,7 +664,8 @@ pub const SettingsState = struct {
     project_scope_open: bool = false,
     project_scope_scroll: Scroll = .{},
     project_icon_pop_open: bool = false,
-    project_icon_kind: u8 = 0,
+    project_archive_target: ?u64 = null,
+    project_exit: ?struct { key: u64, frame: u64, tween: core.motion.Tween } = null,
     project_confirm_delete: ?u64 = null,
     menu: ?u64 = null,
     confirm_restart: bool = false,
@@ -903,6 +904,8 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = @import("sandbox_projects.zig");
+    _ = @import("project_git.zig");
     _ = @import("settings_modal.zig");
     _ = model_studio;
     _ = model_picker;
