@@ -191,6 +191,49 @@ test "e2e: ctl restart is refused while a run is active and accepted with --forc
     try env.waitActiveRuns(0);
 }
 
+test "e2e: ctl restart preserves the running CLI shell and its input" {
+    if (!@import("../pty/keeper.zig").supported) return error.SkipZigTest;
+    const e2e = @import("e2e.zig");
+    const t = std.testing;
+    const a = t.allocator;
+    var env = try e2e.Env.init(a);
+    defer env.deinit();
+    try env.environ.put("SHELL", "/bin/sh");
+    try env.environ.put("KEPHAL_TEST_RUNTIME_DIR", env.bin_dir);
+    try env.startDaemon(&.{}, .ignore);
+
+    const tab = try env.rpc("cli.spawn",
+        \\{"initial_prompt":"kephal_test=preserved; echo before_$kephal_test"}
+    );
+    defer a.free(tab);
+    defer if (env.rpc("cli.close", tab)) |body| a.free(body) else |_| {};
+    const waitForOutput = struct {
+        fn wait(e: *e2e.Env, params: []const u8, marker: []const u8) !void {
+            const end = std.Io.Clock.awake.now(t.io).toMilliseconds() + 5000;
+            while (std.Io.Clock.awake.now(t.io).toMilliseconds() < end) {
+                const output = try e.rpc("cli.capture", params);
+                defer e.a.free(output);
+                if (std.mem.indexOf(u8, output, marker) != null) return;
+                try t.io.sleep(.fromMilliseconds(20), .awake);
+            }
+            return error.MissingShellOutput;
+        }
+    }.wait;
+    try waitForOutput(&env, tab, "before_preserved");
+    var restart = try env.run(&.{ "ctl", "restart", "--force" }, null);
+    defer restart.deinit(a);
+    try t.expectEqual(@as(?u8, 0), restart.code);
+
+    // Only the original shell has this local variable. A freshly spawned
+    // shell and the terminal's input echo cannot produce the expected line.
+    const id = try std.json.parseFromSlice(struct { block_id: []const u8 }, a, tab, .{ .ignore_unknown_fields = true });
+    defer id.deinit();
+    const send = try std.json.Stringify.valueAlloc(a, .{ .block_id = id.value.block_id, .kind = "text", .value = "echo after_$kephal_test\n" }, .{});
+    defer a.free(send);
+    a.free(try env.rpc("cli.send", send));
+    try waitForOutput(&env, tab, "after_preserved");
+}
+
 test "e2e: restart cancels a silent CLI probe without caching a failed runtime" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const e2e = @import("e2e.zig");
