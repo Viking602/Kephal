@@ -231,7 +231,6 @@ pub const workflow_guidance =
     "Start with status (and check_permissions on macOS). Reuse these schemas; CLI flags are not MCP arguments. " ++
     "Find open windows with list_windows using query, process_name, workspace_root, pid, or on_screen_only; reuse known pid/window_id instead of guessing app names and read identity.hints. " ++
     "To find or launch an app, use list_apps (optionally with query or running_only) and launch_app: on Windows prefer aumid for UWP/packaged apps or launch_path/path for desktop apps; on macOS prefer bundle_id; name is a portable fallback. " ++
-    (if (is_macos) "For off-screen work on macOS, use agent_display (action:create) and set_window_frame on a dedicated agent window within the returned x/y/width/height. Keep delivery_mode:background. Use action:list to check this session's displays. Close or restore the window before action:remove with its display_id. " else "") ++
     "Inspect one exact window with get_window_state (include_screenshot:false for fast text/AX reads, since:\"latest\" for incremental diffs, timeout_ms if a large tree truncates), then act with observe:{} to return the next usable snapshot in the same call (observe:{include_screenshot:true} for visual evidence), or postcondition for an explicit assertion. " ++
     "Keep query/max_elements/max_depth stable; narrow with query and broaden only if needed. Use bring_to_front only when a minimized window needs restoring for screenshots or foreground input. " ++
     "Window actions require pid; include window_id whenever known, always for coordinates within the window. Use invoke_menu for native application menus and set_window_frame to move/resize windows without moving the real pointer. " ++
@@ -243,19 +242,8 @@ pub const workflow_guidance =
     "Foreground input is refused while the person is using this computer (USER_INPUT_ACTIVE). Keep working without their pointer: background delivery, window-local coordinates, double_click, invoke_menu, set_value, set_window_frame, or files and CLI tools; wait or ask them only when none of these can do it. " ++
     "Never replay input after cancellation or uncertain delivery. Record/replay only when explicitly requested.";
 
-fn toolAvailable(name: []const u8) bool {
-    return is_macos or !std.mem.eql(u8, name, "agent_display");
-}
-
-/// Missing tools are not callable. A mixed tool advertises the safer write classification.
-pub fn toolReadOnly(a: Allocator, name: []const u8, args: ?std.json.Value) !?bool {
-    if (!toolAvailable(name)) return null;
-    if (std.mem.eql(u8, name, "agent_display")) {
-        const params = args orelse return false;
-        if (params != .object) return false;
-        const action = params.object.get("action") orelse return false;
-        return action == .string and std.mem.eql(u8, action.string, "list");
-    }
+/// Missing tools are not callable.
+pub fn toolReadOnly(a: Allocator, name: []const u8) !?bool {
     const Entry = struct { name: []const u8, readOnly: bool = false };
     const catalog = try std.json.parseFromSlice([]const Entry, a, assets.cua_schemas_json, .{ .ignore_unknown_fields = true });
     defer catalog.deinit();
@@ -280,7 +268,7 @@ pub fn listToolsSummaryJsonAlloc(a: Allocator) ![]u8 {
         if (item != .object) continue;
         const obj = item.object;
         const name = if (obj.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
-        if (name.len == 0 or !toolAvailable(name)) continue;
+        if (name.len == 0) continue;
         const desc = if (obj.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
         const read_only = if (obj.get("readOnly")) |rv| (rv == .bool and rv.bool) else false;
 
@@ -305,7 +293,7 @@ pub fn listToolsSummaryJsonAlloc(a: Allocator) ![]u8 {
 
 /// Progressive-disclosure `computer.list_tools`: returns either full catalog or filtered schemas.
 pub fn listToolsJsonAlloc(a: Allocator, filter_names: []const []const u8) ![]u8 {
-    if (is_macos and filter_names.len == 0) return a.dupe(u8, assets.cua_schemas_json);
+    if (filter_names.len == 0) return a.dupe(u8, assets.cua_schemas_json);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, a, assets.cua_schemas_json, .{});
     defer parsed.deinit();
@@ -318,8 +306,7 @@ pub fn listToolsJsonAlloc(a: Allocator, filter_names: []const []const u8) ![]u8 
     for (parsed.value.array.items) |item| {
         if (item != .object) continue;
         const name = if (item.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
-        if (!toolAvailable(name)) continue;
-        var matched = filter_names.len == 0;
+        var matched = false;
         for (filter_names) |want| {
             if (std.mem.eql(u8, want, name)) {
                 matched = true;
@@ -1227,7 +1214,7 @@ test "CUA @embedFile catalog filtering and ComputerStatusState golden fixture sc
     const all = try listToolsJsonAlloc(a, &.{});
     defer a.free(all);
     try std.testing.expect(all.len > 10_000);
-    try std.testing.expectEqual(is_macos, std.mem.indexOf(u8, all, "agent_display") != null);
+    try std.testing.expect(try toolReadOnly(a, "agent_display") == null);
 
     const status = try statusJsonAlloc(a, true, "");
     defer a.free(status);
@@ -1249,16 +1236,13 @@ test "CUA listToolsResponseJsonAlloc returns compact index with workflow and ful
     try std.testing.expect(cp.value.object.get("workflow").?.string.len > 100);
     try std.testing.expect(cp.value.object.get("hint") != null);
     const summary_tools = cp.value.object.get("tools").?.array.items;
-    try std.testing.expectEqual(@as(usize, if (is_macos) 30 else 29), summary_tools.len);
+    try std.testing.expectEqual(@as(usize, 29), summary_tools.len);
     try std.testing.expect(summary_tools[0].object.get("inputSchema") == null);
-    try std.testing.expectEqual(is_macos, std.mem.indexOf(u8, workflow_guidance, "agent_display") != null);
+    try std.testing.expect(std.mem.indexOf(u8, workflow_guidance, "agent_display") == null);
 
     const display = try listToolsJsonAlloc(a, &.{"agent_display"});
     defer a.free(display);
-    if (is_macos) {
-        try std.testing.expect(std.mem.indexOf(u8, display, "\"readOnly\":false") != null);
-        try std.testing.expect(std.mem.indexOf(u8, display, "\"enum\":[\"create\",\"list\",\"remove\"]") != null);
-    } else try std.testing.expectEqualStrings("[]", display);
+    try std.testing.expectEqualStrings("[]", display);
 
     const filtered = try listToolsResponseJsonAlloc(a, &.{ "list_windows", "get_window_state" }, false, false);
     defer a.free(filtered);

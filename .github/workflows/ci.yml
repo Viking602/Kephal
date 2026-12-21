@@ -331,12 +331,6 @@ jobs:
               try std.testing.expect(comp.value.status.installed);
               try std.testing.expectEqualStrings("granted", comp.value.status.permission_state.accessibility);
 
-              const displays = try protocol.parse(protocol.ComputerDisplays, a, @embedFile("computer_displays"));
-              defer displays.deinit();
-              try std.testing.expectEqual(7, displays.value.epoch);
-              try std.testing.expectEqualSlices(u32, &.{ 42, 57 }, displays.value.display_ids);
-              try std.testing.expectEqualSlices(u32, &.{315}, displays.value.window_ids);
-
               const change = try protocol.parse(protocol.SettingsChange, a, @embedFile("settings_v2"));
               defer change.deinit();
               try std.testing.expect(change.value.probe and !change.value.quotas);
@@ -370,14 +364,13 @@ jobs:
           ZIGTEST
           zig test \
             --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
-            --dep bot_state --dep bot_requests --dep computer_displays \
+            --dep bot_state --dep bot_requests \
             -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
             -Mshared=shared/src/mod.zig \
             -Mconnect_info=protocol/rpc-fixtures/connect_info.json \
             -Mupdater_status=protocol/rpc-fixtures/updater_status.json \
             -Mcomputer_status=protocol/rpc-fixtures/computer_status.json \
-            -Mcomputer_displays=protocol/rpc-fixtures/computer_displays.json \
             -Msettings_v2=protocol/rpc-fixtures/settings-v2.json \
             -Mbot_state=protocol/rpc-fixtures/bot_state.json \
             -Mbot_requests=protocol/rpc-fixtures/bot_requests.json

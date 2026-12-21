@@ -145,8 +145,6 @@ pub const Desktop = struct {
     /// Highest `layout_rev` that a layout request was sent for.
     terminal_layout_asked: i64 = -1,
     request_id: u64 = 0,
-    preview_epoch: u64 = 0,
-    preview_ticket: u64 = 0,
     // Incremented when changing workspace context, used to reject old replies.
     scope_start: u64 = 0,
     files_refresh_ticket: u64 = 0,
@@ -2087,13 +2085,6 @@ pub const Desktop = struct {
             wnd.title_height = 10 + wb.titlebar.height;
             wnd.caption_buttons_width = 0;
             wnd.modal = d.overlay();
-            const hide_preview = wnd.modal or c.layout.focus_trap != null or d.work.workspace_overlay or d.modal.menu != null or
-                d.work.mode != .chat or d.stageTerminal() or d.work.bot_active;
-            const dock: w.Rect = if (d.work.compose.prev_new_session != null)
-                d.work.compose.dock_rect.united(d.work.timeline.ask_dock_rect)
-            else
-                .{};
-            platform.layoutAgentPreviews(wnd, if (hide_preview) .{} else d.work.content_rect, dock);
             if (c.layout.hitTest(c.pointer.x, c.pointer.y)) |hit| wnd.setCursor(switch (hit.cursor) {
                 .pointer => .hand,
                 .text => .ibeam,

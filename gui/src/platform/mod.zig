@@ -204,14 +204,6 @@ pub fn setTrayLanguage(window: *Window, zh: bool) void {
     if (builtin.os.tag == .linux) window.setTrayLanguage(zh);
 }
 
-pub fn syncAgentPreviews(window: *Window, ids: []const u32, windows: []const u32, zh: bool) void {
-    if (builtin.os.tag == .macos) window.syncAgentPreviews(ids, windows, zh);
-}
-
-pub fn layoutAgentPreviews(window: *Window, area: @import("core").geometry.Rect, dock: @import("core").geometry.Rect) void {
-    if (builtin.os.tag == .macos) window.layoutAgentPreviews(area, dock);
-}
-
 pub fn currentPid() u32 {
     return switch (builtin.os.tag) {
         .windows, .macos, .linux => impl.currentPid(),

@@ -11,7 +11,6 @@ pub const BotThread = wire.BotThread;
 pub const BotDispatch = wire.BotDispatch;
 pub const BotState = wire.BotState;
 pub const BotRequest = wire.BotRequest;
-pub const ComputerDisplays = wire.ComputerDisplays;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;
 pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always, .duplicate_field_behavior = .use_last };

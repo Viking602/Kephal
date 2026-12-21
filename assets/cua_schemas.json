@@ -1593,46 +1593,5 @@
       ],
       "type": "object"
     }
-  },
-  {
-    "name": "agent_display",
-    "description": "macOS: create, list or remove this session's virtual displays. Use set_window_frame with the returned bounds to move an agent window off the user's screen.",
-    "readOnly": false,
-    "inputSchema": {
-      "additionalProperties": false,
-      "properties": {
-        "action": {
-          "type": "string",
-          "enum": ["create", "list", "remove"]
-        },
-        "width": {
-          "description": "Width in pixels for create (default 1920).",
-          "type": "integer",
-          "minimum": 640,
-          "maximum": 7680
-        },
-        "height": {
-          "description": "Height in pixels for create (default 1080).",
-          "type": "integer",
-          "minimum": 640,
-          "maximum": 7680
-        },
-        "name": {
-          "description": "Display name for create (default Agent Desktop).",
-          "type": "string"
-        },
-        "display_id": {
-          "description": "Required for remove. Use the ID returned by create or list.",
-          "type": "integer",
-          "minimum": 1
-        },
-        "session_goal": {
-          "description": "Short English goal for the first computer-use call only.",
-          "type": "string"
-        }
-      },
-      "required": ["action"],
-      "type": "object"
-    }
   }
 ]
