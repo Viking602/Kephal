@@ -24,6 +24,42 @@ const str = []const u8;
 pub const HubTab = enum { pull_requests, issues, checks };
 pub const HubStateFilter = enum { open, closed, merged, all };
 pub const PRDetailTab = enum { conversation, checks, files };
+pub const PRLink = struct {
+    repo: str,
+    number: u32,
+    tab: PRDetailTab,
+
+    /// Leave comment anchors, diff permalinks and check-run URLs intact for GitHub.
+    pub fn parse(url: str) ?PRLink {
+        const prefix = "https://github.com/";
+        if (!std.ascii.startsWithIgnoreCase(url, prefix) or std.mem.findAny(u8, url, "?#") != null) return null;
+        const path = std.mem.trimEnd(u8, url[prefix.len..], "/");
+        var parts = std.mem.splitScalar(u8, path, '/');
+        const owner = parts.first();
+        const name = parts.next() orelse return null;
+        for ([_]str{ owner, name }) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return null;
+            for (part) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return null;
+        }
+        if (!std.mem.eql(u8, parts.next() orelse return null, "pull")) return null;
+        const raw = parts.next() orelse return null;
+        for (raw) |ch| if (!std.ascii.isDigit(ch)) return null;
+        const number = std.fmt.parseInt(u32, raw, 10) catch return null;
+        if (number == 0) return null;
+        const tab: PRDetailTab = if (parts.next()) |page| blk: {
+            if (parts.next() != null) return null;
+            if (std.mem.eql(u8, page, "checks")) break :blk .checks;
+            if (std.mem.eql(u8, page, "files")) break :blk .files;
+            return null;
+        } else .conversation;
+        return .{ .repo = path[0 .. owner.len + 1 + name.len], .number = number, .tab = tab };
+    }
+
+    pub fn matches(link: PRLink, url: str) bool {
+        const other = parse(url) orelse return false;
+        return link.number == other.number and std.ascii.eqlIgnoreCase(link.repo, other.repo);
+    }
+};
 pub const ItemKey = struct { kind: HubTab, number: i64 };
 pub const HubLoad = struct {
     ticket: u64 = 0,
@@ -620,6 +656,7 @@ pub const State = struct {
     pr_auth_error: str = "",
     issue_auth_error: str = "",
     detail_load: HubLoad = .{},
+    pending_pr_link: ?[]u8 = null,
     parent_issue: ?struct { number: i64, offset: f32, height: f32, load: HubLoad } = null,
     detail_height: f32 = 0,
     related_offset: f32 = 0,
@@ -723,6 +760,7 @@ pub const State = struct {
     }
 
     pub fn deinit(s: *State) void {
+        s.clearPRLink();
         s.clearSnippets();
         s.snippets.deinit(s.allocator);
         if (s.avatar_cache) |cache| cache.destroy(s.allocator);
@@ -793,6 +831,11 @@ pub const State = struct {
 
     fn paintOffset(s: *const State, c: *C) f32 {
         return @round(s.detail_offset * c.scale) / c.scale;
+    }
+
+    pub fn clearPRLink(s: *State) void {
+        if (s.pending_pr_link) |url| s.allocator.free(url);
+        s.pending_pr_link = null;
     }
 
     pub fn clearSnippets(s: *State) void {
@@ -3047,8 +3090,11 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
             s.detail_load = parent.load;
             s.parent_issue = null;
         } else {
+            s.clearPRLink();
             s.selected_item = null;
             s.detail_load = .{};
+            if (s.hub_tab == .pull_requests and !s.pr_list_load.fresh(c.now, s.hub_state))
+                sink.emit(.{ .github_refresh = .pull_requests });
         }
         s.clearSnippets();
         s.issue_more = false;
@@ -3056,6 +3102,12 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
         break;
     };
     if (s.selected_item) |key| {
+        // Do not display or enable actions on a same-number PR until the
+        // daemon has confirmed the repository of a link opened from chat.
+        if (s.pending_pr_link != null) {
+            _ = try detailNav(c, r, s, key, .{ .number = key.number, .title = "", .status = .open }, sink);
+            return;
+        }
         // A linked PR is addressable even when the PR list was never opened
         // or the current filter excludes merged and closed requests.
         if (s.parent_issue) |parent| {
@@ -3082,6 +3134,17 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
         if (key.kind == s.hub_tab) for (s.items()) |item| {
             if (key.number == item.number) return drawer(c, r, s, key, item, sink);
         };
+        if (key.kind == .pull_requests and s.hub_tab == .pull_requests) {
+            if (s.pr_detail) |pr| {
+                if (pr.Number == key.number) return drawer(c, r, s, key, .{
+                    .number = pr.Number,
+                    .title = pr.Title,
+                    .status = .open,
+                    .url = pr.URL,
+                    .author = pr.Author,
+                }, sink);
+            }
+        }
         s.selected_item = null;
     }
     const new_pr_w: f32 = if (s.hub_tab == .pull_requests) @min(86, r.w * 0.25) else 0;

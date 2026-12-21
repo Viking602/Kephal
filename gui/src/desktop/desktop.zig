@@ -547,7 +547,7 @@ pub const Desktop = struct {
         const trimmed = std.mem.trim(u8, raw_url, " \t\r\n");
         if (trimmed.len == 0) return;
         if (std.ascii.startsWithIgnoreCase(trimmed, "https://") or std.ascii.startsWithIgnoreCase(trimmed, "http://")) {
-            platform.openUrl(d.a, trimmed) catch {};
+            data.openWebLink(d, trimmed) catch |err| d.noticeError(err);
             return;
         }
         workspaceSink(d, .{ .open_file = trimmed });

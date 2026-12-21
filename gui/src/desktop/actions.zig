@@ -322,6 +322,7 @@ fn preferSystemViewer(path: Str) bool {
 fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
     const lines = wb.markdown_view.fileLocation(url) orelse {
         if (mode == .reveal) return error.InvalidFilePath;
+        if (mode == .normal) return data.openWebLink(d, url);
         return platform.openUrl(d.a, url);
     };
     const temp = d.c.temp();

@@ -457,6 +457,7 @@ fn selectPanel(c: *w.UiContext, s: *WorkspaceState, key: DockKey) void {
     if (key.tab == .github) {
         const target: git_github.HubTab = if (key.issues) .issues else .pull_requests;
         if (target != s.git.hub_tab) {
+            s.git.clearPRLink();
             s.git.selected_item = null;
             s.git.parent_issue = null;
             s.git.clearSnippets();
@@ -896,6 +897,43 @@ test "run clocks normalize offsets across midnight before applying the local tim
     var a: [5]u8 = undefined;
     var b: [5]u8 = undefined;
     try std.testing.expectEqualStrings(runClock("2026-12-09T23:45:35Z", &a), runClock("2026-12-10T05:15:35.501+05:30", &b));
+}
+
+test "PR links stay in the sidebar before the list loads and Back opens the list" {
+    const t = std.testing;
+    const Test = struct {
+        state: WorkspaceState,
+        refresh: usize = 0,
+        fn dispatch(ctx: ?*anyopaque, action: WorkspaceAction) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (action == .github_refresh and action.github_refresh == .pull_requests) self.refresh += 1;
+        }
+        fn draw(c: *w.UiContext, area: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try git_github.paintHub(c, area, &self.state.git, .{ .context = self, .dispatch = dispatch });
+        }
+    };
+    var fixture = Test{ .state = try WorkspaceState.init(t.allocator) };
+    defer fixture.state.deinit();
+    const git = &fixture.state.git;
+    git.selected_item = .{ .kind = .pull_requests, .number = 70 };
+    git.pending_pr_link = try t.allocator.dupe(u8, "https://github.com/Viking602/Kephal/pull/70");
+    git.detail_load.status = .loading;
+    const tester = try ui.tester.Tester.init(t.allocator, 520, 700, false);
+    defer tester.deinit();
+    tester.setView(Test.draw, &fixture);
+    try tester.frame();
+    try t.expect(git.selected_item != null);
+    git.clearPRLink();
+    git.detail_load.status = .ready;
+    git.pr_detail = .{ .Number = 70, .Title = "Target", .Body = "Review", .State = "OPEN" };
+    tester.ctx.requestFrame();
+    try tester.frame();
+    try t.expect(git.selected_item != null and git.detail_height > 0);
+    try tester.click(20, 20);
+    try tester.frame();
+    try t.expect(git.selected_item == null);
+    try t.expectEqual(1, fixture.refresh);
 }
 
 test "browser shortcut opens one tab from the launcher and reuses an existing blank tab" {
