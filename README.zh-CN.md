@@ -9,7 +9,7 @@
 <p><strong>使用纯 Zig 构建的原生本地多 Agent 开发工作台。</strong></p>
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-38BE9A.svg" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
   <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1">
   <img src="https://img.shields.io/badge/Windows-0078D4.svg?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTIgMmg5LjN2OS4zSDJWMnptMTAuNyAwSDIydjkuM2gtOS4zVjJ6TTIgMTIuN2g5LjNWMjJIMnYtOS4zem0xMC43IDBIMjJWMjJoLTkuM3YtOS4zeiIvPjwvc3ZnPg%3D%3D" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-2B2B2B.svg?logo=apple&logoColor=white" alt="macOS">
@@ -310,6 +310,8 @@ make test           # 全部测试套件（支持单独执行 test-shared、test
 - [共享 HTTP 客户端与性能对比](docs/http-client.md)
 - [V1 实施验收记录（`docs/acceptance.md`）](docs/acceptance.md)
 
-## 开源协议
+## 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源。Copyright © 2026 Viking602.
+Kephal 采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。Copyright © 2026 Viking602.
+
+协议第 2 条将 Anthropic, PBC 及该条定义的其他主体排除在授权范围之外。第三方代码和资源保留各自的许可协议。

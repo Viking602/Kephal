@@ -9,7 +9,7 @@
 <p><strong>A native, local-first multi-agent engineering workbench written in pure Zig.</strong></p>
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-38BE9A.svg" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
   <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1">
   <img src="https://img.shields.io/badge/Windows-0078D4.svg?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTIgMmg5LjN2OS4zSDJWMnptMTAuNyAwSDIydjkuM2gtOS4zVjJ6TTIgMTIuN2g5LjNWMjJIMnYtOS4zem0xMC43IDBIMjJWMjJoLTkuM3YtOS4zeiIvPjwvc3ZnPg%3D%3D" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-2B2B2B.svg?logo=apple&logoColor=white" alt="macOS">
@@ -312,4 +312,6 @@ Additional technical documentation:
 
 ## License
 
-Released under the [MIT License](LICENSE). Copyright © 2026 Viking602.
+Kephal is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Copyright © 2026 Viking602.
+
+Section 2 excludes Anthropic, PBC and the other parties defined there. Third-party code and assets retain their respective licenses.

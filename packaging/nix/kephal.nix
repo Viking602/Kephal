@@ -394,10 +394,16 @@ EOF
     inherit zigDeps;
   };
 
-  meta = with lib; {
+  meta = {
     description = "Pure-Zig GPU-accelerated multi-agent engineering workbench";
     homepage = "https://github.com/Viking602/Kephal";
-    license = licenses.mit;
+    license = {
+      shortName = "MITNC-1.0";
+      fullName = "MIT + NO CLAUDE License";
+      url = "https://github.com/the-shop/mitnc/blob/main/LICENSE";
+      free = false;
+      redistributable = true;
+    };
     platforms = [
       "x86_64-linux"
       "aarch64-linux"
