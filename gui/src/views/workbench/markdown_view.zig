@@ -2078,7 +2078,7 @@ fn imageFooter(f: *b.Frame, img: InlineImage) !bool {
     const label = rect(r.x + 2, r.y, @max(0, action.x - r.x - 6), 24);
     const file_id = b.keyId(img.key, "filename");
     const file = try c.control(file_id, label, true);
-    if (c.contextClick(file_id) != null) f.context_link = img.url;
+    if (c.contextClick(file_id) != null) try f.setContextLink(img.url);
     const active = file.hovered or (file.focused and c.focus_visible);
     try c.label(label, std.fs.path.basename(img.path), 11.5, if (active) c.palette.accent else c.palette.text_subtle, false);
     return file.clicked;
@@ -2114,7 +2114,7 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
     if (draw) for (images) |img| {
         const hit = try c.control(img.key, img.box, true);
         const filename_clicked = try imageFooter(f, img);
-        if (c.contextClick(img.key) != null) f.context_link = b.fallback(img.link, img.url);
+        if (c.contextClick(img.key) != null) try f.setContextLink(b.fallback(img.link, img.url));
         if (img.texture) |tex| {
             if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) {
                 f.s.lightbox.origin_rect = img.box;
@@ -2976,6 +2976,9 @@ test "clicking links keeps the original destinations while streaming and after t
             for (f.actions.items) |action| if (action == .open_link) {
                 try std.testing.expect(self.clicked == null);
                 self.clicked = action.open_link;
+                // A later streaming block can evict this cache before the
+                // desktop consumes the click at the end of the frame.
+                self.state.clearProseStreams();
             };
         }
     };
@@ -3011,6 +3014,13 @@ test "clicking links keeps the original destinations while streaming and after t
             try t.click(box.x + box.w / 2, box.y + box.h / 2);
             try t.frame();
             try std.testing.expectEqualStrings(url, fixture.clicked orelse return error.LinkNotOpened);
+        }
+        if (streaming) {
+            // Rebuild the stream so the next frame exercises the transfer
+            // from streamed fragments to the settled cache.
+            t.ctx.requestFrame();
+            try t.frame();
+            try std.testing.expectEqual(1, fixture.state.prose_streams.count());
         }
     }
 }
