@@ -2029,6 +2029,11 @@ pub fn refreshCliGated(d: *D) !void {
     if (d.work.cli_host_label.len == 0 or d.work.cli_shell_label.len == 0) try loadTab(d, .cli_terminal);
 }
 
+fn refreshOpenedCli(d: *D, focus: bool) !void {
+    try refreshCliGated(d);
+    if (focus) d.terminal_focus_ticket = d.catalog.cli_status_pending_ticket;
+}
+
 const CliCapabilities = struct {
     config: p.CliTerminal = .{},
     hosts: ?[]const p.CliTerminalHostOption = null,
@@ -2373,6 +2378,13 @@ fn consume(d: *D, node: *const Item) !void {
     }
     const attach = same(method, "terminal.attach") or same(method, "cli.pty.attach");
     const cli_mutation = same(method, "cli.spawn") or same(method, "cli.reopen") or same(method, "cli.close") or same(method, "cli.focus");
+    // A newer status can satisfy the same gate. Consume the request even on
+    // error, so a retry or an unrelated refresh cannot acquire focus later.
+    const focus_terminal = if (d.terminal_focus_ticket) |ticket|
+        ticket == node.ticket or (same(method, "cli.status") and ticket == m.cli_status_pending_ticket and node.ticket > ticket)
+    else
+        false;
+    if (focus_terminal) d.terminal_focus_ticket = null;
     // A tab can be closed and reselected while its first attach is still in flight.
     if (attach and node.ticket != d.terminal_attach_ticket) return;
     const is_manual_quota = m.manual_quota_pending > 0 and
@@ -2767,6 +2779,7 @@ fn consume(d: *D, node: *const Item) !void {
     } else null;
     const PostCommit = union(enum) {
         none,
+        sync_cli: bool,
         changes_diff: ?Str,
         git_commit_detail: Str,
         git_commit_diffs,
@@ -3473,7 +3486,9 @@ fn consume(d: *D, node: *const Item) !void {
             if (m.cli_status_pending_ticket) |pending| {
                 if (node.ticket < pending) return;
             }
+            const requested = d.work.active_cli_block;
             try projectCliStatus(d, a, bytes);
+            post_commit = .{ .sync_cli = focus_terminal and requested.len > 0 and same(requested, d.activeCliPtyBlock() orelse "") };
             try d.ensureTerminalSession();
             break :out .cli_status;
         }
@@ -3484,13 +3499,14 @@ fn consume(d: *D, node: *const Item) !void {
                 try d.setActiveCliBlock(id.string);
                 d.work.cli_composing = false;
                 d.changed();
+                return refreshOpenedCli(d, focus_terminal);
             }
             return refreshCli(d);
         }
         if (same(method, "cli.reopen")) {
             const req = try parse(struct { block_id: Str }, a, node.params_json);
             if (d.terminal_is_cli and same(req.block_id, d.terminal_target)) stopTerminal(d);
-            return refreshCli(d);
+            return refreshOpenedCli(d, focus_terminal and same(req.block_id, d.work.active_cli_block));
         }
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
         if (same(method, "browser.status") or same(method, "browser.ensure") or same(method, "browser.open")) {
@@ -3545,6 +3561,7 @@ fn consume(d: *D, node: *const Item) !void {
                 .applied => {
                     if (d.pane.terminal.active_pane > 0) d.terminal_pane = d.pane.terminal.active_pane;
                     try syncPaneStreams(d);
+                    if (focus_terminal) d.focusTerminal();
                     if (d.pane.terminal.hasLayout() and d.pane.terminal.allPanesEnded()) try endTerminal(d);
                 },
                 .empty => try endTerminal(d),
@@ -3564,6 +3581,7 @@ fn consume(d: *D, node: *const Item) !void {
                 try requestTerminalLayout(d, null);
                 const size = terminalSize(d);
                 try @import("actions.zig").workspaceAction(d, .{ .terminal_resize = .{ .cols = size.Cols, .rows = size.Rows } });
+                if (focus_terminal) d.focusTerminal();
             }
             return;
         }
@@ -3572,7 +3590,9 @@ fn consume(d: *D, node: *const Item) !void {
             if (d.activeCliPtyBlock() != null or !d.terminalVisible() or !same(sessionTerminalTarget(d), req.ThreadID)) return;
             if (d.terminal_attach_ticket) |ticket| if (ticket > node.ticket) return;
             stopTerminal(d);
-            return syncTerminal(d);
+            try syncTerminal(d);
+            if (focus_terminal) d.focusTerminal();
+            return;
         }
         if (same(method, "providers.test_connection") or same(method, "providers.fetch_models")) {
             const zh = d.modal.language() != .en;
@@ -3657,6 +3677,10 @@ fn consume(d: *D, node: *const Item) !void {
     // Run any fallible follow-up RPCs or native handles ONLY AFTER the slot arena
     // has been committed so persistent slices in d.*/m.* can never dangle on error.
     switch (post_commit) {
+        .sync_cli => |focus| if (d.work.surface.usesSessions()) {
+            try syncTerminal(d);
+            if (focus) d.focusTerminal();
+        },
         .none => {},
         .changes_diff => |path_opt| {
             m.clearDiffs(d.a);
@@ -3691,7 +3715,6 @@ fn consume(d: *D, node: *const Item) !void {
             }
         },
     }
-    if (slot == .cli_status and d.work.surface.usesSessions()) try syncTerminal(d);
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
     return rich.diff.generateUnifiedDiff(a, v.Path, v.Before, v.After);
@@ -4215,6 +4238,74 @@ test "project switch isolates workspace visibility and dock while sibling sessio
     try t.expectEqual(1, d.pane.panels.items.len);
     try d.select("project-a", "");
     try t.expect(!d.work.workspace_open);
+}
+
+test "new CLI tab receives the first character and IME commit only after its own status refresh" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false, .surface = .cli }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.c.scheduler.window_focused = true;
+    d.work.cli_composing = false;
+    try d.setActiveCliBlock("vpty-new");
+    d.terminal_is_cli = true;
+    d.terminal_target = try d.a.dupe(u8, "vpty-new");
+    d.terminal_ready = true;
+    d.terminal_focus_ticket = 42;
+    d.catalog.cli_status_pending_ticket = 42;
+    const prompt = root.wb.id("cli.prompt");
+    d.c.layout.focused = prompt;
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"c","result":{"tabs":[{"block_id":"vpty-new","live":true}]}}
+    , "c");
+    defer reply.deinit();
+    var job = Item{ .allocator = t.allocator, .ticket = 41, .method = "cli.status", .outcome = .{ .rpc = reply } };
+    try consume(&d, &job);
+    try t.expectEqual(prompt, d.c.layout.focused.?);
+    try t.expectEqual(42, d.terminal_focus_ticket.?);
+    job.ticket = 42;
+    try consume(&d, &job);
+    try t.expect(d.terminal_focus_ticket == null);
+    const viewport = root.workspace.terminal_view.viewport_id;
+    try t.expectEqual(viewport, d.c.layout.focused.?);
+    try d.event(.{ .text_input = "a" });
+    try d.event(.{ .ime_commit = "中" });
+    try t.expectEqual(2, d.c.events.items.len);
+    for (d.c.events.items) |event| try t.expectEqual(viewport, event.target.?);
+
+    d.c.layout.focused = prompt;
+    job.ticket = 43;
+    try consume(&d, &job);
+    try t.expectEqual(prompt, d.c.layout.focused.?);
+}
+
+test "opening the side terminal waits for attach and respects later focus changes" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.c.scheduler.window_focused = true;
+    d.pane.tab = .terminal;
+    d.work.workspace_open = false;
+    d.terminal_target = try d.a.dupe(u8, sessionTerminalTarget(&d));
+    d.catalog.pending_terminal = true;
+    d.terminal_attach_ticket = 7;
+    const editor = root.wb.id("composer.editor");
+    d.c.layout.focused = editor;
+    try d.togglePane();
+    try t.expectEqual(editor, d.c.layout.focused.?);
+    try t.expectEqual(7, d.terminal_focus_ticket.?);
+    try d.event(.{ .pointer_down = .{ .button = .left, .at = .{ .x = 20, .y = 20 } } });
+    try t.expect(d.terminal_focus_ticket == null);
+
+    d.c.layout.focused = editor;
+    d.terminal_ready = true;
+    d.c.layout.focus_trap = 99;
+    d.focusTerminal();
+    try t.expectEqual(editor, d.c.layout.focused.?);
+    d.c.layout.focus_trap = null;
+    d.focusTerminal();
+    try t.expectEqual(root.workspace.terminal_view.viewport_id, d.c.layout.focused.?);
 }
 
 test "browser replies project only sibling tabs and never focus another project's page" {

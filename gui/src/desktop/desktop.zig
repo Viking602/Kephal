@@ -138,6 +138,9 @@ pub const Desktop = struct {
     terminal_target: Str = "",
     terminal_is_cli: bool = false,
     terminal_attach_ticket: ?u64 = null,
+    /// Follow one user-initiated open through spawn, status and attach.
+    /// Background refreshes and reconnects must leave keyboard focus alone.
+    terminal_focus_ticket: ?u64 = null,
     /// Ticket of the `*.attach` request that opened the current terminal attachment.
     /// Kept until `stopTerminal` so stale `NotFound` replies from an earlier attachment
     /// (even for the same block after reopen) cannot tear down the current session.
@@ -1083,6 +1086,7 @@ pub const Desktop = struct {
     fn selectImpl(d: *Desktop, project: Str, thread: Str, adopt_legacy: bool) !void {
         bots.leave(d);
         if (wb.same(d.store.active_project, project) and wb.same(d.store.active_thread, thread)) return;
+        d.terminal_focus_ticket = null;
         const same_workspace = d.store.sharesWorkspace(project, thread);
         const project_changed = !wb.same(d.store.active_project, project);
         if (project_changed and !adopt_legacy) try project_workspace.save(d);
@@ -1411,6 +1415,23 @@ pub const Desktop = struct {
     pub fn terminalVisible(d: *const Desktop) bool {
         return d.activeCliPtyBlock() != null or (d.work.workspace_open and d.pane.tab == .terminal);
     }
+    pub fn focusTerminal(d: *Desktop) void {
+        const c = d.c;
+        d.terminal_focus_ticket = null;
+        if (!c.scheduler.window_focused or d.overlay() or c.layout.focus_trap != null) return;
+        const cli = d.activeCliPtyBlock();
+        if (cli == null and (!d.terminalVisible() or d.pane.launcher_open)) return;
+        if (d.terminal_is_cli != (cli != null) or !wb.same(d.terminal_target, cli orelse data.sessionTerminalTarget(d))) return;
+        if (!d.terminal_ready) {
+            d.terminal_focus_ticket = d.terminal_attach_ticket;
+            return;
+        }
+        // The first frame with this viewport may not have registered its hit region yet.
+        d.pane.terminal.focus_find = false;
+        d.pane.terminal.focus_claim = true;
+        c.layout.focused = workspace.terminal_view.viewport_id;
+        c.requestFrame();
+    }
     pub fn subagentPanelOpen(d: *const Desktop) bool {
         return d.work.workspace_open and d.pane.tab == .subagents and !d.pane.launcher_open;
     }
@@ -1437,6 +1458,7 @@ pub const Desktop = struct {
         d.prefs.value.CLIMode = next.usesSessions();
     }
     pub fn setSurface(d: *Desktop, next: wb.Surface) !void {
+        d.terminal_focus_ticket = null;
         const cli = next.usesSessions();
         const reload_files = cli and d.releaseWorkspaceTerminal();
         d.terminal_ensure = next == .terminal and (d.terminal_ensure or d.work.surface != .terminal);
@@ -1483,6 +1505,7 @@ pub const Desktop = struct {
         d.prefs.value.ShowWorkspace = d.work.workspace_open;
         d.changed();
         try data.loadPane(d);
+        if (d.work.workspace_open and d.pane.tab == .terminal) d.focusTerminal();
     }
     fn appChord(key: ui.platform.Key) bool {
         return if (@import("builtin").os.tag == .macos) key.super else key.shift;
@@ -1551,12 +1574,15 @@ pub const Desktop = struct {
                 return;
             },
             .focus_change => |focused| {
+                if (!focused) d.terminal_focus_ticket = null;
                 if (focused and !d.notifications.window_focused) d.catalog.branches_dirty = true;
                 d.notifications.window_focused = focused;
                 c.scheduler.window_focused = focused;
                 c.requestFrame();
             },
+            .pointer_down => d.terminal_focus_ticket = null,
             .key_down => |k| {
+                if (k.code == @backingInt(w.Key.tab) or k.code == @backingInt(w.Key.escape)) d.terminal_focus_ticket = null;
                 if (k.ctrl and k.shift and k.code == @backingInt(w.Key.f12)) {
                     c.profiler.setEnabled(!c.profiler.enabled);
                     c.requestFrame();
@@ -2154,6 +2180,7 @@ pub const Desktop = struct {
             d.changed();
             data.loadPane(d) catch |err| d.notice(@errorName(err));
         }
+        if ((workspace_navigation or old_launcher) and d.pane.tab == .terminal and !d.pane.launcher_open) d.focusTerminal();
         const p = &d.prefs.value;
         if (d.c.pressed == null and !std.meta.eql(p.GitLog, d.pane.git.layout)) {
             p.GitLog = d.pane.git.layout;

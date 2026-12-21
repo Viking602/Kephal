@@ -629,7 +629,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .cli_spawn => |v| {
             const known = data.hasKnownTerminalSize(d);
             const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-            try d.rpc("cli.spawn", .{
+            d.terminal_focus_ticket = try d.submit("cli.spawn", .{
                 .project_id = d.work.surface.spawnProject(v.project_id),
                 .agent_kind = v.agent,
                 .initial_prompt = if (v.prompt.len != 0) v.prompt else null,
@@ -646,6 +646,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.changed();
             if (d.worker != null) try d.rpc("cli.focus", .{ .block_id = id });
             try data.syncTerminal(d);
+            d.focusTerminal();
         },
         .cli_close_tab => |id| {
             const closing_active = same(d.work.active_cli_block, id);
@@ -668,11 +669,12 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .cli_reopen_tab => |id| {
             const known = data.hasKnownTerminalSize(d);
             const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-            try d.rpc("cli.reopen", .{
+            const ticket = try d.submit("cli.reopen", .{
                 .block_id = id,
                 .cols = if (known) @as(?u16, sz.Cols) else null,
                 .rows = if (known) @as(?u16, sz.Rows) else null,
             });
+            if (same(id, d.work.active_cli_block)) d.terminal_focus_ticket = ticket;
         },
         .open_terminal_settings => try d.settingsTab(.cli_terminal),
         .toggle_drawer => try d.toggleDrawer(),
@@ -1905,9 +1907,10 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .terminal_split_h, .terminal_split_v => {
             const vertical = a == .terminal_split_v;
             const dir = if (vertical) "vertical" else "horizontal";
-            if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("cli.pty.split", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .vertical = vertical, .Vertical = vertical, .direction = dir });
-            } else try d.rpc("terminal.split", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .Vertical = vertical, .direction = dir });
+            d.terminal_focus_ticket = if (d.activeCliPtyBlock()) |id|
+                try d.submit("cli.pty.split", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .vertical = vertical, .Vertical = vertical, .direction = dir })
+            else
+                try d.submit("terminal.split", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .Vertical = vertical, .direction = dir });
         },
         .terminal_close_pane => |pane_str| {
             const pane_num = std.fmt.parseInt(i32, pane_str, 10) catch d.terminal_pane;
@@ -1934,16 +1937,13 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .terminal_restart => {
             if (d.activeCliPtyBlock()) |id| {
-                const known = data.hasKnownTerminalSize(d);
-                const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-                try d.rpc("cli.reopen", .{
-                    .block_id = id,
-                    .cols = if (known) @as(?u16, sz.Cols) else null,
-                    .rows = if (known) @as(?u16, sz.Rows) else null,
-                });
+                try workAction(d, .{ .cli_reopen_tab = id });
             } else if (d.terminalVisible() and d.terminal_ready) {
-                try d.rpc("terminal.stop", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment });
-            } else try data.syncTerminal(d);
+                d.terminal_focus_ticket = try d.submit("terminal.stop", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment });
+            } else {
+                try data.syncTerminal(d);
+                d.focusTerminal();
+            }
         },
         .terminal_close => {
             if (d.terminal_ready) {
