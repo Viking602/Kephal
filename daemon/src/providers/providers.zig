@@ -3565,6 +3565,7 @@ fn fetchProviderQuotaEntryJsonAlloc(
     prov_obj: std.json.ObjectMap,
     env: *const std.process.Environ.Map,
     now_sec: i64,
+    cancel: ?*const std.atomic.Value(bool),
 ) !?[]u8 {
     if (prov_obj.get("enabled")) |ev| if (ev == .bool and !ev.bool) return null;
     const pid = qJsonStr(prov_obj, "id");
@@ -3622,14 +3623,14 @@ fn fetchProviderQuotaEntryJsonAlloc(
         defer a.free(root);
         var endpoint = try std.fmt.allocPrint(a, "{s}/v1/usage", .{root});
         defer a.free(endpoint);
-        var resp = http.fetch(a, .{ .url = endpoint, .headers = hdrs.items, .timeout_ms = 7_000 }) catch {
+        var resp = http.fetch(a, .{ .url = endpoint, .headers = hdrs.items, .timeout_ms = 7_000, .cancel = cancel }) catch {
             return try buildQuotaErrorJsonAlloc(a, pid, pname, "Go", "Usage endpoint unreachable", now_sec);
         };
         if (resp.status == 404) {
             if (try openCodeGoFallbackRootAlloc(a, root)) |alt_root| {
                 defer a.free(alt_root);
                 const alt_endpoint = try std.fmt.allocPrint(a, "{s}/v1/usage", .{alt_root});
-                if (http.fetch(a, .{ .url = alt_endpoint, .headers = hdrs.items, .timeout_ms = 7_000 })) |alt_resp| {
+                if (http.fetch(a, .{ .url = alt_endpoint, .headers = hdrs.items, .timeout_ms = 7_000, .cancel = cancel })) |alt_resp| {
                     resp.deinit(a);
                     resp = alt_resp;
                     a.free(endpoint);
@@ -3718,7 +3719,7 @@ fn fetchProviderQuotaEntryJsonAlloc(
             "/v1/users/me/balance";
         const endpoint = try std.fmt.allocPrint(a, "{s}://{s}{s}", .{ uri.scheme, host, path });
         defer a.free(endpoint);
-        const resp = http.fetch(a, .{ .url = endpoint, .headers = hdrs.items, .timeout_ms = 7_000 }) catch return null;
+        const resp = http.fetch(a, .{ .url = endpoint, .headers = hdrs.items, .timeout_ms = 7_000, .cancel = cancel }) catch return null;
         defer resp.deinit(a);
         if (resp.status < 200 or resp.status >= 300) return null;
         const parsed = std.json.parseFromSlice(std.json.Value, a, resp.body, .{}) catch return null;
@@ -3772,13 +3773,14 @@ fn fetchProviderQuotaEntryJsonAlloc(
 
 /// Fetches live quota/balance telemetry for enabled custom model providers (60s cache unless `force`).
 pub fn fetchProviderQuotasJsonAlloc(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8, force: bool) ![]u8 {
-    return fetchProviderQuotasJsonAllocMode(a, data_dir, settings_wrapper_json, force, false);
+    return fetchProviderQuotasJsonAllocMode(a, data_dir, settings_wrapper_json, force, false, null);
 }
 
 /// Fetches quota/balance telemetry for enabled custom model providers.
 /// When `cached_only` is true and a cache entry exists for the current settings,
 /// returns the cached snapshot immediately from RAM without network I/O.
-pub fn fetchProviderQuotasJsonAllocMode(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8, force: bool, cached_only: bool) ![]u8 {
+pub fn fetchProviderQuotasJsonAllocMode(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8, force: bool, cached_only: bool, cancel: ?*const std.atomic.Value(bool)) ![]u8 {
+    if (cancel) |flag| if (flag.load(.acquire)) return error.Canceled;
     if (std.mem.eql(u8, data_dir, ":memory:")) {
         return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
     }
@@ -3819,10 +3821,11 @@ pub fn fetchProviderQuotasJsonAllocMode(a: Allocator, data_dir: []const u8, sett
     var fp = true;
     try rb.beginObject(a);
     for (mp_v.array.items) |item| {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Canceled;
         if (item != .object) continue;
         const pid = qJsonStr(item.object, "id");
         if (pid.len == 0) continue;
-        if (try fetchProviderQuotaEntryJsonAlloc(a, data_dir, item.object, &env, now_sec)) |entry_json| {
+        if (try fetchProviderQuotaEntryJsonAlloc(a, data_dir, item.object, &env, now_sec, cancel)) |entry_json| {
             defer a.free(entry_json);
             try rb.fieldRaw(a, &fp, pid, entry_json);
         }
@@ -3831,6 +3834,7 @@ pub fn fetchProviderQuotasJsonAllocMode(a: Allocator, data_dir: []const u8, sett
     try rb.fieldInt(a, &f, "updated_at", now_sec);
     try rb.endObject(a);
 
+    if (cancel) |flag| if (flag.load(.acquire)) return error.Canceled;
     const out = try rb.buf.toOwnedSlice(a);
     g_quota_cache.mu.lockUncancelable(io);
     if (g_quota_cache.json) |old| std.heap.page_allocator.free(old);
@@ -4186,6 +4190,30 @@ test "Issue #24: codexRouteAlloc routes openai-responses custom providers direct
     try std.testing.expect((try codexRouteAlloc(a, ":memory:", settings, "only-claude", "", &env)) == null);
 }
 
+test "shutdown cancels an in-flight quota read before the provider replies" {
+    const a = std.testing.allocator;
+    const Mock = struct {
+        stopping: std.atomic.Value(bool) = .init(false),
+        released: std.Io.Event = .unset,
+        fn handle(ctx: *anyopaque, _: http.HttpRequest, _: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.stopping.store(true, .release);
+            self.released.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+        }
+    };
+    var mock: Mock = .{};
+    const srv = try http.LoopbackServer.start(a, &mock, Mock.handle);
+    defer srv.stop();
+    defer mock.released.set(std.testing.io);
+    const settings = try std.fmt.allocPrint(a,
+        \\{{"model_providers":[{{"id":"opencode-go","base_url":"http://127.0.0.1:{d}/inference/go/openai/v1","api_key":"sk-test"}}]}}
+    , .{srv.port});
+    defer a.free(settings);
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    try std.testing.expectError(error.Canceled, fetchProviderQuotasJsonAllocMode(a, "test", settings, true, false, &mock.stopping));
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds() < 3000);
+}
+
 test "Issue #23: OpenCode Go quota strips protocol path suffixes and reports diagnosable HTTP errors" {
     const a = std.testing.allocator;
     for ([_]struct { in: []const u8, want: []const u8 }{
@@ -4234,13 +4262,13 @@ test "Issue #23: OpenCode Go quota strips protocol path suffixes and reports dia
     const parsed = try std.json.parseFromSlice(std.json.Value, a, prov_json, .{});
     defer parsed.deinit();
 
-    const ok_entry = (try fetchProviderQuotaEntryJsonAlloc(a, ":memory:", parsed.value.object, &env, 1700000000)) orelse return error.ExpectedQuotaEntry;
+    const ok_entry = (try fetchProviderQuotaEntryJsonAlloc(a, ":memory:", parsed.value.object, &env, 1700000000, null)) orelse return error.ExpectedQuotaEntry;
     defer a.free(ok_entry);
     try std.testing.expectEqualStrings("/inference/go/v1/usage", mock.last_target[0..mock.last_len]);
     try std.testing.expect(std.mem.indexOf(u8, ok_entry, "\"used_percent\":23.50") != null);
 
     mock.fail_404 = true;
-    const err_entry = (try fetchProviderQuotaEntryJsonAlloc(a, ":memory:", parsed.value.object, &env, 1700000000)) orelse return error.ExpectedErrorEntry;
+    const err_entry = (try fetchProviderQuotaEntryJsonAlloc(a, ":memory:", parsed.value.object, &env, 1700000000, null)) orelse return error.ExpectedErrorEntry;
     defer a.free(err_entry);
     try std.testing.expect(std.mem.indexOf(u8, err_entry, "HTTP 404") != null);
 }

@@ -237,7 +237,7 @@ pub const Daemon = struct {
         defer self.allocator.free(settings);
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, settings, .{});
         const env = try discover.Env.initProcess(a);
-        const status = try auth_probe.probeRuntimeStatusAlloc(a, "pi", "", &env.map, root, self.data_dir, 0, false);
+        const status = try auth_probe.probeRuntimeStatusAlloc(a, "pi", "", &env.map, root, self.data_dir, 0, false, &self.stopping);
         const account = status.account orelse return;
         const account_json = try account.toJsonAlloc(a);
 
@@ -1896,6 +1896,8 @@ pub const Daemon = struct {
         // refreshes always merge against the most recently published catalog.
         self.probe_mu.lockUncancelable(io);
         defer self.probe_mu.unlock(io);
+        // An earlier probe may have held the queue until shutdown was requested.
+        if (self.stopping.load(.acquire)) return error.Canceled;
         if (force) version_check.invalidateVersionCache(only);
         while (true) {
             var prev: []u8 = undefined;
@@ -1908,6 +1910,7 @@ pub const Daemon = struct {
                 if (cached_only and (fresh or (only.len > 0 and hasCachedRuntimeEntry(a, self.probe_json, only)))) {
                     return a.dupe(u8, self.probe_json);
                 }
+                if (self.stopping.load(.acquire)) return error.Canceled;
                 prev = try a.dupe(u8, self.probe_json);
                 errdefer a.free(prev);
                 settings = try a.dupe(u8, self.settings_json);
@@ -1919,11 +1922,12 @@ pub const Daemon = struct {
             defer a.free(prev);
             defer a.free(settings);
             const probe_timeout_ms: i64 = if (force) 20_000 else 8_000;
-            const result = try discover.probeAllJsonAlloc(a, self.data_dir, prev, settings, if (full) "" else only, probe_timeout_ms);
+            const result = try discover.probeAllCancelable(a, self.data_dir, prev, settings, if (full) "" else only, probe_timeout_ms, &self.stopping);
             errdefer a.free(result);
 
             self.actor_mu.lockUncancelable(io);
             defer self.actor_mu.unlock(io);
+            if (self.stopping.load(.acquire)) return error.Canceled;
             if (!std.mem.eql(u8, self.settings_json, settings) or self.probe_generation != gen) {
                 a.free(result);
                 continue;
@@ -1949,7 +1953,7 @@ pub const Daemon = struct {
         if (self.stopping.load(.acquire)) return;
         if (self.snapshotSettingsJsonAlloc()) |settings_snap| {
             defer a.free(settings_snap);
-            if (providers_mod.fetchProviderQuotasJsonAlloc(a, self.data_dir, settings_snap, true)) |q_res| {
+            if (providers_mod.fetchProviderQuotasJsonAllocMode(a, self.data_dir, settings_snap, true, false, &self.stopping)) |q_res| {
                 a.free(q_res);
             } else |_| {}
         } else |_| {}
@@ -2400,7 +2404,7 @@ pub const Daemon = struct {
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
             var f = true;
-            const pid_val: i64 = if (builtin.os.tag == .windows) 0 else @intCast(std.c.getpid());
+            const pid_val: i64 = @intCast(thread_lock.currentPid());
             try rb.beginObject(a);
             try rb.fieldString(a, &f, "Version", self.version);
             try rb.fieldString(a, &f, "Backend", "kephal");
@@ -2632,7 +2636,7 @@ pub const Daemon = struct {
                     }
                 } else |_| {}
             }
-            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAllocMode(a, self.data_dir, settings_snap, force, cached_only) };
+            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAllocMode(a, self.data_dir, settings_snap, force, cached_only, &self.stopping) };
         }
         if (std.mem.eql(u8, method, "sandbox.config.get")) {
             var draft_cfg: ?[]u8 = null;
@@ -4344,6 +4348,11 @@ pub const Daemon = struct {
             };
             t.detach();
         }
+
+        // A dial that succeeds after accept stops would sit unanswered in
+        // the Unix socket backlog for the entire shutdown. Windows uses the
+        // pending named pipe itself for single-instance ownership.
+        if (shared.transport_unix.is_supported) listener.inner.stopAccepting();
 
         // Workers share the router and client table. Let the shutdown reply
         // drain, then interrupt idle reads before either can be deinitialized.

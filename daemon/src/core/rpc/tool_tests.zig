@@ -517,6 +517,34 @@ test "bridge ask_user normalizes string options, default ids, allow_custom and r
     try std.testing.expect(r.has("\"Details\":"));
 }
 
+test "daemon shutdown cancels pending user input without waiting for its deadline" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, test_tmp.path("b1-ask-shutdown"));
+    defer env.destroy();
+    const t = try env.createThread(env.project_id, "Asker");
+    defer a.free(t);
+    a.free(try env.startRun(t));
+    var b = env.bridge(.workspace, t);
+    defer b.deinit();
+    var call: AskCall = .{ .b = &b, .args = "{\"questions\":[{\"question\":\"Continue?\"}],\"timeout_seconds\":10}" };
+    {
+        const th = try std.Thread.spawn(.{}, AskCall.run, .{&call});
+        defer th.join();
+        defer env.d.stopping.store(true, .release);
+        try std.testing.expect(waitUntil(struct {
+            fn pending(e: *Env) bool {
+                const id = (pendingAskIdAlloc(e) catch null) orelse return false;
+                e.a.free(id);
+                return true;
+            }
+        }.pending, env));
+    }
+    const r = call.reply orelse return error.NoReply;
+    defer r.deinit(a);
+    try std.testing.expect(r.has("\"Status\":\"cancelled\""));
+    try std.testing.expect(try pendingAskIdAlloc(env) == null);
+}
+
 test "bridge ask_user expires when nobody answers before the timeout" {
     const a = std.testing.allocator;
     const env = try Env.create(a, test_tmp.path("b1-ask-timeout"));

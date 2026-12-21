@@ -486,6 +486,10 @@ fn waitForCard(ctx: *const rpc.Ctx, thread: []const u8, ask_id: []const u8, meth
     errdefer if (decision) |dec| d.allocator.free(dec);
     while (true) {
         const now = std.Io.Clock.awake.now(io()).toMilliseconds();
+        if (d.stopping.load(.acquire)) {
+            status = "cancelled";
+            break;
+        }
         if (now >= deadline) break;
         decision = ctx.subs.collab.asks.take(d.allocator, &id, @min(deadline - now, 500));
         if (decision != null) break;
@@ -496,7 +500,7 @@ fn waitForCard(ctx: *const rpc.Ctx, thread: []const u8, ask_id: []const u8, meth
             defer run.deinit();
             break :blk isActiveRunState(getStr(run.value.object, "State"));
         };
-        if (!run_active) {
+        if (!run_active or d.stopping.load(.acquire)) {
             status = "cancelled";
             break;
         }
@@ -520,7 +524,7 @@ fn waitForCard(ctx: *const rpc.Ctx, thread: []const u8, ask_id: []const u8, meth
         d.actor_mu.lockUncancelable(io());
         defer d.actor_mu.unlock(io());
         if (!question and (row.epoch <= 0 or !d.isCurrentWriterLocked(thread, row.run_id, @intCast(row.epoch)) or
-            d.isRunCancelled(row.run_id) or std.Io.Clock.awake.now(io()).toMilliseconds() >= deadline)) status = "cancelled";
+            d.stopping.load(.acquire) or d.isRunCancelled(row.run_id) or std.Io.Clock.awake.now(io()).toMilliseconds() >= deadline)) status = "cancelled";
         const row_state = if (std.mem.eql(u8, status, "answered") or std.mem.eql(u8, status, "declined")) "resolved" else status;
         try saveAskLocked(d, a, row, row_state, decision orelse "");
     }
@@ -779,6 +783,7 @@ fn waitSubagents(ctx: *const rpc.Ctx, parent: []const u8, ids: []const []const u
     const d = ctx.daemon;
     const deadline = std.Io.Clock.awake.now(io()).toMilliseconds() + wait_s * 1000;
     while (true) {
+        if (d.stopping.load(.acquire)) return error.Canceled;
         var done = false;
         const body = blk: {
             d.actor_mu.lockUncancelable(io());

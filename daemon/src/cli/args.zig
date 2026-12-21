@@ -698,13 +698,21 @@ pub fn waitReady(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64, no
 
 /// Wait until the old daemon stops responding and relinquishes ownership.
 pub fn waitGone(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64) bool {
+    return waitForHandoff(a, data_dir, timeout_ms, null) == .released;
+}
+
+/// During a restart another client may already have launched the successor.
+/// A plain shutdown still requires the directory to be free.
+pub fn waitForHandoff(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64, old_pid: ?i64) enum { released, replaced, timeout } {
     const deadline = nowMs() + timeout_ms;
     while (true) {
         var raw: ?[]u8 = null;
-        const alive = ping(a, data_dir, &raw) != null;
+        const reply = ping(a, data_dir, &raw);
         if (raw) |r| a.free(r);
-        if (!alive and shared.transport_unix.instanceLockReleased(a, data_dir)) return true;
-        if (nowMs() >= deadline) return false;
+        if (reply) |info| {
+            if (old_pid) |pid| if (pid > 0 and info.PID > 0 and info.PID != pid) return .replaced;
+        } else if (shared.transport_unix.instanceLockReleased(a, data_dir)) return .released;
+        if (nowMs() >= deadline) return .timeout;
         sleepMs(50);
     }
 }

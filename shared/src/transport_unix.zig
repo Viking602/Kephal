@@ -181,11 +181,17 @@ pub const Listener = struct {
         }
     }
 
-    pub fn close(self: *Listener) void {
+    /// Refuse new IPC connections while the daemon drains existing workers.
+    /// Keep the instance lock until the store and all workers are closed.
+    pub fn stopAccepting(self: *Listener) void {
         if (self.fd >= 0) {
             _ = std.c.close(self.fd);
             self.fd = -1;
         }
+    }
+
+    pub fn close(self: *Listener) void {
+        self.stopAccepting();
         if (self.allocator.dupeSentinel(u8, self.sock_path, 0)) |z| {
             defer self.allocator.free(z);
             _ = std.c.unlink(z.ptr);

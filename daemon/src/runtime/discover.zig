@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const version_check = @import("version.zig");
 const auth_probe = @import("auth.zig");
+const command = @import("command_process.zig");
 const build_info = @import("../build_info.zig");
 const provider_catalog = @import("../providers/catalog.zig");
 const workspace = @import("../workspace/workspace.zig");
@@ -110,6 +111,7 @@ pub const Env = struct {
     probe_network: bool = true,
     /// Also invoke per-runtime auth status CLIs during probe (disabled for hermetic tests without real CLIs).
     probe_auth_cli: bool = true,
+    cancel: command.Cancel = null,
 
     pub fn initProcess(a: Allocator) !Env {
         const map = try (std.process.Environ{
@@ -488,12 +490,12 @@ pub fn fixedCliArgv(arena: Allocator, path: []const u8, args: []const []const u8
 
 /// Run `<path> --version` (bounded) and classify availability.
 pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, environ_map: *const std.process.Environ.Map) !ProbeResult {
+    return verifyExecutable(a, path, timeout_ms, environ_map, null);
+}
+
+fn verifyExecutable(a: Allocator, path: []const u8, timeout_ms: i64, environ_map: *const std.process.Environ.Map, cancel: command.Cancel) !ProbeResult {
     var res: ProbeResult = .{ .path = try a.dupe(u8, path) };
     errdefer res.deinit(a);
-
-    // Use the process-wide shared Io so every concurrent spawn acquires the same
-    // Windows `process_spawn_mutex` and never leaks inheritable stdio pipes across children.
-    const io = workspace.sharedProcIo();
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -502,15 +504,13 @@ pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, en
     var run: std.process.RunResult = undefined;
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
-        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
-        run = std.process.run(a, io, .{
+        run = command.run(a, .{
             .argv = argv,
             .environ_map = &env,
-            .stdout_limit = .limited(256 << 10),
-            .stderr_limit = .limited(256 << 10),
-            .timeout = timeout.toDeadline(io),
-            .create_no_window = true,
-        }) catch |err| {
+            .timeout_ms = timeout_ms,
+            .cancel = cancel,
+        }, null) catch |err| {
+            if (err == error.Canceled) return err;
             // Retry once on a transient timeout (e.g. cold AV scan or brief I/O stall).
             if (err == error.Timeout and attempt == 0) continue;
             res.timed_out = (err == error.Timeout);
@@ -571,38 +571,6 @@ fn serviceTierDisplayName(tier: []const u8) []const u8 {
     return "Standard";
 }
 
-/// Cross-platform watchdog that kills a probe child process if it exceeds `timeout_ms`.
-/// Essential on Windows where `std.posix.poll` is unavailable for child pipe handles.
-const ProbeWatchdog = struct {
-    done: std.atomic.Value(bool) = .init(false),
-    id: std.process.Child.Id,
-    io: std.Io,
-    timeout_ms: i64,
-    thread: std.Thread = undefined,
-
-    fn start(self: *ProbeWatchdog, child: *std.process.Child, io: std.Io, timeout_ms: i64) !void {
-        errdefer child.kill(io);
-        self.* = .{ .id = child.id.?, .io = io, .timeout_ms = timeout_ms };
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
-    }
-
-    // Only the probing thread owns the pipe handles and reaps the process.
-    // Join first so its PID/handle stays reserved through the timeout signal.
-    fn finish(self: *ProbeWatchdog, child: *std.process.Child) void {
-        self.done.store(true, .release);
-        self.thread.join();
-        child.kill(self.io);
-    }
-
-    fn run(self: *ProbeWatchdog) void {
-        var waited: i64 = 0;
-        while (waited < self.timeout_ms and !self.done.load(.acquire)) : (waited += 50) {
-            std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch break;
-        }
-        if (!self.done.load(.acquire)) processes.terminateChild(self.id, true);
-    }
-};
-
 test "timed-out probe signals its child without closing the reader or reaping twice" {
     if (is_windows) return error.SkipZigTest;
     const io = std.testing.io;
@@ -613,8 +581,8 @@ test "timed-out probe signals its child without closing the reader or reaping tw
         .stdout = .pipe,
         .stderr = .ignore,
     });
-    var watch: ProbeWatchdog = undefined;
-    try watch.start(&child, io, 50);
+    var watch: command.Watch = undefined;
+    try watch.start(&child, io, 50, null);
     defer watch.finish(&child);
     var buf: [16]u8 = undefined;
     const start = std.Io.Clock.awake.now(io).toMilliseconds();
@@ -1052,6 +1020,7 @@ fn probeAgyModelsJsonAlloc(
     settings: ?std.json.Value,
     data_dir: []const u8,
     timeout_ms: i64,
+    cancel: command.Cancel,
 ) ![]u8 {
     const io = workspace.sharedProcIo();
 
@@ -1089,8 +1058,8 @@ fn probeAgyModelsJsonAlloc(
             .create_no_window = true,
         })) |child_val| {
             var child = child_val;
-            var wd: ProbeWatchdog = undefined;
-            try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+            var wd: command.Watch = undefined;
+            try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000), cancel);
             defer wd.finish(&child);
 
             if (child.stdin) |*in_f| {
@@ -1155,7 +1124,7 @@ fn probeAgyModelsJsonAlloc(
     }
 
     // 2. Fallback: `agy models` TSV output.
-    if (auth_probe.runCliAlloc(a, path, &.{"models"}, @min(@max(timeout_ms, 3000), 25_000), &env, cwd_path)) |run_val| {
+    if (auth_probe.runCliAlloc(a, path, &.{"models"}, @min(@max(timeout_ms, 3000), 25_000), &env, cwd_path, cancel)) |run_val| {
         var run = run_val;
         defer run.deinit(a);
         if (auth_probe.looksLikeVerificationRequired(run.stdout) or auth_probe.looksLikeVerificationRequired(run.stderr)) {
@@ -1387,6 +1356,7 @@ fn probeCodexModelsJsonAlloc(
     settings: ?std.json.Value,
     data_dir: []const u8,
     timeout_ms: i64,
+    cancel: command.Cancel,
 ) ![]u8 {
     const io = workspace.sharedProcIo();
 
@@ -1397,6 +1367,7 @@ fn probeCodexModelsJsonAlloc(
 
     // Run `codex debug models` concurrently to retrieve exact context window limits per slug.
     const DebugJob = struct {
+        cancel: command.Cancel,
         a: Allocator,
         path: []const u8,
         env: *const std.process.Environ.Map,
@@ -1419,8 +1390,8 @@ fn probeCodexModelsJsonAlloc(
                 .pgid = processes.child_pgid,
                 .create_no_window = true,
             }) catch return;
-            var d_wd: ProbeWatchdog = undefined;
-            d_wd.start(&d_child, dio, self.timeout_ms) catch return;
+            var d_wd: command.Watch = undefined;
+            d_wd.start(&d_child, dio, self.timeout_ms, self.cancel) catch return;
             defer d_wd.finish(&d_child);
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(self.a);
@@ -1438,6 +1409,7 @@ fn probeCodexModelsJsonAlloc(
         }
     };
     var dbg_job: DebugJob = .{
+        .cancel = cancel,
         .a = a,
         .path = path,
         .env = &env,
@@ -1464,8 +1436,8 @@ fn probeCodexModelsJsonAlloc(
         .pgid = processes.child_pgid,
         .create_no_window = true,
     });
-    var wd: ProbeWatchdog = undefined;
-    try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+    var wd: command.Watch = undefined;
+    try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000), cancel);
     defer wd.finish(&child);
 
     const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
@@ -1729,6 +1701,7 @@ fn probeClaudeModelsJsonAlloc(
     base_env: *const std.process.Environ.Map,
     settings: ?std.json.Value,
     timeout_ms: i64,
+    cancel: command.Cancel,
 ) ![]u8 {
     const io = workspace.sharedProcIo();
 
@@ -1764,8 +1737,8 @@ fn probeClaudeModelsJsonAlloc(
         .pgid = processes.child_pgid,
         .create_no_window = true,
     });
-    var wd: ProbeWatchdog = undefined;
-    try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000));
+    var wd: command.Watch = undefined;
+    try wd.start(&child, io, @min(@max(timeout_ms, 3000), 25_000), cancel);
     defer wd.finish(&child);
 
     if (child.stdin) |*in_f| {
@@ -2049,6 +2022,7 @@ fn probePiModelsJsonAlloc(
     base_env: *const std.process.Environ.Map,
     settings: ?std.json.Value,
     timeout_ms: i64,
+    cancel: command.Cancel,
 ) ![]u8 {
     const io = workspace.sharedProcIo();
 
@@ -2076,8 +2050,8 @@ fn probePiModelsJsonAlloc(
         .create_no_window = true,
     });
     const budget_ms: i64 = @max(timeout_ms, 2500);
-    var wd: ProbeWatchdog = undefined;
-    try wd.start(&child, io, budget_ms);
+    var wd: command.Watch = undefined;
+    try wd.start(&child, io, budget_ms, cancel);
     defer wd.finish(&child);
 
     if (child.stdin) |*in_f| {
@@ -2138,6 +2112,7 @@ fn probeListModelsJsonAlloc(
     base_env: *const std.process.Environ.Map,
     data_dir: []const u8,
     timeout_ms: i64,
+    cancel: command.Cancel,
 ) ![]u8 {
     const io = workspace.sharedProcIo();
 
@@ -2159,8 +2134,8 @@ fn probeListModelsJsonAlloc(
         .create_no_window = true,
     });
     const budget_ms: i64 = @min(@max(timeout_ms, 2500), 25_000);
-    var wd: ProbeWatchdog = undefined;
-    try wd.start(&child, io, budget_ms);
+    var wd: command.Watch = undefined;
+    try wd.start(&child, io, budget_ms, cancel);
     defer wd.finish(&child);
     if (child.stdin) |*in_f| {
         in_f.close(io);
@@ -2463,7 +2438,9 @@ fn probeRuntimeAlloc(
     timeout_ms: i64,
     probe_network: bool,
     probe_auth_cli: bool,
+    cancel: command.Cancel,
 ) !ProbeResult {
+    if (command.canceled(cancel)) return error.Canceled;
     const lookup_dir = if (child_env.get("KEPHAL_TEST_RUNTIME_DIR") != null) "" else data_dir;
     const path = (try resolveRuntimeAlloc(a, lookup_dir, spec, configured, dirs, child_env.get("PATHEXT"))) orelse {
         const cfg = std.mem.trim(u8, configured, " \t\r\n");
@@ -2481,7 +2458,7 @@ fn probeRuntimeAlloc(
     const is_oc = std.mem.eql(u8, spec.id, "opencode");
     var verified: ?ProbeResult = null;
     if (is_oc) {
-        var check = try verifyExecutableAlloc(a, path, timeout_ms, child_env);
+        var check = try verifyExecutable(a, path, timeout_ms, child_env, cancel);
         if (!check.available) return check;
         if (!isOpenCode2(check.version)) {
             errdefer check.deinit(a);
@@ -2495,6 +2472,7 @@ fn probeRuntimeAlloc(
     // Run `<cli> --version`, upstream latest-version check, and per-runtime login/quota probe
     // concurrently so total wall-clock latency stays bounded by the slowest single check.
     const LatestJob = struct {
+        cancel: command.Cancel,
         a: Allocator,
         id: []const u8,
         home: ?[]const u8,
@@ -2503,10 +2481,11 @@ fn probeRuntimeAlloc(
         out: version_check.VersionCheckResult = .{},
 
         fn run(self: *@This()) void {
-            self.out = version_check.checkLatestVersionAlloc(self.a, self.id, "", self.home, self.codex_home, self.timeout_ms) catch .{};
+            self.out = version_check.checkLatestVersionAlloc(self.a, self.id, "", self.home, self.codex_home, self.timeout_ms, self.cancel) catch .{};
         }
     };
     const AuthJob = struct {
+        cancel: command.Cancel,
         a: Allocator,
         id: []const u8,
         path: []const u8,
@@ -2518,11 +2497,12 @@ fn probeRuntimeAlloc(
         out: auth_probe.StatusProbeResult = .{},
 
         fn run(self: *@This()) void {
-            self.out = auth_probe.probeRuntimeStatusAlloc(self.a, self.id, self.path, self.env, self.settings, self.data_dir, self.timeout_ms, self.allow_cli) catch .{};
+            self.out = auth_probe.probeRuntimeStatusAlloc(self.a, self.id, self.path, self.env, self.settings, self.data_dir, self.timeout_ms, self.allow_cli, self.cancel) catch .{};
         }
     };
 
     const ModelsJob = struct {
+        cancel: command.Cancel,
         a: Allocator,
         spec: *const RuntimeSpec,
         path: []const u8,
@@ -2535,29 +2515,30 @@ fn probeRuntimeAlloc(
 
         fn run(self: *@This()) void {
             if (std.mem.eql(u8, self.spec.id, "agy")) {
-                self.out = probeAgyModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.data_dir, self.timeout_ms) catch |err| blk: {
+                self.out = probeAgyModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.data_dir, self.timeout_ms, self.cancel) catch |err| blk: {
                     if (err == error.VerificationRequired) self.auth_error = .verification_required else if (err == error.AuthFailed) self.auth_error = .expired;
                     break :blk &.{};
                 };
             } else if (std.mem.eql(u8, self.spec.id, "codex")) {
-                self.out = probeCodexModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.data_dir, self.timeout_ms) catch |err| blk: {
+                self.out = probeCodexModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.data_dir, self.timeout_ms, self.cancel) catch |err| blk: {
                     if (err == error.AuthFailed) self.auth_error = .expired;
                     break :blk &.{};
                 };
             } else if (std.mem.eql(u8, self.spec.id, "claude")) {
-                self.out = probeClaudeModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch |err| blk: {
+                self.out = probeClaudeModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms, self.cancel) catch |err| blk: {
                     if (err == error.AuthFailed) self.auth_error = .expired;
                     break :blk &.{};
                 };
             } else if (std.mem.eql(u8, self.spec.id, "pi")) {
-                self.out = probePiModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
+                self.out = probePiModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms, self.cancel) catch &.{};
             } else if (self.spec.models_argv.len > 0) {
-                self.out = probeListModelsJsonAlloc(self.a, self.spec, self.path, self.env, self.data_dir, self.timeout_ms) catch &.{};
+                self.out = probeListModelsJsonAlloc(self.a, self.spec, self.path, self.env, self.data_dir, self.timeout_ms, self.cancel) catch &.{};
             }
         }
     };
 
     var latest_job: LatestJob = .{
+        .cancel = cancel,
         .a = a,
         .id = spec.id,
         .home = auth_probe.homeDirFromEnv(child_env),
@@ -2565,6 +2546,7 @@ fn probeRuntimeAlloc(
         .timeout_ms = @intCast(@min(@max(timeout_ms, 1000), 3500)),
     };
     var auth_job: AuthJob = .{
+        .cancel = cancel,
         .a = a,
         .id = spec.id,
         .path = path,
@@ -2575,6 +2557,7 @@ fn probeRuntimeAlloc(
         .allow_cli = probe_auth_cli,
     };
     var models_job: ModelsJob = .{
+        .cancel = cancel,
         .a = a,
         .spec = spec,
         .path = path,
@@ -2593,32 +2576,24 @@ fn probeRuntimeAlloc(
     const auth_th = std.Thread.spawn(.{}, AuthJob.run, .{&auth_job}) catch null;
     const models_th = if (want_models) std.Thread.spawn(.{}, ModelsJob.run, .{&models_job}) catch null else null;
 
-    var res = verified orelse try verifyExecutableAlloc(a, path, timeout_ms, child_env);
-    res.launch_json = launchPreviewAlloc(a, spec, settings, path);
-    errdefer res.deinit(a);
-
-    if (latest_th) |th| {
-        th.join();
-    } else if (probe_network and res.available) {
-        latest_job.run();
-    }
+    // Join all workers before returning a verification error: their arguments
+    // borrow the path, environment and stack of this probe.
+    const verification = if (verified) |check| check else verifyExecutable(a, path, timeout_ms, child_env, cancel);
+    if (latest_th) |th| th.join();
+    if (auth_th) |th| th.join();
+    if (models_th) |th| th.join();
     defer latest_job.out.deinit(a);
-
-    if (auth_th) |th| {
-        th.join();
-    } else if (res.available) {
-        auth_job.run();
-    }
     defer auth_job.out.deinit(a);
-
-    if (models_th) |th| {
-        th.join();
-    } else if (want_models and res.available) {
-        models_job.run();
-    }
     defer if (models_job.out.len > 0) a.free(models_job.out);
 
+    var res = try verification;
+    errdefer res.deinit(a);
+    if (command.canceled(cancel)) return error.Canceled;
+    res.launch_json = launchPreviewAlloc(a, spec, settings, path);
     if (res.available) {
+        if (latest_th == null and probe_network) latest_job.run();
+        if (auth_th == null) auth_job.run();
+        if (models_th == null and want_models) models_job.run();
         if (latest_job.out.latest.len > 0) {
             res.latest_version = latest_job.out.latest;
             latest_job.out.latest = &.{};
@@ -2914,6 +2889,7 @@ const ProbeJob = struct {
     timeout_ms: i64,
     probe_network: bool,
     probe_auth_cli: bool,
+    cancel: command.Cancel,
     result: ProbeResult = .{},
     failure: ?anyerror = null,
 
@@ -2929,6 +2905,7 @@ const ProbeJob = struct {
             job.timeout_ms,
             job.probe_network,
             job.probe_auth_cli,
+            job.cancel,
         ) catch |err| {
             job.failure = err;
             return;
@@ -2966,13 +2943,19 @@ fn configuredExecutable(settings: ?std.json.Value, id: []const u8) []const u8 {
 /// `{ "<id>": RuntimeInfo, ... }`. `only` restricts re-probing to one runtime (others are
 /// copied from `previous_json`). `settings_json` supplies per-runtime `executable` overrides.
 pub fn probeAllJsonAlloc(a: Allocator, data_dir: []const u8, previous_json: []const u8, settings_json: []const u8, only: []const u8, timeout_ms: i64) ![]u8 {
+    return probeAllCancelable(a, data_dir, previous_json, settings_json, only, timeout_ms, null);
+}
+
+pub fn probeAllCancelable(a: Allocator, data_dir: []const u8, previous_json: []const u8, settings_json: []const u8, only: []const u8, timeout_ms: i64, cancel: command.Cancel) ![]u8 {
     var env = try Env.initProcess(a);
+    env.cancel = cancel;
     defer env.deinit();
     // Restrict GUI integration tests to fixture executables even on hosts with a registry PATH.
     if (env.get("KEPHAL_TEST_RUNTIME_DIR")) |dir| {
         var fixture = Env.initEmpty(a);
         defer fixture.deinit();
         fixture.path_only = true;
+        fixture.cancel = cancel;
         try fixture.map.put("PATH", dir);
         try fixture.map.put("KEPHAL_TEST_RUNTIME_DIR", dir);
         return probeAllWithEnvJsonAlloc(a, &fixture, data_dir, previous_json, settings_json, only, timeout_ms);
@@ -3008,6 +2991,7 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
             .timeout_ms = timeout_ms,
             .probe_network = env.probe_network,
             .probe_auth_cli = env.probe_auth_cli,
+            .cancel = env.cancel,
         };
         if (prev) |p| {
             if (p.value == .object) cached[i] = p.value.object.get(spec.id);
@@ -3020,6 +3004,7 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
     }
     for (threads) |t| if (t) |th| th.join();
     defer for (&jobs) |*j| j.result.deinit(a);
+    if (command.canceled(env.cancel)) return error.Canceled;
 
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
@@ -3227,7 +3212,7 @@ test "probe reports available runtime with path+version and unavailable runtime 
     if (penv.get("ComSpec")) |cs| try env.map.put("ComSpec", cs);
 
     const spec = findSpec("codex").?;
-    var r = try probeRuntimeAlloc(a, spec, "", &.{d}, &env.map, null, "", 5000, false, false);
+    var r = try probeRuntimeAlloc(a, spec, "", &.{d}, &env.map, null, "", 5000, false, false, null);
     defer r.deinit(a);
     try testing.expect(r.available);
     try testing.expectEqualStrings(path, r.path);
@@ -3242,7 +3227,7 @@ test "probe reports available runtime with path+version and unavailable runtime 
     try testing.expectEqualStrings("Codex", parsed.value.Name);
     try testing.expectEqualStrings("codex-cli 9.8.7", parsed.value.Version);
 
-    var missing = try probeRuntimeAlloc(a, findSpec("claude").?, "", &.{d}, &env.map, null, "", 5000, false, false);
+    var missing = try probeRuntimeAlloc(a, findSpec("claude").?, "", &.{d}, &env.map, null, "", 5000, false, false, null);
     defer missing.deinit(a);
     try testing.expect(!missing.available);
     try testing.expect(missing.diagnostic.len > 0);

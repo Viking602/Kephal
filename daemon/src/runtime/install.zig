@@ -4,7 +4,6 @@ const windows = @import("builtin").os.tag == .windows;
 const discover = @import("discover.zig");
 const auth = @import("auth.zig");
 const version = @import("version.zig");
-const processes = @import("thread_lock.zig");
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const native = @import("native_cli.zig");
@@ -397,51 +396,6 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, lates
     installed_path.* = try gpa.dupe(u8, installed);
 }
 
-// A .cmd shim can leave node.exe holding both pipes after the shim exits.
-// Keep a kernel reference to this command's tree for cancellation and timeout.
-const WinJob = if (windows) struct {
-    extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?std.os.windows.HANDLE;
-    extern "kernel32" fn AssignProcessToJobObject(std.os.windows.HANDLE, std.os.windows.HANDLE) callconv(.winapi) i32;
-    extern "kernel32" fn TerminateJobObject(std.os.windows.HANDLE, u32) callconv(.winapi) i32;
-    extern "kernel32" fn WaitForSingleObject(std.os.windows.HANDLE, u32) callconv(.winapi) u32;
-
-    fn attach(id: std.process.Child.Id) ?std.os.windows.HANDLE {
-        const group = CreateJobObjectW(null, null) orelse return null;
-        if (AssignProcessToJobObject(group, id) != 0) return group;
-        std.os.windows.CloseHandle(group);
-        return null;
-    }
-} else void;
-
-// A Windows pipe read can block until the CLI prints something, even when
-// MultiReader has a timeout. Watch cancellation independently of pipe activity.
-const Watch = struct {
-    id: std.process.Child.Id,
-    group: if (windows) ?std.os.windows.HANDLE else void,
-    cancel: *const std.atomic.Value(bool),
-    timeout_ms: i64,
-    done: std.atomic.Value(bool) = .init(false),
-    expired: bool = false,
-
-    fn run(w: *Watch) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + w.timeout_ms;
-        while (!w.done.load(.acquire)) {
-            w.expired = std.Io.Clock.awake.now(io).toMilliseconds() >= deadline;
-            if (w.expired or w.cancel.load(.acquire)) {
-                if (windows) if (w.group) |group| {
-                    if (WinJob.TerminateJobObject(group, 1) != 0) return;
-                };
-                // A POSIX wait can complete while the watchdog wakes up.
-                // Target the installer's process group only, never a recycled PID.
-                if (windows) processes.terminateChild(w.id, true) else processes.killCancelledGroup(w.id);
-                return;
-            }
-            io.sleep(.fromMilliseconds(50), .awake) catch break;
-        }
-    }
-};
-
 fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.Map, cancel: *const std.atomic.Value(bool), result: *Result, timeout_ms: i64) !void {
     return runStreaming(a, argv, env, cancel, result, timeout_ms);
 }
@@ -449,52 +403,13 @@ fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.M
 /// Drain both pipes as the installer writes them. A log sink can retain
 /// partial lines independently for stdout (0) and stderr (1).
 pub fn runStreaming(a: Allocator, argv: []const Str, env: *const std.process.Environ.Map, cancel: *const std.atomic.Value(bool), sink: anytype, timeout_ms: i64) !void {
-    if (cancel.load(.acquire)) return error.Canceled;
-    const io = @import("../workspace/workspace.zig").sharedProcIo();
-    var child = try std.process.spawn(io, .{
+    const result = try @import("command_process.zig").run(a, .{
         .argv = argv,
         .environ_map = env,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = processes.child_pgid,
-        .create_no_window = true,
-    });
-    defer child.kill(io);
-    const group = if (windows) WinJob.attach(child.id.?) else {};
-    defer if (windows) {
-        if (group) |handle| std.os.windows.CloseHandle(handle);
-    };
-    var storage: std.Io.File.MultiReader.Buffer(2) = undefined;
-    var streams: std.Io.File.MultiReader = undefined;
-    streams.init(a, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer streams.deinit();
-    var watch: Watch = .{ .id = child.id.?, .group = group, .cancel = cancel, .timeout_ms = timeout_ms };
-    var term: std.process.Child.Term = undefined;
-    {
-        const monitor = try std.Thread.spawn(.{}, Watch.run, .{&watch});
-        defer {
-            watch.done.store(true, .release);
-            monitor.join();
-        }
-        while (streams.fill(1024, .none)) |_| {
-            for (0..2) |i| {
-                const reader = streams.reader(i);
-                const bytes = reader.buffered();
-                if (bytes.len != 0) sink.appendStream(i, bytes);
-                reader.toss(bytes.len);
-            }
-        } else |err| if (err != error.EndOfStream) return err;
-        // Installers may close both output streams before finishing. Keep the
-        // watchdog alive until the process exits, without releasing its handle.
-        if (windows and WinJob.WaitForSingleObject(watch.id, 0xffffffff) != 0) return error.WaitFailed;
-        if (!windows) term = try child.wait(io);
-    }
-    if (watch.expired) return error.Timeout;
-    if (cancel.load(.acquire)) return error.Canceled;
-    try streams.checkAnyError();
-    if (windows) term = try child.wait(io);
-    if (term != .exited or term.exited != 0) return error.CommandFailed;
+        .cancel = cancel,
+        .timeout_ms = timeout_ms,
+    }, sink);
+    if (result.term != .exited or result.term.exited != 0) return error.CommandFailed;
 }
 
 test "live installer can be cancelled on first output even after both pipes close" {

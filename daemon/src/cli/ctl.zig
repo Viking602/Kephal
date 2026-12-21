@@ -15,8 +15,7 @@ pub const subs = [_]args.Sub{
     .{ .path = "ctl restart", .flags = &ctl_restart_flags, .run = cmdRestart, .args = "", .min_args = 1, .max_args = 1, .errors = .go_flag, .usage = "usage: kephal ctl [--data-dir DIR] restart [--force]", .help = "Restart the daemon. A daemon with active work refuses; --force stops it anyway." },
 };
 
-pub const ctl_call_flags = [_]Flag{
-};
+pub const ctl_call_flags = [_]Flag{};
 
 pub const ctl_restart_flags = [_]Flag{
     .{ .flag = "--force" },
@@ -90,6 +89,7 @@ fn cmdRestart(c: *args.Call) anyerror!u8 {
     const aa = arena.allocator();
     var raw: ?[]u8 = null;
     var old_pid: i64 = -1;
+    var launch = true;
     if (args.ping(aa, ctx.data_dir, &raw)) |info| {
         old_pid = info.PID;
         const method = if (force) "shutdown" else "daemon.prepare_restart";
@@ -109,12 +109,17 @@ fn cmdRestart(c: *args.Call) anyerror!u8 {
                 args.fail("{s}: {s}", .{ method, if (e.message.len > 0) e.message else e.code });
             },
         }
-        if (!args.waitGone(aa, ctx.data_dir, 30_000))
-            args.fail("wait for daemon ownership of {s} to change: timed out", .{ctx.data_dir});
+        switch (args.waitForHandoff(aa, ctx.data_dir, 30_000, old_pid)) {
+            .released => {},
+            .replaced => launch = false,
+            .timeout => args.fail("wait for daemon ownership of {s} to change: timed out", .{ctx.data_dir}),
+        }
     }
-    args.spawnDaemon(aa, ctx.self_exe, ctx.data_dir) catch |err|
-        args.fail("spawn detached kephal daemon: {s}", .{@errorName(err)});
-    _ = args.waitReady(aa, ctx.data_dir, 8_000, old_pid) orelse
+    if (launch) {
+        args.spawnDaemon(aa, ctx.self_exe, ctx.data_dir) catch |err|
+            args.fail("spawn detached kephal daemon: {s}", .{@errorName(err)});
+    }
+    _ = args.waitReady(aa, ctx.data_dir, 15_000, old_pid) orelse
         args.fail("wait for updated daemon at {s}: timed out", .{ctx.data_dir});
     var info_raw: ?[]u8 = null;
     _ = args.ping(aa, ctx.data_dir, &info_raw);
@@ -184,4 +189,53 @@ test "e2e: ctl restart is refused while a run is active and accepted with --forc
     env.daemon = null;
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     try env.waitActiveRuns(0);
+}
+
+test "e2e: restart cancels a silent CLI probe without caching a failed runtime" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const e2e = @import("e2e.zig");
+    const t = std.testing;
+    var env = try e2e.Env.init(t.allocator);
+    defer env.deinit();
+    try env.environ.put("KEPHAL_TEST_RUNTIME_DIR", env.bin_dir);
+    const exe = try std.fs.path.join(env.a, &.{ env.bin_dir, "codex" });
+    defer env.a.free(exe);
+    const marker = try std.fs.path.join(env.a, &.{ env.root, "started" });
+    defer env.a.free(marker);
+    const script = try std.fmt.allocPrint(env.a, "#!/bin/sh\necho probe >> '{s}'\nexec /bin/sleep 8\n", .{marker});
+    defer env.a.free(script);
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = exe, .data = script, .flags = .{ .permissions = .fromMode(0o755) } });
+    try env.startDaemon(&.{}, .ignore);
+    const pid = env.daemon.?.id.?;
+    const Probe = struct {
+        fn run(dir: []const u8) void {
+            const a = std.heap.page_allocator;
+            var body: ?[]u8 = null;
+            defer if (body) |b| a.free(b);
+            _ = args.call(a, dir, "probe", "", "{\"Runtime\":\"codex\"}", &body) catch {};
+        }
+    };
+    const probe = try std.Thread.spawn(.{}, Probe.run, .{env.data_dir});
+    defer probe.join();
+    const deadline = std.Io.Clock.awake.now(t.io).toMilliseconds() + 5000;
+    while (std.Io.Clock.awake.now(t.io).toMilliseconds() < deadline) {
+        std.Io.Dir.cwd().access(t.io, marker, .{}) catch {
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+            continue;
+        };
+        break;
+    } else return error.ProbeDidNotStart;
+
+    const start = std.Io.Clock.awake.now(t.io).toMilliseconds();
+    var restart = try env.run(&.{ "ctl", "restart" }, null);
+    defer restart.deinit(env.a);
+    try t.expectEqual(@as(?u8, 0), restart.code);
+    try t.expect(std.Io.Clock.awake.now(t.io).toMilliseconds() - start < 4000);
+    const info = try std.json.parseFromSlice(args.PingInfo, env.a, restart.stdout, .{ .ignore_unknown_fields = true });
+    defer info.deinit();
+    try t.expect(info.value.PID != pid);
+    try t.expect(args.waitForHandoff(env.a, env.data_dir, 500, pid) == .replaced);
+    const cached = try std.fs.path.join(env.a, &.{ env.data_dir, "probe_cache.json" });
+    defer env.a.free(cached);
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(t.io, cached, .{}));
 }
