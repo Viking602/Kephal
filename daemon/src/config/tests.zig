@@ -137,6 +137,29 @@ test "settings v2: failed persistence leaves the old actor state and files insta
     try t.expectEqualStrings(index, after);
 }
 
+test "project icon survives archive and restore until explicitly reset" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const d = try Daemon.init(a, dir, "test", "test", "test");
+    defer d.deinit();
+    try d.store.upsertProject("repo", dir, "{\"ID\":\"repo\",\"Name\":\"repo\"}");
+    try invoke(d, "project.update",
+        \\{"ProjectID":"repo","Icon":{"kind":"lucide","name":"rocket","color":"rose"}}
+    );
+    try invoke(d, "project.update", "{\"ProjectID\":\"repo\",\"Archived\":true}");
+    const restored = try d.dispatchRpc("project.update", "", "{\"ProjectID\":\"repo\",\"Archived\":false}", false);
+    defer restored.deinit(a);
+    try t.expect(contains(restored.body, "\"Archived\":false"));
+    try t.expect(contains(restored.body, "\"name\":\"rocket\"") and contains(restored.body, "\"color\":\"rose\""));
+    try invoke(d, "project.update", "{\"ProjectID\":\"repo\",\"ResetIcon\":true}");
+    const reset = (try d.store.getProjectJsonAlloc("repo")).?;
+    defer a.free(reset);
+    try t.expect(!contains(reset, "\"Icon\""));
+}
+
 test "Codex persistent default survives settings restart and stays with its model" {
     const a = t.allocator;
     var tmp = t.tmpDir(.{});

@@ -3091,6 +3091,7 @@ pub const Daemon = struct {
                 DefaultEffort: ?[]const u8 = null,
                 DefaultServiceTier: ?[]const u8 = null,
                 ResetModelDefaults: bool = false,
+                Icon: ?shared.protocol.ProjectIcon = null,
                 ResetIcon: bool = false,
                 WorkspaceMode: ?[]const u8 = null,
             };
@@ -3105,7 +3106,15 @@ pub const Daemon = struct {
             if (p.value.Name) |v| try parsed.value.object.put(arena, "Name", .{ .string = try arena.dupe(u8, v) });
             if (p.value.Pinned) |v| try parsed.value.object.put(arena, "Pinned", .{ .bool = v });
             if (p.value.Archived) |v| try parsed.value.object.put(arena, "Archived", .{ .bool = v });
-            if (p.value.ResetIcon) _ = parsed.value.object.swapRemove("Icon");
+            if (p.value.ResetIcon) {
+                _ = parsed.value.object.swapRemove("Icon");
+            } else if (p.value.Icon) |icon| {
+                var fields = std.json.ObjectMap.empty;
+                inline for (@typeInfo(shared.protocol.ProjectIcon).@"struct".field_names) |field| {
+                    try fields.put(arena, field, .{ .string = @field(icon, field) });
+                }
+                try parsed.value.object.put(arena, "Icon", .{ .object = fields });
+            }
             if (p.value.ResetModelDefaults) {
                 try parsed.value.object.put(arena, "DefaultRuntime", .{ .string = "" });
                 try parsed.value.object.put(arena, "DefaultModel", .{ .string = "" });
