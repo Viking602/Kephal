@@ -1154,10 +1154,40 @@ fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
         try c.label(rect(r.right() - 107 * z, y - 10 * z, 103 * z, 20 * z), out, 11.5 * z, c.palette.text_muted, true);
     }
 
-    const runtime = g.fallback(n.runner, if (k == .human_gate) tr(s.language, "Human", "人工") else kindLabel(s.language, k));
+    const runtime = g.fallback(if (isJevNode(n)) "jev" else n.runner, if (k == .human_gate) tr(s.language, "Human", "人工") else kindLabel(s.language, k));
     const badge = if (n.model.len == 0) runtime else try std.fmt.allocPrint(c.temp(), "{s} / {s}", .{ runtime, n.model });
     try g.pill(c, rect(r.x + 12 * z, r.bottom() - 32 * z, r.w - 100 * z, 22 * z), badge, accent, 11.5 * z);
     try c.label(rect(r.right() - 80 * z, r.bottom() - 32 * z, 73 * z, 22 * z), statusLabel(s.language, run.status), 11.5 * z, tint, true);
+}
+
+fn resetJevModel(d: *State, n: *p.DAGNode, was_jev: bool) !void {
+    if (was_jev == isJevNode(n.*)) return;
+    n.model = "";
+    try d.ed_model.setText("");
+    d.pick_open[@backingInt(Pick.model)] = false;
+}
+
+fn setNodeKind(d: *State, n: *p.DAGNode, next: Kind) !void {
+    const was_jev = isJevNode(n.*);
+    n.kind = switch (next) {
+        .agent => "agent",
+        .shell => "shell",
+        .judge => "judge",
+        .human_gate => "gate",
+    };
+    // A stale runner can override the new kind in the workflow engine.
+    if ((isJevRunner(n.runner) and next != .judge) or
+        (std.ascii.eqlIgnoreCase(n.runner, "human") and next != .human_gate) or
+        ((std.ascii.eqlIgnoreCase(n.runner, "shell") or std.ascii.eqlIgnoreCase(n.runner, "exec")) and next != .shell))
+    {
+        n.runner = "";
+    }
+    try resetJevModel(d, n, was_jev);
+    try d.ed_runner.setText(if (isJevNode(n.*)) "jev" else n.runner);
+    d.pick_open = @splat(false);
+    if (next == .human_gate and (n.outputs == null or n.outputs.?.len < 2)) {
+        n.outputs = &.{ "approved", "rejected" };
+    }
 }
 
 fn syncNodeEditors(d: *State, n: p.DAGNode) !void {
@@ -1385,17 +1415,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
             tr(lang, "Judge", "评审"),
             tr(lang, "Gate", "审批"),
         }, k_idx);
-        if (k_res.changed) {
-            n_ptr.kind = switch (k_res.index) {
-                0 => "agent",
-                1 => "shell",
-                2 => "judge",
-                else => "gate",
-            };
-            if (k_res.index == 3 and (n_ptr.outputs == null or n_ptr.outputs.?.len < 2)) {
-                n_ptr.outputs = &.{ "approved", "rejected" };
-            }
-        }
+        if (k_res.changed) try setNodeKind(d, n_ptr, @fromBackingInt(@intCast(k_res.index)));
         y += 32;
         try c.label(rect(x, y, w, 16), tr(lang, "Title", "标题"), 11, c.palette.text_muted, false);
         y += 17;
@@ -1407,10 +1427,13 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         try c.label(rect(x, y, half, 16), tr(lang, "Runner", "执行器"), 11, c.palette.text_muted, false);
         try c.label(rect(x + half + 6, y, half, 16), tr(lang, "Model", "模型"), 11, c.palette.text_muted, false);
         y += 17;
-        const picks = try nodePicks(c.temp(), d);
+        var picks = try nodePicks(c.temp(), d);
         if (try pickField(c, d, .runner, rect(x, y, half, 27), rect(x, y, w, 27), "codex", picks.runners)) |text| {
+            const was_jev = isJevNode(n_ptr.*);
             if (std.ascii.eqlIgnoreCase(n_ptr.kind, "jev") and !isJevRunner(text)) n_ptr.kind = "judge";
             n_ptr.runner = try d.intern(s.allocator, text);
+            try resetJevModel(d, n_ptr, was_jev);
+            picks = try nodePicks(c.temp(), d);
         }
         if (try pickField(c, d, .model, rect(x + half + 6, y, half, 27), rect(x, y, w, 27), "default", picks.models)) |text| n_ptr.model = try d.intern(s.allocator, text);
         y += 32;
@@ -2151,6 +2174,24 @@ fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
         defer c.user_data = prev_ud;
         const count = if (d.node_plugins.len > 0) d.node_plugins.len else if (d.jev_dag_enabled) @as(usize, 5) else 4;
         _ = try g.w.popover(c, g.id("dag.add_palette"), add_r, .{ .w = 260, .h = 40 + g.num(count) * 36 }, &d.add_palette_open, paintAddNodePalette);
+    }
+}
+
+test "changing a Jev node to an agent replaces its editor state and model choices" {
+    const t = std.testing;
+    var d = try State.init(t.allocator);
+    defer d.deinit(t.allocator);
+    for ([_][]const u8{ "", "agent", "claude", "jev", "openjev-9b" }) |runner| {
+        var n: p.DAGNode = .{ .kind = "jev", .runner = runner, .model = "typesafe-jev/jev-latest" };
+        try syncNodeEditors(&d, n);
+        try t.expectEqualStrings("jev", d.ed_runner.text());
+        d.pick_open = @splat(true);
+        try setNodeKind(&d, &n, .agent);
+        try t.expectEqual(Kind.agent, kind(n));
+        try t.expectEqualStrings(if (isJevRunner(runner)) "" else runner, d.ed_runner.text());
+        try t.expectEqualStrings("", d.ed_model.text());
+        try t.expectEqualStrings("", n.model);
+        try t.expect(!d.pick_open[@backingInt(Pick.model)]);
     }
 }
 
