@@ -1176,7 +1176,10 @@ fn resetJevModel(d: *State, n: *p.DAGNode, was_jev: bool) !void {
 }
 
 fn setNodeKind(d: *State, n: *p.DAGNode, next: Kind) !void {
-    const was_jev = isJevNode(n.*);
+    // The kind selector only creates ordinary judges. Jev is an explicit
+    // runner choice, including when a legacy shell or gate masked it.
+    const had_jev = std.ascii.eqlIgnoreCase(n.kind, "jev") or isJevRunner(n.runner);
+    if (isJevRunner(n.runner)) n.runner = "";
     n.kind = switch (next) {
         .agent => "agent",
         .shell => "shell",
@@ -1185,7 +1188,7 @@ fn setNodeKind(d: *State, n: *p.DAGNode, next: Kind) !void {
     };
     // A stale runner can override the new kind in the workflow engine.
     if (kind(n.*) != next) n.runner = "";
-    try resetJevModel(d, n, was_jev);
+    try resetJevModel(d, n, had_jev);
     try d.ed_runner.setText(displayRunner(n.*));
     d.pick_open = @splat(false);
     if (next == .human_gate and (n.outputs == null or n.outputs.?.len < 2)) {
@@ -2195,6 +2198,33 @@ test "changing a Jev node to an agent replaces its editor state and model choice
         try t.expectEqualStrings("", d.ed_model.text());
         try t.expectEqualStrings("", n.model);
         try t.expect(!d.pick_open[@backingInt(Pick.model)]);
+    }
+}
+
+test "a shell or gate cannot reactivate a previous Jev judge" {
+    const t = std.testing;
+    var d = try State.init(t.allocator);
+    defer d.deinit(t.allocator);
+    for ([_]Kind{ .shell, .human_gate }) |intermediate| {
+        for ([_][]const u8{ "jev", "systemone", "openjev-9b" }) |runner| {
+            var n: p.DAGNode = .{ .kind = "judge", .runner = runner, .model = "provider/jev" };
+            try syncNodeEditors(&d, n);
+            try setNodeKind(&d, &n, intermediate);
+            try t.expectEqual(intermediate, kind(n));
+            try t.expectEqualStrings("", n.runner);
+            try t.expectEqualStrings("", n.model);
+            try setNodeKind(&d, &n, .judge);
+            try t.expect(!isJevNode(n));
+            try t.expectEqualStrings("", d.ed_runner.text());
+            // Also repair a legacy workflow already saved with a hidden runner.
+            n.kind = if (intermediate == .shell) "shell" else "gate";
+            n.runner = runner;
+            n.model = "provider/jev";
+            try syncNodeEditors(&d, n);
+            try setNodeKind(&d, &n, .judge);
+            try t.expect(!isJevNode(n));
+            try t.expectEqualStrings("", d.ed_model.text());
+        }
     }
 }
 
