@@ -2362,16 +2362,16 @@ fn paintSingleBlock(
                     const src_start = @min(src_end, block.source.start);
                     bh.update(doc.source[src_start..src_end]);
                     const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
-                    const cached = if (lookupCachedFlow(c, state, block_key, ck, c.serial)) |hit| blk: {
-                        if (ms.prose_streams.fetchRemove(block_key)) |gone| gone.value.destroy();
-                        break :blk hit;
-                    } else blk: {
+                    // Materialized fragments borrow file paths and URLs from the
+                    // stream until storeCachedFlow copies them into its own buffer.
+                    const stream = ms.prose_streams.fetchRemove(block_key);
+                    defer if (stream) |entry| entry.value.destroy();
+                    const cached = if (lookupCachedFlow(c, state, block_key, ck, c.serial)) |hit| hit else blk: {
                         var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
                         flow.capture = true;
                         try spans(&flow, doc, block.spans, size, weight, prose, opts);
-                        if (ms.prose_streams.fetchRemove(block_key)) |gone| {
-                            defer gone.value.destroy();
-                            try flow.layoutWithStreamingCache(gone.value, makeStreamingLayoutKey(c, flow_area.w, line_h, prose));
+                        if (stream) |entry| {
+                            try flow.layoutWithStreamingCache(entry.value, makeStreamingLayoutKey(c, flow_area.w, line_h, prose));
                         } else {
                             try flow.layout(false);
                         }
@@ -2896,6 +2896,69 @@ test "wrapped file link pill renders as one unified pill with one icon and one c
             }
         }
         try std.testing.expectEqual(@as(usize, 2), icon_items);
+    }
+}
+
+test "clicking links keeps the original destinations while streaming and after the paragraph settles" {
+    const a = std.testing.allocator;
+    const targets = [_][]const u8{
+        "https://github.com/Viking602/Kephal/pull/70",
+        "https://github.com/Viking602/Kephal/actions/runs/50739177414?check_suite_focus=true",
+        "https://github.com/Viking602/Kephal/pull/70#discussion_r4997438659",
+        "src/example%20file.zig#L12",
+    };
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        state: MarkdownState = .{ .streaming_key = 712 },
+        clicked: ?[]const u8 = null,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var f = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            const area = rect(12, 12, 480, 0);
+            _ = try paintWithState(&f, 712, &self.doc, area, false, &self.state);
+            _ = try paintWithState(&f, 712, &self.doc, area, true, &self.state);
+            self.clicked = null;
+            for (f.actions.items) |action| if (action == .open_link) {
+                try std.testing.expect(self.clicked == null);
+                self.clicked = action.open_link;
+            };
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "links"),
+        .doc = try md.parse(a, "推送到 [PR #70](" ++ targets[0] ++ ")，查看 [CI](" ++ targets[1] ++ ")。  \n" ++
+            "进度更新  \n下一步  \n" ++
+            "[原先的超时问题](" ++ targets[2] ++ ") 和 [文件](" ++ targets[3] ++ ")"),
+    };
+    defer fixture.state.deinit(a);
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+    const t = try b.ui.tester.Tester.init(a, 530, 300, true);
+    defer t.deinit();
+    t.setView(Test.draw, &fixture);
+    for ([_]bool{ true, false }) |streaming| {
+        fixture.state.streaming_key = if (streaming) 712 else null;
+        t.ctx.requestFrame();
+        try t.frame();
+        try std.testing.expectEqual(@as(usize, @intFromBool(streaming)), fixture.state.prose_streams.count());
+        var links: [targets.len]b.R = undefined;
+        var count: usize = 0;
+        for (t.ctx.layout.regions.items) |reg| {
+            if (reg.selectable or !reg.focusable) continue;
+            try std.testing.expect(count < links.len);
+            links[count] = reg.rect;
+            count += 1;
+        }
+        try std.testing.expectEqual(links.len, count);
+        for (links, targets) |box, url| {
+            try t.click(box.x + box.w / 2, box.y + box.h / 2);
+            try t.frame();
+            try std.testing.expectEqualStrings(url, fixture.clicked orelse return error.LinkNotOpened);
+        }
     }
 }
 
