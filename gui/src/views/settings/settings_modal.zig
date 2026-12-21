@@ -6,6 +6,7 @@ const m = @import("mod.zig");
 const layout = @import("controls.zig");
 const general = @import("tabs_general.zig");
 const advanced = @import("tabs_advanced.zig");
+const projects = @import("sandbox_projects.zig");
 const rect = w.rect;
 
 const NavGroup = struct { en: m.Str, zh: m.Str, tabs: []const m.SettingsTab };
@@ -22,13 +23,13 @@ const subtitles = [14][2]m.Str{
     .{ "Keyboard shortcuts for navigation and conversations.", "查看导航、对话与工作区的键盘快捷键。" },
     .{ "Inspect local storage and manage the backend daemon.", "查看本地数据占用并管理后端服务。" },
     .{ "View local session counts, turns, token usage, and project activity overview.", "查看本机上的会话数量、执行回合、Token 用量与项目活跃度概览。" },
-    .{ "Create, import, and manage local projects.", "创建、导入与管理本地项目。" },
+    .{ "New sessions use project settings first, then your global defaults.", "新会话优先使用项目设置，未设置的选项沿用全局默认值。" },
     .{ "Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation.", "统一管理各 Agent 的技能、MCP、插件与生命周期钩子，并以纯净启动隔离运行。" },
     .{ "Let connected agents inspect and interact with desktop apps safely.", "让智能体在安全护栏下查看并操作桌面应用。" },
     .{ "Zero-account end-to-end encrypted relay for mobile and peer PC access.", "零账号端到端加密中继，支持手机与远程电脑安全访问本机 Kephal。" },
     .{ "Choose a terminal host and default shell, and customize the built-in terminal.", "选择 CLI 使用的终端程序和默认 Shell，调整内置终端的外观。" },
     .{ "Connect custom or preset model providers, inspect capabilities in cards, and route to agents by protocol.", "接入任意自定义或预设模型供应商，以卡片直观查看模型能力，并按协议动态分配执行 Agent。" },
-    .{ "Browse archived sessions grouped by project. Open any session to view its history or unarchive it back to the sidebar.", "按项目浏览已归档会话，可查看历史记录或恢复到侧边栏。" },
+    .{ "Restore projects to the sidebar or browse archived sessions by project.", "恢复已归档项目，或按项目查看和恢复会话。" },
     .{ "Run agents, CLI tabs and DAG nodes inside an OS-level sandbox. The project stays writable; the rest of your home is hidden.", "让 Agent、CLI 标签页与 DAG 节点运行在系统级沙箱中：项目保持可写，主目录其余内容被隐藏。" },
     .{ "Version, updates, and runtime environment.", "查看应用版本、更新与运行环境。" },
 };
@@ -139,7 +140,10 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
         s.rail_filter_open = false;
         s.menu = null;
         s.font_picker_open = null;
+        s.project_scope_open = false;
         s.project_icon_pop_open = false;
+        s.project_archive_target = null;
+        s.project_exit = null;
         s.confirm_restart = false;
         s.confirm_reset_open = false;
         s.confirm_delete = null;
@@ -209,6 +213,8 @@ fn selectTab(f: *m.Frame, tab: m.SettingsTab) !void {
     s.font_picker_open = null;
     s.project_scope_open = false;
     s.project_icon_pop_open = false;
+    s.project_archive_target = null;
+    s.project_exit = null;
     s.confirm_restart = false;
     s.confirm_shutdown = false;
     s.confirm_reset_open = false;
@@ -285,6 +291,7 @@ fn railMeta(f: *m.Frame, tab: m.SettingsTab) !RailMeta {
         .archived => blk: {
             var count: usize = 0;
             for (d.threads) |thread| count += @intFromBool(thread.Archived);
+            for (d.projects) |pr| count += @intFromBool(pr.Archived);
             break :blk if (count > 0) .{ .text = try f.fmt("{d}", .{count}) } else .{};
         },
         .model_providers => blk: {
@@ -470,21 +477,12 @@ pub fn columnWidth(tab: m.SettingsTab, pane_w: f32) f32 {
 
 fn archivedSummary(f: *m.Frame) !?m.Str {
     var archived: usize = 0;
-    var project_ids: std.StringHashMapUnmanaged(void) = .empty;
-    for (f.s.data.threads) |thread| {
-        if (!thread.Archived) continue;
-        archived += 1;
-        try project_ids.put(f.c.temp(), thread.ProjectID, {});
-    }
-    if (archived == 0) return null;
-    var projects: usize = 0;
-    for (f.s.data.projects) |project| {
-        if (project.ID.len > 0) projects += @intFromBool(project_ids.remove(project.ID));
-    }
-    // Sessions whose project is missing share the archive's unassigned group.
-    projects += @intFromBool(project_ids.count() > 0);
-    const counts = .{ archived, projects };
-    return if (f.s.language() == .en) try f.fmt("{d} archived · {d} projects", counts) else try f.fmt("{d} 个已归档 · {d} 个项目", counts);
+    var repos: usize = 0;
+    for (f.s.data.threads) |thread| archived += @intFromBool(thread.Archived);
+    for (f.s.data.projects) |pr| repos += @intFromBool(pr.Archived);
+    if (archived + repos == 0) return null;
+    if (f.s.language() == .en) return try f.fmt("{d} project{s} · {d} session{s}", .{ repos, if (repos == 1) @as(m.Str, "") else "s", archived, if (archived == 1) @as(m.Str, "") else "s" });
+    return try f.fmt("{d} 个项目 · {d} 个会话", .{ repos, archived });
 }
 
 fn settingsContent(f: *m.Frame, view: w.Rect) !void {
@@ -518,6 +516,7 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
     const reveal_p: f32 = @floatCast(reveal_tw.value);
     const reveal_dir = reveal_mem.scalar;
 
+    if (s.tab == .projects) projects.syncSelection(f);
     var pane = try layout.Pane.begin(f, view, width, w.childId(m.id("settings.page"), index), &s.pages[index]);
     defer pane.restore();
     const first_item = c.scene.items.items.len;
@@ -541,6 +540,8 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
         try layout.buttonWidth(c, btn.label, btn.icon)
     else if (summary) |label|
         @ceil((try c.text.measure(label, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 20 + (if (collapse_w > 0) collapse_w + 8 else 0)
+    else if (s.tab == .projects and s.selected_project != null)
+        try layout.buttonWidth(c, s.local("Add project", "添加项目"), .plus)
     else if (s.tab == .cli_terminal or s.tab == .model_providers) 248 else 0;
     const tool_w = @min(desired_tool_w, pane.body.w * 0.56);
     const text_width = pane.body.w - (if (tool_w > 0) tool_w + 16 else 0);
@@ -587,6 +588,9 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
                 try c.border(pill, 8, layout.glassTint(c.palette, 0.42, 0.34), c.palette.border_subtle, 1 / c.scale);
                 try c.labelWeight(pill, label, 11.5, .medium, c.palette.text_muted, true);
             } else switch (s.tab) {
+                .projects => {
+                    if (try layout.accentButton(c, m.id("projects.add.top"), actions, s.local("Add project", "添加项目"), .plus, true)) try s.showProjectPicker();
+                },
                 .cli_terminal => try advanced.terminalActions(f, actions),
                 .model_providers => {
                     const hdr_tr = try layout.ViewTransition.begin(c, m.id("provider.header.actions.transition"), @intFromBool(s.new_provider != null), actions, 10, 0.22, 0.18);

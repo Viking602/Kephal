@@ -382,6 +382,22 @@ pub const V1Response = struct {
 
 pub const daemon_api_level: i64 = 1;
 
+/// Older Windows daemons always reported zero. A positive PID then proves
+/// the responder changed, even if another client took the lock between pings.
+/// A negative previous PID means we never identified the old daemon.
+pub fn isDaemonSuccessor(previous_pid: i64, responding_pid: i64) bool {
+    return previous_pid >= 0 and responding_pid > 0 and responding_pid != previous_pid;
+}
+
+test "daemon handoff accepts a positive successor to a legacy zero PID" {
+    try std.testing.expect(isDaemonSuccessor(0, 42));
+    try std.testing.expect(isDaemonSuccessor(13, 42));
+    try std.testing.expect(!isDaemonSuccessor(0, 0));
+    try std.testing.expect(!isDaemonSuccessor(42, 42));
+    try std.testing.expect(!isDaemonSuccessor(42, 0));
+    try std.testing.expect(!isDaemonSuccessor(-1, 42));
+}
+
 pub const ConnectInfo = struct {
     Version: String = "",
     Backend: String = "kephal",
@@ -521,6 +537,14 @@ pub const SkillInvocation = struct {
     path: String = "",
 };
 
+/// Presentation metadata for a reply to a non-blocking question. Choices are
+/// in question order, with secret values masked before they leave the form.
+pub const QuestionReply = struct {
+    QuestionID: String = "",
+    QuestionSeq: i64 = 0,
+    Choices: []const String = &.{},
+};
+
 pub const Run = struct {
     ID: String = "",
     ThreadID: String = "",
@@ -529,6 +553,7 @@ pub const Run = struct {
     Model: String = "",
     ProviderID: String = "",
     Input: String = "",
+    AskReply: ?QuestionReply = null,
     Error: String = "",
     Ordinal: i64 = 0,
     Epoch: i64 = 0,
@@ -550,6 +575,7 @@ pub const Entry = struct {
     Title: String = "",
     Status: String = "",
     Text: String = "",
+    AskReply: ?QuestionReply = null,
     OutputHead: String = "",
     OutputTail: String = "",
     ExitCode: ?i32 = null,

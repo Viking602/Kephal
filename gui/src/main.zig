@@ -141,9 +141,15 @@ const Host = struct {
         };
         if (d.c.serial != before_serial) d.c.requested = false;
     }
-    fn event(ptr: *anyopaque, ev: kit.platform.Event) void {
+    fn event(ptr: *anyopaque, input: kit.platform.Event) void {
         const host: *Host = @ptrCast(@alignCast(ptr));
         const d = host.desktop orelse return;
+        const ev: kit.platform.Event = if (builtin.os.tag == .macos and input == .key_down and
+            input.key_down.code == 'W' and input.key_down.super and !input.key_down.ctrl and
+            !input.key_down.alt and !input.key_down.shift and !d.browserOwnsKeyboard())
+            .close_requested
+        else
+            input;
         if (ev != .wake) host.input_serial +%= 1;
         if ((ev == .resize or ev == .move or ev == .dpi_change) and d.config.persist and !host.window.isMinimized()) {
             // Defer atomic layout.json fsync until live drag/resize/zoom settles so
@@ -1086,4 +1092,63 @@ test "initialWindowFromPrefs restores saved bounds, negative multi-monitor coord
     try std.testing.expectEqual(@as(?i32, 40), legacy_win.y);
     try std.testing.expectEqual(@as(?u32, null), legacy_win.dpi);
     try std.testing.expectEqual(@as(?bool, true), legacy_win.dark);
+}
+
+test "desktop sends reload and Cmd+W only to the focused browser pane" {
+    const t = std.testing;
+    const Events = struct {
+        reload: u64 = 0,
+        close: u64 = 0,
+        fn dispatch(ptr: ?*anyopaque, action: root.workspace.WorkspaceAction) void {
+            const calls: *@This() = @ptrCast(@alignCast(ptr.?));
+            switch (action) {
+                .browser_reload => |id| calls.reload = id,
+                .browser_close_tab => |id| calls.close = id,
+                else => {},
+            }
+        }
+    };
+    var d = try root.Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    var host = Host{ .desktop = &d };
+    var calls: Events = .{};
+    d.pane.sink = .{ .context = &calls, .dispatch = Events.dispatch };
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    d.pane.browser.engine = .{ .cef = true, .status = "ready" };
+    d.pane.browser.tabs = &.{.{ .snapshot = .{ .tab_id = 7, .url = "https://example.org" } }};
+    _ = try d.frame(1600, 900, 1, 0, false);
+    const browser = root.workspace.browser_view;
+    try t.expect(d.c.layout.setFocus(browser.page_id));
+    try t.expect(d.browserOwnsKeyboard());
+    const mac = builtin.os.tag == .macos;
+    var key = kit.platform.Key{ .code = 'R', .scan = 0, .extended = false, .repeated = false, .ctrl = !mac, .super = mac, .alt = false, .shift = false };
+    Host.event(&host, .{ .key_down = key });
+    Host.event(&host, .{ .key_up = key });
+    _ = try d.frame(1600, 900, 1, 0.1, false);
+    try t.expectEqual(7, calls.reload);
+    calls.reload = 0;
+    key.code = 'W';
+    Host.event(&host, .{ .key_down = key });
+    _ = try d.frame(1600, 900, 1, 0.2, false);
+    try t.expect(!d.quit);
+    try t.expectEqual(7, calls.close);
+    d.modal.open = true;
+    try t.expect(!d.browserOwnsKeyboard());
+    d.modal.open = false;
+    d.pane.launcher_open = true;
+    try t.expect(!d.browserOwnsKeyboard());
+    d.pane.launcher_open = false;
+    d.c.layout.focused = null;
+    try t.expect(!d.browserOwnsKeyboard());
+    key.code = 'R';
+    Host.event(&host, .{ .key_down = key });
+    _ = try d.frame(1600, 900, 1, 0.3, false);
+    try t.expectEqual(0, calls.reload);
+    if (mac) {
+        key.code = 'W';
+        Host.event(&host, .{ .key_down = key });
+        try t.expect(d.quit);
+    }
 }

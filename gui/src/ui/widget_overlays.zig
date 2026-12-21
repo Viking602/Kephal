@@ -534,6 +534,7 @@ pub const RichMenuOptions = struct {
     min_width: f32 = 152,
     keep_selection: bool = false,
     opened_this_frame: bool = false,
+    stagger_rows: bool = true,
 };
 
 /// Liquid Glass context menu supporting section dividers, disabled rows, right-aligned
@@ -668,7 +669,7 @@ pub fn richContextMenu(c: *C, id: u64, anchor: Rect, items: []const RichMenuItem
 
     const elapsed_open = c.now - t.opened_at;
     const stagger_end = 0.175 + 0.025 * @as(f64, @floatFromInt(@min(items.len -| 1, 7)));
-    const stagger_active = open.* and !rm and !c.instant_transition and !c.focus_visible and elapsed_open < stagger_end;
+    const stagger_active = opts.stagger_rows and open.* and !rm and !c.instant_transition and !c.focus_visible and elapsed_open < stagger_end;
     if (stagger_active) c.animate();
 
     y = r.y + pad;

@@ -595,6 +595,7 @@ pub const State = struct {
     diff_files_expanded: Set = .empty,
     approvals: std.ArrayList(usize) = .empty,
     async_asks: std.ArrayList(usize) = .empty,
+    ask_replies: ask_card.ReplyLinks = .empty,
     dismissed_async_asks: Set = .empty,
     ask_dock_scroll: f32 = 0,
     ask_dock_rect: b.R = .{},
@@ -753,6 +754,7 @@ pub const State = struct {
         s.expanded.deinit(a);
         s.approvals.deinit(a);
         s.async_asks.deinit(a);
+        s.ask_replies.deinit(a);
         s.dismissed_async_asks.deinit(a);
         s.queued_runs.deinit(a);
         s.queue_edit.deinit(a);
@@ -1846,7 +1848,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     var steered = false;
     for (body, 0..) |g, i| {
         const e = entries[g.start];
-        if (inputEntry(e)) steered = true;
+        if (inputEntry(e) or s.ask_replies.contains(g.start)) steered = true;
         if (b.same(e.Kind, "assistant")) {
             final = i;
             if (s.usage.fetchRemove(g.start)) |usage| receipt = usage.value;
@@ -2020,6 +2022,9 @@ fn segments(f: *b.Frame) !usize {
     defer scratch.deinit();
     for (entries[start.entry..], start.entry..) |e, i| {
         if (hiddenEntry(e)) continue;
+        // The original question owns the result row. Keep the real input in
+        // history for the runtime, without emitting another chat bubble.
+        if (inputEntry(e) and s.ask_replies.contains(i)) continue;
         const active = activeEntry(f, e, i);
         const run_id = if (active) f.run.?.ID else e.RunID;
         if (!b.same(run_id, group_run) or active != group_live) {
@@ -3462,6 +3467,8 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
 
     const rt = b.fallback(conv.runtime, f.thread.Runtime);
     const entries = conv.entries;
+    var ask_replies: ask_card.ReplyLinks = .empty;
+    try ask_card.indexReplies(&ask_replies, c.temp(), c.temp(), entries);
     var height: f32 = 4;
 
     if (entries.len == 0) {
@@ -3492,6 +3499,16 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
         }
         const e_key = sideEntryKey(key, e, idx);
 
+        if (inputEntry(e) and ask_replies.contains(idx)) {
+            idx += 1;
+            continue;
+        }
+        if (try selectedChoices(c, entries, &ask_replies, idx)) |choices| {
+            height += try choiceRow(f, rect(r.x, r.y + height, r.w, 0), choices, true);
+            height += 8;
+            idx += 1;
+            continue;
+        }
         if (inputEntry(e)) {
             if (tools.trim(e.Text).len > 0 or (if (e.Attachments) |att| att.len > 0 else false)) {
                 height += try userBubble(f, b.keyId(e_key, "u"), rect(r.x, r.y + height, r.w, 0), e, true);
@@ -3879,6 +3896,72 @@ const ChatTestView = struct {
         return false;
     }
 };
+
+test "a submitted choice replaces just its question and never adds a user bubble" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 740, 560, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const header =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Timeline":[
+    ;
+    const questions =
+        \\{"Seq":1,"ID":"a1","Kind":"event","Title":"async_user_input","Text":"{\"questions\":[{\"question\":\"Target?\",\"options\":[\"Mac\",\"Linux\"]}]}"},
+        \\{"Seq":2,"ID":"a2","Kind":"event","Title":"async_user_input","Text":"{\"questions\":[{\"question\":\"Version?\"}]}"}
+    ;
+    const answer =
+        \\{"Seq":3,"ID":"reply","Kind":"steer","Text":"Target?: Mac","AskReply":{"QuestionID":"a1","QuestionSeq":1,"Choices":["Mac"]}}
+    ;
+    const s = &work.timeline;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++ questions ++ "]}"), "a");
+    try t.frame();
+    try std.testing.expectEqual(2, s.async_asks.items.len);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++ questions ++ "," ++ answer ++ "]}"), "a");
+    try t.advance(33);
+    try std.testing.expectEqualSlices(usize, &.{1}, s.async_asks.items);
+    try std.testing.expectEqual(2, s.segments.items.len);
+    try std.testing.expectEqual(0, s.segments.items[0].start);
+    try std.testing.expectEqualStrings("Mac", (try selectedChoices(f.c, store.timeline, &s.ask_replies, 0)).?[0]);
+    try std.testing.expectEqual(0, s.navigator.markers.items.len);
+
+    // A cold history page may initially contain only the answer. Prepending
+    // the question moves the same single result back to its original position.
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++ answer ++ "]}"), "a");
+    try t.advance(33);
+    try std.testing.expectEqual(1, s.segments.items.len);
+    try std.testing.expectEqualStrings("Mac", (try selectedChoices(f.c, store.timeline, &s.ask_replies, 0)).?[0]);
+    const rest =
+        \\,{"Seq":4,"ID":"reply2","Kind":"input","Text":"Version?: beta","AskReply":{"QuestionID":"a2","Choices":["beta"]}},
+        \\{"Seq":5,"ID":"user","Kind":"steer","Text":"One more thing"}
+        \\]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++ questions ++ "," ++ answer ++ rest), "a");
+    try t.advance(33);
+    try std.testing.expectEqual(0, s.async_asks.items.len);
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expectEqual(4, s.segments.items[2].start);
+    try std.testing.expectEqualStrings("beta", (try selectedChoices(f.c, store.timeline, &s.ask_replies, 1)).?[0]);
+    try std.testing.expect(try selectedChoices(f.c, store.timeline, &s.ask_replies, 4) == null);
+
+    try store.select("p", "b");
+    const older =
+        \\{"Threads":[{"ID":"b","ProjectID":"p"}],"Timeline":[
+        \\{"Seq":1,"ID":"a1","Kind":"event","Title":"async_user_input","Text":"{\"questions\":[{\"question\":\"Target?\",\"options\":[\"Linux\"]}]}"},
+        \\{"Seq":2,"ID":"reply","Kind":"steer","Text":"Target?: Linux"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, older), "b");
+    try t.advance(33);
+    try std.testing.expectEqual(1, s.segments.items.len);
+    try std.testing.expectEqualStrings("Linux", (try selectedChoices(f.c, store.timeline, &s.ask_replies, 0)).?[0]);
+}
 
 test "tool bursts keep one execution label and animate each new call once" {
     const a = std.testing.allocator;
@@ -4777,6 +4860,13 @@ pub fn entrySentTimeUs(f: *const b.Frame, entry: b.p.Entry) ?i64 {
     return null;
 }
 
+fn queuedText(c: *b.C, run: b.p.Run) ![]const u8 {
+    if (run.AskReply) |reply| {
+        if (reply.Choices.len > 0) return std.mem.join(c.temp(), " · ", reply.Choices);
+    }
+    return tools.trim(run.Input);
+}
+
 fn queuedBubbleColors(p: b.ui.theme.Palette) struct { fill: w.Color, border: w.Color } {
     if (!p.dark) {
         return .{ .fill = p.canvas, .border = b.ui.theme.hex(0xC6CAD2) };
@@ -4822,7 +4912,7 @@ fn paintQueuedSummary(f: *b.Frame, r: b.R) !f32 {
         try std.fmt.allocPrint(c.temp(), "{d} queued messages", .{s.queued_runs.items.len})
     else
         try std.fmt.allocPrint(c.temp(), "{d} 条排队消息", .{s.queued_runs.items.len});
-    const preview = b.fallback(tools.firstLine(first_run.Input), "");
+    const preview = tools.firstLine(try queuedText(c, first_run));
     const count_w = try b.textWidth(c, count_lbl, 12.5, b.weight(560));
     const prev_w = if (preview.len > 0) @min(300, try b.textWidth(c, preview, 12.5, .regular)) + 18 else 0;
     const pill_w = @min(max_w, 14 + 13 + 8 + count_w + prev_w + 14);
@@ -5272,7 +5362,7 @@ fn paintQueueDragOverlay(f: *b.Frame, viewport: b.R) !void {
     try b.composer.drawTnumLabel(c, rect(badge_r.x + 6, badge_r.y, badge_r.w - 12, badge_r.h), badge_lbl, 11, .semibold, true, p.accent);
 
     const preview = blk: {
-        const trimmed = tools.trim(run.Input);
+        const trimmed = try queuedText(c, run);
         if (trimmed.len > 0) break :blk tools.firstLine(trimmed);
         const atts = run.Attachments orelse &.{};
         if (atts.len > 0) break :blk if (f.s.language == .en)
@@ -5298,7 +5388,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     }
 
     const rk = b.keyId(b.id("queued.run"), run.ID);
-    const bytes = tools.trim(run.Input);
+    const bytes = try queuedText(c, run);
     const files: []const b.p.Attachment = run.Attachments orelse &.{};
     const dels: []const b.p.AgentMention = run.Delegations orelse &.{};
     const sks: []const b.p.SkillInvocation = run.Skills orelse &.{};
@@ -5630,6 +5720,46 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_h
     return bottom - r.y;
 }
 
+fn selectedChoices(c: *b.C, entries: []const b.p.Entry, links: *const ask_card.ReplyLinks, index: usize) !?[]const []const u8 {
+    if (index >= entries.len) return null;
+    const e = entries[index];
+    if (ask_card.isAsyncUserInputEvent(e)) {
+        const reply = links.get(index) orelse return null;
+        return ask_card.choicesFor(c.temp(), e, entries[reply]);
+    }
+    // The question can be on an older history page. Show its selections here
+    // until paging makes it possible to place them at the original question.
+    if (inputEntry(e)) if (e.AskReply) |info| {
+        if (info.Choices.len > 0) return info.Choices;
+    };
+    return null;
+}
+
+fn choiceRow(f: *b.Frame, r: b.R, choices: []const []const u8, draw: bool) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const caption = f.s.tr("Selected", "已选");
+    const label_w = @ceil(try b.textWidth(c, caption, 12, .medium)) + 2;
+    const offset = 22 + label_w + 8;
+    const px = @max(12.5, f.s.chat_font_size - 1);
+    var y = r.y + 4;
+    for (choices, 0..) |choice, i| {
+        const content = if (choices.len == 1) choice else try std.fmt.allocPrint(c.temp(), "{d}. {s}", .{ i + 1, choice });
+        var layout = try c.text.layoutLines(c.temp(), content, .{ .px = px * c.scale, .weight = .medium, .tnum = true }, @max(1, r.w - offset) * c.scale, .word, false);
+        defer layout.deinit();
+        const line_h = @max(19, layout.line_height / c.scale);
+        if (draw) {
+            if (i == 0) {
+                try c.icon(.check_circle, rect(r.x, y + (line_h - 15) / 2, 15, 15), p.success);
+                try c.labelWeight(rect(r.x + 22, y, label_w, line_h), caption, 12, .medium, p.text_muted, false);
+            }
+            try layout.emitGlyphs(c.scene, (r.x + offset) * c.scale, (y + (line_h - layout.line_height / c.scale) / 2) * c.scale, p.text);
+        }
+        y += @max(line_h, layout.metrics.height / c.scale) + 4;
+    }
+    return y - r.y;
+}
+
 fn paintAsyncAskDivider(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const c = f.c;
     const p = c.palette;
@@ -5793,6 +5923,8 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     }
     if (i + 1 < total) {
         const next = s.segments.items[i + 1];
+        if (cur.kind == .entry and s.ask_replies.contains(cur.start)) return 8;
+        if (next.kind == .entry and s.ask_replies.contains(next.start)) return 8;
         if (next.start < entries.len and inputEntry(entries[next.start])) return 28;
         // A new tool takes over the reply's status line. Open the normal
         // 6 + 14 DIP after the text gradually, including during a token fade.
@@ -5926,6 +6058,8 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 _ = s.arrival_times.remove(key);
             }
             h = try turnHeader(f, segment, r);
+        } else if (try selectedChoices(c, entries, &s.ask_replies, segment.start)) |choices| {
+            h = try choiceRow(f, r, choices, true);
         } else if (inputEntry(e)) {
             arrival_key = null;
             _ = s.arrival_times.remove(key);
@@ -6683,10 +6817,15 @@ pub fn prepare(f: *b.Frame) !?Anchor {
             try s.approvals.append(f.s.allocator, i);
         }
         s.async_asks.clearRetainingCapacity();
+        const entries = f.store.timeline;
+        const streaming_tail = s.revision != null and s.revision == f.store.tail_delta_from and entries.len > 0 and
+            tools.oneOf(entries[entries.len - 1].Kind, &.{ "assistant", "reasoning", "tool" });
+        if (!streaming_tail) try ask_card.indexReplies(&s.ask_replies, f.s.allocator, f.c.temp(), entries);
         var ei = f.store.timeline.len;
         while (ei > 0) {
             ei -= 1;
             const e = f.store.timeline[ei];
+            if (s.ask_replies.contains(ei) or e.AskReply != null) continue;
             if (inputEntry(e)) break;
             if (!ask_card.isAsyncUserInputEvent(e)) continue;
             if (s.dismissed_async_asks.contains(asyncDismissKey(f.store.active_thread, e))) continue;
@@ -6807,7 +6946,7 @@ fn rowKeyFor(f: *const b.Frame, s: *const State, failed_run: ?b.p.Run, has_recov
 fn measureQueuedItemHeight(f: *b.Frame, run: b.p.Run, width: f32) !f32 {
     const c = f.c;
     const rk = b.keyId(b.id("queued.run"), run.ID);
-    const bytes = tools.trim(run.Input);
+    const bytes = try queuedText(c, run);
     const files: []const b.p.Attachment = run.Attachments orelse &.{};
     const dels: []const b.p.AgentMention = run.Delegations orelse &.{};
     const sks: []const b.p.SkillInvocation = run.Skills orelse &.{};
@@ -6970,6 +7109,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
     if (g.start >= f.store.timeline.len) return null;
     const entry = f.store.timeline[g.start];
     if (f.s.bot_active) return snapHeight(c.scale, try botBubble(f, g, seg_idx, rect(0, 0, width, 0), false) + gap);
+    if (try selectedChoices(c, f.store.timeline, &s.ask_replies, g.start)) |choices| return snapHeight(c.scale, try choiceRow(f, rect(0, 0, width, 0), choices, false) + gap);
     if (inputEntry(entry)) {
         return snapHeight(c.scale, (try measureUserBubbleHeight(f, width, g.key, entry)) + gap);
     }

@@ -18,7 +18,7 @@ pub const terminal_view = @import("terminal_view.zig");
 pub const browser_view = @import("browser_view.zig");
 const Editor = @import("core").editor_core.EditorCore;
 
-pub const WorkspaceTab = enum { files, changes, git_log, github, terminal, browser, runs, handoffs, subagents };
+pub const WorkspaceTab = @import("app").prefs.WorkspaceTab;
 
 pub const FileLineTarget = struct { path: []const u8, line: i64, last: i64 = 0 };
 
@@ -251,6 +251,7 @@ pub const WorkspaceAction = union(enum) {
     browser_back: u64,
     browser_forward: u64,
     browser_reload: u64,
+    browser_reload_ignore_cache: u64,
     browser_stop: u64,
     browser_bookmark: u64,
     browser_new_tab,
@@ -382,7 +383,7 @@ pub const close_id = std.hash.Wyhash.hash(0, "workspace.close");
 const ws_reveal_id = std.hash.Wyhash.hash(0x776f726b, "ws.reveal");
 const ws_chrome_id = std.hash.Wyhash.hash(0x776f726b, "ws.chrome");
 
-const DockKey = struct { tab: WorkspaceTab, browser_id: u64 = 0, issues: bool = false };
+const DockKey = @import("app").prefs.WorkspacePanel;
 const PageMotion = struct {
     page: ?DockKey = null,
     rank: u8 = 0,
@@ -448,10 +449,10 @@ fn selectPanel(c: *w.UiContext, s: *WorkspaceState, key: DockKey) void {
     if (key.tab == .browser) {
         if (key.browser_id != 0) {
             s.browser.select(c, key.browser_id, s.sink);
-        } else if (s.browser.tabs.len != 0) {
-            // The first empty panel already acts as a new tab. Create its
-            // engine tab on navigation so a fast shortcut cannot open two.
-            s.sink.emit(.browser_new_tab);
+        } else {
+            s.browser.focus_address = true;
+            // An empty panel acts as the first new tab until navigation.
+            if (s.browser.tabs.len != 0) s.sink.emit(.browser_new_tab);
         }
     }
     if (key.tab == .github) {

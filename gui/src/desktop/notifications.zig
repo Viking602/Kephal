@@ -819,22 +819,52 @@ fn approvalNotificationCopy(a: std.mem.Allocator, ap: protocol.Approval, zh: boo
 }
 
 fn collectPendingAsyncAsks(a: std.mem.Allocator, entries: []const protocol.Entry, out: *std.ArrayList(protocol.Entry)) void {
+    // Only the matching question was answered. Several cards may be pending
+    // at the same time while the agent keeps working.
+    var answered: std.ArrayList(protocol.QuestionReply) = .empty;
+    defer answered.deinit(a);
     var i = entries.len;
-    while (i > 0) {
+    scan: while (i > 0) {
         i -= 1;
         const e = entries[i];
+        if (e.AskReply) |reply| {
+            answered.append(a, reply) catch return;
+            continue;
+        }
         if (std.ascii.eqlIgnoreCase(e.Kind, "input") or
             std.ascii.eqlIgnoreCase(e.Kind, "user") or
             std.ascii.eqlIgnoreCase(e.Kind, "steer")) break;
         if (std.ascii.eqlIgnoreCase(e.Kind, "event") and
             std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.Title, " \t\r\n"), "async_user_input"))
         {
+            for (answered.items) |reply| {
+                if (reply.QuestionID.len != 0) {
+                    if (std.mem.eql(u8, reply.QuestionID, e.ID)) continue :scan;
+                } else if (reply.QuestionSeq > 0 and reply.QuestionSeq == e.Seq) continue :scan;
+            }
             if (parseQuestionSnippet(a, e.Text).len > 0) {
                 out.append(a, e) catch {};
             }
         }
     }
     std.mem.reverse(protocol.Entry, out.items);
+}
+
+test "a card reply resolves only its own pending question" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\{"questions":[{"question":"Which version?"}]}
+    ;
+    const events = [_]protocol.Entry{
+        .{ .Kind = "event", .Title = "async_user_input", .ID = "one", .Text = text },
+        .{ .Kind = "event", .Title = "async_user_input", .ID = "two", .Text = text },
+        .{ .Kind = "steer", .AskReply = .{ .QuestionID = "one", .Choices = &.{"1.0"} } },
+    };
+    var pending: std.ArrayList(protocol.Entry) = .empty;
+    collectPendingAsyncAsks(arena.allocator(), &events, &pending);
+    try std.testing.expectEqual(1, pending.items.len);
+    try std.testing.expectEqualStrings("two", pending.items[0].ID);
 }
 
 fn taskNotificationThreadID(task: protocol.Task, threads: []const protocol.Thread) ?[]const u8 {

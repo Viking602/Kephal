@@ -906,7 +906,8 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     uint32_t vk = macKeyCodeToVk(event.keyCode, &extended);
 
     if (cmd && !raw_ctrl && !alt && !shift) {
-        if (vk == 'Q' || vk == 'W') {
+        // Cmd+W belongs to the focused browser tab when one is open.
+        if (vk == 'Q') {
             w->close_requested = true;
             w->cb.on_close_requested(w->cb.ctx);
             kephal_macos_window_post_wake(w);

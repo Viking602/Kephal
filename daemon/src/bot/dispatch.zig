@@ -170,7 +170,7 @@ pub fn submitLocked(d: *Daemon, ar: Allocator, req: Request) anyerror!Str {
         try thread.object.put(ar, "LastActiveAt", .{ .string = now });
         try d.store.updateThreadJson(tid, try std.json.Stringify.valueAlloc(ar, thread, .{}));
     }
-    const queued = try d.queueRunLocked(tid, thread.object, run_id, req.task, &.{}, now, req.bot_id);
+    const queued = try d.queueRunLocked(tid, thread.object, run_id, req.task, &.{}, now, .{ .bot_id = req.bot_id });
     defer d.allocator.free(queued.raw);
     try store.exec(&d.store,
         \\INSERT INTO bot_dispatches(bot_id,message_id,step,project_id,thread_id,run_id,agent,task,

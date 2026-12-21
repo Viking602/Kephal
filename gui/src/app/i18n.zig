@@ -82,7 +82,7 @@ const catalog = .{
     .remote_access = Pair{ .en = "Remote Access", .zh_CN = "远程连接" },
     .cli_terminal = Pair{ .en = "CLI Terminal", .zh_CN = "CLI 终端" },
     .model_providers = Pair{ .en = "Model providers", .zh_CN = "模型与供应商" },
-    .archived_sessions = Pair{ .en = "Archived sessions", .zh_CN = "已归档会话" },
+    .archived_sessions = Pair{ .en = "Archived", .zh_CN = "已归档" },
     .sandbox = Pair{ .en = "Sandbox", .zh_CN = "隔离" },
     .language = Pair{ .en = "Language", .zh_CN = "语言" },
     .appearance = Pair{ .en = "Appearance", .zh_CN = "外观" },

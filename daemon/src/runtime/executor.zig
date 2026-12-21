@@ -430,7 +430,9 @@ const LiveSink = struct {
                 self.finishReasoningIfOpen();
                 self.noteStreamDelta();
                 self.outcome.text_bytes += ev.text.len;
-                if (self.watchdog) |wd| wd.noteReplyDelta(ev.text);
+                if (self.watchdog) |wd| {
+                    if (ev.interim) wd.noteWorkingEvent() else wd.noteReplyDelta(ev.text);
+                }
                 if (ev.id.len > 0) {
                     self.finishAnonymousAssistantIfOpen();
                     const existed = self.assistant_items.contains(ev.id);
@@ -580,7 +582,9 @@ const LiveSink = struct {
                         self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, null);
                     }
                 }
-                if (self.watchdog) |wd| wd.noteReplyEnd(self.outcome.text_bytes);
+                if (self.watchdog) |wd| {
+                    if (ev.interim) wd.noteWorkingEvent() else wd.noteReplyEnd(self.outcome.text_bytes);
+                }
             },
             .reasoning_delta => {
                 if (ev.text.len == 0) return;
@@ -7461,6 +7465,12 @@ test "LiveSink + TurnStallWatchdog tracks open command tools across runtimes and
 
     // Earlier hung shell tool stays open while final reply streams.
     LiveSink.onEvent(&sink, .{ .kind = .tool_start, .id = "bash-1", .title = "Bash · rg -i foo", .status = "inProgress" });
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "Running the tests.", .interim = true });
+    LiveSink.onEvent(&sink, .{ .kind = .text_end, .interim = true });
+    try io.sleep(.fromMilliseconds(180), .awake);
+    try std.testing.expect(!wd.isSettled());
+    try std.testing.expect(!ist.interrupted.load(.acquire));
+
     LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "Here is the final answer." });
     LiveSink.onEvent(&sink, .{ .kind = .text_end });
 

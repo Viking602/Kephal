@@ -312,6 +312,14 @@ jobs:
           test "golden fixtures decode cleanly into Zig protocol structs" {
               const a = std.testing.allocator;
 
+              const answer = try protocol.parse(protocol.TextParams, a, @embedFile("ask_reply"));
+              defer answer.deinit();
+              const entry = try protocol.parse(protocol.Entry, a, @embedFile("ask_reply"));
+              defer entry.deinit();
+              try std.testing.expectEqualStrings("async-ask-1", answer.value.AskReply.?.QuestionID);
+              try std.testing.expectEqual(12, entry.value.AskReply.?.QuestionSeq);
+              try std.testing.expectEqualStrings("macOS", entry.value.AskReply.?.Choices[0]);
+
               const ci = try protocol.parse(protocol.ConnectInfo, a, @embedFile("connect_info"));
               defer ci.deinit();
               try std.testing.expectEqualStrings("kephal", ci.value.Backend);
@@ -364,7 +372,7 @@ jobs:
           ZIGTEST
           zig test \
             --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
-            --dep bot_state --dep bot_requests \
+            --dep bot_state --dep bot_requests --dep ask_reply \
             -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
             -Mshared=shared/src/mod.zig \
@@ -373,6 +381,7 @@ jobs:
             -Mcomputer_status=protocol/rpc-fixtures/computer_status.json \
             -Msettings_v2=protocol/rpc-fixtures/settings-v2.json \
             -Mbot_state=protocol/rpc-fixtures/bot_state.json \
+            -Mask_reply=protocol/rpc-fixtures/ask_reply.json \
             -Mbot_requests=protocol/rpc-fixtures/bot_requests.json
 
   nix-linux-check:

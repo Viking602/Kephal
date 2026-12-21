@@ -83,12 +83,31 @@ const unix_pty = if (!is_windows) struct {
     pub extern "c" fn chdir(path: [*:0]const u8) c_int;
     pub extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
     pub extern "c" fn waitpid(pid: std.c.pid_t, status: ?*c_int, options: c_int) std.c.pid_t;
+    pub extern "c" fn tcgetsid(fd: c_int) std.c.pid_t;
     pub extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
     pub extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
     pub extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
     pub const TIOCSWINSZ: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
     pub const TIOCSCTTY: c_ulong = if (builtin.os.tag == .macos) 0x20007461 else 0x540E;
+
+    // Keep both ends until the last session reference is dropped. A concurrent
+    // stop can then never write to a recycled descriptor or a closed reader.
+    fn wakePipe() ![2]c_int {
+        var fds: [2]c_int = undefined;
+        if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+        errdefer closePipe(fds);
+        for (fds) |fd| {
+            if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.PipeFailed;
+        }
+        return fds;
+    }
+
+    fn closePipe(fds: [2]c_int) void {
+        for (fds) |fd| if (fd >= 0) {
+            _ = std.c.close(fd);
+        };
+    }
 } else struct {};
 
 const win_pty = if (is_windows) struct {
@@ -372,6 +391,8 @@ pub const PtySession = struct {
     cv: std.Io.Condition = .init,
     ref_count: std.atomic.Value(usize) = .init(1),
     closed: std.atomic.Value(bool) = .init(false),
+    wake_pipe: [2]c_int = .{ -1, -1 },
+    force_stop: std.atomic.Value(bool) = .init(false),
     exited: std.atomic.Value(bool) = .init(false),
     exit_code: std.atomic.Value(i32) = .init(0),
     on_output: ?OutputCallback = null,
@@ -415,7 +436,10 @@ pub const PtySession = struct {
                 if (self.win_out_read) |h| _ = win_pty.CloseHandle(h);
                 if (self.win_proc) |h| _ = win_pty.CloseHandle(h);
             }
-            if (!is_windows) keeper.closeFd(self.keeper_sock);
+            if (!is_windows) {
+                unix_pty.closePipe(self.wake_pipe);
+                keeper.closeFd(self.keeper_sock);
+            }
             self.ring.deinit(self.allocator);
             self.allocator.free(self.id);
             self.allocator.free(self.cwd);
@@ -467,6 +491,8 @@ pub const PtySession = struct {
 
     pub fn spawnEx(a: Allocator, id: []const u8, opts: SpawnOptions) !*PtySession {
         if (is_windows) return spawnExWindows(a, id, opts);
+        const wake_pipe = try unix_pty.wakePipe();
+        errdefer unix_pty.closePipe(wake_pipe);
         var master: c_int = -1;
         var slave: c_int = -1;
         var ws: WinSize = .{
@@ -476,7 +502,7 @@ pub const PtySession = struct {
         if (unix_pty.openpty(&master, &slave, null, null, &ws) != 0) return error.OpenPtyFailed;
         errdefer {
             _ = std.c.close(master);
-            _ = std.c.close(slave);
+            if (slave >= 0) _ = std.c.close(slave);
         }
 
         const shell_str = if (opts.shell_path.len > 0) opts.shell_path else defaultUnixShell();
@@ -644,6 +670,7 @@ pub const PtySession = struct {
             std.c._exit(127);
         }
         _ = std.c.close(slave);
+        slave = -1;
 
         const self = try a.create(PtySession);
         errdefer a.destroy(self);
@@ -663,6 +690,7 @@ pub const PtySession = struct {
             .cwd = cwd_copy,
             .title = title_copy,
             .master_fd = master,
+            .wake_pipe = wake_pipe,
             .child_pid = pid,
             .keeper_pid = keeper_pid,
             .cols = ws.ws_col,
@@ -685,7 +713,6 @@ pub const PtySession = struct {
             if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
             _ = unix_pty.kill(-pid, 9);
-            _ = std.c.close(master);
             return err;
         };
         t.detach();
@@ -703,6 +730,8 @@ pub const PtySession = struct {
     /// the PTY master and the pid come from keeper.claim, nothing is forked.
     pub fn adopt(a: Allocator, id: []const u8, claimed: keeper.Claimed, opts: SpawnOptions) !*PtySession {
         if (is_windows) return error.Unsupported;
+        const wake_pipe = try unix_pty.wakePipe();
+        errdefer unix_pty.closePipe(wake_pipe);
         const self = try a.create(PtySession);
         errdefer a.destroy(self);
         const id_copy = try a.dupe(u8, id);
@@ -719,6 +748,7 @@ pub const PtySession = struct {
             .cwd = cwd_copy,
             .title = title_copy,
             .master_fd = claimed.master,
+            .wake_pipe = wake_pipe,
             .child_pid = claimed.pid,
             .keeper_sock = claimed.sock,
             .cols = opts.cols,
@@ -1170,6 +1200,87 @@ pub const PtySession = struct {
         }
     };
 
+    fn wakeReader(self: *PtySession) void {
+        // One byte on the first close or detach. The pipe is otherwise empty.
+        while (std.c.write(self.wake_pipe[1], "x", 1) < 0) {
+            if (std.c.errno(-1) != .INTR) return;
+        }
+    }
+
+    fn readUnix(self: *PtySession, buf: []u8) usize {
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = self.master_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = self.wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            _ = std.posix.poll(&fds, -1) catch return 0;
+            if (fds[1].revents != 0) return 0;
+            const n = std.c.read(self.master_fd, buf.ptr, buf.len);
+            if (n >= 0) return @intCast(n);
+            if (std.c.errno(n) != .INTR) return 0;
+        }
+    }
+
+    // The reader is the sole owner of both signaling and waitpid. A child
+    // cannot have its PID recycled between our nonblocking wait and kill.
+    // A keeper reaps its own program, so also check the terminal session ID.
+    fn finishUnix(self: *PtySession) void {
+        defer {
+            _ = std.c.close(self.master_fd);
+            self.master_fd = -1;
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const waited = if (self.keeper_pid > 0) self.keeper_pid else self.child_pid;
+        const keeper_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 3000;
+        var kill_at: ?i64 = null;
+        var killed = false;
+        while (!self.detached.load(.acquire)) {
+            if (self.keeper_sock >= 0) {
+                // A reclaimed keeper reports the exit code over its socket.
+                // Bound that wait even if the keeper stops answering.
+                const left = keeper_deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+                if (left <= 0) return;
+                var fds = [_]std.posix.pollfd{.{ .fd = self.keeper_sock, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((std.posix.poll(&fds, @intCast(@min(10, left))) catch return) != 0) {
+                    if (keeper.readExit(self.keeper_sock, @intCast(left))) |code| self.exit_code.store(code, .release);
+                    return;
+                }
+            } else {
+                var status: c_int = 0;
+                const pid = unix_pty.waitpid(waited, &status, std.c.W.NOHANG);
+                if (pid > 0) {
+                    const code: i32 = if ((status & 0x7f) == 0) @intCast((status >> 8) & 0xff) else 128 + @as(i32, @intCast(status & 0x7f));
+                    self.exit_code.store(code, .release);
+                    return;
+                }
+                if (pid < 0) {
+                    if (std.c.errno(pid) == .INTR) continue;
+                    return;
+                }
+            }
+
+            // EOF may precede process exit. A later stop must still be able
+            // to interrupt the wait, including when a descendant holds the tty.
+            if (!killed and self.closed.load(.acquire) and self.child_pid > 0 and
+                (!self.hasKeeper() or unix_pty.tcgetsid(self.master_fd) == self.child_pid))
+            {
+                const now = std.Io.Clock.awake.now(io).toMilliseconds();
+                if (self.force_stop.load(.acquire) or (kill_at != null and now >= kill_at.?)) {
+                    _ = unix_pty.kill(-self.child_pid, 9);
+                    if (!self.hasKeeper()) _ = unix_pty.kill(self.child_pid, 9);
+                    killed = true;
+                } else if (kill_at == null) {
+                    // A directly spawned child may not have called setsid yet.
+                    if (unix_pty.kill(-self.child_pid, 1) != 0 and !self.hasKeeper())
+                        _ = unix_pty.kill(self.child_pid, 1);
+                    _ = unix_pty.kill(self.child_pid, 15); // SIGTERM
+                    kill_at = now + 500;
+                }
+            }
+            if (self.keeper_sock < 0) io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+    }
+
     fn readLoop(self: *PtySession) void {
         const live_threads = self.owner_live_threads;
         defer if (live_threads) |c| {
@@ -1188,11 +1299,8 @@ pub const PtySession = struct {
                 const ok = win_pty.ReadFile(h, &buf, @intCast(buf.len), &n_read, null);
                 if (ok == 0 or n_read == 0) break;
                 break :blk @intCast(n_read);
-            } else blk: {
-                const n = std.c.read(self.master_fd, &buf, buf.len);
-                if (n <= 0) break;
-                break :blk @intCast(n);
-            };
+            } else self.readUnix(&buf);
+            if (n_bytes == 0) break;
             // On Windows, keep draining ConPTY pipe until EOF even after stop() so ClosePseudoConsole never blocks.
             if (self.closed.load(.acquire)) continue;
             const raw_chunk = buf[0..n_bytes];
@@ -1211,27 +1319,13 @@ pub const PtySession = struct {
                 if (self.on_output_ctx) |ctx| cb(ctx, self.id, chunk);
             }
         }
-        if (!is_windows) {
-            var status: c_int = 0;
-            // With a keeper the program is not a child of this daemon: the keeper
-            // that this daemon forked exits with the code of the program, and a
-            // keeper taken back after a restart writes the code to its socket.
-            const waited: std.c.pid_t = if (self.keeper_pid > 0) self.keeper_pid else self.child_pid;
-            if (self.keeper_sock >= 0) {
-                if (keeper.readExit(self.keeper_sock, 3000)) |code| self.exit_code.store(code, .release);
-            } else if (unix_pty.waitpid(waited, &status, 0) > 0) {
-                const code: i32 = if ((status & 0x7f) == 0) @intCast((status >> 8) & 0xff) else 128 + @as(i32, @intCast(status & 0x7f));
-                self.exit_code.store(code, .release);
-            }
-            _ = std.c.close(self.master_fd);
-            self.master_fd = -1;
-        }
+        if (!is_windows) self.finishUnix();
         self.mu.lockUncancelable(io);
         self.exited.store(true, .release);
         self.seq += 1;
         self.cv.broadcast(io);
         self.mu.unlock(io);
-        if (!self.closed.load(.acquire)) {
+        if (!self.closed.load(.acquire) and !self.detached.load(.acquire)) {
             if (self.on_exit) |cb| {
                 if (self.on_exit_ctx) |ctx| cb(ctx, self, self.exit_code.load(.acquire));
             }
@@ -1460,6 +1554,7 @@ pub const PtySession = struct {
     pub fn stop(self: *PtySession, force_kill: bool) void {
         if (self.detached.load(.acquire)) return;
         const io = std.Io.Threaded.global_single_threaded.io();
+        if (!is_windows and force_kill) self.force_stop.store(true, .release);
         const was_closed = self.closed.swap(true, .acq_rel);
         if (is_windows) {
             const hpc = blk: {
@@ -1473,18 +1568,8 @@ pub const PtySession = struct {
                 break :blk h;
             };
             if (hpc) |h| win_pty.ClosePseudoConsole(h);
-        } else {
-            if (!self.exited.load(.acquire) and self.child_pid > 0) {
-                if (!was_closed) {
-                    _ = unix_pty.kill(-self.child_pid, 1); // SIGHUP process group
-                    _ = unix_pty.kill(self.child_pid, 1); // SIGHUP child directly (before setsid)
-                    _ = unix_pty.kill(self.child_pid, 15); // SIGTERM
-                }
-                if (force_kill) {
-                    _ = unix_pty.kill(-self.child_pid, 9);
-                    _ = unix_pty.kill(self.child_pid, 9);
-                }
-            }
+        } else if (!was_closed and !self.exited.load(.acquire)) {
+            self.wakeReader();
         }
         self.mu.lockUncancelable(io);
         self.cv.broadcast(io);
@@ -2438,15 +2523,14 @@ pub const PtyManager = struct {
         // Force-stop every live child and wait briefly for reader threads to finish & release cleanly.
         var it = self.sessions.valueIterator();
         while (it.next()) |s| s.*.stop(true);
-        // A program under a keeper keeps running: the next daemon takes its tab
-        // back (reclaimKeepers). Count those reader threads: they stay blocked.
-        var detached_readers: usize = 0;
-        for (self.cli_tabs.items) |tab| {
-            if (tab.session) |s| if (s.hasKeeper() and !s.exited.load(.acquire)) {
+        // Release our reader and master, leaving the keeper's copy and the
+        // program intact for reclaimKeepers in the next daemon.
+        if (!is_windows) for (self.cli_tabs.items) |tab| {
+            if (tab.session) |s| if (s.hasKeeper() and !s.exited.load(.acquire) and !s.closed.load(.acquire)) {
                 s.detached.store(true, .release);
-                detached_readers += 1;
+                s.wakeReader();
             };
-        }
+        };
         for (self.cli_tabs.items) |tab| {
             if (tab.session) |s| s.stop(true);
             if (tab.panes) |g| stopGroupPanes(g);
@@ -2505,7 +2589,7 @@ pub const PtyManager = struct {
         // (e.g. `cli.close` right before shutdown) to finish `release()` before returning
         // so allocator teardown never races with a dying thread.
         var thread_wait: usize = 0;
-        while (thread_wait < 500 and self.live_threads.load(.acquire) > detached_readers) : (thread_wait += 1) {
+        while (thread_wait < 500 and self.live_threads.load(.acquire) != 0) : (thread_wait += 1) {
             io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
     }
@@ -3417,7 +3501,7 @@ pub const PtyManager = struct {
 };
 
 /// Wait until the caller holds the last reference to `sess`. After stop, the
-/// reader thread still owns one reference until it reads EOF and exits. On a
+/// reader thread still owns one reference until it finishes cleanup. On a
 /// loaded host that can take seconds. A silent timeout would end the test while
 /// the reader still runs: its allocations show as leaks and its exit callback
 /// reaches a manager that is out of scope.
@@ -3427,6 +3511,24 @@ fn expectSoleOwner(io: std.Io, sess: *PtySession, need_exit: bool) !void {
         io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
     return error.SessionStillReferenced;
+}
+
+fn expectPtyOutput(sess: *PtySession, marker: []const u8) !void {
+    const a = std.testing.allocator;
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(a);
+    var cursor: u64 = 0;
+    const end = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() + 6000;
+    while (std.Io.Clock.awake.now(std.testing.io).toMilliseconds() < end) {
+        const delta = try sess.readDeltaAlloc(a, cursor, 50);
+        defer a.free(delta.bytes);
+        cursor = delta.next_cursor;
+        // A single line can span several PTY reads.
+        try output.appendSlice(a, delta.bytes);
+        if (std.mem.indexOf(u8, output.items, marker) != null) return;
+        if (delta.exited) break;
+    }
+    return error.MissingPtyOutput;
 }
 
 test {
@@ -3455,7 +3557,9 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     const direct_cwd = if (is_windows) "" else "/tmp";
     const sess = try mgr.spawn("pty-test-1", direct_shell, direct_cwd, 80, 24, null, null);
     try sess.resize(100, 30);
-    try sess.write(if (is_windows) "echo KEPHAL_PTY_OK\r\nexit\r\n" else "echo KEPHAL_PTY_OK\nexit\n");
+    // The input echo must not contain the expected output. Otherwise the
+    // test can close a login shell before it even begins reading commands.
+    try sess.write(if (is_windows) "echo KEPHAL_PTY_^OK\r\nexit\r\n" else "printf 'KEPHAL_PTY_%s\\n' OK\nexit\n");
     var waits: usize = 0;
     while (waits < 120 and !sess.exited.load(.acquire)) : (waits += 1) {
         io.sleep(.fromMilliseconds(25), .awake) catch break;
@@ -3466,23 +3570,14 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
 
     // Verify CLI tab spawn with NO project_id and NO cwd (defaults to user home dir),
     // plus delta read, input, resize, status JSON, and clean close.
-    const bid = try mgr.spawnCliTab("", "", "shell", "echo KEPHAL_NO_PROJECT_CLI_OK", "");
+    a.free(try mgr.saveConfigJsonAlloc(a, if (is_windows) "{\"shell\":\"cmd\"}" else "{\"shell\":\"sh\"}"));
+    const command = if (is_windows) "echo KEPHAL_NO_PROJECT_CLI_^OK" else "printf 'KEPHAL_NO_PROJECT_CLI_%s\\n' OK";
+    const bid = try mgr.spawnCliTab("", "", "shell", command, "");
     defer a.free(bid);
     try std.testing.expect(std.mem.startsWith(u8, bid, "vpty-"));
     const tab_sess = mgr.retainCliSession(bid).?;
     defer tab_sess.release();
-    var saw_marker = false;
-    var cursor: u64 = 0;
-    for (0..120) |_| {
-        const delta = try tab_sess.readDeltaAlloc(a, cursor, 50);
-        defer a.free(delta.bytes);
-        cursor = delta.next_cursor;
-        if (std.mem.indexOf(u8, delta.bytes, "KEPHAL_NO_PROJECT_CLI_OK") != null) {
-            saw_marker = true;
-            break;
-        }
-    }
-    try std.testing.expect(saw_marker);
+    try expectPtyOutput(tab_sess, "KEPHAL_NO_PROJECT_CLI_OK");
     const status_json = try mgr.statusJsonAlloc(a);
     defer a.free(status_json);
     try std.testing.expect(std.mem.indexOf(u8, status_json, bid) != null);
@@ -3496,6 +3591,32 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     try std.testing.expect(global_sess.cwd.len > 0);
     try std.testing.expect(mgr.closeSession("__global__"));
     try expectSoleOwner(io, global_sess, true);
+}
+
+test "PTY close lets a cooperative child exit and reaps an unresponsive child without EOF" {
+    if (is_windows) return error.SkipZigTest;
+    const t = std.testing;
+    for ([_]bool{ false, true }) |ignore| {
+        const script = if (ignore)
+            "trap '' HUP TERM; echo READY; exec /bin/sleep 30"
+        else
+            "trap 'exit 23' HUP TERM; echo READY; read -r line";
+        const sess = try PtySession.spawnEx(t.allocator, "close-test", .{
+            .shell_path = "/bin/sh",
+            .args = &.{ "-c", script },
+            .cwd = "/tmp",
+        });
+        defer {
+            sess.stop(true);
+            expectSoleOwner(t.io, sess, true) catch {};
+            sess.release();
+        }
+        try expectPtyOutput(sess, "READY");
+        sess.stop(false);
+        sess.stop(false);
+        try expectSoleOwner(t.io, sess, true);
+        try t.expectEqual(@as(i32, if (ignore) 137 else 23), sess.exit_code.load(.acquire));
+    }
 }
 
 test "PtySession width-segmented replay preserves exact historical cols across resizes" {

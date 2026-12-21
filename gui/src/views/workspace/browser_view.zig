@@ -174,6 +174,8 @@ const Texture = struct {
 
 const TabCache = struct {
     tab_id: u64,
+    // CEF allocates dialog and menu IDs independently in each tab.
+    handled_ctx_menu_id: u64 = 0,
     texture: Texture = .{},
     uploaded_seq: ?u64 = null,
     pool: ?u64 = null,
@@ -224,8 +226,6 @@ pub const State = struct {
     more_menu_open: bool = false,
     ctx_menu_open: bool = false,
     ctx_menu_anchor: Rect = .{},
-    ctx_menu_link: []const u8 = "",
-    handled_ctx_menu_id: u64 = 0,
     /// The engine page menu that the GUI shows and has not answered, or 0.
     ctx_menu_engine_id: u64 = 0,
     ctx_menu_tab: u64 = 0,
@@ -247,6 +247,7 @@ pub const State = struct {
     presented_tab: u64 = 0,
     last_size: ?Resize = null,
     focus_find: bool = false,
+    focus_address: bool = false,
     pointer_inside: bool = false,
     captured_buttons: u8 = 0,
     composing: bool = false,
@@ -283,6 +284,24 @@ pub const State = struct {
         self.newtab_search.deinit();
         self.dialog_input.deinit();
         self.* = undefined;
+    }
+
+    /// Drop page input, popovers and frame textures on a project boundary.
+    /// Library data and the engine connection belong to the application.
+    pub fn leaveProject(self: *State, c: *C, sink: Sink) !void {
+        var fresh = try State.init(self.a);
+        fresh.engine = self.engine;
+        fresh.language = self.language;
+        fresh.bookmarks = self.bookmarks;
+        fresh.history = self.history;
+        fresh.downloads = self.downloads;
+        fresh.remember_media = self.remember_media;
+        fresh.sent_visible_tab = self.sent_visible_tab;
+        finishPageMenu(self, sink, "dismiss");
+        if (c.layout.focused == page_id or c.layout.focused == address_id or c.layout.focused == find_id or
+            c.layout.focused == newtab_search_id or c.layout.focused == dialog_input_id) c.layout.focused = null;
+        self.deinit();
+        self.* = fresh;
     }
 
     pub fn record(self: *const State, tab_id: u64) ?Record {
@@ -385,6 +404,17 @@ pub const State = struct {
 
     pub fn select(self: *State, c: *C, tab_id: u64, sink: Sink) void {
         if (self.active_tab == tab_id) return;
+        // Keep keyboard navigation inside the browser after changing tabs.
+        // A late open response must not take focus back from the composer.
+        if (self.ownsKeyboard(c)) {
+            if (self.record(tab_id)) |next| {
+                if (isNewTabUrl(next.snapshot.url)) {
+                    self.focus_address = true;
+                } else if (c.layout.focused != page_id) {
+                    _ = c.layout.setFocus(tabId(tab_id)) or c.layout.setFocus(page_id);
+                }
+            }
+        }
         self.active_tab = tab_id;
         self.drawer = null;
         self.zoom_open = false;
@@ -399,21 +429,60 @@ pub const State = struct {
         sink.emit(.{ .browser_select_tab = tab_id });
     }
 
+    fn shortcutTarget(self: *const State, target: ?u64) bool {
+        const focus = target orelse return false;
+        return focus == page_id or focus == address_id or focus == find_id or focus == newtab_search_id or
+            focus == id("back") or focus == id("forward") or focus == id("refresh") or focus == find_button_id or
+            (self.active_tab != 0 and focus == tabId(self.active_tab));
+    }
+
+    pub fn ownsKeyboard(self: *const State, c: *const C) bool {
+        return c.layout.focus_trap == null and !self.composing and self.shortcutTarget(c.layout.focused);
+    }
+
     /// Offer native input before UiContext.platformEvent(), on the visible pane
     /// only. A true return means the event was consumed. The normal widget route
     /// continues to own focus, chrome clicks, text, IME and ordinary page input.
     pub fn forwardNative(self: *State, c: *C, ev: ui.platform.Event, sink: Sink) bool {
-        if (self.presented_tab == 0 or self.active_tab != self.presented_tab or c.layout.focus_trap != null) return false;
+        if ((ev == .key_down or ev == .key_up) and self.ownsKeyboard(c)) {
+            const key = if (ev == .key_down) ev.key_down else ev.key_up;
+            const mods = w.Mods{ .ctrl = key.ctrl, .shift = key.shift, .alt = key.alt, .super = key.super };
+            if (key.ctrl and !key.super and !key.alt and key.code == 9) {
+                // Handle Ctrl+Tab before the widget system advances keyboard focus.
+                if (ev == .key_down and self.tabs.len > 1) {
+                    for (self.tabs, 0..) |record_, i| {
+                        if (record_.snapshot.tab_id != self.active_tab) continue;
+                        const n = self.tabs.len;
+                        const next = if (key.shift) (i + n - 1) % n else (i + 1) % n;
+                        self.select(c, self.tabs[next].snapshot.tab_id, sink);
+                        break;
+                    }
+                }
+                return true;
+            }
+            // Queue a single widget key event. Chromium must not also see the
+            // raw key pair, especially on reload, new tab and close tab.
+            if (isShortcut(key.code, mods)) return ev == .key_up or key.repeated;
+        }
+        if (self.presented_tab == 0 or self.active_tab != self.presented_tab) return false;
         const tab = self.presented_tab;
+        // CEF may open the menu on right-down. Finish the already captured
+        // gesture even if that menu now owns focus. Otherwise platformEvent
+        // translates the release into a second context click under the menu.
+        const menu_release = ev == .pointer_up and ev.pointer_up.button == .right and
+            self.ctx_menu_engine_id != 0 and self.ctx_menu_tab == tab and
+            self.captured_buttons & (@as(u8, 1) << @backingInt(ui.platform.Button.right)) != 0;
+        if (c.layout.focus_trap != null and !menu_release) return false;
         switch (ev) {
             .key_down, .key_up => |key| {
                 c.shift_down = key.shift;
                 c.mods = .{ .ctrl = key.ctrl, .shift = key.shift, .alt = key.alt, .super = key.super };
-                if (c.layout.focused != page_id or self.composing or isShortcut(key.code, key.primary())) return false;
+                if (c.layout.focused != page_id or self.composing) return false;
                 sink.emit(.{ .browser_key = .{ .tab_id = tab, .kind = if (ev == .key_down) .down else .up, .code = key.code, .mods = c.mods, .scan = key.scan, .extended = key.extended, .repeated = key.repeated } });
             },
             .pointer_down, .pointer_up => |p| {
                 if (p.button == .left) return false;
+                if (p.button == .right and !self.engine.cef and !menu_release) return false;
                 const x = num(p.at.x) / c.scale;
                 const y = num(p.at.y) / c.scale;
                 const bit = @as(u8, 1) << @intCast(@backingInt(p.button));
@@ -442,9 +511,13 @@ pub const State = struct {
     }
 };
 
-fn isShortcut(code: u32, ctrl: bool) bool {
-    return ctrl and switch (code) {
-        'F', 'L', 'T', 'W', '0', 187, 189, 107, 109 => true,
+fn isShortcut(code: u32, mods: w.Mods) bool {
+    if (mods.alt) return !mods.primary() and !mods.shift and (code == 37 or code == 39);
+    if (code == 116) return true; // F5, Ctrl+F5 and Shift+F5
+    if (!mods.primary()) return false;
+    return switch (code) {
+        'R', 'T', 187, 189, 107, 109 => true,
+        'F', 'L', 'W', 'P', '0', 0xdb, 0xdd => !mods.shift,
         else => false,
     };
 }
@@ -468,9 +541,18 @@ fn setFind(c: *C, s: *State, open: bool, sink: Sink) !void {
 
 fn shortcut(c: *C, s: *State, tab: Record, key: w.Key, mods: w.Mods, sink: Sink) !bool {
     const code: u32 = @backingInt(key);
-    if (!isShortcut(code, mods.primary())) return false;
+    if (!isShortcut(code, mods)) return false;
     const tab_id = tab.snapshot.tab_id;
     switch (code) {
+        'R', 116 => if (tab_id != 0) {
+            if (mods.shift or (code == 116 and mods.ctrl))
+                sink.emit(.{ .browser_reload_ignore_cache = tab_id })
+            else
+                sink.emit(.{ .browser_reload = tab_id });
+        },
+        37, 0xdb => if (tab.snapshot.can_go_back) sink.emit(.{ .browser_back = tab_id }),
+        39, 0xdd => if (tab.snapshot.can_go_forward) sink.emit(.{ .browser_forward = tab_id }),
+        'P' => if (tab_id != 0 and s.engine.cef) sink.emit(.{ .browser_command = .{ .tab_id = tab_id, .command = .print } }),
         'F' => try setFind(c, s, true, sink),
         'L' => {
             _ = c.layout.setFocus(address_id);
@@ -493,12 +575,14 @@ fn shortcut(c: *C, s: *State, tab: Record, key: w.Key, mods: w.Mods, sink: Sink)
 }
 
 fn routeEvents(c: *C, s: *State, sink: Sink) !void {
-    const tab = s.record(s.presented_tab) orelse return;
+    const tab = s.record(s.presented_tab) orelse Record{};
     const tab_id = tab.snapshot.tab_id;
     for (c.events.items) |e| {
-        if (e.target == address_id or e.target == find_id or e.target == page_id) {
-            if (e.input == .key and try shortcut(c, s, tab, e.input.key.code, e.input.key.mods, sink)) continue;
+        if (e.input == .key and c.layout.focus_trap == null and !s.composing and s.shortcutTarget(e.target)) {
+            const target = s.record(s.active_tab) orelse Record{};
+            if (try shortcut(c, s, target, e.input.key.code, e.input.key.mods, sink)) continue;
         }
+        if (tab_id == 0) continue;
         if (s.pointer_inside and (e.input == .leave or (e.input == .move and e.target != page_id))) {
             s.pointer_inside = false;
             sink.emit(.{ .browser_pointer = .{ .tab_id = tab_id, .kind = .leave } });
@@ -541,10 +625,14 @@ fn routeEvents(c: *C, s: *State, sink: Sink) !void {
                     var release = at;
                     release.kind = .up;
                     sink.emit(.{ .browser_pointer = release });
-                    s.ctx_menu_anchor = rect(p.x, p.y, 1, 1);
-                    s.ctx_menu_link = "";
-                    s.ctx_menu_open = true;
-                    c.requestFrame();
+                    // A CEF page can supply a link, image, edit menu or handle
+                    // the click itself. Never pre-open a second, generic menu.
+                    if (!s.engine.cef) {
+                        s.ctx_menu_tab = tab_id;
+                        s.ctx_menu_anchor = rect(p.x, p.y, 1, 1);
+                        s.ctx_menu_open = true;
+                        c.requestFrame();
+                    }
                 }
             },
             .scroll => |v| sink.emit(.{ .browser_wheel = .{ .tab_id = tab_id, .x = v.at.x - s.viewport.x, .y = v.at.y - s.viewport.y, .dy = -v.dy, .precise = v.source == .trackpad, .mods = c.mods } }),
@@ -814,6 +902,13 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
         s.synced_tab = t.tab_id;
     }
     const address = try w.textInput(c, address_id, addr, &s.address, .{ .placeholder = tr(s.language, "Search or enter web address", "搜索或输入网址"), .font = .{ .px = 12.5 } });
+    if (s.focus_address) {
+        s.focus_address = false;
+        if (c.layout.focus_trap == null and c.layout.setFocus(address_id)) {
+            s.address.selectAll();
+            c.requestFrame();
+        }
+    }
     if (address.submitted) {
         const url = try addressTarget(c.temp(), s.address.text());
         if (url.len > 0) {
@@ -1465,7 +1560,7 @@ fn pageMenuThen(s: *State, sink: Sink, action: ws.WorkspaceAction) void {
 fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
     const t = tab.snapshot;
     // The menu of another tab, or a menu the engine closed, ends here.
-    if (s.ctx_menu_engine_id != 0 and s.ctx_menu_tab != t.tab_id) {
+    if (s.ctx_menu_tab != t.tab_id) {
         finishPageMenu(s, sink, "dismiss");
         s.ctx_menu_open = false;
     }
@@ -1476,13 +1571,13 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
     }
     var opened_now = false;
     if (engine_menu) |cm| {
-        if (cm.id != s.handled_ctx_menu_id) {
+        const entry = try s.cache(t.tab_id);
+        if (cm.id != entry.handled_ctx_menu_id) {
             finishPageMenu(s, sink, "dismiss");
-            s.handled_ctx_menu_id = cm.id;
+            entry.handled_ctx_menu_id = cm.id;
             s.ctx_menu_engine_id = cm.id;
             s.ctx_menu_tab = t.tab_id;
             s.ctx_menu_anchor = rect(s.viewport.x + @as(f32, @floatFromInt(cm.x)), s.viewport.y + @as(f32, @floatFromInt(cm.y)), 1, 1);
-            s.ctx_menu_link = cm.link;
             s.ctx_menu_open = true;
             opened_now = true;
         }
@@ -1492,12 +1587,14 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
         return;
     }
     const lang = s.language;
-    if (s.ctx_menu_engine_id != 0) {
+    if (s.ctx_menu_tab != t.tab_id) return;
+    // Keep the same rows during dismissal, even after sending the reply.
+    if (engine_menu) |cm| {
         var buf: [16]MenuRow = undefined;
-        const rows = pageMenuRows(&buf, lang, engine_menu.?, t, s.engine.cef);
+        const rows = pageMenuRows(&buf, lang, cm, t, s.engine.cef);
         var items: [16]w.RichMenuItem = undefined;
         for (rows, 0..) |r, i| items[i] = .{ .label = r.label, .shortcut = r.shortcut, .enabled = r.enabled, .separator_before = r.separator_before };
-        const pick = try w.richContextMenu(c, ctx_menu_id, s.ctx_menu_anchor, items[0..rows.len], &s.ctx_menu_open, .{ .min_width = 236, .opened_this_frame = opened_now });
+        const pick = try w.richContextMenu(c, ctx_menu_id, s.ctx_menu_anchor, items[0..rows.len], &s.ctx_menu_open, .{ .min_width = 236, .opened_this_frame = opened_now, .stagger_rows = false });
         if (pick.changed and pick.index < rows.len) switch (rows[pick.index].act) {
             .command => |cmd| finishPageMenu(s, sink, cmd),
             .copy => |text| {
@@ -1513,7 +1610,8 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
         if (!s.ctx_menu_open) finishPageMenu(s, sink, "dismiss");
         return;
     }
-    // The menu that the GUI opens before the engine reports one.
+    // Only engines without page menu support use the local menu.
+    if (s.engine.cef) return;
     const base_labels = [_][]const u8{
         tr(lang, "Back", "后退"),
         tr(lang, "Forward", "前进"),
@@ -1588,4 +1686,237 @@ pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
     if (show_dl_bar) try downloadsStrip(c, rect(r.x, r.bottom() - dl_h, r.w, dl_h), s, tab, downloads, sink);
     try paintContextMenu(c, s, tab, sink);
+}
+
+const MenuTest = struct {
+    state: *State,
+    down: usize = 0,
+    up: usize = 0,
+    replies: usize = 0,
+    hard_reloads: usize = 0,
+    reloads: usize = 0,
+    closes: usize = 0,
+    new_tabs: usize = 0,
+    raw_keys: usize = 0,
+    last_tab: u64 = 0,
+    reply: ?ws.BrowserContextMenuReply = null,
+
+    fn dispatch(ctx: ?*anyopaque, action: ws.WorkspaceAction) void {
+        const self: *MenuTest = @ptrCast(@alignCast(ctx.?));
+        switch (action) {
+            .browser_pointer => |ev| if (ev.button == .right) {
+                self.down += @intFromBool(ev.kind == .down);
+                self.up += @intFromBool(ev.kind == .up);
+            },
+            .browser_reload_ignore_cache => |tab| {
+                self.hard_reloads += 1;
+                self.last_tab = tab;
+            },
+            .browser_reload => |tab| {
+                self.reloads += 1;
+                self.last_tab = tab;
+            },
+            .browser_close_tab => |tab| {
+                self.closes += 1;
+                self.last_tab = tab;
+            },
+            .browser_new_tab => self.new_tabs += 1,
+            .browser_key => |key| if (key.kind == .down or key.kind == .up) {
+                self.raw_keys += 1;
+            },
+            .browser_context_menu => |reply| {
+                self.reply = reply;
+                self.replies += 1;
+            },
+            else => {},
+        }
+    }
+
+    fn sink(self: *MenuTest) Sink {
+        return .{ .context = self, .dispatch = dispatch };
+    }
+
+    fn draw(c: *C, r: Rect) !void {
+        const self: *MenuTest = @ptrCast(@alignCast(c.user_data.?));
+        try paint(c, r, self.state, self.sink());
+    }
+
+    fn send(self: *MenuTest, c: *C, ev: ui.platform.Event) !void {
+        if (!self.state.forwardNative(c, ev, self.sink())) try c.platformEvent(ev);
+    }
+};
+
+test "browser right release after the CEF menu opens cannot synthesize a second click" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    var tabs = [_]Record{.{ .snapshot = .{ .tab_id = 1, .url = "https://example.org/" } }};
+    state.tabs = &tabs;
+    state.engine.cef = true;
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    const right = ui.platform.Pointer{ .button = .right, .at = .{ .x = 135, .y = 142 } };
+    try host.send(tester.ctx, .{ .pointer_down = right });
+    try t.expectEqual(1, host.down);
+    tabs[0].context_menu = .{ .id = 1, .x = 135, .y = 100 };
+    try tester.advance(16);
+    try tester.advance(60);
+    try t.expect(state.ctx_menu_open and tester.ctx.layout.focus_trap != null);
+    try host.send(tester.ctx, .{ .pointer_up = right });
+    try tester.advance(16);
+    try t.expectEqual(1, host.down);
+    try t.expectEqual(1, host.up);
+    try t.expectEqual(0, state.captured_buttons);
+    try t.expectEqual(0, host.replies);
+    try t.expect(state.ctx_menu_open);
+}
+
+test "widget context clicks wait for CEF and dismiss once, including equal menu ids on two tabs" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    var tabs = [_]Record{
+        .{ .snapshot = .{ .tab_id = 1, .url = "https://example.org/" } },
+        .{ .snapshot = .{ .tab_id = 2, .url = "https://example.org/other" } },
+    };
+    state.tabs = &tabs;
+    state.engine.cef = true;
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    try tester.ctx.feed(.{ .context = .{ .x = 140, .y = 142 } });
+    try tester.advance(16);
+    try t.expectEqual(1, host.down);
+    try t.expectEqual(1, host.up);
+    try t.expect(!state.ctx_menu_open and tester.ctx.layout.focus_trap == null);
+    tabs[0].context_menu = .{ .id = 5, .x = 140, .y = 100, .link = "https://example.org/target" };
+    try tester.advance(60);
+    try tester.advance(300);
+    try t.expect(state.ctx_menu_open);
+    try t.expectEqual(1, tester.ctx.root.children.items.len);
+    try tester.keyDown(.escape, .{});
+    try tester.advance(16);
+    try t.expectEqual(1, host.replies);
+    try t.expectEqualStrings("dismiss", host.reply.?.action);
+    try tester.advance(150);
+    try tester.advance(200);
+    try t.expect(!state.ctx_menu_open and tester.ctx.layout.focus_trap == null);
+    try t.expectEqual(1, host.replies);
+    tabs[1].context_menu = .{ .id = 5, .x = 90, .y = 45 };
+    state.active_tab = 2;
+    try tester.advance(16);
+    try t.expect(state.ctx_menu_open and state.ctx_menu_tab == 2);
+    state.active_tab = 1;
+    try tester.advance(16);
+    try t.expectEqual(2, host.replies);
+    try t.expectEqual(2, host.reply.?.tab_id);
+    try t.expect(!state.ctx_menu_open);
+}
+
+fn testKey(code: u32, mods: w.Mods) ui.platform.Key {
+    return .{ .code = code, .scan = 0, .extended = false, .repeated = false, .ctrl = mods.ctrl, .alt = mods.alt, .super = mods.super, .shift = mods.shift };
+}
+
+test "browser focus routes reload and tab shortcuts once and leaves unrelated keys alone" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    state.tabs = &.{.{ .snapshot = .{ .tab_id = 7, .url = "https://example.org/" } }};
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    try tester.click(150, 168);
+    try tester.advance(16);
+    const c = tester.ctx;
+    try t.expectEqual(page_id, c.layout.focused.?);
+    const reload = testKey('R', .{ .ctrl = true });
+    try host.send(c, .{ .key_down = reload });
+    try host.send(c, .{ .key_up = reload });
+    try tester.advance(16);
+    try t.expectEqual(1, host.reloads);
+    try t.expectEqual(7, host.last_tab);
+    try t.expectEqual(0, host.raw_keys);
+    try host.send(c, .{ .key_down = testKey('R', .{ .ctrl = true, .shift = true }) });
+    try tester.advance(16);
+    try t.expectEqual(1, host.hard_reloads);
+    try host.send(c, .{ .key_down = testKey(116, .{}) });
+    try host.send(c, .{ .key_down = testKey('R', .{}) });
+    try host.send(c, .{ .key_up = testKey('R', .{}) });
+    try tester.advance(16);
+    try t.expectEqual(2, host.reloads);
+    try t.expectEqual(2, host.raw_keys);
+    try host.send(c, .{ .key_down = testKey('L', .{ .ctrl = true }) });
+    try tester.advance(16);
+    try t.expectEqual(address_id, c.layout.focused.?);
+    try t.expect(state.address.hasSelection());
+    const primary = w.Mods{ .ctrl = @import("builtin").os.tag != .macos, .super = @import("builtin").os.tag == .macos };
+    try host.send(c, .{ .key_down = testKey('R', primary) });
+    try host.send(c, .{ .key_down = testKey('F', primary) });
+    try tester.advance(16);
+    try t.expectEqual(3, host.reloads);
+    try t.expectEqual(find_id, c.layout.focused.?);
+    try host.send(c, .{ .key_down = reload });
+    try host.send(c, .{ .key_down = testKey('W', primary) });
+    try tester.advance(16);
+    try t.expectEqual(4, host.reloads);
+    try t.expectEqual(1, host.closes);
+    c.layout.focused = id("unrelated.input");
+    try host.send(c, .{ .key_down = reload });
+    try host.send(c, .{ .key_down = testKey('T', primary) });
+    try tester.advance(16);
+    try t.expectEqual(4, host.reloads);
+    try t.expectEqual(0, host.new_tabs);
+}
+
+test "the new-tab search box supports shortcuts before the engine creates a tab" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    const c = tester.ctx;
+    try t.expect(c.layout.setFocus(newtab_search_id));
+    try host.send(c, .{ .key_down = testKey('L', .{ .ctrl = true }) });
+    try tester.advance(16);
+    try t.expectEqual(address_id, c.layout.focused.?);
+    try host.send(c, .{ .key_down = testKey('T', .{ .ctrl = true }) });
+    try tester.advance(16);
+    try t.expectEqual(1, host.new_tabs);
+}
+
+test "browser switching and hard reload stay within the visible tab list" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 750, 520, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    state.tabs = &.{
+        .{ .snapshot = .{ .tab_id = 7, .url = "https://a.example" } },
+        .{ .snapshot = .{ .tab_id = 13, .url = "https://b.example" } },
+    };
+    var host = MenuTest{ .state = &state };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    const c = tester.ctx;
+    try t.expect(c.layout.setFocus(page_id));
+    try host.send(c, .{ .key_down = testKey(9, .{ .ctrl = true }) });
+    try host.send(c, .{ .key_down = testKey(116, .{ .ctrl = true }) });
+    try tester.advance(16);
+    try t.expectEqual(13, state.active_tab);
+    try t.expectEqual(13, host.last_tab);
+    try t.expectEqual(1, host.hard_reloads);
+    try host.send(c, .{ .key_down = testKey(9, .{ .ctrl = true, .shift = true }) });
+    try tester.advance(16);
+    try t.expectEqual(7, state.active_tab);
+    try t.expectEqual(0, host.raw_keys);
 }

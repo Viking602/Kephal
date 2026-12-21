@@ -175,6 +175,11 @@ pub fn invalidateVersionCache(runtime_id: []const u8) void {
     if (slotIndex(trimmed)) |idx| cache_slots[idx].clear();
 }
 
+const FetchOptions = struct {
+    timeout_ms: u32,
+    cancel: ?*const std.atomic.Value(bool),
+};
+
 /// Fetches (with a 15-minute in-memory cache) the latest official CLI version for
 /// `runtime_id` and reports whether it is strictly newer than `installed`.
 pub fn checkLatestVersionAlloc(
@@ -184,6 +189,7 @@ pub fn checkLatestVersionAlloc(
     home_dir: ?[]const u8,
     codex_home: ?[]const u8,
     timeout_ms: u32,
+    cancel: ?*const std.atomic.Value(bool),
 ) !VersionCheckResult {
     const idx = slotIndex(runtime_id) orelse return .{};
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -199,7 +205,10 @@ pub fn checkLatestVersionAlloc(
         }
     }
 
-    const latest = fetchLatestVersionAlloc(a, cache_keys[idx], home_dir, codex_home, @min(timeout_ms, 3500)) orelse return .{};
+    const latest = fetchLatestVersionAlloc(a, cache_keys[idx], home_dir, codex_home, .{
+        .timeout_ms = @min(timeout_ms, 3500),
+        .cancel = cancel,
+    }) orelse return .{};
     errdefer a.free(latest);
 
     if (latest.len > 0) {
@@ -216,33 +225,33 @@ fn fetchLatestVersionAlloc(
     runtime_id: []const u8,
     home_dir: ?[]const u8,
     codex_home: ?[]const u8,
-    timeout_ms: u32,
+    opts: FetchOptions,
 ) ?[]u8 {
     if (std.mem.eql(u8, runtime_id, "codex")) {
-        if (fetchJsonTagVersionAlloc(a, codex_channel, timeout_ms)) |v| return v;
-        if (fetchJsonTagVersionAlloc(a, "https://api.github.com/repos/openai/codex/releases/latest", timeout_ms)) |v| return v;
+        if (fetchJsonTagVersionAlloc(a, codex_channel, opts)) |v| return v;
+        if (fetchJsonTagVersionAlloc(a, "https://api.github.com/repos/openai/codex/releases/latest", opts)) |v| return v;
         return readLocalCodexLatestVersionAlloc(a, home_dir, codex_home);
     }
     if (std.mem.eql(u8, runtime_id, "claude")) {
-        const body = fetchShortTextAlloc(a, claude_releases ++ "/latest", timeout_ms) orelse return null;
+        const body = fetchShortTextAlloc(a, claude_releases ++ "/latest", opts) orelse return null;
         defer a.free(body);
         const sv = extractSemver(body);
         return if (sv.len > 0) a.dupe(u8, sv) catch null else null;
     }
     if (std.mem.eql(u8, runtime_id, "agy")) {
-        const body = fetchShortTextAlloc(a, agyManifestUrl() orelse return null, timeout_ms) orelse return null;
+        const body = fetchShortTextAlloc(a, agyManifestUrl() orelse return null, opts) orelse return null;
         defer a.free(body);
         return parseTagOrVersionAlloc(a, body);
     }
     if (std.mem.eql(u8, runtime_id, "pi")) {
-        return fetchJsonTagVersionAlloc(a, pi_release, timeout_ms);
+        return fetchJsonTagVersionAlloc(a, pi_release, opts);
     }
     if (std.mem.eql(u8, runtime_id, "dim")) {
-        return fetchGitHubReleaseArrayVersionAlloc(a, dim_releases, timeout_ms);
+        return fetchGitHubReleaseArrayVersionAlloc(a, dim_releases, opts);
     }
     if (std.mem.eql(u8, runtime_id, "opencode")) {
-        if (fetchOpenCode2JsonVersionAlloc(a, opencode_release, timeout_ms)) |v| return v;
-        if (fetchShortTextAlloc(a, "https://api.github.com/repos/anomalyco/opencode/releases?per_page=20", timeout_ms)) |body| {
+        if (fetchOpenCode2JsonVersionAlloc(a, opencode_release, opts)) |v| return v;
+        if (fetchShortTextAlloc(a, "https://api.github.com/repos/anomalyco/opencode/releases?per_page=20", opts)) |body| {
             defer a.free(body);
             return parseOpenCode2GitHubReleasesAlloc(a, body);
         }
@@ -272,11 +281,13 @@ pub fn agyManifestUrl() ?[]const u8 {
     return "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/" ++ os_name ++ "_" ++ arch_name ++ ".json";
 }
 
-fn fetchShortTextAlloc(a: Allocator, url: []const u8, timeout_ms: u32) ?[]u8 {
+fn fetchShortTextAlloc(a: Allocator, url: []const u8, opts: FetchOptions) ?[]u8 {
+    if (opts.cancel) |flag| if (flag.load(.acquire)) return null;
     const resp = http.fetch(a, .{
         .url = url,
         .headers = &.{.{ .name = "User-Agent", .value = "kephal" }},
-        .timeout_ms = timeout_ms,
+        .timeout_ms = opts.timeout_ms,
+        .cancel = opts.cancel,
         .max_body_bytes = 1 << 20, // 1 MiB (Codex release JSON includes a large assets list)
     }) catch return null;
     defer resp.deinit(a);
@@ -286,14 +297,14 @@ fn fetchShortTextAlloc(a: Allocator, url: []const u8, timeout_ms: u32) ?[]u8 {
     return a.dupe(u8, trimmed) catch null;
 }
 
-fn fetchJsonTagVersionAlloc(a: Allocator, url: []const u8, timeout_ms: u32) ?[]u8 {
-    const body = fetchShortTextAlloc(a, url, timeout_ms) orelse return null;
+fn fetchJsonTagVersionAlloc(a: Allocator, url: []const u8, opts: FetchOptions) ?[]u8 {
+    const body = fetchShortTextAlloc(a, url, opts) orelse return null;
     defer a.free(body);
     return parseTagOrVersionAlloc(a, body);
 }
 
-fn fetchGitHubReleaseArrayVersionAlloc(a: Allocator, url: []const u8, timeout_ms: u32) ?[]u8 {
-    const body = fetchShortTextAlloc(a, url, timeout_ms) orelse return null;
+fn fetchGitHubReleaseArrayVersionAlloc(a: Allocator, url: []const u8, opts: FetchOptions) ?[]u8 {
+    const body = fetchShortTextAlloc(a, url, opts) orelse return null;
     defer a.free(body);
     return parseGitHubReleaseArrayVersionAlloc(a, body);
 }
@@ -312,8 +323,8 @@ pub fn parseTagOrVersionAlloc(a: Allocator, body: []const u8) ?[]u8 {
     return null;
 }
 
-fn fetchOpenCode2JsonVersionAlloc(a: Allocator, url: []const u8, timeout_ms: u32) ?[]u8 {
-    const v = fetchJsonTagVersionAlloc(a, url, timeout_ms) orelse return null;
+fn fetchOpenCode2JsonVersionAlloc(a: Allocator, url: []const u8, opts: FetchOptions) ?[]u8 {
+    const v = fetchJsonTagVersionAlloc(a, url, opts) orelse return null;
     if (majorVersion(v) >= 2) return v;
     a.free(v);
     return null;

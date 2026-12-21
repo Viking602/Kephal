@@ -80,14 +80,15 @@ pub fn projectSelect(d: *D, id: Str) !void {
     try d.select(id, "");
 }
 fn restart(d: *D) !void {
-    if (d.restarting or d.restart_notice_pending) return;
-    d.restarting = true;
-    d.restart_notice_pending = true;
-    d.restart_started_at = d.c.now;
-    d.restart_info_rev = d.store.info_revision;
+    if (d.restart_phase != .idle) return;
+    d.restart_phase = .shutdown;
+    // A missing ping is different from an old Windows daemon reporting zero.
+    d.restart_pid = if (d.store.daemon) |info| info.value.PID else -1;
+    if (d.restart_pid <= 0) {
+        if (d.store.daemon_pid) |pid| d.restart_pid = pid;
+    }
     d.rpc("shutdown", null) catch |err| {
-        d.restarting = false;
-        d.restart_notice_pending = false;
+        d.restart_phase = .idle;
         d.c.requestFrame();
         return err;
     };
@@ -607,7 +608,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             else
                 try d.rpc("approval.decide", v);
         },
-        .answer_async_ask => |v| try d.sendAsyncAskAnswer(v.thread_id, v.run_id, v.text),
+        .answer_async_ask => |v| try d.sendAsyncAskAnswer(v),
         .open_settings => try d.settingsTab(.appearance),
         .open_command_palette => try d.modal.showPalette(),
         .open_project_picker => try d.modal.showProjectPicker(),
@@ -631,7 +632,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .cli_spawn => |v| {
             const known = data.hasKnownTerminalSize(d);
             const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-            try d.rpc("cli.spawn", .{
+            d.terminal_focus_ticket = try d.submit("cli.spawn", .{
                 .project_id = d.work.surface.spawnProject(v.project_id),
                 .agent_kind = v.agent,
                 .initial_prompt = if (v.prompt.len != 0) v.prompt else null,
@@ -648,6 +649,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.changed();
             if (d.worker != null) try d.rpc("cli.focus", .{ .block_id = id });
             try data.syncTerminal(d);
+            d.focusTerminal();
         },
         .cli_close_tab => |id| {
             const closing_active = same(d.work.active_cli_block, id);
@@ -670,11 +672,12 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .cli_reopen_tab => |id| {
             const known = data.hasKnownTerminalSize(d);
             const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-            try d.rpc("cli.reopen", .{
+            const ticket = try d.submit("cli.reopen", .{
                 .block_id = id,
                 .cols = if (known) @as(?u16, sz.Cols) else null,
                 .rows = if (known) @as(?u16, sz.Rows) else null,
             });
+            if (same(id, d.work.active_cli_block)) d.terminal_focus_ticket = ticket;
         },
         .open_terminal_settings => try d.settingsTab(.cli_terminal),
         .toggle_drawer => try d.toggleDrawer(),
@@ -936,10 +939,11 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 };
                 break :blk try fileUrlFromPath(temp, full);
             };
+            d.pane.launcher_open = false;
             d.pane.tab = .browser;
             pref.WorkspacePage = @backingInt(d.pane.tab);
             if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
-            try d.rpc("browser.open", .{ .thread_id = d.store.active_thread, .url = url, .focused = true });
+            try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = url, .focused = true });
         },
         .load_runtime_commands => |rt| try data.loadRuntimeCommands(d, rt),
         .invoke_host_command => |v| {
@@ -1906,9 +1910,10 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .terminal_split_h, .terminal_split_v => {
             const vertical = a == .terminal_split_v;
             const dir = if (vertical) "vertical" else "horizontal";
-            if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("cli.pty.split", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .vertical = vertical, .Vertical = vertical, .direction = dir });
-            } else try d.rpc("terminal.split", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .Vertical = vertical, .direction = dir });
+            d.terminal_focus_ticket = if (d.activeCliPtyBlock()) |id|
+                try d.submit("cli.pty.split", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .vertical = vertical, .Vertical = vertical, .direction = dir })
+            else
+                try d.submit("terminal.split", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .Vertical = vertical, .direction = dir });
         },
         .terminal_close_pane => |pane_str| {
             const pane_num = std.fmt.parseInt(i32, pane_str, 10) catch d.terminal_pane;
@@ -1935,16 +1940,13 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .terminal_restart => {
             if (d.activeCliPtyBlock()) |id| {
-                const known = data.hasKnownTerminalSize(d);
-                const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-                try d.rpc("cli.reopen", .{
-                    .block_id = id,
-                    .cols = if (known) @as(?u16, sz.Cols) else null,
-                    .rows = if (known) @as(?u16, sz.Rows) else null,
-                });
+                try workAction(d, .{ .cli_reopen_tab = id });
             } else if (d.terminalVisible() and d.terminal_ready) {
-                try d.rpc("terminal.stop", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment });
-            } else try data.syncTerminal(d);
+                d.terminal_focus_ticket = try d.submit("terminal.stop", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment });
+            } else {
+                try data.syncTerminal(d);
+                d.focusTerminal();
+            }
         },
         .terminal_close => {
             if (d.terminal_ready) {
@@ -1957,7 +1959,12 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             d.c.requestFrame();
         },
         .browser_navigate => |v| try d.rpc("browser.navigate", v),
-        .browser_new_tab => try d.rpc("browser.open", .{ .thread_id = tid, .url = "about:blank", .focused = true }),
+        .browser_reload_ignore_cache => |tab_id| {
+            if (d.catalog.surface) |surface| {
+                try surface.send(.{ .type = "reload", .tab_id = tab_id, .ignore_cache = true });
+            } else try d.rpc("browser.action", .{ .tab_id = tab_id, .action = "reload" });
+        },
+        .browser_new_tab => try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = "about:blank", .focused = true }),
         .browser_close_tab => |id| try d.rpc("browser.close", .{ .tab_id = id }),
         .browser_select_tab, .browser_back, .browser_forward, .browser_stop, .browser_reload => |id| try d.rpc("browser.action", .{ .tab_id = id, .action = switch (a) {
             .browser_select_tab => "focus",
@@ -1994,14 +2001,14 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .browser_command => |v| switch (v.command) {
             .open_external => if (v.url.len > 0) try platform.openUrl(d.a, v.url),
-            .open_link_new_tab => try d.rpc("browser.open", .{ .thread_id = tid, .url = wb.fallback(v.url, "about:blank"), .focused = true }),
-            .incognito => try d.rpc("browser.open", .{ .thread_id = tid, .url = "about:blank", .focused = true, .private = true }),
+            .open_link_new_tab => try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = wb.fallback(v.url, "about:blank"), .focused = true }),
+            .incognito => try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = "about:blank", .focused = true, .private = true }),
             .pin, .unpin => try d.rpc("browser.pin_tab", .{ .tab_id = v.tab_id, .pinned = v.command == .pin }),
             .save_pdf => try d.rpc("browser.save_pdf", .{ .tab_id = v.tab_id }),
             .open_download, .reveal_download, .cancel_download => try d.rpc("browser.download_action", .{ .id = v.extra, .action = @tagName(v.command) }),
             .delete_bookmark => try d.rpc("browser.set_bookmark", .{ .url = v.url, .saved = false }),
             .clear_history => try d.rpc("browser.remove_history", .{ .all = true }),
-            .reopen_tab => try d.rpc("browser.reopen_tab", .{ .thread_id = tid }),
+            .reopen_tab => try d.rpc("browser.reopen_tab", .{ .thread_id = data.browserOwner(d) }),
             .devtools => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "dev_tools" }),
             .mute, .unmute => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "set_muted", .muted = v.command == .mute }),
             else => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = @tagName(v.command) }),

@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
+const command = @import("command_process.zig");
 const build_info = @import("../build_info.zig");
 const pty_mod = @import("../pty/pty.zig");
 const Allocator = std.mem.Allocator;
@@ -425,9 +426,8 @@ pub fn runCliAlloc(
     timeout_ms: i64,
     environ_map: *const std.process.Environ.Map,
     cwd: ?[]const u8,
+    cancel: command.Cancel,
 ) !CliRunResult {
-    const io = @import("../workspace/workspace.zig").sharedProcIo();
-
     var batch_env: ?std.process.Environ.Map = null;
     defer if (batch_env) |*e| e.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
@@ -447,16 +447,15 @@ pub fn runCliAlloc(
     }
     try argv_list.appendSlice(temp, args);
 
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
-    const run = try std.process.run(a, io, .{
+    const run = try command.run(a, .{
         .argv = argv_list.items,
         .cwd = if (cwd) |c| .{ .path = c } else .inherit,
         .environ_map = if (batch_env) |*e| e else environ_map,
-        .stdout_limit = .limited(4 << 20),
-        .stderr_limit = .limited(512 << 10),
-        .timeout = timeout.toDeadline(io),
-        .create_no_window = true,
-    });
+        .stdout_limit = 4 << 20,
+        .stderr_limit = 512 << 10,
+        .timeout_ms = timeout_ms,
+        .cancel = cancel,
+    }, null);
     defer a.free(run.stdout);
     defer a.free(run.stderr);
     const code: u32 = switch (run.term) {
@@ -938,6 +937,7 @@ fn probeCodexAppServerAlloc(
     cli_path: []const u8,
     env: *std.process.Environ.Map,
     data_dir: []const u8,
+    cancel: command.Cancel,
 ) CodexAppServerProbe {
     var out: CodexAppServerProbe = .{};
     const io = @import("../workspace/workspace.zig").sharedProcIo();
@@ -963,34 +963,20 @@ fn probeCodexAppServerAlloc(
     }
     argv_list.appendSlice(temp, &.{ "app-server", "--listen", "stdio://", "-c", sqlite_home }) catch return out;
 
+    if (command.canceled(cancel)) return out;
     var child = std.process.spawn(io, .{
         .argv = argv_list.items,
         .environ_map = if (batch_env) |*e| e else env,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .pgid = @import("thread_lock.zig").child_pgid,
         .create_no_window = true,
     }) catch return out;
 
-    const WatchCtx = struct {
-        done: std.atomic.Value(bool) = .init(false),
-        child: *std.process.Child,
-        io: std.Io,
-        fn run(ctx: *@This()) void {
-            var waited_ms: i64 = 0;
-            while (waited_ms < 7_000 and !ctx.done.load(.acquire)) : (waited_ms += 100) {
-                std.Io.sleep(ctx.io, .fromMilliseconds(100), .awake) catch break;
-            }
-            if (!ctx.done.load(.acquire)) ctx.child.kill(ctx.io);
-        }
-    };
-    var wctx = WatchCtx{ .child = &child, .io = io };
-    const wthread = std.Thread.spawn(.{}, WatchCtx.run, .{&wctx}) catch null;
-    defer {
-        wctx.done.store(true, .release);
-        child.kill(io);
-        if (wthread) |wt| wt.join();
-    }
+    var watch: command.Watch = undefined;
+    watch.start(&child, io, 7_000, cancel) catch return out;
+    defer watch.finish(&child);
 
     const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
     const req2 = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n";
@@ -1047,13 +1033,14 @@ fn probeCodexStatusAlloc(
     env: *std.process.Environ.Map,
     data_dir: []const u8,
     allow_cli: bool,
+    cancel: command.Cancel,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
     var acc_opt = try readCodexLocalAccountAlloc(a, env);
     errdefer if (acc_opt) |*acc| acc.deinit(a);
     // Fallback for OS-keyring-only Codex login stores (`codex login status`).
     if (acc_opt == null and allow_cli and cli_path.len > 0) {
-        if (runCliAlloc(a, cli_path, &.{ "login", "status" }, 3_000, env, null)) |run_val| {
+        if (runCliAlloc(a, cli_path, &.{ "login", "status" }, 3_000, env, null, cancel)) |run_val| {
             var run = run_val;
             defer run.deinit(a);
             const combined = try std.fmt.allocPrint(a, "{s}\n{s}", .{ run.stdout, run.stderr });
@@ -1086,7 +1073,7 @@ fn probeCodexStatusAlloc(
     if (acc_opt) |*acc| {
         acc.checked_at = now_s;
         if (acc.isUsable() and allow_cli and cli_path.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "api_key")) {
-            var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir);
+            var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir, cancel);
             defer live.deinit(a);
             if (live.auth_failed) {
                 const msg = if (live.auth_error.len > 0) live.auth_error else "Codex session expired or unauthorized. Sign in again.";
@@ -1102,7 +1089,7 @@ fn probeCodexStatusAlloc(
                 return .{ .account = res_acc, .quota = q };
             }
             // If app-server returned no quota and no explicit error, verify with fast `codex login status`.
-            if (runCliAlloc(a, cli_path, &.{ "login", "status" }, 3_000, env, null)) |run_val| {
+            if (runCliAlloc(a, cli_path, &.{ "login", "status" }, 3_000, env, null, cancel)) |run_val| {
                 var run = run_val;
                 defer run.deinit(a);
                 const combined = try std.fmt.allocPrint(a, "{s}\n{s}", .{ run.stdout, run.stderr });
@@ -1286,6 +1273,7 @@ fn probeClaudeStatusAlloc(
     base_env: *const std.process.Environ.Map,
     settings: ?std.json.Value,
     allow_cli: bool,
+    cancel: command.Cancel,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "claude", &.{ "CLAUDECODE", "CODEX_THREAD_ID" });
@@ -1303,6 +1291,7 @@ fn probeClaudeStatusAlloc(
 
     if (allow_cli and cli_path.len > 0) {
         const CliJob = struct {
+            cancel: command.Cancel,
             a: Allocator,
             path: []const u8,
             flag: []const u8,
@@ -1311,7 +1300,7 @@ fn probeClaudeStatusAlloc(
             err_out: []u8 = &.{},
 
             fn run(self: *@This()) void {
-                if (runCliAlloc(self.a, self.path, &.{ "auth", "status", self.flag }, 4_000, self.env, null)) |r_val| {
+                if (runCliAlloc(self.a, self.path, &.{ "auth", "status", self.flag }, 4_000, self.env, null, self.cancel)) |r_val| {
                     var r = r_val;
                     self.out = r.stdout;
                     self.err_out = r.stderr;
@@ -1321,8 +1310,8 @@ fn probeClaudeStatusAlloc(
                 } else |_| {}
             }
         };
-        var j_json: CliJob = .{ .a = a, .path = cli_path, .flag = "--json", .env = &env };
-        var j_text: CliJob = .{ .a = a, .path = cli_path, .flag = "--text", .env = &env };
+        var j_json: CliJob = .{ .cancel = cancel, .a = a, .path = cli_path, .flag = "--json", .env = &env };
+        var j_text: CliJob = .{ .cancel = cancel, .a = a, .path = cli_path, .flag = "--text", .env = &env };
         const t = std.Thread.spawn(.{}, CliJob.run, .{&j_text}) catch null;
         j_json.run();
         if (t) |th| th.join() else j_text.run();
@@ -1725,9 +1714,10 @@ fn enrichAgyAccountFromLoginStatus(
     acc: *AccountInfo,
     timeout_ms: i64,
     data_dir: []const u8,
+    cancel: command.Cancel,
 ) !void {
     if ((!acc.logged_in and !acc.needs_relogin) or cli_path.len == 0) return;
-    const run_val = runCliAlloc(a, cli_path, &.{ "login", "--status" }, @min(timeout_ms, 3_500), cli_env, cwd) catch return;
+    const run_val = runCliAlloc(a, cli_path, &.{ "login", "--status" }, @min(timeout_ms, 3_500), cli_env, cwd, cancel) catch return;
     var run = run_val;
     defer run.deinit(a);
     const email = if (parseAgyLoginStatusEmail(run.stdout).len > 0)
@@ -1890,6 +1880,7 @@ fn probeAgyStatusAlloc(
     data_dir: []const u8,
     timeout_ms: i64,
     allow_cli: bool,
+    cancel: command.Cancel,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "agy", &.{"CLOUD_CODE_URL"});
@@ -1917,7 +1908,7 @@ fn probeAgyStatusAlloc(
 
         const cli_timeout = @min(timeout_ms, 7_000);
         const cwd = if (probe_home) |ph| ph.dir else null;
-        if (runCliAlloc(a, cli_path, &.{ "usage", "--json" }, cli_timeout, &cli_env, cwd)) |run_val| {
+        if (runCliAlloc(a, cli_path, &.{ "usage", "--json" }, cli_timeout, &cli_env, cwd, cancel)) |run_val| {
             var run = run_val;
             defer run.deinit(a);
             if (run.stdout.len > 0) {
@@ -1926,7 +1917,7 @@ fn probeAgyStatusAlloc(
                     parsed.account.?.checked_at = now_s;
                     try replaceOwned(a, &parsed.account.?.status, "valid");
                     _ = try enrichAgyAccountFromSettings(a, &parsed.account.?, &env);
-                    try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &parsed.account.?, timeout_ms, data_dir);
+                    try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &parsed.account.?, timeout_ms, data_dir, cancel);
                     try enrichAgyAccountFromDisplayCache(a, &parsed.account.?, data_dir, real_home);
                     return parsed;
                 }
@@ -1940,7 +1931,7 @@ fn probeAgyStatusAlloc(
                     try acc.markExpired(a, "expired", "AGY session expired or revoked. Sign in again.");
                 }
                 if (acc.needs_relogin) {
-                    try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &acc, timeout_ms, data_dir);
+                    try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &acc, timeout_ms, data_dir, cancel);
                     try enrichAgyAccountFromDisplayCache(a, &acc, data_dir, real_home);
                 }
                 return .{ .account = acc };
@@ -1948,7 +1939,7 @@ fn probeAgyStatusAlloc(
             // Unrecognized non-zero `usage --json` failure: verify with fast `agy login --status`
             // rather than blindly assuming local settings/token files are still valid.
             if (run.exit_code != 0) {
-                if (runCliAlloc(a, cli_path, &.{ "login", "--status" }, @min(timeout_ms, 3_500), &cli_env, cwd)) |st_val| {
+                if (runCliAlloc(a, cli_path, &.{ "login", "--status" }, @min(timeout_ms, 3_500), &cli_env, cwd, cancel)) |st_val| {
                     var st = st_val;
                     defer st.deinit(a);
                     if (try classifyAgyCliFailureAlloc(a, st.stdout, st.stderr, has_token_file)) |failed_acc| {
@@ -2634,8 +2625,8 @@ fn parseOpenCodeAccounts(a: Allocator, raw: []const u8) !AccountInfo {
     return acc;
 }
 
-fn openCodeAccountAlloc(a: Allocator, exe: []const u8, env: *const std.process.Environ.Map, timeout_ms: i64) !AccountInfo {
-    var res = try runCliAlloc(a, exe, &.{ "auth", "list", "--format", "json", "--standalone" }, timeout_ms, env, homeDirFromEnv(env));
+fn openCodeAccountAlloc(a: Allocator, exe: []const u8, env: *const std.process.Environ.Map, timeout_ms: i64, cancel: command.Cancel) !AccountInfo {
+    var res = try runCliAlloc(a, exe, &.{ "auth", "list", "--format", "json", "--standalone" }, timeout_ms, env, homeDirFromEnv(env), cancel);
     defer res.deinit(a);
     if (res.exit_code != 0) return error.OpenCodeAccountProbeFailed;
     return parseOpenCodeAccounts(a, res.stdout);
@@ -2664,24 +2655,25 @@ pub fn probeRuntimeStatusAlloc(
     data_dir: []const u8,
     timeout_ms: i64,
     allow_cli: bool,
+    cancel: command.Cancel,
 ) !StatusProbeResult {
     if (std.mem.eql(u8, runtime_id, "opencode")) {
         var env = try buildRuntimeEnvAlloc(a, base_env, settings, runtime_id, &.{});
         defer env.deinit();
         try @import("opencode.zig").applyProfileEnv(a, std.Io.Threaded.global_single_threaded.io(), data_dir, &env);
         if (!allow_cli or cli_path.len == 0) return .{};
-        return .{ .account = try openCodeAccountAlloc(a, cli_path, &env, @max(timeout_ms, 5000)) };
+        return .{ .account = try openCodeAccountAlloc(a, cli_path, &env, @max(timeout_ms, 5000), cancel) };
     }
     if (std.mem.eql(u8, runtime_id, "codex")) {
         var env = try buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
         defer env.deinit();
-        return probeCodexStatusAlloc(a, cli_path, &env, data_dir, allow_cli);
+        return probeCodexStatusAlloc(a, cli_path, &env, data_dir, allow_cli, cancel);
     }
     if (std.mem.eql(u8, runtime_id, "claude")) {
-        return probeClaudeStatusAlloc(a, cli_path, base_env, settings, allow_cli);
+        return probeClaudeStatusAlloc(a, cli_path, base_env, settings, allow_cli, cancel);
     }
     if (std.mem.eql(u8, runtime_id, "agy")) {
-        return probeAgyStatusAlloc(a, cli_path, base_env, settings, data_dir, timeout_ms, allow_cli);
+        return probeAgyStatusAlloc(a, cli_path, base_env, settings, data_dir, timeout_ms, allow_cli, cancel);
     }
     if (std.mem.eql(u8, runtime_id, "pi")) {
         return probePiStatusAlloc(a, base_env, settings);
@@ -3042,7 +3034,7 @@ pub const RuntimeAuthManager = struct {
             try @import("opencode.zig").applyProfileEnv(temp, io, self.data_dir, &env);
             try @import("discover.zig").requireOpenCode2(temp, cli_exe, &env);
             if (is_logout) {
-                const acc = try openCodeAccountAlloc(temp, cli_exe, &env, 5000);
+                const acc = try openCodeAccountAlloc(temp, cli_exe, &env, 5000, null);
                 // Never remove an API key from the OAuth account card; allow signing out expired OAuth creds too.
                 for (acc.oauth_providers) |op| {
                     if ((op.connected or op.needs_relogin) and std.mem.eql(u8, op.id, provider) and std.mem.eql(u8, op.credential_id, credential)) break;

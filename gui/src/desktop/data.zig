@@ -104,6 +104,10 @@ pub const Models = struct {
     runtime_commands: RuntimeCommands = .{},
     /// The app language last sent to the browser engine.
     browser_language: ?root.workspace.Language = null,
+    // The daemon returns every open tab. Keep the full snapshot in Slot.browser
+    // and expose only records owned by this project to the dock and input path.
+    browser_tabs: []const shm.BrowserTabRecord = &.{},
+    project_tabs: std.ArrayList(shm.BrowserTabRecord) = .empty,
     /// Memory of the browser.site_data reply in d.pane.browser.site_data.
     site_data_arena: ?std.heap.ArenaAllocator = null,
     arenas: [@typeInfo(Slot).@"enum".field_names.len]?std.heap.ArenaAllocator = @splat(null),
@@ -207,6 +211,7 @@ pub const Models = struct {
     subagent_timeline_in_flight: bool = false,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         if (m.surface) |s| s.close();
+        m.project_tabs.deinit(a);
         m.projected_providers.deinit(a);
         m.thread_runs.deinit(a);
         m.rules.deinit(a);
@@ -377,7 +382,7 @@ pub fn project(d: *D) void {
     view.custom_wallpapers = d.custom_wallpapers;
     if (d.store.daemon) |info| view.active_jobs = info.value.ActiveDAGRuns + info.value.ActiveRuns;
     view.commands = &commands;
-    const restart_busy = d.restarting or d.restart_notice_pending;
+    const restart_busy = d.restart_phase != .idle;
     view.restarting = restart_busy;
     view.storage_maintaining = m.storage_maintaining;
     view.storage_maintain_status = m.storage_maintain_status;
@@ -818,7 +823,51 @@ pub fn refreshBranchesIfNeeded(d: *D) !void {
     try requestBranches(d, d.store.active_project, d.store.active_thread);
 }
 
-pub fn scopeChanged(d: *D, same_workspace: bool) !void {
+// Match the terminal's fallback for projects without a first thread. Actual
+// sessions keep their own IDs so browser tools retain their ownership checks.
+pub fn browserOwner(d: *const D) Str {
+    return fallback(d.store.active_thread, d.store.active_project);
+}
+
+fn belongsToProject(d: *const D, owner: Str) bool {
+    const project_id = d.store.active_project;
+    if (owner.len == 0) return project_id.len == 0;
+    if (same(owner, project_id) or same(owner, d.store.active_thread)) return true;
+    if (d.store.snapshot) |snap| for (snap.value.Threads orelse &.{}) |thread| {
+        if (same(thread.ID, owner)) return same(thread.ProjectID, project_id);
+    };
+    return false;
+}
+
+fn projectBrowserTabs(d: *D, tabs: []const shm.BrowserTabRecord) !void {
+    const visible = &d.catalog.project_tabs;
+    try visible.ensureTotalCapacity(d.a, tabs.len);
+    visible.clearRetainingCapacity();
+    for (tabs) |tab| {
+        if (belongsToProject(d, tab.thread_id)) visible.appendAssumeCapacity(tab);
+    }
+    d.catalog.browser_tabs = tabs;
+    d.pane.browser.tabs = visible.items;
+}
+
+pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
+    try projectBrowserTabs(d, d.catalog.browser_tabs);
+    if (project_changed) {
+        // The old project may have been a multi-repository workspace.
+        d.pane.git.workspace_folders = &.{};
+        d.pane.git.active_repo_index = 0;
+        d.pane.git.clearPendingOp();
+        d.pane.git.repo_open = false;
+        d.pane.git.branch_open = false;
+        d.pane.git.ctx_commit_open = false;
+        d.pane.git.git_ops_open = false;
+        d.pane.git.create_pr_open = false;
+        d.pane.git.hub_list.scrollTo(0);
+        d.pane.git.commit_list.scrollTo(0);
+        d.pane.git.check_logs = &.{};
+        d.pane.git.expanded_check = null;
+        d.pane.git.issue_more = false;
+    }
     d.pane.closeExternalPreview();
     // HEAD and pending Git operations belong to the worktree, not to the chat.
     if (!same_workspace) {
@@ -1236,7 +1285,7 @@ pub fn drainTerminal(d: *D) !void {
         defer node.deinit();
         const result = node.outcome.rpc catch |err| {
             const silent_eof = err == error.Canceled or (d.terminal_ended and err == error.EndOfStream);
-            if (!silent_eof and (!isTransientDaemonError(err) or (d.starter == null and !d.restarting and d.store.connected))) {
+            if (!silent_eof and (!isTransientDaemonError(err) or (d.starter == null and d.restart_phase == .idle and d.store.connected))) {
                 d.notice(@errorName(err));
             }
             stopTerminal(d);
@@ -1675,14 +1724,22 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     const budget_ns: i96 = if (d.quit) 0 else 6 * std.time.ns_per_ms;
     const count = try d.store.drainAsyncResultsBudget(queue, budget_ns);
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
-    if (d.store.connected) {
-        if (d.restart_notice_pending and !d.restarting and d.starter == null and d.store.info_revision > d.restart_info_rev) {
-            d.restart_notice_pending = false;
+    if (d.restart_phase == .reconnecting) {
+        const pid = if (d.store.daemon) |info| info.value.PID else 0;
+        const fresh = d.store.info_revision != d.restart_info_rev and
+            (d.restart_pid < 0 or root.app.daemon.isDaemonSuccessor(d.restart_pid, pid));
+        if (d.store.connected and fresh) {
+            d.restart_phase = .idle;
             d.recovering = false;
             d.noticeKindIcon(.success, root.app.i18n.tr(d.modal.language(), .restart_complete), .check_circle);
+        } else if (std.Io.Clock.awake.now(d.io).toMilliseconds() >= d.reconnect_deadline_ms) {
+            d.restart_phase = .idle;
+            d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
         }
+    }
+    if (d.store.connected) {
         if (!prev_connected and d.was_connected) {
-            if (d.recovering and !d.restart_notice_pending) d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
+            if (d.recovering and d.restart_phase == .idle) d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
             // A daemon restart drops all sessions, so terminal mode checks the list again.
             if (d.work.surface == .terminal) d.terminal_ensure = true;
             // A spawn sent before the drop gets no reply.
@@ -1724,9 +1781,6 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.pane_reload_after_ms = 0;
             loadPane(d) catch {};
         }
-    } else if (d.restart_notice_pending and !d.restarting and d.starter == null and d.c.now - d.restart_started_at > 15.0) {
-        d.restart_notice_pending = false;
-        d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
     }
     if (revision != d.store.dirty_any) if (d.store.snapshot) |snap| {
         d.consumePendingNotifiedThread();
@@ -1837,7 +1891,10 @@ pub fn setManualQuotaError(d: *D, msg: Str) void {
 
 pub fn finishManualQuotaRequest(d: *D, err_msg: ?Str) void {
     const m = &d.catalog;
-    if (err_msg) |msg| setManualQuotaError(d, msg);
+    if (err_msg) |msg| {
+        // A refresh interrupted by shutdown has no valid result to display.
+        if (d.restart_phase == .idle) setManualQuotaError(d, msg) else m.manual_quota_had_error = true;
+    }
     m.manual_quota_pending -|= 1;
     if (m.manual_quota_pending == 0) {
         if (!m.manual_quota_had_error) {
@@ -1890,11 +1947,12 @@ pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
     if (d.work.title_jobs.remove(node.ticket)) d.c.requestFrame();
     d.catalog.catalog_refresh = d.catalog.catalog_refresh or d.store.refresh_catalog;
     if (d.async_ask_steers.fetchRemove(node.ticket)) |entry| {
-        const params = entry.value.value;
+        var params = entry.value.value;
         defer entry.value.deinit();
         const result = node.outcome.rpc catch null;
         if (result == null or result.?.response.value.@"error" != null) {
-            d.rpc("run.send", p.TextParams{ .ThreadID = params.ThreadID, .Text = params.Text }) catch |err| d.notice(@errorName(err));
+            params.RunID = "";
+            d.rpc("run.send", params) catch |err| d.notice(@errorName(err));
             return;
         }
     }
@@ -1937,22 +1995,8 @@ pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
     consume(d, node) catch |err| d.notice(@errorName(err));
 }
 pub fn isTransientDaemonError(err: anyerror) bool {
-    return switch (err) {
-        error.FileNotFound,
-        error.ConnectionRefused,
-        error.DaemonUnavailable,
-        error.BrokenPipe,
-        error.ConnectionResetByPeer,
-        error.PipeClosed,
-        error.PipeOpenFailed,
-        error.Timeout,
-        error.DaemonStartTimeout,
-        error.DaemonShutdownTimeout,
-        error.EndOfStream,
-        error.Canceled,
-        => true,
-        else => false,
-    };
+    return root.app.daemon.isTransientIpcError(err) or err == error.DaemonStartTimeout or
+        err == error.DaemonShutdownTimeout or err == error.Canceled;
 }
 
 fn isBootstrapRead(method: Str) bool {
@@ -1985,6 +2029,11 @@ pub fn refreshCliGated(d: *D) !void {
     const ticket = try d.submit("cli.status", null);
     d.catalog.cli_status_pending_ticket = ticket;
     if (d.work.cli_host_label.len == 0 or d.work.cli_shell_label.len == 0) try loadTab(d, .cli_terminal);
+}
+
+fn refreshOpenedCli(d: *D, focus: bool) !void {
+    try refreshCliGated(d);
+    if (focus) d.terminal_focus_ticket = d.catalog.cli_status_pending_ticket;
 }
 
 const CliCapabilities = struct {
@@ -2331,6 +2380,13 @@ fn consume(d: *D, node: *const Item) !void {
     }
     const attach = same(method, "terminal.attach") or same(method, "cli.pty.attach");
     const cli_mutation = same(method, "cli.spawn") or same(method, "cli.reopen") or same(method, "cli.close") or same(method, "cli.focus");
+    // A newer status can satisfy the same gate. Consume the request even on
+    // error, so a retry or an unrelated refresh cannot acquire focus later.
+    const focus_terminal = if (d.terminal_focus_ticket) |ticket|
+        ticket == node.ticket or (same(method, "cli.status") and ticket == m.cli_status_pending_ticket and node.ticket > ticket)
+    else
+        false;
+    if (focus_terminal) d.terminal_focus_ticket = null;
     // A tab can be closed and reselected while its first attach is still in flight.
     if (attach and node.ticket != d.terminal_attach_ticket) return;
     const is_manual_quota = m.manual_quota_pending > 0 and
@@ -2353,6 +2409,7 @@ fn consume(d: *D, node: *const Item) !void {
         d.c.requestFrame();
     }
     if (same(method, "runtime.commands")) return runtimeCommandsReply(d, node);
+    if (std.mem.startsWith(u8, method, "browser.") and node.ticket < d.scope_start) return;
     if (same(method, "browser.site_data")) return siteDataReply(d, node);
     if (same(method, "cli.spawn")) {
         d.cli_spawn_in_flight = false;
@@ -2381,9 +2438,9 @@ fn consume(d: *D, node: *const Item) !void {
             }
             if ((matches_refresh or !d.files_loaded_live) and node.ticket >= d.scope_start and
                 d.work.workspace_open and d.pane.tab == .files and
-                (isTransientDaemonError(err) or d.starter != null or d.restarting or !d.store.connected))
+                (isTransientDaemonError(err) or d.starter != null or d.restart_phase != .idle or !d.store.connected))
             {
-                if (d.store.connected and d.starter == null and !d.restarting) {
+                if (d.store.connected and d.starter == null and d.restart_phase == .idle) {
                     if (d.pane_reload_retries < 4) {
                         d.pane_reload_pending = true;
                         d.pane_reload_after_ms = std.Io.Clock.awake.now(d.io).toMilliseconds() + 250;
@@ -2421,29 +2478,29 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (settings_patch or project_patch or same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) {
-            if (d.restarting and isTransientDaemonError(err)) {
-                d.ensure(.restart) catch |e| {
-                    d.restarting = false;
-                    d.restart_notice_pending = false;
-                    d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
-                    return e;
-                };
+            if (d.restart_phase != .shutdown) return;
+            if (isTransientDaemonError(err)) {
+                d.restart_phase = .queued;
                 return;
             }
-            d.restarting = false;
-            d.restart_notice_pending = false;
+            d.restart_phase = .idle;
             d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
             return;
         }
         if (attach) stopTerminal(d);
         if (cli_mutation) try refreshCli(d);
         if (isTransientDaemonError(err)) {
+            if (same(method, "ping") and d.restart_phase == .reconnecting and !d.restart_ping_retried) {
+                d.restart_ping_retried = true;
+                d.store.refresh_info = true;
+            }
             if (same(method, "probe")) m.catalog_refresh = true;
-            if (isBootstrapRead(method) or d.starter != null or d.restarting or !d.store.connected) return;
+            if (isBootstrapRead(method) or d.starter != null or d.restart_phase != .idle or !d.store.connected) return;
         }
         return err;
     };
     if (result.response.value.@"error") |err| {
+        if (d.restart_phase != .idle and (same(method, "probe") or same(method, "providers.quotas")) and same(err.message, "Canceled")) return;
         // An older daemon has no layout or markers method; a gone terminal has no layout.
         if (same(method, "terminal.layout") or same(method, "cli.pty.layout") or same(method, "thread.markers")) return;
         // A CLI/session terminal that exited or closed on the daemon while an attach, input,
@@ -2532,8 +2589,8 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (settings_patch or project_patch or same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) {
-            d.restarting = false;
-            d.restart_notice_pending = false;
+            if (d.restart_phase != .shutdown) return;
+            d.restart_phase = .idle;
             d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
             return;
         }
@@ -2553,7 +2610,10 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (same(method, "shutdown")) {
-        if (d.restarting and !d.quit) try d.ensure(.restart);
+        if (d.restart_phase == .shutdown) {
+            if (result.peer_pid) |pid| d.restart_pid = pid;
+            d.restart_phase = .queued;
+        }
         return;
     }
     const bytes = result.response.value.result.bytes;
@@ -2607,6 +2667,8 @@ fn consume(d: *D, node: *const Item) !void {
                 d.pending_history_target_seq = 0;
             }
         }
+        // Browser state can arrive before the first project/thread snapshot.
+        try projectBrowserTabs(d, m.browser_tabs);
         if (m.first_snapshot and d.store.snapshot != null) {
             m.first_snapshot = false;
             if (d.work.surface.usesSessions()) try refreshCli(d);
@@ -2626,13 +2688,13 @@ fn consume(d: *D, node: *const Item) !void {
                     }
                 } else null else null;
                 if (thread_proj) |pid| {
-                    try d.select(pid, d.store.active_thread);
+                    try d.selectInitialProject(pid, d.store.active_thread);
                 } else {
                     const id = projects[0].ID;
                     const tid = for (threads) |t| {
                         if (!t.Archived and same(t.ProjectID, id)) break t.ID;
                     } else "";
-                    try d.select(id, tid);
+                    try d.selectInitialProject(id, tid);
                 }
             } else if (d.work.workspace_open and d.pane.tab == .files and (d.files_loaded_live or d.files_refresh_ticket != 0)) {
                 try syncTerminal(d);
@@ -2719,6 +2781,7 @@ fn consume(d: *D, node: *const Item) !void {
     } else null;
     const PostCommit = union(enum) {
         none,
+        sync_cli: bool,
         changes_diff: ?Str,
         git_commit_detail: Str,
         git_commit_diffs,
@@ -3425,7 +3488,9 @@ fn consume(d: *D, node: *const Item) !void {
             if (m.cli_status_pending_ticket) |pending| {
                 if (node.ticket < pending) return;
             }
+            const requested = d.work.active_cli_block;
             try projectCliStatus(d, a, bytes);
+            post_commit = .{ .sync_cli = focus_terminal and requested.len > 0 and same(requested, d.activeCliPtyBlock() orelse "") };
             try d.ensureTerminalSession();
             break :out .cli_status;
         }
@@ -3436,19 +3501,20 @@ fn consume(d: *D, node: *const Item) !void {
                 try d.setActiveCliBlock(id.string);
                 d.work.cli_composing = false;
                 d.changed();
+                return refreshOpenedCli(d, focus_terminal);
             }
             return refreshCli(d);
         }
         if (same(method, "cli.reopen")) {
             const req = try parse(struct { block_id: Str }, a, node.params_json);
             if (d.terminal_is_cli and same(req.block_id, d.terminal_target)) stopTerminal(d);
-            return refreshCli(d);
+            return refreshOpenedCli(d, focus_terminal and same(req.block_id, d.work.active_cli_block));
         }
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
         if (same(method, "browser.status") or same(method, "browser.ensure") or same(method, "browser.open")) {
             const v = try parse(shm.BrowserState, a, bytes);
+            try projectBrowserTabs(d, v.tabs orelse &.{});
             d.pane.browser.engine = v.engine;
-            d.pane.browser.tabs = v.tabs orelse &.{};
             // browser.open returns the state with the newly opened tab appended.
             // A later status poll must never take focus away from a selected tab.
             if (same(method, "browser.open") and d.pane.browser.tabs.len != 0) {
@@ -3497,6 +3563,7 @@ fn consume(d: *D, node: *const Item) !void {
                 .applied => {
                     if (d.pane.terminal.active_pane > 0) d.terminal_pane = d.pane.terminal.active_pane;
                     try syncPaneStreams(d);
+                    if (focus_terminal) d.focusTerminal();
                     if (d.pane.terminal.hasLayout() and d.pane.terminal.allPanesEnded()) try endTerminal(d);
                 },
                 .empty => try endTerminal(d),
@@ -3516,6 +3583,7 @@ fn consume(d: *D, node: *const Item) !void {
                 try requestTerminalLayout(d, null);
                 const size = terminalSize(d);
                 try @import("actions.zig").workspaceAction(d, .{ .terminal_resize = .{ .cols = size.Cols, .rows = size.Rows } });
+                if (focus_terminal) d.focusTerminal();
             }
             return;
         }
@@ -3524,7 +3592,9 @@ fn consume(d: *D, node: *const Item) !void {
             if (d.activeCliPtyBlock() != null or !d.terminalVisible() or !same(sessionTerminalTarget(d), req.ThreadID)) return;
             if (d.terminal_attach_ticket) |ticket| if (ticket > node.ticket) return;
             stopTerminal(d);
-            return syncTerminal(d);
+            try syncTerminal(d);
+            if (focus_terminal) d.focusTerminal();
+            return;
         }
         if (same(method, "providers.test_connection") or same(method, "providers.fetch_models")) {
             const zh = d.modal.language() != .en;
@@ -3609,6 +3679,10 @@ fn consume(d: *D, node: *const Item) !void {
     // Run any fallible follow-up RPCs or native handles ONLY AFTER the slot arena
     // has been committed so persistent slices in d.*/m.* can never dangle on error.
     switch (post_commit) {
+        .sync_cli => |focus| if (d.work.surface.usesSessions()) {
+            try syncTerminal(d);
+            if (focus) d.focusTerminal();
+        },
         .none => {},
         .changes_diff => |path_opt| {
             m.clearDiffs(d.a);
@@ -3643,7 +3717,6 @@ fn consume(d: *D, node: *const Item) !void {
             }
         },
     }
-    if (slot == .cli_status and d.work.surface.usesSessions()) try syncTerminal(d);
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
     return rich.diff.generateUnifiedDiff(a, v.Path, v.Before, v.After);
@@ -4132,4 +4205,173 @@ test "matchesCurrentTerminalReply rejects stale tab/session replies and ticket-g
     try t.expectEqual(@as(?u64, 42), pending);
     clearCliStatusPending(&pending, 42);
     try t.expectEqual(@as(?u64, null), pending);
+}
+
+test "project switch isolates workspace visibility and dock while sibling sessions share them" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("project-a", "a1");
+    d.pane.tab = .github;
+    d.pane.git.hub_tab = .issues;
+    try d.pane.panels.append(d.a, .{ .tab = .changes });
+    try d.pane.panels.append(d.a, .{ .tab = .github, .issues = true });
+    d.work.workspace_bottom = true;
+    d.work.workspace_fraction = 0.48;
+    try d.togglePane();
+    try d.select("project-a", "a2");
+    try t.expect(d.work.workspace_open and d.pane.panels.items.len == 2);
+    try d.select("project-b", "b1");
+    try t.expect(!d.work.workspace_open);
+    try t.expect(!d.work.workspace_bottom and d.pane.tab == .files);
+    try t.expectEqual(0, d.pane.panels.items.len);
+    try d.togglePane();
+    try d.pane.panels.append(d.a, .{ .tab = .files });
+    d.pane.launcher_open = true;
+    try d.select("project-a", "a1");
+    try t.expect(d.work.workspace_open and d.work.workspace_bottom);
+    try t.expectApproxEqAbs(@as(f32, 0.48), d.work.workspace_fraction, 0.0001);
+    try t.expect(!d.pane.launcher_open and d.pane.tab == .github and d.pane.git.hub_tab == .issues);
+    try t.expectEqual(2, d.pane.panels.items.len);
+    try t.expect(d.pane.panels.items[0].tab == .changes and d.pane.panels.items[1].issues);
+    try d.togglePane();
+    try d.select("project-b", "");
+    try t.expect(d.work.workspace_open and d.pane.launcher_open);
+    try t.expectEqual(1, d.pane.panels.items.len);
+    try d.select("project-a", "");
+    try t.expect(!d.work.workspace_open);
+}
+
+test "new CLI tab receives the first character and IME commit only after its own status refresh" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false, .surface = .cli }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.c.scheduler.window_focused = true;
+    d.work.cli_composing = false;
+    try d.setActiveCliBlock("vpty-new");
+    d.terminal_is_cli = true;
+    d.terminal_target = try d.a.dupe(u8, "vpty-new");
+    d.terminal_ready = true;
+    d.terminal_focus_ticket = 42;
+    d.catalog.cli_status_pending_ticket = 42;
+    const prompt = root.wb.id("cli.prompt");
+    d.c.layout.focused = prompt;
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"c","result":{"tabs":[{"block_id":"vpty-new","live":true}]}}
+    , "c");
+    defer reply.deinit();
+    var job = Item{ .allocator = t.allocator, .ticket = 41, .method = "cli.status", .outcome = .{ .rpc = reply } };
+    try consume(&d, &job);
+    try t.expectEqual(prompt, d.c.layout.focused.?);
+    try t.expectEqual(42, d.terminal_focus_ticket.?);
+    job.ticket = 42;
+    try consume(&d, &job);
+    try t.expect(d.terminal_focus_ticket == null);
+    const viewport = root.workspace.terminal_view.viewport_id;
+    try t.expectEqual(viewport, d.c.layout.focused.?);
+    try d.event(.{ .text_input = "a" });
+    try d.event(.{ .ime_commit = "中" });
+    try t.expectEqual(2, d.c.events.items.len);
+    for (d.c.events.items) |event| try t.expectEqual(viewport, event.target.?);
+
+    d.c.layout.focused = prompt;
+    job.ticket = 43;
+    try consume(&d, &job);
+    try t.expectEqual(prompt, d.c.layout.focused.?);
+}
+
+test "opening the side terminal waits for attach and respects later focus changes" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.c.scheduler.window_focused = true;
+    d.pane.tab = .terminal;
+    d.work.workspace_open = false;
+    d.terminal_target = try d.a.dupe(u8, sessionTerminalTarget(&d));
+    d.catalog.pending_terminal = true;
+    d.terminal_attach_ticket = 7;
+    const editor = root.wb.id("composer.editor");
+    d.c.layout.focused = editor;
+    try d.togglePane();
+    try t.expectEqual(editor, d.c.layout.focused.?);
+    try t.expectEqual(7, d.terminal_focus_ticket.?);
+    try d.event(.{ .pointer_down = .{ .button = .left, .at = .{ .x = 20, .y = 20 } } });
+    try t.expect(d.terminal_focus_ticket == null);
+
+    d.c.layout.focused = editor;
+    d.terminal_ready = true;
+    d.c.layout.focus_trap = 99;
+    d.focusTerminal();
+    try t.expectEqual(editor, d.c.layout.focused.?);
+    d.c.layout.focus_trap = null;
+    d.focusTerminal();
+    try t.expectEqual(root.workspace.terminal_view.viewport_id, d.c.layout.focused.?);
+}
+
+test "browser replies project only sibling tabs and never focus another project's page" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("project-a", "a1");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a,
+        \\{"Projects":[{"ID":"project-a"},{"ID":"project-b"}],"Threads":[{"ID":"a1","ProjectID":"project-a"},{"ID":"a2","ProjectID":"project-a"},{"ID":"b1","ProjectID":"project-b"}]}
+    ), "a1");
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"b","result":{"tabs":[{"thread_id":"a1","snapshot":{"tab_id":11}},{"thread_id":"a2","snapshot":{"tab_id":12}},{"thread_id":"b1","snapshot":{"tab_id":21}},{"thread_id":"missing","snapshot":{"tab_id":31}}]}}
+    , "b");
+    defer reply.deinit();
+    var job = Item{ .allocator = t.allocator, .ticket = 3, .method = "browser.open", .outcome = .{ .rpc = reply } };
+    try consume(&d, &job);
+    const b = &d.pane.browser;
+    try t.expectEqual(2, b.tabs.len);
+    try t.expectEqual(12, b.active_tab);
+    d.pane.tab = .browser;
+    try d.togglePane();
+    b.presented_tab = 12;
+    b.captured_buttons = 1;
+    b.find_open = true;
+    try b.address.setText("https://a.example");
+    try d.select("project-b", "b1");
+    try t.expectEqual(1, b.tabs.len);
+    try t.expectEqual(21, b.tabs[0].snapshot.tab_id);
+    try t.expect(!b.find_open and b.captured_buttons == 0 and b.presented_tab == 0);
+    try t.expectEqualStrings("", b.address.text());
+    job.method = "browser.status";
+    try consume(&d, &job);
+    try t.expect(b.record(11) == null and b.record(12) == null);
+    d.scope_start = 4;
+    job.method = "browser.open";
+    try consume(&d, &job);
+    try t.expectEqual(1, b.tabs.len);
+    try d.select("project-a", "a2");
+    try t.expect(d.work.workspace_open and d.pane.tab == .browser);
+    try t.expectEqual(12, b.active().snapshot.tab_id);
+    try t.expect(b.record(21) == null);
+}
+
+test "equal PR numbers in two projects keep separate draft editors and check commands" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("alpha", "first");
+    const key = hub.ItemKey{ .kind = .pull_requests, .number = 70 };
+    const Editor = @TypeOf(d.pane.check_input);
+    try d.pane.git.drafts.put(d.a, key, try Editor.init(d.a, .{}));
+    try d.pane.git.drafts.getPtr(key).?.setText("alpha review");
+    try d.pane.check_input.setText("make alpha");
+    try d.pane.git.pr_title.setText("alpha draft");
+    try d.select("beta", "second");
+    try t.expect(!d.pane.git.drafts.contains(key));
+    try t.expectEqualStrings("", d.pane.check_input.text());
+    try t.expectEqualStrings("", d.pane.git.pr_title.text());
+    try d.pane.git.drafts.put(d.a, key, try Editor.init(d.a, .{}));
+    try d.pane.git.drafts.getPtr(key).?.setText("beta review");
+    try d.select("alpha", "third");
+    try t.expectEqualStrings("alpha review", d.pane.git.drafts.getPtr(key).?.text());
+    try t.expectEqualStrings("make alpha", d.pane.check_input.text());
+    try t.expectEqualStrings("alpha draft", d.pane.git.pr_title.text());
+    try d.select("beta", "fourth");
+    try t.expectEqualStrings("beta review", d.pane.git.drafts.getPtr(key).?.text());
 }

@@ -1,0 +1,10 @@
+{
+  "ThreadID": "thread-1",
+  "RunID": "run-1",
+  "Text": "Build target?: macOS",
+  "AskReply": {
+    "QuestionID": "async-ask-1",
+    "QuestionSeq": 12,
+    "Choices": ["macOS"]
+  }
+}

@@ -8,6 +8,7 @@ pub const studio = @import("studio");
 const bots = @import("bot.zig");
 const rich = @import("rich");
 const data = @import("data.zig");
+const project_workspace = @import("project_workspace.zig");
 const actions = @import("actions.zig");
 pub const notifications = @import("notifications.zig");
 pub const wallpapers = @import("wallpapers.zig");
@@ -67,15 +68,17 @@ pub const Desktop = struct {
     starter: ?std.Thread = null,
     start_done: std.atomic.Value(bool) = .init(false),
     start_error: ?anyerror = null,
-    restarting: bool = false,
-    restart_notice_pending: bool = false,
-    restart_started_at: f64 = 0,
+    restart_phase: enum { idle, shutdown, queued, launching, reconnecting } = .idle,
+    restart_pid: i64 = 0,
+    restart_ping_retried: bool = false,
+    reconnect_deadline_ms: i64 = 0,
     restart_info_rev: u64 = 0,
     recovery_due: bool = false,
     recovering: bool = false,
     work: wb.WorkbenchState,
     modal: settings.SettingsState,
     pane: workspace.WorkspaceState,
+    project_drafts: project_workspace.Drafts = .{},
     studio: studio.StudioState,
     bots: bots.Controller,
     c: *w.UiContext,
@@ -135,6 +138,9 @@ pub const Desktop = struct {
     terminal_target: Str = "",
     terminal_is_cli: bool = false,
     terminal_attach_ticket: ?u64 = null,
+    /// Follow one user-initiated open through spawn, status and attach.
+    /// Background refreshes and reconnects must leave keyboard focus alone.
+    terminal_focus_ticket: ?u64 = null,
     /// Ticket of the `*.attach` request that opened the current terminal attachment.
     /// Kept until `stopTerminal` so stale `NotFound` replies from an earlier attachment
     /// (even for the same block after reopen) cannot tear down the current session.
@@ -188,16 +194,10 @@ pub const Desktop = struct {
         }
         work.active_cli_block = prefs.value.ActiveCLIBlockID;
         work.drawer_open = prefs.value.ShowChecks and !work.surface.usesSessions();
-        work.workspace_open = prefs.value.ShowWorkspace;
-        work.workspace_bottom = prefs.value.WorkspaceBottom;
-        work.workspace_fraction = std.math.clamp(1 - prefs.value.Main / 100, 0.18, 0.8);
         var pane = try workspace.WorkspaceState.init(a);
         errdefer pane.deinit();
         pane.files.split = prefs.value.DiffSplit;
         pane.git.layout = prefs.value.GitLog;
-        const max_ws_tab: i32 = @intCast(std.enums.values(workspace.WorkspaceTab).len - 1);
-        pane.tab = @fromBackingInt(@intCast(std.math.clamp(prefs.value.WorkspacePage, 0, max_ws_tab)));
-        if ((work.surface.usesSessions() or work.drawer_open) and pane.tab == .terminal) pane.tab = .files;
         var st = try studio.StudioState.init(a);
         errdefer st.deinit();
         var bot_controller = try bots.Controller.init(a);
@@ -234,6 +234,7 @@ pub const Desktop = struct {
             .mermaid_cache = mermaid_cache,
             .fs_watcher = fs_watch.Watcher.init(a, io),
         };
+        try project_workspace.restore(&out);
         out.refreshWallpapers();
         if (config.persist and config.dir.len > 0) {
             out.c.text.fonts.loadFallbackCache(io, config.dir);
@@ -409,6 +410,7 @@ pub const Desktop = struct {
         data.stopTerminal(d);
         d.studio.deinit();
         d.bots.deinit();
+        d.project_drafts.deinit(d.a);
         d.pane.deinit();
         if (d.c.renderer) |renderer| d.work.deinitImages(renderer);
         d.work.deinit();
@@ -708,19 +710,11 @@ pub const Desktop = struct {
     }
     fn startDaemon(d: *Desktop, mode: Launch) void {
         d.start_error = null;
-        start: {
-            if (mode == .restart) {
-                const client: app.ipc_client.Client = .{ .io = d.io, .data_dir = d.config.dir };
-                const end = std.Io.Clock.awake.now(d.io).toMilliseconds() + 10000;
-                while (std.Io.Clock.awake.now(d.io).toMilliseconds() < end) {
-                    const alive = client.typed(app.protocol.ConnectInfo, d.a, "ping", "", null, 300) catch break;
-                    alive.deinit();
-                    d.io.sleep(.fromMilliseconds(50), .awake) catch break;
-                } else {
-                    d.start_error = error.DaemonShutdownTimeout;
-                    break :start;
-                }
-            }
+        if (mode == .restart) {
+            app.daemon.startAfterShutdown(d.a, d.config.daemon_exe, d.config.dir, d.restart_pid) catch |err| {
+                d.start_error = err;
+            };
+        } else {
             // Reconnection must never replace a live daemon, even if it is older.
             const build = if (mode == .recover) "" else d.store.local_build;
             app.daemon.ensureDaemonWithBuild(d.a, d.config.daemon_exe, d.config.dir, build) catch |err| {
@@ -753,11 +747,9 @@ pub const Desktop = struct {
         if (d.starter != null and d.start_done.load(.acquire)) {
             d.starter.?.join();
             d.starter = null;
-            const was_restarting = d.restarting;
-            d.restarting = false;
             if (d.start_error) |err| {
-                if (was_restarting or d.restart_notice_pending) {
-                    d.restart_notice_pending = false;
+                if (d.restart_phase == .launching) {
+                    d.restart_phase = .idle;
                     var nbuf: [256]u8 = undefined;
                     const prefix = app.i18n.tr(d.modal.language(), .restart_failed);
                     const msg = std.fmt.bufPrint(&nbuf, "{s}: {s}", .{ prefix, @errorName(err) }) catch prefix;
@@ -766,6 +758,12 @@ pub const Desktop = struct {
                     d.notice(@errorName(err));
                 }
             } else {
+                if (d.restart_phase == .launching) {
+                    d.restart_phase = .reconnecting;
+                    d.restart_ping_retried = false;
+                    d.restart_info_rev = d.store.info_revision;
+                    d.reconnect_deadline_ms = std.Io.Clock.awake.now(d.io).toMilliseconds() + 15_000;
+                }
                 d.store.refresh_info = true;
                 d.store.refresh_snapshot = true;
                 d.store.refresh_settings = true;
@@ -789,8 +787,18 @@ pub const Desktop = struct {
         if (d.worker) |q| {
             const before = d.store.dirty_any;
             _ = try data.drainStore(d, q);
+            // A shutdown reply may race the startup/recovery launcher. Start
+            // exactly once after the previous launcher has been joined.
+            if (d.restart_phase == .queued and !d.quit and d.starter == null) {
+                d.restart_phase = .launching;
+                d.ensure(.restart) catch |err| {
+                    d.restart_phase = .idle;
+                    d.noticeKind(.err, app.i18n.tr(d.modal.language(), .restart_failed));
+                    return err;
+                };
+            }
             // A successful poll in the same batch supersedes an earlier failure.
-            if (d.recovery_due and !d.quit and !d.store.connected and !d.restarting and d.starter == null) {
+            if (d.recovery_due and !d.quit and !d.store.connected and d.restart_phase == .idle and d.starter == null) {
                 if (!d.recovering) d.c.requestFrame();
                 d.recovering = true;
                 d.ensure(.recover) catch |err| d.notice(@errorName(err));
@@ -985,12 +993,12 @@ pub const Desktop = struct {
     /// Deliver an async-ask card reply via `run.steer` while a run is active (falling back to
     /// `run.send` if the run finishes in flight) or `run.send` when idle, without touching the
     /// user's composer draft.
-    pub fn sendAsyncAskAnswer(d: *Desktop, thread_id: Str, run_id: Str, text: Str) anyerror!void {
-        const tid = wb.fallback(thread_id, d.store.active_thread);
-        const body = std.mem.trim(u8, text, " \t\r\n");
-        if (tid.len == 0 or body.len == 0) return;
-        if (run_id.len > 0) {
-            const params = app.protocol.TextParams{ .ThreadID = tid, .RunID = run_id, .Text = body };
+    pub fn sendAsyncAskAnswer(d: *Desktop, answer: app.protocol.TextParams) anyerror!void {
+        var params = answer;
+        params.ThreadID = wb.fallback(answer.ThreadID, d.store.active_thread);
+        params.Text = std.mem.trim(u8, answer.Text, " \t\r\n");
+        if (params.ThreadID.len == 0 or params.Text.len == 0) return;
+        if (params.RunID.len > 0) {
             const bytes = try std.json.Stringify.valueAlloc(d.a, params, .{});
             defer d.a.free(bytes);
             const saved = try app.protocol.parse(app.protocol.TextParams, d.a, bytes);
@@ -1000,7 +1008,7 @@ pub const Desktop = struct {
             d.async_ask_steers.putAssumeCapacity(ticket, saved);
             return;
         }
-        try d.rpc("run.send", app.protocol.TextParams{ .ThreadID = tid, .Text = body });
+        try d.rpc("run.send", params);
     }
     /// Edit and resend must always select a specific history entry.
     pub fn branchThread(d: *Desktop, thread_id: Str, entry_id: Str, title: Str, text: ?Str, attachments: ?[]const app.protocol.Attachment) !void {
@@ -1056,6 +1064,9 @@ pub const Desktop = struct {
     }
     pub fn flush(d: *Desktop) !void {
         if (!d.prefs_dirty) return;
+        // Until the first live snapshot resolves a stale project, a legacy
+        // layout still belongs to whichever project startup actually selects.
+        if (!d.catalog.first_snapshot or d.prefs.value.ProjectWorkspaces != null) try project_workspace.save(d);
         if (d.config.persist) try app.prefs.save(d.a, d.io, d.config.dir, d.prefs.value);
         d.prefs_dirty = false;
     }
@@ -1067,13 +1078,25 @@ pub const Desktop = struct {
         d.c.requestFrame();
     }
     pub fn select(d: *Desktop, project: Str, thread: Str) !void {
+        return d.selectImpl(project, thread, false);
+    }
+    pub fn selectInitialProject(d: *Desktop, project: Str, thread: Str) !void {
+        return d.selectImpl(project, thread, d.prefs.value.ProjectWorkspaces == null);
+    }
+    fn selectImpl(d: *Desktop, project: Str, thread: Str, adopt_legacy: bool) !void {
         bots.leave(d);
         if (wb.same(d.store.active_project, project) and wb.same(d.store.active_thread, thread)) return;
+        d.terminal_focus_ticket = null;
         const same_workspace = d.store.sharesWorkspace(project, thread);
+        const project_changed = !wb.same(d.store.active_project, project);
+        if (project_changed and !adopt_legacy) try project_workspace.save(d);
         const prefs = &d.prefs.value;
-        prefs.Project = try d.own(project);
-        prefs.Thread = try d.own(thread);
-        try d.store.select(project, thread);
+        const next_project = try d.own(project);
+        const next_thread = try d.own(thread);
+        if (project_changed) try d.project_drafts.change(d, next_project);
+        try d.store.select(next_project, next_thread);
+        prefs.Project = next_project;
+        prefs.Thread = next_thread;
         d.history_at_top = false;
         d.pending_history_target_seq = 0;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
@@ -1085,7 +1108,11 @@ pub const Desktop = struct {
         d.pane_reload_after_ms = 0;
         d.pane.files.files_refreshing = false;
         d.changed();
-        try data.scopeChanged(d, same_workspace);
+        if (project_changed) {
+            try d.pane.browser.leaveProject(d.c, d.pane.sink);
+            try project_workspace.restore(d);
+        }
+        try data.scopeChanged(d, same_workspace, project_changed);
     }
     pub fn loadOlderHistory(d: *Desktop) !void {
         return d.loadOlderHistoryInternal(0);
@@ -1388,6 +1415,23 @@ pub const Desktop = struct {
     pub fn terminalVisible(d: *const Desktop) bool {
         return d.activeCliPtyBlock() != null or (d.work.workspace_open and d.pane.tab == .terminal);
     }
+    pub fn focusTerminal(d: *Desktop) void {
+        const c = d.c;
+        d.terminal_focus_ticket = null;
+        if (!c.scheduler.window_focused or d.overlay() or c.layout.focus_trap != null) return;
+        const cli = d.activeCliPtyBlock();
+        if (cli == null and (!d.terminalVisible() or d.pane.launcher_open)) return;
+        if (d.terminal_is_cli != (cli != null) or !wb.same(d.terminal_target, cli orelse data.sessionTerminalTarget(d))) return;
+        if (!d.terminal_ready) {
+            d.terminal_focus_ticket = d.terminal_attach_ticket;
+            return;
+        }
+        // The first frame with this viewport may not have registered its hit region yet.
+        d.pane.terminal.focus_find = false;
+        d.pane.terminal.focus_claim = true;
+        c.layout.focused = workspace.terminal_view.viewport_id;
+        c.requestFrame();
+    }
     pub fn subagentPanelOpen(d: *const Desktop) bool {
         return d.work.workspace_open and d.pane.tab == .subagents and !d.pane.launcher_open;
     }
@@ -1414,6 +1458,7 @@ pub const Desktop = struct {
         d.prefs.value.CLIMode = next.usesSessions();
     }
     pub fn setSurface(d: *Desktop, next: wb.Surface) !void {
+        d.terminal_focus_ticket = null;
         const cli = next.usesSessions();
         const reload_files = cli and d.releaseWorkspaceTerminal();
         d.terminal_ensure = next == .terminal and (d.terminal_ensure or d.work.surface != .terminal);
@@ -1460,6 +1505,7 @@ pub const Desktop = struct {
         d.prefs.value.ShowWorkspace = d.work.workspace_open;
         d.changed();
         try data.loadPane(d);
+        if (d.work.workspace_open and d.pane.tab == .terminal) d.focusTerminal();
     }
     fn appChord(key: ui.platform.Key) bool {
         return if (@import("builtin").os.tag == .macos) key.super else key.shift;
@@ -1495,6 +1541,11 @@ pub const Desktop = struct {
         d.c.requestFrame();
         return true;
     }
+    pub fn browserOwnsKeyboard(d: *Desktop) bool {
+        return !d.overlay() and !d.work.bot_active and d.work.workspace_open and !d.work.workspace_rect.isEmpty() and
+            d.pane.tab == .browser and !d.pane.launcher_open and d.pane.browser.ownsKeyboard(d.c);
+    }
+
     pub fn event(d: *Desktop, ev: ui.platform.Event) !void {
         const c = d.c;
         switch (ev) {
@@ -1523,12 +1574,15 @@ pub const Desktop = struct {
                 return;
             },
             .focus_change => |focused| {
+                if (!focused) d.terminal_focus_ticket = null;
                 if (focused and !d.notifications.window_focused) d.catalog.branches_dirty = true;
                 d.notifications.window_focused = focused;
                 c.scheduler.window_focused = focused;
                 c.requestFrame();
             },
+            .pointer_down => d.terminal_focus_ticket = null,
             .key_down => |k| {
+                if (k.code == @backingInt(w.Key.tab) or k.code == @backingInt(w.Key.escape)) d.terminal_focus_ticket = null;
                 if (k.ctrl and k.shift and k.code == @backingInt(w.Key.f12)) {
                     c.profiler.setEnabled(!c.profiler.enabled);
                     c.requestFrame();
@@ -1707,7 +1761,11 @@ pub const Desktop = struct {
         });
         h.update(std.mem.asBytes(&d.pane.subagent_count));
         h.update(std.mem.asBytes(&d.pane.subagent_running));
-        h.update(std.mem.asBytes(&d.pane.panels.items.len));
+        h.update(d.store.active_project);
+        for (d.pane.panels.items) |panel| {
+            h.update(&.{ @backingInt(panel.tab), @intFromBool(panel.issues) });
+            h.update(std.mem.asBytes(&panel.browser_id));
+        }
         h.update(std.mem.asBytes(&d.pane.dock_scroll));
         h.update(std.mem.asBytes(&nodes_ptr));
         h.update(std.mem.asBytes(&f.nodes.len));
@@ -1996,6 +2054,10 @@ pub const Desktop = struct {
         if (d.pane.tab == .terminal) d.pane.terminal.hide_header = false;
         if (!d.work.drawer_rect.isEmpty()) try d.paintSurface(d.work.drawer_rect, d.work.stage_rect, .git_log);
         const old_tab = d.pane.tab;
+        const old_launcher = d.pane.launcher_open;
+        const old_panels = d.pane.panels.items.len;
+        const old_expanded = d.pane.expanded;
+        const old_hub = d.pane.git.hub_tab;
         if (!d.work.workspace_rect.isEmpty()) {
             if (d.work.workspace_overlay and try wb.paintDrawer(c, wb.id("workspace.scrim"), d.work.stage_rect, d.work.workspace_rect)) {
                 if (d.work.workspace_open) try d.togglePane();
@@ -2004,6 +2066,8 @@ pub const Desktop = struct {
             if (!d.work.workspace_overlay) try d.splitter();
         }
         const workspace_navigation = old_tab != d.pane.tab;
+        if (old_launcher != d.pane.launcher_open or old_panels != d.pane.panels.items.len or
+            old_expanded != d.pane.expanded or old_hub != d.pane.git.hub_tab) d.prefs_dirty = true;
         const ov_t0 = c.beginLap();
         try bots.paintDialog(d);
         const modal_jobs = try settings.paintSettingsModal(c, c.viewport, &d.modal);
@@ -2013,7 +2077,7 @@ pub const Desktop = struct {
         d.disconnect_retry_clicked = false;
         var toast_buf: [4]w.Toast = undefined;
         var toast_count: usize = 0;
-        const restart_busy = d.restarting or d.restart_notice_pending;
+        const restart_busy = d.restart_phase != .idle;
         if (restart_busy) {
             toast_buf[toast_count] = .{
                 .text = app.i18n.tr(d.modal.language(), .restarting),
@@ -2116,6 +2180,7 @@ pub const Desktop = struct {
             d.changed();
             data.loadPane(d) catch |err| d.notice(@errorName(err));
         }
+        if ((workspace_navigation or old_launcher) and d.pane.tab == .terminal and !d.pane.launcher_open) d.focusTerminal();
         const p = &d.prefs.value;
         if (d.c.pressed == null and !std.meta.eql(p.GitLog, d.pane.git.layout)) {
             p.GitLog = d.pane.git.layout;
@@ -2215,6 +2280,55 @@ test "Windows runtime monitor samples real D3D11 GPU utilization, adapter name, 
     try t.expect(second.device_gpu_percent != null);
     try t.expect(second.device_gpu_percent.? >= 0 and second.device_gpu_percent.? <= 100.0);
     try t.expect(second.total_gpu_percent > 0 and second.total_gpu_percent <= 100.0);
+}
+
+test "desktop restart waits for a new daemon and leaves other clients' replacement running" {
+    const t = std.testing;
+    const exe = std.mem.span(std.c.getenv("KEPHAL_TEST_DAEMON_EXE") orelse return error.SkipZigTest);
+    if (exe.len == 0) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    defer _ = app.daemon.shutdownIfIdle(t.allocator, t.io, dir);
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false, .daemon_exe = exe, .dir = dir }, null);
+    defer d.deinit();
+    d.bind(null);
+    try d.connect();
+
+    const waitReady = struct {
+        fn wait(desk: *Desktop) !i64 {
+            const deadline = std.Io.Clock.awake.now(t.io).toMilliseconds() + 15_000;
+            while (std.Io.Clock.awake.now(t.io).toMilliseconds() < deadline) {
+                try desk.drain();
+                if (desk.starter == null and desk.store.connected and desk.restart_phase == .idle) {
+                    if (desk.store.daemon) |pong| return pong.value.PID;
+                }
+                try t.io.sleep(.fromMilliseconds(10), .awake);
+            }
+            return error.DaemonStartTimeout;
+        }
+    }.wait;
+    const old = try waitReady(&d);
+    try t.expect(old > 0);
+    data.beginManualQuotaRefresh(&d, 1);
+    try actions.workAction(&d, .restart_daemon);
+    try actions.workAction(&d, .restart_daemon);
+    data.finishManualQuotaRequest(&d, "Canceled");
+    try t.expect(!d.work.quotas_loading and !d.catalog.quotas_refresh_ok and d.catalog.quotas_refresh_error.len == 0);
+    // Simulate a long delay before the launcher completes. The reconnect
+    // deadline must be relative to readiness, independent of frame time.
+    d.c.now += 60;
+    const current = try waitReady(&d);
+    try t.expect(current > 0 and current != old);
+    try t.expect(d.reconnect_deadline_ms > 0);
+    try app.daemon.startAfterShutdown(t.allocator, "invalid-exe", dir, old);
+    // Simulate a previous Windows ping with PID 0 and no observable lock gap.
+    try app.daemon.startAfterShutdown(t.allocator, "invalid-exe", dir, 0);
+    const client: app.ipc_client.Client = .{ .io = t.io, .data_dir = dir };
+    const info = try client.ping(t.allocator);
+    defer info.deinit();
+    try t.expectEqual(current, info.value.PID);
 }
 
 test "cold start with file explorer open loads, recovers from startup races, and renders files cleanly" {
@@ -2514,4 +2628,44 @@ test {
     _ = data;
     _ = bots;
     _ = fs_watch;
+}
+
+test "legacy workspace migrates once and project dock order survives restart without stale browser IDs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "layout.json", .data =
+        \\{"Project":"a","Thread":"a1","ShowWorkspace":true,"WorkspacePage":3,"Main":55,"WorkspaceBottom":true}
+    });
+    {
+        var d = try Desktop.init(t.allocator, t.io, .{ .dir = dir }, null);
+        defer d.deinit();
+        try t.expect(d.work.workspace_open and d.work.workspace_bottom and d.pane.tab == .github);
+        d.pane.git.hub_tab = .issues;
+        d.pane.browser.active_tab = 117;
+        try d.pane.panels.append(d.a, .{ .tab = .browser, .browser_id = 117 });
+        try d.pane.panels.append(d.a, .{ .tab = .github, .issues = true });
+        try d.select("b", "b1");
+        try t.expect(!d.work.workspace_open);
+        d.pane.tab = .changes;
+        try d.togglePane();
+        try d.flush();
+    }
+    {
+        var d = try Desktop.init(t.allocator, t.io, .{ .dir = dir }, null);
+        defer d.deinit();
+        try t.expectEqualStrings("b", d.store.active_project);
+        try t.expect(d.work.workspace_open and !d.work.workspace_bottom and d.pane.tab == .changes);
+        try d.select("a", "a2");
+        try t.expect(d.work.workspace_open and d.work.workspace_bottom and d.pane.tab == .github);
+        try t.expectApproxEqAbs(@as(f32, 0.45), d.work.workspace_fraction, 0.0001);
+        try t.expectEqual(2, d.pane.panels.items.len);
+        try t.expectEqual(0, d.pane.browser.active_tab);
+        try t.expect(d.pane.panels.items[0].tab == .browser and d.pane.panels.items[0].browser_id == 0);
+        try t.expect(d.pane.panels.items[1].issues and d.pane.git.hub_tab == .issues);
+        try d.select("c", "c1");
+        try t.expect(!d.work.workspace_open and d.pane.panels.items.len == 0);
+    }
 }

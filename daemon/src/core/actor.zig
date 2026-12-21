@@ -237,7 +237,7 @@ pub const Daemon = struct {
         defer self.allocator.free(settings);
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, settings, .{});
         const env = try discover.Env.initProcess(a);
-        const status = try auth_probe.probeRuntimeStatusAlloc(a, "pi", "", &env.map, root, self.data_dir, 0, false);
+        const status = try auth_probe.probeRuntimeStatusAlloc(a, "pi", "", &env.map, root, self.data_dir, 0, false, &self.stopping);
         const account = status.account orelse return;
         const account_json = try account.toJsonAlloc(a);
 
@@ -1071,6 +1071,18 @@ pub const Daemon = struct {
         return out;
     }
 
+    fn appendAskReply(a: Allocator, rb: *shared.json_raw.RawBuilder, first: *bool, reply: ?shared.protocol.QuestionReply) !void {
+        const value = reply orelse return;
+        const raw = try std.json.Stringify.valueAlloc(a, value, .{});
+        defer a.free(raw);
+        try rb.fieldRaw(a, first, "AskReply", raw);
+    }
+
+    fn queuedAskReply(arena: Allocator, obj: std.json.ObjectMap) ?shared.protocol.QuestionReply {
+        const value = obj.get("AskReply") orelse return null;
+        return std.json.parseFromValueLeaky(shared.protocol.QuestionReply, arena, value, .{ .ignore_unknown_fields = true }) catch null;
+    }
+
     fn appendAttachmentsField(a: Allocator, rb: *shared.json_raw.RawBuilder, first: *bool, atts: []const rt_core.OwnedAttachment) !void {
         if (atts.len == 0) return;
         try rb.fieldKey(a, first, "Attachments");
@@ -1224,7 +1236,7 @@ pub const Daemon = struct {
         text: []const u8,
         attachments: []const rt_core.OwnedAttachment,
         created_at: []const u8,
-        bot_id: []const u8,
+        source: struct { bot_id: []const u8 = "", ask_reply: ?shared.protocol.QuestionReply = null },
     ) !struct { raw: []u8, seq: i64 } {
         const a = self.allocator;
         const rt = jsonGetStr(thread, "Runtime");
@@ -1239,8 +1251,9 @@ pub const Daemon = struct {
         try rb.fieldString(a, &f, "Kind", "agent");
         try rb.fieldString(a, &f, "Runtime", runtime);
         if (model.len > 0) try rb.fieldString(a, &f, "Model", model);
-        if (bot_id.len > 0) try rb.fieldString(a, &f, "BotID", bot_id);
+        if (source.bot_id.len > 0) try rb.fieldString(a, &f, "BotID", source.bot_id);
         try rb.fieldString(a, &f, "Input", text);
+        try appendAskReply(a, &rb, &f, source.ask_reply);
         try appendAttachmentsField(a, &rb, &f, attachments);
         try rb.fieldString(a, &f, "ProviderID", jsonGetStr(thread, "ProviderID"));
         try rb.fieldString(a, &f, "State", "queued");
@@ -1261,6 +1274,7 @@ pub const Daemon = struct {
         attachments: []const rt_core.OwnedAttachment,
         created_at: []const u8,
         queued: ?std.json.ObjectMap,
+        ask_reply: ?shared.protocol.QuestionReply,
     ) ![]u8 {
         const a = self.allocator;
         const t_raw = (try self.store.getThreadJsonAlloc(thread_id)) orelse return error.NotFound;
@@ -1333,6 +1347,7 @@ pub const Daemon = struct {
         if (bot_id.len > 0) try rrb.fieldString(a, &rf, "BotID", bot_id);
         if (model.len > 0) try rrb.fieldString(a, &rf, "Model", model);
         try rrb.fieldString(a, &rf, "Input", text);
+        try appendAskReply(a, &rrb, &rf, ask_reply);
         try appendAttachmentsField(a, &rrb, &rf, attachments);
         try rrb.fieldString(a, &rf, "ProviderID", prov_id);
         try rrb.fieldString(a, &rf, "WriterID", &writer_hex);
@@ -1367,6 +1382,7 @@ pub const Daemon = struct {
         try urb.fieldString(a, &uf, "Kind", "input");
         if (bot_id.len > 0) try urb.fieldString(a, &uf, "BotID", bot_id);
         try urb.fieldString(a, &uf, "Text", text);
+        try appendAskReply(a, &urb, &uf, ask_reply);
         try appendAttachmentsField(a, &urb, &uf, attachments);
         try urb.fieldString(a, &uf, "Status", "completed");
         try urb.fieldString(a, &uf, "StartedAt", iso_now);
@@ -1611,7 +1627,7 @@ pub const Daemon = struct {
             }
             const q_atts: []rt_core.OwnedAttachment = parseAttachmentsFromJsonValueAlloc(a, obj.get("Attachments")) catch &.{};
             defer freeOwnedAttachments(a, q_atts);
-            const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, obj) catch |err| {
+            const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, obj, queuedAskReply(parsed.arena.allocator(), obj)) catch |err| {
                 if (bot_id.len > 0) {
                     bot_dispatch.failLocked(self, thread_id, q_id, &parsed, @errorName(err)) catch return;
                 } else {
@@ -1896,6 +1912,8 @@ pub const Daemon = struct {
         // refreshes always merge against the most recently published catalog.
         self.probe_mu.lockUncancelable(io);
         defer self.probe_mu.unlock(io);
+        // An earlier probe may have held the queue until shutdown was requested.
+        if (self.stopping.load(.acquire)) return error.Canceled;
         if (force) version_check.invalidateVersionCache(only);
         while (true) {
             var prev: []u8 = undefined;
@@ -1908,6 +1926,7 @@ pub const Daemon = struct {
                 if (cached_only and (fresh or (only.len > 0 and hasCachedRuntimeEntry(a, self.probe_json, only)))) {
                     return a.dupe(u8, self.probe_json);
                 }
+                if (self.stopping.load(.acquire)) return error.Canceled;
                 prev = try a.dupe(u8, self.probe_json);
                 errdefer a.free(prev);
                 settings = try a.dupe(u8, self.settings_json);
@@ -1919,11 +1938,12 @@ pub const Daemon = struct {
             defer a.free(prev);
             defer a.free(settings);
             const probe_timeout_ms: i64 = if (force) 20_000 else 8_000;
-            const result = try discover.probeAllJsonAlloc(a, self.data_dir, prev, settings, if (full) "" else only, probe_timeout_ms);
+            const result = try discover.probeAllCancelable(a, self.data_dir, prev, settings, if (full) "" else only, probe_timeout_ms, &self.stopping);
             errdefer a.free(result);
 
             self.actor_mu.lockUncancelable(io);
             defer self.actor_mu.unlock(io);
+            if (self.stopping.load(.acquire)) return error.Canceled;
             if (!std.mem.eql(u8, self.settings_json, settings) or self.probe_generation != gen) {
                 a.free(result);
                 continue;
@@ -1949,7 +1969,7 @@ pub const Daemon = struct {
         if (self.stopping.load(.acquire)) return;
         if (self.snapshotSettingsJsonAlloc()) |settings_snap| {
             defer a.free(settings_snap);
-            if (providers_mod.fetchProviderQuotasJsonAlloc(a, self.data_dir, settings_snap, true)) |q_res| {
+            if (providers_mod.fetchProviderQuotasJsonAllocMode(a, self.data_dir, settings_snap, true, false, &self.stopping)) |q_res| {
                 a.free(q_res);
             } else |_| {}
         } else |_| {}
@@ -2400,7 +2420,7 @@ pub const Daemon = struct {
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
             var f = true;
-            const pid_val: i64 = if (builtin.os.tag == .windows) 0 else @intCast(std.c.getpid());
+            const pid_val: i64 = @intCast(thread_lock.currentPid());
             try rb.beginObject(a);
             try rb.fieldString(a, &f, "Version", self.version);
             try rb.fieldString(a, &f, "Backend", "kephal");
@@ -2632,7 +2652,7 @@ pub const Daemon = struct {
                     }
                 } else |_| {}
             }
-            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAllocMode(a, self.data_dir, settings_snap, force, cached_only) };
+            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAllocMode(a, self.data_dir, settings_snap, force, cached_only, &self.stopping) };
         }
         if (std.mem.eql(u8, method, "sandbox.config.get")) {
             var draft_cfg: ?[]u8 = null;
@@ -3087,6 +3107,7 @@ pub const Daemon = struct {
                 DefaultEffort: ?[]const u8 = null,
                 DefaultServiceTier: ?[]const u8 = null,
                 ResetModelDefaults: bool = false,
+                Icon: ?shared.protocol.ProjectIcon = null,
                 ResetIcon: bool = false,
                 WorkspaceMode: ?[]const u8 = null,
             };
@@ -3101,7 +3122,15 @@ pub const Daemon = struct {
             if (p.value.Name) |v| try parsed.value.object.put(arena, "Name", .{ .string = try arena.dupe(u8, v) });
             if (p.value.Pinned) |v| try parsed.value.object.put(arena, "Pinned", .{ .bool = v });
             if (p.value.Archived) |v| try parsed.value.object.put(arena, "Archived", .{ .bool = v });
-            if (p.value.ResetIcon) _ = parsed.value.object.swapRemove("Icon");
+            if (p.value.ResetIcon) {
+                _ = parsed.value.object.swapRemove("Icon");
+            } else if (p.value.Icon) |icon| {
+                var fields = std.json.ObjectMap.empty;
+                inline for (@typeInfo(shared.protocol.ProjectIcon).@"struct".field_names) |field| {
+                    try fields.put(arena, field, .{ .string = @field(icon, field) });
+                }
+                try parsed.value.object.put(arena, "Icon", .{ .object = fields });
+            }
             if (p.value.ResetModelDefaults) {
                 try parsed.value.object.put(arena, "DefaultRuntime", .{ .string = "" });
                 try parsed.value.object.put(arena, "DefaultModel", .{ .string = "" });
@@ -3571,6 +3600,7 @@ pub const Daemon = struct {
                 RunID: []const u8 = "",
                 ThreadID: []const u8 = "",
                 Text: []const u8 = "",
+                AskReply: ?shared.protocol.QuestionReply = null,
                 Attachments: ?[]const shared.protocol.Attachment = null,
             };
             const p = try shared.protocol.parse(P, a, params_json);
@@ -3641,6 +3671,7 @@ pub const Daemon = struct {
             try urb.fieldInt(a, &uf, "Seq", user_seq);
             try urb.fieldString(a, &uf, "Kind", "steer");
             try urb.fieldString(a, &uf, "Text", p.value.Text);
+            try appendAskReply(a, &urb, &uf, p.value.AskReply);
             try appendAttachmentsField(a, &urb, &uf, norm_atts);
             try urb.fieldString(a, &uf, "Status", "acknowledged");
             try urb.fieldString(a, &uf, "StartedAt", iso_now);
@@ -3659,6 +3690,7 @@ pub const Daemon = struct {
                 RunID: []const u8 = "",
                 ThreadID: []const u8 = "",
                 Text: []const u8 = "",
+                AskReply: ?shared.protocol.QuestionReply = null,
                 Attachments: ?[]const shared.protocol.Attachment = null,
                 Skills: ?[]const shared.protocol.SkillInvocation = null,
                 Delegations: ?[]const shared.protocol.AgentMention = null,
@@ -3700,13 +3732,13 @@ pub const Daemon = struct {
             if (active_in_db) |buf| a.free(buf);
 
             if (thread_busy) {
-                const q = try self.queueRunLocked(p.value.ThreadID, t_parsed.value.object, &run_id, p.value.Text, norm_atts, iso_now, "");
+                const q = try self.queueRunLocked(p.value.ThreadID, t_parsed.value.object, &run_id, p.value.Text, norm_atts, iso_now, .{ .ask_reply = p.value.AskReply });
                 self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
                 self.broadcastDelta(q.seq, .{ .runs = true, .threads = true }, p.value.ThreadID, .run_upsert, q.raw);
                 return .{ .codec = .json, .body = q.raw };
             }
 
-            const run_json = try self.startRunImmediateLocked(p.value.ThreadID, &run_id, p.value.Text, norm_atts, iso_now, null);
+            const run_json = try self.startRunImmediateLocked(p.value.ThreadID, &run_id, p.value.Text, norm_atts, iso_now, null, p.value.AskReply);
             return .{ .codec = .json, .body = run_json };
         }
 
@@ -3828,6 +3860,8 @@ pub const Daemon = struct {
                 return error.InvalidParams;
             }
             try parsed.value.object.put(arena, "Input", .{ .string = try arena.dupe(u8, p.value.Text) });
+            // An edited queue item is now a manually composed message.
+            _ = parsed.value.object.orderedRemove("AskReply");
             const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
             try self.store.updateRunJson(p.value.RunID, "queued", updated);
             const ev_seq = try self.store.emitEvent("RunUpdated", "core", tid, p.value.RunID, 0, null);
@@ -3889,6 +3923,7 @@ pub const Daemon = struct {
                 try urb.fieldInt(a, &uf, "Seq", user_seq);
                 try urb.fieldString(a, &uf, "Kind", "steer");
                 try urb.fieldString(a, &uf, "Text", q_text);
+                try appendAskReply(a, &urb, &uf, queuedAskReply(arena, parsed.value.object));
                 try appendAttachmentsField(a, &urb, &uf, q_atts);
                 try urb.fieldString(a, &uf, "Status", "acknowledged");
                 try urb.fieldString(a, &uf, "StartedAt", iso_now);
@@ -4344,6 +4379,11 @@ pub const Daemon = struct {
             };
             t.detach();
         }
+
+        // A dial that succeeds after accept stops would sit unanswered in
+        // the Unix socket backlog for the entire shutdown. Windows uses the
+        // pending named pipe itself for single-instance ownership.
+        if (shared.transport_unix.is_supported) listener.inner.stopAccepting();
 
         // Workers share the router and client table. Let the shutdown reply
         // drain, then interrupt idle reads before either can be deinitialized.
@@ -5135,6 +5175,58 @@ test "Issue #13: live Codex turn/steer delivers JSON-RPC over existing single st
     try std.testing.expect(std.mem.indexOf(u8, written, "\"threadId\":\"codex-thr-99\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "\"expectedTurnId\":\"turn-abc\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "adjust approach") != null);
+}
+
+test "question replies survive immediate send, steering and queue drain without changing model input" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0", "release:1:1", "/tmp/kephal");
+    defer d.deinit();
+    const thread =
+        \\{"ID":"t","ProjectID":"p","Runtime":"codex"}
+    ;
+    try d.store.upsertProject("p", "/tmp/ask", "{\"ID\":\"p\",\"Path\":\"/tmp/ask\"}");
+    try d.store.upsertThread("t", "p", "/tmp/ask", 1, "hot", "", thread, thread);
+    const msg =
+        \\{"ThreadID":"t","Text":"Deploy?: Yes","AskReply":{"QuestionID":"ask-1","QuestionSeq":1,"Choices":["Yes"]}}
+    ;
+    const initial = try d.dispatchRpc("run.send", "", msg, false);
+    defer initial.deinit(a);
+    const run = try shared.protocol.parse(shared.protocol.Run, a, initial.body);
+    defer run.deinit();
+    try t.expectEqualStrings("Deploy?: Yes", run.value.Input);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pipe = try tmp.dir.createFile(t.io, "input", .{ .read = true });
+    defer pipe.close(t.io);
+    d.registerCodexControl(run.value.ID, "t", 1, t.io, &pipe, "codex-test");
+    defer d.unregisterCodexControl(run.value.ID);
+    d.updateCodexTurnId(run.value.ID, "turn");
+    const steered = try d.dispatchRpc("run.steer", "", msg, false);
+    defer steered.deinit(a);
+    const written = try tmp.dir.readFileAlloc(t.io, "input", a, .limited(16384));
+    defer a.free(written);
+    try t.expect(std.mem.indexOf(u8, written, "Deploy?: Yes") != null);
+    try t.expect(std.mem.indexOf(u8, written, "AskReply") == null);
+    const queued = try d.dispatchRpc("run.send", "", msg, false);
+    defer queued.deinit(a);
+    const cancel = try std.json.Stringify.valueAlloc(a, .{ .RunID = run.value.ID }, .{});
+    defer a.free(cancel);
+    const cancelled = try d.dispatchRpc("run.cancel", "", cancel, false);
+    defer cancelled.deinit(a);
+    const page = try d.store.queryThreadTimelinePageAlloc("t", 0, 0, 20);
+    defer a.free(page.entries_json);
+    const entries = try shared.protocol.parse([]const shared.protocol.Entry, a, page.entries_json);
+    defer entries.deinit();
+    try t.expectEqual(3, entries.value.len);
+    for (entries.value) |e| {
+        const reply = e.AskReply orelse return error.MissingAskReply;
+        try t.expectEqualStrings("ask-1", reply.QuestionID);
+        try t.expectEqualStrings("Yes", reply.Choices[0]);
+    }
+    const markers = try d.store.queryThreadNavMarkersAlloc("t");
+    defer a.free(markers);
+    try t.expectEqualStrings("[]", markers);
 }
 
 test "Issue #13: startup orphan reconciliation clears crashed running runs so threads never deadlock" {
