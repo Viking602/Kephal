@@ -165,6 +165,7 @@ pub fn extractMarkers(f: *b.Frame) !void {
     for (s.segments.items, 0..) |seg, si| {
         if (seg.kind != .entry or seg.start >= entries.len) continue;
         const e = entries[seg.start];
+        if (e.AskReply != null) continue;
         const list_idx = si + history_offset;
         if (b.same(e.Kind, "input") or b.same(e.Kind, "user")) {
             const sp = splitHeadline(e.Text, f.s.tr("User message", "用户消息"));
@@ -309,7 +310,7 @@ fn sampledMarkers(a: A, markers: []const Marker, slots: usize, active: usize) ![
 /// User prompts and steering messages do. Folded receipts, errors, interruptions and other
 /// full-width rows use the row-wide highlight of paintArrivalHighlight.
 pub fn isSelfHighlightedRow(kind: anytype, e: b.p.Entry) bool {
-    return kind == .entry and (b.same(e.Kind, "input") or b.same(e.Kind, "user") or b.same(e.Kind, "steer"));
+    return kind == .entry and e.AskReply == null and (b.same(e.Kind, "input") or b.same(e.Kind, "user") or b.same(e.Kind, "steer"));
 }
 
 /// Paints the arrival highlight strictly inside a message bubble contour: a translucent accent

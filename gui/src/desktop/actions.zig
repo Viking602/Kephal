@@ -605,7 +605,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             else
                 try d.rpc("approval.decide", v);
         },
-        .answer_async_ask => |v| try d.sendAsyncAskAnswer(v.thread_id, v.run_id, v.text),
+        .answer_async_ask => |v| try d.sendAsyncAskAnswer(v),
         .open_settings => try d.settingsTab(.appearance),
         .open_command_palette => try d.modal.showPalette(),
         .open_project_picker => try d.modal.showProjectPicker(),

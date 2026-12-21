@@ -993,12 +993,12 @@ pub const Desktop = struct {
     /// Deliver an async-ask card reply via `run.steer` while a run is active (falling back to
     /// `run.send` if the run finishes in flight) or `run.send` when idle, without touching the
     /// user's composer draft.
-    pub fn sendAsyncAskAnswer(d: *Desktop, thread_id: Str, run_id: Str, text: Str) anyerror!void {
-        const tid = wb.fallback(thread_id, d.store.active_thread);
-        const body = std.mem.trim(u8, text, " \t\r\n");
-        if (tid.len == 0 or body.len == 0) return;
-        if (run_id.len > 0) {
-            const params = app.protocol.TextParams{ .ThreadID = tid, .RunID = run_id, .Text = body };
+    pub fn sendAsyncAskAnswer(d: *Desktop, answer: app.protocol.TextParams) anyerror!void {
+        var params = answer;
+        params.ThreadID = wb.fallback(answer.ThreadID, d.store.active_thread);
+        params.Text = std.mem.trim(u8, answer.Text, " \t\r\n");
+        if (params.ThreadID.len == 0 or params.Text.len == 0) return;
+        if (params.RunID.len > 0) {
             const bytes = try std.json.Stringify.valueAlloc(d.a, params, .{});
             defer d.a.free(bytes);
             const saved = try app.protocol.parse(app.protocol.TextParams, d.a, bytes);
@@ -1008,7 +1008,7 @@ pub const Desktop = struct {
             d.async_ask_steers.putAssumeCapacity(ticket, saved);
             return;
         }
-        try d.rpc("run.send", app.protocol.TextParams{ .ThreadID = tid, .Text = body });
+        try d.rpc("run.send", params);
     }
     /// Edit and resend must always select a specific history entry.
     pub fn branchThread(d: *Desktop, thread_id: Str, entry_id: Str, title: Str, text: ?Str, attachments: ?[]const app.protocol.Attachment) !void {

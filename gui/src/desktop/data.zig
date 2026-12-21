@@ -1946,11 +1946,12 @@ pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
     if (d.work.title_jobs.remove(node.ticket)) d.c.requestFrame();
     d.catalog.catalog_refresh = d.catalog.catalog_refresh or d.store.refresh_catalog;
     if (d.async_ask_steers.fetchRemove(node.ticket)) |entry| {
-        const params = entry.value.value;
+        var params = entry.value.value;
         defer entry.value.deinit();
         const result = node.outcome.rpc catch null;
         if (result == null or result.?.response.value.@"error" != null) {
-            d.rpc("run.send", p.TextParams{ .ThreadID = params.ThreadID, .Text = params.Text }) catch |err| d.notice(@errorName(err));
+            params.RunID = "";
+            d.rpc("run.send", params) catch |err| d.notice(@errorName(err));
             return;
         }
     }

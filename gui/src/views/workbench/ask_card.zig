@@ -611,6 +611,15 @@ test "parseAsyncQuestions supports string options, title fallback, default custo
     try a1.selected.put(std.testing.allocator, b.keyId(q1_key, "Safe"), {});
     try draft.answers.put(std.testing.allocator, q1_key, a1);
     try std.testing.expectEqualStrings("- Keep cache?: Yes\n- Mode?: Safe", try formatAnswersText(alloc, qs, key, &draft));
+    const lines = try choiceLines(alloc, qs, key, &draft);
+    try std.testing.expectEqualStrings("Yes", lines[0]);
+    try std.testing.expectEqualStrings("Safe", lines[1]);
+    const secret = try alloc.dupe(Q, qs);
+    secret[1].isSecret = true;
+    try std.testing.expectEqualStrings("••••", (try choiceLines(alloc, secret, key, &draft))[1]);
+    const prior = (try legacyChoices(alloc, ev, try formatAnswersText(alloc, qs, key, &draft))).?;
+    try std.testing.expectEqualStrings("Yes", prior[0]);
+    try std.testing.expectEqualStrings("Safe", prior[1]);
 }
 
 fn parseExpiresUnix(raw: []const u8) ?i64 {
@@ -728,6 +737,106 @@ fn questions(a: A, raw: []const u8) ![]const Q {
 pub fn parseAsyncQuestions(a: A, e: b.p.Entry) ![]const Q {
     if (!isAsyncUserInputEvent(e)) return &.{};
     return parseQuestionsInner(a, e.Text, true);
+}
+
+/// Older cards wrote only formatAnswersText. Require the entire question and
+/// exact option labels in their original order. Never guess from a colon or
+/// from a free-form message alone.
+fn legacyChoices(a: A, event: b.p.Entry, text: []const u8) !?[]const []const u8 {
+    const qs = try parseAsyncQuestions(a, event);
+    if (qs.len == 0) return null;
+    const lines = try a.alloc([]const u8, qs.len);
+    var rest = text;
+    for (qs, lines, 0..) |q, *line, i| {
+        const label = t.trim(b.fallback(q.question, q.header));
+        if (label.len == 0) return null;
+        const prefix = if (qs.len == 1) "" else if (i == 0) "- " else "\n- ";
+        if (!std.mem.startsWith(u8, rest, prefix)) return null;
+        rest = rest[prefix.len..];
+        if (!std.mem.startsWith(u8, rest, label)) return null;
+        rest = rest[label.len..];
+        if (!std.mem.startsWith(u8, rest, ": ")) return null;
+        rest = rest[2..];
+        var chosen: std.ArrayList([]const u8) = .empty;
+        for (q.options orelse &.{}) |option| {
+            const value = option.label;
+            if (other(value) or !std.mem.startsWith(u8, rest, value)) continue;
+            const tail = rest[value.len..];
+            const more = multi(q) and std.mem.startsWith(u8, tail, ", ");
+            if (tail.len != 0 and !more and !std.mem.startsWith(u8, tail, "\n- ")) continue;
+            try chosen.append(a, optionLabel(value).text);
+            rest = tail;
+            if (!more) break;
+            rest = rest[2..];
+            if (rest.len == 0 or std.mem.startsWith(u8, rest, "\n- ")) return null;
+        }
+        if (chosen.items.len == 0) return null;
+        line.* = if (q.secret or q.isSecret) "••••" else try std.mem.join(a, " · ", chosen.items);
+    }
+    return if (rest.len == 0) lines else null;
+}
+
+test "legacy cards require exact choices, not pasted questions, unrelated messages or attachments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const event = b.p.Entry{ .ID = "q", .Seq = 1, .Kind = "event", .Title = "async_user_input", .Text =
+        \\{"questions":[{"question":"发布到哪里？","multiSelect":true,"options":["测试（推荐）","生产"]}]}
+    };
+    const answer = "发布到哪里？: 测试（推荐）, 生产";
+    const result = (try legacyChoices(a, event, answer)).?;
+    try std.testing.expectEqualStrings("测试 · 生产", result[0]);
+    for ([_][]const u8{ "测试", "发布到哪里？: 生产环境", "发布到哪里？: 测试（推荐）, ", "其他问题: 生产" }) |text| {
+        try std.testing.expect(try legacyChoices(a, event, text) == null);
+    }
+    var links: ReplyLinks = .empty;
+    const entries = [_]b.p.Entry{
+        event,
+        .{ .Kind = "steer", .Text = answer, .Attachments = &.{.{ .name = "notes.txt" }} },
+        .{ .Kind = "input", .Text = answer },
+    };
+    try indexReplies(&links, a, a, &entries);
+    try std.testing.expectEqual(0, links.count());
+}
+
+pub fn choicesFor(a: A, event: b.p.Entry, reply: b.p.Entry) !?[]const []const u8 {
+    if (reply.AskReply) |info| return if (info.Choices.len > 0) info.Choices else null;
+    return legacyChoices(a, event, reply.Text);
+}
+
+/// Store indices in both directions. Snapshot strings belong to the store and
+/// may move even when a streaming update leaves this pair unchanged.
+pub const ReplyLinks = std.AutoHashMapUnmanaged(usize, usize);
+
+pub fn indexReplies(links: *ReplyLinks, a: A, tmp: A, entries: []const b.p.Entry) !void {
+    links.clearRetainingCapacity();
+    var by_id: std.StringHashMapUnmanaged(usize) = .empty;
+    var by_seq: std.AutoHashMapUnmanaged(i64, usize) = .empty;
+    var previous: ?usize = null;
+    for (entries, 0..) |e, i| {
+        if (isAsyncUserInputEvent(e)) {
+            if (e.ID.len != 0) try by_id.put(tmp, e.ID, i);
+            if (e.Seq != 0) try by_seq.put(tmp, e.Seq, i);
+            previous = i;
+            continue;
+        }
+        if (!b.same(e.Kind, "steer") and !b.same(e.Kind, "input") and !b.same(e.Kind, "user")) continue;
+        const candidate = previous;
+        previous = null;
+        if ((e.Attachments != null and e.Attachments.?.len > 0) or (e.Skills != null and e.Skills.?.len > 0) or
+            (e.Delegations != null and e.Delegations.?.len > 0)) continue;
+        const ask = if (e.AskReply) |info| blk: {
+            if (info.Choices.len == 0) continue;
+            break :blk (if (info.QuestionID.len > 0) by_id.get(info.QuestionID) else by_seq.get(info.QuestionSeq)) orelse continue;
+        } else blk: {
+            const j = candidate orelse continue;
+            if (try legacyChoices(tmp, entries[j], e.Text) == null) continue;
+            break :blk j;
+        };
+        if (links.contains(ask)) continue;
+        try links.put(a, ask, i);
+        try links.put(a, i, ask);
+    }
 }
 
 pub fn asyncItemId(a: A, raw: []const u8) ![]const u8 {
@@ -848,22 +957,27 @@ fn firstLineCompact(raw: []const u8) []const u8 {
     return trimmed;
 }
 
-fn formatConfirmSummary(a: A, qs: []const Q, key: u64, draft: *const Draft) ![]const u8 {
-    var picks: std.ArrayList([]const u8) = .empty;
+fn choiceLines(a: A, qs: []const Q, key: u64, draft: *const Draft) ![]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
     for (qs, 0..) |q, i| {
         const qid = try questionId(a, q, i);
         const qkey = b.keyId(key, qid);
         const answer = draft.answers.getPtr(qkey) orelse continue;
+        if (q.secret or q.isSecret) {
+            try lines.append(a, "••••");
+            continue;
+        }
+        var picks: std.ArrayList([]const u8) = .empty;
         for (q.options orelse &.{}) |opt| {
             if (!other(opt.label) and answer.selected.contains(b.keyId(qkey, opt.label))) {
                 const clean = optionLabel(opt.label).text;
                 if (clean.len > 0) try picks.append(a, clean);
             }
         }
-        if (answer.text().len > 0) try picks.append(a, if (q.secret or q.isSecret) "••••" else answer.text());
+        if (answer.text().len > 0) try picks.append(a, answer.text());
+        if (picks.items.len > 0) try lines.append(a, try std.mem.join(a, " · ", picks.items));
     }
-    if (picks.items.len == 0) return "";
-    return try std.mem.join(a, " · ", picks.items);
+    return lines.items;
 }
 
 fn choicePulse(c: *b.C, key: u64, selected: bool) !f32 {
@@ -1790,7 +1904,8 @@ fn paintQuestionsCard(
     const action_key = if (last) b.keyId(key, "submit") else b.keyId(key, "next");
     if (try askAction(c, action_key, rect(primary_x, y, primary_w, 28), primary_label, if (last) .check else .chevron_right, true, !dismissed and !forget_draft and answered(draft, qkey, q))) {
         if (last) {
-            const confirm_detail = try formatConfirmSummary(c.temp(), qs, key, draft);
+            const choices = try choiceLines(c.temp(), qs, key, draft);
+            const confirm_detail = try std.mem.join(c.temp(), " · ", choices);
             switch (mode) {
                 .approval => |ap| {
                     try submit(f, ap, key, draft, qs);
@@ -1798,13 +1913,14 @@ fn paintQuestionsCard(
                     try state.beginExit(c, id, .submitted, card_h, f.s.tr("Answer submitted", "已提交回答"), confirm_detail);
                     forget_draft = true;
                 },
-                .async_event => {
+                .async_event => |event| {
                     const formatted = try formatAnswersText(c.temp(), qs, key, draft);
                     if (formatted.len > 0) {
                         try f.emit(.{ .answer_async_ask = .{
-                            .thread_id = f.thread.ID,
-                            .run_id = if (f.run) |run| run.ID else "",
-                            .text = formatted,
+                            .ThreadID = f.thread.ID,
+                            .RunID = if (f.run) |run| run.ID else "",
+                            .Text = formatted,
+                            .AskReply = .{ .QuestionID = event.ID, .QuestionSeq = event.Seq, .Choices = choices },
                         } });
                     }
                     try state.beginExit(c, id, .submitted, card_h, f.s.tr("Answer submitted", "已提交回答"), confirm_detail);
@@ -2034,6 +2150,46 @@ test "selecting an option and advancing steps animate smoothly and settle to 0 F
     try std.testing.expect(!draft.step_tween.active);
     try std.testing.expect(!c.needsFrame());
     _ = try c.finishFrame(false);
+}
+
+test "submitting a nonblocking choice sends the full context and a display-only choice" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "ask-choice");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("project", "t1");
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    const question = b.p.Entry{ .Seq = 9, .ID = "ask-9", .Kind = "event", .Title = "async_user_input", .Text =
+        \\{"questions":[{"id":"target","question":"Build for which system?","options":["macOS (Recommended)","Linux"]}]}
+    };
+    var frame = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = .{},
+        .thread = .{ .ID = "t1" },
+        .run = .{ .ID = "run-1", .State = "running" },
+    };
+    const key = b.keyId(asyncDraftId(question), question.Text);
+    const option = b.keyId(b.keyId(key, "target"), "macOS (Recommended)");
+    for ([_]?u64{ null, option, b.keyId(key, "submit") }, 0..) |target, i| {
+        try c.beginFrame(800, 600, 1, 1.0 + @as(f64, @floatFromInt(i)) * 0.02);
+        if (target) |id| try c.events.append(c.temp(), .{ .target = id, .input = .{ .up = .{} }, .clicked = true });
+        const result = try paintAsyncEvent(&frame, &state.timeline.ask, rect(10, 10, 520, 0), question);
+        if (i == 2) {
+            try std.testing.expect(result.dismissed);
+            try std.testing.expectEqual(1, frame.actions.items.len);
+            const answer = frame.actions.items[0].answer_async_ask;
+            try std.testing.expectEqualStrings("Build for which system?: macOS (Recommended)", answer.Text);
+            try std.testing.expectEqualStrings("ask-9", answer.AskReply.?.QuestionID);
+            try std.testing.expectEqual(9, answer.AskReply.?.QuestionSeq);
+            try std.testing.expectEqualStrings("macOS", answer.AskReply.?.Choices[0]);
+        }
+        _ = try c.finishFrame(false);
+    }
 }
 
 test "submitting ask card transitions into confirmation morph and glides out cleanly" {
