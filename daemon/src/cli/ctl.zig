@@ -184,6 +184,10 @@ test "e2e: ctl restart is refused while a run is active and accepted with --forc
     defer info.deinit();
     try std.testing.expectEqualStrings("kephal", info.value.Backend);
     try std.testing.expect(info.value.PID != old.PID);
+    // Another client already started the successor to a legacy Windows daemon.
+    try std.testing.expect(args.waitForHandoff(a, env.data_dir, 500, 0) == .replaced);
+    try std.testing.expect(args.waitForHandoff(a, env.data_dir, 0, info.value.PID) == .timeout);
+    try std.testing.expect(!args.waitGone(a, env.data_dir, 0));
     // The old daemon cancels the run and exits cleanly. The new daemon has no active run.
     const term = try env.daemon.?.wait(env.procIo());
     env.daemon = null;

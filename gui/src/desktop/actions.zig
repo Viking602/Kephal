@@ -82,8 +82,11 @@ pub fn projectSelect(d: *D, id: Str) !void {
 fn restart(d: *D) !void {
     if (d.restart_phase != .idle) return;
     d.restart_phase = .shutdown;
-    d.restart_pid = if (d.store.daemon) |info| info.value.PID else 0;
-    if (d.restart_pid <= 0) d.restart_pid = d.store.daemon_pid orelse 0;
+    // A missing ping is different from an old Windows daemon reporting zero.
+    d.restart_pid = if (d.store.daemon) |info| info.value.PID else -1;
+    if (d.restart_pid <= 0) {
+        if (d.store.daemon_pid) |pid| d.restart_pid = pid;
+    }
     d.rpc("shutdown", null) catch |err| {
         d.restart_phase = .idle;
         d.c.requestFrame();

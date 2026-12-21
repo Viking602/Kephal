@@ -1726,7 +1726,8 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
     if (d.restart_phase == .reconnecting) {
         const pid = if (d.store.daemon) |info| info.value.PID else 0;
-        const fresh = d.store.info_revision != d.restart_info_rev and (d.restart_pid <= 0 or (pid > 0 and pid != d.restart_pid));
+        const fresh = d.store.info_revision != d.restart_info_rev and
+            (d.restart_pid < 0 or root.app.daemon.isDaemonSuccessor(d.restart_pid, pid));
         if (d.store.connected and fresh) {
             d.restart_phase = .idle;
             d.recovering = false;

@@ -382,6 +382,22 @@ pub const V1Response = struct {
 
 pub const daemon_api_level: i64 = 1;
 
+/// Older Windows daemons always reported zero. A positive PID then proves
+/// the responder changed, even if another client took the lock between pings.
+/// A negative previous PID means we never identified the old daemon.
+pub fn isDaemonSuccessor(previous_pid: i64, responding_pid: i64) bool {
+    return previous_pid >= 0 and responding_pid > 0 and responding_pid != previous_pid;
+}
+
+test "daemon handoff accepts a positive successor to a legacy zero PID" {
+    try std.testing.expect(isDaemonSuccessor(0, 42));
+    try std.testing.expect(isDaemonSuccessor(13, 42));
+    try std.testing.expect(!isDaemonSuccessor(0, 0));
+    try std.testing.expect(!isDaemonSuccessor(42, 42));
+    try std.testing.expect(!isDaemonSuccessor(42, 0));
+    try std.testing.expect(!isDaemonSuccessor(-1, 42));
+}
+
 pub const ConnectInfo = struct {
     Version: String = "",
     Backend: String = "kephal",

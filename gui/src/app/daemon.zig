@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ipc = @import("ipc_client.zig");
 const unix = @import("shared").transport_unix;
+pub const isDaemonSuccessor = @import("shared").protocol.isDaemonSuccessor;
 const p = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 const Env = std.process.Environ;
@@ -112,7 +113,7 @@ fn waitForOwner(a: Allocator, client: ipc.Client, replacing_pid: ?i64, timeout_m
     while (true) {
         if (queryInfo(client, a, 250)) |reply| {
             defer reply.deinit();
-            if (replacing_pid == null or (replacing_pid.? > 0 and reply.value.PID > 0 and reply.value.PID != replacing_pid.?)) return .reuse;
+            if (replacing_pid == null or isDaemonSuccessor(replacing_pid.?, reply.value.PID)) return .reuse;
         } else |err| switch (err) {
             error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {
                 if (unix.instanceLockReleased(a, client.data_dir)) return .launch;

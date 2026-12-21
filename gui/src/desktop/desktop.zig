@@ -2323,6 +2323,8 @@ test "desktop restart waits for a new daemon and leaves other clients' replaceme
     try t.expect(current > 0 and current != old);
     try t.expect(d.reconnect_deadline_ms > 0);
     try app.daemon.startAfterShutdown(t.allocator, "invalid-exe", dir, old);
+    // Simulate a previous Windows ping with PID 0 and no observable lock gap.
+    try app.daemon.startAfterShutdown(t.allocator, "invalid-exe", dir, 0);
     const client: app.ipc_client.Client = .{ .io = t.io, .data_dir = dir };
     const info = try client.ping(t.allocator);
     defer info.deinit();

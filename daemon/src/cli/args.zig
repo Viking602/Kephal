@@ -689,7 +689,7 @@ pub fn waitReady(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64, no
         const got = ping(a, data_dir, &raw);
         if (raw) |r| a.free(r);
         if (got) |info| {
-            if (info.PID != not_pid) return info;
+            if (not_pid < 0 or shared.protocol.isDaemonSuccessor(not_pid, info.PID)) return info;
         }
         if (nowMs() >= deadline) return null;
         sleepMs(50);
@@ -710,7 +710,7 @@ pub fn waitForHandoff(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i6
         const reply = ping(a, data_dir, &raw);
         if (raw) |r| a.free(r);
         if (reply) |info| {
-            if (old_pid) |pid| if (pid > 0 and info.PID > 0 and info.PID != pid) return .replaced;
+            if (old_pid) |pid| if (shared.protocol.isDaemonSuccessor(pid, info.PID)) return .replaced;
         } else if (shared.transport_unix.instanceLockReleased(a, data_dir)) return .released;
         if (nowMs() >= deadline) return .timeout;
         sleepMs(50);
