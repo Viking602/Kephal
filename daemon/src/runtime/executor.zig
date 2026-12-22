@@ -2739,17 +2739,16 @@ fn prepareAgyProfileDirAlloc(
 
     const real_app = try std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli" });
     defer a.free(real_app);
-    for ([_][]const u8{ "antigravity-oauth-token", "installation_id", "bin", "builtin" }) |name| {
+    const tokens = @import("credential_files.zig").agy_tokens;
+    for (tokens ++ [_][]const u8{ "installation_id", "bin", "builtin" }, 0..) |name, i| {
         const src = try std.fs.path.join(a, &.{ real_app, name });
         defer a.free(src);
         const dst = try std.fs.path.join(a, &.{ app_dir, name });
         defer a.free(dst);
         if (std.Io.Dir.cwd().statFile(io, src, .{})) |_| {
             ensureSymlinkPath(io, src, dst);
-        } else |_| {
-            if (std.mem.eql(u8, name, "antigravity-oauth-token")) {
-                removeSymlinkIfExists(io, dst);
-            }
+        } else |err| {
+            if (i < tokens.len and err == error.FileNotFound) removeSymlinkIfExists(io, dst);
         }
     }
 
@@ -2791,6 +2790,40 @@ fn prepareAgyProfileDirAlloc(
 
     const brain_dir = try std.fs.path.join(a, &.{ state_root, "brain" });
     return .{ .gemini_dir = gemini_dir, .brain_dir = brain_dir };
+}
+
+test "AGY ACP links the same unified and legacy credentials as the probe and drops stale links" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const host = ".gemini/antigravity-cli/";
+    const acp = "profiles/runtime-profiles/agy/acp/antigravity-cli/";
+    const unified = "antigravity-oauth-token-unified";
+    const legacy = "antigravity-oauth-token";
+    try tmp.dir.createDirPath(io, host);
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ unified, .data = "unified" });
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(home);
+    const data = try std.fs.path.join(a, &.{ home, "profiles" });
+    defer a.free(data);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    var first = (try prepareAgyProfileDirAlloc(a, io, data, &env, "")).?;
+    defer first.deinit(a);
+    try t.expectEqual(.sym_link, (try tmp.dir.statFile(io, acp ++ unified, .{ .follow_symlinks = false })).kind);
+    const token = try tmp.dir.readFileAlloc(io, acp ++ unified, a, .limited(64));
+    defer a.free(token);
+    try t.expectEqualStrings("unified", token);
+    try tmp.dir.deleteFile(io, host ++ unified);
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ legacy, .data = "legacy" });
+    var second = (try prepareAgyProfileDirAlloc(a, io, data, &env, "")).?;
+    defer second.deinit(a);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, acp ++ unified, .{ .follow_symlinks = false }));
+    try t.expectEqual(.sym_link, (try tmp.dir.statFile(io, acp ++ legacy, .{ .follow_symlinks = false })).kind);
 }
 
 /// How a turn gets the earlier conversation of its thread.

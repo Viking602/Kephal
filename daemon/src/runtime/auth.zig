@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const command = @import("command_process.zig");
+const credentials = @import("credential_files.zig");
 const build_info = @import("../build_info.zig");
 const pty_mod = @import("../pty/pty.zig");
 const Allocator = std.mem.Allocator;
@@ -1789,7 +1790,20 @@ fn clearAgyAuthCaches(a: Allocator, data_dir: []const u8, is_logout: bool) void 
         } else |_| {}
     }
     if (is_logout) {
-        if (std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "probe-home", ".gemini", "antigravity-cli", "antigravity-oauth-token" })) |p| {
+        for (credentials.agy_tokens) |name| {
+            const p = std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "probe-home", ".gemini", "antigravity-cli", name }) catch continue;
+            defer a.free(p);
+            std.Io.Dir.cwd().deleteFile(io, p) catch {};
+            // ACP normally uses links. Never delete an independent regular
+            // file in that profile or follow the link into the user's home.
+            if (!is_windows) {
+                const link = std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "acp", "antigravity-cli", name }) catch continue;
+                defer a.free(link);
+                const st = std.Io.Dir.cwd().statFile(io, link, .{ .follow_symlinks = false }) catch continue;
+                if (st.kind == .sym_link) std.Io.Dir.cwd().deleteFile(io, link) catch {};
+            }
+        }
+        if (std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "probe-home", ".config", "gcloud", "application_default_credentials.json" })) |p| {
             defer a.free(p);
             std.Io.Dir.cwd().deleteFile(io, p) catch {};
         } else |_| {}
@@ -1818,16 +1832,6 @@ fn enrichAgyAccountFromLoginStatus(
         try replaceOwned(a, &acc.email, email);
         if (acc.logged_in) saveAgyDisplayEmail(a, data_dir, email);
     }
-}
-
-fn copyFileOrRemoveDst(a: Allocator, src: []const u8, dst: []const u8) void {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, src, a, .limited(256 << 10)) catch {
-        std.Io.Dir.cwd().deleteFile(io, dst) catch {};
-        return;
-    };
-    defer a.free(raw);
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = raw }) catch {};
 }
 
 fn copyFileIfExists(a: Allocator, src: []const u8, dst: []const u8) void {
@@ -1865,26 +1869,29 @@ pub fn prepareAgyProbeHomeAlloc(a: Allocator, data_dir: []const u8, real_home: ?
         probe_home = try std.fs.path.join(a, &.{ base_tmp, name });
         is_temp = true;
     }
-    errdefer a.free(probe_home);
+    errdefer {
+        if (is_temp) std.Io.Dir.cwd().deleteTree(io, probe_home) catch {};
+        a.free(probe_home);
+    }
 
     const cfg_dir = try std.fs.path.join(a, &.{ probe_home, ".gemini", "config" });
     defer a.free(cfg_dir);
     const app_dir = try std.fs.path.join(a, &.{ probe_home, ".gemini", "antigravity-cli" });
     defer a.free(app_dir);
-    std.Io.Dir.cwd().createDirPath(io, cfg_dir) catch return null;
-    std.Io.Dir.cwd().createDirPath(io, app_dir) catch return null;
+    try std.Io.Dir.cwd().createDirPath(io, cfg_dir);
+    try std.Io.Dir.cwd().createDirPath(io, app_dir);
 
     const real_app = try std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli" });
     defer a.free(real_app);
-    for ([_][]const u8{ "antigravity-oauth-token", "installation_id" }) |fname| {
+    for (credentials.agy_tokens ++ [_][]const u8{"installation_id"}) |fname| {
         const src = try std.fs.path.join(a, &.{ real_app, fname });
         defer a.free(src);
         const dst = try std.fs.path.join(a, &.{ app_dir, fname });
         defer a.free(dst);
-        if (std.mem.eql(u8, fname, "antigravity-oauth-token")) {
-            copyFileOrRemoveDst(a, src, dst);
-        } else {
+        if (std.mem.eql(u8, fname, "installation_id")) {
             copyFileIfExists(a, src, dst);
+        } else {
+            try credentials.mirror(a, io, src, dst);
         }
     }
     if (!is_windows) {
@@ -1915,17 +1922,21 @@ pub fn prepareAgyProbeHomeAlloc(a: Allocator, data_dir: []const u8, real_home: ?
         std.Io.Dir.cwd().createDirPath(io, adc_dst_dir) catch {};
         const adc_dst = try std.fs.path.join(a, &.{ adc_dst_dir, "application_default_credentials.json" });
         defer a.free(adc_dst);
-        copyFileIfExists(a, adc_src, adc_dst);
+        try credentials.mirror(a, io, adc_src, adc_dst);
     }
     return .{ .dir = probe_home, .is_temp = is_temp };
 }
 
 fn hasAgyLocalToken(a: Allocator, real_home: ?[]const u8) bool {
     const home = real_home orelse return false;
-    const tok_p = std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli", "antigravity-oauth-token" }) catch return false;
-    defer a.free(tok_p);
     const io = std.Io.Threaded.global_single_threaded.io();
-    if (std.Io.Dir.cwd().statFile(io, tok_p, .{})) |_| return true else |_| return false;
+    for (credentials.agy_tokens) |name| {
+        const tok_p = std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli", name }) catch return false;
+        defer a.free(tok_p);
+        const st = std.Io.Dir.cwd().statFile(io, tok_p, .{}) catch continue;
+        if (st.kind == .file and st.size != 0) return true;
+    }
+    return false;
 }
 
 pub fn classifyAgyCliFailureAlloc(
@@ -3508,6 +3519,70 @@ test "Claude auth JSON and text merge cleanly including custom auth token and ba
     try testing.expect(acc.logged_in);
     try testing.expectEqualStrings("auth_token", acc.auth_method);
     try testing.expectEqualStrings("http://127.0.0.1:3425", acc.endpoint);
+}
+
+test "AGY probe follows unified and legacy tokens through migration, fallback and logout" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const host = ".gemini/antigravity-cli/";
+    const probe = "data/runtime-profiles/agy/probe-home/.gemini/antigravity-cli/";
+    const unified = "antigravity-oauth-token-unified";
+    const legacy = "antigravity-oauth-token";
+    try tmp.dir.createDirPath(io, host);
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ "installation_id", .data = "instance" });
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ unified, .data = "u1" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const data = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    var res = try probeAgyStatusAlloc(a, "", &env, null, data, 0, false, null);
+    defer res.deinit(a);
+    try testing.expect(res.account.?.isUsable());
+
+    const Check = struct {
+        fn prepare(alloc: Allocator, dir: []const u8, home: []const u8) !void {
+            const profile = (try prepareAgyProbeHomeAlloc(alloc, dir, home)).?;
+            defer alloc.free(profile.dir);
+            try testing.expect(!profile.is_temp);
+        }
+        fn contents(dir: std.Io.Dir, path: []const u8, want: []const u8) !void {
+            const actual = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(100));
+            defer testing.allocator.free(actual);
+            try testing.expectEqualStrings(want, actual);
+        }
+    };
+    try Check.prepare(a, data, root);
+    try Check.contents(tmp.dir, probe ++ unified, "u1");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ legacy, .{}));
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ legacy, .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ unified, .data = "u2" });
+    try Check.prepare(a, data, root);
+    try Check.contents(tmp.dir, probe ++ unified, "u2");
+    try Check.contents(tmp.dir, probe ++ legacy, "old");
+    try tmp.dir.deleteFile(io, host ++ unified);
+    try Check.prepare(a, data, root);
+    try testing.expect(hasAgyLocalToken(a, root));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ unified, .{}));
+    try Check.contents(tmp.dir, probe ++ legacy, "old");
+    try tmp.dir.deleteFile(io, host ++ legacy);
+    try Check.prepare(a, data, root);
+    try testing.expect(!hasAgyLocalToken(a, root));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ legacy, .{}));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ unified, .data = "new" });
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ legacy, .data = "old" });
+    try Check.prepare(a, data, root);
+    clearAgyAuthCaches(a, data, true);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ legacy, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ unified, .{}));
+    try Check.contents(tmp.dir, probe ++ "installation_id", "instance");
+    try Check.contents(tmp.dir, host ++ unified, "new");
+    try Check.contents(tmp.dir, host ++ legacy, "old");
 }
 
 test "parseAgyUsageJson parses groups, buckets, used_percent, and RFC3339 resets_at" {
