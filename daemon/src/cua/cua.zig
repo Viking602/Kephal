@@ -12,7 +12,7 @@ const shared = @import("shared");
 const http = @import("../net/http.zig");
 const discover = @import("../runtime/discover.zig");
 const version = @import("../runtime/version.zig");
-const runStreaming = @import("../runtime/install.zig").runStreaming;
+const command_process = @import("../runtime/command_process.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -26,6 +26,7 @@ const cua_published_version_url = "https://raw.githubusercontent.com/trycua/cua/
 const cua_release_base_url = "https://github.com/trycua/cua/releases/download";
 const cua_unix_install_url = "https://raw.githubusercontent.com/trycua/cua/main/libs/cua-driver/scripts/install.sh";
 const cua_win_install_url = "https://raw.githubusercontent.com/trycua/cua/main/libs/cua-driver/scripts/install.ps1";
+const max_installer_script_bytes: usize = 1024 * 1024;
 
 const update_cache_ttl_ms: i64 = 10 * 60 * 1000;
 
@@ -157,6 +158,20 @@ const InstallState = struct {
             line.clear();
         }
         self.carriage_return = @splat(false);
+    }
+
+    fn lastDiagnosticLine(self: *const InstallState) []const u8 {
+        const limit = @min(self.log_count, 16);
+        var fallback: []const u8 = "";
+        var offset: usize = 0;
+        while (offset < limit) : (offset += 1) {
+            const idx = self.log_count - 1 - offset;
+            const line = std.mem.trim(u8, self.logs[(self.log_start + idx) % max_log_lines].slice(), " \t");
+            if (line.len == 0 or isProgressLogLine(line) or isPreambleLogLine(line)) continue;
+            if (fallback.len == 0) fallback = line;
+            if (looksLikeErrorLogLine(line)) return line;
+        }
+        return fallback;
     }
 
     fn append(self: *InstallState, stream: usize, bytes: []const u8) void {
@@ -861,20 +876,358 @@ const WorkerArgs = struct {
         install_state.flushPending();
         install_state.pushLog("Activating and checking cua-driver...");
     }
+
+    fn flushAndLastDiagnostic(args: *const WorkerArgs, out_buf: *FixedStr) []const u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        if (install_state.seq != args.seq) {
+            out_buf.clear();
+            return "";
+        }
+        install_state.flushPending();
+        out_buf.set(install_state.lastDiagnosticLine());
+        return out_buf.slice();
+    }
 };
+
+fn isProgressLogLine(line: []const u8) bool {
+    const t = std.mem.trim(u8, line, " \t");
+    if (t.len == 0) return true;
+    if (std.mem.startsWith(u8, t, "% Total") or std.mem.startsWith(u8, t, "Dload")) return true;
+    if (t[t.len - 1] == '%') {
+        var has_digit = false;
+        var only_bar = true;
+        for (t[0 .. t.len - 1]) |c| {
+            if (std.ascii.isDigit(c)) {
+                has_digit = true;
+            } else if (c != '.' and c != '#' and c != 'O' and c != '-' and c != '=' and c != '>' and c != ' ') {
+                only_bar = false;
+                break;
+            }
+        }
+        if (has_digit and only_bar) return true;
+    }
+    var all_bar = true;
+    for (t) |c| {
+        if (c != '#' and c != 'O' and c != '-' and c != '=' and c != ' ') {
+            all_bar = false;
+            break;
+        }
+    }
+    return all_bar;
+}
+
+fn isPreambleLogLine(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "Starting cua-driver ") or
+        std.mem.eql(u8, line, "Downloading the cua-driver installer...") or
+        std.mem.startsWith(u8, line, "Using bash interpreter: ") or
+        std.mem.startsWith(u8, line, "Rewrote ");
+}
+
+fn looksLikeErrorLogLine(line: []const u8) bool {
+    inline for (.{
+        "error:",
+        "error ",
+        "fatal:",
+        "failed",
+        "no such file",
+        "not found",
+        "permission denied",
+        "cannot ",
+        "unable to",
+        "curl:",
+        "exception",
+    }) |kw| {
+        if (std.ascii.findIgnoreCase(line, kw) != null) return true;
+    }
+    return false;
+}
+
+fn truncateSnippet(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return std.mem.trimEnd(u8, s[0..end], " \t");
+}
+
+fn isPathTokenChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == '/' or c == '~' or c == '$';
+}
+
+fn isShellSafePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    for (path) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or
+            c == '/' or c == '_' or c == '-' or c == '.' or c == '+' or c == '@' or c == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn hasShebangUnsafeChar(path: []const u8) bool {
+    for (path) |c| {
+        if (c <= 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+fn appendShellSingleQuoted(out: *std.ArrayList(u8), a: Allocator, s: []const u8) !void {
+    try out.append(a, '\'');
+    for (s) |c| {
+        if (c == '\'') {
+            try out.appendSlice(a, "'\\''");
+        } else {
+            try out.append(a, c);
+        }
+    }
+    try out.append(a, '\'');
+}
+
+fn appendShellDoubleQuotedContent(out: *std.ArrayList(u8), a: Allocator, s: []const u8) !void {
+    for (s) |c| {
+        if (c == '"' or c == '\\' or c == '$' or c == '`') {
+            try out.append(a, '\\');
+        }
+        try out.append(a, c);
+    }
+}
+
+pub const RewrittenScript = struct {
+    content: []u8,
+    rewritten_count: usize,
+};
+
+/// Rewrites hardcoded `/bin/bash` invocations (shebang and non-comment command tokens)
+/// in an upstream Unix installer script to `bash_path`, so systems without `/bin/bash`
+/// (such as NixOS and Guix) execute the installer using the resolved bash interpreter.
+pub fn rewriteUnixInstallerScriptAlloc(a: Allocator, script: []const u8, bash_path: []const u8) !RewrittenScript {
+    const needle = "/bin/bash";
+    if (bash_path.len == 0 or std.mem.eql(u8, bash_path, needle)) {
+        return .{ .content = try a.dupe(u8, script), .rewritten_count = 0 };
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.ensureTotalCapacity(a, script.len + 64);
+
+    var rewritten_count: usize = 0;
+    var pos: usize = 0;
+    var line_idx: usize = 0;
+    while (pos < script.len) : (line_idx += 1) {
+        const nl_opt = std.mem.indexOfScalarPos(u8, script, pos, '\n');
+        const line_end = nl_opt orelse script.len;
+        const has_cr = line_end > pos and script[line_end - 1] == '\r';
+        const line = script[pos .. line_end - @as(usize, @intFromBool(has_cr))];
+
+        if (line_idx == 0 and std.mem.startsWith(u8, line, "#!")) {
+            var j: usize = 2;
+            while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
+            if (std.mem.startsWith(u8, line[j..], needle)) {
+                const after = j + needle.len;
+                if (after == line.len or line[after] == ' ' or line[after] == '\t') {
+                    try out.appendSlice(a, "#!");
+                    if (hasShebangUnsafeChar(bash_path)) {
+                        try out.appendSlice(a, "/usr/bin/env bash");
+                    } else {
+                        try out.appendSlice(a, bash_path);
+                    }
+                    try out.appendSlice(a, line[after..]);
+                    rewritten_count += 1;
+                } else {
+                    try out.appendSlice(a, line);
+                }
+            } else {
+                try out.appendSlice(a, line);
+            }
+        } else {
+            const trimmed_left = std.mem.trimStart(u8, line, " \t");
+            if (trimmed_left.len == 0 or trimmed_left[0] == '#') {
+                try out.appendSlice(a, line);
+            } else {
+                var i: usize = 0;
+                var in_single = false;
+                var in_double = false;
+                var escaped = false;
+                while (i < line.len) {
+                    const c = line[i];
+                    if (in_single) {
+                        try out.append(a, c);
+                        if (c == '\'') in_single = false;
+                        i += 1;
+                        continue;
+                    }
+                    if (escaped) {
+                        try out.append(a, c);
+                        escaped = false;
+                        i += 1;
+                        continue;
+                    }
+                    if (c == '\\') {
+                        try out.append(a, c);
+                        escaped = true;
+                        i += 1;
+                        continue;
+                    }
+                    if (!in_double and c == '\'') {
+                        // Rewrite standalone single-quoted `'/bin/bash'` command tokens,
+                        // while leaving prose literals like `'see /bin/bash'` untouched.
+                        const sq_needle = "'" ++ needle ++ "'";
+                        if (std.mem.startsWith(u8, line[i..], sq_needle)) {
+                            const left_ok = (i == 0) or !isPathTokenChar(line[i - 1]);
+                            const after_sq = i + sq_needle.len;
+                            const right_ok = (after_sq == line.len) or !isPathTokenChar(line[after_sq]);
+                            if (left_ok and right_ok) {
+                                try appendShellSingleQuoted(&out, a, bash_path);
+                                rewritten_count += 1;
+                                i = after_sq;
+                                continue;
+                            }
+                        }
+                        try out.append(a, c);
+                        in_single = true;
+                        i += 1;
+                        continue;
+                    }
+                    if (c == '"') {
+                        try out.append(a, c);
+                        in_double = !in_double;
+                        i += 1;
+                        continue;
+                    }
+                    if (!in_double and c == '#') {
+                        const starts_comment = (i == 0) or switch (line[i - 1]) {
+                            ' ', '\t', ';', '|', '&', '(' => true,
+                            else => false,
+                        };
+                        if (starts_comment) {
+                            try out.appendSlice(a, line[i..]);
+                            break;
+                        }
+                    }
+                    if (std.mem.startsWith(u8, line[i..], needle)) {
+                        const left_ok = (i == 0) or !isPathTokenChar(line[i - 1]);
+                        const after = i + needle.len;
+                        const right_ok = (after == line.len) or !isPathTokenChar(line[after]);
+                        if (left_ok and right_ok) {
+                            if (in_double) {
+                                try appendShellDoubleQuotedContent(&out, a, bash_path);
+                            } else if (isShellSafePath(bash_path)) {
+                                try out.appendSlice(a, bash_path);
+                            } else {
+                                try appendShellSingleQuoted(&out, a, bash_path);
+                            }
+                            rewritten_count += 1;
+                            i = after;
+                            continue;
+                        }
+                    }
+                    try out.append(a, c);
+                    i += 1;
+                }
+            }
+        }
+
+        if (has_cr) try out.append(a, '\r');
+        if (nl_opt != null) {
+            try out.append(a, '\n');
+            pos = line_end + 1;
+        } else {
+            pos = line_end;
+        }
+    }
+
+    return .{ .content = try out.toOwnedSlice(a), .rewritten_count = rewritten_count };
+}
+
+pub fn buildAugmentedPathAlloc(a: Allocator, dirs: []const []const u8, extra_dir: ?[]const u8) ![]u8 {
+    const sep: u8 = if (is_windows) ';' else ':';
+    var items: std.ArrayList([]const u8) = .empty;
+    defer items.deinit(a);
+    for (dirs) |d| {
+        if (d.len == 0) continue;
+        try items.append(a, d);
+    }
+    if (extra_dir) |ed| {
+        if (ed.len > 0) {
+            var exists = false;
+            for (items.items) |d| {
+                if (std.mem.eql(u8, d, ed)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) try items.append(a, ed);
+        }
+    }
+    return std.mem.join(a, &.{sep}, items.items);
+}
+
+fn formatExitTermAlloc(a: Allocator, term: std.process.Child.Term) ![]u8 {
+    return switch (term) {
+        .exited => |code| std.fmt.allocPrint(a, "status {d}", .{code}),
+        .signal => |sig| if (@TypeOf(sig) == void)
+            a.dupe(u8, "signal")
+        else
+            std.fmt.allocPrint(a, "signal {d}", .{@backingInt(sig)}),
+        .stopped => |sig| if (@TypeOf(sig) == void)
+            a.dupe(u8, "stopped")
+        else
+            std.fmt.allocPrint(a, "stopped ({d})", .{@backingInt(sig)}),
+        .unknown => |raw| std.fmt.allocPrint(a, "code {d}", .{raw}),
+    };
+}
+
+pub fn formatInstallError(err: anyerror, detail: []const u8) []const u8 {
+    if (detail.len > 0 and err != error.Canceled) return detail;
+    return switch (err) {
+        error.CommandFailed => "Driver installer exited with an error. See the log below.",
+        error.Timeout => "Driver installation timed out.",
+        error.CustomDriver => "The selected driver is managed outside Kephal. Update it at its original location.",
+        error.VersionMismatch => "The driver did not report the requested version.",
+        error.VerificationFailed => "The installed driver could not be verified. See the log below.",
+        error.DriverNotFound => "Driver installer finished, but cua-driver was not found. See the log below.",
+        error.BashNotFound => "Could not find bash in PATH or standard system directories. Install bash or add it to PATH.",
+        error.DownloadFailed => "Failed to download the cua-driver installer. See the log below.",
+        error.RollbackFailed => "Driver recovery failed. The previous bundle was kept at the path in the log.",
+        error.InvalidDriverSignature => "Downloaded driver signature verification failed.",
+        error.DriverToolsUnavailable => "Installed driver failed its tool listing check.",
+        error.DriverSwapFailed => "Failed to activate the updated driver bundle.",
+        error.DriverChangedDuringInstall => "The existing driver changed during installation. Retry the update.",
+        error.DriverCheckFailed => "Driver verification check failed. See the log below.",
+        error.MissingHome => "HOME environment variable is not set.",
+        error.InvalidDriverPath => "The configured driver install path is invalid.",
+        else => @errorName(err),
+    };
+}
+
+fn setDetailAlloc(a: Allocator, detail: *FixedStr, comptime fmt: []const u8, fmt_args: anytype) void {
+    const s = std.fmt.allocPrint(a, fmt, fmt_args) catch return;
+    detail.set(s);
+}
+
+fn logFmt(a: Allocator, args: *const WorkerArgs, comptime fmt: []const u8, fmt_args: anytype) void {
+    const s = std.fmt.allocPrint(a, fmt, fmt_args) catch return;
+    args.log(s);
+}
 
 fn installWorkerMain(args: WorkerArgs) void {
     defer std.heap.page_allocator.free(args.driver_path);
-    runInstaller(&args) catch |err| {
-        // Bundle validation errors only exist in the macOS installer.
-        const msg = switch (@as(anyerror, err)) {
-            error.CommandFailed => "Driver installer exited with an error. See the log below.",
-            error.Timeout => "Driver installation timed out.",
-            error.CustomDriver => "The selected driver is managed outside Kephal. Update it at its original location.",
-            error.VersionMismatch => "The driver did not report the requested version.",
-            error.RollbackFailed => "Driver recovery failed. The previous bundle was kept at the path in the log.",
-            else => @errorName(err),
-        };
+    var detail: FixedStr = .{};
+    runInstaller(&args, &detail) catch |err| {
+        if (err == error.CommandFailed and detail.len == 0) {
+            var diag_buf: FixedStr = .{};
+            const diag = args.flushAndLastDiagnostic(&diag_buf);
+            if (diag.len > 0) {
+                var msg_buf: [512]u8 = undefined;
+                const clipped = truncateSnippet(diag, 180);
+                const ellipsis = if (clipped.len < diag.len) "..." else "";
+                if (std.fmt.bufPrint(&msg_buf, "Driver installer exited with an error: {s}{s}", .{ clipped, ellipsis })) |s| {
+                    detail.set(s);
+                } else |_| {}
+            }
+        }
+        const msg = formatInstallError(@as(anyerror, err), detail.slice());
         finishInstallJob(args.seq, "failed", msg);
         return;
     };
@@ -882,7 +1235,7 @@ fn installWorkerMain(args: WorkerArgs) void {
     finishInstallJob(args.seq, "succeeded", "");
 }
 
-fn runInstaller(args: *const WorkerArgs) !void {
+fn runInstaller(args: *const WorkerArgs, detail: *FixedStr) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -906,24 +1259,143 @@ fn runInstaller(args: *const WorkerArgs) !void {
     try env.map.put("CUA_DRIVER_RS_NO_MODIFY_PATH", "1");
     try env.map.put("CUA_DRIVER_NO_CONNECT", "1");
     try env.map.put("CUA_DRIVER_NO_TEST", "1");
-    const ps =
-        "$ErrorActionPreference='Stop';" ++
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" ++
-        "$OutputEncoding=[System.Text.Encoding]::UTF8;" ++
-        "function global:Read-Host { param([string]$Prompt) if ($Prompt) { Write-Host $Prompt }; return 'n' };" ++
-        "irm " ++ cua_win_install_url ++ " | iex";
-    const argv: []const []const u8 = if (is_windows)
-        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", ps }
-    else
-        &.{ "bash", "-c", "set -eo pipefail; exec 2>&1; script=$(curl -fsSL " ++ cua_unix_install_url ++ "); exec bash -c \"$script\"" };
-    args.log("Downloading the cua-driver installer...");
-    try runStreaming(std.heap.page_allocator, argv, &env.map, &install_cancel, args, 5 * 60 * 1000);
+
+    var argv_buf: [10][]const u8 = undefined;
+    var argv: []const []const u8 = &.{};
+    if (is_windows) {
+        const ps =
+            "$ErrorActionPreference='Stop';" ++
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" ++
+            "$OutputEncoding=[System.Text.Encoding]::UTF8;" ++
+            "function global:Read-Host { param([string]$Prompt) if ($Prompt) { Write-Host $Prompt }; return 'n' };" ++
+            "irm " ++ cua_win_install_url ++ " | iex";
+        argv_buf[0..9].* = .{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", ps };
+        argv = argv_buf[0..9];
+        args.log("Downloading the cua-driver installer...");
+    } else {
+        const dirs = try discover.searchDirsAlloc(a, &env);
+        const bash_path = try discover.resolveInDirsAlloc(a, "bash", dirs, null) orelse {
+            args.log("Error: could not find 'bash' in PATH or standard Unix/Nix directories.");
+            if (env.get("PATH")) |cur_path| {
+                if (cur_path.len > 0) logFmt(a, args, "Current PATH: {s}", .{cur_path});
+            }
+            detail.set("Could not find bash in PATH or standard system directories. Install bash or add it to PATH.");
+            return error.BashNotFound;
+        };
+        const merged_path = try buildAugmentedPathAlloc(a, dirs, std.fs.path.dirname(bash_path));
+        if (merged_path.len > 0) try env.map.put("PATH", merged_path);
+
+        args.log("Downloading the cua-driver installer...");
+        const resp = http.fetch(a, .{
+            .method = "GET",
+            .url = cua_unix_install_url,
+            .timeout_ms = 30_000,
+            .max_body_bytes = max_installer_script_bytes + 1,
+            .cancel = &install_cancel,
+        }) catch |err| {
+            if (err == error.Canceled or install_cancel.load(.acquire)) return error.Canceled;
+            logFmt(a, args, "Error: failed to download installer script from {s}: {s}", .{ cua_unix_install_url, @errorName(err) });
+            setDetailAlloc(a, detail, "Failed to download cua-driver installer: {s}", .{@errorName(err)});
+            return error.DownloadFailed;
+        };
+        defer resp.deinit(a);
+        if (resp.status < 200 or resp.status >= 300) {
+            logFmt(a, args, "Error: installer script download from {s} returned HTTP {d}.", .{ cua_unix_install_url, resp.status });
+            setDetailAlloc(a, detail, "Failed to download cua-driver installer: HTTP {d}", .{resp.status});
+            return error.DownloadFailed;
+        }
+        if (resp.body.len > max_installer_script_bytes) {
+            logFmt(a, args, "Error: installer script from {s} exceeded the {d}-byte size limit.", .{ cua_unix_install_url, max_installer_script_bytes });
+            detail.set("Failed to download cua-driver installer: installer script exceeded size limit.");
+            return error.DownloadFailed;
+        }
+        if (std.mem.trim(u8, resp.body, " \t\r\n").len == 0) {
+            logFmt(a, args, "Error: installer script from {s} was empty.", .{cua_unix_install_url});
+            detail.set("Failed to download cua-driver installer: installer script was empty.");
+            return error.DownloadFailed;
+        }
+
+        const rewritten = try rewriteUnixInstallerScriptAlloc(a, resp.body, bash_path);
+        logFmt(a, args, "Using bash interpreter: {s}", .{bash_path});
+        if (rewritten.rewritten_count > 0) {
+            logFmt(a, args, "Rewrote {d} hardcoded /bin/bash reference(s) in installer script for this system.", .{rewritten.rewritten_count});
+        }
+        argv_buf[0..4].* = .{ bash_path, "-c", rewritten.content, "cua-driver-install" };
+        argv = argv_buf[0..4];
+    }
+
+    const proc_res = command_process.run(std.heap.page_allocator, .{
+        .argv = argv,
+        .environ_map = &env.map,
+        .cancel = &install_cancel,
+        .timeout_ms = 5 * 60 * 1000,
+    }, args) catch |err| {
+        if (err == error.Canceled or install_cancel.load(.acquire)) return error.Canceled;
+        if (err == error.Timeout) {
+            args.log("Error: driver installer timed out after 5 minutes.");
+            return error.Timeout;
+        }
+        logFmt(a, args, "Error: failed to launch installer ({s}): {s}", .{ argv[0], @errorName(err) });
+        setDetailAlloc(a, detail, "Failed to launch driver installer ({s}): {s}", .{ argv[0], @errorName(err) });
+        return err;
+    };
+    if (!proc_res.term.success()) {
+        var diag_buf: FixedStr = .{};
+        const diag = args.flushAndLastDiagnostic(&diag_buf);
+        const term_str = try formatExitTermAlloc(a, proc_res.term);
+        logFmt(a, args, "Driver installer exited with {s}.", .{term_str});
+        if (diag.len > 0) {
+            const clipped = truncateSnippet(diag, 180);
+            const ellipsis = if (clipped.len < diag.len) "..." else "";
+            setDetailAlloc(a, detail, "Driver installer exited with {s}: {s}{s}", .{ term_str, clipped, ellipsis });
+        } else {
+            setDetailAlloc(a, detail, "Driver installer exited with {s}. See the log below.", .{term_str});
+        }
+        return error.CommandFailed;
+    }
+
     try args.beginActivation();
     const selected = try resolveDriverWithEnvAlloc(a, args.driver_path, &env);
-    const bin = selected.binary_path orelse return error.DriverNotFound;
+    const bin = selected.binary_path orelse {
+        const trim_ov = std.mem.trim(u8, args.driver_path, " \t\r\n");
+        if (trim_ov.len > 0) {
+            logFmt(a, args, "Error: cua-driver binary was not found at configured path '{s}' or standard install directories.", .{trim_ov});
+            setDetailAlloc(a, detail, "Driver installer finished, but cua-driver was not found at '{s}' or standard paths.", .{trim_ov});
+        } else {
+            args.log("Error: cua-driver binary was not found in ~/.local/bin, standard install directories, or PATH after installation.");
+            detail.set("Driver installer finished, but cua-driver binary was not found. See the log below.");
+        }
+        return error.DriverNotFound;
+    };
     const result = try runShortCmdAlloc(a, &env.map, 5000, &.{ bin, "--version" });
+    if (!result.ok) {
+        if (!is_windows and !is_macos and std.mem.eql(u8, result.out, "FileNotFound") and isFileRegular(bin)) {
+            logFmt(a, args, "Error: failed to execute '{s} --version' (FileNotFound). On NixOS/non-FHS Linux this usually means the binary's dynamic loader is missing (e.g. enable programs.nix-ld).", .{bin});
+            setDetailAlloc(a, detail, "Installed driver could not be executed ({s}: missing dynamic loader; on NixOS enable programs.nix-ld).", .{bin});
+        } else {
+            const out_desc = if (result.out.len > 0) result.out else "non-zero exit with no output";
+            logFmt(a, args, "Error: '{s} --version' failed: {s}", .{ bin, out_desc });
+            const clipped = truncateSnippet(out_desc, 160);
+            const ellipsis = if (clipped.len < out_desc.len) "..." else "";
+            setDetailAlloc(a, detail, "Installed driver failed verification ({s} --version): {s}{s}", .{ bin, clipped, ellipsis });
+        }
+        return error.VerificationFailed;
+    }
     const parsed = version.extractSemver(result.out);
-    if (!result.ok or parsed.len == 0 or (tv.len > 0 and !std.mem.eql(u8, parsed, tv))) return error.VersionMismatch;
+    if (parsed.len == 0) {
+        const out_desc = if (result.out.len > 0) result.out else "(empty output)";
+        logFmt(a, args, "Error: '{s} --version' did not report a recognizable version: {s}", .{ bin, out_desc });
+        const clipped = truncateSnippet(out_desc, 160);
+        const ellipsis = if (clipped.len < out_desc.len) "..." else "";
+        setDetailAlloc(a, detail, "Installed driver at {s} did not report a valid version: {s}{s}", .{ bin, clipped, ellipsis });
+        return error.VersionMismatch;
+    }
+    if (tv.len > 0 and !std.mem.eql(u8, parsed, tv)) {
+        logFmt(a, args, "Error: driver at '{s}' reported version {s}, expected {s}.", .{ bin, parsed, tv });
+        setDetailAlloc(a, detail, "Installed driver at {s} reported version {s}, expected {s}.", .{ bin, parsed, tv });
+        return error.VersionMismatch;
+    }
+    logFmt(a, args, "Verified cua-driver {s} at {s}.", .{ parsed, bin });
 }
 
 fn finishInstallJob(seq: u64, status: []const u8, err_msg: []const u8) void {
@@ -945,7 +1417,11 @@ fn finishInstallJob(seq: u64, status: []const u8, err_msg: []const u8) void {
             install_state.err_msg.set(err_msg);
             if (std.mem.eql(u8, status, "succeeded")) {
                 install_state.pushLog("cua-driver installation completed.");
-            } else install_state.pushLog(err_msg);
+            } else if (err_msg.len > 0) {
+                const already_last = install_state.log_count > 0 and
+                    std.mem.eql(u8, install_state.logs[(install_state.log_start + install_state.log_count - 1) % max_log_lines].slice(), err_msg);
+                if (!already_last) install_state.pushLog(err_msg);
+            }
         }
         if (notify_fn != null and notify_ctx != null) {
             cb_ctx = notify_ctx;
@@ -1434,6 +1910,139 @@ test "clearNotify waits for in-flight finishInstallJob callback before returning
     t_clear.join();
     try std.testing.expect(st.completed.load(.acquire));
     try std.testing.expect(st.clear_done.load(.acquire));
+}
+
+test "CUA rewriteUnixInstallerScriptAlloc rewrites hardcoded /bin/bash safely for NixOS" {
+    const t = std.testing;
+    const a = t.allocator;
+    const sample =
+        "#!/bin/bash\n" ++
+        "# Usage:\n" ++
+        "#   /bin/bash -c \"$(curl -fsSL https://cua.ai/driver/install.sh)\"\n" ++
+        "set -euo pipefail\n" ++
+        "OTHER=/usr/local/bin/bash\n" ++
+        "OTHER2=/bin/bash2\n" ++
+        "QUOTED=\"/bin/bash\"\n" ++
+        "SINGLE='/bin/bash'\n" ++
+        "MSG='see /bin/bash in docs'\n" ++
+        "echo ok # /bin/bash inline comment\n" ++
+        "if [[ -n \"$LOCAL_RUST_INSTALLER\" ]]; then\n" ++
+        "    exec /bin/bash \"$LOCAL_RUST_INSTALLER\" \"$@\"\n" ++
+        "else\n" ++
+        "    exec /bin/bash -c \"$RUST_INSTALLER_SCRIPT\" cua-driver-rs-install \"$@\"\n" ++
+        "fi\n";
+
+    const nix_bash = "/nix/store/abc123-bash-5.2p37/bin/bash";
+    const rw = try rewriteUnixInstallerScriptAlloc(a, sample, nix_bash);
+    defer a.free(rw.content);
+    try t.expectEqual(@as(usize, 5), rw.rewritten_count);
+    const expected =
+        "#!/nix/store/abc123-bash-5.2p37/bin/bash\n" ++
+        "# Usage:\n" ++
+        "#   /bin/bash -c \"$(curl -fsSL https://cua.ai/driver/install.sh)\"\n" ++
+        "set -euo pipefail\n" ++
+        "OTHER=/usr/local/bin/bash\n" ++
+        "OTHER2=/bin/bash2\n" ++
+        "QUOTED=\"/nix/store/abc123-bash-5.2p37/bin/bash\"\n" ++
+        "SINGLE='/nix/store/abc123-bash-5.2p37/bin/bash'\n" ++
+        "MSG='see /bin/bash in docs'\n" ++
+        "echo ok # /bin/bash inline comment\n" ++
+        "if [[ -n \"$LOCAL_RUST_INSTALLER\" ]]; then\n" ++
+        "    exec /nix/store/abc123-bash-5.2p37/bin/bash \"$LOCAL_RUST_INSTALLER\" \"$@\"\n" ++
+        "else\n" ++
+        "    exec /nix/store/abc123-bash-5.2p37/bin/bash -c \"$RUST_INSTALLER_SCRIPT\" cua-driver-rs-install \"$@\"\n" ++
+        "fi\n";
+    try t.expectEqualStrings(expected, rw.content);
+
+    // Paths containing spaces/quotes remain shell-safe and preserve shebang portability.
+    const tricky = try rewriteUnixInstallerScriptAlloc(a, "#!/bin/bash\nBASH=\"/bin/bash\"\nexec /bin/bash -c ok\n", "/tmp/my dir/o'bash");
+    defer a.free(tricky.content);
+    try t.expectEqual(@as(usize, 3), tricky.rewritten_count);
+    try t.expectEqualStrings("#!/usr/bin/env bash\nBASH=\"/tmp/my dir/o'bash\"\nexec '/tmp/my dir/o'\\''bash' -c ok\n", tricky.content);
+
+    // Identity replacement is an exact no-op.
+    const noop = try rewriteUnixInstallerScriptAlloc(a, sample, "/bin/bash");
+    defer a.free(noop.content);
+    try t.expectEqual(@as(usize, 0), noop.rewritten_count);
+    try t.expectEqualStrings(sample, noop.content);
+
+    // CRLF line endings are preserved.
+    const crlf = try rewriteUnixInstallerScriptAlloc(a, "#!/bin/bash\r\nexec /bin/bash -c ok\r\n", "/run/current-system/sw/bin/bash");
+    defer a.free(crlf.content);
+    try t.expectEqual(@as(usize, 2), crlf.rewritten_count);
+    try t.expectEqualStrings("#!/run/current-system/sw/bin/bash\r\nexec /run/current-system/sw/bin/bash -c ok\r\n", crlf.content);
+
+    // On POSIX hosts with bash available, execute a rewritten script end-to-end.
+    if (!is_windows) {
+        var env = try discover.Env.initProcess(a);
+        defer env.deinit();
+        const dirs = try discover.searchDirsAlloc(a, &env);
+        defer discover.freeDirs(a, dirs);
+        if (try discover.resolveInDirsAlloc(a, "bash", dirs, null)) |real_bash| {
+            defer a.free(real_bash);
+            const exec_rw = try rewriteUnixInstallerScriptAlloc(a, "#!/bin/bash\nexec /bin/bash -c 'printf ok'\n", real_bash);
+            defer a.free(exec_rw.content);
+            const res = try runShortCmdAlloc(a, &env.map, 5000, &.{ real_bash, "-c", exec_rw.content, "cua-driver-install" });
+            defer a.free(res.out);
+            try t.expect(res.ok);
+            try t.expectEqualStrings("ok", res.out);
+        }
+    }
+}
+
+test "CUA buildAugmentedPathAlloc preserves order and deduplicates extra dir" {
+    const t = std.testing;
+    const a = t.allocator;
+    const sep = if (is_windows) ";" else ":";
+
+    const added = try buildAugmentedPathAlloc(a, &.{ "/run/current-system/sw/bin", "/usr/bin" }, "/nix/store/x/bin");
+    defer a.free(added);
+    const exp_added = try std.mem.join(a, sep, &.{ "/run/current-system/sw/bin", "/usr/bin", "/nix/store/x/bin" });
+    defer a.free(exp_added);
+    try t.expectEqualStrings(exp_added, added);
+
+    const dedup = try buildAugmentedPathAlloc(a, &.{ "/run/current-system/sw/bin", "/usr/bin" }, "/run/current-system/sw/bin");
+    defer a.free(dedup);
+    const exp_dedup = try std.mem.join(a, sep, &.{ "/run/current-system/sw/bin", "/usr/bin" });
+    defer a.free(exp_dedup);
+    try t.expectEqualStrings(exp_dedup, dedup);
+}
+
+test "CUA install diagnostics extract actionable errors and map human-readable messages" {
+    const t = std.testing;
+    var st: InstallState = .{};
+    st.pushLog("Starting cua-driver update...");
+    st.pushLog("Downloading the cua-driver installer...");
+    st.pushLog("Using bash interpreter: /run/current-system/sw/bin/bash");
+    st.pushLog("############ 42.0%");
+    st.pushLog("##O#-#");
+    st.pushLog("cua-driver-install: line 66: /bin/bash: No such file or directory");
+    st.pushLog("Exiting...");
+    try t.expectEqualStrings("cua-driver-install: line 66: /bin/bash: No such file or directory", st.lastDiagnosticLine());
+
+    try t.expectEqualStrings("custom diagnostic", formatInstallError(error.CommandFailed, "custom diagnostic"));
+    try t.expect(std.mem.indexOf(u8, formatInstallError(error.BashNotFound, ""), "bash") != null);
+    try t.expect(std.mem.indexOf(u8, formatInstallError(error.DownloadFailed, ""), "download") != null);
+    try t.expect(std.mem.indexOf(u8, formatInstallError(error.DriverNotFound, ""), "cua-driver") != null);
+    try t.expect(std.mem.indexOf(u8, formatInstallError(error.VerificationFailed, ""), "verified") != null);
+
+    // finishInstallJob must not duplicate the final log line when already logged.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    {
+        install_mu.lockUncancelable(io);
+        defer install_mu.unlock(io);
+        install_state = .{ .seq = 99 };
+        install_state.status.set("running");
+        install_state.pushLog("Failed to download cua-driver installer: HTTP 503");
+    }
+    defer {
+        install_mu.lockUncancelable(io);
+        install_state = .{};
+        install_mu.unlock(io);
+    }
+    finishInstallJob(99, "failed", "Failed to download cua-driver installer: HTTP 503");
+    try t.expectEqual(@as(usize, 1), install_state.log_count);
+    try t.expectEqualStrings("Failed to download cua-driver installer: HTTP 503", install_state.err_msg.slice());
 }
 
 test {
