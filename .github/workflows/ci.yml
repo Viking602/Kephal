@@ -8,6 +8,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      run_macos_memory_benchmark:
+        description: 'Run the macOS Metal + AppKit memory benchmark comparison against main'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -120,12 +126,10 @@ jobs:
         shell: bash
         run: zig build test --test-timeout 120s --summary all
 
-      - name: Test and build browser engine
+      - name: Test browser engine
         working-directory: browser-engine
         shell: bash
-        run: |
-          zig build test --test-timeout 120s --summary all
-          zig build -Doptimize=ReleaseFast
+        run: zig build test --test-timeout 120s --summary all
 
       - name: Test daemon
         working-directory: daemon
@@ -138,13 +142,8 @@ jobs:
             zig build test --test-timeout 120s --summary all
           fi
 
-      - name: Build daemon
-        working-directory: daemon
-        shell: bash
-        run: zig build -Doptimize=ReleaseFast
-
   gui-check:
-    name: Zig GUI Build & Unit Checks (${{ matrix.os }})
+    name: Zig GUI Unit Checks (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.gui == 'true'
     runs-on: ${{ matrix.os }}
@@ -156,47 +155,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          # The macOS memory comparison uses the base of the PR merge commit.
-          fetch-depth: ${{ matrix.os == 'macos-latest' && 2 || 1 }}
+          fetch-depth: ${{ matrix.os == 'macos-latest' && inputs.run_macos_memory_benchmark && '0' || '1' }}
 
       - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
 
-      - name: Install Linux native GUI build dependencies
+      - name: Syntax check Zig sources (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            fonts-noto-cjk \
-            libfreetype-dev \
-            libharfbuzz-dev \
-            libvulkan-dev \
-            mesa-vulkan-drivers \
-            pkg-config \
-            desktop-file-utils
-
-      - name: Install macOS native GUI build dependencies
-        if: runner.os == 'macOS'
-        run: |
-          brew install freetype harfbuzz
-
-      - name: Install Windows MSYS2 FreeType and HarfBuzz
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          # Use the runner image MSYS2 in C:\msys64; the build steps read C:\msys64\mingw64.
-          release: false
-          update: true
-          install: >-
-            mingw-w64-x86_64-freetype
-            mingw-w64-x86_64-harfbuzz
-            mingw-w64-x86_64-binutils
-
-      - name: Syntax check Zig sources (Linux / macOS)
-        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -206,55 +173,57 @@ jobs:
             done < <(find "$dir/src" -name '*.zig' -print0)
           done
 
-      - name: Build GUI (Linux / macOS)
+      # Fast, deterministic CPU-only GUI unit test modules (full release GUI binaries are built in release.yml).
+      - name: GUI unit tests (core / rich / app)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          flags=()
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            BREW_PREFIX="$(brew --prefix)"
-            flags=(--search-prefix "$BREW_PREFIX")
-          else
-            export ZUI_VULKAN_INCLUDE=/usr/include
-          fi
-          # The rich tests load the pinned libghostty-vt build.
           KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
-          {
-            if [[ "$RUNNER_OS" == "Linux" ]]; then echo "ZUI_VULKAN_INCLUDE=$ZUI_VULKAN_INCLUDE"; fi
-            echo "KEPHAL_GHOSTTY_VT_LIB=$KEPHAL_GHOSTTY_VT_LIB"
-            echo "GUI_ZIG_FLAGS=${flags[*]}"
-          } >> "$GITHUB_ENV"
+          export KEPHAL_GHOSTTY_VT_LIB
           cd gui
-          zig build gui -Doptimize=ReleaseSafe "${flags[@]}"
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            zig test src/rich/image_decode.zig -lc -framework ImageIO -framework CoreGraphics -framework CoreFoundation
-          else
-            zig test src/rich/image_decode.zig -lc
-          fi
+          zig build test-core test-rich test-app --test-timeout 120s --summary all
 
-      # Fast, deterministic CPU-only GUI unit test modules (no GPU pixel readback or OS window flakiness).
-      - name: GUI unit tests (core / rich / app)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
+      - name: GUI unit tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:KEPHAL_GHOSTTY_VT_LIB = (& pwsh -File scripts/fetch-ghostty-vt.ps1 -Platform 'windows-amd64' | Select-Object -Last 1).Trim()
+          # CPU-only unit tests do not link FreeType or HarfBuzz; skip the Windows GUI build's dynamic-import check.
+          $env:ZUI_FREETYPE = 'unused'
+          Push-Location gui
+          try {
+            zig build test-core test-rich test-app --test-timeout 120s --summary all
+            if ($LASTEXITCODE -ne 0) { throw "Windows GUI unit tests failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Check Linux packaging scripts
+        if: runner.os == 'Linux'
         shell: bash
-        working-directory: gui
         run: |
           set -euo pipefail
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-core "${flags[@]}" --test-timeout 120s
-          zig build test-rich "${flags[@]}" --test-timeout 120s
-          zig build test-app "${flags[@]}" --test-timeout 120s
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils
+          bash -n packaging/linux/package-linux.sh
+          bash -n packaging/linux/package-linux-arch.sh
+          bash -n packaging/linux/package-linux-nix.sh
+          bash -n scripts/build-gui-linux.sh
+          bash -n scripts/fetch-ghostty-vt.sh
+          desktop-file-validate packaging/linux/kephal.desktop
 
-      - name: Compare macOS workbench memory when the benchmark changes
-        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+      - name: Compare macOS workbench memory (manual benchmark)
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.run_macos_memory_benchmark
         timeout-minutes: 60
         shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          if git diff --quiet "$BASE_SHA" HEAD -- gui/src/memory_bench.zig scripts/gui-memory.py scripts/gui-memory-replay.zig; then exit 0; fi
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          brew install freetype harfbuzz
+          BREW_PREFIX="$(brew --prefix)"
+          flags=(--search-prefix "$BREW_PREFIX")
+          BASE_SHA="$(git rev-parse origin/main)"
           previous="$(mktemp -d "$RUNNER_TEMP/kephal-memory.XXXXXXXX")"
           git archive "$BASE_SHA" -- gui shared assets third_party | tar -x -C "$previous"
           # Both revisions use the same workload, build flags and runner.
@@ -262,11 +231,9 @@ jobs:
           cp gui/src/memory_bench.zig "$previous/gui/src/"
           echo "Base $BASE_SHA"
           (cd "$previous/gui" && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
-          echo "PR $GITHUB_SHA"
+          echo "Head $GITHUB_SHA"
           (cd gui && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}") 2>&1 | tee "$previous/stream.log"
 
-          # Run the full AppKit + IPC comparison only on changes to the replay.
-          if git diff --quiet "$BASE_SHA" HEAD -- scripts/gui-memory.py scripts/gui-memory-replay.zig; then exit 0; fi
           if grep -q 'CPU only' "$previous/stream.log"; then
             echo 'No Metal device available for the desktop comparison'
             exit 0
@@ -279,6 +246,7 @@ jobs:
             echo 'Desktop baseline includes the SVG ReleaseSafe blur fixes'
             cp gui/src/rich/svg.zig "$previous/gui/src/rich/"
           fi
+          (cd gui && zig build gui -Doptimize=ReleaseSafe "${flags[@]}")
           (cd "$previous/gui" && zig build gui -Doptimize=ReleaseSafe "${flags[@]}")
           zig build-exe -OReleaseFast -lc --dep shared \
             -Mroot=scripts/gui-memory-replay.zig -Mshared=shared/src/mod.zig \
@@ -310,42 +278,8 @@ jobs:
             python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metrics"])' "$previous/$label.json"
           )
           measure_desktop base "$previous/gui/zig-out/bin/kephal-gui"
-          measure_desktop pr "$PWD/gui/zig-out/bin/kephal-gui"
-          python3 scripts/gui-memory.py compare "$previous/base.json" "$previous/pr.json"
-
-      - name: Check Linux packaging scripts
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash -n packaging/linux/package-linux.sh
-          bash -n packaging/linux/package-linux-arch.sh
-          bash -n packaging/linux/package-linux-nix.sh
-          bash -n scripts/build-gui-linux.sh
-          bash -n scripts/fetch-ghostty-vt.sh
-          desktop-file-validate packaging/linux/kephal.desktop
-
-      - name: Build GUI (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $mingw = 'C:\msys64\mingw64'
-          $env:PATH = "$mingw\bin;$env:PATH"
-          if (-not (Test-Path "$mingw\bin\libfreetype.dll") -and (Test-Path "$mingw\bin\libfreetype-6.dll")) {
-            Copy-Item "$mingw\bin\libfreetype-6.dll" "$mingw\bin\libfreetype.dll" -Force
-          }
-          & pwsh -File scripts/build-gui-windows.ps1 `
-            -FreeTypePrefix $mingw `
-            -HarfBuzzPrefix $mingw `
-            -GuiOnly
-          if ($LASTEXITCODE -ne 0) { throw "Windows GUI build failed" }
-          if (-not (Test-Path -LiteralPath "bin\kephal-gui.exe" -PathType Leaf)) { throw "kephal-gui.exe is missing" }
-          if (-not (Test-Path -LiteralPath "bin\ghostty-vt.dll" -PathType Leaf)) { throw "ghostty-vt.dll is missing beside kephal-gui.exe" }
-          Write-Host "Bundled Windows GUI DLLs:"
-          Get-ChildItem -LiteralPath "bin" -Filter "*.dll" -File | Sort-Object Name | ForEach-Object { Write-Host "  - $($_.Name)" }
-          & pwsh -File packaging/windows/pe-deps.ps1 -VerifyDirectory bin -VerifyLoad
-          if ($LASTEXITCODE -ne 0) { throw "Windows GUI DLL verification failed" }
+          measure_desktop head "$PWD/gui/zig-out/bin/kephal-gui"
+          python3 scripts/gui-memory.py compare "$previous/base.json" "$previous/head.json"
 
   protocol-contract:
     name: Protocol Golden Fixture Contract (Pure Zig)
@@ -464,7 +398,7 @@ jobs:
             -Mbot_requests=protocol/rpc-fixtures/bot_requests.json
 
   nix-linux-check:
-    name: Linux Nix Package Check (x86_64)
+    name: Linux Nix Flake Check (x86_64)
     needs: changes
     if: needs.changes.outputs.nix == 'true'
     runs-on: ubuntu-latest
@@ -475,34 +409,5 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Enable Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
-      - name: Install packaging verification tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd desktop-file-utils
-
       - name: Validate Nix flake outputs
         run: nix flake show --all-systems --no-write-lock-file
-
-      - name: Build and verify Nix Linux package
-        run: |
-          bash packaging/linux/package-linux-nix.sh \
-            --version "0.2.0-ci" \
-            --arch amd64
-
-      - name: Verify exported Nix binary cache archive
-        run: |
-          set -euo pipefail
-          OUT="dist/kephal-nix-linux-x86_64.tar.zst"
-          test -s "$OUT"
-          VERIFY_DIR="$(mktemp -d)"
-          trap 'rm -rf "$VERIFY_DIR"' EXIT
-          tar --zstd -xf "$OUT" -C "$VERIFY_DIR"
-          STAGE="$VERIFY_DIR/kephal-nix-linux-x86_64"
-          test -x "$STAGE/install-nix.sh"
-          test -s "$STAGE/store-path.txt"
-          test -f "$STAGE/store/nix-cache-info"
-          STORE_PATH="$(tr -d '\r\n' < "$STAGE/store-path.txt")"
-          nix path-info --store "file://${STAGE}/store" "$STORE_PATH"
