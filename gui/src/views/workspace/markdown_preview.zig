@@ -73,6 +73,9 @@ pub const Cache = struct {
     layout_sig: u64 = 0,
     paragraphs: std.AutoHashMapUnmanaged(u64, CachedParagraph) = .empty,
     paragraph_bytes: usize = 0,
+    // Row boundaries outlive the bounded paragraph cache. One float per
+    // row lets a scroll into a large table skip directly to visible cells.
+    table_offsets: std.AutoHashMapUnmanaged(usize, []f32) = .empty,
     code_blocks: std.AutoHashMapUnmanaged(usize, CachedCodeBlock) = .empty,
 
     pub fn init(a: std.mem.Allocator) Cache {
@@ -84,6 +87,9 @@ pub const Cache = struct {
         while (pit.next()) |p| p.deinit(self.allocator);
         self.paragraphs.clearRetainingCapacity();
         self.paragraph_bytes = 0;
+        var rows = self.table_offsets.valueIterator();
+        while (rows.next()) |offsets| self.allocator.free(offsets.*);
+        self.table_offsets.clearRetainingCapacity();
         var cit = self.code_blocks.valueIterator();
         while (cit.next()) |cb| cb.deinit(self.allocator);
         self.code_blocks.clearRetainingCapacity();
@@ -94,6 +100,7 @@ pub const Cache = struct {
     pub fn deinit(self: *Cache) void {
         self.clearLayout();
         self.paragraphs.deinit(self.allocator);
+        self.table_offsets.deinit(self.allocator);
         self.code_blocks.deinit(self.allocator);
         self.heights.deinit(self.allocator);
         if (self.doc) |*d| d.deinit();
@@ -687,8 +694,13 @@ fn renderSpansCached(c: *C, cache: ?*Cache, para_key: u64, doc: *const md.Docume
 }
 
 fn renderSpans(c: *C, doc: *const md.Document, range: md.Range, area: Rect, clip: ?Rect, px: f32, weight: ui.text.FontWeight, color: Color) !f32 {
-    if (area.w <= 0) return 0;
     var runs: std.ArrayList(ui.text.InlineSpan) = .empty;
+    return renderSpansWithScratch(c, doc, range, area, clip, px, weight, color, &runs);
+}
+
+fn renderSpansWithScratch(c: *C, doc: *const md.Document, range: md.Range, area: Rect, clip: ?Rect, px: f32, weight: ui.text.FontWeight, color: Color, runs: *std.ArrayList(ui.text.InlineSpan)) !f32 {
+    if (area.w <= 0) return 0;
+    runs.clearRetainingCapacity();
     var y = area.y;
     const line_h = px * leading;
     for (range.slice(doc.spans), 0..) |span, si| {
@@ -721,6 +733,31 @@ fn renderSpans(c: *C, doc: *const md.Document, range: md.Range, area: Rect, clip
     }
     if (!has_visible_text) return y - area.y;
     return y - area.y + try renderParagraph(c, runs.items, area, y, line_h, clip);
+}
+
+fn tableOffsets(c: *C, cache: ?*Cache, block_index: usize, doc: *const md.Document, block: md.Block, col_w: f32) ![]const f32 {
+    if (cache) |mc| if (mc.table_offsets.get(block_index)) |hit| return hit;
+    const a = if (cache) |mc| mc.allocator else c.temp();
+    const rows = @max(1, block.row_count);
+    const offsets = try a.alloc(f32, rows + 1);
+    errdefer a.free(offsets);
+    offsets[0] = 0;
+    @memset(offsets[1..], 26);
+    // Measure the wrapped text once. Do not build or retain shaped lines and
+    // code boxes for offscreen cells, even on the first layout pass.
+    var scratch: std.ArrayList(ui.text.InlineSpan) = .empty;
+    for (block.cells.slice(doc.table_cells)) |cell| {
+        if (cell.row >= rows or cell.spans.len() == 0) continue;
+        const h = try renderSpansWithScratch(c, doc, cell.spans, rect(0, 0, col_w - 12, 0), null, body_px, if (cell.header) .semibold else .regular, if (cell.header) c.palette.text else c.palette.text_muted, &scratch);
+        offsets[cell.row + 1] = @max(offsets[cell.row + 1], h + 6);
+    }
+    for (0..rows) |i| offsets[i + 1] += offsets[i];
+    if (cache) |mc| try mc.table_offsets.put(a, block_index, offsets);
+    return offsets;
+}
+
+fn compareRowTop(y: f32, offset: f32) std.math.Order {
+    return std.math.order(y, offset);
 }
 
 fn paintImageRow(
@@ -1245,30 +1282,27 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
             .table => {
                 const cells = block.cells.slice(doc.table_cells);
                 const col_count = @max(@as(usize, 1), block.alignments.len());
-                const row_count = @max(@as(usize, 1), block.row_count);
                 const col_w = area.w / num(col_count);
-                const heights = try c.temp().alloc(f32, row_count);
-                @memset(heights, 26);
-                for (cells, 0..) |cell, ci| {
-                    if (cell.row >= row_count or cell.column >= col_count) continue;
-                    const h = try renderSpansCached(c, cache, (@as(u64, block_index) << 16) | @as(u64, @intCast(ci + 1)), doc, cell.spans, rect(0, 0, col_w - 12, 0), null, body_px, if (cell.header) .semibold else .regular, if (cell.header) p.text else p.text_muted);
-                    heights[cell.row] = @max(heights[cell.row], h + 6);
-                }
-                const offsets = try c.temp().alloc(f32, row_count);
-                var table_h: f32 = 0;
-                for (heights, offsets) |h, *offset| {
-                    offset.* = table_h;
-                    table_h += h;
-                }
-                if (y + table_h >= cull.y and y <= cull.bottom()) {
+                const offsets = try tableOffsets(c, cache, block_index, doc, block, col_w);
+                const table_h = offsets[offsets.len - 1];
+                if (y + table_h > cull.y and y < cull.bottom()) {
                     try c.border(rect(area.x, y, area.w, table_h), 7, p.surface, p.border_subtle, 1);
-                    try c.box(rect(area.x + 1, y + 1, area.w - 2, heights[0] - 1), 6, p.surface_raised);
-                    for (offsets[1..]) |offset| try c.box(rect(area.x, y + offset, area.w, 1), 0, p.border_subtle);
+                    if (y + offsets[1] > cull.y) try c.box(rect(area.x + 1, y + 1, area.w - 2, offsets[1] - 1), 6, p.surface_raised);
                     for (1..col_count) |ci| try c.box(rect(area.x + num(ci) * col_w, y, 1, table_h), 0, p.border_subtle);
-                    for (cells, 0..) |cell, ci| {
-                        if (cell.row >= row_count or cell.column >= col_count) continue;
-                        const cr = rect(area.x + num(cell.column) * col_w + 6, y + offsets[cell.row] + 3, col_w - 12, heights[cell.row] - 6);
-                        _ = try renderSpansCached(c, cache, (@as(u64, block_index) << 16) | @as(u64, @intCast(ci + 1)), doc, cell.spans, cr, cull, body_px, if (cell.header) .semibold else .regular, if (cell.header) p.text else p.text_muted);
+                    // The Markdown parser pads short rows to col_count cells.
+                    var row = std.sort.upperBound(f32, offsets[1..], cull.y - y, compareRowTop);
+                    while (row + 1 < offsets.len and y + offsets[row] < cull.bottom()) : (row += 1) {
+                        const row_top = y + offsets[row];
+                        if (row != 0) try c.box(rect(area.x, row_top, area.w, 1), 0, p.border_subtle);
+                        const first = row * col_count;
+                        const height = offsets[row + 1] - offsets[row];
+                        for (cells[first..][0..col_count], first..) |cell, ci| {
+                            if (cell.spans.len() == 0) continue;
+                            const cr = rect(area.x + num(cell.column) * col_w + 6, row_top + 3, col_w - 12, height - 6);
+                            // Absolute cell offsets avoid the old 16-bit per-block key collision.
+                            const key = @as(u64, 1 << 63) | (block.cells.start + ci);
+                            _ = try renderSpansCached(c, cache, key, doc, cell.spans, cr, cull, body_px, if (cell.header) .semibold else .regular, if (cell.header) p.text else p.text_muted);
+                        }
                     }
                 }
                 y += table_h + 10;
@@ -1292,6 +1326,44 @@ pub fn paintSnippet(c: *C, area: Rect, top_y: f32, source: []const u8, lang: ws.
     var doc = try md.parse(c.temp(), normalized);
     defer doc.deinit();
     return paintDocument(c, area, &doc, top_y, lang);
+}
+
+test "large table scroll reuses row heights, shapes only visible cells and reflows after resizing" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try C.init(a, null);
+    defer c.deinit();
+    var cache = Cache.init(a);
+    defer cache.deinit();
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "| key | value |\n| --- | --- |\n");
+    for (0..500) |i| try src.print(a, "| row {d} | visible **value** {d} |\n", .{ i, i });
+    const area = rect(0, 0, 520, 114);
+    try c.beginFrame(640, 480, 1, 1);
+    const height = try cache.paintCached(c, area, 0, src.items, 1, .en, .{}, .{}, "");
+    const offsets = cache.table_offsets.get(0).?;
+    try t.expectEqual(502, offsets.len);
+    try t.expect(cache.paragraphs.count() > 0 and cache.paragraphs.count() <= 10);
+    _ = try c.finishFrame(false);
+
+    for ([_]usize{ 245, 497, 245, 0 }, 2..) |row, frame| {
+        try c.beginFrame(640, 480, 1, @floatFromInt(frame));
+        const scrolled = try cache.paintCached(c, area, -offsets[row], src.items, 1, .en, .{}, .{}, "");
+        try t.expectEqual(height, scrolled);
+        try t.expect(cache.table_offsets.get(0).?.ptr == offsets.ptr);
+        const key = @as(u64, 1 << 63) | (2 * row);
+        try t.expectEqual(c.serial, cache.paragraphs.get(key).?.touched);
+        try t.expect(cache.paragraphs.count() <= 30);
+        if (row == 497) try t.expect(cache.paragraphs.contains(@as(u64, 1 << 63) | 1001));
+        _ = try c.finishFrame(false);
+    }
+    try c.beginFrame(640, 480, 1, 6);
+    const narrow = try cache.paintCached(c, rect(0, 0, 140, 114), 0, src.items, 1, .en, .{}, .{}, "");
+    try t.expect(narrow > height);
+    _ = try c.finishFrame(false);
+    cache.clearLayout();
+    try t.expectEqual(0, cache.table_offsets.count());
 }
 
 test "code viewport resumes a multiline comment and releases the previous shaped window" {
