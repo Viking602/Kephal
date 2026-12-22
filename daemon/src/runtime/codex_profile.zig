@@ -47,6 +47,8 @@ const AuthMeta = struct {
     non_oauth: bool = false,
     auth_mode: []u8 = &.{},
     account_id: []u8 = &.{},
+    user_id: []u8 = &.{},
+    email: []u8 = &.{},
     last_refresh_sec: i64 = 0,
     last_refresh_us: i64 = 0,
     issued_sec: i64 = 0,
@@ -56,6 +58,8 @@ const AuthMeta = struct {
     fn deinit(self: *AuthMeta, a: Allocator) void {
         if (self.auth_mode.len > 0) a.free(self.auth_mode);
         if (self.account_id.len > 0) a.free(self.account_id);
+        if (self.user_id.len > 0) a.free(self.user_id);
+        if (self.email.len > 0) a.free(self.email);
         self.* = .{};
     }
 
@@ -63,12 +67,18 @@ const AuthMeta = struct {
         return self.has_tokens or self.non_oauth;
     }
 
+    fn hasIdentity(self: *const AuthMeta) bool {
+        return self.account_id.len != 0 or self.user_id.len != 0 or self.email.len != 0;
+    }
+
     fn sameAccount(self: *const AuthMeta, other: *const AuthMeta) bool {
-        if (!self.valid_json or !other.valid_json) return false;
-        if (!std.ascii.eqlIgnoreCase(self.auth_mode, other.auth_mode)) return false;
-        // An opaque token and a later refresh time cannot establish that
-        // a profile belongs to the current host account.
-        return self.account_id.len != 0 and std.ascii.eqlIgnoreCase(self.account_id, other.account_id);
+        // An account_id can identify a shared workspace. Keep its members
+        // distinct even when another member has refreshed more recently.
+        return self.valid_json and other.valid_json and self.hasIdentity() and
+            std.mem.eql(u8, self.auth_mode, other.auth_mode) and
+            std.mem.eql(u8, self.account_id, other.account_id) and
+            std.mem.eql(u8, self.user_id, other.user_id) and
+            std.mem.eql(u8, self.email, other.email);
     }
 
     /// True when `self` carries a strictly fresher OAuth token set than `other`
@@ -93,15 +103,21 @@ fn normalizeUnixSeconds(raw: i64) i64 {
 const JwtTiming = struct {
     iat: i64 = 0,
     exp: i64 = 0,
-    email: []u8 = &.{},
-
-    fn deinit(self: *JwtTiming, a: Allocator) void {
-        if (self.email.len > 0) a.free(self.email);
-        self.* = .{};
-    }
+    account_id: []const u8 = "",
+    user_id: []const u8 = "",
+    email: []const u8 = "",
 };
 
-fn parseJwtTimingAlloc(a: Allocator, token: []const u8) JwtTiming {
+fn firstClaim(values: []const ?[]const u8) []const u8 {
+    for (values) |value| {
+        const s = std.mem.trim(u8, value orelse continue, " \t\r\n");
+        if (s.len > 0) return s;
+    }
+    return "";
+}
+
+/// Returned claims borrow the decoded payload in the caller's scratch arena.
+fn parseJwtTimingInArena(arena: Allocator, token: []const u8) JwtTiming {
     var out: JwtTiming = .{};
     const trimmed = std.mem.trim(u8, token, " \t\r\n");
     var parts = std.mem.splitScalar(u8, trimmed, '.');
@@ -109,38 +125,30 @@ fn parseJwtTimingAlloc(a: Allocator, token: []const u8) JwtTiming {
     const payload_b64 = parts.next() orelse return out;
     if (payload_b64.len == 0) return out;
     const decoded_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(payload_b64) catch return out;
-    const payload = a.alloc(u8, decoded_len) catch return out;
-    defer a.free(payload);
+    const payload = arena.alloc(u8, decoded_len) catch return out;
     std.base64.url_safe_no_pad.Decoder.decode(payload, payload_b64) catch return out;
 
     const ProfileClaim = struct { email: ?[]const u8 = null };
+    const AuthClaim = struct {
+        chatgpt_account_id: ?[]const u8 = null,
+        chatgpt_user_id: ?[]const u8 = null,
+        user_id: ?[]const u8 = null,
+    };
     const Claims = struct {
         iat: ?i64 = null,
         exp: ?i64 = null,
         email: ?[]const u8 = null,
         @"https://api.openai.com/profile": ?ProfileClaim = null,
+        @"https://api.openai.com/auth": ?AuthClaim = null,
     };
-    const parsed = std.json.parseFromSlice(Claims, a, payload, .{ .ignore_unknown_fields = true }) catch return out;
-    defer parsed.deinit();
-
-    out.iat = normalizeUnixSeconds(parsed.value.iat orelse 0);
-    out.exp = normalizeUnixSeconds(parsed.value.exp orelse 0);
-    const raw_email = blk: {
-        if (parsed.value.email) |e| {
-            const t = std.mem.trim(u8, e, " \t\r\n");
-            if (t.len > 0) break :blk t;
-        }
-        if (parsed.value.@"https://api.openai.com/profile") |prof| {
-            if (prof.email) |e| {
-                const t = std.mem.trim(u8, e, " \t\r\n");
-                if (t.len > 0) break :blk t;
-            }
-        }
-        break :blk "";
-    };
-    if (raw_email.len > 0) {
-        out.email = a.dupe(u8, raw_email[0..@min(raw_email.len, 200)]) catch &.{};
-    }
+    const claims = std.json.parseFromSliceLeaky(Claims, arena, payload, .{ .ignore_unknown_fields = true }) catch return out;
+    const profile = claims.@"https://api.openai.com/profile" orelse ProfileClaim{};
+    const identity = claims.@"https://api.openai.com/auth" orelse AuthClaim{};
+    out.iat = normalizeUnixSeconds(claims.iat orelse 0);
+    out.exp = normalizeUnixSeconds(claims.exp orelse 0);
+    out.email = firstClaim(&.{ claims.email, profile.email });
+    out.user_id = firstClaim(&.{ identity.chatgpt_user_id, identity.user_id });
+    out.account_id = firstClaim(&.{identity.chatgpt_account_id});
     return out;
 }
 
@@ -165,27 +173,33 @@ fn parseAuthMetaAlloc(a: Allocator, raw: []const u8) AuthMeta {
         }
     };
 
-    var id_jwt: JwtTiming = .{};
-    defer id_jwt.deinit(a);
-    var acc_jwt: JwtTiming = .{};
-    defer acc_jwt.deinit(a);
-
     if (parsed.value.tokens) |tok| {
         const id_t = std.mem.trim(u8, tok.id_token orelse "", " \t\r\n");
         const acc_t = std.mem.trim(u8, tok.access_token orelse "", " \t\r\n");
         const ref_t = std.mem.trim(u8, tok.refresh_token orelse "", " \t\r\n");
-        const aid = std.mem.trim(u8, tok.account_id orelse "", " \t\r\n");
         out.has_access = acc_t.len > 0;
         out.has_refresh = ref_t.len > 0;
         out.has_tokens = id_t.len > 0 or out.has_access or out.has_refresh;
-        if (id_t.len > 0) id_jwt = parseJwtTimingAlloc(a, id_t);
-        if (acc_t.len > 0) acc_jwt = parseJwtTimingAlloc(a, acc_t);
-        if (aid.len > 0) {
-            out.account_id = a.dupe(u8, aid) catch &.{};
-        } else if (id_jwt.email.len > 0) {
-            out.account_id = a.dupe(u8, id_jwt.email) catch &.{};
-        } else if (acc_jwt.email.len > 0) {
-            out.account_id = a.dupe(u8, acc_jwt.email) catch &.{};
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const id_jwt = parseJwtTimingInArena(scratch.allocator(), id_t);
+        const acc_jwt = parseJwtTimingInArena(scratch.allocator(), acc_t);
+        out.access_exp = if (acc_jwt.exp > 0) acc_jwt.exp else id_jwt.exp;
+        out.issued_sec = @max(out.last_refresh_sec, @max(acc_jwt.iat, id_jwt.iat));
+        const account = firstClaim(&.{ tok.account_id, id_jwt.account_id, acc_jwt.account_id });
+        const user = firstClaim(&.{ id_jwt.user_id, acc_jwt.user_id });
+        const email = firstClaim(&.{ id_jwt.email, acc_jwt.email });
+        out.account_id = a.dupe(u8, account) catch return .{};
+        if (user.len > 0) {
+            out.user_id = a.dupe(u8, user) catch {
+                out.deinit(a);
+                return .{};
+            };
+        } else if (email.len > 0) {
+            out.email = std.ascii.allocLowerString(a, email) catch {
+                out.deinit(a);
+                return .{};
+            };
         }
     }
 
@@ -203,8 +217,6 @@ fn parseAuthMetaAlloc(a: Allocator, raw: []const u8) AuthMeta {
             out.auth_mode = lower;
         } else |_| {}
     }
-    out.access_exp = if (acc_jwt.exp > 0) acc_jwt.exp else id_jwt.exp;
-    out.issued_sec = @max(out.last_refresh_sec, @max(acc_jwt.iat, id_jwt.iat));
     return out;
 }
 
@@ -564,8 +576,8 @@ pub fn syncAfterHostAuthChange(a: Allocator, io: std.Io, data_dir: []const u8, h
     if (failure) |err| return err;
 }
 
-/// Stable fingerprint of the active host Codex account identity (auth mode +
-/// account id + signed-in state). Changes on account switch or login/logout so
+/// Stable fingerprint of the active host Codex account identity (auth mode,
+/// workspace and member). Changes on account switch or login/logout so
 /// warm Codex app-servers never reuse stale account state, while staying stable
 /// across same-account OAuth token refreshes.
 pub fn authIdentityFingerprint(a: Allocator, io: std.Io, host_env: *const Env) u64 {
@@ -580,9 +592,13 @@ pub fn authIdentityFingerprint(a: Allocator, io: std.Io, host_env: *const Env) u
     h.update(meta.auth_mode);
     h.update(&.{0});
     h.update(meta.account_id);
-    // Without an account ID or email, err on the side of a new process
+    h.update(&.{0});
+    h.update(meta.user_id);
+    h.update(&.{0});
+    h.update(meta.email);
+    // Without an identifiable login, err on the side of a new process
     // whenever the login changes, even for a same-account refresh.
-    if (meta.non_oauth or (meta.has_tokens and meta.account_id.len == 0)) {
+    if (meta.non_oauth or (meta.has_tokens and !meta.hasIdentity())) {
         h.update(&.{0});
         h.update(std.mem.asBytes(&meta.hash));
     }
@@ -691,6 +707,67 @@ test "unidentified Codex logins cannot replace the host account or reuse a warm 
     try t.expectEqualStrings(host, after);
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".codex/auth.json", .data = newer });
     try t.expect(before != authIdentityFingerprint(a, t.io, &env));
+}
+
+test "Codex distinguishes members of the same workspace when reconciling profiles and reusing servers" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    var env = Env.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", root);
+    const Fixture = struct {
+        fn login(claims: []const u8, day: []const u8) ![]u8 {
+            var buf: [512]u8 = undefined;
+            const jwt = std.base64.url_safe_no_pad.Encoder.encode(&buf, claims);
+            return std.mem.concat(t.allocator, u8, &.{
+                "{\"tokens\":{\"account_id\":\"team\",\"id_token\":\"test.", jwt,
+                ".test\",\"access_token\":\"access-",                        day,
+                "\",\"refresh_token\":\"refresh-",                           day,
+                "\"},\"last_refresh\":\"2026-12-",                           day,
+                "T00:00:00Z\"}",
+            });
+        }
+    };
+    const host = try Fixture.login(
+        \\{"https://api.openai.com/auth":{"chatgpt_user_id":"member-A"}}
+    , "20");
+    defer a.free(host);
+    const later = try Fixture.login(
+        \\{"https://api.openai.com/auth":{"user_id":"member-A"}}
+    , "21");
+    defer a.free(later);
+    const other = try Fixture.login(
+        \\{"https://api.openai.com/auth":{"chatgpt_user_id":"member-B"}}
+    , "22");
+    defer a.free(other);
+    var probe = try openProfileDir(t.io, root, .probe, true);
+    defer probe.close(t.io);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = host });
+    const before = authIdentityFingerprint(a, t.io, &env);
+    try probe.writeFile(t.io, .{ .sub_path = "auth.json", .data = other });
+    reconcileHostFromProfiles(a, t.io, root, &env);
+    var buf: [1024]u8 = undefined;
+    try t.expectEqualStrings(host, try tmp.dir.readFile(t.io, "auth.json", &buf));
+    try probe.writeFile(t.io, .{ .sub_path = "auth.json", .data = later });
+    reconcileHostFromProfiles(a, t.io, root, &env);
+    try t.expectEqualStrings(later, try tmp.dir.readFile(t.io, "auth.json", &buf));
+    try t.expectEqual(before, authIdentityFingerprint(a, t.io, &env));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = other });
+    try t.expect(before != authIdentityFingerprint(a, t.io, &env));
+
+    const first = try Fixture.login("{\"email\":\"one@example.invalid\"}", "20");
+    defer a.free(first);
+    const second = try Fixture.login("{\"email\":\"two@example.invalid\"}", "22");
+    defer a.free(second);
+    var first_meta = parseAuthMetaAlloc(a, first);
+    defer first_meta.deinit(a);
+    var second_meta = parseAuthMetaAlloc(a, second);
+    defer second_meta.deinit(a);
+    try t.expect(!second_meta.isStrictlyFresherOAuthThan(&first_meta));
 }
 
 test "Codex local discovery and warm sessions recognize non-OAuth login files without exposing credentials" {
