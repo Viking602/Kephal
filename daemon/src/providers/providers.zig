@@ -844,7 +844,10 @@ fn relayTranslatedStream(comptime Translation: type, a: Allocator, cfd: std.c.fd
         fn start(self: *@This()) void {
             self.started = true;
             self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-            if (@hasDecl(Translation, "initial_event")) self.write(Translation.initial_event);
+            if (@hasDecl(Translation, "initialEvent")) {
+                const event = Translation.initialEvent();
+                self.write(&event);
+            }
         }
         fn finish(self: *@This()) void {
             if (self.failed or self.sse.done) return;
@@ -2147,6 +2150,19 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
     return rb.buf.toOwnedSlice(a);
 }
 
+// Claude uses the message ID as the boundary for per-message token usage.
+// Allocate once per response, including parallel requests on the same proxy.
+var anthropic_message_seq = std.atomic.Value(u64).init(0);
+const AnthropicMessageId = [36]u8;
+
+fn nextAnthropicMessageId() AnthropicMessageId {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var bytes: [16]u8 = undefined;
+    io.randomSecure(bytes[0..8]) catch std.mem.writeInt(i64, bytes[0..8], std.Io.Clock.real.now(io).toMilliseconds(), .big);
+    std.mem.writeInt(u64, bytes[8..], anthropic_message_seq.fetchAdd(1, .monotonic), .big);
+    return "msg_".* ++ std.fmt.bytesToHex(bytes, .lower);
+}
+
 fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, chat_body, .{});
     defer parsed.deinit();
@@ -2165,7 +2181,10 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
     };
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
-    try rb.appendRaw(a, "{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[");
+    const message_id = nextAnthropicMessageId();
+    try rb.appendRaw(a, "{\"id\":\"");
+    try rb.appendRaw(a, &message_id);
+    try rb.appendRaw(a, "\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[");
     var cf = true;
     if (text.len > 0 or tool_calls == null) {
         cf = false;
@@ -2210,7 +2229,12 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
 /// so interleaved tool-call argument chunks stay intact and emit as valid sequential Anthropic
 /// `tool_use` content blocks.
 const ChatToAnthropicSse = struct {
-    const initial_event = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
+    const start_prefix = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"";
+    const start_suffix = "\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
+
+    fn initialEvent() [start_prefix.len + @sizeOf(AnthropicMessageId) + start_suffix.len]u8 {
+        return start_prefix.* ++ nextAnthropicMessageId() ++ start_suffix.*;
+    }
 
     const ToolSlot = struct {
         slot: i64,
@@ -4313,6 +4337,44 @@ test "provider policy: custom providers serve all agents except agy and sanitize
     const mixed_models = list[1].object.get("models").?.array.items;
     try std.testing.expect(!jsonEnabled(mixed_models[0].object));
     try std.testing.expect(jsonEnabled(mixed_models[1].object));
+}
+
+test "Claude bridge assigns distinct message IDs across successive JSON and SSE responses" {
+    const t = std.testing;
+    const upstream =
+        \\{"id":"same-upstream-id","choices":[{"message":{"content":"hello","tool_calls":[{"id":"call_A","function":{"name":"run","arguments":"{}"}}]}}]}
+    ;
+    var ids: [4]AnthropicMessageId = undefined;
+    for (&ids, 0..) |*id, i| {
+        const stream = i >= 2;
+        const start = if (stream) ChatToAnthropicSse.initialEvent() else undefined;
+        const body = if (stream) blk: {
+            const prefix = "event: message_start\ndata: ";
+            try t.expect(std.mem.startsWith(u8, &start, prefix));
+            try t.expect(std.mem.endsWith(u8, &start, "\n\n"));
+            break :blk start[prefix.len .. start.len - 2];
+        } else try translateChatResponseToAnthropicAlloc(t.allocator, upstream);
+        defer if (!stream) t.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, body, .{});
+        defer parsed.deinit();
+        const msg = if (stream) parsed.value.object.get("message").?.object else parsed.value.object;
+        const mid = msg.get("id").?.string;
+        try t.expect(std.mem.startsWith(u8, mid, "msg_"));
+        try t.expectEqual(id.len, mid.len);
+        for (ids[0..i]) |*prev| try t.expect(!std.mem.eql(u8, mid, prev));
+        @memcpy(id, mid);
+        try t.expectEqualStrings("assistant", msg.get("role").?.string);
+        const content = msg.get("content").?.array.items;
+        if (stream) {
+            try t.expectEqualStrings("message_start", parsed.value.object.get("type").?.string);
+            try t.expectEqual(0, content.len);
+            try t.expectEqual(0, msg.get("usage").?.object.get("output_tokens").?.integer);
+        } else {
+            try t.expectEqualStrings("hello", content[0].object.get("text").?.string);
+            try t.expectEqualStrings("call_A", content[1].object.get("id").?.string);
+            try t.expectEqualStrings("tool_use", msg.get("stop_reason").?.string);
+        }
+    }
 }
 
 test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and Codex<->Anthropic tools" {
