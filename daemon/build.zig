@@ -50,6 +50,15 @@ pub fn build(b: *std.Build) void {
     const test_mod = daemonModule(b, deps);
     const test_options = b.addOptions();
     test_options.addOptionPath("kephal_exe", exe.getEmittedBin());
+    const mock_codex_probe = b.addExecutable(.{
+        .name = "mock-codex-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/runtime/mock_codex_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_options.addOptionPath("mock_codex_probe", mock_codex_probe.getEmittedBin());
     test_mod.addOptions("test_options", test_options);
     const tests = b.addTest(.{ .root_module = test_mod });
     const live_tests = b.option(bool, "live-tests", "Print each daemon test as the native runner starts it") orelse false;

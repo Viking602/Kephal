@@ -4027,56 +4027,21 @@ test "probeCodexStatusAlloc recovers from 401 via refreshToken retry, promotes r
     try tmp.dir.writeFile(io, .{ .sub_path = ".codex/auth.json", .data = initial_host });
     try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/auth.json", .data = stale_probe });
 
-    const script_name = if (is_windows) "mock-codex.cmd" else "mock-codex";
-    if (is_windows) {
-        try tmp.dir.writeFile(io, .{
-            .sub_path = "mock-codex.ps1",
-            .data =
-            \\$out = [Console]::Out
-            \\while (($line = [Console]::In.ReadLine()) -ne $null) {
-            \\  if ($line -like '*"id":1*') { $out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"userAgent":"mock"}}'); $out.Flush() }
-            \\  elseif ($line -like '*"id":2*') { $out.WriteLine('{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"HTTP 401 Unauthorized: token expired"}}'); $out.Flush() }
-            \\  elseif ($line -like '*"id":3*') { $out.WriteLine('{"jsonrpc":"2.0","id":3,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}'); $out.Flush() }
-            \\  elseif ($line -like '*"id":4*' -and $line -like '*"refreshToken":true*') {
-            \\    [IO.File]::WriteAllText((Join-Path $env:CODEX_HOME 'auth.json'), '{"auth_mode":"chatgpt","tokens":{"access_token":"acc-2","refresh_token":"rt-2","account_id":"acct-1"},"last_refresh":"2026-12-21T15:00:00Z"}')
-            \\    $out.WriteLine('{"jsonrpc":"2.0","id":4,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}'); $out.Flush()
-            \\  }
-            \\  elseif ($line -like '*"id":5*') { $out.WriteLine('{"jsonrpc":"2.0","id":5,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1999999999}}}}'); $out.Flush(); break }
-            \\}
-            ,
-        });
-    }
-    const script = if (is_windows)
-        "@echo off\r\n" ++
-            "if \"%~1\"==\"login\" (echo Logged in using ChatGPT & exit /b 0)\r\n" ++
-            "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0mock-codex.ps1\"\r\n"
-    else
-        "#!/bin/sh\n" ++
-            "if [ \"$1\" = login ]; then echo 'Logged in using ChatGPT'; exit 0; fi\n" ++
-            "while IFS= read -r line; do\n" ++
-            "  case \"$line\" in\n" ++
-            "    *'\"id\":1'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"mock\"}}' ;;\n" ++
-            "    *'\"id\":2'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603,\"message\":\"HTTP 401 Unauthorized: token expired\"}}' ;;\n" ++
-            "    *'\"id\":3'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"account\":{\"type\":\"chatgpt\"},\"requiresOpenaiAuth\":true}}' ;;\n" ++
-            "    *'\"id\":4'*'\"refreshToken\":true'*)\n" ++
-            "      rm -f \"$CODEX_HOME/auth.json\"\n" ++
-            "      printf '%s' '{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"acc-2\",\"refresh_token\":\"rt-2\",\"account_id\":\"acct-1\"},\"last_refresh\":\"2026-12-21T15:00:00Z\"}' > \"$CODEX_HOME/auth.json\"\n" ++
-            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"account\":{\"type\":\"chatgpt\"},\"requiresOpenaiAuth\":true}}' ;;\n" ++
-            "    *'\"id\":5'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",\"primary\":{\"usedPercent\":12,\"windowDurationMins\":300,\"resetsAt\":1999999999}}}}'; break ;;\n" ++
-            "  esac\n" ++
-            "done\n";
-
-    try tmp.dir.writeFile(io, .{ .sub_path = script_name, .data = script, .flags = .{ .permissions = .executable_file } });
-
+    const refreshed =
+        \\{"auth_mode":"chatgpt","tokens":{"access_token":"acc-2","refresh_token":"rt-2","account_id":"acct-1"},"last_refresh":"2026-12-21T15:00:00Z"}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/mock-refreshed.json", .data = refreshed });
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     const data_dir = try std.fs.path.join(a, &.{ root, "data" });
     defer a.free(data_dir);
-    const mock_exe = try std.fs.path.join(a, &.{ root, script_name });
-    defer a.free(mock_exe);
+    const probe_home = try tmp.dir.realPathFileAlloc(io, "data/runtime-profiles/codex/probe", a);
+    defer a.free(probe_home);
+    const mock_exe = @import("test_options").mock_codex_probe;
 
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
+    try env.put("KEPHAL_TEST_PROBE_HOME", probe_home);
     try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
     if (is_windows) {
         try env.put("SystemRoot", if (std.c.getenv("SystemRoot")) |sr| std.mem.span(sr) else "C:\\Windows");
@@ -4096,5 +4061,5 @@ test "probeCodexStatusAlloc recovers from 401 via refreshToken retry, promotes r
 
     const host_after = try tmp.dir.readFileAlloc(io, ".codex/auth.json", a, .limited(4096));
     defer a.free(host_after);
-    try testing.expect(std.mem.indexOf(u8, host_after, "\"rt-2\"") != null);
+    try testing.expectEqualStrings(refreshed, host_after);
 }
