@@ -148,7 +148,7 @@ pub const Group = struct {
 };
 
 pub const Catalog = struct {
-    groups: std.ArrayList(Group) = .empty,
+    groups: std.ArrayList(*Group) = .empty,
     a: std.mem.Allocator,
 
     pub fn groupKey(id: Str, custom: bool) u64 {
@@ -157,9 +157,11 @@ pub const Catalog = struct {
 
     fn ensureGroup(self: *Catalog, id: Str, custom: bool, name: Str) !*Group {
         const key = groupKey(id, custom);
-        for (self.groups.items) |*g| if (g.key == key) return g;
-        const g = try self.groups.addOne(self.a);
+        for (self.groups.items) |g| if (g.key == key) return g;
+        const g = try self.a.create(Group);
+        errdefer self.a.destroy(g);
         g.* = .{ .key = key, .name = name, .provider_id = id, .custom = custom };
+        try self.groups.append(self.a, g);
         return g;
     }
 
@@ -753,7 +755,7 @@ fn railFilterButton(ctx: *MenuCtx, key: u64, r: Rect, icon: ?w.IconId, label: St
 
 fn paintRailGroup(c: *w.UiContext, index: usize, r: Rect) !void {
     const ctx: *MenuCtx = @ptrCast(@alignCast(c.user_data.?));
-    const g = &ctx.catalog.groups.items[index];
+    const g = ctx.catalog.groups.items[index];
     try railFilterButton(ctx, g.key, rect(r.x + 5, r.y + 2, 32, 32), null, g.name, g);
 }
 
@@ -1011,7 +1013,7 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
     var custom_runtime = m.fallback(ctx.opts.scoped_runtime orelse "", m.fallback(ctx.selected.provider, "codex"));
     const show_provider = query.len > 0 or filter == m.id("settings.rail.favorites");
 
-    for (ctx.catalog.groups.items) |*g| {
+    for (ctx.catalog.groups.items) |g| {
         const fav_only = query.len == 0 and filter == m.id("settings.rail.favorites");
         if (query.len == 0 and !fav_only and filter != m.id("settings.rail.all") and filter != g.key) continue;
         if (filter == g.key and !g.custom and ctx.opts.scoped_runtime == null) custom_runtime = g.provider_id;
@@ -1544,4 +1546,145 @@ test "cross-runtime picker does not assign a default runtime to a provider witho
     defer state.deinit();
     const provider: m.protocol.ProviderConfig = .{ .id = "jev", .api = "jev" };
     try t.expect(defaultCrossRuntimeForProvider(&state, provider, .{ .id = "judge" }, "codex", true) == null);
+}
+
+test "Catalog.ensureGroup keeps earlier Group pointers stable across ArrayList reallocation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var cat = Catalog{ .a = a };
+    defer {
+        for (cat.groups.items) |g| {
+            g.rows.deinit(a);
+            a.destroy(g);
+        }
+        cat.groups.deinit(a);
+    }
+
+    const own_group = try cat.ensureGroup("claude", false, "Claude Code");
+    try own_group.rows.append(a, .{
+        .runtime = "claude",
+        .model = "",
+        .label = "CLI default",
+        .is_cli_default = true,
+    });
+
+    const initial_ptr = cat.groups.items.ptr;
+    const provider_ids = [_]Str{
+        "p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08",
+        "p09", "p10", "p11", "p12", "p13", "p14", "p15", "p16",
+        "p17", "p18", "p19", "p20", "p21", "p22", "p23", "p24",
+    };
+    var reallocated = false;
+    for (provider_ids) |pid| {
+        const grp = try cat.ensureGroup(pid, true, pid);
+        try grp.rows.append(a, .{ .runtime = "claude", .provider = pid, .model = pid, .label = pid });
+        if (cat.groups.items.ptr != initial_ptr) reallocated = true;
+    }
+    try t.expect(reallocated);
+
+    // Continue appending through the previously saved `own_group` pointer after reallocation.
+    try own_group.rows.append(a, .{ .runtime = "claude", .model = "claude-sonnet-4-6", .label = "Claude Sonnet 4.6" });
+    try own_group.rows.append(a, .{ .runtime = "claude", .model = "claude-opus-4-6", .label = "Claude Opus 4.6" });
+
+    try t.expectEqual(own_group, cat.groups.items[0]);
+    try t.expectEqual(@as(usize, 3), cat.groups.items[0].rows.items.len);
+    try t.expectEqualStrings("claude-sonnet-4-6", cat.groups.items[0].rows.items[1].model);
+    try t.expectEqualStrings("claude-opus-4-6", cat.groups.items[0].rows.items[2].model);
+    try t.expect(cat.find(.{ .provider = "claude", .model = "claude-opus-4-6" }, "claude") != null);
+}
+
+test "Claude Code scoped model picker survives custom provider growth and interactive model selection" {
+    const t = std.testing;
+    const Harness = struct {
+        s: *m.SettingsState,
+        picked: ?m.ModelChoice = null,
+        selected: m.ModelChoice = .{ .provider = "claude", .model = "claude-legacy-custom" },
+        fn draw(c: *w.UiContext, area: Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var f = m.Frame{ .c = c, .s = self.s };
+            var p = try l.Pane.begin(&f, area, area.w, m.id("test.claude.pane"), &self.s.pages[1]);
+            defer p.restore();
+            const anchor = rect(area.x + 260, area.y + 40, 260, 30);
+            if (try paint(&p, m.id("runtime.model.claude"), anchor, self.selected, .{
+                .scoped_runtime = "claude",
+                .allow_cli_default = true,
+            })) |choice| {
+                self.picked = choice;
+                self.selected = choice;
+            }
+            try p.finish();
+        }
+        fn region(tester: *ui.tester.Tester, id: u64) !Rect {
+            for (tester.ctx.layout.hitRegions()) |hit| {
+                if (hit.id == id) return hit.rect.intersect(hit.clip);
+            }
+            return error.MissingRegion;
+        }
+    };
+
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+
+    // Custom provider models appear BEFORE native Claude models, forcing `cat.groups` to grow
+    // before `own_group` is written again in Step 2 and Step 5.
+    const claude_models = [_]m.protocol.ModelInfo{
+        .{ .id = "p01/m1", .name = "P01 M1", .custom_provider_id = "p01" },
+        .{ .id = "p02/m1", .name = "P02 M1", .custom_provider_id = "p02" },
+        .{ .id = "p03/m1", .name = "P03 M1", .custom_provider_id = "p03" },
+        .{ .id = "p04/m1", .name = "P04 M1", .custom_provider_id = "p04" },
+        .{ .id = "p05/m1", .name = "P05 M1", .custom_provider_id = "p05" },
+        .{ .id = "p06/m1", .name = "P06 M1", .custom_provider_id = "p06" },
+        .{ .id = "p07/m1", .name = "P07 M1", .custom_provider_id = "p07" },
+        .{ .id = "p08/m1", .name = "P08 M1", .custom_provider_id = "p08" },
+        .{ .id = "p09/m1", .name = "P09 M1", .custom_provider_id = "p09" },
+        .{ .id = "claude-sonnet-4-6", .name = "Claude Sonnet 4.6", .is_default = true },
+    };
+    const extra_model = [_]m.protocol.CustomModelEntry{.{ .id = "ext-1", .name = "Ext 1", .enabled = true }};
+    const providers = [_]m.protocol.ProviderConfig{
+        .{ .id = "p10", .name = "Provider 10", .enabled = true, .models = &extra_model },
+        .{ .id = "p11", .name = "Provider 11", .enabled = true, .models = &extra_model },
+        .{ .id = "p12", .name = "Provider 12", .enabled = true, .models = &extra_model },
+    };
+    const runtimes = [_]m.protocol.RuntimeInfo{
+        .{ .ID = "claude", .Name = "Claude Code", .Available = true, .Account = .{ .logged_in = true, .auth_method = "oauth" }, .Models = &claude_models },
+    };
+    s.data.runtimes = &runtimes;
+    s.data.settings.model_providers = &providers;
+
+    // 1. Direct catalog verification: own_group holds CLI default + native model + preserved current model.
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const cat = try buildCatalog(&s, arena.allocator(), .{
+        .scoped_runtime = "claude",
+        .allow_cli_default = true,
+    }, .{ .provider = "claude", .model = "claude-legacy-custom" });
+    try t.expectEqual(@as(usize, 13), cat.groups.items.len);
+    try t.expectEqualStrings("claude", cat.groups.items[0].provider_id);
+    try t.expectEqual(@as(usize, 3), cat.groups.items[0].rows.items.len);
+    try t.expect(cat.groups.items[0].rows.items[0].is_cli_default);
+    try t.expectEqualStrings("claude-sonnet-4-6", cat.groups.items[0].rows.items[1].model);
+    try t.expectEqualStrings("claude-legacy-custom", cat.groups.items[0].rows.items[2].model);
+
+    // 2. Interactive popover open + click native Claude model row without crashing.
+    const tester = try ui.tester.Tester.init(t.allocator, 900, 620, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+
+    var h = Harness{ .s = &s };
+    tester.setView(Harness.draw, &h);
+    try tester.frame();
+
+    const key = m.id("runtime.model.claude");
+    const trig = try Harness.region(tester, key);
+    try tester.click(trig.x + trig.w / 2, trig.y + trig.h / 2);
+    try tester.frame();
+    try t.expectEqual(@as(?u64, key), s.menu);
+
+    const sonnet_row = Row{ .runtime = "claude", .model = "claude-sonnet-4-6", .label = "Claude Sonnet 4.6" };
+    const sonnet_r = try Harness.region(tester, w.childId(key, sonnet_row.rowKey()));
+    try tester.click(sonnet_r.x + sonnet_r.w / 2, sonnet_r.y + sonnet_r.h / 2);
+    try tester.frame();
+    try t.expect(h.picked != null);
+    try t.expectEqualStrings("claude-sonnet-4-6", h.picked.?.model);
+    try t.expectEqual(@as(?u64, null), s.menu);
 }
