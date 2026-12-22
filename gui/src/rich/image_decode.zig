@@ -53,6 +53,70 @@ fn isTiff(bytes: []const u8) bool {
     return bytes.len >= 4 and (std.mem.eql(u8, bytes[0..4], "II\x2a\x00") or std.mem.eql(u8, bytes[0..4], "MM\x00\x2a"));
 }
 
+fn fitSize(width: u32, height: u32, max_width: u32, max_height: u32) [2]u32 {
+    if (width <= max_width and height <= max_height) return .{ width, height };
+    return if (@as(u64, max_width) * height <= @as(u64, max_height) * width)
+        .{ max_width, @max(1, @as(u32, @intCast(@as(u64, height) * max_width / width))) }
+    else
+        .{ @max(1, @as(u32, @intCast(@as(u64, width) * max_height / height))), max_height };
+}
+
+const Preview = struct {
+    width: u32,
+    height: u32,
+    original: [2]u32 = .{ 0, 0 },
+
+    fn output(p: ?*Preview, w: u32, h: u32) ![2]u32 {
+        // Always enforce the input limit, even for a tiny destination.
+        _ = try pixelBytes(w, h);
+        const bounds = p orelse return .{ w, h };
+        bounds.original = .{ w, h };
+        return fitSize(w, h, bounds.width, bounds.height);
+    }
+};
+
+/// Decode a preview without allocating a full-size RGBA screenshot. Preserve
+/// the original dimensions for zoom and aspect-ratio calculations.
+pub fn decodeToFit(a: Allocator, bytes: []const u8, max_width: u32, max_height: u32, original: ?*[2]u32) !DecodedImage {
+    if (max_width == 0 or max_height == 0) return error.InvalidImage;
+    if (bytes.len >= 24 and std.mem.startsWith(u8, bytes, png_sig) and
+        (be32(bytes[16..]) > max_width or be32(bytes[20..]) > max_height))
+    {
+        const png = try Png.parse(bytes);
+        if (png.interlace == 0) {
+            const size = fitSize(png.width, png.height, max_width, max_height);
+            const img = try png.decodeSize(a, size[0], size[1]);
+            if (original) |out| out.* = .{ png.width, png.height };
+            return img;
+        }
+    }
+    if (!std.mem.startsWith(u8, bytes, png_sig) and bytes.len != 0) {
+        var preview = Preview{ .width = max_width, .height = max_height };
+        const fitted: ?DecodedImage = switch (builtin.os.tag) {
+            .windows => decodeWicSize(a, bytes, &preview) catch |err| switch (err) {
+                error.CodecUnavailable, error.UnsupportedImage => null,
+                else => return err,
+            },
+            .macos => if (!std.mem.startsWith(u8, bytes, "BM") and !isIco(bytes))
+                try decodeImageIO(a, bytes, &preview)
+            else
+                null,
+            .linux => if (isJpeg(bytes)) try decodeLinuxJpeg(a, bytes, &preview) else null,
+            else => null,
+        };
+        if (fitted) |img| {
+            if (original) |out| out.* = preview.original;
+            return img;
+        }
+    }
+    var img = try decode(a, bytes);
+    errdefer img.deinit(a);
+    const size = [2]u32{ img.width, img.height };
+    try downscaleToFit(a, &img, max_width, max_height);
+    if (original) |out| out.* = size;
+    return img;
+}
+
 /// Decode from memory. The result is independent of the input buffer.
 pub fn decode(allocator: Allocator, bytes: []const u8) !DecodedImage {
     if (bytes.len == 0) return error.InvalidImage;
@@ -69,7 +133,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) !DecodedImage {
         if (std.mem.startsWith(u8, bytes, png_sig)) return (try Png.parse(bytes)).decode(allocator);
         if (std.mem.startsWith(u8, bytes, "BM")) return decodeBmp(allocator, bytes);
         if (isIco(bytes)) return decodeIco(allocator, bytes);
-        return decodeImageIO(allocator, bytes);
+        return decodeImageIO(allocator, bytes, null);
     }
     return decodeLinux(allocator, bytes);
 }
@@ -95,20 +159,7 @@ fn decodeLinux(allocator: Allocator, bytes: []const u8) !DecodedImage {
     if (std.mem.startsWith(u8, bytes, "BM")) return decodeBmp(allocator, bytes);
     if (isIco(bytes)) return decodeIco(allocator, bytes);
     if (isGif(bytes)) return decodeGif(allocator, bytes);
-    if (isJpeg(bytes)) {
-        try validateJpegStream(bytes);
-        if (decodeLinuxTurboJpeg(allocator, bytes)) |img| {
-            return img;
-        } else |err| switch (err) {
-            error.CodecUnavailable => {},
-            error.ImageTooLarge, error.OutOfMemory => return err,
-            else => {},
-        }
-        return decodeBaselineJpeg(allocator, bytes) catch |err| switch (err) {
-            error.UnsupportedImage => decodeLinuxViaCli(allocator, bytes) catch err,
-            else => err,
-        };
-    }
+    if (isJpeg(bytes)) return decodeLinuxJpeg(allocator, bytes, null);
     if (isWebP(bytes)) {
         return decodeLinuxWebP(allocator, bytes) catch |err| switch (err) {
             error.CodecUnavailable => decodeLinuxViaCli(allocator, bytes) catch err,
@@ -123,7 +174,29 @@ fn decodeLinux(allocator: Allocator, bytes: []const u8) !DecodedImage {
 
 // ── Linux Dynamic Codecs (libturbojpeg, libwebp, CLI fallback) ──────────────
 
-fn decodeLinuxTurboJpeg(a: Allocator, bytes: []const u8) !DecodedImage {
+fn decodeLinuxJpeg(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedImage {
+    try validateJpegStream(bytes);
+    if (decodeLinuxTurboJpeg(a, bytes, preview)) |img| {
+        return img;
+    } else |err| switch (err) {
+        error.ImageTooLarge, error.OutOfMemory => return err,
+        else => {},
+    }
+    return decodeBaselineJpegSize(a, bytes, preview) catch |err| switch (err) {
+        error.UnsupportedImage => {
+            var img = decodeLinuxViaCli(a, bytes) catch return err;
+            errdefer img.deinit(a);
+            if (preview) |p| {
+                p.original = .{ img.width, img.height };
+                try downscaleToFit(a, &img, p.width, p.height);
+            }
+            return img;
+        },
+        else => err,
+    };
+}
+
+fn decodeLinuxTurboJpeg(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedImage {
     if (builtin.os.tag != .linux) return error.CodecUnavailable;
     if (bytes.len > std.math.maxInt(c_ulong)) return error.ImageTooLarge;
     var lib = std.DynLib.open("libturbojpeg.so.0") catch
@@ -154,14 +227,38 @@ fn decodeLinuxTurboJpeg(a: Allocator, bytes: []const u8) !DecodedImage {
     if (w_raw <= 0 or h_raw <= 0) return error.InvalidImage;
     const w: u32 = @intCast(w_raw);
     const h: u32 = @intCast(h_raw);
-    var img = try newImage(a, w, h);
+    const size = try Preview.output(preview, w, h);
+    var dw = w;
+    var dh = h;
+    if (w != size[0] or h != size[1]) {
+        // Decode to the smallest supported IDCT scale covering the requested
+        // viewport. TurboJPEG rounds each dimension up independently.
+        const Factor = extern struct { num: c_int, denom: c_int };
+        const FactorsFn = *const fn (*c_int) callconv(.c) ?[*]const Factor;
+        if (lib.lookup(FactorsFn, "tjGetScalingFactors")) |factors| {
+            var count: c_int = 0;
+            if (factors(&count)) |list| for (list[0..@intCast(@max(count, 0))]) |factor| {
+                if (factor.num <= 0 or factor.num >= factor.denom) continue;
+                const n: u64 = @intCast(factor.num);
+                const d: u64 = @intCast(factor.denom);
+                const sw: u32 = @intCast((w * n + d - 1) / d);
+                const sh: u32 = @intCast((h * n + d - 1) / d);
+                if (sw >= size[0] and sh >= size[1] and sw <= dw and sh <= dh) {
+                    dw = sw;
+                    dh = sh;
+                }
+            };
+        }
+    }
+    var img = try newImage(a, dw, dh);
     errdefer img.deinit(a);
 
     // TJPF_RGBA = 7; JPEG is opaque so RGBA8 is already premultiplied.
     const tjpf_rgba: c_int = 7;
-    if (tjDecompress2(handle, bytes.ptr, @intCast(bytes.len), img.pixels.ptr, w_raw, w_raw * 4, h_raw, tjpf_rgba, 0) != 0) {
+    if (tjDecompress2(handle, bytes.ptr, @intCast(bytes.len), img.pixels.ptr, @intCast(dw), @intCast(dw * 4), @intCast(dh), tjpf_rgba, 0) != 0) {
         return error.InvalidImage;
     }
+    if (dw != size[0] or dh != size[1]) try resizeSmaller(a, &img, size[0], size[1]);
     return img;
 }
 
@@ -293,7 +390,20 @@ fn decodeLinuxViaCli(a: Allocator, bytes: []const u8) !DecodedImage {
 
 const MacImageIO = struct {
     const Rect = extern struct { x: f64, y: f64, w: f64, h: f64 };
-    extern "c" fn CFDataCreate(?*const anyopaque, [*]const u8, isize) ?*const anyopaque;
+    const Ref = *const anyopaque;
+    extern "c" const kCFAllocatorNull: Ref;
+    extern "c" const kCFBooleanTrue: Ref;
+    extern "c" const kCGImagePropertyPixelWidth: Ref;
+    extern "c" const kCGImagePropertyPixelHeight: Ref;
+    extern "c" const kCGImageSourceCreateThumbnailFromImageAlways: Ref;
+    extern "c" const kCGImageSourceThumbnailMaxPixelSize: Ref;
+    extern "c" fn CFDataCreateWithBytesNoCopy(?Ref, [*]const u8, isize, Ref) ?Ref;
+    extern "c" fn CFDictionaryCreate(?Ref, [*]const Ref, [*]const Ref, isize, ?Ref, ?Ref) ?Ref;
+    extern "c" fn CFDictionaryGetValue(Ref, Ref) ?Ref;
+    extern "c" fn CFNumberCreate(?Ref, isize, Ref) ?Ref;
+    extern "c" fn CFNumberGetValue(Ref, isize, *anyopaque) u8;
+    extern "c" fn CGImageSourceCopyPropertiesAtIndex(Ref, usize, ?Ref) ?Ref;
+    extern "c" fn CGImageSourceCreateThumbnailAtIndex(Ref, usize, ?Ref) ?Ref;
     extern "c" fn CFRelease(*const anyopaque) void;
     extern "c" fn CGImageSourceCreateWithData(*const anyopaque, ?*const anyopaque) ?*const anyopaque;
     extern "c" fn CGImageSourceCreateImageAtIndex(*const anyopaque, usize, ?*const anyopaque) ?*const anyopaque;
@@ -305,24 +415,50 @@ const MacImageIO = struct {
     extern "c" fn CGBitmapContextCreate(?*anyopaque, usize, usize, usize, usize, *const anyopaque, u32) ?*anyopaque;
     extern "c" fn CGContextDrawImage(*anyopaque, Rect, *const anyopaque) void;
     extern "c" fn CGContextRelease(*anyopaque) void;
+
+    fn thumbnail(src: Ref, preview: *Preview) !?Ref {
+        const properties = CGImageSourceCopyPropertiesAtIndex(src, 0, null) orelse return null;
+        defer CFRelease(properties);
+        const sint32 = 3;
+        var w: i32 = 0;
+        var h: i32 = 0;
+        if (CFNumberGetValue(CFDictionaryGetValue(properties, kCGImagePropertyPixelWidth) orelse return null, sint32, &w) == 0 or
+            CFNumberGetValue(CFDictionaryGetValue(properties, kCGImagePropertyPixelHeight) orelse return null, sint32, &h) == 0 or
+            w <= 0 or h <= 0) return null;
+        const size = try Preview.output(preview, @intCast(w), @intCast(h));
+        if (std.meta.eql(size, preview.original)) return null;
+        const longest: i32 = @intCast(@max(size[0], size[1]));
+        const limit = CFNumberCreate(null, sint32, &longest) orelse return error.OutOfMemory;
+        defer CFRelease(limit);
+        const keys = [_]Ref{ kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceThumbnailMaxPixelSize };
+        const values = [_]Ref{ kCFBooleanTrue, limit };
+        const options = CFDictionaryCreate(null, &keys, &values, keys.len, null, null) orelse return error.OutOfMemory;
+        defer CFRelease(options);
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, options);
+    }
 };
 
-fn decodeImageIO(a: Allocator, bytes: []const u8) !DecodedImage {
+fn decodeImageIO(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedImage {
     if (builtin.os.tag != .macos) return error.CodecUnavailable;
     if (bytes.len == 0) return error.InvalidImage;
     if (bytes.len > std.math.maxInt(isize)) return error.ImageTooLarge;
     if (isJpeg(bytes)) try validateJpegStream(bytes);
-    const data = MacImageIO.CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.InvalidImage;
+    // The source, thumbnail and drawing context all die before bytes returns
+    // to the caller. Avoid copying the entire compressed file into CFData.
+    const data = MacImageIO.CFDataCreateWithBytesNoCopy(null, bytes.ptr, @intCast(bytes.len), MacImageIO.kCFAllocatorNull) orelse return error.InvalidImage;
     defer MacImageIO.CFRelease(data);
     const src = MacImageIO.CGImageSourceCreateWithData(data, null) orelse return error.UnsupportedImage;
     defer MacImageIO.CFRelease(src);
-    const cg_img = MacImageIO.CGImageSourceCreateImageAtIndex(src, 0, null) orelse return error.InvalidImage;
+    const thumb = if (preview) |p| try MacImageIO.thumbnail(src, p) else null;
+    const cg_img = thumb orelse MacImageIO.CGImageSourceCreateImageAtIndex(src, 0, null) orelse return error.InvalidImage;
     defer MacImageIO.CGImageRelease(cg_img);
     const w_raw = MacImageIO.CGImageGetWidth(cg_img);
     const h_raw = MacImageIO.CGImageGetHeight(cg_img);
     if (w_raw == 0 or h_raw == 0 or w_raw > max_edge or h_raw > max_edge) return error.InvalidImage;
-    const w: u32 = @intCast(w_raw);
-    const h: u32 = @intCast(h_raw);
+    const w, const h = if (thumb != null)
+        fitSize(preview.?.original[0], preview.?.original[1], preview.?.width, preview.?.height)
+    else
+        try Preview.output(preview, @intCast(w_raw), @intCast(h_raw));
     var img = try newImage(a, w, h);
     errdefer img.deinit(a);
     @memset(img.pixels, 0);
@@ -357,16 +493,21 @@ const Wic = struct {
     };
     const Factory = *const fn (u32, **Com) callconv(.winapi) i32;
     const Convert = *const fn (*const Guid, *Com, **Com) callconv(.winapi) i32;
-    const CreateStream = *const fn (*Com, **Com) callconv(.winapi) i32;
+    const CreateObject = *const fn (*Com, **Com) callconv(.winapi) i32;
     const InitMemory = *const fn (*Com, [*]const u8, u32) callconv(.winapi) i32;
     const DecodeStream = *const fn (*Com, *Com, ?*const Guid, u32, **Com) callconv(.winapi) i32;
     const GetFrame = *const fn (*Com, u32, **Com) callconv(.winapi) i32;
     const GetSize = *const fn (*Com, *u32, *u32) callconv(.winapi) i32;
+    const InitScaler = *const fn (*Com, *Com, u32, u32, u32) callconv(.winapi) i32;
     const CopyPixels = *const fn (*Com, ?*const anyopaque, u32, u32, [*]u8) callconv(.winapi) i32;
 };
 
 /// Force WIC (e.g. to query whether this Windows installation has a WebP codec).
 pub fn decodeWic(a: Allocator, bytes: []const u8) !DecodedImage {
+    return decodeWicSize(a, bytes, null);
+}
+
+fn decodeWicSize(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedImage {
     if (builtin.os.tag != .windows) return error.CodecUnavailable;
     if (bytes.len == 0) return error.InvalidImage;
     if (bytes.len > std.math.maxInt(u32)) return error.ImageTooLarge;
@@ -383,7 +524,7 @@ pub fn decodeWic(a: Allocator, bytes: []const u8) !DecodedImage {
     if (factoryFn(0x0236, &factory) < 0) return error.CodecUnavailable;
     defer factory.release();
     var stream: *Wic.Com = undefined;
-    if (factory.method(14, Wic.CreateStream)(factory, &stream) < 0) return error.CodecUnavailable;
+    if (factory.method(14, Wic.CreateObject)(factory, &stream) < 0) return error.CodecUnavailable;
     defer stream.release();
     if (stream.method(16, Wic.InitMemory)(stream, bytes.ptr, @intCast(bytes.len)) < 0) return error.InvalidImage;
     var decoder: *Wic.Com = undefined;
@@ -397,13 +538,24 @@ pub fn decodeWic(a: Allocator, bytes: []const u8) !DecodedImage {
     var w: u32 = 0;
     var h: u32 = 0;
     if (frame.method(3, Wic.GetSize)(frame, &w, &h) < 0) return error.InvalidImage;
-    _ = try pixelBytes(w, h);
+    const size = try Preview.output(preview, w, h);
     var source: *Wic.Com = undefined;
     if (convert(&Wic.prgba, frame, &source) < 0) return error.UnsupportedImage;
     defer source.release();
-    var img = try newImage(a, w, h);
+    var scaler: ?*Wic.Com = null;
+    defer if (scaler) |s| s.release();
+    if (size[0] != w or size[1] != h) {
+        var s: *Wic.Com = undefined;
+        if (factory.method(11, Wic.CreateObject)(factory, &s) < 0) return error.CodecUnavailable;
+        scaler = s;
+        // IWICBitmapScaler.Initialize with Fant area interpolation. Convert
+        // first so transparent edges are averaged in premultiplied space.
+        if (s.method(8, Wic.InitScaler)(s, source, size[0], size[1], 3) < 0) return error.UnsupportedImage;
+    }
+    const bitmap = scaler orelse source;
+    var img = try newImage(a, size[0], size[1]);
     errdefer img.deinit(a);
-    if (source.method(7, Wic.CopyPixels)(source, null, w * 4, @intCast(img.pixels.len), img.pixels.ptr) < 0) return error.InvalidImage;
+    if (bitmap.method(7, Wic.CopyPixels)(bitmap, null, img.width * 4, @intCast(img.pixels.len), img.pixels.ptr) < 0) return error.InvalidImage;
     return img;
 }
 
@@ -557,6 +709,10 @@ const Png = struct {
     }
 
     fn decode(p: Png, a: Allocator) !DecodedImage {
+        return p.decodeSize(a, p.width, p.height);
+    }
+
+    fn decodeSize(p: Png, a: Allocator, width: u32, height: u32) !DecodedImage {
         // IDAT boundaries are independent of zlib blocks. Single-chunk images
         // can borrow the payload directly.
         const multi = p.idat.len != p.compressed_len + 12;
@@ -579,8 +735,13 @@ const Png = struct {
         defer a.free(window);
         var z = std.compress.flate.Decompress.init(&input, .zlib, window);
         var adler: std.hash.Adler32 = .{};
-        var img = try newImage(a, p.width, p.height);
+        var img = try newImage(a, width, height);
         errdefer img.deinit(a);
+        const scaled = width != p.width or height != p.height;
+        std.debug.assert(!scaled or p.interlace == 0);
+        const sums: [][4]u64 = if (scaled) try a.alloc([4]u64, width) else &.{};
+        defer a.free(sums);
+        @memset(sums, @splat(0));
         const bits: usize = @as(usize, p.depth) * p.channels;
         const max_row = (p.width * bits + 7) / 8;
         const rows = try a.alloc(u8, max_row * 2);
@@ -600,9 +761,13 @@ const Png = struct {
                 adler.update(&.{filter});
                 adler.update(row);
                 try unfilter(row, prev, (bits + 7) / 8, filter);
-                for (0..cols) |col| {
-                    const x = pass.x + col * pass.dx;
-                    img.pixels[(y * p.width + x) * 4 ..][0..4].* = try p.unpack(row, col);
+                if (scaled) {
+                    try scaleRow(p, row, y, img, sums);
+                } else {
+                    for (0..cols) |col| {
+                        const x = pass.x + col * pass.dx;
+                        img.pixels[(y * p.width + x) * 4 ..][0..4].* = try p.unpack(row, col);
+                    }
                 }
                 std.mem.swap([]u8, &prev, &row);
             }
@@ -610,6 +775,35 @@ const Png = struct {
         if (z.reader.takeByte()) |_| return error.InvalidImage else |err| if (err != error.EndOfStream) return error.InvalidImage;
         if (z.state != .end or input.seek != compressed.len or z.container_metadata.zlib.adler != adler.adler) return error.InvalidImage;
         return img;
+    }
+
+    // Exact box filter in premultiplied space, using the same integer weights
+    // as downscaleToFit. A source scanline overlaps at most two output rows.
+    // Finish one row and carry the remainder in the same accumulator.
+    fn scaleRow(p: anytype, row: []const u8, y: usize, dst: DecodedImage, sums: [][4]u64) !void {
+        const top = y * dst.height;
+        const dy = top / p.height;
+        const boundary = (dy + 1) * p.height;
+        const weight = @min(boundary - top, dst.height);
+        const area = @as(u64, p.width) * p.height;
+        for (sums, 0..) |*sum, x| {
+            const left = x * p.width;
+            const right = left + p.width;
+            var horizontal: [4]u64 = @splat(0);
+            for (left / dst.width..(right + dst.width - 1) / dst.width) |sx| {
+                const wx = @min(right, (sx + 1) * dst.width) - @max(left, sx * dst.width);
+                const rgba = try p.unpack(row, sx);
+                for (&horizontal, rgba) |*v, component_value| v.* += @as(u64, wx) * component_value;
+            }
+            for (sum, horizontal) |*v, h| v.* += h * weight;
+            if (top + dst.height >= boundary) {
+                const out = dst.pixels[(dy * dst.width + x) * 4 ..][0..4];
+                for (out, sum, horizontal) |*ch, *v, h| {
+                    ch.* = @intCast((v.* + area / 2) / area);
+                    v.* = h * (dst.height - weight);
+                }
+            }
+        }
     }
 
     fn unpack(p: Png, row: []const u8, col: usize) ![4]u8 {
@@ -1315,6 +1509,19 @@ fn jpegIdct8x8(coeffs: *const [64]f32, out: *[64]u8) void {
 }
 
 fn decodeBaselineJpeg(a: Allocator, bytes: []const u8) !DecodedImage {
+    return decodeBaselineJpegSize(a, bytes, null);
+}
+
+const JpegRows = struct {
+    width: u32,
+    height: u32,
+
+    fn unpack(_: JpegRows, row: []const u8, col: usize) ![4]u8 {
+        return row[col * 4 ..][0..4].*;
+    }
+};
+
+fn decodeBaselineJpegSize(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedImage {
     if (!isJpeg(bytes)) return error.InvalidImage;
 
     const Comp = struct {
@@ -1470,8 +1677,18 @@ fn decodeBaselineJpeg(a: Allocator, bytes: []const u8) !DecodedImage {
     const mcus_x = (width + mcu_w - 1) / mcu_w;
     const mcus_y = (height + mcu_h - 1) / mcu_h;
 
-    var img = try newImage(a, width, height);
+    const result_size = try Preview.output(preview, width, height);
+    var img = try newImage(a, result_size[0], result_size[1]);
     errdefer img.deinit(a);
+    // Decode one MCU stripe into ordinary scanlines, then feed them into
+    // the same area filter as PNG. Full-size callers still write directly.
+    const scaled = width != img.width or height != img.height;
+    const sums: [][4]u64 = if (scaled) try a.alloc([4]u64, img.width) else &.{};
+    defer a.free(sums);
+    @memset(sums, @splat(0));
+    const stride = @as(usize, width) * 4;
+    const stripe = if (scaled) try a.alloc(u8, stride * @min(mcu_h, height)) else img.pixels;
+    defer if (scaled) a.free(stripe);
 
     // Scratch storage for one MCU (at most 4x4 = 16 blocks of 8x8 per component).
     var mcu_planes: [3][16 * 64]u8 = undefined;
@@ -1538,10 +1755,10 @@ fn decodeBaselineJpeg(a: Allocator, bytes: []const u8) !DecodedImage {
             const lim_y = @min(mcu_h, height - base_y);
             const lim_x = @min(mcu_w, width - base_x);
             for (0..lim_y) |py| {
-                const dst_y = base_y + py;
+                const dst_y = if (scaled) py else base_y + py;
                 for (0..lim_x) |px| {
                     const dst_x = base_x + px;
-                    const out = img.pixels[(dst_y * width + dst_x) * 4 ..][0..4];
+                    const out = stripe[(dst_y * width + dst_x) * 4 ..][0..4];
                     if (ncomp == 1) {
                         const y_val = mcu_planes[0][py * (@as(usize, comps[0].h) * 8) + px];
                         out.* = .{ y_val, y_val, y_val, 255 };
@@ -1562,6 +1779,13 @@ fn decodeBaselineJpeg(a: Allocator, bytes: []const u8) !DecodedImage {
                 }
             }
         }
+        if (scaled) {
+            const src = JpegRows{ .width = width, .height = height };
+            const base_y = my * mcu_h;
+            for (0..@min(mcu_h, height - base_y)) |py| {
+                try Png.scaleRow(src, stripe[py * stride ..][0..stride], base_y + py, img, sums);
+            }
+        }
     }
 
     return img;
@@ -1575,10 +1799,12 @@ fn decodeBaselineJpeg(a: Allocator, bytes: []const u8) !DecodedImage {
 pub fn downscaleToFit(a: Allocator, img: *DecodedImage, max_width: u32, max_height: u32) !void {
     if (img.pixels.len != try pixelBytes(img.width, img.height) or max_width == 0 or max_height == 0) return error.InvalidImage;
     if (img.width <= max_width and img.height <= max_height) return;
-    const w: u32, const h: u32 = if (@as(u64, max_width) * img.height <= @as(u64, max_height) * img.width)
-        .{ max_width, @max(1, @as(u32, @intCast(@as(u64, img.height) * max_width / img.width))) }
-    else
-        .{ @max(1, @as(u32, @intCast(@as(u64, img.width) * max_height / img.height))), max_height };
+    const w, const h = fitSize(img.width, img.height, max_width, max_height);
+    try resizeSmaller(a, img, w, h);
+}
+
+fn resizeSmaller(a: Allocator, img: *DecodedImage, w: u32, h: u32) !void {
+    std.debug.assert(w <= img.width and h <= img.height);
     const dst = try newImage(a, w, h);
     const area: u64 = @as(u64, img.width) * img.height;
     for (0..h) |y| {

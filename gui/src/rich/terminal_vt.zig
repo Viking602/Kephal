@@ -158,7 +158,8 @@ fn layout(types: std.json.Value, name: []const u8, comptime T: type) !void {
 
 fn enumValues(types: std.json.Value, name: []const u8, comptime T: type) !void {
     const ty = try property(types, name);
-    try requireInt(ty, "size", @sizeOf(T));
+    // Width is narrowed only after reading GhosttyCellWide into a C int.
+    try requireInt(ty, "size", @sizeOf(if (T == Width) c_int else T));
     const values = try property(ty, "values");
     inline for (@typeInfo(T).@"enum".field_names) |n| {
         try requireInt(values, n, @backingInt(@field(T, n)));
@@ -202,7 +203,7 @@ pub const Rgba = struct {
         return .{ .r = rgb.r, .g = rgb.g, .b = rgb.b };
     }
 };
-pub const Width = enum(c_int) { NARROW = 0, WIDE = 1, SPACER_TAIL = 2, SPACER_HEAD = 3 };
+pub const Width = enum(u8) { NARROW = 0, WIDE = 1, SPACER_TAIL = 2, SPACER_HEAD = 3 };
 pub const CursorShape = enum(c_int) { BAR = 0, BLOCK = 1, UNDERLINE = 2, BLOCK_HOLLOW = 3 };
 pub const Cursor = struct {
     x: u16,
@@ -231,13 +232,7 @@ pub const Cell = struct {
     fg: Rgba,
     bg: Rgba,
     attrs: Attributes = .{},
-    cluster: []const u32 = &.{},
-
-    /// Full grapheme, including the base codepoint. Empty for spacers/blanks.
-    pub fn grapheme(self: *const Cell) []const u32 {
-        if (self.cluster.len > 0) return self.cluster;
-        return if (self.codepoint == 0) &.{} else @as(*const [1]u32, &self.codepoint);
-    }
+    has_cluster: bool = false,
 };
 
 pub const Grid = struct {
@@ -245,6 +240,9 @@ pub const Grid = struct {
     cols: u16 = 0,
     rows: u16 = 0,
     cells: []const Cell = &.{},
+    // The cell array never moves. Pay for a slice only on cells containing
+    // multiple codepoints, keeping the common case at 16 bytes per cell.
+    clusters: std.AutoHashMapUnmanaged(*const Cell, []const u32) = .empty,
     cursor: Cursor = .{ .x = 0, .y = 0, .in_view = false, .visible = false, .blinking = false, .wide_tail = false, .shape = .BLOCK },
     /// Row y is dirty when bit (y % 64) in word (y / 64) is set.
     dirty_rows: []const u64 = &.{},
@@ -257,12 +255,20 @@ pub const Grid = struct {
         return .{ .arena = std.heap.ArenaAllocator.init(a) };
     }
     pub fn deinit(self: *Grid) void {
+        self.clusters.deinit(self.arena.child_allocator);
+        self.arena.child_allocator.free(self.cells);
         self.arena.deinit();
         self.* = undefined;
     }
     pub fn at(self: *const Grid, x: usize, y: usize) ?*const Cell {
         if (x >= self.cols or y >= self.rows) return null;
         return &self.cells[y * @as(usize, self.cols) + x];
+    }
+    /// Pass a cell borrowed from this grid. Includes the base codepoint and
+    /// returns an empty slice for blank cells and wide-character spacers.
+    pub fn grapheme(self: *const Grid, cell: *const Cell) []const u32 {
+        if (cell.has_cluster) return self.clusters.get(cell).?;
+        return if (cell.codepoint == 0) &.{} else @as(*const [1]u32, &cell.codepoint);
     }
     pub fn rowDirty(self: *const Grid, y: usize) bool {
         return y < self.rows and (self.dirty_rows[y / 64] & (@as(u64, 1) << @intCast(y % 64))) != 0;
@@ -371,7 +377,10 @@ pub const TerminalVT = struct {
         try self.get(.COLOR_BACKGROUND, &bg);
         try self.get(.DIRTY, &dirty);
         const base: Cell = .{ .fg = Rgba.from(fg), .bg = Rgba.from(bg) };
-        const cells = try a.alloc(Cell, @as(usize, grid.cols) * grid.rows);
+        // This is the dominant fixed-size allocation. Keeping it outside the
+        // growing arena avoids paying its growth margin for every pane.
+        const cells = try grid.arena.child_allocator.alloc(Cell, @as(usize, grid.cols) * grid.rows);
+        errdefer grid.arena.child_allocator.free(cells);
         const bits = try a.alloc(u64, (@as(usize, grid.rows) + 63) / 64);
         @memset(cells, base);
         @memset(bits, 0);
@@ -389,7 +398,7 @@ pub const TerminalVT = struct {
             try self.row(.CELLS, @ptrCast(&self.cells_iter));
             const raw_cells = (view.ptr orelse return error.InvalidFrame)[0..view.len];
             for (raw_cells, cells[y * grid.cols ..][0..view.len], 0..) |raw, *dst, x| {
-                try self.copyCell(a, raw, @intCast(x), dst);
+                try self.copyCell(grid, raw, @intCast(x), dst);
             }
         }
         if (y != grid.rows) return error.InvalidFrame;
@@ -397,21 +406,24 @@ pub const TerminalVT = struct {
         grid.dirty_rows = bits;
     }
 
-    fn copyCell(self: *TerminalVT, a: Allocator, raw: u64, x: u16, dst: *Cell) !void {
+    fn copyCell(self: *TerminalVT, grid: *Grid, raw: u64, x: u16, dst: *Cell) !void {
         const keys = [_]c_int{ @backingInt(CellKey.CODEPOINT), @backingInt(CellKey.CONTENT_TAG), @backingInt(CellKey.WIDE), @backingInt(CellKey.HAS_STYLING) };
         var tag: ContentTag = undefined;
         var styled: bool = undefined;
-        const outputs = [_]*anyopaque{ &dst.codepoint, &tag, &dst.width, &styled };
+        var raw_width: c_int = undefined;
+        const outputs = [_]*anyopaque{ &dst.codepoint, &tag, &raw_width, &styled };
         try ok(self.api.cell_get_multi(raw, keys.len, &keys, &outputs, null));
+        dst.width = std.enums.fromInt(Width, raw_width) orelse return error.InvalidFrame;
         if (tag == .CODEPOINT and !styled) return;
         try ok(self.api.render_state_row_cells_select(self.cells_iter, x));
         if (tag == .CODEPOINT_GRAPHEME) {
             var n: u32 = 0;
             try self.getCell(.GRAPHEMES_LEN, &n);
             if (n > 0) {
-                const buf = try a.alloc(u32, n);
+                const buf = try grid.arena.allocator().alloc(u32, n);
                 try self.getCell(.GRAPHEMES_BUF, @ptrCast(buf.ptr));
-                dst.cluster = buf;
+                try grid.clusters.put(grid.arena.child_allocator, dst, buf);
+                dst.has_cluster = true;
             }
         }
         if (styled or tag == .BG_COLOR_PALETTE or tag == .BG_COLOR_RGB) dst.bg = try self.color(.BG_COLOR, dst.bg);
@@ -540,7 +552,7 @@ test "live Ghostty 80x24 Unicode graphemes, ANSI palette, truecolor, cursor, res
     try eq(Width.WIDE, g.at(1, 0).?.width);
     try eq(Width.SPACER_TAIL, g.at(2, 0).?.width);
     try eq(@as(u32, '文'), g.at(3, 0).?.codepoint);
-    try std.testing.expectEqualSlices(u32, &.{ 'e', 0x301 }, g.at(5, 0).?.grapheme());
+    try std.testing.expectEqualSlices(u32, &.{ 'e', 0x301 }, g.grapheme(g.at(5, 0).?));
     const x = g.at(6, 0).?;
     try eq(@as(u32, 'X'), x.codepoint);
     try eq(Rgba{ .r = 255, .g = 0, .b = 0 }, x.fg);

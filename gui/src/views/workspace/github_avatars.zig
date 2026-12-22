@@ -29,10 +29,7 @@ fn download(client: *http.Client, login: []const u8) anyerror!decode.DecodedImag
         .resolve = githubHost,
     });
     defer res.deinit(allocator);
-    var image = try decode.decode(allocator, res.bytes);
-    errdefer image.deinit(allocator);
-    try decode.downscaleToFit(allocator, &image, 96, 96);
-    return image;
+    return decode.decodeToFit(allocator, res.bytes, 96, 96, null);
 }
 
 pub const Photo = struct { texture: u64, width: u32, height: u32 };

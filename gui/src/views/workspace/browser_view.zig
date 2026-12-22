@@ -691,13 +691,10 @@ fn decodeFavicon(a: A, src: []const u8) !?rich.image_decode.DecodedImage {
     const bytes = try a.alloc(u8, len);
     defer a.free(bytes);
     decoder.decode(bytes, encoded) catch return null;
-    var image = rich.image_decode.decode(a, bytes) catch |err| switch (err) {
+    return rich.image_decode.decodeToFit(a, bytes, 64, 64, null) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
-    errdefer image.deinit(a);
-    try rich.image_decode.downscaleToFit(a, &image, 64, 64);
-    return image;
 }
 
 pub fn paintFavicon(c: *C, s: *State, tab: Record, r: Rect) !void {

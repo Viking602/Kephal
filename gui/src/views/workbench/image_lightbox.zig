@@ -21,6 +21,7 @@ pub const Texture = struct {
 };
 const Entry = struct {
     project_root_len: usize = 0,
+    original: ?[2]u32 = null,
     textures: [3]?Texture = .{ null, null, null },
     last_used: [3]u64 = .{ 0, 0, 0 },
     last_serial: [3]u64 = .{ 0, 0, 0 },
@@ -147,6 +148,24 @@ fn quantizedDpiScale(scale: f32) f32 {
     return std.math.clamp(@round(scale * 4.0) / 4.0, 1.0, 4.0);
 }
 
+fn rasterLimit(size: ImageSize, dpi_scale: f32) [2]u32 {
+    // Both Markdown views cap inline images at 480 x 320 DIP. Keep some
+    // oversampling at 1x, but reserve the 2048px decode for the zoom view.
+    const scale = @max(1.5, quantizedDpiScale(dpi_scale));
+    return switch (size) {
+        .thumbnail => .{ 256, 256 },
+        .inline_view => .{ @intFromFloat(480 * scale), @intFromFloat(320 * scale) },
+        .full => .{ 2048, 2048 },
+    };
+}
+
+fn needsHigherResolution(tex: Texture, size: ImageSize, dpi_scale: f32) bool {
+    if (tex.is_svg) return tex.svg_scale > 0 and @abs(tex.svg_scale - dpi_scale) > 0.05;
+    if (size != .inline_view or (tex.width == tex.original_width and tex.height == tex.original_height)) return false;
+    const target = rasterLimit(size, dpi_scale);
+    return tex.width < target[0] and tex.height < target[1];
+}
+
 fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, size: ImageSize, dpi_scale: f32) !struct { pixels: []u8, svg_texts: []const b.rich.svg.TextRun = &.{}, width: u32, height: u32, original_width: u32, original_height: u32, is_svg: bool, svg_scale: f32 = 0 } {
     const header = std.mem.trimStart(u8, bytes[0..@min(256, bytes.len)], " \t\r\n");
     if (isSvgPath(path) or std.mem.startsWith(u8, header, "<svg") or (std.mem.startsWith(u8, header, "<?xml") and std.mem.indexOf(u8, header, "<svg") != null)) {
@@ -179,23 +198,29 @@ fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, si
             .svg_scale = if (use_inline_dpi) factor else 0,
         };
     }
-    var img = try decode.decode(a, bytes);
-    errdefer img.deinit(a);
-    const ow = img.width;
-    const oh = img.height;
-    const limit: u32 = if (size == .thumbnail) 256 else 2048;
-    try decode.downscaleToFit(a, &img, limit, limit);
+    const limit = rasterLimit(size, dpi_scale);
+    var original: [2]u32 = undefined;
+    const img = try decode.decodeToFit(a, bytes, limit[0], limit[1], &original);
     return .{
         .pixels = img.pixels,
         .width = img.width,
         .height = img.height,
-        .original_width = ow,
-        .original_height = oh,
+        .original_width = original[0],
+        .original_height = original[1],
         .is_svg = false,
     };
 }
 
 const AsyncDecoder = struct {
+    const Batch = struct {
+        slots: [32]DecodedResult = undefined,
+        len: usize = 0,
+
+        fn deinit(batch: *Batch, a: std.mem.Allocator) void {
+            for (batch.slots[0..batch.len]) |*item| item.deinit(a);
+            batch.len = 0;
+        }
+    };
     allocator: std.mem.Allocator,
     io: std.Io,
     http: HttpClient,
@@ -203,7 +228,8 @@ const AsyncDecoder = struct {
     mutex: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
     pending: std.ArrayList(DecodeJob) = .empty,
-    ready: std.ArrayList(DecodedResult) = .empty,
+    ready: Batch = .{},
+    ready_bytes: usize = 0,
     redraw: bool = false,
     stopping: bool = false,
     thread: std.Thread,
@@ -225,7 +251,6 @@ const AsyncDecoder = struct {
         self.http.deinit();
         for (self.pending.items) |job| self.allocator.free(job.path);
         self.pending.deinit(self.allocator);
-        for (self.ready.items) |*res| res.deinit(self.allocator);
         self.ready.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -240,20 +265,30 @@ const AsyncDecoder = struct {
         self.cv.broadcast(self.io);
     }
 
-    fn takeReady(self: *AsyncDecoder) std.ArrayList(DecodedResult) {
+    fn takeReady(self: *AsyncDecoder) Batch {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const batch = self.ready;
-        self.ready = .empty;
+        var batch: Batch = .{ .len = self.ready.len };
+        @memcpy(batch.slots[0..batch.len], self.ready.slots[0..batch.len]);
+        self.ready.len = 0;
+        self.ready_bytes = 0;
         self.redraw = false;
+        if (batch.len != 0) self.cv.broadcast(self.io);
         return batch;
+    }
+
+    // A window may stop painting while an image-heavy conversation is loading.
+    // Bound CPU copies until the UI consumes the batch. A single large decode
+    // can cross the byte threshold; shutdown must still wake a blocked worker.
+    fn canDecode(self: *const AsyncDecoder) bool {
+        return self.pending.items.len != 0 and self.ready.len < self.ready.slots.len and self.ready_bytes < 8 * 1024 * 1024;
     }
 
     fn workerLoop(self: *AsyncDecoder) void {
         const a = self.allocator;
         while (true) {
             self.mutex.lockUncancelable(self.io);
-            while (self.pending.items.len == 0 and !self.stopping) self.cv.waitUncancelable(self.io, &self.mutex);
+            while (!self.canDecode() and !self.stopping) self.cv.waitUncancelable(self.io, &self.mutex);
             if (self.stopping) {
                 self.mutex.unlock(self.io);
                 return;
@@ -285,12 +320,14 @@ const AsyncDecoder = struct {
             }
 
             self.mutex.lockUncancelable(self.io);
-            self.ready.append(a, res) catch {
-                var tmp = res;
-                tmp.deinit(a);
-            };
+            // The sole producer reserved this slot in canDecode(). Publishing
+            // never allocates, including for a failed decode. Losing a result
+            // would leave that cache entry permanently marked in flight.
+            self.ready.slots[self.ready.len] = res;
+            self.ready.len += 1;
+            self.ready_bytes += res.pixels.len;
             const win = self.window;
-            self.redraw = self.ready.items.len != 0;
+            self.redraw = true;
             self.mutex.unlock(self.io);
             if (win) |w| w.postWake();
         }
@@ -298,7 +335,7 @@ const AsyncDecoder = struct {
 };
 
 pub const ImageCache = struct {
-    pub const default_max_gpu_bytes: usize = 48 * 1024 * 1024;
+    pub const default_max_gpu_bytes: usize = 32 * 1024 * 1024;
 
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -308,6 +345,7 @@ pub const ImageCache = struct {
     max_gpu_bytes: usize = default_max_gpu_bytes,
     gpu_bytes: usize = 0,
     access_clock: u64 = 0,
+    drained_serial: ?u64 = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) ImageCache {
         return .{ .allocator = allocator, .io = io };
@@ -321,11 +359,21 @@ pub const ImageCache = struct {
             self.gpu_bytes -|= textureGpuBytes(old);
         }
         self.access_clock +%= 1;
+        entry.original = .{ tex.original_width, tex.original_height };
         entry.textures[idx] = tex;
         entry.last_used[idx] = self.access_clock;
         entry.last_serial[idx] = c.serial;
         self.gpu_bytes +|= textureGpuBytes(tex);
         self.evictIfOverBudget(r, c.serial);
+    }
+    /// Dimensions survive eviction, so an off-screen block never needs a
+    /// texture just to maintain its height and scroll anchor.
+    pub fn originalSize(self: *const ImageCache, path: []const u8) ?[2]u32 {
+        return (self.entries.getPtr(path) orelse return null).original;
+    }
+
+    pub fn trim(self: *ImageCache, r: *Renderer, serial: u64) void {
+        self.evictIfOverBudget(r, serial);
     }
     fn evictIfOverBudget(self: *ImageCache, r: *Renderer, current_serial: u64) void {
         while (self.gpu_bytes > self.max_gpu_bytes) {
@@ -383,12 +431,13 @@ pub const ImageCache = struct {
 
     fn drainDecoded(self: *ImageCache, c: *b.C, r: *Renderer) !void {
         const dec = self.decoder orelse return;
+        // A later completion must not replace a texture already referenced
+        // by this frame's draw list (for instance during a DPI change).
+        if (self.drained_serial == c.serial) return;
+        self.drained_serial = c.serial;
         var batch = dec.takeReady();
-        defer {
-            for (batch.items) |*item| item.deinit(self.allocator);
-            batch.deinit(self.allocator);
-        }
-        for (batch.items) |item| {
+        defer batch.deinit(self.allocator);
+        for (batch.slots[0..batch.len]) |item| {
             const entry = self.entries.getPtr(item.path) orelse continue;
             const idx = @backingInt(item.size);
             entry.in_flight[idx] = false;
@@ -451,6 +500,21 @@ pub const ImageCache = struct {
         return self.getScoped(c, path, size, 0);
     }
 
+    fn cachedPreview(self: *ImageCache, c: *b.C, path: []const u8) !?Texture {
+        if (c.renderer) |r| try self.drainDecoded(c, r);
+        const entry = self.entries.getPtr(path) orelse return null;
+        for ([_]ImageSize{ .thumbnail, .inline_view }) |size| {
+            const idx = @backingInt(size);
+            if (entry.textures[idx]) |tex| {
+                self.access_clock +%= 1;
+                entry.last_used[idx] = self.access_clock;
+                entry.last_serial[idx] = c.serial;
+                return tex;
+            }
+        }
+        return null;
+    }
+
     pub fn getScoped(self: *ImageCache, c: *b.C, path: []const u8, size: ImageSize, root_len: usize) !?Texture {
         const r = c.renderer orelse return null;
         if (path.len == 0) return null;
@@ -472,7 +536,7 @@ pub const ImageCache = struct {
             self.access_clock +%= 1;
             entry.last_used[idx] = self.access_clock;
             entry.last_serial[idx] = c.serial;
-            if (image.is_svg and image.svg_scale > 0 and @abs(image.svg_scale - dpi) > 0.05 and !entry.in_flight[idx] and c.now >= entry.retry_after) {
+            if (needsHigherResolution(image, size, dpi) and !entry.in_flight[idx] and c.now >= entry.retry_after) {
                 if (c.window != null or std.ascii.startsWithIgnoreCase(path, "https://")) {
                     if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
                     entry.in_flight[idx] = true;
@@ -483,12 +547,15 @@ pub const ImageCache = struct {
             }
             return image;
         }
-        // Raster images and large SVGs decoded for `.inline_view` already have full resolution;
-        // reuse them directly for `.full` lightbox requests without duplicating decode or VRAM.
+        // Reuse an inline image only if this preserves the lightbox resolution.
         if (size == .full) {
             const inline_idx = @backingInt(ImageSize.inline_view);
             if (entry.textures[inline_idx]) |inline_tex| {
-                if (!inline_tex.is_svg or inline_tex.svg_scale == 0) {
+                const full_resolution = if (inline_tex.is_svg)
+                    inline_tex.svg_scale == 0
+                else
+                    inline_tex.width == inline_tex.original_width and inline_tex.height == inline_tex.original_height;
+                if (full_resolution) {
                     self.access_clock +%= 1;
                     entry.last_used[inline_idx] = self.access_clock;
                     entry.last_serial[inline_idx] = c.serial;
@@ -1194,10 +1261,7 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
 
     const path = if (closing) lb.closing_path[0..lb.path_len] else lb.path_buf[0..lb.path_len];
     const title = if (closing) lb.closing_title[0..lb.title_len] else lb.title_buf[0..lb.title_len];
-    const thumb_cached = if (cache.entries.get(path)) |entry|
-        entry.textures[@backingInt(ImageSize.thumbnail)] orelse entry.textures[@backingInt(ImageSize.inline_view)]
-    else
-        null;
+    const thumb_cached = try cache.cachedPreview(c, path);
     // Paint the cached thumbnail at full geometry while the full resolution upload is in flight,
     // and hand off directly to the thumbnail texture on the final resting close frame (`k == 0`)
     // so the frame-N -> frame-N+1 transition back to `sourceThumbnail` is bit-for-bit identical.
@@ -1377,6 +1441,45 @@ test "an asynchronous image completion requests just one redraw" {
     decoder.redraw = true;
     _ = decoder.takeReady();
     try t.expect(!cache.takeRedraw());
+}
+
+test "inline images follow DPI and retain full lightbox resolution" {
+    const t = std.testing;
+    try t.expectEqual([2]u32{ 720, 480 }, rasterLimit(.inline_view, 1));
+    try t.expectEqual([2]u32{ 960, 640 }, rasterLimit(.inline_view, 2));
+    try t.expectEqual([2]u32{ 2048, 2048 }, rasterLimit(.full, 1));
+    const tex: Texture = .{ .handle = 1, .width = 720, .height = 405, .original_width = 3840, .original_height = 2160 };
+    try t.expect(needsHigherResolution(tex, .inline_view, 2));
+    try t.expect(!needsHigherResolution(tex, .inline_view, 1));
+    try t.expect(!needsHigherResolution(tex, .thumbnail, 2));
+}
+
+test "a backlogged image decoder resumes after handing off its ready pixels" {
+    const t = std.testing;
+    var dec = AsyncDecoder{ .allocator = t.allocator, .io = t.io, .http = .init(t.allocator, t.io, .{}), .window = null, .thread = undefined };
+    defer dec.http.deinit();
+    try t.expect(!dec.canDecode());
+    try dec.enqueue("test", .full, 1, 0);
+    defer {
+        for (dec.pending.items) |job| t.allocator.free(job.path);
+        dec.pending.deinit(t.allocator);
+    }
+    try t.expect(dec.canDecode());
+    dec.ready_bytes = 8 * 1024 * 1024;
+    try t.expect(!dec.canDecode());
+    _ = dec.takeReady();
+    try t.expect(dec.canDecode());
+    defer dec.ready.deinit(t.allocator);
+    for (&dec.ready.slots) |*slot| {
+        slot.* = .{ .path = try t.allocator.dupe(u8, "failed.png"), .size = .thumbnail };
+        dec.ready.len += 1;
+    }
+    try t.expect(!dec.canDecode());
+    var batch = dec.takeReady();
+    defer batch.deinit(t.allocator);
+    try t.expectEqual(32, batch.len);
+    try t.expect(dec.canDecode());
+    try t.expectEqualStrings("failed.png", batch.slots[31].path);
 }
 
 test "lightbox durations follow activation source and remaining travel" {

@@ -287,16 +287,28 @@ fn makeBmp(storage: []u8) ![]const u8 {
 // One 8x8 grayscale baseline JPEG MCU. DC difference zero and AC end-of-block
 // each use a one-bit code. A zero DCT block decodes to exactly mid-gray.
 fn makeJpeg(storage: []u8) ![]const u8 {
+    return makeJpegSize(storage, 8, 8);
+}
+
+fn makeJpegSize(storage: []u8, width: u16, height: u16) ![]const u8 {
     var w = std.Io.Writer.fixed(storage);
     try w.writeAll(&.{ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0 });
     try w.splatByteAll(1, 64);
-    try w.writeAll(&.{ 0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0 });
+    try w.writeAll(&.{ 0xff, 0xc0, 0, 11, 8 });
+    try w.writeInt(u16, height, .big);
+    try w.writeInt(u16, width, .big);
+    try w.writeAll(&.{ 1, 1, 0x11, 0 });
     try w.writeAll(&.{ 0xff, 0xc4, 0, 38 });
     for ([_]u8{ 0, 0x10 }) |table| {
         try w.writeAll(&.{ table, 1 });
         try w.splatByteAll(0, 16);
     }
-    try w.writeAll(&.{ 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9 });
+    try w.writeAll(&.{ 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0 });
+    // Two zero bits per 8x8 block (zero DC delta and EOB).
+    const blocks = ((@as(usize, width) + 7) / 8) * ((@as(usize, height) + 7) / 8);
+    try w.splatByteAll(0, blocks / 4);
+    if (blocks % 4 != 0) try w.writeByte(@as(u8, 0xff) >> @intCast(blocks % 4 * 2));
+    try w.writeAll(&.{ 0xff, 0xd9 });
     return w.buffered();
 }
 
@@ -339,7 +351,28 @@ test "BMP bottom-up BGR rows with nonzero padding" {
     try t.expectEqualSlices(u8, expected[8..16], top.pixels[0..8]);
 }
 
-test "Windows WIC decodes a baseline JPEG to exact opaque gray" {
+test "JPEG preview fits a bounded buffer across partial MCU stripes and keeps native dimensions" {
+    if (builtin.os.tag != .windows and builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var storage: [4096]u8 = undefined;
+    const jpeg = try makeJpegSize(&storage, 1027, 523);
+    const space = try a.alloc(u8, 128 * 1024);
+    defer a.free(space);
+    var limited = std.heap.FixedBufferAllocator.init(space);
+    var original: [2]u32 = undefined;
+    var thumb = try image.decodeToFit(limited.allocator(), jpeg, 71, 64, &original);
+    defer thumb.deinit(limited.allocator());
+    try t.expectEqual([2]u32{ 1027, 523 }, original);
+    try t.expectEqual(71, thumb.width);
+    try t.expectEqual(36, thumb.height);
+    for (0..thumb.width * thumb.height) |i| {
+        const rgba = thumb.pixels[i * 4 ..][0..4];
+        for (rgba[0..3]) |c| try t.expect(c >= 126 and c <= 130);
+        try t.expectEqual(255, rgba[3]);
+    }
+    try t.expectError(error.InvalidImage, image.decodeToFit(a, jpeg[0 .. jpeg.len - 1], 71, 64, null));
+}
+
+test "native codecs decode a baseline JPEG to exact opaque gray" {
     if (builtin.os.tag != .windows and builtin.os.tag != .macos) return error.SkipZigTest;
     var storage: [256]u8 = undefined;
     const jpeg = try makeJpeg(&storage);
@@ -467,10 +500,36 @@ fn decodeAndResize(allocator: std.mem.Allocator, bytes: []const u8) !void {
     defer img.deinit(allocator);
     try image.downscaleToFit(allocator, &img, 1, 1);
 }
+fn decodeThumbnail(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var img = try image.decodeToFit(allocator, bytes, 1, 1, null);
+    defer img.deinit(allocator);
+}
+
+test "streaming PNG previews match full decode and area scaling for fractional ratios and alpha" {
+    var storage: [1024]u8 = undefined;
+    var rows: [9 * (1 + 11 * 4)]u8 = undefined;
+    for (&rows, 0..) |*v, i| v.* = if (i % 45 == 0) 0 else @truncate(17 + i * 13);
+    const png = try makePng(&storage, .{ .w = 11, .h = 9 }, &rows);
+    for ([_][2]u32{ .{ 1, 1 }, .{ 3, 4 }, .{ 8, 6 }, .{ 10, 9 }, .{ 7, 100 }, .{ 100, 1 } }) |max| {
+        var full = try image.decodePortable(a, png);
+        defer full.deinit(a);
+        try image.downscaleToFit(a, &full, max[0], max[1]);
+        var original: [2]u32 = undefined;
+        var preview = try image.decodeToFit(a, png, max[0], max[1], &original);
+        defer preview.deinit(a);
+        try t.expectEqual([2]u32{ 11, 9 }, original);
+        try expectImage(preview, full.width, full.height, full.pixels);
+    }
+    try t.expectError(error.InvalidImage, image.decodeToFit(a, png, 0, 1, null));
+    const bad = try makePng(&storage, .{ .corrupt_adler = true }, &rgba_rows);
+    try t.expectError(error.InvalidImage, image.decodeToFit(a, bad, 1, 1, null));
+}
+
 test "portable decode and resize release every allocation after injected allocation failures" {
     var buf: [512]u8 = undefined;
     const png = try makePng(&buf, .{}, &rgba_rows);
     try t.checkAllAllocationFailures(a, decodeAndResize, .{png});
+    try t.checkAllAllocationFailures(a, decodeThumbnail, .{png});
 }
 
 test "wire-default slot zero, retry after allocation failure, and outgoing frame_read" {

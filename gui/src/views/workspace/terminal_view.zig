@@ -991,8 +991,9 @@ fn copySelection(c: *w.UiContext, s: *State, range: CellRange) !void {
             cells = cells[0 .. cells.len - 1];
         for (cells) |*cell| {
             if (cell.width == .SPACER_TAIL or cell.width == .SPACER_HEAD) continue;
-            if (cell.grapheme().len == 0) try out.append(a, ' ');
-            for (cell.grapheme()) |cp| {
+            const grapheme = grid.grapheme(cell);
+            if (grapheme.len == 0) try out.append(a, ' ');
+            for (grapheme) |cp| {
                 var buf: [4]u8 = undefined;
                 const len = try std.unicode.utf8Encode(std.math.cast(u21, cp) orelse 0xfffd, &buf);
                 try out.appendSlice(a, buf[0..len]);
@@ -1305,14 +1306,14 @@ const AsciiGlyphCache = struct {
     }
 };
 
-fn foregroundGlyphs(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, font: ui.text.FontSpec, ascent: f32, ink: w.Color, ascii: ?*AsciiGlyphCache) !void {
+fn foregroundGlyphs(c: *w.UiContext, cell: *const vt.Cell, grapheme: []const u32, r: w.Rect, font: ui.text.FontSpec, ascent: f32, ink: w.Color, ascii: ?*AsciiGlyphCache) !void {
     if (cell.attrs.invisible or cell.width == .SPACER_HEAD or cell.width == .SPACER_TAIL) return;
     var spec = font;
     if (cell.attrs.bold) spec.weight = .bold;
     spec.italic = cell.attrs.italic;
     const box = c.pixels(r);
     var advance: f32 = 0;
-    for (cell.grapheme()) |cp| {
+    for (grapheme) |cp| {
         if (cp == 0x200d or cp == 0xfe0f or cp == 0xfe0e) continue;
         const scalar_cp = std.math.cast(u21, cp) orelse 0xfffd;
         const g = if (ascii) |cache|
@@ -1395,10 +1396,11 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32, fin
         const row = grid.cells[y * grid.cols ..][0..grid.cols];
         for (row, 0..) |*cell, col| {
             if (cell.attrs.underline or cell.attrs.strikethrough or cell.attrs.overline) has_decorations = true;
-            if (cell.grapheme().len == 0) continue;
+            const grapheme = grid.grapheme(cell);
+            if (grapheme.len == 0) continue;
             var ink = colors.foregroundInk(cell.*);
             if (cell.attrs.dim) ink = ui.theme.mix(colors.background(cell.*) orelse colors.bg, ink, 0.58);
-            try foregroundGlyphs(c, cell, cellRect(s, col, y, if (cell.width == .WIDE) 2 else 1), font, ascent, ink, &ascii_cache);
+            try foregroundGlyphs(c, cell, grapheme, cellRect(s, col, y, if (cell.width == .WIDE) 2 else 1), font, ascent, ink, &ascii_cache);
         }
     }
     // Pass 3: emit underline / strikethrough / overline rules only if present.
@@ -1478,7 +1480,7 @@ fn drawCursor(c: *w.UiContext, s: *State, cur: vt.Cursor, cell: *const vt.Cell, 
             try c.box(r, 0, ink);
             if (opacity > 0) {
                 const glyph_ink = ui.theme.withAlpha(if (ui.theme.relativeLuminance(color) < 0.179) ui.theme.rgb(255, 255, 255) else ui.theme.rgb(0, 0, 0), opacity);
-                try foregroundGlyphs(c, cell, r, font, ascent, glyph_ink, null);
+                try foregroundGlyphs(c, cell, s.grid.?.grapheme(cell), r, font, ascent, glyph_ink, null);
                 try foregroundDecorations(c, cell, r, glyph_ink);
             }
         },
@@ -1507,7 +1509,7 @@ fn updateFindMatches(s: *State, src: *const State, a: Allocator) !void {
         const row = grid.cells[y * grid.cols ..][0..grid.cols];
         for (row, 0..) |*cell, col| {
             if (cell.width == .SPACER_TAIL or cell.width == .SPACER_HEAD) continue;
-            const g = cell.grapheme();
+            const g = grid.grapheme(cell);
             if (g.len == 0) {
                 try line_buf.append(a, ' ');
                 try byte_to_col.append(a, @intCast(col));
@@ -1754,10 +1756,10 @@ fn emptyState(c: *w.UiContext, canvas: w.Rect, s: *State, sink: Sink) !void {
 fn sameGrid(a: *const vt.Grid, b: *const vt.Grid) bool {
     if (a.cols != b.cols or a.rows != b.rows or a.scrollback_offset != b.scrollback_offset or a.total_rows != b.total_rows or
         !std.meta.eql(a.cursor, b.cursor) or !std.mem.eql(u8, a.title, b.title)) return false;
-    for (a.cells, b.cells) |left, right| {
+    for (a.cells, b.cells) |*left, *right| {
         if (left.codepoint != right.codepoint or left.width != right.width or !std.meta.eql(left.fg, right.fg) or
             !std.meta.eql(left.bg, right.bg) or !std.meta.eql(left.attrs, right.attrs) or
-            !std.mem.eql(u32, left.cluster, right.cluster)) return false;
+            ((left.has_cluster or right.has_cluster) and !std.mem.eql(u32, a.grapheme(left), b.grapheme(right)))) return false;
     }
     return true;
 }
