@@ -511,7 +511,7 @@ pub const AsyncWorker = struct {
             .wake_context = wake_context,
         };
         errdefer self.stopping.deinit();
-        self.rpc_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.fg });
+        self.rpc_thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.fg });
         errdefer {
             self.stop();
             self.rpc_thread.join();
@@ -519,7 +519,7 @@ pub const AsyncWorker = struct {
         // Dedicated snapshot lane with its own persistent v2 connection so thread
         // switches never head-of-line block behind slow git (`changes`, `git.log`,
         // `git.branches`), browser, terminal attach, or mutation RPCs.
-        self.snapshot_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.snapshot }) else null;
+        self.snapshot_thread = if (after != null) try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.snapshot }) else null;
         errdefer if (self.snapshot_thread) |thread| {
             self.stop();
             thread.join();
@@ -527,24 +527,24 @@ pub const AsyncWorker = struct {
         // Separate fast interactive settings/studio queries from multi-second probes
         // (`probe`, `computer.check_update`, `providers.quotas`) so tabs like Isolation
         // never wait behind slow background scans or stall foreground chat snapshots.
-        self.query_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.query }) else null;
+        self.query_thread = if (after != null) try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.query }) else null;
         errdefer if (self.query_thread) |thread| {
             self.stop();
             thread.join();
         };
         // Enable dedicated background-probe and terminal-input lanes for full daemon
         // workers so slow probes or heavy snapshots never head-of-line block keystrokes.
-        self.bg_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.bg }) else null;
+        self.bg_thread = if (after != null) try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.bg }) else null;
         errdefer if (self.bg_thread) |thread| {
             self.stop();
             thread.join();
         };
-        self.input_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.input }) else null;
+        self.input_thread = if (after != null) try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.input }) else null;
         errdefer if (self.input_thread) |thread| {
             self.stop();
             thread.join();
         };
-        self.event_thread = if (after) |cursor| try std.Thread.spawn(.{}, pollLoop, .{ self, cursor }) else null;
+        self.event_thread = if (after) |cursor| try std.Thread.spawn(shared.worker_thread, pollLoop, .{ self, cursor }) else null;
         return self;
     }
 
@@ -627,7 +627,7 @@ pub const AsyncWorker = struct {
                     // Isolate git/diff/file/command/browser RPCs onto their own lane so
                     // slow subprocesses (`changes`, `git.sync`, `git.action`, `git.log`)
                     // never head-of-line block interactive mutations (`run.send` on `Lane.fg`).
-                    if (self.workspace_thread == null) self.workspace_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.workspace });
+                    if (self.workspace_thread == null) self.workspace_thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.workspace });
                     if (isCoalescableWorkspaceRead(method)) {
                         while (self.workspace_pending.removeQueuedMethod(method)) |old| old.deinit();
                     }
@@ -640,7 +640,7 @@ pub const AsyncWorker = struct {
                 if (self.bg_thread != null) {
                     // Start only when a GitHub pane is used. Remote reads and mutations must
                     // not wait behind background jobs or block `run.send` on `Lane.fg`.
-                    if (self.github_thread == null) self.github_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.github });
+                    if (self.github_thread == null) self.github_thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.github });
                     self.github_pending.push(node);
                 } else {
                     self.pending.push(node);

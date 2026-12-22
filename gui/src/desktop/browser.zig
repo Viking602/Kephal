@@ -68,7 +68,7 @@ pub const Surface = struct {
         debugLog(d.io, "surface open path={s} pid={d}", .{ path, pid });
         try s.send(shm.HostMsg{ .type = "hello", .pid = pid, .role = "surface", .shm_frames = true });
         errdefer s.clear();
-        s.thread = try std.Thread.spawn(.{}, run, .{s});
+        s.thread = try std.Thread.spawn(root.app.worker_thread, run, .{s});
         return s;
     }
     fn clear(s: *Surface) void {
@@ -121,7 +121,7 @@ pub const Surface = struct {
         s.conn = conn;
         const conn_ptr: *local_stream.Conn = &s.conn.?;
         s.mutex.unlock(s.io);
-        const writer = std.Thread.spawn(.{}, writeLoop, .{ s, conn_ptr }) catch |err| {
+        const writer = std.Thread.spawn(root.app.worker_thread, writeLoop, .{ s, conn_ptr }) catch |err| {
             s.mutex.lockUncancelable(s.io);
             s.stopping = true;
             if (s.conn) |*c| c.close();

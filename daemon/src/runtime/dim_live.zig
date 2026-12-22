@@ -1067,7 +1067,7 @@ const Turn = struct {
         }
         self.mcp_binding = self.dup(&binding);
         self.lease = .{ .client = self.client, .session_id = self.session_id, .binding = self.mcp_binding };
-        self.lease_thread = std.Thread.spawn(.{}, McpLease.run, .{&self.lease}) catch null;
+        self.lease_thread = std.Thread.spawn(@import("shared").worker_thread, McpLease.run, .{&self.lease}) catch null;
     }
 
     fn detachMcp(self: *Turn) void {

@@ -991,7 +991,7 @@ pub const Engine = struct {
             .human => unreachable,
         }
         _ = self.workers.fetchAdd(1, .acq_rel);
-        const t = std.Thread.spawn(.{}, workerMain, .{j}) catch |e| {
+        const t = std.Thread.spawn(shared.worker_thread, workerMain, .{j}) catch |e| {
             _ = self.workers.fetchSub(1, .acq_rel);
             return e;
         };
@@ -1526,7 +1526,7 @@ fn runShell(j: *Job) Outcome {
     var wd: ?std.Thread = null;
     if (j.timeout_sec > 0) {
         const deadline = std.Io.Clock.awake.now(gio()).toMilliseconds() + j.timeout_sec * 1000;
-        wd = std.Thread.spawn(.{}, watchdog, .{ j, deadline }) catch null;
+        wd = std.Thread.spawn(shared.worker_thread, watchdog, .{ j, deadline }) catch null;
     }
     const term = child.wait(io);
     // wait closed the Windows handle: stop() must not use it any more.

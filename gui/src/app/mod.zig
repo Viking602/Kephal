@@ -7,6 +7,7 @@ pub const local_stream = @import("shared").local_stream;
 pub const v2_conn = @import("v2_conn.zig");
 pub const daemon = @import("daemon.zig");
 pub const worker = @import("worker.zig");
+pub const worker_thread = @import("shared").worker_thread;
 pub const protocol = @import("protocol.zig");
 pub const model_name = @import("shared").model_name;
 pub const shell_output = @import("shared").shell_output;

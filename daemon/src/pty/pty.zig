@@ -709,7 +709,7 @@ pub const PtySession = struct {
         // Reader thread holds its own reference so closing while streaming never UAFs.
         self.retain();
         if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
-        const t = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+        const t = std.Thread.spawn(shared.worker_thread, readLoop, .{self}) catch |err| {
             if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
             _ = unix_pty.kill(-pid, 9);
@@ -765,7 +765,7 @@ pub const PtySession = struct {
         self.recordResizeMarkLocked(0, opts.cols, opts.rows);
         self.retain();
         if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
-        const t = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+        const t = std.Thread.spawn(shared.worker_thread, readLoop, .{self}) catch |err| {
             if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
             return err;
@@ -948,7 +948,7 @@ pub const PtySession = struct {
         // Reader thread drains ConPTY output pipe; watcher thread closes ConPTY when child exits.
         self.retain();
         if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
-        const reader = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+        const reader = std.Thread.spawn(shared.worker_thread, readLoop, .{self}) catch |err| {
             if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
             self.stop(true);
@@ -958,7 +958,7 @@ pub const PtySession = struct {
 
         self.retain();
         if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
-        const watcher = std.Thread.spawn(.{}, winWaitLoop, .{self}) catch |err| {
+        const watcher = std.Thread.spawn(shared.worker_thread, winWaitLoop, .{self}) catch |err| {
             if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
             self.stop(true);

@@ -349,7 +349,7 @@ pub const Watcher = struct {
         errdefer if (builtin.os.tag == .windows) {
             _ = Win.CloseHandle(st.stop_event.?);
         };
-        self.thread = try std.Thread.spawn(.{}, runThread, .{st});
+        self.thread = try std.Thread.spawn(@import("app").worker_thread, runThread, .{st});
         self.state = st;
         self.active = true;
         self.signature = sig;

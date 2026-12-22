@@ -1312,7 +1312,7 @@ fn probeClaudeStatusAlloc(
         };
         var j_json: CliJob = .{ .cancel = cancel, .a = a, .path = cli_path, .flag = "--json", .env = &env };
         var j_text: CliJob = .{ .cancel = cancel, .a = a, .path = cli_path, .flag = "--text", .env = &env };
-        const t = std.Thread.spawn(.{}, CliJob.run, .{&j_text}) catch null;
+        const t = std.Thread.spawn(shared.worker_thread, CliJob.run, .{&j_text}) catch null;
         j_json.run();
         if (t) |th| th.join() else j_text.run();
         json_out = j_json.out;

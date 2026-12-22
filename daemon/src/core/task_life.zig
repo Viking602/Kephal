@@ -979,7 +979,7 @@ fn startJobLocked(d: *Daemon, spec: JobSpec) ![24]u8 {
     d.broadcastDelta(ev, .{ .runs = true, .threads = true }, spec.thread_id, .run_upsert, rb.bytes());
 
     _ = d.active_runs.fetchAdd(1, .acq_rel);
-    const th = std.Thread.spawn(.{}, jobMain, .{ d, job }) catch |e| {
+    const th = std.Thread.spawn(shared.worker_thread, jobMain, .{ d, job }) catch |e| {
         _ = d.active_runs.fetchSub(1, .acq_rel);
         return e;
     };

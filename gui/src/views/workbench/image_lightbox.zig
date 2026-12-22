@@ -212,7 +212,7 @@ const AsyncDecoder = struct {
         const self = try a.create(AsyncDecoder);
         errdefer a.destroy(self);
         self.* = .{ .allocator = a, .io = io, .http = .init(a, io, .{ .max_idle = 8 }), .window = window, .thread = undefined };
-        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        self.thread = try std.Thread.spawn(@import("app").worker_thread, workerLoop, .{self});
         return self;
     }
 

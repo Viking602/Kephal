@@ -341,7 +341,7 @@ pub const LoopbackServer = struct {
             .port = server.socket.address.getPort(),
             .opts = opts,
         };
-        self.thread = try std.Thread.spawn(.{}, acceptLoop, .{ self, ctx, handler });
+        self.thread = try std.Thread.spawn(@import("shared").worker_thread, acceptLoop, .{ self, ctx, handler });
         return self;
     }
 
@@ -389,7 +389,7 @@ pub const LoopbackServer = struct {
                 return;
             }
             if (self.opts.concurrent and self.track(stream)) {
-                if (std.Thread.spawn(.{}, connMain, .{ self, stream, ctx, handler })) |t| {
+                if (std.Thread.spawn(@import("shared").worker_thread, connMain, .{ self, stream, ctx, handler })) |t| {
                     t.detach();
                     continue;
                 } else |_| {

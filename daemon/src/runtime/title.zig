@@ -600,7 +600,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, data_dir: []const u8, model: []c
         .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
-    const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
+    const wd_thread = if (wd != null) (std.Thread.spawn(shared.worker_thread, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
         child.kill(io);
@@ -835,7 +835,7 @@ fn runClaudeTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const
         .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
-    const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
+    const wd_thread = if (wd != null) (std.Thread.spawn(shared.worker_thread, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
         child.kill(io);
@@ -910,7 +910,7 @@ fn runPiTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8,
         .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
-    const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
+    const wd_thread = if (wd != null) (std.Thread.spawn(shared.worker_thread, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
         child.kill(io);
@@ -967,7 +967,7 @@ fn runAgyTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8
         .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
-    const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
+    const wd_thread = if (wd != null) (std.Thread.spawn(shared.worker_thread, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
         child.kill(io);

@@ -18,6 +18,35 @@ pub const origin = @import("origin.zig");
 pub const attachment = @import("attachment.zig");
 pub const account = @import("account.zig");
 
+/// Zig 0.17.1 passes stack_size as NtCreateThreadEx's initial commit.
+/// Leave the executable's stack reserve in place and let Windows grow it
+/// on demand. On pthreads this option is the stack *limit*, so keep Zig's
+/// default there, including for workers that parse deeply nested data.
+pub const worker_thread: @import("std").Thread.SpawnConfig = switch (@import("builtin").os.tag) {
+    .windows => .{ .stack_size = 64 * 1024 },
+    else => .{},
+};
+
+test "worker stacks grow beyond the initial Windows commit" {
+    const std = @import("std");
+    if (@import("builtin").os.tag != .windows)
+        return std.testing.expectEqual(std.Thread.SpawnConfig.default_stack_size, worker_thread.stack_size);
+    const Probe = struct {
+        noinline fn touch(pages: *volatile [320 * 1024]u8) void {
+            for (0..80) |i| pages[i * 4096] = @intCast(i);
+        }
+        fn run(result: *u8) void {
+            var pages: [320 * 1024]u8 = undefined;
+            touch(&pages);
+            result.* = pages[79 * 4096];
+        }
+    };
+    var result: u8 = 0;
+    const thread = try std.Thread.spawn(worker_thread, Probe.run, .{&result});
+    thread.join();
+    try std.testing.expectEqual(79, result);
+}
+
 test {
     _ = HttpClient;
     _ = time;

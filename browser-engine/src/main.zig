@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) void {
     const a = init.gpa;
     const args = init.minimal.args.toSlice(init.arena.allocator()) catch &.{};
 
-    var threaded = std.Io.Threaded.init(a, .{});
+    var threaded = std.Io.Threaded.init(a, .{ .stack_size = @import("shared").worker_thread.stack_size });
     defer threaded.deinit();
     const io = threaded.io();
 

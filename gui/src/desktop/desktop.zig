@@ -706,7 +706,7 @@ pub const Desktop = struct {
     pub fn ensure(d: *Desktop, mode: Launch) !void {
         if (d.quit or d.starter != null) return;
         d.start_done.store(false, .release);
-        d.starter = try std.Thread.spawn(.{}, startDaemon, .{ d, mode });
+        d.starter = try std.Thread.spawn(app.worker_thread, startDaemon, .{ d, mode });
     }
     fn startDaemon(d: *Desktop, mode: Launch) void {
         d.start_error = null;
@@ -1228,7 +1228,7 @@ pub const Desktop = struct {
     pub fn startOsFontsPrefetch(d: *Desktop) void {
         if (d.os_fonts_loaded or d.os_fonts_thread != null) return;
         d.os_fonts_ready.store(false, .release);
-        d.os_fonts_thread = std.Thread.spawn(.{}, loadOsFontsWorker, .{d}) catch null;
+        d.os_fonts_thread = std.Thread.spawn(app.worker_thread, loadOsFontsWorker, .{d}) catch null;
     }
     pub fn ensureOsFonts(d: *Desktop) void {
         if (d.os_fonts_loaded) return;

@@ -134,7 +134,7 @@ pub const Engine = struct {
 
     pub fn arm(self: *Engine, d: *Daemon) !void {
         if (self.closing or d.stopping.load(.acquire) or d.draining.load(.acquire)) return error.DaemonRestarting;
-        if (self.timer == null) self.timer = try std.Thread.spawn(.{}, timerMain, .{ self, d });
+        if (self.timer == null) self.timer = try std.Thread.spawn(@import("shared").worker_thread, timerMain, .{ self, d });
         self.alarm.signal(io());
     }
 
@@ -216,7 +216,7 @@ pub const Engine = struct {
         errdefer store.exec(&d.store, "UPDATE bot_messages SET role='queued' WHERE id=?", &.{job.message_id}) catch {};
         _ = d.active_bot_jobs.fetchAdd(1, .acq_rel);
         errdefer _ = d.active_bot_jobs.fetchSub(1, .acq_rel);
-        const th = try std.Thread.spawn(.{}, Job.worker, .{job});
+        const th = try std.Thread.spawn(@import("shared").worker_thread, Job.worker, .{job});
         th.detach();
     }
 

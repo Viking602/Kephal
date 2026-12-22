@@ -1437,7 +1437,7 @@ pub const Daemon = struct {
                 .branch = jsonGetStr(t_obj, "ForkedFrom").len > 0,
             };
             _ = self.active_runs.fetchAdd(1, .acq_rel);
-            if (std.Thread.spawn(.{}, runWorkerEntry, .{ self, spec })) |worker_thr| {
+            if (std.Thread.spawn(shared.worker_thread, runWorkerEntry, .{ self, spec })) |worker_thr| {
                 worker_thr.detach();
             } else |_| {
                 _ = self.active_runs.fetchSub(1, .acq_rel);
@@ -4373,7 +4373,7 @@ pub const Daemon = struct {
             // that has not started running yet.
             ctx.* = .{ .daemon = self, .conn = conn, .peer_pid = conn.peerPid() };
             self.registerClient(ctx);
-            const t = std.Thread.spawn(.{}, handleConnection, .{ctx}) catch {
+            const t = std.Thread.spawn(shared.worker_thread, handleConnection, .{ctx}) catch {
                 self.closeClient(ctx);
                 continue;
             };

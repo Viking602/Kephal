@@ -1377,7 +1377,7 @@ fn dispatchLine(s: *Server, sink: *Sink, line: []const u8) void {
     if (isSlow(line)) spawn: {
         const copy = s.a.dupe(u8, line) catch break :spawn;
         _ = s.in_flight.fetchAdd(1, .acq_rel);
-        const t = std.Thread.spawn(.{}, worker, .{ s, sink, copy }) catch {
+        const t = std.Thread.spawn(shared.worker_thread, worker, .{ s, sink, copy }) catch {
             _ = s.in_flight.fetchSub(1, .acq_rel);
             s.a.free(copy);
             break :spawn;

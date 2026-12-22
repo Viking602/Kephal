@@ -756,7 +756,7 @@ pub fn spawnDaemon(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const
 /// so the daemon stops when the parent process exits, also after a crash.
 pub fn exitWithParent(data_dir: []const u8) !void {
     const dir = try std.heap.smp_allocator.dupe(u8, data_dir);
-    const t = try std.Thread.spawn(.{}, watchParent, .{dir});
+    const t = try std.Thread.spawn(shared.worker_thread, watchParent, .{dir});
     t.detach();
 }
 

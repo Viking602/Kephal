@@ -173,7 +173,7 @@ const StderrCapture = struct {
     const max_bytes: usize = 16 << 10;
 
     fn start(self: *StderrCapture) void {
-        self.thread = std.Thread.spawn(.{}, drainLoop, .{self}) catch null;
+        self.thread = std.Thread.spawn(shared.worker_thread, drainLoop, .{self}) catch null;
     }
 
     fn drainLoop(self: *StderrCapture) void {
@@ -2105,7 +2105,7 @@ fn runCodexLive(
                 pa.deinit(st.a);
                 return;
             };
-            pa.thread = std.Thread.spawn(.{}, waitAskThread, .{ st, pa }) catch null;
+            pa.thread = std.Thread.spawn(shared.worker_thread, waitAskThread, .{ st, pa }) catch null;
             if (pa.thread == null) {
                 pa.settled.store(true, .release);
                 _ = warm_pool.runtime_asks.remove(gate_a, &pa.card_id);
@@ -4205,7 +4205,7 @@ pub fn runOpenCodeEphemeral(
         }
     };
     var watch: Watch = .{ .pid = child.id, .timeout_ms = timeout_ms };
-    const watch_thread = std.Thread.spawn(.{}, Watch.run, .{&watch}) catch null;
+    const watch_thread = std.Thread.spawn(shared.worker_thread, Watch.run, .{&watch}) catch null;
     defer {
         watch.done.store(true, .release);
         if (watch_thread) |t| t.join();

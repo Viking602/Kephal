@@ -174,7 +174,7 @@ fn acceptLoop(ctx: *AcceptCtx) void {
             .ch = ch,
             .queue = ctx.queue,
         };
-        if (std.Thread.spawn(.{}, readClientLoop, .{rctx})) |th| {
+        if (std.Thread.spawn(shared.worker_thread, readClientLoop, .{rctx})) |th| {
             th.detach();
         } else |_| {
             ctx.a.destroy(rctx);
@@ -293,7 +293,7 @@ pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !v
         .listener = &listener,
         .queue = &queue,
     };
-    const accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{&accept_ctx});
+    const accept_thread = try std.Thread.spawn(shared.worker_thread, acceptLoop, .{&accept_ctx});
     accept_thread.detach();
 
     const start_ms = platform.nowMs(io);

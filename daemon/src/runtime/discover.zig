@@ -1415,7 +1415,7 @@ fn probeCodexModelsJsonAlloc(
         .env = &env,
         .timeout_ms = @min(@max(timeout_ms, 2500), 12_000),
     };
-    var dbg_th = std.Thread.spawn(.{}, DebugJob.run, .{&dbg_job}) catch null;
+    var dbg_th = std.Thread.spawn(shared.worker_thread, DebugJob.run, .{&dbg_job}) catch null;
     defer {
         if (dbg_th) |th| th.join();
         var kit = dbg_job.windows.keyIterator();
@@ -2572,9 +2572,9 @@ fn probeRuntimeAlloc(
         std.mem.eql(u8, spec.id, "claude") or
         std.mem.eql(u8, spec.id, "pi") or
         spec.models_argv.len > 0);
-    const latest_th = if (probe_network) std.Thread.spawn(.{}, LatestJob.run, .{&latest_job}) catch null else null;
-    const auth_th = std.Thread.spawn(.{}, AuthJob.run, .{&auth_job}) catch null;
-    const models_th = if (want_models) std.Thread.spawn(.{}, ModelsJob.run, .{&models_job}) catch null else null;
+    const latest_th = if (probe_network) std.Thread.spawn(shared.worker_thread, LatestJob.run, .{&latest_job}) catch null else null;
+    const auth_th = std.Thread.spawn(shared.worker_thread, AuthJob.run, .{&auth_job}) catch null;
+    const models_th = if (want_models) std.Thread.spawn(shared.worker_thread, ModelsJob.run, .{&models_job}) catch null else null;
 
     // Join all workers before returning a verification error: their arguments
     // borrow the path, environment and stack of this probe.
@@ -2997,7 +2997,7 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
             if (p.value == .object) cached[i] = p.value.object.get(spec.id);
         }
         if (only.len > 0 and !std.mem.eql(u8, only, spec.id) and cached[i] != null) continue;
-        threads[i] = std.Thread.spawn(.{}, ProbeJob.run, .{&jobs[i]}) catch blk: {
+        threads[i] = std.Thread.spawn(shared.worker_thread, ProbeJob.run, .{&jobs[i]}) catch blk: {
             jobs[i].run();
             break :blk null;
         };

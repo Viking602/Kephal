@@ -43,7 +43,7 @@ pub const PooledStderr = struct {
     pub fn create(a: Allocator, io: std.Io, file: std.Io.File) !*PooledStderr {
         const self = try a.create(PooledStderr);
         self.* = .{ .a = a, .io = io, .file = file };
-        self.thread = std.Thread.spawn(.{}, drainLoop, .{self}) catch null;
+        self.thread = std.Thread.spawn(@import("shared").worker_thread, drainLoop, .{self}) catch null;
         return self;
     }
 
@@ -189,7 +189,7 @@ pub const IdleReaper = struct {
     thread: std.Thread = undefined,
 
     pub fn start(self: *IdleReaper) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try std.Thread.spawn(@import("shared").worker_thread, run, .{self});
     }
 
     pub fn stop(self: *IdleReaper) void {

@@ -501,7 +501,7 @@ pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const
     defer bridge.deinit();
     var queue: LineQueue = .{ .a = a };
     defer queue.deinit();
-    const worker = try std.Thread.spawn(.{}, serveQueue, .{ &bridge, &queue });
+    const worker = try std.Thread.spawn(shared.worker_thread, serveQueue, .{ &bridge, &queue });
     defer {
         bridge.cancelRequest(null);
         queue.close();

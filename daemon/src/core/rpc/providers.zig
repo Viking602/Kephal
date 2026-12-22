@@ -186,7 +186,7 @@ pub fn syncOnForcedProbe(d: *Daemon, runtime: []const u8) bool {
 /// caller joins the thread before the daemon is freed.
 pub fn startStartupSync(d: *Daemon) ?std.Thread {
     if (!auto_sync_enabled) return null;
-    return std.Thread.spawn(.{}, startupSyncMain, .{d}) catch null;
+    return std.Thread.spawn(@import("shared").worker_thread, startupSyncMain, .{d}) catch null;
 }
 
 fn startupSyncMain(d: *Daemon) void {
@@ -208,7 +208,7 @@ pub const QuotaPoller = struct {
         const self = try a.create(QuotaPoller);
         errdefer a.destroy(self);
         self.* = .{ .d = d };
-        self.thread = try std.Thread.spawn(.{}, loop, .{self});
+        self.thread = try std.Thread.spawn(@import("shared").worker_thread, loop, .{self});
         return self;
     }
 
