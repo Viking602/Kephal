@@ -247,7 +247,7 @@ jobs:
 
       - name: Compare macOS workbench memory when the benchmark changes
         if: runner.os == 'macOS' && github.event_name == 'pull_request'
-        timeout-minutes: 35
+        timeout-minutes: 60
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -299,7 +299,7 @@ jobs:
             KEPHAL_PROFILE_STARTUP=1 "$2" --data-dir "$data" --daemon-exe "$data/no-daemon" >"$data/gui.log" 2>&1 &
             app=$!
             trap 'kill "$app" "$server" 2>/dev/null || true; tail -150 "$data/gui.log"' EXIT
-            python3 scripts/gui-memory.py sample "$app" --live "$data" --seconds 600 > "$previous/$label.json"
+            python3 scripts/gui-memory.py sample "$app" --live "$data" --seconds 1500 > "$previous/$label.json"
             grep -q 'frame#' "$data/gui.log"
             kill "$app"
             wait "$app" || true
