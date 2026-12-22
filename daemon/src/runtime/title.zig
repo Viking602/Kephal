@@ -562,10 +562,13 @@ pub fn runEphemeralTurnAlloc(
 fn runCodexTitle(a: Allocator, exe: []const u8, data_dir: []const u8, model: []const u8, cwd: []const u8, prompt: []const u8, collector: *TitleCollector) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
 
-    var env = try executor.buildChildEnv(a);
+    var host_env = try executor.buildChildEnv(a);
+    defer host_env.deinit();
+    var env = try host_env.clone(a);
     defer env.deinit();
     const sqlite_home = try @import("codex_profile.zig").configureServer(a, io, data_dir, .ephemeral, &env);
     defer a.free(sqlite_home);
+    defer @import("codex_profile.zig").syncBack(a, io, data_dir, .ephemeral, &host_env);
 
     const argv = [_][]const u8{
         exe,

@@ -2316,10 +2316,16 @@ fn consume(d: *D, node: *const Item) !void {
                 try d.rpc("probe", p.ProbeParams{ .Runtime = "pi" });
             }
             if (auth_finished) {
-                if (auth_finished_rt.len > 0)
-                    try d.rpc("probe", p.ProbeParams{ .Runtime = auth_finished_rt, .Force = true })
-                else
+                if (auth_finished_rt.len > 0) {
+                    if (same(auth_finished_rt, "codex")) {
+                        // Show daemon's fast local auth.json refresh immediately while
+                        // the full live quota/models probe runs in the background.
+                        try d.rpc("probe", p.ProbeParams{ .Runtime = auth_finished_rt, .CachedOnly = true });
+                    }
+                    try d.rpc("probe", p.ProbeParams{ .Runtime = auth_finished_rt, .Force = true });
+                } else {
                     try d.rpc("probe", p.ProbeParams{ .Force = true });
+                }
             }
             if (quota_dirty and !d.store.refresh_catalog) {
                 try d.rpc("probe", p.ProbeParams{ .CachedOnly = true });

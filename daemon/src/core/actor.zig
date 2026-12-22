@@ -218,7 +218,9 @@ pub const Daemon = struct {
     fn onRuntimeAuthChanged(ctx: *anyopaque, runtime_id: []const u8, finished: bool) void {
         const self: *Daemon = @ptrCast(@alignCast(ctx));
         if (self.stopping.load(.acquire)) return;
-        if (finished and std.mem.eql(u8, runtime_id, "pi")) self.refreshPiAccount() catch {};
+        if (finished and (std.mem.eql(u8, runtime_id, "pi") or std.mem.eql(u8, runtime_id, "codex"))) {
+            self.refreshLocalAccount(runtime_id) catch {};
+        }
         const io = std.Io.Threaded.global_single_threaded.io();
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
@@ -227,9 +229,9 @@ pub const Daemon = struct {
         self.event_cv.broadcast(io);
     }
 
-    // Publish Pi's local auth.json state before the GUI sees RuntimeAuthFinished.
-    // A model or release check may still be blocked on the network.
-    fn refreshPiAccount(self: *Daemon) !void {
+    // Publish a runtime's local auth.json state (Pi / Codex) before the GUI sees
+    // RuntimeAuthFinished. A full model or quota probe may still be on the network.
+    fn refreshLocalAccount(self: *Daemon, runtime_id: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -237,7 +239,7 @@ pub const Daemon = struct {
         defer self.allocator.free(settings);
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, settings, .{});
         const env = try discover.Env.initProcess(a);
-        const status = try auth_probe.probeRuntimeStatusAlloc(a, "pi", "", &env.map, root, self.data_dir, 0, false, &self.stopping);
+        const status = try auth_probe.probeRuntimeStatusAlloc(a, runtime_id, "", &env.map, root, self.data_dir, 0, false, &self.stopping);
         const account = status.account orelse return;
         const account_json = try account.toJsonAlloc(a);
 
@@ -247,9 +249,10 @@ pub const Daemon = struct {
         if (self.stopping.load(.acquire) or !std.mem.eql(u8, settings, self.settings_json)) return;
         var map = try std.json.parseFromSliceLeaky(std.json.Value, a, self.probe_json, .{});
         if (map != .object) return;
-        const pi = map.object.getPtr("pi") orelse return;
-        if (pi.* != .object) return;
-        try pi.object.put(a, "Account", try std.json.parseFromSliceLeaky(std.json.Value, a, account_json, .{}));
+        const entry = map.object.getPtr(runtime_id) orelse return;
+        if (entry.* != .object) return;
+        try entry.object.put(a, "Account", try std.json.parseFromSliceLeaky(std.json.Value, a, account_json, .{}));
+        if (!account.isUsable()) _ = entry.object.swapRemove("Quota");
         const updated = try std.json.Stringify.valueAlloc(self.allocator, map, .{});
         self.allocator.free(self.probe_json);
         self.probe_json = updated;
@@ -2479,7 +2482,7 @@ pub const Daemon = struct {
             const is_logout = std.mem.eql(u8, method, "runtime.auth.logout");
             const exe = try self.resolveRuntimeExeForAuthAlloc(rt);
             defer a.free(exe);
-            const settings = if (std.mem.eql(u8, rt, "pi")) try self.snapshotSettingsJsonAlloc() else null;
+            const settings = if (std.mem.eql(u8, rt, "pi") or std.mem.eql(u8, rt, "codex")) try self.snapshotSettingsJsonAlloc() else null;
             defer if (settings) |s| a.free(s);
             try self.auth_mgr.startAction(rt, prov, p.value.CredentialID, exe, is_logout, p.value.NoBrowser or p.value.no_browser, settings orelse "{}");
             return .{ .codec = .json, .body = try self.auth_mgr.statusJsonAlloc(a) };

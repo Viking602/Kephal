@@ -1360,10 +1360,15 @@ fn probeCodexModelsJsonAlloc(
 ) ![]u8 {
     const io = workspace.sharedProcIo();
 
-    var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
+    var host_env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
+    defer host_env.deinit();
+    var env = try host_env.clone(a);
     defer env.deinit();
     const sqlite_home = try @import("codex_profile.zig").configureServer(a, io, data_dir, .probe, &env);
     defer a.free(sqlite_home);
+    // Registered before child/dbg_th defers so LIFO order joins both child
+    // processes first and then promotes any refreshed OAuth token back to host.
+    defer @import("codex_profile.zig").syncBack(a, io, data_dir, .probe, &host_env);
 
     // Run `codex debug models` concurrently to retrieve exact context window limits per slug.
     const DebugJob = struct {
@@ -2612,24 +2617,35 @@ fn probeRuntimeAlloc(
             models_job.out = &.{};
         }
         // Cross-validate live model probe auth errors against account status for single-account runtimes.
+        // If `auth_job` already proved live upstream auth (e.g. fetched fresh quota after a transparent
+        // token refresh), do not let an earlier racing model-list 401 mark the account expired.
         if (models_job.auth_error != .none and !std.mem.eql(u8, spec.id, "pi") and !std.mem.eql(u8, spec.id, "opencode")) {
-            if (res.account == null) res.account = .{};
-            const acc = &res.account.?;
-            if (!acc.isExpired()) {
-                const code = if (models_job.auth_error == .verification_required) "verification_required" else "expired";
-                const msg = if (models_job.auth_error == .verification_required)
-                    "Account requires verification. Sign in again to restore access."
-                else
-                    "Account session expired or unauthorized. Sign in again.";
-                acc.markExpired(a, code, msg) catch {};
-            }
-            if (res.quota) |*q| {
-                q.deinit(a);
-                res.quota = null;
-            }
-            if (res.models_json.len > 0) {
-                a.free(res.models_json);
-                res.models_json = &.{};
+            const auth_proved_live = res.quota != null and if (res.account) |acc| acc.isUsable() else false;
+            if (auth_proved_live) {
+                if (std.mem.eql(u8, spec.id, "codex") and res.models_json.len == 0) {
+                    if (probeCodexModelsJsonAlloc(a, path, child_env, settings, data_dir, @min(@max(timeout_ms, 3000), 12_000), cancel)) |retried| {
+                        res.models_json = retried;
+                    } else |_| {}
+                }
+            } else {
+                if (res.account == null) res.account = .{};
+                const acc = &res.account.?;
+                if (!acc.isExpired()) {
+                    const code = if (models_job.auth_error == .verification_required) "verification_required" else "expired";
+                    const msg = if (models_job.auth_error == .verification_required)
+                        "Account requires verification. Sign in again to restore access."
+                    else
+                        "Account session expired or unauthorized. Sign in again.";
+                    acc.markExpired(a, code, msg) catch {};
+                }
+                if (res.quota) |*q| {
+                    q.deinit(a);
+                    res.quota = null;
+                }
+                if (res.models_json.len > 0) {
+                    a.free(res.models_json);
+                    res.models_json = &.{};
+                }
             }
         }
     }

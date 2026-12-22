@@ -45,6 +45,9 @@ fn quotaReset(ctx: *const rpc.Ctx) ![]u8 {
     defer if (settings) |*s| s.deinit();
     var env = try auth.buildRuntimeEnvAlloc(a, &base_env, if (settings) |s| s.value else null, "codex", &.{});
     defer env.deinit();
+    const codex_profile = @import("../../runtime/codex_profile.zig");
+    codex_profile.reconcileHostFromProfiles(a, io(), d.data_dir, &env);
+    defer codex_profile.syncBack(a, io(), d.data_dir, .probe, &env);
 
     // Probes that started before the reset finish first, so their older usage cannot
     // replace the new balance. New probes wait for the reset. Lock order: probe_mu, actor_mu.

@@ -1762,9 +1762,20 @@ fn runCodexLive(
     const effective_model = if (route) |r| (r.upstream_model orelse spec.model) else spec.model;
     const route_fp: u64 = if (route) |r| r.fingerprint else 0;
 
+    var host_env = try child_env.clone(a);
+    defer host_env.deinit();
+    // Reconcile/sync Codex home auth before warm-pool lookup so a refreshed token
+    // is already on disk for warm reuse and account switches never reuse stale servers.
+    if (daemon.data_dir.len > 0 and !std.mem.eql(u8, daemon.data_dir, ":memory:")) {
+        if (codex_profile.prepare(a, io, daemon.data_dir, .home, &host_env)) |prepared_home| {
+            a.free(prepared_home);
+        } else |_| {}
+    }
+    const auth_fp = codex_profile.authIdentityFingerprint(a, io, &host_env);
+
     const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
-    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}", .{
-        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp, @intFromBool(cua_enabled), daemon.data_dir,
+    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}\x00{x}", .{
+        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp, @intFromBool(cua_enabled), daemon.data_dir, auth_fp,
     });
     defer a.free(pool_key);
 
@@ -1894,6 +1905,7 @@ fn runCodexLive(
         } else {
             discardWarmEntry(a, daemon, spec, sink, entry);
         }
+        codex_profile.syncBack(a, io, daemon.data_dir, .home, &host_env);
     }
 
     var codex_rt = try reg.codex.CodexAdapter.init(a, exe);

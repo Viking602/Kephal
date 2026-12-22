@@ -892,10 +892,43 @@ pub fn parseCodexRateLimitsResultAlloc(a: Allocator, result_obj: std.json.Object
     };
 }
 
+/// Fast read-only check for whether host Codex `auth.json` has a non-empty OAuth refresh token.
+fn codexAuthHasRefreshToken(a: Allocator, env: *const std.process.Environ.Map) bool {
+    const auth_path = (codexAuthPathAlloc(a, env) catch return false) orelse return false;
+    defer a.free(auth_path);
+    const raw = readFileLimitedAlloc(a, auth_path, 256 << 10) orelse return false;
+    defer a.free(raw);
+    const Tokens = struct { refresh_token: ?[]const u8 = null };
+    const Doc = struct { tokens: ?Tokens = null };
+    const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    const tok = parsed.value.tokens orelse return false;
+    return std.mem.trim(u8, optStr(tok.refresh_token), " \t\r\n").len > 0;
+}
+
+/// Terminal OAuth revocation errors that cannot be recovered via `refreshToken: true`.
+pub fn looksLikeHardAuthRevocation(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for ([_][]const u8{
+        "invalid_grant",
+        "refresh_token_reused",
+        "invalid refresh token",
+        "refresh token expired",
+        "refresh token revoked",
+        "account_deactivated",
+        "account deactivated",
+        "account suspended",
+    }) |needle| {
+        if (containsIgnoreCase(text, needle)) return true;
+    }
+    return false;
+}
+
 const CodexAppServerProbe = struct {
     quota: ?QuotaInfo = null,
     auth_failed: bool = false,
     auth_error: []u8 = &.{},
+    refreshed: bool = false,
 
     fn deinit(self: *CodexAppServerProbe, a: Allocator) void {
         if (self.quota) |*q| q.deinit(a);
@@ -909,17 +942,18 @@ pub fn inspectCodexAppServerResponseAlloc(a: Allocator, id_num: i64, root: std.j
         defer a.free(err_msg);
         if (looksLikeAuthFailure(err_msg)) {
             out.auth_failed = true;
-            if (out.auth_error.len == 0) out.auth_error = a.dupe(u8, err_msg) catch &.{};
+            if (out.auth_error.len > 0) a.free(out.auth_error);
+            out.auth_error = a.dupe(u8, err_msg) catch &.{};
         }
         return;
     }
     const rv = root.get("result") orelse return;
     if (rv != .object) return;
-    if (id_num == 2) {
+    if (id_num == 2 or id_num == 5) {
         if (out.quota == null) {
             out.quota = parseCodexRateLimitsResultAlloc(a, rv.object) catch null;
         }
-    } else if (id_num == 3) {
+    } else if (id_num == 3 or id_num == 4) {
         // `account/read`: `{ "account": null, "requiresOpenaiAuth": true }` means Codex rejects the stored session.
         const req_auth = if (rv.object.get("requiresOpenaiAuth")) |v| (v == .bool and v.bool) else false;
         const has_acc = if (rv.object.get("account")) |v| (v != .null) else true;
@@ -935,8 +969,9 @@ pub fn inspectCodexAppServerResponseAlloc(a: Allocator, id_num: i64, root: std.j
 fn probeCodexAppServerAlloc(
     a: Allocator,
     cli_path: []const u8,
-    env: *std.process.Environ.Map,
+    host_env: *const std.process.Environ.Map,
     data_dir: []const u8,
+    can_refresh: bool,
     cancel: command.Cancel,
 ) CodexAppServerProbe {
     var out: CodexAppServerProbe = .{};
@@ -945,16 +980,18 @@ fn probeCodexAppServerAlloc(
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
-    const sqlite_home = @import("codex_profile.zig").configureServer(temp, io, data_dir, .probe, env) catch return out;
 
-    var batch_env: ?std.process.Environ.Map = null;
-    defer if (batch_env) |*e| e.deinit();
+    // Clone host_env so configuring the isolated `.probe` CODEX_HOME never
+    // mutates the caller's environment (needed for fallback host checks & syncBack).
+    var child_env = host_env.clone(a) catch return out;
+    defer child_env.deinit();
+    const sqlite_home = @import("codex_profile.zig").configureServer(temp, io, data_dir, .probe, &child_env) catch return out;
+
     const ext = std.fs.path.extension(cli_path);
     var argv_list: std.ArrayList([]const u8) = .empty;
     if (is_windows and (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))) {
-        batch_env = env.clone(a) catch return out;
         const quoted = std.fmt.allocPrint(temp, "\"{s}\"", .{cli_path}) catch return out;
-        batch_env.?.put("KEPHAL_PROBE_CLI", quoted) catch return out;
+        child_env.put("KEPHAL_PROBE_CLI", quoted) catch return out;
         const system = std.unicode.wtf16LeToWtf8Alloc(temp, std.os.windows.getSystemDirectoryWtf16Le()) catch return out;
         const cmd = std.fs.path.join(temp, &.{ system, "cmd.exe" }) catch return out;
         argv_list.appendSlice(temp, &.{ cmd, "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%" }) catch return out;
@@ -966,7 +1003,7 @@ fn probeCodexAppServerAlloc(
     if (command.canceled(cancel)) return out;
     var child = std.process.spawn(io, .{
         .argv = argv_list.items,
-        .environ_map = if (batch_env) |*e| e else env,
+        .environ_map = &child_env,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -974,12 +1011,18 @@ fn probeCodexAppServerAlloc(
         .create_no_window = true,
     }) catch return out;
 
+    // Defer syncBack BEFORE watch.finish so LIFO order kills/waits the child
+    // first and then promotes any refreshed OAuth token back to host auth.json.
+    defer @import("codex_profile.zig").syncBack(temp, io, data_dir, .probe, host_env);
+
     var watch: command.Watch = undefined;
-    watch.start(&child, io, 7_000, cancel) catch return out;
+    watch.start(&child, io, 9_000, cancel) catch return out;
     defer watch.finish(&child);
 
     const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
     const req2 = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n";
+    const req4_refresh = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"account/read\",\"params\":{\"refreshToken\":true}}\n";
+    const req5_quota = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
 
     var stdin_file = child.stdin orelse return out;
     var stdout_file = child.stdout orelse return out;
@@ -990,6 +1033,7 @@ fn probeCodexAppServerAlloc(
     var sent_req2 = false;
     var got_id2 = false;
     var got_id3 = false;
+    var retried_refresh = false;
     var read_chunk: [4096]u8 = undefined;
 
     while (true) {
@@ -1013,6 +1057,32 @@ fn probeCodexAppServerAlloc(
                                 inspectCodexAppServerResponseAlloc(a, id_num, parsed.value.object, &out);
                                 if (id_num == 2) got_id2 = true;
                                 if (id_num == 3) got_id3 = true;
+                                if (got_id2 and got_id3) {
+                                    if (out.auth_failed and can_refresh and !retried_refresh and !looksLikeHardAuthRevocation(out.auth_error)) {
+                                        // Recoverable 401 (e.g. expired access_token while refresh_token is valid):
+                                        // ask Codex to refresh once before declaring the session expired.
+                                        retried_refresh = true;
+                                        out.auth_failed = false;
+                                        stdin_file.writeStreamingAll(io, req4_refresh) catch {
+                                            out.auth_failed = true;
+                                            return out;
+                                        };
+                                    } else {
+                                        return out;
+                                    }
+                                }
+                            } else if (id_num == 4 and retried_refresh) {
+                                inspectCodexAppServerResponseAlloc(a, id_num, parsed.value.object, &out);
+                                if (out.auth_failed) return out;
+                                out.refreshed = true;
+                                if (out.auth_error.len > 0) {
+                                    a.free(out.auth_error);
+                                    out.auth_error = &.{};
+                                }
+                                stdin_file.writeStreamingAll(io, req5_quota) catch return out;
+                            } else if (id_num == 5 and retried_refresh) {
+                                inspectCodexAppServerResponseAlloc(a, id_num, parsed.value.object, &out);
+                                return out;
                             }
                         }
                     }
@@ -1021,7 +1091,6 @@ fn probeCodexAppServerAlloc(
             const rest = line_buf.items.len - (nl + 1);
             if (rest > 0) std.mem.copyForwards(u8, line_buf.items[0..rest], line_buf.items[nl + 1 ..]);
             line_buf.items.len = rest;
-            if (got_id2 and got_id3) return out;
         }
     }
     return out;
@@ -1030,12 +1099,13 @@ fn probeCodexAppServerAlloc(
 fn probeCodexStatusAlloc(
     a: Allocator,
     cli_path: []const u8,
-    env: *std.process.Environ.Map,
+    env: *const std.process.Environ.Map,
     data_dir: []const u8,
     allow_cli: bool,
     cancel: command.Cancel,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
+    @import("codex_profile.zig").reconcileHostFromProfiles(a, @import("../workspace/workspace.zig").sharedProcIo(), data_dir, env);
     var acc_opt = try readCodexLocalAccountAlloc(a, env);
     errdefer if (acc_opt) |*acc| acc.deinit(a);
     // Fallback for OS-keyring-only Codex login stores (`codex login status`).
@@ -1073,8 +1143,16 @@ fn probeCodexStatusAlloc(
     if (acc_opt) |*acc| {
         acc.checked_at = now_s;
         if (acc.isUsable() and allow_cli and cli_path.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "api_key")) {
-            var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir, cancel);
+            const can_refresh = codexAuthHasRefreshToken(a, env);
+            var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir, can_refresh, cancel);
             defer live.deinit(a);
+            if (live.refreshed) {
+                if (try readCodexLocalAccountAlloc(a, env)) |fresh| {
+                    acc.deinit(a);
+                    acc.* = fresh;
+                    acc.checked_at = now_s;
+                }
+            }
             if (live.auth_failed) {
                 const msg = if (live.auth_error.len > 0) live.auth_error else "Codex session expired or unauthorized. Sign in again.";
                 try acc.markExpired(a, "expired", msg);
@@ -1088,7 +1166,7 @@ fn probeCodexStatusAlloc(
                 acc_opt = null;
                 return .{ .account = res_acc, .quota = q };
             }
-            // If app-server returned no quota and no explicit error, verify with fast `codex login status`.
+            // If app-server returned no quota and no explicit error, verify against the unmutated host env.
             if (runCliAlloc(a, cli_path, &.{ "login", "status" }, 3_000, env, null, cancel)) |run_val| {
                 var run = run_val;
                 defer run.deinit(a);
@@ -1321,7 +1399,9 @@ fn probeClaudeStatusAlloc(
         text_err = j_text.err_out;
     }
 
-    var acc = (try parseClaudeAuthJsonAlloc(a, json_out)) orelse AccountInfo{};
+    const parsed_json_acc = try parseClaudeAuthJsonAlloc(a, json_out);
+    const cli_parsed_json = parsed_json_acc != null;
+    var acc = parsed_json_acc orelse AccountInfo{};
     errdefer acc.deinit(a);
     acc.checked_at = now_s;
     try mergeClaudeAuthText(a, &acc, text_out);
@@ -1362,6 +1442,9 @@ fn probeClaudeStatusAlloc(
     const had_prior_method = acc.auth_method.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "none");
     const cli_expired = looksLikeExpiredSession(json_out) or looksLikeExpiredSession(json_err) or
         looksLikeExpiredSession(text_out) or looksLikeExpiredSession(text_err);
+    const cli_responded_signed_out = cli_parsed_json or
+        looksLikeAuthFailure(json_out) or looksLikeAuthFailure(json_err) or
+        looksLikeAuthFailure(text_out) or looksLikeAuthFailure(text_err);
 
     if (acc.logged_in) {
         try enrichClaudeAccountFromFiles(a, &acc, home);
@@ -1376,13 +1459,20 @@ fn probeClaudeStatusAlloc(
         }
     } else {
         // Check whether a previously signed-in Claude OAuth account expired / was invalidated.
+        // Only treat a missing login as expired when the CLI actually responded (never on a transient timeout).
         try enrichClaudeAccountFromFiles(a, &acc, home);
         const creds_expired = creds.has_creds and (!creds.has_refresh and creds.expires_at > 0 and creds.expires_at <= now_s + 30);
-        if (cli_expired or creds_expired or (allow_cli and (creds.has_creds or acc.email.len > 0 or had_prior_method))) {
+        if (cli_expired or creds_expired or (allow_cli and cli_responded_signed_out and (creds.has_creds or acc.email.len > 0 or had_prior_method))) {
             if (acc.auth_method.len == 0 or std.ascii.eqlIgnoreCase(acc.auth_method, "none")) {
                 try replaceOwned(a, &acc.auth_method, "claudeai");
             }
             try acc.markExpired(a, "expired", "Claude Code session expired or invalidated. Sign in again.");
+        } else if (allow_cli and !cli_responded_signed_out and (creds.has_creds or acc.email.len > 0 or had_prior_method)) {
+            acc.logged_in = true;
+            if (acc.auth_method.len == 0 or std.ascii.eqlIgnoreCase(acc.auth_method, "none")) {
+                try replaceOwned(a, &acc.auth_method, "claudeai");
+            }
+            try replaceOwned(a, &acc.status, "valid");
         } else {
             if (acc.auth_method.len == 0) try replaceOwned(a, &acc.auth_method, "none");
             try replaceOwned(a, &acc.status, "signed_out");
@@ -2832,6 +2922,7 @@ pub const RuntimeAuthManager = struct {
         runtime: []u8,
         provider: []u8 = &.{},
         pi_logout_dir: []u8 = &.{},
+        codex_home: []u8 = &.{},
         action: []u8 = &.{},
         state: []u8 = &.{},
         message: []u8 = &.{},
@@ -2850,6 +2941,7 @@ pub const RuntimeAuthManager = struct {
             a.free(self.runtime);
             if (self.provider.len > 0) a.free(self.provider);
             if (self.pi_logout_dir.len > 0) a.free(self.pi_logout_dir);
+            if (self.codex_home.len > 0) a.free(self.codex_home);
             if (self.action.len > 0) a.free(self.action);
             if (self.state.len > 0) a.free(self.state);
             if (self.message.len > 0) a.free(self.message);
@@ -2954,6 +3046,10 @@ pub const RuntimeAuthManager = struct {
         var rt_buf: [32]u8 = undefined;
         var rt_len: usize = 0;
         var active = false;
+        var sync_codex = false;
+        var sync_codex_logout = false;
+        var sync_codex_home: []u8 = &.{};
+        defer if (sync_codex_home.len > 0) mgr.allocator.free(sync_codex_home);
         // Pi can exit 0 even when it didn't remove any credential.
         const logout_verified = if (exit_code == 0 and job.pi_logout_dir.len > 0) blk: {
             const remaining = piLogoutKeyAlloc(mgr.allocator, job.pi_logout_dir, job.provider) catch break :blk false;
@@ -2983,6 +3079,10 @@ pub const RuntimeAuthManager = struct {
                     const observed_email = if (!is_logout) parseAgyLoginStatusEmail(job.output.items) else "";
                     clearAgyAuthCaches(mgr.allocator, mgr.data_dir, is_logout);
                     if (observed_email.len > 0) saveAgyDisplayEmail(mgr.allocator, mgr.data_dir, observed_email);
+                } else if (std.mem.eql(u8, job.runtime, "codex")) {
+                    sync_codex = true;
+                    sync_codex_logout = is_logout;
+                    if (job.codex_home.len > 0) sync_codex_home = mgr.allocator.dupe(u8, job.codex_home) catch &.{};
                 }
                 replaceStr(mgr.allocator, &job.state, "succeeded");
                 replaceStr(mgr.allocator, &job.message, if (is_logout) "Signed out." else "Authentication completed.");
@@ -2995,6 +3095,15 @@ pub const RuntimeAuthManager = struct {
             }
             rt_len = @min(job.runtime.len, rt_buf.len);
             @memcpy(rt_buf[0..rt_len], job.runtime[0..rt_len]);
+        }
+        if (sync_codex) {
+            if (@import("discover.zig").Env.initProcess(mgr.allocator)) |proc_env_val| {
+                var proc_env = proc_env_val;
+                defer proc_env.deinit();
+                if (sync_codex_home.len > 0) proc_env.map.put("CODEX_HOME", sync_codex_home) catch {};
+                @import("codex_profile.zig").syncAfterHostAuthChange(mgr.allocator, io, mgr.data_dir, &proc_env.map, sync_codex_logout);
+            } else |_| {}
+            _ = @import("warm_pool.zig").evictRuntime("codex");
         }
         if (active and rt_len > 0) mgr.notify(rt_buf[0..rt_len], true);
     }
@@ -3026,6 +3135,7 @@ pub const RuntimeAuthManager = struct {
         var args: []const []const u8 = &.{};
         var overrides: std.ArrayList(pty_mod.SpawnOptions.EnvOverride) = .empty;
         var pi_logout_dir: []const u8 = "";
+        var codex_home: []const u8 = "";
         const custom_args: []const u8 = if (std.mem.eql(u8, runtime_id, "opencode")) blk: {
             const auth_args = try openCodeArgs(temp, provider, credential, is_logout, no_browser);
             var env = try (std.process.Environ{
@@ -3075,6 +3185,22 @@ pub const RuntimeAuthManager = struct {
             break :blk "";
         } else if (std.mem.eql(u8, runtime_id, "codex")) blk: {
             if (!is_logout) detachLegacyCodexAuthHardlinks(a, self.data_dir);
+            if (std.json.parseFromSliceLeaky(std.json.Value, temp, if (settings_json.len > 0) settings_json else "{}", .{})) |root| {
+                const s = if (root == .object) (root.object.get("settings") orelse root) else root;
+                if (s == .object) if (s.object.get("runtimes")) |rts| if (rts == .object) if (rts.object.get("codex")) |rt_cfg| if (rt_cfg == .object) if (rt_cfg.object.get("env")) |ev| if (ev == .array) {
+                    for (ev.array.items) |item| {
+                        if (item != .object) continue;
+                        const k = if (item.object.get("key")) |kv| (if (kv == .string) std.mem.trim(u8, kv.string, " \t\r\n") else "") else "";
+                        const v = if (item.object.get("value")) |vv| (if (vv == .string) vv.string else "") else "";
+                        if (k.len == 0) continue;
+                        if (std.ascii.eqlIgnoreCase(k, "CODEX_HOME")) codex_home = std.mem.trim(u8, v, " \t\r\n");
+                        try overrides.append(temp, .{
+                            .key = try temp.dupeSentinel(u8, k, 0),
+                            .value = try temp.dupeSentinel(u8, v, 0),
+                        });
+                    }
+                };
+            } else |_| {}
             break :blk if (is_logout) "logout" else if (no_browser) "login --device-auth" else "login";
         } else if (std.mem.eql(u8, runtime_id, "claude")) blk: {
             break :blk if (is_logout) "auth logout" else "auth login";
@@ -3090,6 +3216,7 @@ pub const RuntimeAuthManager = struct {
         job.runtime = try a.dupe(u8, runtime_id);
         job.provider = try a.dupe(u8, provider);
         job.pi_logout_dir = try a.dupe(u8, pi_logout_dir);
+        job.codex_home = try a.dupe(u8, codex_home);
         job.action = try a.dupe(u8, if (is_logout) "logout" else "login");
         job.state = try a.dupe(u8, "running");
         job.message = try a.dupe(u8, if (is_logout) "Signing out…" else "Starting sign-in…");
@@ -3837,4 +3964,137 @@ test "detachLegacyCodexAuthHardlinks unlinks stale Codex auth hardlinks without 
     try testing.expectEqualStrings("{\"keep\":true}", keep_raw);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".kephal/runtime-profiles/codex/home/auth.json", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".vortex/runtime-profiles/codex/home/auth.json", .{}));
+}
+
+test "looksLikeHardAuthRevocation separates terminal refresh failures from recoverable 401s" {
+    try testing.expect(looksLikeHardAuthRevocation("refresh_token_reused: token family revoked"));
+    try testing.expect(looksLikeHardAuthRevocation("HTTP 400 invalid_grant"));
+    try testing.expect(looksLikeHardAuthRevocation("account_deactivated"));
+    try testing.expect(!looksLikeHardAuthRevocation("HTTP 401 Unauthorized: access token expired"));
+    try testing.expect(!looksLikeHardAuthRevocation("Codex session expired or not authenticated. Sign in again."));
+}
+
+test "probeClaudeStatusAlloc preserves valid local credentials when CLI probe produces no output" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".claude");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".claude/.credentials.json",
+        .data = "{\"claudeAiOauth\":{\"accessToken\":\"tok\",\"refreshToken\":\"ref\",\"expiresAt\":1999999999}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".claude.json",
+        .data = "{\"oauthAccount\":{\"emailAddress\":\"dev@claude.test\"}}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const missing_cli = try std.fs.path.join(a, &.{ root, "nonexistent-claude" });
+    defer a.free(missing_cli);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    if (is_windows) {
+        try env.put("SystemRoot", if (std.c.getenv("SystemRoot")) |sr| std.mem.span(sr) else "C:\\Windows");
+        try env.put("TEMP", root);
+    }
+
+    var res = try probeClaudeStatusAlloc(a, missing_cli, &env, null, true, null);
+    defer res.deinit(a);
+    try testing.expect(res.account != null);
+    try testing.expect(res.account.?.logged_in);
+    try testing.expect(!res.account.?.needs_relogin);
+    try testing.expectEqualStrings("valid", res.account.?.status);
+    try testing.expectEqualStrings("dev@claude.test", res.account.?.email);
+}
+
+test "probeCodexStatusAlloc recovers from 401 via refreshToken retry, promotes refreshed auth to host, and preserves caller env" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".codex");
+    try tmp.dir.createDirPath(io, "data/runtime-profiles/codex/probe");
+
+    const initial_host =
+        \\{"auth_mode":"chatgpt","tokens":{"access_token":"acc-1","refresh_token":"rt-1","account_id":"acct-1"},"last_refresh":"2026-12-21T10:00:00Z"}
+    ;
+    const stale_probe =
+        \\{"auth_mode":"chatgpt","tokens":{"access_token":"acc-0","refresh_token":"rt-0","account_id":"acct-1"},"last_refresh":"2026-12-03T10:00:00Z"}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/auth.json", .data = initial_host });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/auth.json", .data = stale_probe });
+
+    const script_name = if (is_windows) "mock-codex.cmd" else "mock-codex";
+    if (is_windows) {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "mock-codex.ps1",
+            .data =
+            \\$out = [Console]::Out
+            \\while (($line = [Console]::In.ReadLine()) -ne $null) {
+            \\  if ($line -like '*"id":1*') { $out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"userAgent":"mock"}}'); $out.Flush() }
+            \\  elseif ($line -like '*"id":2*') { $out.WriteLine('{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"HTTP 401 Unauthorized: token expired"}}'); $out.Flush() }
+            \\  elseif ($line -like '*"id":3*') { $out.WriteLine('{"jsonrpc":"2.0","id":3,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}'); $out.Flush() }
+            \\  elseif ($line -like '*"id":4*' -and $line -like '*"refreshToken":true*') {
+            \\    [IO.File]::WriteAllText((Join-Path $env:CODEX_HOME 'auth.json'), '{"auth_mode":"chatgpt","tokens":{"access_token":"acc-2","refresh_token":"rt-2","account_id":"acct-1"},"last_refresh":"2026-12-21T15:00:00Z"}')
+            \\    $out.WriteLine('{"jsonrpc":"2.0","id":4,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}'); $out.Flush()
+            \\  }
+            \\  elseif ($line -like '*"id":5*') { $out.WriteLine('{"jsonrpc":"2.0","id":5,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1999999999}}}}'); $out.Flush(); break }
+            \\}
+            ,
+        });
+    }
+    const script = if (is_windows)
+        "@echo off\r\n" ++
+            "if \"%~1\"==\"login\" (echo Logged in using ChatGPT & exit /b 0)\r\n" ++
+            "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0mock-codex.ps1\"\r\n"
+    else
+        "#!/bin/sh\n" ++
+            "if [ \"$1\" = login ]; then echo 'Logged in using ChatGPT'; exit 0; fi\n" ++
+            "while IFS= read -r line; do\n" ++
+            "  case \"$line\" in\n" ++
+            "    *'\"id\":1'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"mock\"}}' ;;\n" ++
+            "    *'\"id\":2'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603,\"message\":\"HTTP 401 Unauthorized: token expired\"}}' ;;\n" ++
+            "    *'\"id\":3'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"account\":{\"type\":\"chatgpt\"},\"requiresOpenaiAuth\":true}}' ;;\n" ++
+            "    *'\"id\":4'*'\"refreshToken\":true'*)\n" ++
+            "      rm -f \"$CODEX_HOME/auth.json\"\n" ++
+            "      printf '%s' '{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"acc-2\",\"refresh_token\":\"rt-2\",\"account_id\":\"acct-1\"},\"last_refresh\":\"2026-12-21T15:00:00Z\"}' > \"$CODEX_HOME/auth.json\"\n" ++
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"account\":{\"type\":\"chatgpt\"},\"requiresOpenaiAuth\":true}}' ;;\n" ++
+            "    *'\"id\":5'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",\"primary\":{\"usedPercent\":12,\"windowDurationMins\":300,\"resetsAt\":1999999999}}}}'; break ;;\n" ++
+            "  esac\n" ++
+            "done\n";
+
+    try tmp.dir.writeFile(io, .{ .sub_path = script_name, .data = script, .flags = .{ .permissions = .executable_file } });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const data_dir = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data_dir);
+    const mock_exe = try std.fs.path.join(a, &.{ root, script_name });
+    defer a.free(mock_exe);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    if (is_windows) {
+        try env.put("SystemRoot", if (std.c.getenv("SystemRoot")) |sr| std.mem.span(sr) else "C:\\Windows");
+        try env.put("TEMP", root);
+    }
+
+    var res = try probeCodexStatusAlloc(a, mock_exe, &env, data_dir, true, null);
+    defer res.deinit(a);
+
+    try testing.expect(env.get("CODEX_HOME") == null);
+    try testing.expect(res.account != null);
+    try testing.expect(res.account.?.logged_in);
+    try testing.expect(!res.account.?.needs_relogin);
+    try testing.expect(res.quota != null);
+    try testing.expectEqual(@as(usize, 1), res.quota.?.buckets.len);
+    try testing.expectApproxEqAbs(@as(f64, 12.0), res.quota.?.buckets[0].used_percent, 0.01);
+
+    const host_after = try tmp.dir.readFileAlloc(io, ".codex/auth.json", a, .limited(4096));
+    defer a.free(host_after);
+    try testing.expect(std.mem.indexOf(u8, host_after, "\"rt-2\"") != null);
 }
