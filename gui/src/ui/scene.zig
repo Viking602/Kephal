@@ -378,6 +378,23 @@ pub const Scene = struct {
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
         return .{ .a = a, .width = w, .height = h, .clear = clear };
     }
+    /// Reuse the root draw lists across frames. A text-heavy view can append
+    /// thousands of quads. Growing those lists inside the input/selection
+    /// arena would pin all intermediate allocations until the next frame.
+    pub fn reset(s: *Scene, w: u32, h: u32, clear: Vec4) void {
+        var fresh = init(s.a, w, h, clear);
+        inline for (.{ "items", "clips", "stops", "waves", "cached_runs" }) |field| {
+            const list = &@field(s, field);
+            const stride = @sizeOf(std.meta.Elem(@TypeOf(list.items)));
+            if (list.capacity > (512 * 1024) / stride and list.items.len < list.capacity / 4) {
+                list.clearAndFree(s.a);
+            } else {
+                list.clearRetainingCapacity();
+            }
+            @field(fresh, field) = list.*;
+        }
+        s.* = fresh;
+    }
     pub fn deinit(s: *Scene) void {
         s.items.deinit(s.a);
         s.clips.deinit(s.a);
@@ -1126,8 +1143,12 @@ pub const Scene = struct {
 
     pub fn render(s: *Scene, r: *R, c: *Cache, present: bool) !Mode {
         var arena = c.scratch.promote(c.allocator);
-        _ = arena.reset(.{ .retain_with_limit = 512 * 1024 });
-        defer c.scratch = arena.state;
+        defer {
+            // Draw packets have been copied into the backend by submit.
+            // Keep only the small working buffer between frames.
+            _ = arena.reset(.{ .retain_with_limit = 512 * 1024 });
+            c.scratch = arena.state;
+        }
         const a = arena.allocator();
         c.last_diff_ticks = 0;
         c.last_compile_ticks = 0;
@@ -2778,14 +2799,17 @@ pub const Scene = struct {
             b.scissor = b.scissor.intersect(bounds(s.clips.items[ancestor].rect, 0));
             ancestor = s.clips.items[ancestor].parent;
         }
-        // When the whole visible clip lies inside the opaque core of every
-        // rounded parent, evaluate the one remaining rounded edge analytically
-        // in the fragment shader instead of allocating an offscreen mask pass.
+        // A small item can touch a child's rounded edge while remaining far
+        // from every rounded parent edge. Test only the pixels it can cover
+        // before allocating a mask the size of the entire clip. Recursive
+        // masks have no item bounds. Keep full renders as the reference.
+        const visible = s.clipBounds(idx);
+        const coverage = if (cached and !b.bounds.empty()) visible.intersect(b.bounds) else visible;
         if (ancestor != none and
             i.transform0[0] == 1 and i.transform0[1] == 0 and i.transform1[0] == 0 and i.transform1[1] == 1 and
-            s.opaqueClips(ancestor, s.clipBounds(idx)))
+            s.opaqueClips(ancestor, coverage))
         {
-            b.scissor = b.scissor.intersect(s.clipBounds(idx));
+            b.scissor = b.scissor.intersect(visible);
             ancestor = none;
         }
         if (ancestor == none) {
@@ -2795,7 +2819,6 @@ pub const Scene = struct {
             i.clip_radii = @splat(clip.radius);
             return;
         }
-        const visible = s.clipBounds(idx);
         b.scissor = b.scissor.intersect(visible);
         if (b.scissor.empty()) return;
         if (cached and !b.bounds.empty() and s.opaqueClips(idx, b.bounds.intersect(b.scissor))) return;
@@ -3687,6 +3710,26 @@ test "translated rounded content skips intermediate masks only inside opaque anc
         _ = try s.render(r, &cache, false);
         try std.testing.expectEqual(j == 0 or j == 3, s.clips.items[2].mask == 0);
         if (j == 0) try std.testing.expectEqual(0, r.resources.canvases.count());
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
+test "small items along a nested panel edge skip full-panel masks outside parent corners" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 240, 180, 1);
+    defer r.close();
+    const reference = try R.open(null, 240, 180, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    for ([_]f32{ 90, 11, 120 }) |x| {
+        var s = Scene.init(a, 240, 180, .{ 0.2, 0.3, 0.4, 1 });
+        defer s.deinit();
+        try s.pushClip(.{ 8, 3, 220, 170 }, 42);
+        try s.pushClip(.{ 10, 12, 216, 151 }, 14);
+        try s.box(.{ x, 9, 44, 21 }, 0, .{ 0.7, 0.1, 0.2, 0.8 });
+        _ = try s.render(r, &cache, false);
+        try std.testing.expectEqual(x == 11, s.clips.items[1].mask != 0);
         try expectWholePixels(&s, r, reference);
     }
 }

@@ -66,6 +66,10 @@ pub const FrameShapes = struct {
     refs: std.ArrayList(Shaped) = .empty,
     flow_refs: std.ArrayList(*CachedFlow) = .empty,
     streaming_refs: std.ArrayList(*StreamingFlow) = .empty,
+    capture_arena: ?std.heap.ArenaAllocator = null,
+    breaks: std.ArrayList(usize) = .empty,
+    clusters: std.ArrayList(usize) = .empty,
+    levels: std.ArrayList(u8) = .empty,
 
     pub fn begin(s: *FrameShapes, serial: u64) void {
         if (s.serial == serial) return;
@@ -78,6 +82,10 @@ pub const FrameShapes = struct {
         s.serial = serial;
     }
     pub fn deinit(s: *FrameShapes, a: A) void {
+        if (s.capture_arena) |arena| arena.deinit();
+        s.breaks.deinit(a);
+        s.clusters.deinit(a);
+        s.levels.deinit(a);
         for (s.refs.items) |*line| line.deinit();
         s.refs.deinit(a);
         for (s.flow_refs.items) |cf| cf.release();
@@ -152,8 +160,19 @@ fn filePillBounds(fragments: []const Fragment, idx: usize, origin_x: f32, origin
     return .{ .first = lo, .end = hi, .box = b.rect(left, top, right - left, bottom - top) };
 }
 
+/// A long code block is one selectable object. Only the rows around the
+/// viewport are shaped, with offsets relative to their slice of the source.
+pub const SelectionWindow = struct {
+    source: []const u8,
+    start: usize,
+    bounds: b.R,
+};
+
 pub const CachedFlow = struct {
     allocator: A,
+    cache_node: std.DoublyLinkedList.Node = .{},
+    cache_id: u64 = 0,
+    cache_bytes: usize = 0,
     backing: []align(cached_flow_align) u8 = &.{},
     refs: usize = 1,
     key: CacheKey,
@@ -164,6 +183,12 @@ pub const CachedFlow = struct {
     height: f32 = 0,
     first_baseline: f32 = 0,
     line: f32 = 0,
+
+    pub fn retainedBytes(self: *const CachedFlow) usize {
+        var bytes = @sizeOf(CachedFlow) + self.backing.len;
+        for (self.fragments) |frag| bytes += frag.line.retainedBytes();
+        return bytes;
+    }
 
     pub fn retain(self: *CachedFlow) *CachedFlow {
         self.refs += 1;
@@ -186,16 +211,28 @@ pub const CachedFlow = struct {
     pub fn paint(self: *CachedFlow, f: *b.Frame, key: u64, selection_id: u64, area: b.R, draw: bool) !f32 {
         _ = key;
         if (!draw) return self.height;
+        return self.paintWindow(f, selection_id, area, null);
+    }
+
+    pub fn paintWindow(self: *CachedFlow, f: *b.Frame, selection_id: u64, area: b.R, window: ?SelectionWindow) !f32 {
         const c = f.c;
         const bounds = b.rect(area.x, area.y, area.w, self.height);
         if (bounds.isEmpty() or self.rows.len == 0 or self.bytes.len == 0) return self.height;
         const offscreen = bounds.intersect(c.layer.clip).isEmpty();
-        const sel_active = c.selection.state.anchor != null or c.selection.state.dragging;
+        const sel_active = c.selection.needsOffscreenBlocks();
         if (offscreen and !sel_active) return self.height;
+        // A reflow (resize, font or scale change) can invalidate all cached
+        // heights during a drag. Only the visible and near-pointer blocks
+        // need to keep their shaped fragments alive for the next event.
+        if (offscreen and window == null and (bounds.bottom() < c.layer.clip.y - 48 or bounds.y > c.layer.clip.bottom() + 48)) {
+            try c.selection.register(c.a, c.temp(), selection_id, bounds, self.bytes, .{});
+            return self.height;
+        }
 
         const refs = &f.s.timeline.shapes;
         refs.begin(c.serial);
-        try refs.flow_refs.append(f.s.allocator, self.retain());
+        try refs.flow_refs.ensureUnusedCapacity(f.s.allocator, 1);
+        refs.flow_refs.appendAssumeCapacity(self.retain());
 
         const geom = try c.temp().create(Geometry);
         geom.* = .{
@@ -207,7 +244,7 @@ pub const CachedFlow = struct {
             .scale = c.scale,
             .height = self.line,
         };
-        try c.registerSelectableBorrowed(selection_id, bounds, self.bytes, .{ .ctx = geom, .hit = Geometry.hit, .rects = Geometry.rects });
+        try geom.register(c, selection_id, self.bytes, window);
         if (offscreen) return self.height;
 
         const vis = visibleFragmentRange(self.rows, bounds, self.line, c.layer.clip);
@@ -667,12 +704,17 @@ pub const StreamingFlow = struct {
         if (self.rows.items.len + tail_rows.len == 0) return;
 
         const offscreen = bounds.intersect(c.layer.clip).isEmpty();
-        const sel_active = c.selection.state.anchor != null or c.selection.state.dragging;
+        const sel_active = c.selection.needsOffscreenBlocks();
         if (offscreen and !sel_active) return;
+        if (offscreen and (bounds.bottom() < c.layer.clip.y - 48 or bounds.y > c.layer.clip.bottom() + 48)) {
+            try c.selection.register(c.a, c.temp(), selection_id, bounds, full_bytes, .{});
+            return;
+        }
 
         const refs = &f.s.timeline.shapes;
         refs.begin(c.serial);
-        try refs.streaming_refs.append(f.s.allocator, self.retain());
+        try refs.streaming_refs.ensureUnusedCapacity(f.s.allocator, 1);
+        refs.streaming_refs.appendAssumeCapacity(self.retain());
 
         const geom = try c.temp().create(StreamingGeometry);
         geom.* = .{
@@ -942,6 +984,18 @@ const Geometry = struct {
     origin_y: f32 = 0,
     height: f32,
     scale: f32,
+    byte_base: usize = 0,
+
+    fn register(g: *Geometry, c: *b.C, id: u64, bytes: []const u8, window: ?SelectionWindow) !void {
+        const callbacks = selection.Callbacks{ .ctx = g, .hit = hit, .rects = rects };
+        if (window) |w| {
+            g.byte_base = w.start;
+            // The source document may grow or be evicted before input routing.
+            try c.registerSelectable(id, w.bounds, w.source, callbacks);
+        } else {
+            try c.registerSelectableBorrowed(id, g.bounds, bytes, callbacks);
+        }
+    }
 
     fn hit(ctx: ?*const anyopaque, _: *const selection.Block, p: [2]f32) usize {
         const g: *const Geometry = @ptrCast(@alignCast(ctx.?));
@@ -957,11 +1011,12 @@ const Geometry = struct {
                 if (distance == 0) break;
             }
         }
-        return offset;
+        return g.byte_base + offset;
     }
 
-    fn rects(ctx: ?*const anyopaque, a: A, _: *const selection.Block, range: [2]usize) A.Error![]const selection.Rect {
+    fn rects(ctx: ?*const anyopaque, a: A, _: *const selection.Block, whole: [2]usize) A.Error![]const selection.Rect {
         const g: *const Geometry = @ptrCast(@alignCast(ctx.?));
+        const range = [2]usize{ whole[0] -| g.byte_base, whole[1] -| g.byte_base };
         var out: std.ArrayList(selection.Rect) = .empty;
         errdefer out.deinit(a);
         for (g.rows, 0..) |row, i| {
@@ -1002,6 +1057,7 @@ pub const Flow = struct {
     line: f32,
     draw: bool,
     capture: bool = false,
+    scratch: ?A = null,
     alignment: b.rich.markdown.Alignment = .unspecified,
     bytes: std.ArrayList(u8) = .empty,
     runs: std.ArrayList(Run) = .empty,
@@ -1019,9 +1075,34 @@ pub const Flow = struct {
         return .{ .f = f, .key = key, .selection_id = b.keyId(key, "text"), .area = r, .line = line, .draw = draw };
     }
 
+    // A cached flow copies all runs, URLs and geometry before returning.
+    // Reuse one arena for those temporary inputs instead of leaving every
+    // measured paragraph in the selection frame until the next paint.
+    pub fn beginCapture(flow: *Flow) usize {
+        std.debug.assert(!flow.draw and flow.scratch == null);
+        const s = &flow.f.s.timeline.shapes;
+        s.begin(flow.f.c.serial);
+        if (s.capture_arena == null) s.capture_arena = .init(flow.f.s.allocator);
+        flow.scratch = s.capture_arena.?.allocator();
+        flow.capture = true;
+        return s.refs.items.len;
+    }
+
+    pub fn endCapture(flow: *Flow, mark: usize) void {
+        const s = &flow.f.s.timeline.shapes;
+        for (s.refs.items[mark..]) |*line| line.deinit();
+        s.refs.shrinkRetainingCapacity(mark);
+        _ = s.capture_arena.?.reset(.{ .retain_with_limit = 64 * 1024 });
+        flow.scratch = null;
+    }
+
+    fn temp(flow: *const Flow) A {
+        return flow.scratch orelse flow.f.c.temp();
+    }
+
     pub fn run(flow: *Flow, bytes: []const u8, style: Style, ink: b.w.Color) !void {
         if (bytes.len == 0) return;
-        const a = flow.f.c.temp();
+        const a = flow.temp();
         const start = flow.bytes.items.len;
         try flow.bytes.appendSlice(a, bytes);
         try flow.runs.append(a, .{ .start = start, .end = flow.bytes.items.len, .style = style, .ink = ink, .control_start = start, .source_start = flow.source_cursor });
@@ -1044,8 +1125,8 @@ pub const Flow = struct {
             if (lo >= hi) continue;
             const s = r.style;
             const raw = buf[lo..hi];
-            const expanded = if (std.mem.indexOfScalar(u8, raw, '\t') != null) try std.mem.replaceOwned(u8, c.temp(), raw, "\t", "    ") else null;
-            defer if (expanded) |bytes| c.temp().free(bytes);
+            const expanded = if (std.mem.indexOfScalar(u8, raw, '\t') != null) try std.mem.replaceOwned(u8, flow.temp(), raw, "\t", "    ") else null;
+            defer if (expanded) |bytes| flow.temp().free(bytes);
             var shaped = try c.text.shapeSingleLine(expanded orelse raw, s.spec(c.scale));
             var retained = false;
             defer if (!retained) shaped.deinit();
@@ -1063,7 +1144,7 @@ pub const Flow = struct {
                 try refs.refs.append(flow.f.s.allocator, shaped);
                 retained = true;
                 const h = if (pill) @min(flow.line - 2, (if (s.file != null) s.size / 0.90 else s.size) + 6) else flow.line;
-                try flow.fragments.append(c.temp(), .{
+                try flow.fragments.append(flow.temp(), .{
                     .start = lo,
                     .end = hi,
                     .run = r,
@@ -1093,7 +1174,7 @@ pub const Flow = struct {
                 frag.x += shift;
                 frag.box.x += shift;
             }
-            if (flow.draw or flow.capture) try flow.rows.append(c.temp(), .{ .start = start, .first = first, .end = flow.fragments.items.len });
+            if (flow.draw or flow.capture) try flow.rows.append(flow.temp(), .{ .start = start, .first = first, .end = flow.fragments.items.len });
             flow.height += flow.line;
         }
         return x;
@@ -1121,10 +1202,12 @@ pub const Flow = struct {
     fn paragraph(flow: *Flow, logical: []const Run, start: usize, end: usize) !void {
         flow.runs.clearRetainingCapacity();
         flow.first_run = 0;
-        const a = flow.f.c.temp();
+        const a = flow.f.s.allocator;
+        const scratch = &flow.f.s.timeline.shapes;
         const buf = flow.bytes.items[0..end];
-        const levels = try a.alloc(u8, end - start);
-        defer a.free(levels);
+        try scratch.levels.resize(a, end - start);
+        defer if (scratch.levels.capacity > 64 * 1024) scratch.levels.clearAndFree(a);
+        const levels = scratch.levels.items;
         _ = unicode.bidi.levels(buf[start..], null, levels);
         for (logical) |r| {
             if (r.start >= end) break;
@@ -1137,7 +1220,7 @@ pub const Flow = struct {
                 part.mixed = r.style.capsule() and different != null;
                 part.start = from;
                 part.end = if (part.mixed or different == null) limit else from + different.?;
-                try flow.runs.append(a, part);
+                try flow.runs.append(flow.temp(), part);
                 from = part.end;
             }
         }
@@ -1145,8 +1228,12 @@ pub const Flow = struct {
             _ = try flow.width(start, end, true);
             return;
         }
-        var legal: std.ArrayList(usize) = .empty;
-        var emergency: std.ArrayList(usize) = .empty;
+        const legal = &scratch.breaks;
+        const emergency = &scratch.clusters;
+        legal.clearRetainingCapacity();
+        emergency.clearRetainingCapacity();
+        defer if (legal.capacity > 8192) legal.clearAndFree(a);
+        defer if (emergency.capacity > 8192) emergency.clearAndFree(a);
         var clusters = try unicode.graphemes(buf[start..]);
         var at = start;
         var next = unicode.line.next(buf, at).end;
@@ -1248,7 +1335,7 @@ pub const Flow = struct {
         flow.first_baseline = orig_area.y + (if (cache.frozen_rows.items.len > 0) cache.frozen_first_baseline else cache.tail_first_baseline);
         if (!flow.draw and !flow.capture) return;
         const c = flow.f.c;
-        const a = c.temp();
+        const a = flow.temp();
         const frozen_f = cache.frozen_fragments.items;
         const tail_f = cache.tail_fragments.items;
         const frozen_r = cache.frozen_rows.items;
@@ -1510,13 +1597,17 @@ pub const Flow = struct {
     }
 
     pub fn paint(flow: *Flow) !void {
+        return flow.paintWindow(null);
+    }
+
+    pub fn paintWindow(flow: *Flow, window: ?SelectionWindow) !void {
         if (!flow.draw) return;
         const c = flow.f.c;
         const bounds = b.rect(flow.area.x, flow.area.y, flow.area.w, flow.height);
         if (bounds.isEmpty() or flow.rows.items.len == 0 or flow.bytes.items.len == 0) return;
         const geom = try c.temp().create(Geometry);
         geom.* = .{ .fragments = flow.fragments.items, .rows = flow.rows.items, .bounds = bounds, .scale = c.scale, .height = flow.line };
-        try c.registerSelectableBorrowed(flow.selection_id, bounds, flow.bytes.items, .{ .ctx = geom, .hit = Geometry.hit, .rects = Geometry.rects });
+        try geom.register(c, flow.selection_id, flow.bytes.items, window);
         if (bounds.intersect(c.layer.clip).isEmpty()) return;
         const vis = visibleFragmentRange(flow.rows.items, bounds, flow.line, c.layer.clip);
         if (vis.first >= vis.end) {

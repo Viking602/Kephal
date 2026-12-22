@@ -27,6 +27,7 @@ pub const CachedParagraph = struct {
     lines: []CachedParaLine = &.{},
     height: f32 = 0,
     touched: u64 = 0,
+    bytes: usize = 0,
 
     fn deinit(self: *CachedParagraph, a: std.mem.Allocator) void {
         for (self.lines) |*pl| {
@@ -39,14 +40,23 @@ pub const CachedParagraph = struct {
 };
 
 pub const CachedCodeBlock = struct {
+    const Checkpoint = struct { offset: usize = 0, lexer: syntax.LineState = .{} };
+    const stride = 32;
+    checkpoints: std.ArrayList(Checkpoint) = .empty,
+    first_line: usize = 0,
     lines: []?ui.text.ShapedLine = &.{},
     touched: u64 = 0,
 
-    fn deinit(self: *CachedCodeBlock, a: std.mem.Allocator) void {
+    fn releaseLines(self: *CachedCodeBlock, a: std.mem.Allocator) void {
         for (self.lines) |*slot| {
             if (slot.*) |*sl| sl.deinit();
         }
         if (self.lines.len > 0) a.free(self.lines);
+        self.lines = &.{};
+    }
+    fn deinit(self: *CachedCodeBlock, a: std.mem.Allocator) void {
+        self.releaseLines(a);
+        self.checkpoints.deinit(a);
         self.* = .{};
     }
 };
@@ -54,7 +64,6 @@ pub const CachedCodeBlock = struct {
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     doc: ?md.Document = null,
-    normalized: ?[]u8 = null,
     hash: u64 = 0,
     len: usize = 0,
     version: ?u64 = null,
@@ -63,6 +72,7 @@ pub const Cache = struct {
     heights: std.ArrayList(f32) = .empty,
     layout_sig: u64 = 0,
     paragraphs: std.AutoHashMapUnmanaged(u64, CachedParagraph) = .empty,
+    paragraph_bytes: usize = 0,
     code_blocks: std.AutoHashMapUnmanaged(usize, CachedCodeBlock) = .empty,
 
     pub fn init(a: std.mem.Allocator) Cache {
@@ -73,6 +83,7 @@ pub const Cache = struct {
         var pit = self.paragraphs.valueIterator();
         while (pit.next()) |p| p.deinit(self.allocator);
         self.paragraphs.clearRetainingCapacity();
+        self.paragraph_bytes = 0;
         var cit = self.code_blocks.valueIterator();
         while (cit.next()) |cb| cb.deinit(self.allocator);
         self.code_blocks.clearRetainingCapacity();
@@ -86,9 +97,7 @@ pub const Cache = struct {
         self.code_blocks.deinit(self.allocator);
         self.heights.deinit(self.allocator);
         if (self.doc) |*d| d.deinit();
-        if (self.normalized) |n| self.allocator.free(n);
         self.doc = null;
-        self.normalized = null;
         self.hash = 0;
         self.len = 0;
         self.version = null;
@@ -116,14 +125,10 @@ pub const Cache = struct {
             return &self.doc.?;
         }
         const owned = try preprocessHtmlAllocForTheme(self.allocator, source, dark);
-        errdefer self.allocator.free(owned);
-        var fresh = try md.parse(self.allocator, owned);
-        errdefer fresh.deinit();
+        const fresh = try md.parseOwned(self.allocator, owned);
         self.clearLayout();
         if (self.doc) |*old| old.deinit();
-        if (self.normalized) |old_n| self.allocator.free(old_n);
         self.doc = fresh;
-        self.normalized = owned;
         self.hash = h;
         self.len = source.len;
         self.version = version;
@@ -176,7 +181,7 @@ pub const Cache = struct {
             .doc_len = self.len,
             .wq = wq,
             .sq = sq,
-            .flags = (@as(u32, @intFromBool(c.palette.dark)) << 0) | (@as(u32, @intFromEnum(c.palette.preset)) << 1),
+            .flags = (@as(u32, @intFromBool(c.palette.dark)) << 0) | (@as(u32, @backingInt(c.palette.preset)) << 1),
         };
         const sig = std.hash.Wyhash.hash(0x6d646c61, std.mem.asBytes(&sig_data));
         if (self.layout_sig != sig or self.heights.items.len != doc.blocks.len) {
@@ -511,12 +516,14 @@ fn emitCachedParagraph(c: *C, cp: *const CachedParagraph, area: Rect, top: f32, 
 fn buildCachedParagraph(c: *C, cache: *Cache, para_key: u64, doc: *const md.Document, range: md.Range, area: Rect, px: f32, weight: ui.text.FontWeight, color: Color) !*const CachedParagraph {
     const a = cache.allocator;
     const max_cached_paras: usize = 256;
-    while (cache.paragraphs.count() >= max_cached_paras and !cache.paragraphs.contains(para_key)) {
+    while (cache.paragraphs.count() >= max_cached_paras or cache.paragraph_bytes >= 2 << 20) {
         var oldest_k: ?u64 = null;
         var oldest_t: u64 = std.math.maxInt(u64);
         var it = cache.paragraphs.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
+            // Paragraphs are already emitted into the scene. No glyph run
+            // needs to survive an entire cold pass over a large document.
+            if (kv.value_ptr.touched < oldest_t) {
                 oldest_t = kv.value_ptr.touched;
                 oldest_k = kv.key_ptr.*;
             }
@@ -524,6 +531,7 @@ fn buildCachedParagraph(c: *C, cache: *Cache, para_key: u64, doc: *const md.Docu
         const victim = oldest_k orelse break;
         if (cache.paragraphs.fetchRemove(victim)) |gone| {
             var old = gone.value;
+            cache.paragraph_bytes -= old.bytes;
             old.deinit(a);
         }
     }
@@ -648,9 +656,16 @@ fn buildCachedParagraph(c: *C, cache: *Cache, para_key: u64, doc: *const md.Docu
         a.free(owned_lines);
     }
     const slot = try cache.paragraphs.getOrPut(a, para_key);
-    if (slot.found_existing) slot.value_ptr.deinit(a);
+    if (slot.found_existing) {
+        cache.paragraph_bytes -= slot.value_ptr.bytes;
+        slot.value_ptr.deinit(a);
+    }
+    var bytes = owned_lines.len * @sizeOf(CachedParaLine);
+    for (owned_lines) |pl| bytes += pl.line.retainedBytes() + pl.code_boxes.len * @sizeOf([2]f32);
+    cache.paragraph_bytes += bytes;
     slot.value_ptr.* = .{
         .lines = owned_lines,
+        .bytes = bytes,
         .height = y_off,
         .touched = c.serial,
     };
@@ -887,15 +902,15 @@ pub const Snippet = struct {
     }
 };
 
-fn buildCachedCodeBlock(c: *C, cache: *Cache, block_index: usize, syn_lang: syntax.Language, code: []const u8, line_count: usize) !*const CachedCodeBlock {
+fn buildCachedCodeBlock(c: *C, cache: *Cache, block_index: usize, syn_lang: syntax.Language, code: []const u8, line_count: usize, first: usize, visible_end: usize) !*const CachedCodeBlock {
     const a = cache.allocator;
-    const max_cached_code: usize = 64;
+    const max_cached_code: usize = 16;
     while (cache.code_blocks.count() >= max_cached_code and !cache.code_blocks.contains(block_index)) {
         var oldest_k: ?usize = null;
         var oldest_t: u64 = std.math.maxInt(u64);
         var it = cache.code_blocks.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
+            if (kv.value_ptr.touched < oldest_t) {
                 oldest_t = kv.value_ptr.touched;
                 oldest_k = kv.key_ptr.*;
             }
@@ -906,28 +921,58 @@ fn buildCachedCodeBlock(c: *C, cache: *Cache, block_index: usize, syn_lang: synt
             old.deinit(a);
         }
     }
+    const entry = try cache.code_blocks.getOrPut(a, block_index);
+    const block = entry.value_ptr;
+    if (!entry.found_existing) block.* = .{};
+    block.touched = c.serial;
+    if (block.first_line <= first and block.first_line + block.lines.len >= visible_end) return block;
+
+    // Retain a small window of shaped lines. A compact lexer checkpoint every
+    // 32 lines lets a jump into a multi-line comment resume with the right ink.
+    const stride = CachedCodeBlock.stride;
+    const target = (first -| 8) / stride;
+    const start_line = target * stride;
+    const last_line = @min(line_count, visible_end + stride);
+    var token_buf: std.ArrayList(syntax.Token) = .empty;
+    defer token_buf.deinit(a);
+    if (block.checkpoints.items.len == 0) try block.checkpoints.append(a, .{});
+    while (block.checkpoints.items.len <= target) {
+        var next = block.checkpoints.items[block.checkpoints.items.len - 1];
+        for (0..stride) |_| {
+            const nl = std.mem.indexOfScalarPos(u8, code, next.offset, '\n') orelse unreachable;
+            const line = std.mem.trimEnd(u8, code[next.offset..nl], "\r");
+            token_buf.clearRetainingCapacity();
+            try syntax.tokenizeLineInto(a, syn_lang, line, &next.lexer, &token_buf);
+            next.offset = nl + 1;
+        }
+        try block.checkpoints.append(a, next);
+    }
+    const checkpoint = block.checkpoints.items[target];
     const p = c.palette;
     const spec = ui.text.FontSpec{ .mono = true, .px = 12 * c.scale };
-    const out = try a.alloc(?ui.text.ShapedLine, line_count);
+    const out = try a.alloc(?ui.text.ShapedLine, last_line - start_line);
     @memset(out, null);
     errdefer {
         for (out) |*slot| if (slot.*) |*sl| sl.deinit();
         a.free(out);
     }
-    var lines = std.mem.splitScalar(u8, code, '\n');
-    var carry: syntax.LineState = .{};
+    var lines = std.mem.splitScalar(u8, code[checkpoint.offset..], '\n');
+    var carry = checkpoint.lexer;
     var spans_buf: std.ArrayList(ui.text.InlineSpan) = .empty;
+    defer spans_buf.deinit(a);
     var li: usize = 0;
     while (lines.next()) |raw_line| : (li += 1) {
         if (li >= out.len) break;
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        const tokens = try syntax.tokenizeLine(c.temp(), syn_lang, line, &carry);
+        token_buf.clearRetainingCapacity();
+        try syntax.tokenizeLineInto(a, syn_lang, line, &carry, &token_buf);
+        const tokens = token_buf.items;
         if (line.len == 0) continue;
         spans_buf.clearRetainingCapacity();
         var cursor: usize = 0;
         for (tokens) |tok| {
             if (tok.start > cursor) {
-                try spans_buf.append(c.temp(), .{ .text = line[cursor..tok.start], .spec = spec, .color = p.text });
+                try spans_buf.append(a, .{ .text = line[cursor..tok.start], .spec = spec, .color = p.text });
             }
             const end = @min(line.len, tok.start + tok.len);
             if (end > tok.start) {
@@ -935,22 +980,22 @@ fn buildCachedCodeBlock(c: *C, cache: *Cache, block_index: usize, syn_lang: synt
                 if (spans_buf.items.len > 0 and spans_buf.items[spans_buf.items.len - 1].color != null and std.meta.eql(spans_buf.items[spans_buf.items.len - 1].color.?, col) and @intFromPtr(spans_buf.items[spans_buf.items.len - 1].text.ptr) + spans_buf.items[spans_buf.items.len - 1].text.len == @intFromPtr(line.ptr) + tok.start) {
                     spans_buf.items[spans_buf.items.len - 1].text.len += end - tok.start;
                 } else {
-                    try spans_buf.append(c.temp(), .{ .text = line[tok.start..end], .spec = spec, .color = col });
+                    try spans_buf.append(a, .{ .text = line[tok.start..end], .spec = spec, .color = col });
                 }
             }
             cursor = end;
         }
         if (cursor < line.len) {
-            try spans_buf.append(c.temp(), .{ .text = line[cursor..], .spec = spec, .color = p.text });
+            try spans_buf.append(a, .{ .text = line[cursor..], .spec = spec, .color = p.text });
         }
         if (spans_buf.items.len > 0) {
             out[li] = try c.text.shapeInline(spans_buf.items);
         }
     }
-    const slot = try cache.code_blocks.getOrPut(a, block_index);
-    if (slot.found_existing) slot.value_ptr.deinit(a);
-    slot.value_ptr.* = .{ .lines = out, .touched = c.serial };
-    return slot.value_ptr;
+    block.releaseLines(a);
+    block.lines = out;
+    block.first_line = start_line;
+    return block;
 }
 
 fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter, images: ImageResolver, doc_path: []const u8, block_heights: ?[]f32, cache: ?*Cache) !f32 {
@@ -1133,16 +1178,13 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                         }
                     }
                     if (cache) |mc| {
-                        const cb = blk: {
-                            if (mc.code_blocks.getPtr(block_index)) |existing| {
-                                existing.touched = c.serial;
-                                break :blk existing;
-                            }
-                            break :blk try buildCachedCodeBlock(c, mc, block_index, syn_lang, code, line_count);
-                        };
+                        const top = y + header_h + 6;
+                        const first: usize = @intFromFloat(std.math.clamp(@floor((cull.y - top) / line_h) - 1, 0, num(line_count - 1)));
+                        const end: usize = @intFromFloat(std.math.clamp(@ceil((cull.bottom() - top) / line_h) + 1, num(first + 1), num(line_count)));
+                        const cb = try buildCachedCodeBlock(c, mc, block_index, syn_lang, code, line_count, first, end);
                         const max_code_w = @max(0, area.w - 18) * c.scale;
                         var any_overflow = false;
-                        var ly = y + header_h + 6;
+                        var ly = top + num(cb.first_line) * line_h;
                         for (cb.lines) |maybe_line| {
                             if (ly + line_h >= cull.y and ly <= cull.bottom()) {
                                 if (maybe_line) |sl| {
@@ -1156,7 +1198,7 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                         }
                         if (any_overflow) try c.scene.pushClip(c.pixels(rect(area.x + 1, y + header_h, @max(0, area.w - 2), @max(0, box_h - header_h))), 0);
                         defer if (any_overflow) c.scene.popClip() catch unreachable;
-                        ly = y + header_h + 6;
+                        ly = top + num(cb.first_line) * line_h;
                         const ox = (area.x + 10) * c.scale;
                         for (cb.lines) |maybe_line| {
                             if (ly + line_h >= cull.y and ly <= cull.bottom()) {
@@ -1250,6 +1292,36 @@ pub fn paintSnippet(c: *C, area: Rect, top_y: f32, source: []const u8, lang: ws.
     var doc = try md.parse(c.temp(), normalized);
     defer doc.deinit();
     return paintDocument(c, area, &doc, top_y, lang);
+}
+
+test "code viewport resumes a multiline comment and releases the previous shaped window" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try C.init(a, null);
+    defer c.deinit();
+    var cache = Cache.init(a);
+    defer cache.deinit();
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "/*\n");
+    for (0..510) |i| try src.print(a, "line {d}\r\n", .{i});
+    try src.appendSlice(a, "*/");
+    for ([_]usize{ 0, 168, 496, 32, 320 }) |first| {
+        const block = try buildCachedCodeBlock(c, &cache, 0, .c, src.items, 512, first, first + 16);
+        try t.expect(block.first_line <= first);
+        try t.expect(block.lines.len <= 88);
+        try t.expect(block.lines[first - block.first_line] != null);
+        if (block.first_line > 0) {
+            const checkpoint = block.checkpoints.items[block.first_line / CachedCodeBlock.stride];
+            var state = checkpoint.lexer;
+            const tokens = try syntax.tokenizeLine(a, .c, "int n;", &state);
+            defer a.free(tokens);
+            try t.expectEqual(.comment, tokens[0].kind);
+        }
+    }
+    try t.expectEqual(1, cache.code_blocks.count());
+    cache.clearLayout();
+    try t.expectEqual(0, cache.code_blocks.count());
 }
 
 test "preprocessHtmlAlloc converts GitHub README HTML tags to Markdown and preserves fenced code" {

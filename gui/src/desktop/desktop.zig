@@ -91,6 +91,7 @@ pub const Desktop = struct {
     backdrop_items: usize = 0,
     last_mem_trim_at: f64 = 0,
     last_alloc_reclaim_at: f64 = 0,
+    startup_trim_pending: bool = @import("builtin").os.tag == .linux,
     last_run_active_at: f64 = -1000,
     last_scroll_blit_at: f64 = -10,
     wallpaper: u64 = 0,
@@ -170,7 +171,13 @@ pub const Desktop = struct {
     last_app_icon_key: ?u32 = null,
     last_notify_icon_key: ?u32 = null,
     pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.gpu.Renderer) !Desktop {
-        var prefs = if (config.persist)
+        return initWithPrefs(a, io, config, renderer, null);
+    }
+
+    /// Takes ownership of the preferences already read for window placement,
+    /// including on initialization failure.
+    pub fn initWithPrefs(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.gpu.Renderer, loaded: ?std.json.Parsed(app.prefs.Prefs)) !Desktop {
+        var prefs = loaded orelse if (config.persist)
             (app.prefs.load(a, io, config.dir) catch try app.protocol.parse(app.prefs.Prefs, a, "{}"))
         else
             try app.protocol.parse(app.prefs.Prefs, a, "{}");
@@ -1631,9 +1638,8 @@ pub const Desktop = struct {
                 } else {
                     const bytes = try std.Io.Dir.cwd().readFileAlloc(d.io, p.Wallpaper, d.a, .limited(256 << 20));
                     defer d.a.free(bytes);
-                    var img = try rich.image_decode.decode(d.a, bytes);
+                    var img = try rich.image_decode.decodeToFit(d.a, bytes, 2560, 2560, null);
                     defer img.deinit(d.a);
-                    try rich.image_decode.downscaleToFit(d.a, &img, 2560, 2560);
                     d.wallpaper_luminance = wallpapers.averageLuminance(img.pixels, img.width, img.height);
                     const r = c.renderer orelse return;
                     if (r.cb == null) try r.begin();
@@ -1876,28 +1882,39 @@ pub const Desktop = struct {
     /// Keep `c.arena` and `c.input_arena` intact while visible so interactive
     /// text selection hit-testing and queued events never dangle.
     pub fn reclaimIdle(d: *Desktop) void {
+        d.pane.browser.trimFrames(true);
         if (d.c.renderer) |r| {
             if (d.wave == null) {
-                r.trimIdle(120, true);
+                if (d.work.images) |*cache| cache.trim(r, d.c.serial);
+                r.trimIdle(2, true);
                 r.releaseIdleBackdrop();
                 d.c.cache.scroll_blit_valid = false;
             }
         }
-        d.work.timeline.markdown.trimStaleFlows(d.c.serial, 60);
+        d.c.text.trimIdle();
+        d.work.timeline.markdown.trimStaleFlows(d.c.serial, 1);
+        d.work.timeline.trimDocuments(d.a, d.c.serial, 2 << 20);
         d.maybeFlushBootstrapAsync(true);
         platform.reclaimAllocatorMemory();
+        d.startup_trim_pending = false;
     }
 
     /// Reclaim recreatable GPU targets and CPU layout caches when the window is
     /// minimized, occluded, hidden, or screen-locked.
     pub fn reclaimBackground(d: *Desktop) void {
         if (d.c.renderer) |r| r.reclaimBackground();
+        d.pane.browser.trimFrames(true);
         d.c.cache.scroll_blit_valid = false;
         d.c.clearIslands();
         d.c.text.trimShapeCache();
         d.work.timeline.markdown.clearFlowCache();
         d.c.releaseFrameArenas();
+        // Selection has detached from the recorded frame, so it is safe to
+        // release its last references to evicted glyph runs and text flows.
+        d.work.timeline.shapes.deinit(d.a);
+        d.work.timeline.shapes = .{};
         platform.reclaimBackgroundMemory();
+        d.startup_trim_pending = false;
     }
 
     pub fn frame(d: *Desktop, width: u32, height: u32, scale: f32, now: f64, present: bool) !draw.Mode {
@@ -2123,23 +2140,38 @@ pub const Desktop = struct {
         if (c.scene.scroll_blit != null) d.last_scroll_blit_at = now;
         if (d.last_mem_trim_at == 0) d.last_mem_trim_at = now;
         if (d.last_alloc_reclaim_at == 0) d.last_alloc_reclaim_at = now;
+        // Linux can retain the initial Vulkan and snapshot scratch allocations
+        // for the entire first run. If we never reached idle, give those pages
+        // back once, after submission, on an existing non-interactive frame.
+        // An unmoving chat still sets scroll_blit so its chrome can be reused.
+        const trim_startup = d.startup_trim_pending and present and now - d.last_alloc_reclaim_at >= 5 and
+            !resized and d.wave == null and c.pressed == null and c.events.items.len == 0 and
+            !d.work.timeline.list.isActivelyScrolling() and d.work.timeline.navigator.scroll == null;
+        // Texture uploads can start a command buffer during paint. Wait until
+        // it has been submitted so a busy live feed still reaches the sweep.
+        const mode = try c.finishFrame(present);
         // Periodically reclaim stale offscreen clip masks, scroll-blit caches,
         // and transient blur/upload buffers without invalidating caller-owned textures.
         if (r) |renderer| if (renderer.cb == null and d.wave == null) {
-            if (c.serial % 120 == 0 or now - d.last_mem_trim_at >= 3.0) {
+            if (c.serial % 60 == 0 or now - d.last_mem_trim_at >= 2.0) {
                 const scroll_idle = c.scene.scroll_blit == null and now - d.last_scroll_blit_at >= 2.5;
-                renderer.trimIdle(180, scroll_idle);
-                d.work.timeline.markdown.trimStaleFlows(c.serial, 180);
+                d.pane.browser.trimFrames(false);
+                if (d.work.images) |*cache| cache.trim(renderer, c.serial);
+                // Age by recently rendered frames, including during a live run.
+                // A 1 Hz status update should not pin old full-size masks for minutes.
+                renderer.trimIdle(30, scroll_idle);
+                d.work.timeline.markdown.trimStaleFlows(c.serial, 30);
                 d.last_mem_trim_at = now;
             }
         };
         if (d.store.active_runs.len > 0 or d.work.timeline.isCompletionAnimating(now)) {
             d.last_run_active_at = now;
-        } else if (now - d.last_run_active_at >= 2.5 and now - d.last_alloc_reclaim_at >= 15.0) {
+        }
+        if (trim_startup or (now - d.last_run_active_at >= 2.5 and now - d.last_alloc_reclaim_at >= 15.0)) {
             platform.reclaimAllocatorMemory();
+            d.startup_trim_pending = false;
             d.last_alloc_reclaim_at = now;
         }
-        const mode = try c.finishFrame(present);
         if (d.window) |wnd| {
             wnd.setBackgroundDark(c.palette.dark);
             d.syncAppIcon(wnd, c.palette);

@@ -38,6 +38,9 @@ pub const Patch = struct {
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Patch) void {
+        const a = self.arena.child_allocator;
+        a.free(self.unified_rows);
+        a.free(self.split_rows);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -164,7 +167,7 @@ const Reader = struct {
                 old.changes = try self.a.dupe(Span, changes.old);
                 new.changes = try self.a.dupe(Span, changes.new);
             }
-            try self.split.append(self.a, .{ .left = left, .right = right });
+            try self.split.append(self.scratch, .{ .left = left, .right = right });
         }
         self.pending = end;
     }
@@ -193,8 +196,8 @@ const Reader = struct {
     fn commonRow(self: *Reader, row: UnifiedRow) !void {
         try self.flush();
         const idx = self.rows.items.len;
-        try self.rows.append(self.a, row);
-        try self.split.append(self.a, .{ .left = idx, .right = idx });
+        try self.rows.append(self.scratch, row);
+        try self.split.append(self.scratch, .{ .left = idx, .right = idx });
         self.pending = idx + 1;
     }
 
@@ -224,7 +227,7 @@ const Reader = struct {
             try self.commonRow(row);
         } else {
             if (kind == .del and self.pending < self.rows.items.len and self.rows.items[self.rows.items.len - 1].kind == .add) try self.flush();
-            try self.rows.append(self.a, row);
+            try self.rows.append(self.scratch, row);
         }
         if (h.old.count == 0 and h.new.count == 0) self.hunk = null;
         return true;
@@ -312,6 +315,16 @@ pub fn parseUnifiedDiff(allocator: Allocator, raw_diff: []const u8) !Patch {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     var reader: Reader = .{ .a = arena.allocator(), .scratch = allocator };
+    // Row vectors grow independently of the strings and change spans. Keeping
+    // them in that arena pins every superseded backing array for the entire
+    // lifetime of a patch. Cap the initial estimate for non-patch input.
+    defer reader.rows.deinit(allocator);
+    defer reader.split.deinit(allocator);
+    if (raw_diff.len >= 32 * 1024) {
+        const estimate = @min(std.mem.countScalar(u8, raw_diff, '\n') + 1, raw_diff.len / 16);
+        try reader.rows.ensureTotalCapacityPrecise(allocator, estimate);
+        try reader.split.ensureTotalCapacityPrecise(allocator, estimate);
+    }
     var lines = std.mem.splitScalar(u8, raw_diff, '\n');
     var crlf: ?bool = null;
     while (lines.next()) |line| {
@@ -323,7 +336,10 @@ pub fn parseUnifiedDiff(allocator: Allocator, raw_diff: []const u8) !Patch {
         try reader.readLine(if (strip) line[0 .. line.len - 1] else line);
     }
     try reader.finishFile();
-    return .{ .arena = arena, .files = reader.files.items, .unified_rows = reader.rows.items, .split_rows = reader.split.items };
+    const rows = try reader.rows.toOwnedSlice(allocator);
+    errdefer allocator.free(rows);
+    const split = try reader.split.toOwnedSlice(allocator);
+    return .{ .arena = arena, .files = reader.files.items, .unified_rows = rows, .split_rows = split };
 }
 
 pub const Changes = struct {

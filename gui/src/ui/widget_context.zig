@@ -456,7 +456,11 @@ pub const UiContext = struct {
     pub fn init(a: std.mem.Allocator, renderer: ?*draw.gpu.Renderer) !*UiContext {
         const c = try a.create(UiContext);
         errdefer a.destroy(c);
+        const root = try a.create(Layer);
+        errdefer a.destroy(root);
         c.* = .{ .a = a, .arena = .init(a), .input_arena = .init(a), .text = try fonts.Engine.init(a), .icons = undefined, .layout = .init(a), .scheduler = .init(a), .palette = theme.palette(.spring_missive, true), .renderer = renderer, .cache = .{ .allocator = a } };
+        c.root = root;
+        root.* = .{ .scene = draw.Scene.init(a, 0, 0, c.palette.canvas), .clip = .{} };
         c.icons = .init(&c.text);
         return c;
     }
@@ -482,6 +486,8 @@ pub const UiContext = struct {
         c.keep_selections.deinit(c.a);
         c.wheels.deinit(c.a);
         c.focus_stack.deinit(c.a);
+        c.root.scene.deinit();
+        c.a.destroy(c.root);
         c.input_arena.deinit();
         c.arena.deinit();
         c.a.destroy(c);
@@ -1118,6 +1124,10 @@ pub const UiContext = struct {
     pub fn releaseFrameArenas(c: *UiContext) void {
         c.selection.detachFrame(c.a) catch c.selection.clear();
         c.copy_request = null;
+        c.root.scene.deinit();
+        c.root.* = .{ .scene = draw.Scene.init(c.a, 0, 0, c.palette.canvas), .clip = .{} };
+        c.layer = c.root;
+        c.scene = &c.root.scene;
         _ = c.arena.reset(.free_all);
         if (c.events.items.len == 0) {
             c.events = .empty;
@@ -1410,8 +1420,8 @@ pub const UiContext = struct {
         c.serial +%= 1;
         c.scale = scale;
         c.viewport = rect(0, 0, draw.number(width) / scale, draw.number(height) / scale);
-        c.root = try c.temp().create(Layer);
-        c.root.* = .{ .scene = draw.Scene.init(c.temp(), width, height, c.palette.canvas), .clip = c.viewport };
+        c.root.scene.reset(width, height, c.palette.canvas);
+        c.root.* = .{ .scene = c.root.scene, .clip = c.viewport };
         c.layer = c.root;
         c.scene = &c.root.scene;
         c.requested = false;
@@ -1733,7 +1743,7 @@ pub const UiContext = struct {
                 if (slack < 0) try c.scene.pushClip(q, 0);
                 defer if (slack < 0) c.scene.popClip() catch unreachable;
                 const top = q[1] + (q[3] - shaped.line_height) / 2;
-                try shaped.emit(c.scene, q[0] + offset, @round(top + shaped.ascent), ink);
+                try shaped.emit(c.scene, q[0] + offset, top + shaped.ascent, ink);
                 return;
             }
         }

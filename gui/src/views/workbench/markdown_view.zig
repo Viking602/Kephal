@@ -150,17 +150,25 @@ pub const MarkdownState = struct {
     mermaid_requested: std.AutoHashMapUnmanaged(u64, void) = .empty,
     fragments: std.AutoHashMapUnmanaged(u64, *md.Document) = .empty,
     flow_cache: std.AutoHashMapUnmanaged(u64, *inline_flow.CachedFlow) = .empty,
+    flow_order: std.DoublyLinkedList = .{},
+    flow_bytes: usize = 0,
     doc_scans: std.AutoHashMapUnmanaged(u64, DocScanMeta) = .empty,
     doc_layouts: std.AutoHashMapUnmanaged(u64, DocBlockLayout) = .empty,
     code_tokens: std.AutoHashMapUnmanaged(u64, *StreamingCodeState) = .empty,
+    code_indexes: std.AutoHashMapUnmanaged(u64, CodeIndex) = .empty,
+    table_indexes: std.AutoHashMapUnmanaged(u64, TableIndex) = .empty,
     prose_streams: std.AutoHashMapUnmanaged(u64, *inline_flow.StreamingProseCache) = .empty,
     streaming_key: ?u64 = null,
     wake_at: ?*const fn (*b.C, f64) void = null,
+
+    const flow_budget = 2 << 20;
 
     pub fn clearFlowCache(self: *MarkdownState) void {
         var it = self.flow_cache.valueIterator();
         while (it.next()) |cf| cf.*.release();
         self.flow_cache.clearRetainingCapacity();
+        self.flow_order = .{};
+        self.flow_bytes = 0;
     }
     fn clearDocLayouts(self: *MarkdownState, allocator: std.mem.Allocator) void {
         var it = self.doc_layouts.valueIterator();
@@ -171,30 +179,41 @@ pub const MarkdownState = struct {
         var it = self.code_tokens.valueIterator();
         while (it.next()) |st| st.*.destroy(allocator);
         self.code_tokens.clearRetainingCapacity();
+        self.clearCodeIndexes(allocator);
+    }
+    fn clearCodeIndexes(self: *MarkdownState, allocator: std.mem.Allocator) void {
+        var it = self.code_indexes.valueIterator();
+        while (it.next()) |index| index.pages.deinit(allocator);
+        self.code_indexes.clearRetainingCapacity();
+    }
+    fn clearTableIndexes(self: *MarkdownState, allocator: std.mem.Allocator) void {
+        var it = self.table_indexes.valueIterator();
+        while (it.next()) |index| index.rows.deinit(allocator);
+        self.table_indexes.clearRetainingCapacity();
     }
     fn clearProseStreams(self: *MarkdownState) void {
         var it = self.prose_streams.valueIterator();
         while (it.next()) |ps| ps.*.destroy();
         self.prose_streams.clearRetainingCapacity();
     }
+    fn unlinkFlow(self: *MarkdownState, flow: *inline_flow.CachedFlow) void {
+        self.flow_order.remove(&flow.cache_node);
+        self.flow_bytes -= flow.cache_bytes;
+        flow.release();
+    }
+    fn oldestFlow(self: *MarkdownState) ?*inline_flow.CachedFlow {
+        const node = self.flow_order.first orelse return null;
+        return @fieldParentPtr("cache_node", node);
+    }
+    fn evictFlow(self: *MarkdownState, flow: *inline_flow.CachedFlow) void {
+        const removed = self.flow_cache.remove(flow.cache_id);
+        std.debug.assert(removed);
+        self.unlinkFlow(flow);
+    }
     pub fn trimStaleFlows(self: *MarkdownState, current_serial: u64, max_age: u64) void {
-        var victims: [64]u64 = undefined;
-        while (true) {
-            var removed: usize = 0;
-            var it = self.flow_cache.iterator();
-            while (it.next()) |kv| {
-                if (current_serial -| kv.value_ptr.*.touched > max_age) {
-                    victims[removed] = kv.key_ptr.*;
-                    removed += 1;
-                    if (removed == victims.len) break;
-                }
-            }
-            if (removed == 0) break;
-            for (victims[0..removed]) |vk| {
-                if (self.flow_cache.fetchRemove(vk)) |gone| {
-                    gone.value.release();
-                }
-            }
+        while (self.oldestFlow()) |flow| {
+            if (current_serial -| flow.touched <= max_age and self.flow_bytes <= flow_budget) break;
+            self.evictFlow(flow);
         }
     }
     pub fn clearFragments(self: *MarkdownState, allocator: std.mem.Allocator) void {
@@ -206,6 +225,7 @@ pub const MarkdownState = struct {
         self.fragments.clearRetainingCapacity();
         self.doc_scans.clearRetainingCapacity();
         self.clearDocLayouts(allocator);
+        self.clearTableIndexes(allocator);
         self.clearCodeTokens(allocator);
         self.clearProseStreams();
         self.clearFlowCache();
@@ -217,6 +237,8 @@ pub const MarkdownState = struct {
         self.doc_scans.deinit(allocator);
         self.doc_layouts.deinit(allocator);
         self.code_tokens.deinit(allocator);
+        self.code_indexes.deinit(allocator);
+        self.table_indexes.deinit(allocator);
         self.prose_streams.deinit(allocator);
         self.source_blocks.deinit(allocator);
         self.details_open.deinit(allocator);
@@ -256,7 +278,7 @@ pub const MarkdownState = struct {
 };
 
 fn selectionActive(c: *const b.C) bool {
-    return c.selection.state.anchor != null or c.selection.state.dragging;
+    return c.selection.needsOffscreenBlocks();
 }
 
 fn themeSignature(c: *const b.C, prose: Ink) u64 {
@@ -291,6 +313,10 @@ fn lookupCachedFlow(c: *b.C, state: ?*MarkdownState, cache_id: u64, ck: inline_f
     if (s.flow_cache.get(cache_id)) |entry| {
         if (std.meta.eql(entry.key, ck)) {
             entry.touched = serial;
+            if (s.flow_order.last != &entry.cache_node) {
+                s.flow_order.remove(&entry.cache_node);
+                s.flow_order.append(&entry.cache_node);
+            }
             if (c.profiler.enabled) c.profiler.current_work.flow_hits +|= 1;
             return entry;
         }
@@ -304,42 +330,25 @@ fn insertCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_
         next.release();
         return null;
     };
-    const max_cached_flows: usize = 2048;
-    if (s.flow_cache.count() >= max_cached_flows and !s.flow_cache.contains(cache_id)) {
-        // Batch-evict the oldest quarter of off-screen entries in one scan so
-        // large tables and long transcripts stay amortized O(1) instead of O(N^2).
-        const target_evict: usize = 256;
-        var min_t: u64 = std.math.maxInt(u64);
-        var max_t: u64 = 0;
-        var it0 = s.flow_cache.valueIterator();
-        while (it0.next()) |cf| {
-            if (cf.*.touched == serial) continue;
-            min_t = @min(min_t, cf.*.touched);
-            max_t = @max(max_t, cf.*.touched);
-        }
-        if (min_t <= max_t) {
-            const cutoff = min_t + (max_t - min_t) / 2;
-            var victims: [target_evict]u64 = undefined;
-            var count: usize = 0;
-            var it1 = s.flow_cache.iterator();
-            while (it1.next()) |kv| {
-                if (kv.value_ptr.*.touched != serial and kv.value_ptr.*.touched <= cutoff) {
-                    victims[count] = kv.key_ptr.*;
-                    count += 1;
-                    if (count == victims.len) break;
-                }
-            }
-            for (victims[0..count]) |vk| {
-                if (s.flow_cache.fetchRemove(vk)) |gone| gone.value.release();
-            }
-        }
-    }
     const slot = s.flow_cache.getOrPut(allocator, cache_id) catch |err| {
         next.release();
         return err;
     };
-    if (slot.found_existing) slot.value_ptr.*.release();
+    if (slot.found_existing) s.unlinkFlow(slot.value_ptr.*);
     slot.value_ptr.* = next;
+    next.touched = serial;
+    next.cache_id = cache_id;
+    next.cache_bytes = next.retainedBytes();
+    s.flow_bytes += next.cache_bytes;
+    s.flow_order.append(&next.cache_node);
+    // A paint retains its own reference for selection. An unpainted result is
+    // borrowed until the next cache mutation. Keep even a single oversized
+    // block through its paint, then discard it on the next insert or idle trim.
+    while (s.flow_cache.count() > 1 and
+        (s.flow_bytes > MarkdownState.flow_budget or s.flow_cache.count() > 2048))
+    {
+        s.evictFlow(s.oldestFlow().?);
+    }
     return next;
 }
 
@@ -710,6 +719,12 @@ fn mermaidLine(flow: *Flow, line: []const u8) !void {
 }
 const PreparedCode = union(enum) {
     cached: *inline_flow.CachedFlow,
+    window: struct {
+        selection: inline_flow.SelectionWindow,
+        area: b.R,
+        cached: ?*inline_flow.CachedFlow = null,
+        live: ?Flow = null,
+    },
     streaming: struct {
         flow: *inline_flow.StreamingFlow,
         tail: ?Flow = null,
@@ -760,15 +775,22 @@ fn populateCodeFlow(
         }
         return;
     }
-    const lang_id = syntax.normalizeLanguage(lang);
-    var lines = std.mem.splitScalar(u8, src, '\n');
     var ls: syntax.LineState = .{};
+    try populateCodeLines(flow, src, syntax.normalizeLanguage(lang), &ls);
+}
+
+fn populateCodeLines(flow: *Flow, src: []const u8, lang_id: syntax.Language, ls: *syntax.LineState) !void {
+    const c = flow.f.c;
+    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    const a = flow.scratch orelse c.temp();
+    var lines = std.mem.splitScalar(u8, src, '\n');
     var scratch_toks: std.ArrayList(syntax.Token) = .empty;
-    defer scratch_toks.deinit(c.temp());
+    defer scratch_toks.deinit(a);
     while (lines.next()) |raw| {
+        if (raw.len == 0 and lines.index == null) break;
         const line = std.mem.trimEnd(u8, raw, "\r");
         scratch_toks.clearRetainingCapacity();
-        try syntax.tokenizeLineInto(c.temp(), lang_id, line, &ls, &scratch_toks);
+        try syntax.tokenizeLineInto(a, lang_id, line, ls, &scratch_toks);
         try emitCoalescedTokens(flow, c, line, scratch_toks.items, style);
         try flow.run(raw[line.len..], style, c.palette.text);
         if (lines.index != null) try flow.run("\n", style, c.palette.text);
@@ -975,8 +997,129 @@ fn promoteStreamingCodeToCached(
     return stored;
 }
 
+// A page always starts on a logical line. Saving the tokenizer at each
+// boundary preserves multi-line comments, embedded languages and strings.
+// Pages hold no borrowed bytes or glyphs.
+const CodeIndex = struct {
+    const Page = struct {
+        start: usize = 0,
+        y: f32 = 0,
+        lexer: syntax.LineState = .{},
+    };
+    pages: std.ArrayList(Page) = .empty,
+    layout: ?inline_flow.StreamingLayoutKey = null,
+    lang: syntax.Language = .plain,
+    digest: u64 = 0,
+    len: usize = 0,
+    height: f32 = 0,
+
+    fn pageEnd(src: []const u8, start: usize) usize {
+        var end = start;
+        for (0..16) |_| {
+            end = (std.mem.indexOfScalarPos(u8, src, end, '\n') orelse return src.len) + 1;
+            if (end - start >= 1024 or end == src.len) break;
+        }
+        return end;
+    }
+
+    fn pageAt(index: *const CodeIndex, y: f32) usize {
+        var lo: usize = 0;
+        var hi = index.pages.items.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (index.pages.items[mid].y > y) hi = mid else lo = mid;
+        }
+        return lo;
+    }
+
+    fn update(index: *CodeIndex, f: *b.Frame, key: u64, width: f32, src: []const u8, lang: syntax.Language) !void {
+        const layout = makeStreamingLayoutKey(f.c, width, 19, f.c.palette.text);
+        const hash = std.hash.Wyhash.hash;
+        const append = index.layout != null and std.meta.eql(index.layout.?, layout) and
+            index.lang == lang and src.len >= index.len and hash(0, src[0..index.len]) == index.digest;
+        if (append and src.len == index.len) return;
+        // New bytes may extend the last line or complete a CRLF. Replay that
+        // page only, even on unclosed fences with a continuously growing tail.
+        var page = if (append) index.pages.pop().? else Page{};
+        if (!append) index.pages.clearRetainingCapacity();
+        errdefer index.layout = null;
+        while (page.start < src.len) {
+            try index.pages.append(f.s.allocator, page);
+            const end = pageEnd(src, page.start);
+            var flow = Flow.init(f, key, rect(0, 0, width, 0), 19, false);
+            const mark = flow.beginCapture();
+            defer flow.endCapture(mark);
+            flow.capture = false;
+            try populateCodeLines(&flow, src[page.start..end], lang, &page.lexer);
+            try flow.layout(true);
+            page.y += flow.height;
+            page.start = end;
+        }
+        index.height = page.y;
+        index.layout = layout;
+        index.lang = lang;
+        index.len = src.len;
+        index.digest = hash(0, src);
+    }
+};
+
+fn prepareCodeWindow(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: syntax.Language, draw: bool, ms: *MarkdownState, opts: ProseOptions, start: usize) !PreparedCode {
+    const a = f.s.allocator;
+    const c = f.c;
+    if (ms.code_tokens.fetchRemove(b.keyId(key, "code.stream"))) |old| old.value.destroy(a);
+    if (ms.code_indexes.count() >= 32 and !ms.code_indexes.contains(key)) ms.clearCodeIndexes(a);
+    const slot = try ms.code_indexes.getOrPut(a, key);
+    if (!slot.found_existing) slot.value_ptr.* = .{};
+    const index = slot.value_ptr;
+    try index.update(f, key, area.w, src, lang);
+    const bounds = rect(area.x, area.y, area.w, index.height);
+    var prepared = PreparedCode{ .window = .{ .selection = .{ .source = src, .bounds = bounds, .start = 0 }, .area = area } };
+    if (!draw or bounds.intersect(c.layer.clip).isEmpty()) return prepared;
+
+    const first = index.pages.items[index.pageAt(c.layer.clip.y - area.y - 19)];
+    const next = index.pageAt(c.layer.clip.bottom() - area.y + 19) + 1;
+    const end = if (next < index.pages.items.len) index.pages.items[next].start else src.len;
+    const bytes = src[first.start..end];
+    prepared.window.selection.start = first.start;
+    prepared.window.area.y += first.y;
+    var lexer = first.lexer;
+    if (!opts.blockSettled(start + end)) {
+        var flow = Flow.init(f, key, prepared.window.area, 19, true);
+        opts.bind(&flow, start + first.start);
+        flow.stream_context = .code;
+        try populateCodeLines(&flow, bytes, lang, &lexer);
+        try flow.layout(true);
+        prepared.window.live = flow;
+        return prepared;
+    }
+    var h = std.hash.Wyhash.init(0x15f264bf);
+    std.hash.autoHash(&h, lang);
+    lexer.hash(&h);
+    h.update(bytes);
+    const ck = makeFlowCacheKey(c, area.w, 19, h.final(), c.palette.text);
+    const cache_id = b.keyId(key, "code.window");
+    prepared.window.cached = lookupCachedFlow(c, ms, cache_id, ck, c.serial) orelse blk: {
+        var flow = Flow.init(f, key, rect(0, 0, area.w, 0), 19, false);
+        const mark = flow.beginCapture();
+        defer flow.endCapture(mark);
+        try populateCodeLines(&flow, bytes, lang, &lexer);
+        try flow.layout(true);
+        break :blk (try storeCachedFlow(ms, a, cache_id, &flow, ck, c.serial)).?;
+    };
+    return prepared;
+}
+
 fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool, state: ?*MarkdownState, opts: ProseOptions, start: usize, source_end: usize, block_closed: bool) !PreparedCode {
     const c = f.c;
+    if (state) |ms| {
+        if (src.len >= 8 * 1024 and !std.ascii.eqlIgnoreCase(lang, "mermaid") and std.mem.indexOfScalar(u8, src, '\n') != null) {
+            // A growing fence can reuse all previously shaped lines. Keep that
+            // fast path briefly, but never build it for a large cold snapshot.
+            const growing = opts.streaming and !block_closed and src.len < 32 * 1024 and
+                ms.code_tokens.contains(b.keyId(key, "code.stream"));
+            if (!growing) return prepareCodeWindow(f, key, area, src, syntax.normalizeLanguage(lang), draw, ms, opts, start);
+        }
+    }
     const can_cache = state != null and block_closed and opts.blockSettled(source_end);
     if (can_cache) {
         var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
@@ -994,7 +1137,8 @@ fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []co
             }
         }
         var flow = Flow.init(f, key, rect(0, 0, area.w, 0), 19, false);
-        flow.capture = true;
+        const mark = flow.beginCapture();
+        defer flow.endCapture(mark);
         try populateCodeFlow(&flow, f, src, lang);
         try flow.layout(true);
         if (try storeCachedFlow(state, f.s.allocator, cache_id, &flow, ck, c.serial)) |cached| {
@@ -1003,7 +1147,7 @@ fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []co
             };
             return .{ .cached = cached };
         }
-        return .{ .live = flow };
+        unreachable; // can_cache implies state != null
     }
     if (state) |ms| {
         if (try prepareStreamingCode(f, key, area, src, lang, draw, ms, opts, start)) |prepared| {
@@ -1026,83 +1170,149 @@ fn alertInk(c: *b.C, alert: md.Alert) Ink {
         .caution => c.palette.fail_accent,
     };
 }
+const table_line = 13 * 1.64;
+const TableIndex = struct {
+    const Row = struct { y: f32, height: f32 };
+
+    rows: std.ArrayList(Row) = .empty,
+    layout: ?inline_flow.CacheKey = null,
+    source_len: usize = 0,
+    digest: u64 = 0,
+    total: f32 = 0,
+
+    fn rowAt(index: *const TableIndex, y: f32) usize {
+        var lo: usize = 0;
+        var hi = index.rows.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const row = index.rows.items[mid];
+            if (row.y + row.height <= y) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    // Retain row measurements, never one shaped flow per offscreen cell.
+    // An appended chunk can complete the last row, including a partial cell.
+    fn measure(index: *TableIndex, f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, cell_w: f32, prose: Ink, opts: ProseOptions, references: u64) !void {
+        const src = block.source.slice(doc.source);
+        const ck = makeFlowCacheKey(f.c, cell_w, table_line, references, prose);
+        const hash = std.hash.Wyhash.hash;
+        const append = index.layout != null and std.meta.eql(index.layout.?, ck) and
+            block.row_count >= index.rows.items.len and src.len >= index.source_len and
+            hash(0, src[0..index.source_len]) == index.digest;
+        if (append and src.len == index.source_len and block.row_count == index.rows.items.len) return;
+        const cells = block.cells.slice(doc.table_cells);
+        const aligns = block.alignments.slice(doc.alignments);
+        const columns = aligns.len;
+        const start = if (append) index.rows.items.len -| 1 else 0;
+        try index.rows.resize(f.s.allocator, block.row_count);
+        index.layout = null;
+        var y: f32 = if (start == 0) 0 else index.rows.items[start].y;
+        for (index.rows.items[start..], start..) |*row, i| {
+            var height: f32 = 32;
+            for (cells[i * columns ..][0..columns]) |cell| {
+                var flow = Flow.init(f, key, rect(0, 0, cell_w, 0), table_line, false);
+                const mark = flow.beginCapture();
+                defer flow.endCapture(mark);
+                flow.capture = false;
+                flow.alignment = aligns[cell.column];
+                try spans(&flow, doc, cell.spans, 13, if (cell.header) .semibold else .regular, prose, opts);
+                try flow.layout(false);
+                height = @max(height, flow.height + 10);
+            }
+            row.* = .{ .y = y, .height = height };
+            y += height;
+        }
+        index.total = y;
+        index.source_len = src.len;
+        index.digest = hash(0, src);
+        index.layout = ck;
+    }
+};
+
 fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R, draw: bool, state: ?*MarkdownState, prose: Ink, opts: ProseOptions) !f32 {
     const c = f.c;
-    const columns = @max(1, block.alignments.len());
+    const a = f.s.allocator;
+    const columns = block.alignments.len();
+    if (columns == 0 or block.row_count == 0) return 0;
     const width = r.w / b.num(columns);
     const cells = block.cells.slice(doc.table_cells);
     const cell_w = @max(0, width - 16);
-    const can_cache = state != null and opts.blockSettled(block.source.end);
-    const cell_keys: []inline_flow.CacheKey = if (can_cache) try c.temp().alloc(inline_flow.CacheKey, cells.len) else &.{};
-    const heights = try c.temp().alloc(f32, block.row_count);
-    @memset(heights, 32);
     const aligns = block.alignments.slice(doc.alignments);
-    for (cells, 0..) |cell, idx| {
-        const cell_id = b.w.childId(b.keyId(key, "cell"), idx);
-        const weight: b.w.FontWeight = if (cell.header) .semibold else .regular;
-        const align_mode = aligns[cell.column];
-        if (can_cache) {
-            var h = std.hash.Wyhash.init(0x7a1b1e);
-            h.update(&.{ @intFromBool(cell.header), @backingInt(align_mode) });
-            h.update(doc.text(cell.text));
-            const ck = makeFlowCacheKey(c, cell_w, 13 * 1.64, h.final(), prose);
-            cell_keys[idx] = ck;
-            if (lookupCachedFlow(c, state, cell_id, ck, c.serial)) |cf| {
-                heights[cell.row] = @max(heights[cell.row], cf.height + 10);
-                continue;
-            }
-            var flow = Flow.init(f, key, rect(0, 0, cell_w, 0), 13 * 1.64, false);
-            flow.capture = true;
-            flow.alignment = align_mode;
-            try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
-            try flow.layout(false);
-            _ = try storeCachedFlow(state, f.s.allocator, cell_id, &flow, ck, c.serial);
-            heights[cell.row] = @max(heights[cell.row], flow.height + 10);
-        } else {
-            var flow = Flow.init(f, key, rect(0, 0, cell_w, 0), 13 * 1.64, false);
-            try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
-            try flow.layout(false);
-            heights[cell.row] = @max(heights[cell.row], flow.height + 10);
-        }
-    }
-    var total: f32 = 0;
-    for (heights) |h| total += h;
+    // Link definitions outside the table can change the displayed labels.
+    const references = if (doc.definitions.items.len == 0) 0 else std.hash.Wyhash.hash(1, doc.source);
+    var local = TableIndex{};
+    defer local.rows.deinit(a);
+    const index = if (state) |ms| blk: {
+        if (ms.table_indexes.count() >= 16 and !ms.table_indexes.contains(key)) ms.clearTableIndexes(a);
+        const slot = try ms.table_indexes.getOrPut(a, key);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        break :blk slot.value_ptr;
+    } else &local;
+    try index.measure(f, key, doc, block, cell_w, prose, opts, references);
+    const total = index.total;
     if (!draw or total == 0) return total;
     const outer = rect(r.x, r.y, r.w, total);
-    if (outer.intersect(c.layer.clip).isEmpty() and !selectionActive(c)) return total;
+    const selecting = selectionActive(c);
+    const clip = c.layer.clip;
+    if (outer.intersect(clip).isEmpty() and !selecting) return total;
     try c.scene.pushClip(c.pixels(outer), 8 * c.scale);
     defer c.scene.popClip() catch unreachable;
-    var y = r.y;
-    var index: usize = 0;
-    for (heights, 0..) |h, row| {
-        const fill = if (row == 0) c.palette.surface_raised else if (row % 2 == 0) alpha(c.palette.text, 0.035) else c.palette.surface;
-        try c.box(rect(r.x, y, r.w, h), 0, fill);
-        if (row > 0) try c.box(rect(r.x, y, r.w, 0.7), 0, c.palette.border_subtle);
-        while (index < cells.len and cells[index].row == row) : (index += 1) {
-            const cell = cells[index];
+    const start = if (selecting) 0 else index.rowAt(clip.y - r.y);
+    for (index.rows.items[start..], start..) |row, ri| {
+        const y = r.y + row.y;
+        const h = row.height;
+        if (!selecting and y >= clip.bottom()) break;
+        const far = y + h < clip.y - 48 or y > clip.bottom() + 48;
+        if (!far) {
+            const fill = if (ri == 0) c.palette.surface_raised else if (ri % 2 == 0) alpha(c.palette.text, 0.035) else c.palette.surface;
+            try c.box(rect(r.x, y, r.w, h), 0, fill);
+            if (ri > 0) try c.box(rect(r.x, y, r.w, 0.7), 0, c.palette.border_subtle);
+        }
+        for (cells[ri * columns ..][0..columns], ri * columns..) |cell, ci| {
             const col = rect(r.x + width * b.num(cell.column), y, width, h);
-            if (cell.column > 0) try c.box(rect(col.x, y, 0.7, h), 0, c.palette.border_subtle);
             const inner = col.inset(.symmetric(8, 5));
-            const cell_sel_id = b.w.childId(b.keyId(key, "cell"), index);
-            // Only a column narrower than a single glyph needs its own mask.
+            const cell_id = b.w.childId(b.keyId(key, "cell"), ci);
+            const weight: b.w.FontWeight = if (cell.header) .semibold else .regular;
+            if (far) {
+                // Selection across viewports needs the displayed bytes in
+                // document order, but no offscreen glyphs or hit geometry.
+                var hidden = Flow.init(f, key, inner, table_line, false);
+                const mark = hidden.beginCapture();
+                defer hidden.endCapture(mark);
+                try spans(&hidden, doc, cell.spans, 13, weight, prose, opts);
+                if (hidden.bytes.items.len > 0 and inner.w > 0)
+                    try c.selection.register(c.a, c.temp(), cell_id, inner, hidden.bytes.items, .{});
+                continue;
+            }
+            if (cell.column > 0) try c.box(rect(col.x, y, 0.7, h), 0, c.palette.border_subtle);
             if (inner.w < 20) try c.scene.pushClip(c.pixels(col), 0);
             defer if (inner.w < 20) c.scene.popClip() catch unreachable;
-            if (can_cache) {
-                if (lookupCachedFlow(c, state, cell_sel_id, cell_keys[index], c.serial)) |cf| {
-                    _ = try cf.paint(f, key, cell_sel_id, inner, true);
-                    continue;
-                }
+            if (state != null and opts.blockSettled(cell.text.range.end)) {
+                var hash = std.hash.Wyhash.init(0x7a1b1e ^ references);
+                hash.update(&.{ @intFromBool(cell.header), @backingInt(aligns[cell.column]) });
+                hash.update(doc.text(cell.text));
+                const ck = makeFlowCacheKey(c, cell_w, table_line, hash.final(), prose);
+                const cf = lookupCachedFlow(c, state, cell_id, ck, c.serial) orelse blk: {
+                    var flow = Flow.init(f, key, rect(0, 0, cell_w, 0), table_line, false);
+                    const mark = flow.beginCapture();
+                    defer flow.endCapture(mark);
+                    flow.alignment = aligns[cell.column];
+                    try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
+                    try flow.layout(false);
+                    break :blk (try storeCachedFlow(state, a, cell_id, &flow, ck, c.serial)).?;
+                };
+                _ = try cf.paint(f, key, cell_id, inner, true);
+            } else {
+                var flow = Flow.init(f, key, inner, table_line, true);
+                flow.alignment = aligns[cell.column];
+                opts.bind(&flow, cell.text.range.start);
+                flow.selection_id = cell_id;
+                try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
+                try flow.layout(false);
+                try flow.paint();
             }
-            const weight: b.w.FontWeight = if (cell.header) .semibold else .regular;
-            var flow = Flow.init(f, key, inner, 13 * 1.64, true);
-            flow.alignment = aligns[cell.column];
-            opts.bind(&flow, cell.text.range.start);
-            flow.selection_id = cell_sel_id;
-            try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
-            try flow.layout(false);
-            try flow.paint();
         }
-        y += h;
     }
     try c.border(outer, 8, .{ 0, 0, 0, 0 }, c.palette.border, 1);
     return total;
@@ -1324,6 +1534,7 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
         prepared_code = try prepareCodeBody(f, key, code_area, src, lang, draw, state, opts, block.raw_code.range.start, block.source.end, block.closed);
         break :blk hybrid_banner_h + switch (prepared_code.?) {
             .cached => |cf| cf.height,
+            .window => |w| w.selection.bounds.h,
             .streaming => |sf| sf.height,
             .live => |*lf| lf.height,
         };
@@ -1433,6 +1644,16 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
         }
         if (prepared_code) |*pc| switch (pc.*) {
             .cached => |cf| _ = try cf.paint(f, key, b.keyId(key, "text"), code_area, true),
+            .window => |*w| {
+                const sel_id = b.keyId(key, "text");
+                if (w.cached) |cf| {
+                    _ = try cf.paintWindow(f, sel_id, w.area, w.selection);
+                } else if (w.live) |*lf| {
+                    try lf.paintWindow(w.selection);
+                } else if (selectionActive(c)) {
+                    try c.selection.register(c.a, c.temp(), sel_id, w.selection.bounds, w.selection.source, .{});
+                }
+            },
             .streaming => |*sf| try sf.flow.paintWithTail(
                 f,
                 b.keyId(key, "text"),
@@ -1477,7 +1698,8 @@ fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area
                 body_h = cf.height;
             } else {
                 var flow = Flow.init(f, key, rect(0, 0, body.w, 0), line_h, false);
-                flow.capture = true;
+                const mark = flow.beginCapture();
+                defer flow.endCapture(mark);
                 try spans(&flow, doc, block.spans, size, .regular, prose, opts);
                 try flow.layout(false);
                 cached_cf = try storeCachedFlow(state, f.s.allocator, key, &flow, ck, c.serial);
@@ -1961,6 +2183,7 @@ const InlineImage = struct {
     link: []const u8 = "",
     local: bool,
     texture: ?b.image_lightbox.Texture = null,
+    known_size: bool = false,
     box: b.R = .{},
     footer: b.R = .{},
     radius: f32 = 10,
@@ -2093,9 +2316,17 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
     var clicked: ?usize = null;
     var row_start: usize = 0;
     for (images, 0..) |*img, i| {
-        if (f.s.images) |*cache| img.texture = try cache.getScoped(c, img.path, .inline_view, img.project_root_len);
-        const dims: ThumbnailSize = if (img.texture) |tex| imageDimensions(b.num(tex.original_width), b.num(tex.original_height), area.w, images.len > 1) else .{ .w = @min(area.w, 38.5 + try b.textWidth(c, img.alt, 12, b.weight(560))), .h = 28, .radius = 8 };
-        const footer = img.texture != null and img.local and img.link.len == 0 and area.w >= 28;
+        // Measurement visits the entire document. Do not enqueue or pin every
+        // full-size screenshot just to calculate off-screen block heights.
+        const original = if (f.s.images) |*cache| blk: {
+            if (draw and y < c.layer.clip.bottom() + 64 and y + 320 + 27 + 64 > c.layer.clip.y) {
+                img.texture = try cache.getScoped(c, img.path, .inline_view, img.project_root_len);
+            }
+            break :blk cache.originalSize(img.path);
+        } else null;
+        img.known_size = original != null;
+        const dims: ThumbnailSize = if (original) |wh| imageDimensions(b.num(wh[0]), b.num(wh[1]), area.w, images.len > 1) else .{ .w = @min(area.w, 38.5 + try b.textWidth(c, img.alt, 12, b.weight(560))), .h = 28, .radius = 8 };
+        const footer = img.known_size and img.local and img.link.len == 0 and area.w >= 28;
         const width = if (footer) @min(area.w, @max(dims.w, 180)) else dims.w;
         if (x > area.x and x + width > area.right()) {
             alignImages(images[row_start..i], line_h);
@@ -2112,6 +2343,11 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
     }
     alignImages(images[row_start..], line_h);
     if (draw) for (images) |img| {
+        const gallery_index = gallery.items.len;
+        if (img.known_size and img.link.len == 0) {
+            try gallery.append(c.temp(), .{ .path = img.path, .title = img.alt, .tile = img.box, .key = img.key, .size = 0, .radius = img.radius });
+        }
+        if (img.box.intersect(c.layer.clip).isEmpty() and img.footer.intersect(c.layer.clip).isEmpty()) continue;
         const hit = try c.control(img.key, img.box, true);
         const filename_clicked = try imageFooter(f, img);
         if (c.contextClick(img.key) != null) try f.setContextLink(b.fallback(img.link, img.url));
@@ -2121,10 +2357,7 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
             } else if (f.s.lightbox.closing_active and f.s.lightbox.closing_origin_key == img.key and f.s.lightbox.closing_origin_rect != null) {
                 f.s.lightbox.closing_origin_rect = img.box;
             }
-            if (img.link.len == 0) {
-                if (hit.clicked or filename_clicked) clicked = gallery.items.len;
-                try gallery.append(c.temp(), .{ .path = img.path, .title = img.alt, .tile = img.box, .key = img.key, .size = 0, .radius = img.radius });
-            }
+            if (img.link.len == 0 and (hit.clicked or filename_clicked)) clicked = gallery_index;
             if (!f.s.lightbox.isOriginHidden(img.key, c.scheduler.reduce_motion)) {
                 const press = try c.tween(b.keyId(img.key, "press"), if (hit.pressed and !c.scheduler.reduce_motion) 1 else 0, 0.14, .easeOut);
                 const box = img.box.inset(.symmetric(img.box.w * 0.02 * press, img.box.h * 0.02 * press));
@@ -2356,6 +2589,7 @@ fn paintSingleBlock(
     base: f32,
     prose: Ink,
     opts: ProseOptions,
+    known_height: ?f32,
 ) !BlockPaintResult {
     const c = f.c;
     const gap = base * 0.55;
@@ -2407,6 +2641,26 @@ fn paintSingleBlock(
             const images = if (block.kind == .paragraph or list or block.kind == .blockquote) try collectImages(f, block_key, doc, block) else BlockImages{};
             const show_text = images.gallery.items.len == 0 or images.has_text;
             y += if (show_text) text_block: {
+                // Keep off-screen text in document order for cross-viewport copy.
+                // Its height is already known. Replaying spans (including Markdown
+                // breaks and link labels) avoids retaining every shaped glyph while
+                // dragging. Near the pointer we keep the usual exact hit geometry.
+                if (known_height) |h| {
+                    if (images.gallery.items.len == 0 and selectionActive(c) and
+                        (r.y + y_start + h < c.layer.clip.y - 48 or flow_area.y > c.layer.clip.bottom() + 48))
+                    {
+                        const text_h = @max(0, h - (y - y_start) - (if (trim_last) 0 else trail));
+                        var hidden = Flow.init(f, block_key, flow_area, line_h, false);
+                        const mark = hidden.beginCapture();
+                        defer hidden.endCapture(mark);
+                        try spans(&hidden, doc, block.spans, size, weight, prose, opts);
+                        if (hidden.bytes.items.len > 0 and text_h > 0 and flow_area.w > 0) {
+                            const bounds = rect(flow_area.x, flow_area.y, flow_area.w, text_h);
+                            try c.selection.register(c.a, c.temp(), hidden.selection_id, bounds, hidden.bytes.items, .{});
+                        }
+                        return .{ .height = h };
+                    }
+                }
                 if (state) |ms| if (opts.blockCanCache(block.source.end, last)) {
                     var bh = std.hash.Wyhash.init(0xbf10c4);
                     bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
@@ -2421,13 +2675,24 @@ fn paintSingleBlock(
                     defer if (stream) |entry| entry.value.destroy();
                     const cached = if (lookupCachedFlow(c, state, block_key, ck, c.serial)) |hit| hit else blk: {
                         var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
-                        flow.capture = true;
+                        const mark = flow.beginCapture();
+                        defer flow.endCapture(mark);
+                        // Large settled documents keep per-block offsets. A
+                        // height pass only needs line breaks and metrics. Build
+                        // selectable geometry when a block enters the viewport.
+                        if (stream == null and !opts.streaming and opts.reveal == null and
+                            doc.blocks.len >= 16 and doc.source.len > 32 * 1024 and
+                            (!draw or (!selectionActive(c) and flow_area.y > c.layer.clip.bottom() + 48)))
+                        {
+                            flow.capture = false;
+                        }
                         try spans(&flow, doc, block.spans, size, weight, prose, opts);
                         if (stream) |entry| {
                             try flow.layoutWithStreamingCache(entry.value, makeStreamingLayoutKey(c, flow_area.w, line_h, prose));
                         } else {
                             try flow.layout(false);
                         }
+                        if (!flow.capture) break :text_block flow.height;
                         break :blk try storeCachedFlow(state, f.s.allocator, block_key, &flow, ck, c.serial);
                     };
                     if (cached) |cf| {
@@ -2514,6 +2779,39 @@ fn commitSettledPrefixMeta(entry: *DocBlockLayout, doc: *const md.Document, sett
     }
 }
 
+// Settled documents and the settled prefix of a live reply use the same
+// viewport and selection rules. Only the live tail needs fresh measurement.
+fn paintKnownBlocks(
+    f: *b.Frame,
+    key: u64,
+    doc: *const md.Document,
+    r: b.R,
+    state: ?*MarkdownState,
+    base: f32,
+    prose: Ink,
+    opts: ProseOptions,
+    cached: *DocBlockLayout,
+    count: usize,
+) !void {
+    const top = f.c.layer.clip.y - r.y - 48;
+    const bottom = f.c.layer.clip.bottom() - r.y + 48;
+    const selecting = selectionActive(f.c);
+    const offsets = cached.offsets.items[0 .. count + 1];
+    if (!selecting and (bottom <= 0 or top >= offsets[count])) return;
+    var idx = if (selecting) 0 else firstVisibleBlock(offsets, top);
+    while (idx < count) : (idx += 1) {
+        const start_y = offsets[idx];
+        if (!selecting and start_y >= bottom) break;
+        const expected_h = offsets[idx + 1] - start_y;
+        const res = try paintSingleBlock(f, key, doc, doc.blocks[idx], idx, r, start_y, true, state, base, prose, opts, expected_h);
+        if (res.has_dynamic) cached.has_dynamic = true;
+        const delta = res.height - expected_h;
+        if (@abs(delta) > 0.25) {
+            for (offsets[idx + 1 ..]) |*off| off.* += delta;
+        }
+    }
+}
+
 fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink, options: ProseOptions) !f32 {
     var opts = options;
     var mapping = inline_flow.Projection{ .base = opts.offset };
@@ -2560,7 +2858,7 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                     var y = cached.offsets.items[valid_settled];
                     var i = valid_settled;
                     while (i < doc.blocks.len) : (i += 1) {
-                        const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, false, state, base, prose, opts);
+                        const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, false, state, base, prose, opts, null);
                         y += res.height;
                         if (res.has_dynamic) cached.has_dynamic = true;
                         cached.offsets.appendAssumeCapacity(y);
@@ -2579,24 +2877,8 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                     if (!draw and !cached.has_dynamic) {
                         return cached.offsets.items[doc.blocks.len];
                     }
-                    if (draw and !selectionActive(c)) {
-                        const total = cached.offsets.items[doc.blocks.len];
-                        const clip_top = c.layer.clip.y - r.y - 48.0;
-                        const clip_bot = c.layer.clip.bottom() - r.y + 48.0;
-                        if (clip_bot <= 0 or clip_top >= total) return total;
-                        const start_idx = firstVisibleBlock(cached.offsets.items, clip_top);
-                        var idx = start_idx;
-                        while (idx < doc.blocks.len) : (idx += 1) {
-                            const start_y = cached.offsets.items[idx];
-                            if (start_y >= clip_bot) break;
-                            const expected_h = cached.offsets.items[idx + 1] - start_y;
-                            const res = try paintSingleBlock(f, key, doc, doc.blocks[idx], idx, r, start_y, true, state, base, prose, opts);
-                            if (res.has_dynamic) cached.has_dynamic = true;
-                            const delta = res.height - expected_h;
-                            if (@abs(delta) > 0.25) {
-                                for (cached.offsets.items[idx + 1 ..]) |*off| off.* += delta;
-                            }
-                        }
+                    if (draw) {
+                        try paintKnownBlocks(f, key, doc, r, state, base, prose, opts, cached, doc.blocks.len);
                         return cached.offsets.items[doc.blocks.len];
                     }
                 }
@@ -2611,7 +2893,7 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                         var y = cached.offsets.items[valid_settled];
                         var i = valid_settled;
                         while (i < doc.blocks.len) : (i += 1) {
-                            const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, false, state, base, prose, opts);
+                            const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, false, state, base, prose, opts, null);
                             y += res.height;
                             if (res.has_dynamic) cached.has_dynamic = true;
                             if (i < safe_settled) {
@@ -2623,31 +2905,13 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                         }
                         return y;
                     }
-                    if (draw and !selectionActive(c)) {
-                        const prefix_offsets = cached.offsets.items[0 .. valid_settled + 1];
-                        const clip_top = c.layer.clip.y - r.y - 48.0;
-                        const clip_bot = c.layer.clip.bottom() - r.y + 48.0;
-                        const start_idx = if (clip_top >= prefix_offsets[valid_settled])
-                            valid_settled
-                        else
-                            firstVisibleBlock(prefix_offsets, clip_top);
-                        var idx = start_idx;
-                        while (idx < valid_settled) : (idx += 1) {
-                            const start_y = cached.offsets.items[idx];
-                            if (start_y >= clip_bot) break;
-                            const expected_h = cached.offsets.items[idx + 1] - start_y;
-                            const res = try paintSingleBlock(f, key, doc, doc.blocks[idx], idx, r, start_y, true, state, base, prose, opts);
-                            if (res.has_dynamic) cached.has_dynamic = true;
-                            const delta = res.height - expected_h;
-                            if (@abs(delta) > 0.25) {
-                                for (cached.offsets.items[idx + 1 .. valid_settled + 1]) |*off| off.* += delta;
-                            }
-                        }
+                    if (draw) {
+                        try paintKnownBlocks(f, key, doc, r, state, base, prose, opts, cached, valid_settled);
                         cached.offsets.shrinkRetainingCapacity(valid_settled + 1);
                         var y = cached.offsets.items[valid_settled];
                         var i = valid_settled;
                         while (i < doc.blocks.len) : (i += 1) {
-                            const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, true, state, base, prose, opts);
+                            const res = try paintSingleBlock(f, key, doc, doc.blocks[i], i, r, y, true, state, base, prose, opts, null);
                             y += res.height;
                             if (res.has_dynamic) cached.has_dynamic = true;
                             if (i < safe_settled) {
@@ -2680,7 +2944,7 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
             entry.offsets.appendAssumeCapacity(0);
             var y: f32 = 0;
             for (doc.blocks, 0..) |block, i| {
-                const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw, state, base, prose, opts);
+                const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw, state, base, prose, opts, null);
                 y += res.height;
                 if (res.has_dynamic) entry.has_dynamic = true;
                 if (i < safe_settled) entry.offsets.appendAssumeCapacity(y);
@@ -2692,10 +2956,148 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
 
     var y: f32 = 0;
     for (doc.blocks, 0..) |block, i| {
-        const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw, state, base, prose, opts);
+        const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw, state, base, prose, opts, null);
         y += res.height;
     }
     return y;
+}
+
+test "table row index replays an incomplete row and copies formatted cells across viewports" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var ms: MarkdownState = .{};
+    defer ms.deinit(a);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    try text.appendSlice(a, "| Name | State |\n|:---|---:|\n");
+    for (0..108) |i| try text.print(a, "| `case_{d}` | **passed** after several checks |\n", .{i});
+    try text.appendSlice(a, "| end | test");
+    var doc = try md.parse(a, text.items);
+    defer doc.deinit();
+    var frame = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    const key = 500;
+    const cell_key = b.keyId(key, "cell");
+    var height: f32 = 0;
+    for (0..4) |step| {
+        if (step == 1) try doc.feed(" with many more words to wrap onto another row |\n| extra | done |\n");
+        try c.beginFrame(760, 360, 1, 1 + b.num(step));
+        const width: f32 = if (step < 2) 260 else 720;
+        if (step == 3) c.selection.state.dragging = true;
+        const area = rect(10, if (step == 3) -height * 0.5 else 0, width, 0);
+        const next = try table(&frame, key, &doc, doc.blocks[0], area, true, &ms, c.palette.text, .{});
+        // Remeasure without the retained index to check prefix and width invalidation.
+        const fresh = try table(&frame, key, &doc, doc.blocks[0], area, false, null, c.palette.text, .{});
+        try t.expectEqual(fresh, next);
+        if (step == 1) try t.expect(next > height + 32);
+        if (step == 2) try t.expect(next < height);
+        height = next;
+        if (step < 3) {
+            try t.expect(c.selection.state.blocks.items.len < 30);
+        } else {
+            const last = doc.table_cells.len - 1;
+            try t.expect(c.selection.selectBlockRange(b.w.childId(cell_key, 0), b.w.childId(cell_key, last)));
+            const copied = (try c.selectedText(a)).?;
+            defer a.free(copied);
+            try t.expect(std.mem.startsWith(u8, copied, "Name\nState\ncase_0\npassed after several checks\n"));
+            try t.expect(std.mem.endsWith(u8, copied, "\nextra\ndone"));
+            try t.expectEqual(doc.table_cells.len - 1, std.mem.countScalar(u8, copied, '\n'));
+            c.selection.clear();
+        }
+        try t.expect(ms.flow_cache.count() < 100);
+        _ = try c.finishFrame(false);
+    }
+}
+
+test "growing code reuses lines past the cold threshold and releases them at 32 KiB" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var ms: MarkdownState = .{};
+    defer ms.deinit(a);
+    var frame = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    var source: [513 * 64]u8 = @splat('x');
+    for (0..513) |i| {
+        @memcpy(source[i * 64 ..][0..3], "// ");
+        source[i * 64 + 63] = '\n';
+    }
+    const key = 223;
+    for ([_]usize{ 127, 128, 129, 512, 513 }, 0..) |lines, i| {
+        const src = source[0 .. 64 * lines];
+        try c.beginFrame(940, 600, 1, 1 + b.num(i));
+        const body = try prepareCodeBody(&frame, key, rect(0, 0, 900, 0), src, "zig", true, &ms, .{ .streaming = true }, 0, src.len, false);
+        if (lines < 512) {
+            try t.expect(body == .streaming);
+            const entry = ms.code_tokens.get(b.keyId(key, "code.stream")).?;
+            try t.expectEqual(lines, entry.layout_line_builds);
+            try t.expectEqual(19 * b.num(lines), body.streaming.height);
+        } else {
+            try t.expect(body == .window);
+            try t.expectEqual(0, ms.code_tokens.count());
+            try t.expectEqual(19 * b.num(lines), body.window.selection.bounds.h);
+            try t.expect(body.window.cached.?.bytes.len < 8 * 1024);
+        }
+        _ = try c.finishFrame(false);
+    }
+}
+
+test "paged code preserves wrapping, tokenizer state, selection offsets and live append" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var ms: MarkdownState = .{};
+    defer ms.deinit(a);
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "/* start\r\n");
+    for (0..150) |i| {
+        try src.print(a, "line {d} 这条注释跨页，带换行和制表符\t012345678901234567890123456789\r\n", .{i});
+    }
+    try src.appendSlice(a, "*/\nint value = 1;");
+    var frame = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    for (0..4) |step| {
+        if (step == 1) try src.appendSlice(a, "\r\nint other = 42;\r\n");
+        if (step == 2) src.items[0] = ' '; // same-size edit invalidates the prefix
+        const width: f32 = if (step == 3) 450 else 270;
+        try c.beginFrame(600, 420, 1, 1 + b.num(step));
+        const top = rect(10, 0, width, 0);
+        var reference = Flow.init(&frame, 111, top, 19, false);
+        try populateCodeFlow(&reference, &frame, src.items, "c");
+        try reference.layout(true);
+        const area = rect(10, -reference.height * 0.5, width, 0);
+        const prepared = try prepareCodeBody(&frame, 111, area, src.items, "c", true, &ms, .{ .streaming = step < 2 }, 0, src.items.len, step >= 2);
+        const w = prepared.window;
+        try t.expectEqual(reference.height, w.selection.bounds.h);
+        try t.expect(w.selection.start > 0);
+        const visible = w.cached.?;
+        try t.expect(visible.bytes.len < src.items.len / 2);
+        if (step < 2) try t.expectEqual(tokenInk(c, .comment), visible.fragments[0].run.ink);
+        _ = try visible.paintWindow(&frame, 999, w.area, w.selection);
+        const blk = &c.selection.state.blocks.items[c.selection.indices.get(999).?];
+        const offset = blk.callbacks.hit.?(blk.callbacks.ctx, blk, .{ 11, 100 });
+        try t.expect(offset >= w.selection.start and offset < w.selection.start + visible.bytes.len);
+        try t.expect(c.selection.selectBlockRange(999, 999));
+        const copy = (try c.selectedText(a)).?;
+        defer a.free(copy);
+        try t.expectEqualStrings(src.items, copy);
+        c.selection.clear();
+        _ = try c.finishFrame(false);
+    }
 }
 
 test "MarkdownState flow_cache hits across vertical scroll and preserves selection and height parity" {

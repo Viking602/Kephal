@@ -170,6 +170,13 @@ const CachedCodeLine = struct {
     sig: u64,
     line: ui.text.ShapedLine,
     touched: u64,
+
+    fn retainedBytes(self: CachedCodeLine) usize {
+        return self.line.retainedBytes();
+    }
+    fn deinit(self: *CachedCodeLine, _: Allocator) void {
+        self.line.deinit();
+    }
 };
 
 const CachedDiffLine = struct {
@@ -178,11 +185,42 @@ const CachedDiffLine = struct {
     word_boxes: []const [2]f32 = &.{},
     touched: u64,
 
+    fn retainedBytes(self: CachedDiffLine) usize {
+        return self.line.retainedBytes() + std.mem.sliceAsBytes(self.word_boxes).len;
+    }
     fn deinit(self: *CachedDiffLine, a: Allocator) void {
         self.line.deinit();
         if (self.word_boxes.len > 0) a.free(self.word_boxes);
     }
 };
+
+// Both panes emit their geometry before looking up the next line. Long
+// generated lines can therefore evict even a line painted earlier this frame.
+// One oversized current line is allowed so the caller can still draw it.
+fn cacheLine(a: Allocator, cache: anytype, bytes: *usize, key: anytype, line: anytype) !void {
+    if (cache.fetchRemove(key)) |gone| {
+        var old = gone.value;
+        bytes.* -= old.retainedBytes();
+        old.deinit(a);
+    }
+    const need = line.retainedBytes();
+    while (cache.count() != 0 and (cache.count() >= 256 or bytes.* + need > 1024 * 1024)) {
+        var victim: @TypeOf(key) = undefined;
+        var oldest: u64 = std.math.maxInt(u64);
+        var it = cache.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.touched <= oldest) {
+                oldest = kv.value_ptr.touched;
+                victim = kv.key_ptr.*;
+            }
+        }
+        var old = cache.fetchRemove(victim).?.value;
+        bytes.* -= old.retainedBytes();
+        old.deinit(a);
+    }
+    try cache.put(a, key, line);
+    bytes.* += need;
+}
 
 pub const DiffView = struct {
     allocator: Allocator,
@@ -190,17 +228,26 @@ pub const DiffView = struct {
     patch: ?rich.diff.Patch = null,
     // Both layouts index the same immutable rows. Context can have different
     // lexical state on either side (e.g. adding a multiline comment opener).
-    // Tokenized lazily per file when first painted.
+    // Small patches keep their tokens. Large ones keep two lexer states per
+    // checkpoint and reuse the token buffers for the next visible line.
     syntax: []RowSyntax = &.{},
     tokenized: []bool = &.{},
+    checkpoints: std.AutoHashMapUnmanaged(usize, LexState) = .empty,
+    cursor: ?usize = null,
+    carry: LexState = .{},
+    tokens_before: std.ArrayList(rich.syntax.Token) = .empty,
+    tokens_after: std.ArrayList(rich.syntax.Token) = .empty,
     counts: []const Delta = &.{},
     scroll: f32 = 0,
     scroll_anim: SmoothScroll = .{},
     painted_scroll: ?f32 = null,
     line_cache: std.AutoHashMapUnmanaged(u64, CachedDiffLine) = .empty,
+    line_bytes: usize = 0,
     num_digits: DigitFont = .{},
     sign_digits: DigitFont = .{},
     const RowSyntax = struct { before: []const rich.syntax.Token = &.{}, after: []const rich.syntax.Token = &.{} };
+    const LexState = struct { before: rich.syntax.LineState = .{}, after: rich.syntax.LineState = .{} };
+    const checkpoint_stride = 64;
     const Delta = struct { added: usize = 0, removed: usize = 0 };
 
     pub fn init(a: Allocator) DiffView {
@@ -210,10 +257,14 @@ pub const DiffView = struct {
         var it = self.line_cache.valueIterator();
         while (it.next()) |v| v.deinit(self.allocator);
         self.line_cache.clearRetainingCapacity();
+        self.line_bytes = 0;
     }
     pub fn deinit(self: *DiffView) void {
         self.clearLineCache();
         self.line_cache.deinit(self.allocator);
+        self.checkpoints.deinit(self.allocator);
+        self.tokens_before.deinit(self.allocator);
+        self.tokens_after.deinit(self.allocator);
         if (self.patch) |*patch| patch.deinit();
         self.allocator.free(self.raw);
         self.allocator.free(self.counts);
@@ -236,7 +287,8 @@ pub const DiffView = struct {
         const counts = try a.alloc(Delta, patch.files.len);
         errdefer a.free(counts);
         const arena = patch.arena.allocator();
-        const syntax = try arena.alloc(RowSyntax, patch.unified_rows.len);
+        const small = patch.unified_rows.len <= 256 and bytes.len <= 64 * 1024;
+        const syntax = try arena.alloc(RowSyntax, if (small) patch.unified_rows.len else 0);
         @memset(syntax, .{});
         const tokenized = try arena.alloc(bool, patch.files.len);
         @memset(tokenized, false);
@@ -270,40 +322,79 @@ pub const DiffView = struct {
         if (file_index >= patch.files.len or self.tokenized[file_index]) return;
         const file = patch.files[file_index];
         const language = rich.syntax.normalizeLanguage(filePath(file));
-        if (language == .plain) {
-            self.tokenized[file_index] = true;
-            return;
-        }
-        const a = self.allocator;
-        const arena = patch.arena.allocator();
-        var tokens: std.ArrayList(rich.syntax.Token) = .empty;
-        defer tokens.deinit(a);
-        var before: rich.syntax.LineState = .{};
-        var after: rich.syntax.LineState = .{};
-        for (file.unified.start..file.unified.start + file.unified.len) |i| {
-            const row = patch.unified_rows[i];
-            self.syntax[i] = .{};
-            if (row.kind == .hunk) {
-                before = .{};
-                after = .{};
-                continue;
-            }
-            const shared = row.kind == .context and std.meta.eql(before, after);
-            if (row.kind != .add) {
-                tokens.clearRetainingCapacity();
-                try rich.syntax.tokenizeLineInto(a, language, row.text, &before, &tokens);
-                self.syntax[i].before = try arena.dupe(rich.syntax.Token, tokens.items);
-            }
-            if (shared) {
-                after = before;
-                self.syntax[i].after = self.syntax[i].before;
-            } else if (row.kind != .del) {
-                tokens.clearRetainingCapacity();
-                try rich.syntax.tokenizeLineInto(a, language, row.text, &after, &tokens);
-                self.syntax[i].after = try arena.dupe(rich.syntax.Token, tokens.items);
+        if (language != .plain and self.syntax.len != 0) {
+            const arena = patch.arena.allocator();
+            var state = LexState{};
+            for (file.unified.start..file.unified.start + file.unified.len) |i| {
+                const line = try self.scanLine(language, patch.unified_rows[i], &state);
+                self.syntax[i].before = try arena.dupe(rich.syntax.Token, line.before);
+                self.syntax[i].after = if (line.before.ptr == line.after.ptr and line.before.len == line.after.len)
+                    self.syntax[i].before
+                else
+                    try arena.dupe(rich.syntax.Token, line.after);
             }
         }
         self.tokenized[file_index] = true;
+    }
+
+    fn scanLine(self: *DiffView, language: rich.syntax.Language, row: rich.diff.UnifiedRow, state: *LexState) !RowSyntax {
+        if (row.kind == .hunk) {
+            state.* = .{};
+            return .{};
+        }
+        const shared = row.kind == .context and std.meta.eql(state.before, state.after);
+        const old = &self.tokens_before;
+        const new = &self.tokens_after;
+        old.clearRetainingCapacity();
+        new.clearRetainingCapacity();
+        if (row.kind != .add) try rich.syntax.tokenizeLineInto(self.allocator, language, row.text, &state.before, old);
+        if (shared) {
+            state.after = state.before;
+        } else if (row.kind != .del) {
+            try rich.syntax.tokenizeLineInto(self.allocator, language, row.text, &state.after, new);
+        }
+        return .{ .before = old.items, .after = if (shared) old.items else new.items };
+    }
+
+    fn releaseLargeScratch(self: *DiffView) void {
+        inline for (.{ &self.tokens_before, &self.tokens_after }) |buffer| {
+            if (buffer.capacity > 4096) buffer.clearAndFree(self.allocator);
+        }
+    }
+
+    // Consume immediately. For large patches the next lookup reuses these slices.
+    fn rowSyntax(self: *DiffView, file_index: usize, index: usize) !RowSyntax {
+        if (self.syntax.len != 0) return self.syntax[index];
+        const patch = &self.patch.?;
+        const file = patch.files[file_index];
+        const language = rich.syntax.normalizeLanguage(filePath(file));
+        if (language == .plain) return .{};
+        const start = file.unified.start;
+        var i = index - (index - start) % checkpoint_stride;
+        var state = LexState{};
+        while (i != start) : (i -= checkpoint_stride) {
+            if (self.checkpoints.get(i)) |saved| {
+                state = saved;
+                break;
+            }
+        }
+        if (self.cursor) |next| {
+            if (next > i and next <= index) {
+                i = next;
+                state = self.carry;
+            }
+        }
+        while (i <= index) : (i += 1) {
+            if (i != start and (i - start) % checkpoint_stride == 0)
+                try self.checkpoints.put(self.allocator, i, state);
+            const line = try self.scanLine(language, patch.unified_rows[i], &state);
+            if (i == index) {
+                self.cursor = i + 1;
+                self.carry = state;
+                return line;
+            }
+        }
+        unreachable;
     }
 };
 
@@ -358,6 +449,7 @@ pub const State = struct {
     states: std.ArrayList(rich.syntax.LineState) = .empty,
     editor_version: u64 = 1,
     code_lines: std.AutoHashMapUnmanaged(usize, CachedCodeLine) = .empty,
+    code_line_bytes: usize = 0,
     gutter_digits: DigitFont = .{},
     tree_scroll: f32 = 0,
     tree_scroll_anim: SmoothScroll = .{},
@@ -489,6 +581,7 @@ pub const State = struct {
         var it = self.code_lines.valueIterator();
         while (it.next()) |v| v.line.deinit();
         self.code_lines.clearRetainingCapacity();
+        self.code_line_bytes = 0;
     }
     pub fn deinit(self: *State) void {
         const a = self.allocator;
@@ -986,42 +1079,24 @@ fn buildSyntaxSpans(a: Allocator, c: *C, bytes: []const u8, tokens: []const rich
 
 fn getCachedCodeLine(
     c: *C,
-    a: Allocator,
-    cache: anytype,
-    key: anytype,
+    state: *State,
+    key: usize,
     sig: u64,
     bytes: []const u8,
     tokens: []const rich.syntax.Token,
     spec: ui.text.FontSpec,
 ) !ui.text.ShapedLine {
+    const cache = &state.code_lines;
     if (cache.getPtr(key)) |existing| {
         if (existing.sig == sig) {
             existing.touched = c.serial;
             return existing.line;
         }
     }
-    const max_lines: usize = 256;
-    while (cache.count() >= max_lines and !cache.contains(key)) {
-        var oldest_k: ?@TypeOf(key) = null;
-        var oldest_t: u64 = std.math.maxInt(u64);
-        var it = cache.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
-                oldest_t = kv.value_ptr.touched;
-                oldest_k = kv.key_ptr.*;
-            }
-        }
-        const victim = oldest_k orelse break;
-        if (cache.fetchRemove(victim)) |gone| {
-            var old = gone.value;
-            old.line.deinit();
-        }
-    }
     const spans = try buildSyntaxSpans(c.temp(), c, bytes, tokens, spec);
-    const shaped = if (spans.len > 0) try c.text.shapeInline(spans) else try c.text.shapeSingleLine("", spec);
-    const slot = try cache.getOrPut(a, key);
-    if (slot.found_existing) slot.value_ptr.line.deinit();
-    slot.value_ptr.* = .{ .sig = sig, .line = shaped, .touched = c.serial };
+    var shaped = if (spans.len > 0) try c.text.shapeInline(spans) else try c.text.shapeSingleLine("", spec);
+    errdefer shaped.deinit();
+    try cacheLine(state.allocator, cache, &state.code_line_bytes, key, CachedCodeLine{ .sig = sig, .line = shaped, .touched = c.serial });
     return shaped;
 }
 
@@ -1634,7 +1709,7 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                 }
                 var tmp_carry = carry_before;
                 const tokens = try rich.syntax.tokenizeLine(c.temp(), s.language, bytes, &tmp_carry);
-                const shaped = try getCachedCodeLine(c, s.allocator, &s.code_lines, i, line_sig, bytes, tokens, spec);
+                const shaped = try getCachedCodeLine(c, s, i, line_sig, bytes, tokens, spec);
                 const baseline = (y + row_h / 2) * c.scale + (shaped.ascent - shaped.descent) / 2;
                 try shaped.emit(c.scene, x, baseline, p.text);
                 continue;
@@ -1643,7 +1718,7 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
             if (i == s.states.items.len) try s.states.append(s.allocator, carry);
             if (!line_has_sel and !line_has_caret) {
                 const line_sig = hashCodeLineSig(s.editor_version, carry_before, scale_q, theme_flags);
-                const shaped = try getCachedCodeLine(c, s.allocator, &s.code_lines, i, line_sig, bytes, tokens, spec);
+                const shaped = try getCachedCodeLine(c, s, i, line_sig, bytes, tokens, spec);
                 const baseline = (y + row_h / 2) * c.scale + (shaped.ascent - shaped.descent) / 2;
                 try shaped.emit(c.scene, x, baseline, p.text);
                 continue;
@@ -1766,9 +1841,8 @@ fn ensureImageTexture(c: *C, s: *State, raw: []const u8) !void {
     s.renderer = gpu;
     const hash = std.hash.Wyhash.hash(0, raw);
     if (s.image_hash == hash and s.image_tex_handle != 0) return;
-    var decoded = rich.image_decode.decode(s.allocator, raw) catch return;
+    var decoded = rich.image_decode.decodeToFit(s.allocator, raw, 1600, 1600, null) catch return;
     defer decoded.deinit(s.allocator);
-    try rich.image_decode.downscaleToFit(s.allocator, &decoded, 1600, 1600);
     if (gpu.cb == null) try gpu.begin();
     const reuse = s.image_tex_handle != 0 and s.image_tex_w == decoded.width and s.image_tex_h == decoded.height;
     const handle = try gpu.uploadImage(if (reuse) s.image_tex_handle else 0, decoded.width, decoded.height, 2, .{ .x = 0, .y = 0, .w = decoded.width, .h = decoded.height }, decoded.pixels, @as(usize, decoded.width) * 4);
@@ -2071,8 +2145,9 @@ fn getCachedDiffLine(
     view: *DiffView,
     key: u64,
     sig: u64,
-    row: rich.diff.UnifiedRow,
-    tokens: []const rich.syntax.Token,
+    file_index: usize,
+    row_idx: usize,
+    before: bool,
     spec: ui.text.FontSpec,
 ) !*const CachedDiffLine {
     if (view.line_cache.getPtr(key)) |existing| {
@@ -2082,23 +2157,9 @@ fn getCachedDiffLine(
         }
     }
     const a = view.allocator;
-    const max_lines: usize = 256;
-    while (view.line_cache.count() >= max_lines and !view.line_cache.contains(key)) {
-        var oldest_k: ?u64 = null;
-        var oldest_t: u64 = std.math.maxInt(u64);
-        var it = view.line_cache.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
-                oldest_t = kv.value_ptr.touched;
-                oldest_k = kv.key_ptr.*;
-            }
-        }
-        const victim = oldest_k orelse break;
-        if (view.line_cache.fetchRemove(victim)) |gone| {
-            var old = gone.value;
-            old.deinit(a);
-        }
-    }
+    const row = view.patch.?.unified_rows[row_idx];
+    const syntax = try view.rowSyntax(file_index, row_idx);
+    const tokens = if (before) syntax.before else syntax.after;
     const spans = try buildSyntaxSpans(c.temp(), c, row.text, tokens, spec);
     var shaped = if (spans.len > 0) try c.text.shapeInline(spans) else try c.text.shapeSingleLine("", spec);
     errdefer shaped.deinit();
@@ -2110,14 +2171,13 @@ fn getCachedDiffLine(
     }
     const owned_boxes: []const [2]f32 = if (wboxes.items.len > 0) try wboxes.toOwnedSlice(a) else &.{};
     errdefer if (owned_boxes.len > 0) a.free(owned_boxes);
-    const slot = try view.line_cache.getOrPut(a, key);
-    if (slot.found_existing) slot.value_ptr.deinit(a);
-    slot.value_ptr.* = .{ .sig = sig, .line = shaped, .word_boxes = owned_boxes, .touched = c.serial };
-    return slot.value_ptr;
+    try cacheLine(a, &view.line_cache, &view.line_bytes, key, CachedDiffLine{ .sig = sig, .line = shaped, .word_boxes = owned_boxes, .touched = c.serial });
+    return view.line_cache.getPtr(key).?;
 }
 
-fn diffLine(c: *C, r: Rect, view: *DiffView, row_idx: usize, row: rich.diff.UnifiedRow, syntax: DiffView.RowSyntax, mode: enum { unified, before, after }) !void {
+fn diffLine(c: *C, r: Rect, view: *DiffView, file_index: usize, row_idx: usize, mode: enum { unified, before, after }) !void {
     if (r.isEmpty()) return;
+    const row = view.patch.?.unified_rows[row_idx];
     const p = c.palette;
     const change = row.kind == .add or row.kind == .del;
     const ink = if (row.kind == .add) p.diff_add else p.diff_del;
@@ -2145,7 +2205,7 @@ fn diffLine(c: *C, r: Rect, view: *DiffView, row_idx: usize, row: rich.diff.Unif
     try view.num_digits.emitAscii(c, rect(r.x + 2, r.y, number_width - 16, r.h), caption, 11, true, .right, if (change) ink else p.text_subtle);
     if (change) try view.sign_digits.emitAscii(c, rect(r.x + number_width - 13, r.y, 12, r.h), if (row.kind == .add) "+" else "−", 12, true, .center, ink);
     const x = (r.x + number_width) * c.scale;
-    const tokens = if (mode == .before or row.kind == .del) syntax.before else syntax.after;
+    const before = mode == .before or row.kind == .del;
     if (row.changes.len == 0 or std.mem.indexOfScalar(u8, row.text, '\t') == null) {
         const spec: ui.text.FontSpec = .{ .mono = true, .px = 13 * c.scale };
         const scale_q: i32 = @intFromFloat(@round(c.scale * 16));
@@ -2153,7 +2213,7 @@ fn diffLine(c: *C, r: Rect, view: *DiffView, row_idx: usize, row: rich.diff.Unif
         const cache_key: u64 = (@as(u64, row_idx) << 2) | @backingInt(mode);
         const sig_data = extern struct { scale_q: i32, theme: u32 }{ .scale_q = scale_q, .theme = theme_flags };
         const sig = std.hash.Wyhash.hash(0x64696666, std.mem.asBytes(&sig_data));
-        const cached = try getCachedDiffLine(c, view, cache_key, sig, row, tokens, spec);
+        const cached = try getCachedDiffLine(c, view, cache_key, sig, file_index, row_idx, before, spec);
         if (cached.word_boxes.len > 0) {
             const wcol = wordInk(p, row.kind);
             for (cached.word_boxes) |wb_part| {
@@ -2172,7 +2232,8 @@ fn diffLine(c: *C, r: Rect, view: *DiffView, row_idx: usize, row: rich.diff.Unif
         const fragments = try l.selectionRects(c.temp(), span.start, span.start + span.len);
         for (fragments) |part| try c.scene.box(.{ x + part[0], (r.y + 2) * c.scale, part[2], (r.h - 4) * c.scale }, 2 * c.scale, wordInk(p, row.kind));
     }
-    try coloredLine(c, l, x, (r.y + r.h / 2) * c.scale - l.line_height / 2, tokens, r);
+    const syntax = try view.rowSyntax(file_index, row_idx);
+    try coloredLine(c, l, x, (r.y + r.h / 2) * c.scale - l.line_height / 2, if (before) syntax.before else syntax.after, r);
 }
 
 pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool, id: u64, lang: ws.Language) !void {
@@ -2189,6 +2250,7 @@ pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool
         try c.label(r, if (file.binary) tr(lang, "Binary file changed", "二进制文件已更改") else tr(lang, "No text changes", "没有文本更改"), 13, p.text_subtle, true);
         return;
     }
+    defer view.releaseLargeScratch();
     try view.ensureFileSyntax(file_index);
     const span = if (split) file.split else file.unified;
     const rows = visibleRowsSmooth(c, r, id, span.len, row_h, &view.scroll, &view.scroll_anim);
@@ -2199,7 +2261,7 @@ pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool
         for (rows.first..rows.last) |i| {
             const row = rect(r.x, r.y + rows.offset + n(i - rows.first) * row_h, r.w, row_h);
             const idx = i + span.start;
-            try diffLine(c, row, view, idx, patch.unified_rows[idx], view.syntax[idx], .unified);
+            try diffLine(c, row, view, file_index, idx, .unified);
         }
     } else {
         const half = @floor(r.w * 0.5);
@@ -2211,7 +2273,7 @@ pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool
                 const idx = i + span.start;
                 if (patch.split_rows[idx].left) |left| {
                     const y = r.y + rows.offset + n(i - rows.first) * row_h;
-                    try diffLine(c, rect(r.x, y, half, row_h), view, left, patch.unified_rows[left], view.syntax[left], .before);
+                    try diffLine(c, rect(r.x, y, half, row_h), view, file_index, left, .before);
                 }
             }
         }
@@ -2223,7 +2285,7 @@ pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool
                 const idx = i + span.start;
                 if (patch.split_rows[idx].right) |right| {
                     const y = r.y + rows.offset + n(i - rows.first) * row_h;
-                    try diffLine(c, rect(right_col.x, y, right_col.w, row_h), view, right, patch.unified_rows[right], view.syntax[right], .after);
+                    try diffLine(c, rect(right_col.x, y, right_col.w, row_h), view, file_index, right, .after);
                 }
             }
         }
@@ -2706,6 +2768,31 @@ test "file tree toolbar refresh button emits refresh_files and disables without 
     try tester.click(btn.x + btn.w / 2, btn.y + btn.h / 2);
     try tester.frame();
     try t.expectEqual(@as(usize, 1), host.refreshes);
+}
+
+test "large split diff keeps before and after states across jumps and resets at hunks" {
+    const t = std.testing;
+    const a = t.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a, "--- a/test.c\n+++ b/test.c\n@@ -1,321 +1,321 @@\n-/*\n+int flag;\n");
+    for (0..320) |_| try raw.appendSlice(a, " return 4;\n");
+    try raw.appendSlice(a, "@@ -400 +400 @@\n return 5;\n");
+    var view = DiffView.init(a);
+    defer view.deinit();
+    try view.setPatch(raw.items);
+    try view.ensureFileSyntax(0);
+    try t.expectEqual(0, view.syntax.len);
+    for ([_]usize{ 319, 4, 63, 64, 65, 275, 110, 322 }) |i| {
+        const line = try view.rowSyntax(0, i);
+        try t.expect(line.before.len > 0 and line.after.len > 0);
+        try t.expectEqual(.comment, line.before[0].kind);
+        try t.expect(line.after[0].kind != .comment);
+    }
+    const reset = try view.rowSyntax(0, 324);
+    try t.expect(reset.before[0].kind != .comment);
+    try t.expectEqualSlices(rich.syntax.Token, reset.before, reset.after);
+    try t.expectEqual(5, view.checkpoints.count());
 }
 
 test "DiffView setPatch defers syntax tokenization per file until requested" {

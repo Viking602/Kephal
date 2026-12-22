@@ -102,6 +102,23 @@ pub const Document = struct {
     pub fn init(allocator: Allocator) Document {
         return .{ .allocator = allocator };
     }
+    /// Owned buffer capacities for cache eviction, including parser scratch.
+    /// Hash-table estimates include one metadata byte per slot, excluding
+    /// allocator bookkeeping and alignment padding.
+    pub fn retainedBytes(d: *const Document) usize {
+        var total: usize = 0;
+        inline for (.{ "bytes", "block_list", "span_list", "cell_list", "alignment_list", "field_list", "joined", "rendered", "definitions", "known" }) |name| {
+            const list = @field(d, name);
+            total += list.capacity * @sizeOf(@TypeOf(list.items[0]));
+        }
+        inline for (.{ "pieces", "stack", "parens" }) |name| {
+            const list = @field(d.scratch, name);
+            total += list.capacity * @sizeOf(@TypeOf(list.items[0]));
+        }
+        total += @as(usize, d.lookup.capacity()) * (@sizeOf(u64) + @sizeOf(usize) + 1);
+        total += (@as(usize, d.scratch.pairs.capacity()) + d.scratch.ticks.capacity()) * (2 * @sizeOf(usize) + 1);
+        return total;
+    }
     pub fn deinit(d: *Document) void {
         inline for (.{ "bytes", "block_list", "span_list", "cell_list", "alignment_list", "field_list", "joined", "rendered", "definitions", "known", "lookup" }) |name|
             @field(d, name).deinit(d.allocator);
@@ -511,6 +528,16 @@ pub fn parse(allocator: Allocator, source: []const u8) Allocator.Error!Document 
     var d = Document.init(allocator);
     errdefer d.deinit();
     try d.feed(source);
+    d.releaseScratch();
+    return d;
+}
+
+/// Takes ownership of an exact-size preprocessing result, including on error.
+pub fn parseOwned(allocator: Allocator, source: []u8) Allocator.Error!Document {
+    var d = Document.init(allocator);
+    d.bytes = .fromOwnedSlice(source);
+    errdefer d.deinit();
+    try d.feed("");
     d.releaseScratch();
     return d;
 }
@@ -1728,6 +1755,22 @@ fn allocationCase(a: Allocator) !void {
         "[r]: https://host/r?x=1&amp;y=2\n",
     }) |chunk| try d.feed(chunk);
 }
+fn parseOwnedCase(a: Allocator) !void {
+    const source = "# Heading\n\nFirst **paragraph** with a [link](https://example.test).\n\n" ++
+        "~~~zig\nconst x = 42;\n~~~\n";
+    const bytes = try a.dupe(u8, source);
+    var doc = try parseOwned(a, bytes);
+    defer doc.deinit();
+    try std.testing.expect(doc.source.ptr == bytes.ptr);
+    try std.testing.expectEqualStrings(source, doc.source);
+    try std.testing.expectEqual(3, doc.blocks.len);
+    try std.testing.expect(doc.retainedBytes() >= source.len);
+}
+
+test "preprocessed Markdown transfers its source once and unwinds all failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseOwnedCase, .{});
+}
+
 test "all parser allocation failures release partial document and scratch buffers" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationCase, .{});
 }
