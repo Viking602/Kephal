@@ -1861,20 +1861,20 @@ pub const Desktop = struct {
     fn effect(c: *w.UiContext) !void {
         const d: *Desktop = @ptrCast(@alignCast(c.user_data.?));
         const tr = &d.wave.?;
-        const r = c.renderer.?;
-        if (tr.new == 0) tr.new = try c.scene.captureCanvas(r, tr.new_canvas);
+        if (tr.new == 0) tr.new = try c.scene.captureCanvas(c.renderer.?, tr.new_canvas);
         const t: f32 = @floatCast(std.math.clamp((c.now - tr.start) / 0.38, 0, 1));
         if (t >= 1) {
             d.clearWave();
             return;
         }
-        var scene = draw.Scene.init(c.temp(), d.size.w, d.size.h, c.palette.canvas);
+        // The root survives the frame arena. Reuse its lists after capturing
+        // the new canvas so the next frame can safely reset them again.
+        c.scene.reset(d.size.w, d.size.h, c.palette.canvas);
         const dx = @max(tr.origin[0], num(d.size.w) - tr.origin[0]);
         const dy = @max(tr.origin[1], num(d.size.h) - tr.origin[1]);
         const alpha = (1 - t) * (1 - t) * @min(1, t * 8);
         const ring_k: f32 = if (c.palette.dark) 0.34 else 0.30;
-        try scene.themeWave(tr.new, tr.old, tr.origin, ui.theme.themeWaveEase(t) * (@sqrt(dx * dx + dy * dy) + 28 * c.scale), alpha, ui.theme.withAlpha(c.palette.accent, ring_k * alpha), ui.theme.withAlpha(c.palette.accent, 0.09 * alpha), c.serial, c.scale);
-        c.scene.* = scene;
+        try c.scene.themeWave(tr.new, tr.old, tr.origin, ui.theme.themeWaveEase(t) * (@sqrt(dx * dx + dy * dy) + 28 * c.scale), alpha, ui.theme.withAlpha(c.palette.accent, ring_k * alpha), ui.theme.withAlpha(c.palette.accent, 0.09 * alpha), c.serial, c.scale);
         d.wave_frames += 1;
     }
     /// Reclaim idle GPU scratch (including the full-window frozen backdrop) and
@@ -2232,6 +2232,29 @@ pub const Desktop = struct {
 };
 
 pub const loadOlderHistory = Desktop.loadOlderHistory;
+
+test "theme waves keep the root draw lists alive across frame arena resets" {
+    const t = std.testing;
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.size = .{ .w = 800, .h = 600 };
+    d.wave = .{ .old = 101, .new = 102, .origin = .{ 70, 30 }, .start = 1 };
+    const c = d.c;
+    c.user_data = &d;
+    for ([_]f64{ 1.01, 1.13, 1.34, 1.41 }, 0..) |now, i| {
+        try c.beginFrame(800, 600, 1, now);
+        try c.box(c.viewport, 0, c.palette.surface);
+        const original = c.scene.items.items.ptr;
+        try Desktop.effect(c);
+        try t.expect(c.scene.items.items.ptr == original);
+        try t.expect(c.scene.a.ptr == c.a.ptr and c.scene.a.vtable == c.a.vtable);
+        try t.expectEqual(1, c.scene.items.items.len);
+        try t.expectEqual(@as(usize, if (i < 3) 1 else 0), c.scene.waves.items.len);
+        _ = try c.finishFrame(false);
+    }
+    try t.expect(d.wave == null);
+    try t.expectEqual(3, d.wave_frames);
+}
 
 test "first terminal transition animates without compiling another Metal pipeline and settles" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
