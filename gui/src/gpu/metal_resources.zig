@@ -2,6 +2,7 @@
 const std = @import("std");
 const m = @import("metal.zig");
 const draw = @import("draw_types.zig");
+const common = @import("renderer_common.zig");
 const Obj = m.Obj;
 const alloc = std.heap.c_allocator;
 
@@ -30,6 +31,7 @@ pub const Range = struct { buf: Obj, offset: usize, bytes: []u8 };
 // Command buffers use retained references. When a page grows, earlier ranges
 // remain valid until the command buffer that references them has completed.
 pub const Page = struct {
+    const steady_bytes = 2 << 20;
     buffer: Obj = null,
     capacity: usize = 0,
     used: usize = 0,
@@ -37,10 +39,14 @@ pub const Page = struct {
         m.objc_release(p.buffer);
         p.* = .{};
     }
+    fn nextCapacity(previous: usize, need: usize) usize {
+        const growth = @min(steady_bytes, previous *| 2);
+        return std.mem.alignForward(usize, @max(need, growth, 64 * 1024), 256);
+    }
     pub fn reserve(p: *Page, device: Obj, size: usize) !Range {
         const n = @max(16, size);
         if (n > p.capacity - p.used) {
-            const capacity = std.mem.alignForward(usize, @max(n, p.capacity *| 2, 64 * 1024), 256);
+            const capacity = nextCapacity(p.capacity, n);
             const buf = try m.buffer(device, capacity);
             p.deinit();
             p.buffer = buf;
@@ -73,6 +79,7 @@ pub const Resources = struct {
     canvas_image: Image = .{},
     frozen: Image = .{},
     scratch: [2]Image = @splat(.{}),
+    scratch_frame: [2]u64 = @splat(0),
     textures: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
     canvases: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     scroll: u64 = 0,
@@ -92,13 +99,33 @@ pub const Resources = struct {
     pub fn releaseScratch(r: *Resources) void {
         for (&r.scratch) |*im| im.deinit();
     }
+    pub fn fitScratch(r: *Resources, index: u1, w: u32, h: u32) !void {
+        // Only the first intermediate can be a compute shader output.
+        try r.scratch[index].fitUsage(r.device, w, h, if (index == 0) 7 else 5);
+        r.scratch_frame[index] = r.frame;
+    }
     pub fn trim(r: *Resources, idle: u64, force: bool) void {
-        if (force) r.releaseScratch();
-        var iter = r.textures.iterator();
-        while (iter.next()) |item| {
-            const t = item.value_ptr;
-            if (t.kind == .upload) continue;
-            if (r.frame -| t.last_frame >= idle) r.drop(item.key_ptr.*) catch unreachable;
+        // A fused blur can continue using the first image long after the
+        // second, potentially much larger, fallback image was last needed.
+        for (&r.scratch, r.scratch_frame) |*im, used| {
+            if (im.tex != null and (force or r.frame -| used >= idle)) im.deinit();
+        }
+        const mask_age = common.maskAgeLimit(r, idle -| 1, 4);
+        var stale: [64]u64 = undefined;
+        while (true) {
+            var count: usize = 0;
+            var iter = r.textures.iterator();
+            while (iter.next()) |item| {
+                const t = item.value_ptr;
+                if (t.kind == .upload) continue;
+                const age = r.frame -| t.last_frame;
+                if (age < idle and (t.clip_key == null or age <= mask_age)) continue;
+                stale[count] = item.key_ptr.*;
+                count += 1;
+                if (count == stale.len) break;
+            }
+            for (stale[0..count]) |id| r.drop(id) catch unreachable;
+            if (count < stale.len) break;
         }
     }
     pub fn transient(r: *const Resources) bool {
@@ -193,7 +220,14 @@ pub const Resources = struct {
         const e = r.textures.getPtr(handle) orelse return error.InvalidTexture;
         if (e.kind != .upload or e.format != formats[fmt] or e.image.width != w or e.image.height != h) return error.InvalidUpload;
         const pitch = std.mem.alignForward(usize, row, 256);
-        const src = try page.reserve(r.device, pitch * box.h);
+        // A single Retina screenshot must not enlarge both draw-list pages
+        // for subsequent frames. Metal holds the staging buffer until the
+        // encoded blit completes, just as it does when a page grows.
+        const size = pitch * box.h;
+        var staging: Page = .{};
+        defer staging.deinit();
+        const uploads = if (size > Page.steady_bytes) &staging else page;
+        const src = try uploads.reserve(r.device, size);
         for (0..box.h) |i| @memcpy(src.bytes[i * pitch ..][0..row], bytes[i * stride ..][0..row]);
         const encoder = try m.blit(cb);
         defer m.end(encoder);
@@ -205,3 +239,10 @@ pub const Resources = struct {
         return handle;
     }
 };
+
+test "a large upload cannot double the next Metal draw page" {
+    const large = 3840 * 2160 * 4;
+    try std.testing.expectEqual(large, Page.nextCapacity(64 * 1024, large));
+    try std.testing.expect(Page.nextCapacity(large, 512) <= Page.steady_bytes);
+    try std.testing.expectEqual(256, Page.nextCapacity(0, 65537) - 65536);
+}

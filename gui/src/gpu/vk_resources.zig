@@ -238,6 +238,16 @@ pub const FrameSlot = struct {
         return take(&s.hosts.items[s.hosts.items.len - 1], 0, size);
     }
 
+    fn reserveImage(s: *FrameSlot, d: *Device, size: usize) !Span {
+        if (size <= steady_host_cap) return s.reserve(d, size, 4);
+        // Recycle large pixel uploads only after the slot fence signals.
+        // Merging them into hosts would allocate their full size again at
+        // reset and pin it for many unrelated frames.
+        try s.retired_buffers.ensureUnusedCapacity(alloc, 1);
+        s.retired_buffers.appendAssumeCapacity(try createUploadBuffer(d, size, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+        return take(&s.retired_buffers.items[s.retired_buffers.items.len - 1], 0, size);
+    }
+
     fn take(buf: *Buffer, off: usize, size: usize) Span {
         buf.used = off + size;
         return .{ .info = .{ .buffer = buf.handle, .offset = off, .range = size }, .bytes = buf.bytes[off..][0..size] };
@@ -399,7 +409,7 @@ pub const Resources = struct {
         const bpp = [_]usize{ 1, 2, 4, 4 };
         const row = @as(usize, box.w) * bpp[fmt];
         if (stride < row or bytes.len < row or (box.h - 1) > (bytes.len - row) / stride) return error.ShortUpload;
-        const span = try r.slot().reserve(r.t.device, row * box.h, 4);
+        const span = try r.slot().reserveImage(r.t.device, row * box.h);
         for (0..box.h) |y| @memcpy(span.bytes[y * row ..][0..row], bytes[y * stride ..][0..row]);
         var handle = old;
         if (handle == 0) {
@@ -625,7 +635,7 @@ pub const Resources = struct {
     }
 
     pub fn sweep(r: *Resources, max_idle: u64) !void {
-        return common.sweep(r, max_idle, true);
+        return common.sweep(r, max_idle, true, 1);
     }
 
     /// Reclaim only renderer-owned offscreen targets (`.canvas` and `.mask_canvas`),
@@ -633,7 +643,7 @@ pub const Resources = struct {
     /// Externally owned `.texture` handles (glyph atlases, wallpapers, avatars, images)
     /// are explicitly managed by their owners and must never be silently invalidated.
     pub fn sweepCanvases(r: *Resources, max_idle: u64) !void {
-        return common.sweep(r, max_idle, false);
+        return common.sweep(r, max_idle, false, 1);
     }
 
     pub fn deinit(r: *Resources) void {
