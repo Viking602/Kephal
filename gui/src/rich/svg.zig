@@ -462,12 +462,16 @@ inline fn colorToV4(c: Color) V4 {
     return .{ c[0], c[1], c[2], c[3] };
 }
 inline fn divColor(sum: V4, half: V4, mul: V4u64, win: u32, fast: bool) Color {
+    // Evaluate the checked `<4 x i32>` add before branching so LLVM keeps the
+    // overflow check in the same basic block instead of hoisting a cross-block
+    // `<4 x i1>` bitcast that miscompiles on AArch64 in ReleaseSafe.
+    const rounded = sum + half;
     if (fast) {
-        const q = (@as(V4u64, sum + half) * mul) >> @splat(32);
+        const q = (@as(V4u64, rounded) * mul) >> @splat(32);
         return .{ @intCast(q[0]), @intCast(q[1]), @intCast(q[2]), @intCast(q[3]) };
     }
     const wv: V4 = @splat(win);
-    const q = (sum + half) / wv;
+    const q = rounded / wv;
     return .{ @intCast(q[0]), @intCast(q[1]), @intCast(q[2]), @intCast(q[3]) };
 }
 fn activeRowBounds(pixels: []const Color, w: usize, h: usize) [2]usize {
@@ -1346,6 +1350,40 @@ test "a Gaussian blur fully outside the crop clears the output in both direction
         const pixels = try rasterizeRgba(a, source, 4, 4, paint.black, false);
         defer a.free(pixels);
         try std.testing.expect(std.mem.allEqual(u8, pixels, 0));
+    }
+}
+
+test "a Gaussian blur rounds box sums safely for fast and fallback window sizes" {
+    const a = std.testing.allocator;
+    // Exercises `boxPassH`/`boxPassV` with radius 1 (`win = 3`) on a 1x1 target
+    // where `sum` starts at zero and `half` is `{1, 1, 1, 1}`.
+    const source =
+        \\<svg viewBox="0 0 24 24"><defs><filter id="b" filterUnits="userSpaceOnUse" x="-4" y="-4" width="32" height="32">
+        \\<feFlood flood-opacity="0" result="bg"/><feBlend in="SourceGraphic" in2="bg" result="shape"/>
+        \\<feGaussianBlur stdDeviation="5.4"/></filter></defs>
+        \\<g filter="url(#b)"><rect x="8" y="8" width="8" height="8" fill="#4285F4"/></g></svg>
+    ;
+    const pixels = try rasterizeRgba(a, source, 1, 1, paint.black, false);
+    defer a.free(pixels);
+    try std.testing.expectEqual(@as(usize, 4), pixels.len);
+    try std.testing.expect(pixels[3] > 0);
+
+    // Cover `divColor` directly across both `fast` and fallback paths with
+    // runtime-selected windows so ReleaseSafe builds exercise the branch.
+    const Case = struct { win: u32, sum: V4, expected: Color };
+    var cases = [_]Case{
+        .{ .win = 3, .sum = @splat(0), .expected = .{ 0, 0, 0, 0 } },
+        .{ .win = 3, .sum = @splat(3 * 255), .expected = .{ 255, 255, 255, 255 } },
+        .{ .win = 4089, .sum = @splat(0), .expected = .{ 0, 0, 0, 0 } },
+        .{ .win = 4089, .sum = @splat(4089 * 255), .expected = .{ 255, 255, 255, 255 } },
+    };
+    const vcases: *volatile [cases.len]Case = &cases;
+    for (0..cases.len) |idx| {
+        const c = vcases.*[idx];
+        const half: V4 = @splat(c.win / 2);
+        const fast = c.win <= 4088;
+        const mul: V4u64 = @splat(if (fast) ((@as(u64, 1) << 32) + c.win - 1) / c.win else 0);
+        try std.testing.expectEqual(c.expected, divColor(c.sum, half, mul, c.win, fast));
     }
 }
 
