@@ -247,12 +247,13 @@ jobs:
 
       - name: Compare macOS workbench memory when the benchmark changes
         if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        timeout-minutes: 35
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          if git diff --quiet "$BASE_SHA" HEAD -- gui/src/memory_bench.zig; then exit 0; fi
+          if git diff --quiet "$BASE_SHA" HEAD -- gui/src/memory_bench.zig scripts/gui-memory.py scripts/gui-memory-replay.zig; then exit 0; fi
           read -ra flags <<< "$GUI_ZIG_FLAGS"
           previous="$(mktemp -d "$RUNNER_TEMP/kephal-memory.XXXXXXXX")"
           git archive "$BASE_SHA" -- gui shared assets third_party | tar -x -C "$previous"
@@ -262,7 +263,47 @@ jobs:
           echo "Base $BASE_SHA"
           (cd "$previous/gui" && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
           echo "PR $GITHUB_SHA"
-          (cd gui && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
+          (cd gui && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}") 2>&1 | tee "$previous/stream.log"
+
+          # Run the full AppKit + IPC comparison only on changes to the replay.
+          if git diff --quiet "$BASE_SHA" HEAD -- scripts/gui-memory.py scripts/gui-memory-replay.zig; then exit 0; fi
+          if grep -q 'CPU only' "$previous/stream.log"; then
+            echo 'No Metal device available for the desktop comparison'
+            exit 0
+          fi
+          (cd "$previous/gui" && zig build gui -Doptimize=ReleaseSafe "${flags[@]}")
+          zig build-exe -OReleaseFast -lc --dep shared \
+            -Mroot=scripts/gui-memory-replay.zig -Mshared=shared/src/mod.zig \
+            -femit-bin="$previous/replay"
+          measure_desktop() (
+            label=$1
+            data="$(python3 scripts/gui-memory.py fixture live)"
+            echo "AppKit desktop $label (ReleaseSafe)"
+            "$previous/replay" "$data" &
+            server=$!
+            trap 'kill "$server" 2>/dev/null || true' EXIT
+            for attempt in {1..100}; do
+              if [[ -f "$data/memory-progress.txt" ]]; then break; fi
+              kill -0 "$server"
+              sleep 0.1
+            done
+            test -f "$data/memory-progress.txt"
+            KEPHAL_PROFILE_STARTUP=1 "$2" --data-dir "$data" --daemon-exe "$data/no-daemon" >"$data/gui.log" 2>&1 &
+            app=$!
+            trap 'kill "$app" "$server" 2>/dev/null || true; tail -30 "$data/gui.log"' EXIT
+            python3 scripts/gui-memory.py sample "$app" --live "$data" --seconds 600 > "$previous/$label.json"
+            grep -q 'frame#' "$data/gui.log"
+            kill "$app"
+            wait "$app" || true
+            trap 'kill "$server" 2>/dev/null || true; tail -30 "$data/gui.log"' EXIT
+            wait "$server"
+            trap - EXIT
+            grep 'frame#' "$data/gui.log"
+            python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metrics"])' "$previous/$label.json"
+          )
+          measure_desktop base "$previous/gui/zig-out/bin/kephal-gui"
+          measure_desktop pr "$PWD/gui/zig-out/bin/kephal-gui"
+          python3 scripts/gui-memory.py compare "$previous/base.json" "$previous/pr.json"
 
       - name: Check Linux packaging scripts
         if: runner.os == 'Linux'
