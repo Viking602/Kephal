@@ -180,14 +180,14 @@ pub fn readCodexHostOAuthForAccountAlloc(a: Allocator, child_env: ?*const std.pr
     const io = std.Io.Threaded.global_single_threaded.io();
     const raw = std.Io.Dir.cwd().readFileAlloc(io, auth_path, a, .limited(256 * 1024)) catch return null;
     defer a.free(raw);
-    const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return null;
+    const Doc = @import("../runtime/credential_files.zig").CodexAuthFile;
+    const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const tokens = parsed.value.object.get("tokens") orelse return null;
-    if (tokens != .object) return null;
-    const access = qJsonStr(tokens.object, "access_token");
+    if (parsed.value.method() != .oauth) return null;
+    const tokens = parsed.value.tokens orelse return null;
+    const access = std.mem.trim(u8, tokens.access_token orelse "", " \t\r\n");
     if (access.len == 0) return null;
-    const acc_id = qJsonStr(tokens.object, "account_id");
+    const acc_id = std.mem.trim(u8, tokens.account_id orelse "", " \t\r\n");
     if (expected) |account| {
         const id = qJsonStr(account, "account_id");
         if (id.len > 0 and !std.mem.eql(u8, id, acc_id)) return error.CodexOAuthAccountChanged;
@@ -201,12 +201,9 @@ pub fn readCodexHostOAuthForAccountAlloc(a: Allocator, child_env: ?*const std.pr
                 return error.CodexOAuthAccountChanged;
         }
     }
-    return .{
-        .access_token = a.dupe(u8, access) catch return null,
-        .account_id = a.dupe(u8, acc_id) catch {
-            return null;
-        },
-    };
+    const owned = try a.dupe(u8, access);
+    errdefer a.free(owned);
+    return .{ .access_token = owned, .account_id = try a.dupe(u8, acc_id) };
 }
 
 pub const CodexOAuthEndpoint = struct {
@@ -4624,6 +4621,36 @@ test "provider policy: codexRouteAlloc and claudeRouteAlloc support all protocol
     try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"tools\":[{\"type\":\"function\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"tool_calls\":[{\"id\":\"call_1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"role\":\"tool\",\"tool_call_id\":\"call_1\"") != null);
+}
+
+test "Codex bridge never selects tokens left over from another login mode" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", root);
+    for ([_][]const u8{
+        "{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"fixture\",\"tokens\":{\"access_token\":\"old\"}}",
+        "{\"auth_mode\":\"personalAccessToken\",\"personal_access_token\":\"fixture\",\"tokens\":{\"access_token\":\"old\"}}",
+        "{\"other_sessions\":[{\"tokens\":{\"access_token\":\"inactive\"}}]}",
+        "{\"tokens\":{\"access_token\":\"  \"}}",
+    }) |raw| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = raw });
+        const result = readCodexHostOAuthAlloc(a, &env);
+        defer if (result) |auth| auth.deinit(a);
+        try t.expect(result == null);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data =
+        \\{"auth_mode":"chatgpt","OPENAI_API_KEY":"inactive","tokens":{"access_token":"active","account_id":"team"}}
+    });
+    const current = readCodexHostOAuthAlloc(a, &env) orelse return error.MissingActiveOAuth;
+    defer current.deinit(a);
+    try t.expectEqualStrings("active", current.access_token);
+    try t.expectEqualStrings("team", current.account_id);
 }
 
 test "provider policy: only Codex OAuth can be shared and is enabled by default" {
