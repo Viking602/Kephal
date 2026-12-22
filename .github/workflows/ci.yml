@@ -271,11 +271,12 @@ jobs:
             echo 'No Metal device available for the desktop comparison'
             exit 0
           fi
-          # The original SVG filter aborts during icon warm-up in ReleaseSafe.
-          # Share only the crop fix with that baseline, keeping the rest of the
-          # desktop under test unchanged. Later bases use their own renderer.
+          # The original SVG filter aborts during icon warm-up in ReleaseSafe
+          # (empty blur crops and AArch64 vector-add hoisting in divColor).
+          # Share only those svg.zig fixes with that baseline, keeping the rest
+          # of the desktop under test unchanged. Later bases use their own renderer.
           if [[ "$(git rev-parse "$BASE_SHA:gui/src/rich/svg.zig")" == 3f9ca01b3fc8334526f69d2372cc6d553dcbd0d7 ]]; then
-            echo 'Desktop baseline includes the empty SVG crop fix'
+            echo 'Desktop baseline includes the SVG ReleaseSafe blur fixes'
             cp gui/src/rich/svg.zig "$previous/gui/src/rich/"
           fi
           (cd "$previous/gui" && zig build gui -Doptimize=ReleaseSafe "${flags[@]}")
