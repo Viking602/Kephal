@@ -338,8 +338,7 @@ pub const Desktop = struct {
         const snap = d.store.snapshot orelse return;
         if (serializeBootstrapSnapshotAlloc(d.a, snap.value)) |maybe_json| {
             if (maybe_json) |json_bytes| {
-                defer d.a.free(json_bytes);
-                d.bootstrap.updateSnapshot(d.a, d.store.active_thread, json_bytes);
+                d.bootstrap.updateSnapshotOwned(d.a, d.store.active_thread, json_bytes);
             } else {
                 // Never retain an outdated snapshot from an earlier session when the
                 // current live snapshot cannot fit within the bootstrap cache budget.
