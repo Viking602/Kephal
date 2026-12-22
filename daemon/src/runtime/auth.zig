@@ -3103,6 +3103,23 @@ pub const RuntimeAuthManager = struct {
         if (should_notify and rt_len > 0) mgr.notify(rt_buf[0..rt_len], false);
     }
 
+    fn syncCodexAuth(self: *RuntimeAuthManager, job: *LiveAuthJob, sess: *pty_mod.PtySession, io: std.Io) !void {
+        var env = std.process.Environ.Map.init(self.allocator);
+        defer env.deinit();
+        const is_logout = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.shutting_down.load(.acquire) or self.jobs.get("codex") != job or
+                job.session != sess or job.cancelled) return;
+            // Use the exact directory selected when this CLI was launched.
+            // Never fall back to a different host account if allocation fails.
+            if (job.codex_home.len == 0) return error.MissingHome;
+            try env.put("CODEX_HOME", job.codex_home);
+            break :blk std.mem.eql(u8, job.action, "logout");
+        };
+        try @import("codex_profile.zig").syncAfterHostAuthChange(self.allocator, io, self.data_dir, &env, is_logout);
+    }
+
     fn onPtyExit(ctx: *anyopaque, sess: *pty_mod.PtySession, exit_code: i32) void {
         const job: *LiveAuthJob = @ptrCast(@alignCast(ctx));
         const mgr = job.mgr;
@@ -3112,10 +3129,11 @@ pub const RuntimeAuthManager = struct {
         var rt_len: usize = 0;
         var active = false;
         var auth_changed = false;
-        var sync_codex = false;
-        var sync_codex_logout = false;
-        var sync_codex_home: []u8 = &.{};
-        defer if (sync_codex_home.len > 0) mgr.allocator.free(sync_codex_home);
+        // Do file I/O outside the manager mutex, before publishing success.
+        const sync_failed = if (exit_code == 0 and std.mem.eql(u8, job.runtime, "codex")) blk: {
+            mgr.syncCodexAuth(job, sess, io) catch break :blk true;
+            break :blk false;
+        } else false;
         // Pi can exit 0 even when it didn't remove any credential.
         const logout_verified = if (exit_code == 0 and job.pi_logout_dir.len > 0) blk: {
             const remaining = piLogoutKeyAlloc(mgr.allocator, job.pi_logout_dir, job.provider) catch break :blk false;
@@ -3136,6 +3154,11 @@ pub const RuntimeAuthManager = struct {
                 replaceStr(mgr.allocator, &job.state, "cancelled");
                 replaceStr(mgr.allocator, &job.message, "Authentication cancelled.");
                 job.output.clearRetainingCapacity();
+            } else if (sync_failed) {
+                auth_changed = true;
+                replaceStr(mgr.allocator, &job.state, "failed");
+                replaceStr(mgr.allocator, &job.message, "Could not sync the Codex login. Check file permissions and retry.");
+                job.output.clearRetainingCapacity();
             } else if (!logout_verified) {
                 replaceStr(mgr.allocator, &job.state, "failed");
                 replaceStr(mgr.allocator, &job.message, "Could not verify Pi sign-out. Check the selected provider's credentials.");
@@ -3146,10 +3169,6 @@ pub const RuntimeAuthManager = struct {
                     const observed_email = if (!is_logout) parseAgyLoginStatusEmail(job.output.items) else "";
                     clearAgyAuthCaches(mgr.allocator, mgr.data_dir, is_logout);
                     if (observed_email.len > 0) saveAgyDisplayEmail(mgr.allocator, mgr.data_dir, observed_email);
-                } else if (std.mem.eql(u8, job.runtime, "codex")) {
-                    sync_codex = true;
-                    sync_codex_logout = is_logout;
-                    if (job.codex_home.len > 0) sync_codex_home = mgr.allocator.dupe(u8, job.codex_home) catch &.{};
                 }
                 replaceStr(mgr.allocator, &job.state, "succeeded");
                 replaceStr(mgr.allocator, &job.message, if (is_logout) "Signed out." else "Authentication completed.");
@@ -3162,14 +3181,6 @@ pub const RuntimeAuthManager = struct {
             }
             rt_len = @min(job.runtime.len, rt_buf.len);
             @memcpy(rt_buf[0..rt_len], job.runtime[0..rt_len]);
-        }
-        if (sync_codex) {
-            if (@import("discover.zig").Env.initProcess(mgr.allocator)) |proc_env_val| {
-                var proc_env = proc_env_val;
-                defer proc_env.deinit();
-                if (sync_codex_home.len > 0) proc_env.map.put("CODEX_HOME", sync_codex_home) catch {};
-                @import("codex_profile.zig").syncAfterHostAuthChange(mgr.allocator, io, mgr.data_dir, &proc_env.map, sync_codex_logout);
-            } else |_| {}
         }
         if (auth_changed) _ = @import("warm_pool.zig").evictRuntime(rt_buf[0..rt_len]);
         if (active and rt_len > 0) mgr.notify(rt_buf[0..rt_len], true);
@@ -3252,22 +3263,21 @@ pub const RuntimeAuthManager = struct {
             break :blk "";
         } else if (std.mem.eql(u8, runtime_id, "codex")) blk: {
             if (!is_logout) detachLegacyCodexAuthHardlinks(a, self.data_dir);
-            if (std.json.parseFromSliceLeaky(std.json.Value, temp, if (settings_json.len > 0) settings_json else "{}", .{})) |root| {
-                const s = if (root == .object) (root.object.get("settings") orelse root) else root;
-                if (s == .object) if (s.object.get("runtimes")) |rts| if (rts == .object) if (rts.object.get("codex")) |rt_cfg| if (rt_cfg == .object) if (rt_cfg.object.get("env")) |ev| if (ev == .array) {
-                    for (ev.array.items) |item| {
-                        if (item != .object) continue;
-                        const k = if (item.object.get("key")) |kv| (if (kv == .string) std.mem.trim(u8, kv.string, " \t\r\n") else "") else "";
-                        const v = if (item.object.get("value")) |vv| (if (vv == .string) vv.string else "") else "";
-                        if (k.len == 0) continue;
-                        if (std.ascii.eqlIgnoreCase(k, "CODEX_HOME")) codex_home = std.mem.trim(u8, v, " \t\r\n");
-                        try overrides.append(temp, .{
-                            .key = try temp.dupeSentinel(u8, k, 0),
-                            .value = try temp.dupeSentinel(u8, v, 0),
-                        });
-                    }
-                };
-            } else |_| {}
+            const settings = try std.json.parseFromSliceLeaky(std.json.Value, temp, if (settings_json.len > 0) settings_json else "{}", .{});
+            const empty = std.process.Environ.Map.init(temp);
+            const configured = try buildRuntimeEnvAlloc(temp, &empty, settings, "codex", &.{});
+            var base = try @import("discover.zig").Env.initProcess(temp);
+            var entries = configured.iterator();
+            while (entries.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const value = entry.value_ptr.*;
+                try base.map.put(key, value);
+                try overrides.append(temp, .{
+                    .key = try temp.dupeSentinel(u8, key, 0),
+                    .value = try temp.dupeSentinel(u8, value, 0),
+                });
+            }
+            if (try codexAuthPathAlloc(temp, &base.map)) |path| codex_home = std.fs.path.dirname(path) orelse "";
             break :blk if (is_logout) "logout" else if (no_browser) "login --device-auth" else "login";
         } else if (std.mem.eql(u8, runtime_id, "claude")) blk: {
             var profile = std.process.Environ.Map.init(temp);
@@ -3843,6 +3853,32 @@ test "parseCodexRateLimitsResult parses windows, comma credits, and reset cards"
 test "parseAgyLoginStatusEmail extracts email from agy login --status output" {
     try testing.expectEqualStrings("vikingchen602@gmail.com", parseAgyLoginStatusEmail("Signed in as vikingchen602@gmail.com (Google OAuth).\n"));
     try testing.expectEqualStrings("", parseAgyLoginStatusEmail("Not signed in.\n"));
+}
+
+test "Codex sign-out reports profile cleanup failure even after CLI exit zero" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(testing.io, "runtime-profiles/codex/probe/auth.json");
+    var mgr: RuntimeAuthManager = .{ .allocator = a, .data_dir = root };
+    defer mgr.deinit();
+    var sentinel: pty_mod.PtySession = undefined;
+    const job = try a.create(RuntimeAuthManager.LiveAuthJob);
+    job.* = .{
+        .mgr = &mgr,
+        .runtime = try a.dupe(u8, "codex"),
+        .codex_home = try a.dupe(u8, root),
+        .action = try a.dupe(u8, "logout"),
+        .state = try a.dupe(u8, "running"),
+        .session = &sentinel,
+    };
+    try mgr.jobs.put(a, job.runtime, job);
+    defer job.session = null;
+    RuntimeAuthManager.onPtyExit(job, &sentinel, 0);
+    try testing.expectEqualStrings("failed", job.state);
+    try testing.expect(std.mem.startsWith(u8, job.message, "Could not sync the Codex login"));
 }
 
 test "RuntimeAuthManager statusJsonAlloc omits succeeded/cancelled jobs and hides auth URL when failed" {

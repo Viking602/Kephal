@@ -27,7 +27,6 @@ const all_profiles = [_]Profile{ .home, .ephemeral, .cli, .probe };
 /// Serializes cross-profile auth reconciliation and atomic writes so concurrent
 /// probe threads and turns never race on `auth.json` (especially on Windows).
 var sync_mu: std.Io.Mutex = .init;
-var temp_seq: std.atomic.Value(u64) = .init(1);
 
 pub fn pathAlloc(a: Allocator, data_dir: []const u8, profile: Profile) ![]u8 {
     if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return error.MissingCodexDataDir;
@@ -218,42 +217,30 @@ fn parseAuthMetaAlloc(a: Allocator, raw: []const u8) AuthMeta {
     return out;
 }
 
-/// Atomically writes `data` into `dir/name` using a unique sibling temp file and
-/// rename, ensuring `nlink == 1` (never hard-linked) and `0600` perms on POSIX.
-fn atomicWriteFileInDir(io: std.Io, dir: Dir, name: []const u8, data: []const u8) !void {
-    const seq = temp_seq.fetchAdd(1, .monotonic);
-    const ts = std.Io.Clock.awake.now(io).nanoseconds;
-    var tmp_buf: [64]u8 = undefined;
-    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".kephal-auth-{x}-{x}.tmp", .{ seq, @as(u64, @truncate(@as(u96, @bitCast(ts)))) }) catch ".kephal-auth.tmp";
-
-    var f = try dir.createFile(io, tmp_name, .{
-        .truncate = true,
+/// Match Codex's non-truncating commit lock next to the resolved auth file.
+/// A busy CLI must not hold up other probes. The next attempt will reconcile.
+fn lockAuthFile(io: std.Io, dir: Dir, basename: []const u8) !std.Io.File {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const lock_name = try std.fmt.bufPrint(&buf, "{s}.json.lock", .{std.fs.path.stem(basename)});
+    return dir.createFile(io, lock_name, .{
+        .read = true,
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
         .permissions = if (is_windows) .default_file else .fromMode(0o600),
     });
-    var keep_tmp = false;
-    errdefer {
-        if (!keep_tmp) dir.deleteFile(io, tmp_name) catch {};
-    }
-    {
-        defer f.close(io);
-        try f.writeStreamingAll(io, data);
-    }
-    // Detach any legacy hard link or read-only symlink before replacing.
-    if (dir.statFile(io, name, .{ .follow_symlinks = false })) |st| {
-        if (st.kind == .sym_link or st.nlink > 1) {
-            dir.deleteFile(io, name) catch {};
-        }
-    } else |_| {}
-    try dir.rename(tmp_name, dir, name, io);
-    keep_tmp = true;
 }
 
-fn atomicWriteHostFile(io: std.Io, host_path: []const u8, data: []const u8) !void {
-    const parent = std.fs.path.dirname(host_path) orelse return error.InvalidHostAuthPath;
-    const base = std.fs.path.basename(host_path);
-    var dir = try Dir.cwd().openDir(io, parent, .{});
-    defer dir.close(io);
-    try atomicWriteFileInDir(io, dir, base, data);
+/// Replace the directory entry in one operation. Never unlink the last good
+/// file first, including legacy hard links left by earlier releases.
+fn atomicWriteFileInDir(io: std.Io, dir: Dir, name: []const u8, data: []const u8) !void {
+    var tmp = try dir.createFileAtomic(io, name, .{
+        .replace = true,
+        .permissions = if (is_windows) .default_file else .fromMode(0o600),
+    });
+    defer tmp.deinit(io);
+    try tmp.file.writeStreamingAll(io, data);
+    try tmp.replace(io);
 }
 
 fn hasSyncMarker(io: std.Io, dir: Dir) bool {
@@ -261,14 +248,14 @@ fn hasSyncMarker(io: std.Io, dir: Dir) bool {
     return true;
 }
 
-fn writeSyncMarker(io: std.Io, dir: Dir, hash: u64) void {
+fn writeSyncMarker(io: std.Io, dir: Dir, hash: u64) !void {
     var buf: [32]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "{x}\n", .{hash}) catch return;
-    atomicWriteFileInDir(io, dir, sync_marker_name, line) catch {};
+    const line = try std.fmt.bufPrint(&buf, "{x}\n", .{hash});
+    try atomicWriteFileInDir(io, dir, sync_marker_name, line);
 }
 
-fn clearSyncMarker(io: std.Io, dir: Dir) void {
-    dir.deleteFile(io, sync_marker_name) catch {};
+fn clearSyncMarker(io: std.Io, dir: Dir) !void {
+    dir.deleteFile(io, sync_marker_name) catch |err| if (err != error.FileNotFound) return err;
 }
 
 fn readSymlinkTargetAlloc(a: Allocator, io: std.Io, dir: Dir, name: []const u8) ?[]u8 {
@@ -281,11 +268,11 @@ fn readSymlinkTargetAlloc(a: Allocator, io: std.Io, dir: Dir, name: []const u8) 
 /// OAuth token set than `host_path` (which happens when a profile refreshes a
 /// rotating refresh token) and atomically promotes the freshest one back to
 /// `host_path` before any other profile runs. Caller must hold `sync_mu`.
-fn reconcileHostFromProfilesLocked(a: Allocator, io: std.Io, data_dir: []const u8, host_path: []const u8) void {
+fn reconcileHostFromProfilesLocked(a: Allocator, io: std.Io, data_dir: []const u8, host_path: []const u8) !void {
     const cwd = Dir.cwd();
-    const host_real = cwd.realPathFileAlloc(io, host_path, a) catch return;
+    const host_real = try cwd.realPathFileAlloc(io, host_path, a);
     defer a.free(host_real);
-    const host_raw = cwd.readFileAlloc(io, host_real, a, .limited(max_auth_bytes)) catch return;
+    const host_raw = try cwd.readFileAlloc(io, host_real, a, .limited(max_auth_bytes));
     defer a.free(host_raw);
     var host_meta = parseAuthMetaAlloc(a, host_raw);
     defer host_meta.deinit(a);
@@ -297,9 +284,7 @@ fn reconcileHostFromProfilesLocked(a: Allocator, io: std.Io, data_dir: []const u
     defer best_meta.deinit(a);
 
     for (all_profiles) |prof| {
-        const pdir_path = pathAlloc(a, data_dir, prof) catch continue;
-        defer a.free(pdir_path);
-        var pdir = cwd.openDir(io, pdir_path, .{ .follow_symlinks = false }) catch continue;
+        var pdir = openProfileDir(io, data_dir, prof, false) catch continue;
         defer pdir.close(io);
 
         const st = pdir.statFile(io, "auth.json", .{ .follow_symlinks = false }) catch continue;
@@ -318,11 +303,21 @@ fn reconcileHostFromProfilesLocked(a: Allocator, io: std.Io, data_dir: []const u
     }
 
     const winner = best_raw orelse return;
-    // Guard against concurrent external writes to host auth.json before promoting.
-    const latest_host_raw = cwd.readFileAlloc(io, host_real, a, .limited(max_auth_bytes)) catch return;
+    // Hold the CLI's commit lock across the compare and replace. If anything
+    // changed, abort the reverse copy too, so the next pass can retry safely.
+    const parent = std.fs.path.dirname(host_real) orelse return error.InvalidHostAuthPath;
+    const base = std.fs.path.basename(host_real);
+    var host_dir = try cwd.openDir(io, parent, .{});
+    defer host_dir.close(io);
+    const lock = try lockAuthFile(io, host_dir, base);
+    defer lock.close(io);
+    const latest_path = try cwd.realPathFileAlloc(io, host_path, a);
+    defer a.free(latest_path);
+    if (!eqlPath(latest_path, host_real)) return error.CodexAuthChanged;
+    const latest_host_raw = try host_dir.readFileAlloc(io, base, a, .limited(max_auth_bytes));
     defer a.free(latest_host_raw);
-    if (std.hash.Wyhash.hash(0, latest_host_raw) != host_meta.hash) return;
-    atomicWriteHostFile(io, host_real, winner) catch return;
+    if (!std.mem.eql(u8, latest_host_raw, host_raw)) return error.CodexAuthChanged;
+    try atomicWriteFileInDir(io, host_dir, base, winner);
 }
 
 /// Ensures `dir/auth.json` reflects the canonical `host_real` file:
@@ -335,124 +330,103 @@ fn syncProfileDirFromHostLocked(
     a: Allocator,
     io: std.Io,
     dir: Dir,
-    profile_path: []const u8,
     profile: Profile,
     host_real: []const u8,
     host_raw: []const u8,
     host_meta: *const AuthMeta,
 ) !void {
-    const profile_auth = try std.fs.path.join(a, &.{ profile_path, "auth.json" });
-    defer a.free(profile_auth);
-    if (eqlPath(profile_auth, host_real)) return;
+    // CODEX_HOME can itself point to a Kephal profile.
+    if (std.mem.eql(u8, std.fs.path.basename(host_real), "auth.json")) {
+        const profile_path = try dir.realPathFileAlloc(io, ".", a);
+        defer a.free(profile_path);
+        if (eqlPath(profile_path, std.fs.path.dirname(host_real) orelse "")) return;
+    }
 
-    const existing_stat: ?Dir.Stat = dir.statFile(io, "auth.json", .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const lock = try lockAuthFile(io, dir, "auth.json");
+    defer lock.close(io);
+    const existing: ?Dir.Stat = dir.statFile(io, "auth.json", .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
+    if (existing) |st| switch (st.kind) {
+        .sym_link => {
+            if (readSymlinkTargetAlloc(a, io, dir, "auth.json")) |target| {
+                defer a.free(target);
+                if (eqlPath(target, host_real)) return;
+            }
+        },
+        .file => {
+            const raw = try dir.readFileAlloc(io, "auth.json", a, .limited(max_auth_bytes));
+            defer a.free(raw);
+            if (std.mem.eql(u8, raw, host_raw)) {
+                if (is_windows and st.nlink == 1) {
+                    if (!hasSyncMarker(io, dir)) try writeSyncMarker(io, dir, host_meta.hash);
+                    return;
+                }
+            } else {
+                var meta = parseAuthMetaAlloc(a, raw);
+                defer meta.deinit(a);
+                // A child can commit a token after the scan, but before this
+                // copy. Preserve it for the next reconciliation, even in probe.
+                if (meta.isStrictlyFresherOAuthThan(host_meta)) return error.CodexAuthRefreshPending;
+                // Do not overwrite a separate login on the basis of its age.
+                if (profile != .probe and st.nlink == 1 and !hasSyncMarker(io, dir) and
+                    !meta.sameAccount(host_meta) and std.mem.trim(u8, raw, " \r\n\t").len != 0) return;
+            }
+        },
+        else => return error.UnsafeCodexProfile,
+    };
 
     if (!is_windows) {
-        if (existing_stat) |st| {
-            if (st.kind == .sym_link) {
-                if (readSymlinkTargetAlloc(a, io, dir, "auth.json")) |target| {
-                    defer a.free(target);
-                    if (eqlPath(target, host_real)) return;
-                }
-                dir.deleteFile(io, "auth.json") catch {};
-            } else if (st.kind == .file) {
-                if (st.nlink > 1 or profile == .probe or hasSyncMarker(io, dir)) {
-                    dir.deleteFile(io, "auth.json") catch {};
-                } else if (dir.readFileAlloc(io, "auth.json", a, .limited(max_auth_bytes))) |cur_raw| {
-                    defer a.free(cur_raw);
-                    var cur_meta = parseAuthMetaAlloc(a, cur_raw);
-                    defer cur_meta.deinit(a);
-                    // Replace stale regular copies from the same account or an older login;
-                    // preserve an unrelated newer private login if one was intentionally created.
-                    const replace = cur_meta.hash == host_meta.hash or
-                        cur_meta.sameAccount(host_meta) or
-                        !cur_meta.isLoggedIn() or
-                        (host_meta.issued_sec > 0 and cur_meta.issued_sec <= host_meta.issued_sec);
-                    if (!replace) return;
-                    dir.deleteFile(io, "auth.json") catch {};
-                } else |_| {
-                    dir.deleteFile(io, "auth.json") catch {};
-                }
-            }
-        }
-        clearSyncMarker(io, dir);
-        if (dir.symLink(io, host_real, "auth.json", .{})) |_| {
+        if (dir.symLinkAtomic(io, host_real, "auth.json", .{})) |_| {
+            try clearSyncMarker(io, dir);
             return;
         } else |err| switch (err) {
-            error.PathAlreadyExists => return,
-            error.AccessDenied, error.PermissionDenied, error.FileSystem => {
-                // Fall back to atomic copy below if the filesystem/OS rejects symlinks.
-                if (dir.statFile(io, "auth.json", .{ .follow_symlinks = false })) |st| {
-                    if (st.kind == .file and st.size == 0) dir.deleteFile(io, "auth.json") catch {};
-                } else |_| {}
-            },
+            error.AccessDenied, error.PermissionDenied, error.FileSystem => {},
             else => return err,
         }
     }
 
-    // Windows (and POSIX filesystems without symlink support): atomic regular copy (nlink == 1).
-    if (existing_stat) |st| {
-        if (st.kind == .file and st.nlink == 1) {
-            if (dir.readFileAlloc(io, "auth.json", a, .limited(max_auth_bytes))) |cur_raw| {
-                defer a.free(cur_raw);
-                if (std.hash.Wyhash.hash(0, cur_raw) == host_meta.hash) {
-                    writeSyncMarker(io, dir, host_meta.hash);
-                    return;
-                }
-                if (profile != .probe and !hasSyncMarker(io, dir)) {
-                    var cur_meta = parseAuthMetaAlloc(a, cur_raw);
-                    defer cur_meta.deinit(a);
-                    const replace = cur_meta.sameAccount(host_meta) or
-                        !cur_meta.isLoggedIn() or
-                        (host_meta.issued_sec > 0 and cur_meta.issued_sec <= host_meta.issued_sec);
-                    if (!replace) return;
-                }
-            } else |_| {}
-        }
-    }
     try atomicWriteFileInDir(io, dir, "auth.json", host_raw);
-    writeSyncMarker(io, dir, host_meta.hash);
+    try writeSyncMarker(io, dir, host_meta.hash);
 }
 
-fn cleanupProfileAuthWhenHostMissingLocked(io: std.Io, dir: Dir, profile: Profile) void {
+fn cleanupProfileAuthWhenHostMissingLocked(io: std.Io, dir: Dir, profile: Profile) !void {
+    const lock = try lockAuthFile(io, dir, "auth.json");
+    defer lock.close(io);
     const st = dir.statFile(io, "auth.json", .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => {
-            clearSyncMarker(io, dir);
-            return;
-        },
-        else => return,
+        error.FileNotFound => return clearSyncMarker(io, dir),
+        else => return err,
     };
-    if (st.kind == .sym_link) {
-        // Only remove dangling symlinks (e.g. host auth.json was deleted on logout).
-        if (dir.access(io, "auth.json", .{})) |_| {} else |_| {
-            dir.deleteFile(io, "auth.json") catch {};
-        }
-        clearSyncMarker(io, dir);
-        return;
+    if (profile != .probe and !hasSyncMarker(io, dir) and st.nlink <= 1) {
+        if (st.kind != .sym_link) return;
+        // An unmarked link to a still-existing private store is not ours.
+        if (dir.access(io, "auth.json", .{})) |_| return else |err| if (err != error.FileNotFound) return err;
     }
-    if (profile == .probe or hasSyncMarker(io, dir) or st.nlink > 1) {
-        dir.deleteFile(io, "auth.json") catch {};
-        clearSyncMarker(io, dir);
-    }
+    if (st.kind != .sym_link and st.kind != .file) return error.UnsafeCodexProfile;
+    dir.deleteFile(io, "auth.json") catch |err| if (err != error.FileNotFound) return err;
+    // Keep the marker on failure so the next prepare can retry cleanup.
+    try clearSyncMarker(io, dir);
 }
 
-fn openAndValidateProfileDirLocked(a: Allocator, io: std.Io, data_dir: []const u8, profile: Profile) !struct { dir: Dir, real: [:0]u8 } {
-    const path = try pathAlloc(a, data_dir, profile);
-    defer a.free(path);
-    const cwd = Dir.cwd();
+fn openProfileDir(io: std.Io, data_dir: []const u8, profile: Profile, create: bool) !Dir {
     const perms: Dir.Permissions = if (is_windows) .default_dir else .fromMode(0o700);
     // Never follow legacy links from a profile back into the native state store.
-    var dir = try cwd.openDir(io, data_dir, .{});
+    var dir = try Dir.cwd().openDir(io, data_dir, .{});
     errdefer dir.close(io);
     for ([_][]const u8{ "runtime-profiles", "codex", @tagName(profile) }) |part| {
-        dir.createDir(io, part, perms) catch |err| if (err != error.PathAlreadyExists) return err;
-        const next = try dir.openDir(io, part, .{ .follow_symlinks = false, .iterate = true });
+        if (create) dir.createDir(io, part, perms) catch |err| if (err != error.PathAlreadyExists) return err;
+        const next = try dir.openDir(io, part, .{ .follow_symlinks = false, .iterate = create });
         dir.close(io);
         dir = next;
     }
+    return dir;
+}
+
+fn openAndValidateProfileDirLocked(a: Allocator, io: std.Io, data_dir: []const u8, profile: Profile) !struct { dir: Dir, real: [:0]u8 } {
+    if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return error.MissingCodexDataDir;
+    var dir = try openProfileDir(io, data_dir, profile, true);
+    errdefer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (std.mem.eql(u8, entry.name, "sessions") or std.mem.eql(u8, entry.name, "archived_sessions")) {
@@ -467,7 +441,7 @@ fn openAndValidateProfileDirLocked(a: Allocator, io: std.Io, data_dir: []const u
             if (st.kind != .file or st.nlink > 1) return error.UnsafeCodexProfile;
         }
     }
-    const real = try cwd.realPathFileAlloc(io, path, a);
+    const real = try dir.realPathFileAlloc(io, ".", a);
     return .{ .dir = dir, .real = real };
 }
 
@@ -484,15 +458,15 @@ pub fn prepare(a: Allocator, io: std.Io, data_dir: []const u8, profile: Profile,
         defer a.free(host);
         if (cwd.realPathFileAlloc(io, host, a)) |host_real| {
             defer a.free(host_real);
-            reconcileHostFromProfilesLocked(a, io, data_dir, host_real);
+            try reconcileHostFromProfilesLocked(a, io, data_dir, host);
             if (cwd.readFileAlloc(io, host_real, a, .limited(max_auth_bytes))) |host_raw| {
                 defer a.free(host_raw);
                 var host_meta = parseAuthMetaAlloc(a, host_raw);
                 defer host_meta.deinit(a);
-                try syncProfileDirFromHostLocked(a, io, opened.dir, opened.real, profile, host_real, host_raw, &host_meta);
-            } else |err| if (err != error.FileNotFound) return err;
+                try syncProfileDirFromHostLocked(a, io, opened.dir, profile, host_real, host_raw, &host_meta);
+            } else |err| return err;
         } else |err| switch (err) {
-            error.FileNotFound => cleanupProfileAuthWhenHostMissingLocked(io, opened.dir, profile),
+            error.FileNotFound => try cleanupProfileAuthWhenHostMissingLocked(io, opened.dir, profile),
             else => return err,
         }
     }
@@ -514,7 +488,7 @@ pub fn syncBack(a: Allocator, io: std.Io, data_dir: []const u8, profile: Profile
     const host_real = cwd.realPathFileAlloc(io, host, a) catch return;
     defer a.free(host_real);
 
-    reconcileHostFromProfilesLocked(a, io, data_dir, host_real);
+    reconcileHostFromProfilesLocked(a, io, data_dir, host) catch return;
 
     const host_raw = cwd.readFileAlloc(io, host_real, a, .limited(max_auth_bytes)) catch return;
     defer a.free(host_raw);
@@ -522,13 +496,11 @@ pub fn syncBack(a: Allocator, io: std.Io, data_dir: []const u8, profile: Profile
     defer host_meta.deinit(a);
 
     for (all_profiles) |prof| {
-        const pdir_path = pathAlloc(a, data_dir, prof) catch continue;
-        defer a.free(pdir_path);
-        var pdir = cwd.openDir(io, pdir_path, .{ .follow_symlinks = false }) catch continue;
+        var pdir = openProfileDir(io, data_dir, prof, false) catch continue;
         defer pdir.close(io);
         // Only touch profiles that already exist and have an auth entry.
         _ = pdir.statFile(io, "auth.json", .{ .follow_symlinks = false }) catch continue;
-        syncProfileDirFromHostLocked(a, io, pdir, pdir_path, prof, host_real, host_raw, &host_meta) catch {};
+        syncProfileDirFromHostLocked(a, io, pdir, prof, host_real, host_raw, &host_meta) catch {};
     }
 }
 
@@ -541,55 +513,49 @@ pub fn reconcileHostFromProfiles(a: Allocator, io: std.Io, data_dir: []const u8,
 
     const host = (auth.codexAuthPathAlloc(a, host_env) catch return) orelse return;
     defer a.free(host);
-    reconcileHostFromProfilesLocked(a, io, data_dir, host);
+    reconcileHostFromProfilesLocked(a, io, data_dir, host) catch return;
 }
 
-/// Propagates an explicit host `codex login` or `codex logout` immediately to
-/// all existing Kephal profiles so stale or signed-out credentials never linger.
-pub fn syncAfterHostAuthChange(a: Allocator, io: std.Io, data_dir: []const u8, host_env: *const Env, logged_out: bool) void {
+/// Report failures to the auth job, but continue cleaning the other profiles.
+/// Only a missing file means logout. Treating a read error as a missing host
+/// can destroy the only usable copy of a rotating credential.
+pub fn syncAfterHostAuthChange(a: Allocator, io: std.Io, data_dir: []const u8, host_env: *const Env, logged_out: bool) !void {
     if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return;
     sync_mu.lockUncancelable(io);
     defer sync_mu.unlock(io);
 
-    const host = (auth.codexAuthPathAlloc(a, host_env) catch return) orelse return;
+    const host = (try auth.codexAuthPathAlloc(a, host_env)) orelse return;
     defer a.free(host);
     const cwd = Dir.cwd();
-
-    if (logged_out) {
-        for (all_profiles) |prof| {
-            const pdir_path = pathAlloc(a, data_dir, prof) catch continue;
-            defer a.free(pdir_path);
-            var pdir = cwd.openDir(io, pdir_path, .{ .follow_symlinks = false }) catch continue;
-            defer pdir.close(io);
-            pdir.deleteFile(io, "auth.json") catch {};
-            clearSyncMarker(io, pdir);
-        }
-        return;
-    }
-
-    const host_real = cwd.realPathFileAlloc(io, host, a) catch {
-        for (all_profiles) |prof| {
-            const pdir_path = pathAlloc(a, data_dir, prof) catch continue;
-            defer a.free(pdir_path);
-            var pdir = cwd.openDir(io, pdir_path, .{ .follow_symlinks = false }) catch continue;
-            defer pdir.close(io);
-            cleanupProfileAuthWhenHostMissingLocked(io, pdir, prof);
-        }
-        return;
+    const real: ?[:0]u8 = cwd.realPathFileAlloc(io, host, a) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
     };
-    defer a.free(host_real);
-    const host_raw = cwd.readFileAlloc(io, host_real, a, .limited(max_auth_bytes)) catch return;
-    defer a.free(host_raw);
-    var host_meta = parseAuthMetaAlloc(a, host_raw);
-    defer host_meta.deinit(a);
+    defer if (real) |path| a.free(path);
+    const raw = if (real) |path| try cwd.readFileAlloc(io, path, a, .limited(max_auth_bytes)) else null;
+    defer if (raw) |bytes| a.free(bytes);
+    var meta = if (raw) |bytes| parseAuthMetaAlloc(a, bytes) else AuthMeta{};
+    defer meta.deinit(a);
+    if (logged_out and meta.isLoggedIn()) return error.CodexLogoutNotConfirmed;
 
+    var failure: ?anyerror = null;
     for (all_profiles) |prof| {
-        const pdir_path = pathAlloc(a, data_dir, prof) catch continue;
-        defer a.free(pdir_path);
-        var pdir = cwd.openDir(io, pdir_path, .{ .follow_symlinks = false }) catch continue;
-        defer pdir.close(io);
-        syncProfileDirFromHostLocked(a, io, pdir, pdir_path, prof, host_real, host_raw, &host_meta) catch {};
+        var dir = openProfileDir(io, data_dir, prof, false) catch |err| {
+            if (err != error.FileNotFound and failure == null) failure = err;
+            continue;
+        };
+        defer dir.close(io);
+        if (real != null and !logged_out) {
+            syncProfileDirFromHostLocked(a, io, dir, prof, real.?, raw.?, &meta) catch |err| {
+                if (failure == null) failure = err;
+            };
+        } else {
+            cleanupProfileAuthWhenHostMissingLocked(io, dir, prof) catch |err| {
+                if (failure == null) failure = err;
+            };
+        }
     }
+    if (failure) |err| return err;
 }
 
 /// Stable fingerprint of the active host Codex account identity (auth mode +
@@ -721,6 +687,91 @@ test "unidentified Codex logins cannot replace the host account or reuse a warm 
     try t.expect(before != authIdentityFingerprint(a, t.io, &env));
 }
 
+test "Codex preserves a pending refresh through host lock contention and a stale reverse sync" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    var env = Env.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", root);
+    const old =
+        \\{"tokens":{"account_id":"acct","access_token":"a1","refresh_token":"r1"},"last_refresh":"2026-12-20T00:00:00Z"}
+    ;
+    const newer =
+        \\{"tokens":{"account_id":"acct","access_token":"a2","refresh_token":"r2"},"last_refresh":"2026-12-21T00:00:00Z"}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = old });
+    var probe = try openProfileDir(t.io, root, .probe, true);
+    defer probe.close(t.io);
+    try probe.writeFile(t.io, .{ .sub_path = "auth.json", .data = newer });
+    var buf: [512]u8 = undefined;
+    {
+        const guard = try lockAuthFile(t.io, tmp.dir, "auth.json");
+        defer guard.close(t.io);
+        try t.expectError(error.WouldBlock, prepare(a, t.io, root, .probe, &env));
+        syncBack(a, t.io, root, .probe, &env);
+        try t.expectEqualStrings(old, try tmp.dir.readFile(t.io, "auth.json", &buf));
+        try t.expectEqualStrings(newer, try probe.readFile(t.io, "auth.json", &buf));
+    }
+    // Model worker read the old host just before an auth child committed.
+    const host = try tmp.dir.realPathFileAlloc(t.io, "auth.json", a);
+    defer a.free(host);
+    var meta = parseAuthMetaAlloc(a, old);
+    defer meta.deinit(a);
+    try t.expectError(error.CodexAuthRefreshPending, syncProfileDirFromHostLocked(a, t.io, probe, .probe, host, old, &meta));
+    try t.expectEqualStrings(newer, try probe.readFile(t.io, "auth.json", &buf));
+    syncBack(a, t.io, root, .probe, &env);
+    try t.expectEqualStrings(newer, try tmp.dir.readFile(t.io, "auth.json", &buf));
+    try t.expectEqualStrings(newer, try probe.readFile(t.io, "auth.json", &buf));
+}
+
+test "Codex preserves an older private login and retries failed cleanup without abandoning other profiles" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    var env = Env.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", root);
+    const host =
+        \\{"tokens":{"account_id":"one","access_token":"host"},"last_refresh":"2026-12-21T00:00:00Z"}
+    ;
+    const private =
+        \\{"tokens":{"account_id":"two","access_token":"local"},"last_refresh":"2026-12-20T00:00:00Z"}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = host });
+    var cli = try openProfileDir(t.io, root, .cli, true);
+    defer cli.close(t.io);
+    try cli.writeFile(t.io, .{ .sub_path = "auth.json", .data = private });
+    try syncAfterHostAuthChange(a, t.io, root, &env, false);
+    var buf: [512]u8 = undefined;
+    try t.expectEqualStrings(private, try cli.readFile(t.io, "auth.json", &buf));
+    try t.expectError(error.CodexLogoutNotConfirmed, syncAfterHostAuthChange(a, t.io, root, &env, true));
+    try t.expectEqualStrings(host, try tmp.dir.readFile(t.io, "auth.json", &buf));
+    try tmp.dir.deleteFile(t.io, "auth.json");
+    var home = try openProfileDir(t.io, root, .home, true);
+    defer home.close(t.io);
+    try writeSyncMarker(t.io, home, 1);
+    try home.createDirPath(t.io, "auth.json");
+    var probe = try openProfileDir(t.io, root, .probe, true);
+    defer probe.close(t.io);
+    try probe.writeFile(t.io, .{ .sub_path = "auth.json", .data = host });
+    try t.expectError(error.UnsafeCodexProfile, syncAfterHostAuthChange(a, t.io, root, &env, true));
+    try t.expect(hasSyncMarker(t.io, home));
+    try t.expectError(error.FileNotFound, probe.access(t.io, "auth.json", .{}));
+    try t.expectEqualStrings(private, try cli.readFile(t.io, "auth.json", &buf));
+    try home.deleteDir(t.io, "auth.json");
+    try home.writeFile(t.io, .{ .sub_path = "auth.json", .data = host });
+    try syncAfterHostAuthChange(a, t.io, root, &env, true);
+    try t.expectError(error.FileNotFound, home.access(t.io, "auth.json", .{}));
+    try t.expect(!hasSyncMarker(t.io, home));
+}
+
 test "Codex profile replaces stale auth.json, promotes refreshed OAuth tokens back to host, and cleans up on logout" {
     const t = std.testing;
     const a = t.allocator;
@@ -782,14 +833,14 @@ test "Codex profile replaces stale auth.json, promotes refreshed OAuth tokens ba
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".codex/auth.json", .data = switched_host });
     const fp2 = authIdentityFingerprint(a, t.io, &env);
     try t.expect(fp1 != fp2);
-    syncAfterHostAuthChange(a, t.io, root, &env, false);
+    try syncAfterHostAuthChange(a, t.io, root, &env, false);
     const home_switched = try tmp.dir.readFileAlloc(t.io, "runtime-profiles/codex/home/auth.json", a, .limited(4096));
     defer a.free(home_switched);
     try t.expectEqualStrings(switched_host, home_switched);
 
     // 5. Host logout removes synced profile auth files cleanly.
     try tmp.dir.deleteFile(t.io, ".codex/auth.json");
-    syncAfterHostAuthChange(a, t.io, root, &env, true);
+    try syncAfterHostAuthChange(a, t.io, root, &env, true);
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "runtime-profiles/codex/home/auth.json", .{}));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "runtime-profiles/codex/probe/auth.json", .{}));
 }

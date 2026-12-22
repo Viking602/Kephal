@@ -595,7 +595,11 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
     else
         s.local("Interactive OAuth", "交互式 OAuth 登录");
 
-    const head = try p.flatRow(title_lbl, m.fallback(job.message, s.local("Follow the browser login prompt or paste callback below.", "请在浏览器中完成授权，或在下方粘贴回调码。")), if (running or failed) 172 else 92, 28, running);
+    const message = if (failed and m.equal(job.message, "Could not sync the Codex login. Check file permissions and retry."))
+        s.local(job.message, "无法同步 Codex 登录状态。请检查文件权限后重试。")
+    else
+        m.fallback(job.message, s.local("Follow the browser login prompt or paste callback below.", "请在浏览器中完成授权，或在下方粘贴回调码。"));
+    const head = try p.flatRow(title_lbl, message, if (running or failed) 172 else 92, 28, running);
     if (!head.intersect(p.view).isEmpty()) {
         try w.badge(c, rect(head.x, head.y + 4, 86, 20), state_lbl, tone);
         if (running and try l.settingsGlassButton(c, m.keyed(id("runtime.auth.cancel"), key), head, s.tr(.cancel), .x, true)) {
