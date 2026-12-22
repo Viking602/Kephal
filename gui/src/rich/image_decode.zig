@@ -482,6 +482,7 @@ const Wic = struct {
 
     const Guid = std.os.windows.GUID;
     const prgba = Guid.parse("{3cc4a650-a527-4d37-a916-3142c7ebedba}");
+    const webp_container = Guid.parse("{e094b0e2-67f2-45b3-b0ea-115337ca7cf3}");
     const Com = extern struct {
         vtable: [*]const *const anyopaque,
         fn method(self: *Com, comptime index: usize, comptime T: type) T {
@@ -496,6 +497,7 @@ const Wic = struct {
     const CreateObject = *const fn (*Com, **Com) callconv(.winapi) i32;
     const InitMemory = *const fn (*Com, [*]const u8, u32) callconv(.winapi) i32;
     const DecodeStream = *const fn (*Com, *Com, ?*const Guid, u32, **Com) callconv(.winapi) i32;
+    const CreateDecoder = *const fn (*Com, *const Guid, ?*const Guid, **Com) callconv(.winapi) i32;
     const GetFrame = *const fn (*Com, u32, **Com) callconv(.winapi) i32;
     const GetSize = *const fn (*Com, *u32, *u32) callconv(.winapi) i32;
     const InitScaler = *const fn (*Com, *Com, u32, u32, u32) callconv(.winapi) i32;
@@ -529,19 +531,33 @@ fn decodeWicSize(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedIm
     if (stream.method(16, Wic.InitMemory)(stream, bytes.ptr, @intCast(bytes.len)) < 0) return error.InvalidImage;
     var decoder: *Wic.Com = undefined;
     const hr = factory.method(4, Wic.DecodeStream)(factory, stream, null, 0, &decoder);
-    switch (@as(u32, @bitCast(hr))) {
-        0x88982f50, // WINCODEC_ERR_COMPONENTNOTFOUND
-        0x88982f51, // WINCODEC_ERR_COMPONENTINITIALIZEFAILURE
-        0x88982f07, // WINCODEC_ERR_UNKNOWNIMAGEFORMAT
-        0x80040154, // REGDB_E_CLASSNOTREG
-        0x80070002, // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
-        0x80070005, // E_ACCESSDENIED (Store AppX codec in non-interactive session)
-        0x8007007e, // HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)
-        0x80070490, // HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
-        => return error.UnsupportedImage,
-        else => {},
+    if (hr < 0) {
+        switch (@as(u32, @bitCast(hr))) {
+            0x88982f50, // WINCODEC_ERR_COMPONENTNOTFOUND
+            0x88982f07, // WINCODEC_ERR_UNKNOWNIMAGEFORMAT
+            0x88982f8a, // WINCODEC_ERR_INVALIDREGISTRATION
+            0x88982f8b, // WINCODEC_ERR_COMPONENTINITIALIZEFAILURE
+            0x80040154, // REGDB_E_CLASSNOTREG
+            0x80040111, // CLASS_E_CLASSNOTAVAILABLE
+            0x80070002, // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            0x80070005, // E_ACCESSDENIED (Store AppX codec in non-interactive session)
+            0x8007007e, // HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)
+            0x80070490, // HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+            => return error.UnsupportedImage,
+            else => {},
+        }
+        // Optional Store codecs (WebP) can fail stream detection with generic
+        // HRESULTs when absent on Windows Server. Probe codec instantiation
+        // directly before classifying the stream as corrupt.
+        if (isWebP(bytes)) {
+            var probe: *Wic.Com = undefined;
+            if (factory.method(7, Wic.CreateDecoder)(factory, &Wic.webp_container, null, &probe) < 0) {
+                return error.UnsupportedImage;
+            }
+            probe.release();
+        }
+        return error.InvalidImage;
     }
-    if (hr < 0) return error.InvalidImage;
     defer decoder.release();
     var frame: *Wic.Com = undefined;
     if (decoder.method(13, Wic.GetFrame)(decoder, 0, &frame) < 0) return error.InvalidImage;
