@@ -155,6 +155,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # The macOS memory comparison uses the base of the PR merge commit.
+          fetch-depth: ${{ matrix.os == 'macos-latest' && 2 || 1 }}
 
       - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -241,6 +244,25 @@ jobs:
           zig build test-core "${flags[@]}" --test-timeout 120s
           zig build test-rich "${flags[@]}" --test-timeout 120s
           zig build test-app "${flags[@]}" --test-timeout 120s
+
+      - name: Compare macOS workbench memory when the benchmark changes
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet "$BASE_SHA" HEAD -- gui/src/memory_bench.zig; then exit 0; fi
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          previous="$(mktemp -d "$RUNNER_TEMP/kephal-memory.XXXXXXXX")"
+          git archive "$BASE_SHA" -- gui shared assets third_party | tar -x -C "$previous"
+          # Both revisions use the same workload, build flags and runner.
+          cp gui/build.zig "$previous/gui/"
+          cp gui/src/memory_bench.zig "$previous/gui/src/"
+          echo "Base $BASE_SHA"
+          (cd "$previous/gui" && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
+          echo "PR $GITHUB_SHA"
+          (cd gui && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
 
       - name: Check Linux packaging scripts
         if: runner.os == 'Linux'

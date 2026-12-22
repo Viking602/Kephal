@@ -332,13 +332,30 @@ fn sampleProcess(sampler: *metrics.Sampler) !u64 {
 }
 
 fn runningWorkbench(c: *Counter) !void {
-    return toolFrames(c, false);
+    return toolFrames(c, .switches);
 }
 
-fn toolFrames(c: *Counter, comptime soak: bool) !void {
+const ToolWorkload = enum { switches, soak, stream };
+
+fn toolFrames(c: *Counter, comptime workload: ToolWorkload) !void {
+    const soak = workload != .switches;
     const a = c.allocator();
-    const renderer = if (soak) try gpu.Renderer.open(null, 1600, 1000, 1.25) else null;
-    defer if (soak) renderer.close();
+    const renderer: ?*gpu.Renderer = if (soak) gpu.Renderer.open(null, 1600, 1000, 1.25) catch |err| blk: {
+        // Hosted macOS can lack a Metal device. Still exercise the full CPU
+        // workbench in this comparison and label that measurement explicitly.
+        if (comptime workload == .stream and @import("builtin").os.tag == .macos) {
+            if (err == error.NoMetalDevice) break :blk null;
+        }
+        return err;
+    } else null;
+    defer if (renderer) |r| r.close();
+    if (soak) {
+        if (renderer) |r| {
+            std.debug.print("Workbench renderer | offscreen GPU ({s})\n", .{std.mem.sliceTo(&r.stats.adapter_name, 0)});
+        } else {
+            std.debug.print("Workbench renderer | CPU only (no Metal device)\n", .{});
+        }
+    }
     var sampler: metrics.Sampler = .{};
     defer sampler.deinit(std.heap.c_allocator);
     const ctx = try ui.widgets.UiContext.init(a, renderer);
@@ -348,7 +365,7 @@ fn toolFrames(c: *Counter, comptime soak: bool) !void {
     var store = try wb.Store.init(a, "bench");
     defer store.deinit();
     var sequence: i64 = 1000;
-    var output: [16 * 1024]u8 = @splat('x');
+    var output: [(if (workload == .stream) 128 else 16) * 1024]u8 = @splat('x');
     for (0..output.len / 80) |i| output[i * 80 + 79] = '\n';
     var max_live: usize = 0;
     for (0..if (soak) 1 else 17) |session| {
@@ -368,7 +385,11 @@ fn toolFrames(c: *Counter, comptime soak: bool) !void {
         }, .{});
         defer a.free(snap);
         try store.applySnapshot(try p.parse(p.Snapshot, a, snap), tid);
-        const frames: usize = if (soak) 51200 else if (session == 0) 1024 else 8;
+        const frames: usize = switch (workload) {
+            .soak => 51_200,
+            .stream => 8_192,
+            .switches => if (session == 0) 1024 else 8,
+        };
         for (1..frames + 1) |i| {
             sequence += 1;
             _ = try std.fmt.bufPrint(&output, "test {d:0>5} ", .{sequence});
@@ -411,8 +432,9 @@ fn toolFrames(c: *Counter, comptime soak: bool) !void {
                 }
             }
             max_live = @max(max_live, live(c) - update.len - snap.len);
-            if (soak and (i == 1 or i == 1024 or i % 4096 == 0 or i == frames)) {
-                _ = renderer.gpuTime(true);
+            const stride = if (workload == .stream) 1024 else 4096;
+            if (soak and (i == 1 or i == 1024 or i % stride == 0 or i == frames)) {
+                if (renderer) |r| _ = r.gpuTime(true);
                 std.debug.print("Tool frame {d} | {d} process bytes, {d} live bytes\n", .{
                     i, try sampleProcess(&sampler), live(c) - update.len - snap.len,
                 });
@@ -541,7 +563,9 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, args[1], "gpu")) {
             try scroll4K(&c);
         } else if (std.mem.eql(u8, args[1], "soak")) {
-            try toolFrames(&c, true);
+            try toolFrames(&c, .soak);
+        } else if (std.mem.eql(u8, args[1], "stream")) {
+            try toolFrames(&c, .stream);
         } else return error.InvalidArgument;
         if (live(&c) != 0) return error.AllocationLeak;
         return;

@@ -483,7 +483,9 @@ pub fn build(b: *std.Build) void {
     mem_gpu.addArg("gpu");
     const mem_soak = b.addRunArtifact(mem_exe);
     mem_soak.addArg("soak");
-    for ([_]*std.Build.Step.Run{ mem_bench, mem_gpu, mem_soak }) |run| {
+    const mem_stream = b.addRunArtifact(mem_exe);
+    mem_stream.addArg("stream");
+    for ([_]*std.Build.Step.Run{ mem_bench, mem_gpu, mem_soak, mem_stream }) |run| {
         run.stdio = .inherit;
         if (lib_path) |path| {
             run.setEnvironmentVariable(switch (os_tag) {
@@ -496,6 +498,7 @@ pub fn build(b: *std.Build) void {
     b.step("memory-bench", "Measure retained GUI allocations without a window or daemon").dependOn(&mem_bench.step);
     b.step("memory-gpu", "Measure 4K workbench scrolling in a separate offscreen renderer process").dependOn(&mem_gpu.step);
     b.step("memory-soak", "Stream 51200 tool updates through the offscreen GPU workbench").dependOn(&mem_soak.step);
+    b.step("memory-stream", "Measure workbench process memory during 8192 updates of 128 KiB").dependOn(&mem_stream.step);
 
     // Live GPU smoke test step (available on Windows and macOS)
     const smoke_step = b.step("smoke-test", "Run live GPU desktop smoke test");

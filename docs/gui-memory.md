@@ -8,23 +8,27 @@
 
 ```sh
 zig build memory-soak -Doptimize=ReleaseSmall --search-prefix "$(brew --prefix)"
+zig build memory-stream -Doptimize=ReleaseSmall --search-prefix "$(brew --prefix)"
 zig build memory-gpu -Doptimize=ReleaseSmall --search-prefix "$(brew --prefix)"
 zig build memory-bench -Doptimize=ReleaseSmall --search-prefix "$(brew --prefix)"
 ```
 
 Linux 去掉 `--search-prefix`，Windows 使用与 GUI 构建相同的 FreeType 和 HarfBuzz 路径。终端测试需要项目固定版本的 libghostty-vt。对比旧版时只把新版的 `gui/build.zig` 和 `gui/src/memory_bench.zig` 放进旧版的独立测试副本，保持旧版运行代码不变。
 
-每项使用独立进程。前两项在离屏渲染器中运行真实工作台，等待 GPU 提交完成后按运行监视器的口径读取当前进程。测量包含渲染器和驱动在该进程内的开销，不含桌面窗口、窗口合成器、守护进程和外部运行时。Windows 记录工作集，Linux 记录 RSS，macOS 优先记录 physical footprint。
+每项使用独立进程。前三项在离屏渲染器中运行真实工作台，等待 GPU 提交完成后按运行监视器的口径读取当前进程。测量包含渲染器和驱动在该进程内的开销，不含桌面窗口、窗口合成器、守护进程和外部运行时。Windows 记录工作集，Linux 记录 RSS，macOS 优先记录 physical footprint。
 
 | ReleaseSmall 测试 | Windows D3D11 | Linux Vulkan |
 | --- | ---: | ---: |
 | 展开工具预览，第 51,200 帧 | 1,767.0 → 76.8，23.0 倍 | 1,919.9 → 285.4，6.7 倍 |
+| 展开 128 KiB 工具预览，第 8,192 帧 | 1,974.6 → 76.4，25.9 倍 | 2,150.6 → 285.7，7.5 倍 |
 | 4K 滚动，13 次进程采样的中位数 | 506.7 → 87.6，5.8 倍 | 724.4 → 351.3，2.1 倍 |
 | 4K 滚动，13 次进程采样的最大值 | 646.4 → 175.8 | 847.5 → 366.2 |
 
 使用发布配置 `-Doptimize=ReleaseFast` 在 Windows 上复测同一项 `memory-soak`，第 51,200 帧的进程工作集从 1,769.4 降到 79.0 MiB，约 22.4 倍。
 
 - `memory-soak` 在 1600×1000、125% 缩放下每帧更新 16 KiB 工具输出。工具后面已经有一条回复，覆盖容易积累旧内容的非末尾更新。工具组和预览均展开。测试使用模拟帧时钟，尽快执行 51,200 帧，不按实际墙钟等待。第 1,024 帧到第 51,200 帧，优化后的 Windows 工作集约从 76.1 到 76.8 MiB。
+- `memory-stream` 在相同尺寸和缩放比例下展开工具预览，每帧更新 128 KiB，累计 8,192 帧。每帧校验工具输出和工作台绘制结果。它直接驱动工作台，每次更新都绘制一帧。下文的桌面测试通过 IPC 发送更新，窗口可以合并多次更新后再绘制。两组数据分别比较。
+- 修改 `gui/src/memory_bench.zig` 的 PR 会在现有 macOS GUI 检查中用同一份基准、同一台运行器分别运行基线和 PR 版本的 `memory-stream`。可用设备显示在 `Workbench renderer` 行。如果运行器没有 Metal 设备，日志会标注 `CPU only`，此时测量不含 GPU 开销。`memory-soak` 和 `memory-gpu` 仍要求 GPU 可用。
 - `memory-gpu` 用 3840×2160、200% 缩放绘制 24,576 段 Markdown。97 帧中持续合并工具输出，先连续滚动，再跳到文档不同位置，检查可见行、滚动距离和输出内容。每 8 帧采样一次，采样最大值可能低于瞬时峰值。
 - 这组数据来自 Windows 与 WSL 的 Arch Linux。Linux 使用 Mesa Lavapipe 软件 Vulkan，驱动的内存也计入 RSS。两套系统不宜横向比较。此处没有 Mac 真机数据。
 
