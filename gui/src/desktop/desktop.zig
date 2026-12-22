@@ -1885,7 +1885,7 @@ pub const Desktop = struct {
         d.pane.browser.trimFrames(true);
         if (d.c.renderer) |r| {
             if (d.wave == null) {
-                if (d.work.images) |*cache| cache.trim(r, d.c.serial);
+                if (d.work.images) |*cache| cache.trim(r, d.c);
                 r.trimIdle(2, true);
                 r.releaseIdleBackdrop();
                 d.c.cache.scroll_blit_valid = false;
@@ -1996,6 +1996,8 @@ pub const Desktop = struct {
         c.scheduler.modal_occludes_workbench = d.overlay();
         try c.beginFrame(width, height, scale, now);
         c.user_data = d;
+        // Commit replacements before a cached surface can replay old handles.
+        if (r) |renderer| if (d.work.images) |*cache| try cache.drainDecoded(c, renderer);
         const proj_t0 = c.beginLap();
         data.refreshBranchesIfNeeded(d) catch |err| d.notice(@errorName(err));
         data.syncFileWatcher(d);
@@ -2156,7 +2158,7 @@ pub const Desktop = struct {
             if (c.serial % 60 == 0 or now - d.last_mem_trim_at >= 2.0) {
                 const scroll_idle = c.scene.scroll_blit == null and now - d.last_scroll_blit_at >= 2.5;
                 d.pane.browser.trimFrames(false);
-                if (d.work.images) |*cache| cache.trim(renderer, c.serial);
+                if (d.work.images) |*cache| cache.trim(renderer, c);
                 // Age by recently rendered frames, including during a live run.
                 // A 1 Hz status update should not pin old full-size masks for minutes.
                 renderer.trimIdle(30, scroll_idle);

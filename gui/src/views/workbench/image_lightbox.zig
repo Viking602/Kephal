@@ -364,7 +364,7 @@ pub const ImageCache = struct {
         entry.last_used[idx] = self.access_clock;
         entry.last_serial[idx] = c.serial;
         self.gpu_bytes +|= textureGpuBytes(tex);
-        self.evictIfOverBudget(r, c.serial);
+        self.trim(r, c);
     }
     /// Dimensions survive eviction, so an off-screen block never needs a
     /// texture just to maintain its height and scroll anchor.
@@ -372,10 +372,7 @@ pub const ImageCache = struct {
         return (self.entries.getPtr(path) orelse return null).original;
     }
 
-    pub fn trim(self: *ImageCache, r: *Renderer, serial: u64) void {
-        self.evictIfOverBudget(r, serial);
-    }
-    fn evictIfOverBudget(self: *ImageCache, r: *Renderer, current_serial: u64) void {
+    pub fn trim(self: *ImageCache, r: *Renderer, c: *const b.C) void {
         while (self.gpu_bytes > self.max_gpu_bytes) {
             var victim_entry: ?*Entry = null;
             var victim_idx: usize = 0;
@@ -384,8 +381,12 @@ pub const ImageCache = struct {
             for ([_]usize{ @backingInt(ImageSize.full), @backingInt(ImageSize.inline_view), @backingInt(ImageSize.thumbnail) }) |pass_idx| {
                 var it = self.entries.valueIterator();
                 while (it.next()) |entry| {
-                    if (entry.textures[pass_idx] == null) continue;
-                    if (entry.last_serial[pass_idx] == current_serial) continue;
+                    const tex = entry.textures[pass_idx] orelse continue;
+                    if (entry.last_serial[pass_idx] == c.serial) continue;
+                    if (c.islandUsesTexture(tex.handle)) {
+                        entry.last_serial[pass_idx] = c.serial;
+                        continue;
+                    }
                     if (entry.last_used[pass_idx] < victim_used) {
                         victim_used = entry.last_used[pass_idx];
                         victim_entry = entry;
@@ -429,7 +430,7 @@ pub const ImageCache = struct {
         if (failure) |err| return err;
     }
 
-    fn drainDecoded(self: *ImageCache, c: *b.C, r: *Renderer) !void {
+    pub fn drainDecoded(self: *ImageCache, c: *b.C, r: *Renderer) !void {
         const dec = self.decoder orelse return;
         // A later completion must not replace a texture already referenced
         // by this frame's draw list (for instance during a DPI change).
@@ -532,6 +533,11 @@ pub const ImageCache = struct {
         const idx = @backingInt(size);
         const dpi = quantizedDpiScale(c.scale);
         const slot = &entry.textures[idx];
+        // A placeholder or a lower-resolution image with an outstanding
+        // decode must be painted again when the decoder signals completion.
+        defer if (c.island_recording and (slot.* == null or entry.in_flight[idx])) {
+            c.island_image_pending = true;
+        };
         if (slot.*) |image| {
             self.access_clock +%= 1;
             entry.last_used[idx] = self.access_clock;
@@ -1427,6 +1433,64 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
         lb.clearContent();
         c.requestFrame();
     }
+}
+
+test "cached surfaces pin replayed images and repaint missing or pending textures" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    // Only the handle registry is consulted. No device or uploads are needed.
+    const renderer = try a.create(Renderer);
+    defer a.destroy(renderer);
+    renderer.resources.textures = .empty;
+    defer renderer.resources.textures.deinit(a);
+    const handle = 37;
+    try renderer.resources.textures.put(a, handle, undefined);
+    const idx = @backingInt(ImageSize.inline_view);
+    var cache = ImageCache.init(a, t.io);
+    defer cache.entries.deinit(a);
+    try cache.entries.put(a, "fixture", .{});
+    const entry = cache.entries.getPtr("fixture").?;
+    const bounds = rect(10, 10, 200, 150);
+    try c.beginFrame(640, 480, 1, 1);
+    const pending = c.beginIslandRecord(101, bounds, 42);
+    entry.in_flight[idx] = true;
+    {
+        c.renderer = renderer;
+        defer c.renderer = null;
+        try t.expect(try cache.get(c, "fixture", .inline_view) == null);
+    }
+    try c.finishIslandRecord(pending);
+    try t.expect(!c.islands.contains(101));
+    entry.in_flight[idx] = false;
+    cache.storeTexture(c, renderer, entry, idx, .{ .handle = handle, .width = 2, .height = 2, .original_width = 2, .original_height = 2 });
+    const ready = c.beginIslandRecord(101, bounds, 42);
+    try c.scene.image(.{ 20, 20, 30, 30 }, 0, handle, .{ 0, 0, 1, 1 }, 1);
+    try c.finishIslandRecord(ready);
+    _ = try c.finishFrame(false);
+
+    try c.beginFrame(640, 480, 1, 2);
+    {
+        c.renderer = renderer;
+        defer c.renderer = null;
+        try t.expect(try c.tryReplayIsland(101, bounds, 42));
+        cache.max_gpu_bytes = 1;
+        cache.trim(renderer, c);
+        try t.expectEqual(c.serial, entry.last_serial[idx]);
+        try t.expectEqual(handle, entry.textures[idx].?.handle);
+    }
+    _ = try c.finishFrame(false);
+    try c.beginFrame(640, 480, 1, 3);
+    try t.expect(!c.islandUsesTexture(handle));
+    _ = renderer.resources.textures.remove(handle);
+    {
+        c.renderer = renderer;
+        defer c.renderer = null;
+        try t.expect(!try c.tryReplayIsland(101, bounds, 42));
+        try t.expectEqual(0, c.scene.items.items.len);
+    }
+    _ = try c.finishFrame(false);
 }
 
 test "an asynchronous image completion requests just one redraw" {

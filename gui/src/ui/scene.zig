@@ -336,13 +336,16 @@ pub const IslandData = struct {
     stops: []Stop = &.{},
     stamps: []Stamp = &.{},
     stamps_sigs: ?Scene.AtlasSigs = null,
-    has_images: bool = false,
+    // Retain only handle IDs. Textures remain owned by the renderer and can
+    // be evicted independently while an island is offscreen.
+    image_handles: []u64 = &.{},
 
     pub fn deinit(self: *IslandData, a: A) void {
         if (self.items.len > 0) a.free(self.items);
         if (self.clips.len > 0) a.free(self.clips);
         if (self.stops.len > 0) a.free(self.stops);
         if (self.stamps.len > 0) a.free(self.stamps);
+        if (self.image_handles.len > 0) a.free(self.image_handles);
         self.* = .{};
     }
 };
@@ -419,21 +422,32 @@ pub const Scene = struct {
         const src_items = s.items.items[first_item..];
         const src_clips = s.clips.items[first_clip..];
         const src_stops = s.stops.items[first_stop..];
-        var has_images = false;
+        var image_count: usize = 0;
         for (src_items) |it| {
             if (it.effect != 0 or it.overlay_start != null) return null;
             if (it.clip != none and it.clip != outer_clip and it.clip < first_clip) return null;
             if (it.stops_len > 0 and it.stops_start < first_stop) return null;
-            if (it.image != 0 or it.textures[0] != 0 or it.textures[1] != 0) has_images = true;
+            for ([_]u64{ it.image, it.textures[0], it.textures[1] }) |handle| {
+                if (handle != 0) image_count += 1;
+            }
         }
         for (src_clips) |cl| {
             if (cl.parent != none and cl.parent != outer_clip and cl.parent < first_clip) return null;
         }
-        var out = IslandData{ .has_images = has_images };
+        var out: IslandData = .{};
         errdefer out.deinit(a);
+        if (image_count != 0) out.image_handles = try a.alloc(u64, image_count);
+        var image_idx: usize = 0;
         if (src_items.len > 0) {
             out.items = try a.alloc(Item, src_items.len);
             for (src_items, out.items) |src, *dst| {
+                if (image_count != 0) {
+                    for ([_]u64{ src.image, src.textures[0], src.textures[1] }) |handle| {
+                        if (handle == 0) continue;
+                        out.image_handles[image_idx] = handle;
+                        image_idx += 1;
+                    }
+                }
                 dst.* = src;
                 dst.clip = if (src.clip == outer_clip)
                     island_outer_clip
@@ -463,7 +477,7 @@ pub const Scene = struct {
     }
 
     pub fn registerCachedRun(s: *Scene, owner_alloc: A, first: usize, end: usize, data: *IslandData) !void {
-        if (end <= first or data.has_images) return;
+        if (end <= first or data.image_handles.len != 0) return;
         try s.cached_runs.append(s.a, .{ .first = first, .end = end, .data = data, .owner_alloc = owner_alloc });
     }
 
@@ -499,7 +513,7 @@ pub const Scene = struct {
                 if (src.stops_len > 0) it.stops_start = base_stop + src.stops_start;
                 s.items.appendAssumeCapacity(it);
             }
-            if (!data.has_images) {
+            if (data.image_handles.len == 0) {
                 try s.cached_runs.append(s.a, .{
                     .first = base_item,
                     .end = base_item + data.items.len,
@@ -1371,7 +1385,7 @@ pub const Scene = struct {
                 const overlaps_scroll = if (collapse_blit) |cb| !(run.end <= cb.first or run.first >= cb.end) else false;
                 const splits_scroll_base = if (s.scroll_base) |sb| (sb > run.first and sb < run.end) else false;
                 if (!overlaps_scroll and !splits_scroll_base and run.end <= s.items.items.len and
-                    !run.data.has_images and run.data.stamps.len == run_len and
+                    run.data.image_handles.len == 0 and run.data.stamps.len == run_len and
                     std.meta.eql(run.data.stamps_sigs, sigs))
                 {
                     if (overlay_start != null) {
@@ -1525,7 +1539,7 @@ pub const Scene = struct {
             for (s.cached_runs.items) |run| {
                 const run_len = run.end - run.first;
                 const aligned = if (collapse_blit) |cb| run.end <= cb.first else true;
-                if (!aligned or run.data.has_images or run.end > stamps.len) continue;
+                if (!aligned or run.data.image_handles.len != 0 or run.end > stamps.len) continue;
                 if (run.data.stamps.len == run_len and std.meta.eql(run.data.stamps_sigs, sigs)) continue;
                 if (run.data.stamps.len > 0) run.owner_alloc.free(run.data.stamps);
                 run.data.stamps = run.owner_alloc.dupe(Stamp, stamps[run.first..run.end]) catch &.{};

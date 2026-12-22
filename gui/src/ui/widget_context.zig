@@ -398,6 +398,7 @@ pub const UiContext = struct {
     prof_text_layout_misses0: u32 = 0,
     islands: std.AutoHashMapUnmanaged(u64, *IslandEntry) = .empty,
     island_recording: bool = false,
+    island_image_pending: bool = false,
     animation_marks: u64 = 0,
     recording_mem_ids: std.ArrayList(u64) = .empty,
     recording_scroll_ids: std.ArrayList(u64) = .empty,
@@ -1220,6 +1221,18 @@ pub const UiContext = struct {
         }
         return false;
     }
+    /// A replay skips the image cache lookup that normally pins a texture
+    /// for this frame. Consult this only when eviction is actually needed.
+    pub fn islandUsesTexture(c: *const UiContext, handle: u64) bool {
+        var it = c.islands.valueIterator();
+        while (it.next()) |slot| {
+            const entry = slot.*;
+            if (entry.touched_serial == c.serial and
+                std.mem.indexOfScalar(u64, entry.scene_data.image_handles, handle) != null) return true;
+        }
+        return false;
+    }
+
     /// Attempt to replay a cached stationary UI island without re-running layout,
     /// text shaping, or per-glyph scene hashing. Returns `true` on cache hit.
     pub fn tryReplayIsland(c: *UiContext, id: u64, bounds: Rect, user_sig: u64) !bool {
@@ -1233,6 +1246,10 @@ pub const UiContext = struct {
             regionListContains(entry.regions, c.trackpad))
             return false;
         if (c.eventsTouchIsland(bounds, entry.regions)) return false;
+        for (entry.scene_data.image_handles) |handle| {
+            const renderer = c.renderer orelse return false;
+            if (!renderer.resources.textures.contains(handle)) return false;
+        }
         try c.scene.replayIsland(c.a, &entry.scene_data);
         if (entry.regions.len > 0) try c.layer.regions.appendSlice(c.temp(), entry.regions);
         for (entry.mem_ids) |mid| if (c.state.getPtr(mid)) |m| {
@@ -1249,6 +1266,7 @@ pub const UiContext = struct {
         if (c.profiler.enabled) c.profiler.current_work.island_misses +|= 1;
         if (c.island_recording or bounds.contains(c.pointer) or c.events.items.len > 0) return .{};
         c.island_recording = true;
+        c.island_image_pending = false;
         c.recording_mem_ids.clearRetainingCapacity();
         c.recording_scroll_ids.clearRetainingCapacity();
         return .{
@@ -1279,7 +1297,7 @@ pub const UiContext = struct {
         if (!rec.active) return;
         c.island_recording = false;
         const dynamic =
-            c.animation_marks != rec.animation_marks_before or
+            c.island_image_pending or c.animation_marks != rec.animation_marks_before or
             !std.meta.eql(c.active, rec.active_before) or
             !std.meta.eql(c.scroll, rec.scroll_before) or
             !std.meta.eql(c.ambient, rec.ambient_before) or
