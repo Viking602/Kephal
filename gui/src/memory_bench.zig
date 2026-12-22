@@ -1,6 +1,7 @@
 //! Windowless GUI benchmarks. The allocation counter excludes drivers and
 //! C library allocations. The separate 4K run also samples its process.
 const std = @import("std");
+const builtin = @import("builtin");
 const app = @import("app");
 const ui = @import("ui");
 const wb = @import("workbench");
@@ -337,13 +338,31 @@ fn runningWorkbench(c: *Counter) !void {
 
 const ToolWorkload = enum { switches, soak, stream };
 
+fn waitForBenchmarkSubmission(renderer: *gpu.Renderer) !void {
+    if (builtin.os.tag != .macos) {
+        _ = renderer.gpuTime(true);
+        return;
+    }
+    // A virtual Metal device can spend more than a display frame compiling
+    // a pipeline. Poll the most recent submission before reusing any slot.
+    // The desktop's short interactive timeout remains unchanged.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 15_000;
+    while (renderer.measured != null) {
+        _ = renderer.gpuTime(false);
+        if (renderer.measured == null) return;
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.GpuTimeout;
+        try io.sleep(.fromMicroseconds(250), .awake);
+    }
+}
+
 fn toolFrames(c: *Counter, comptime workload: ToolWorkload) !void {
     const soak = workload != .switches;
     const a = c.allocator();
     const renderer: ?*gpu.Renderer = if (soak) gpu.Renderer.open(null, 1600, 1000, 1.25) catch |err| blk: {
         // Hosted macOS can lack a Metal device. Still exercise the full CPU
         // workbench in this comparison and label that measurement explicitly.
-        if (comptime workload == .stream and @import("builtin").os.tag == .macos) {
+        if (comptime workload == .stream and builtin.os.tag == .macos) {
             if (err == error.NoMetalDevice) break :blk null;
         }
         return err;
@@ -433,8 +452,9 @@ fn toolFrames(c: *Counter, comptime workload: ToolWorkload) !void {
             }
             max_live = @max(max_live, live(c) - update.len - snap.len);
             const stride = if (workload == .stream) 1024 else 4096;
-            if (soak and (i == 1 or i == 1024 or i % stride == 0 or i == frames)) {
-                if (renderer) |r| _ = r.gpuTime(true);
+            const sample = soak and (i == 1 or i == 1024 or i % stride == 0 or i == frames);
+            if (renderer) |r| if (sample or builtin.os.tag == .macos) try waitForBenchmarkSubmission(r);
+            if (sample) {
                 std.debug.print("Tool frame {d} | {d} process bytes, {d} live bytes\n", .{
                     i, try sampleProcess(&sampler), live(c) - update.len - snap.len,
                 });
@@ -540,7 +560,7 @@ fn scroll4K(c: *Counter) !void {
         try ctx.beginFrame(width, height, scale, 1 + frame / 60);
         _ = try wb.paintOnBackdrop(ctx, &work, &store, ctx.viewport);
         _ = try ctx.finishFrame(false);
-        _ = renderer.gpuTime(true);
+        try waitForBenchmarkSubmission(renderer);
         min_y = @min(min_y, list.scroll_y);
         max_y = @max(max_y, list.scroll_y);
         if (work.timeline.rows_painted == 0 or store.timeline.len != 3 or
