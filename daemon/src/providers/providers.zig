@@ -3132,7 +3132,7 @@ pub const PiRoute = struct {
 fn stageIsolatedPiDirAlloc(
     a: Allocator,
     data_dir: []const u8,
-    child_env: ?*const std.process.Environ.Map,
+    child_env: *const std.process.Environ.Map,
     slug: []const u8,
     models_json: []const u8,
 ) ![]u8 {
@@ -3140,24 +3140,18 @@ fn stageIsolatedPiDirAlloc(
     const dir = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "pi", "routed", slug });
     errdefer a.free(dir);
     try std.Io.Dir.cwd().createDirPath(io, dir);
-    // Copy host ~/.pi/agent/auth.json read-only into isolated dir (0-invasive to host files!).
-    const home: []const u8 = if (child_env) |ce|
-        (ce.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse ce.get("HOME") orelse "")
-    else if (std.c.getenv(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME")) |p|
-        std.mem.span(p)
-    else
-        "";
-    if (home.len > 0) {
-        if (std.fs.path.join(a, &.{ home, ".pi", "agent", "auth.json" })) |src_auth| {
-            defer a.free(src_auth);
-            if (std.Io.Dir.cwd().readFileAlloc(io, src_auth, a, .limited(256 * 1024))) |bytes| {
-                defer a.free(bytes);
-                if (std.fs.path.join(a, &.{ dir, "auth.json" })) |dst_auth| {
-                    defer a.free(dst_auth);
-                    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst_auth, .data = bytes }) catch {};
-                } else |_| {}
-            } else |_| {}
-        } else |_| {}
+    // Use the same source as Pi's status and login commands. A route may
+    // survive logout, so invalidate a stale copy even when HOME is absent.
+    const dst_auth = try std.fs.path.join(a, &.{ dir, "auth.json" });
+    defer a.free(dst_auth);
+    if (try @import("../runtime/auth.zig").piAgentDirAlloc(a, child_env)) |source| {
+        defer a.free(source);
+        const src_auth = try std.fs.path.join(a, &.{ source, "auth.json" });
+        defer a.free(src_auth);
+        if (!std.mem.eql(u8, src_auth, dst_auth))
+            try @import("../runtime/credential_files.zig").mirror(a, io, src_auth, dst_auth);
+    } else {
+        std.Io.Dir.cwd().deleteFile(io, dst_auth) catch |err| if (err != error.FileNotFound) return err;
     }
     const models_path = try std.fs.path.join(a, &.{ dir, "models.json" });
     defer a.free(models_path);
@@ -4337,6 +4331,42 @@ test "provider policy: custom providers serve all agents except agy and sanitize
     const mixed_models = list[1].object.get("models").?.array.items;
     try std.testing.expect(!jsonEnabled(mixed_models[0].object));
     try std.testing.expect(jsonEnabled(mixed_models[1].object));
+}
+
+test "Pi routing mirrors the selected agent directory and clears stale credentials on logout" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".pi/agent");
+    try tmp.dir.createDirPath(io, "selected pi");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/agent/auth.json", .data = "default" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "selected pi/auth.json", .data = "selected" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const selected = try tmp.dir.realPathFileAlloc(io, "selected pi", a);
+    defer a.free(selected);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    const path = "runtime-profiles/pi/routed/test/auth.json";
+    for ([_][]const u8{ "default", "selected", "" }, 0..) |want, step| {
+        if (step == 1) try env.put("PI_CODING_AGENT_DIR", selected);
+        if (step == 2) try tmp.dir.deleteFile(io, "selected pi/auth.json");
+        const dir = try stageIsolatedPiDirAlloc(a, root, &env, "test", "{}");
+        defer a.free(dir);
+        if (want.len == 0) {
+            try t.expectError(error.FileNotFound, tmp.dir.access(io, path, .{}));
+        } else {
+            const bytes = try tmp.dir.readFileAlloc(io, path, a, .limited(128));
+            defer a.free(bytes);
+            try t.expectEqualStrings(want, bytes);
+        }
+    }
+    const raw = try tmp.dir.readFileAlloc(io, ".pi/agent/auth.json", a, .limited(128));
+    defer a.free(raw);
+    try t.expectEqualStrings("default", raw);
 }
 
 test "Claude bridge assigns distinct message IDs across successive JSON and SSE responses" {

@@ -1707,6 +1707,7 @@ fn runCodexLive(
     defer daemon.allocator.free(settings_snap);
     var child_env = try buildChildEnv(a);
     defer child_env.deinit();
+    try auth_probe.applyProfileSetting(a, &child_env, settings_snap, "codex", "CODEX_HOME");
     const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
     const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &child_env);
     defer if (route) |r| r.deinit(a);
@@ -4532,10 +4533,11 @@ pub fn buildClaudeUserMessageAlloc(
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
 
-    const settings_snap = daemon.snapshotSettingsJsonAlloc() catch try a.dupe(u8, "{}");
-    defer a.free(settings_snap);
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
     var probe_env = try buildChildEnv(a);
     defer probe_env.deinit();
+    try auth_probe.applyProfileSetting(a, &probe_env, settings_snap, "claude", "CLAUDE_CONFIG_DIR");
     const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
     const claude_route = try providers.claudeRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &probe_env);
     defer if (claude_route) |r| r.deinit(a);
@@ -4543,14 +4545,14 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     const eff_model: []const u8 = if (claude_route) |r| r.upstream_model else spec.model;
 
     const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
-    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp, @intFromBool(cua_enabled) });
+    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp, @intFromBool(cua_enabled), probe_env.get("CLAUDE_CONFIG_DIR") orelse "" });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
             if (warm_pool.acquire(pool_key)) |warm| break :blk warm;
         }
-        var env = try buildChildEnv(a);
+        var env = try probe_env.clone(a);
         defer env.deinit();
         warm_pool.applyFastStartupEnv(&env);
         if (claude_route) |r| {
@@ -4861,17 +4863,18 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     const io = @import("../workspace/workspace.zig").sharedProcIo();
     const thinking = mapEffortToPiThinking(spec.effort);
 
-    const settings_snap = daemon.snapshotSettingsJsonAlloc() catch try a.dupe(u8, "{}");
-    defer a.free(settings_snap);
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
     var probe_env = try buildChildEnv(a);
     defer probe_env.deinit();
+    try auth_probe.applyProfileSetting(a, &probe_env, settings_snap, "pi", "PI_CODING_AGENT_DIR");
     const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
     const pi_route = try providers.piRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &probe_env);
     defer if (pi_route) |r| r.deinit(a);
     const route_fp: u64 = if (pi_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (pi_route) |r| r.upstream_model else spec.model;
 
-    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, thinking, route_fp });
+    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, thinking, route_fp, probe_env.get("PI_CODING_AGENT_DIR") orelse "" });
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -4882,7 +4885,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
                 break :blk warm;
             }
         }
-        var env = try buildChildEnv(a);
+        var env = try probe_env.clone(a);
         defer env.deinit();
         warm_pool.applyFastStartupEnv(&env);
         try env.put("PYTHONUTF8", "1");

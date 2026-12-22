@@ -503,6 +503,26 @@ pub fn buildRuntimeEnvAlloc(
     return env;
 }
 
+/// Use the profile selected for account probing when starting the matching
+/// runtime. Only propagate its directory override, leaving routing and
+/// sandbox environment construction to their respective callers.
+pub fn applyProfileSetting(
+    a: Allocator,
+    env: *std.process.Environ.Map,
+    settings_json: []const u8,
+    runtime_id: []const u8,
+    key: []const u8,
+) !void {
+    if (std.mem.indexOf(u8, settings_json, "\"env\"") == null) return;
+    const settings = try std.json.parseFromSlice(std.json.Value, a, settings_json, .{ .duplicate_field_behavior = .use_last });
+    defer settings.deinit();
+    var empty = std.process.Environ.Map.init(a);
+    defer empty.deinit();
+    var overrides = try buildRuntimeEnvAlloc(a, &empty, settings.value, runtime_id, &.{});
+    defer overrides.deinit();
+    if (overrides.get(key)) |dir| try env.put(key, std.mem.trim(u8, dir, " \t\r\n"));
+}
+
 test "Windows AGY status probes suppress the updater without changing the parent environment" {
     if (!is_windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1266,9 +1286,8 @@ pub fn mergeClaudeAuthText(a: Allocator, acc: *AccountInfo, raw: []const u8) !vo
     }
 }
 
-fn readClaudeSettingsEnvValueAlloc(a: Allocator, home: ?[]const u8, key: []const u8) ?[]u8 {
-    const h = home orelse return null;
-    const p = std.fs.path.join(a, &.{ h, ".claude", "settings.json" }) catch return null;
+fn readClaudeSettingsEnvValueAlloc(a: Allocator, config_dir: ?[]const u8, key: []const u8) ?[]u8 {
+    const p = std.fs.path.join(a, &.{ config_dir orelse return null, "settings.json" }) catch return null;
     defer a.free(p);
     const raw = readFileLimitedAlloc(a, p, 256 << 10) orelse return null;
     defer a.free(raw);
@@ -1283,9 +1302,8 @@ fn readClaudeSettingsEnvValueAlloc(a: Allocator, home: ?[]const u8, key: []const
     return if (t.len > 0) a.dupe(u8, t) catch null else null;
 }
 
-fn enrichClaudeAccountFromFiles(a: Allocator, acc: *AccountInfo, home: ?[]const u8) !void {
-    const h = home orelse return;
-    const p = try std.fs.path.join(a, &.{ h, ".claude.json" });
+fn enrichClaudeAccountFromFiles(a: Allocator, acc: *AccountInfo, state_dir: ?[]const u8) !void {
+    const p = try std.fs.path.join(a, &.{ state_dir orelse return, ".claude.json" });
     defer a.free(p);
     const raw = readFileLimitedAlloc(a, p, 2 << 20) orelse return;
     defer a.free(raw);
@@ -1317,9 +1335,8 @@ const ClaudeCredsMeta = struct {
     expires_at: i64 = 0,
 };
 
-fn readClaudeCredentialsMeta(a: Allocator, home: ?[]const u8) ClaudeCredsMeta {
-    const h = home orelse return .{};
-    const p = std.fs.path.join(a, &.{ h, ".claude", ".credentials.json" }) catch return .{};
+fn readClaudeCredentialsMeta(a: Allocator, config_dir: ?[]const u8) ClaudeCredsMeta {
+    const p = std.fs.path.join(a, &.{ config_dir orelse return .{}, ".credentials.json" }) catch return .{};
     defer a.free(p);
     const raw = readFileLimitedAlloc(a, p, 256 << 10) orelse return .{};
     defer a.free(raw);
@@ -1407,14 +1424,22 @@ fn probeClaudeStatusAlloc(
     acc.checked_at = now_s;
     try mergeClaudeAuthText(a, &acc, text_out);
 
+    // The default state file is ~/.claude.json, outside ~/.claude. A custom
+    // profile keeps its state, settings and credentials together. Never mix
+    // a configured account with the default profile's login or endpoint.
+    const custom = getEnvTrimmed(&env, "CLAUDE_CONFIG_DIR");
     const home = homeDirFromEnv(&env);
-    const creds = readClaudeCredentialsMeta(a, home);
+    const default_dir = if (custom == null and home != null) try std.fs.path.join(a, &.{ home.?, ".claude" }) else null;
+    defer if (default_dir) |dir| a.free(dir);
+    const config_dir: ?[]const u8 = custom orelse default_dir;
+    const state_dir = custom orelse home;
+    const creds = readClaudeCredentialsMeta(a, config_dir);
     if (creds.expires_at > 0) acc.expires_at = creds.expires_at;
 
     if (acc.endpoint.len == 0) {
         if (getEnvTrimmed(&env, "ANTHROPIC_BASE_URL")) |u| {
             try replaceOwned(a, &acc.endpoint, u);
-        } else if (readClaudeSettingsEnvValueAlloc(a, home, "ANTHROPIC_BASE_URL")) |u| {
+        } else if (readClaudeSettingsEnvValueAlloc(a, config_dir, "ANTHROPIC_BASE_URL")) |u| {
             defer a.free(u);
             try replaceOwned(a, &acc.endpoint, u);
         }
@@ -1423,11 +1448,11 @@ fn probeClaudeStatusAlloc(
         const key_method: ?[]const u8 = blk: {
             if (getEnvTrimmed(&env, "ANTHROPIC_AUTH_TOKEN") != null) break :blk "auth_token";
             if (getEnvTrimmed(&env, "ANTHROPIC_API_KEY") != null) break :blk "api_key";
-            if (readClaudeSettingsEnvValueAlloc(a, home, "ANTHROPIC_AUTH_TOKEN")) |v| {
+            if (readClaudeSettingsEnvValueAlloc(a, config_dir, "ANTHROPIC_AUTH_TOKEN")) |v| {
                 a.free(v);
                 break :blk "auth_token";
             }
-            if (readClaudeSettingsEnvValueAlloc(a, home, "ANTHROPIC_API_KEY")) |v| {
+            if (readClaudeSettingsEnvValueAlloc(a, config_dir, "ANTHROPIC_API_KEY")) |v| {
                 a.free(v);
                 break :blk "api_key";
             }
@@ -1448,7 +1473,7 @@ fn probeClaudeStatusAlloc(
         looksLikeAuthFailure(text_out) or looksLikeAuthFailure(text_err);
 
     if (acc.logged_in) {
-        try enrichClaudeAccountFromFiles(a, &acc, home);
+        try enrichClaudeAccountFromFiles(a, &acc, state_dir);
         const oauth_method = std.ascii.eqlIgnoreCase(acc.auth_method, "claudeai") or
             std.ascii.eqlIgnoreCase(acc.auth_method, "oauth") or
             std.ascii.eqlIgnoreCase(acc.auth_method, "oauth_token") or
@@ -1461,7 +1486,7 @@ fn probeClaudeStatusAlloc(
     } else {
         // Check whether a previously signed-in Claude OAuth account expired / was invalidated.
         // Only treat a missing login as expired when the CLI actually responded (never on a transient timeout).
-        try enrichClaudeAccountFromFiles(a, &acc, home);
+        try enrichClaudeAccountFromFiles(a, &acc, state_dir);
         const creds_expired = creds.has_creds and (!creds.has_refresh and creds.expires_at > 0 and creds.expires_at <= now_s + 30);
         if (cli_expired or creds_expired or (allow_cli and cli_responded_signed_out and (creds.has_creds or acc.email.len > 0 or had_prior_method))) {
             if (acc.auth_method.len == 0 or std.ascii.eqlIgnoreCase(acc.auth_method, "none")) {
@@ -2197,7 +2222,7 @@ fn piOAuthDisplayName(id: []const u8) []const u8 {
     return formatPiProviderDisplayName(id);
 }
 
-fn piAgentDirAlloc(a: Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+pub fn piAgentDirAlloc(a: Allocator, env: *const std.process.Environ.Map) !?[]u8 {
     if (getEnvTrimmed(env, "PI_CODING_AGENT_DIR")) |dir| return try a.dupe(u8, dir);
     const home = homeDirFromEnv(env) orelse return null;
     return try std.fs.path.join(a, &.{ home, ".pi", "agent" });
@@ -3057,6 +3082,7 @@ pub const RuntimeAuthManager = struct {
         var rt_buf: [32]u8 = undefined;
         var rt_len: usize = 0;
         var active = false;
+        var auth_changed = false;
         var sync_codex = false;
         var sync_codex_logout = false;
         var sync_codex_home: []u8 = &.{};
@@ -3085,6 +3111,7 @@ pub const RuntimeAuthManager = struct {
                 replaceStr(mgr.allocator, &job.state, "failed");
                 replaceStr(mgr.allocator, &job.message, "Could not verify Pi sign-out. Check the selected provider's credentials.");
             } else if (exit_code == 0) {
+                auth_changed = true;
                 const is_logout = std.mem.eql(u8, job.action, "logout");
                 if (std.mem.eql(u8, job.runtime, "agy")) {
                     const observed_email = if (!is_logout) parseAgyLoginStatusEmail(job.output.items) else "";
@@ -3114,8 +3141,8 @@ pub const RuntimeAuthManager = struct {
                 if (sync_codex_home.len > 0) proc_env.map.put("CODEX_HOME", sync_codex_home) catch {};
                 @import("codex_profile.zig").syncAfterHostAuthChange(mgr.allocator, io, mgr.data_dir, &proc_env.map, sync_codex_logout);
             } else |_| {}
-            _ = @import("warm_pool.zig").evictRuntime("codex");
         }
+        if (auth_changed) _ = @import("warm_pool.zig").evictRuntime(rt_buf[0..rt_len]);
         if (active and rt_len > 0) mgr.notify(rt_buf[0..rt_len], true);
     }
 
@@ -3214,6 +3241,11 @@ pub const RuntimeAuthManager = struct {
             } else |_| {}
             break :blk if (is_logout) "logout" else if (no_browser) "login --device-auth" else "login";
         } else if (std.mem.eql(u8, runtime_id, "claude")) blk: {
+            var profile = std.process.Environ.Map.init(temp);
+            try applyProfileSetting(temp, &profile, settings_json, runtime_id, "CLAUDE_CONFIG_DIR");
+            if (profile.get("CLAUDE_CONFIG_DIR")) |dir| {
+                try overrides.append(temp, .{ .key = "CLAUDE_CONFIG_DIR", .value = try temp.dupeSentinel(u8, dir, 0) });
+            }
             break :blk if (is_logout) "auth logout" else "auth login";
         } else if (std.mem.eql(u8, runtime_id, "agy")) blk: {
             break :blk if (is_logout) "logout" else "login";
@@ -4047,6 +4079,83 @@ test "looksLikeHardAuthRevocation separates terminal refresh failures from recov
     try testing.expect(looksLikeHardAuthRevocation("account_deactivated"));
     try testing.expect(!looksLikeHardAuthRevocation("HTTP 401 Unauthorized: access token expired"));
     try testing.expect(!looksLikeHardAuthRevocation("Codex session expired or not authenticated. Sign in again."));
+}
+
+test "runtime launches use the same configured profile as probes without inheriting unrelated settings" {
+    const a = testing.allocator;
+    const settings =
+        \\{"settings":{"runtimes":{
+        \\  "codex":{"env":[{"key":"CODEX_HOME","value":"selected codex"}]},
+        \\  "claude":{"env":[{"key":"CLAUDE_CONFIG_DIR","value":"selected claude"},{"key":"ANTHROPIC_API_KEY","value":"separate"}]},
+        \\  "pi":{"env":[{"key":"PI_CODING_AGENT_DIR","value":"selected pi"}]}
+        \\}}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, settings, .{});
+    defer parsed.deinit();
+    const Item = struct { runtime: []const u8, key: []const u8 };
+    for ([_]Item{
+        .{ .runtime = "codex", .key = "CODEX_HOME" },
+        .{ .runtime = "claude", .key = "CLAUDE_CONFIG_DIR" },
+        .{ .runtime = "pi", .key = "PI_CODING_AGENT_DIR" },
+    }) |item| {
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put(item.key, "inherited");
+        try applyProfileSetting(a, &env, "{}", item.runtime, item.key);
+        try testing.expectEqualStrings("inherited", env.get(item.key).?);
+        var probe = try buildRuntimeEnvAlloc(a, &env, parsed.value, item.runtime, &.{});
+        defer probe.deinit();
+        try applyProfileSetting(a, &env, settings, item.runtime, item.key);
+        try testing.expectEqualStrings(probe.get(item.key).?, env.get(item.key).?);
+        try testing.expect(!std.mem.eql(u8, "inherited", env.get(item.key).?));
+        try testing.expect(env.get("ANTHROPIC_API_KEY") == null);
+    }
+}
+
+test "Claude fallback reads only the selected config directory and respects an empty profile" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".claude");
+    try tmp.dir.createDirPath(io, "other profile");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/settings.json", .data =
+        \\{"env":{"ANTHROPIC_API_KEY":"default-only","ANTHROPIC_BASE_URL":"https://default.test"}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude.json", .data =
+        \\{"oauthAccount":{"emailAddress":"default@claude.test"}}
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const custom = try tmp.dir.realPathFileAlloc(io, "other profile", a);
+    defer a.free(custom);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    try env.put("CLAUDE_CONFIG_DIR", custom);
+    var empty = try probeClaudeStatusAlloc(a, "", &env, null, true, null);
+    defer empty.deinit(a);
+    try testing.expect(!empty.account.?.logged_in and !empty.account.?.needs_relogin);
+    try testing.expect(empty.account.?.email.len == 0 and empty.account.?.endpoint.len == 0);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "other profile/.credentials.json", .data =
+        \\{"claudeAiOauth":{"accessToken":"local","refreshToken":"refresh","expiresAt":4102444800000}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other profile/settings.json", .data =
+        \\{"env":{"ANTHROPIC_BASE_URL":"https://other.test"}}
+    });
+    var fallback = try probeClaudeStatusAlloc(a, "", &env, null, true, null);
+    defer fallback.deinit(a);
+    try testing.expect(fallback.account.?.isUsable());
+    try testing.expectEqualStrings("https://other.test", fallback.account.?.endpoint);
+    try testing.expectEqual(4102444800, fallback.account.?.expires_at);
+    try testing.expectEqualStrings("", fallback.account.?.email);
+    try tmp.dir.writeFile(io, .{ .sub_path = "other profile/.claude.json", .data =
+        \\{"oauthAccount":{"emailAddress":"other@claude.test"}}
+    });
+    var selected = try probeClaudeStatusAlloc(a, "", &env, null, true, null);
+    defer selected.deinit(a);
+    try testing.expectEqualStrings("other@claude.test", selected.account.?.email);
 }
 
 test "probeClaudeStatusAlloc preserves valid local credentials when CLI probe produces no output" {
