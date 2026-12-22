@@ -65,6 +65,20 @@ pub const AccountInfo = struct {
         return self.logged_in and !self.isExpired();
     }
 
+    /// Quotas belong to a login and workspace. A new usable login alone does
+    /// not tell us that the previous credit balance still applies.
+    pub fn canReuseQuota(self: *const AccountInfo, cached: ?std.json.Value) bool {
+        if (!self.isUsable() or self.email.len == 0) return false;
+        const prev = cached orelse return false;
+        if (prev != .object or !jsonBoolField(prev.object, "logged_in")) return false;
+        if (shared.account.isExpired(jsonBoolField(prev.object, "needs_relogin"), jsonTrimmedStr(prev.object, "status"), "")) return false;
+        return std.ascii.eqlIgnoreCase(self.email, jsonTrimmedStr(prev.object, "email")) and
+            std.mem.eql(u8, self.auth_method, jsonTrimmedStr(prev.object, "auth_method")) and
+            std.mem.eql(u8, self.workspace, jsonTrimmedStr(prev.object, "workspace")) and
+            std.mem.eql(u8, self.plan, jsonTrimmedStr(prev.object, "plan")) and
+            std.mem.eql(u8, self.endpoint, jsonTrimmedStr(prev.object, "endpoint"));
+    }
+
     pub fn markExpired(self: *AccountInfo, a: Allocator, status_code: []const u8, msg: []const u8) !void {
         self.logged_in = false;
         self.needs_relogin = true;
@@ -240,6 +254,7 @@ pub const QuotaInfo = struct {
 pub const StatusProbeResult = struct {
     account: ?AccountInfo = null,
     quota: ?QuotaInfo = null,
+    account_changed: bool = false,
 
     pub fn deinit(self: *StatusProbeResult, a: Allocator) void {
         if (self.account) |*acc| acc.deinit(a);
@@ -1126,7 +1141,10 @@ fn probeCodexStatusAlloc(
     cancel: command.Cancel,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
-    @import("codex_profile.zig").reconcileHostFromProfiles(a, @import("../workspace/workspace.zig").sharedProcIo(), data_dir, env);
+    const profile = @import("codex_profile.zig");
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
+    profile.reconcileHostFromProfiles(a, io, data_dir, env);
+    const before = if (allow_cli and cli_path.len > 0) profile.authIdentityFingerprint(a, io, env) else 0;
     var acc_opt = try readCodexLocalAccountAlloc(a, env);
     errdefer if (acc_opt) |*acc| acc.deinit(a);
     // Fallback for OS-keyring-only Codex login stores (`codex login status`).
@@ -1167,6 +1185,17 @@ fn probeCodexStatusAlloc(
             const can_refresh = codexAuthHasRefreshToken(a, env);
             var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir, can_refresh, cancel);
             defer live.deinit(a);
+            if (before != profile.authIdentityFingerprint(a, io, env)) {
+                // Neither a quota nor a 401 from the previous app-server can
+                // establish the state of a login made while it was running.
+                var current = (try readCodexLocalAccountAlloc(a, env)) orelse AccountInfo{
+                    .status = try a.dupe(u8, "signed_out"),
+                };
+                current.checked_at = now_s;
+                acc.deinit(a);
+                acc_opt = null;
+                return .{ .account = current, .account_changed = true };
+            }
             if (live.refreshed) {
                 if (try readCodexLocalAccountAlloc(a, env)) |fresh| {
                     acc.deinit(a);
@@ -4246,4 +4275,26 @@ test "probeCodexStatusAlloc recovers from 401 via refreshToken retry, promotes r
     const host_after = try tmp.dir.readFileAlloc(io, ".codex/auth.json", a, .limited(4096));
     defer a.free(host_after);
     try testing.expectEqualStrings(refreshed, host_after);
+
+    // Repeat the 401 and refresh, this time changing the host account between
+    // the refresh and the quota reply. All writes stay inside the fixture.
+    try tmp.dir.createDirPath(io, "data/runtime-profiles/codex/probe/mock-host");
+    const mock_host = try tmp.dir.realPathFileAlloc(io, "data/runtime-profiles/codex/probe/mock-host", a);
+    defer a.free(mock_host);
+    try env.put("CODEX_HOME", mock_host);
+    try env.put("KEPHAL_TEST_SWITCH_ACCOUNT", "1");
+    const switched =
+        \\{"auth_mode":"chatgpt","tokens":{"access_token":"other","refresh_token":"other-rt","account_id":"acct-2"}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/mock-host/auth.json", .data = initial_host });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/mock-refreshed.json", .data = refreshed });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/mock-switch.json", .data = switched });
+    var changed = try probeCodexStatusAlloc(a, mock_exe, &env, data_dir, true, null);
+    defer changed.deinit(a);
+    try testing.expect(changed.account_changed);
+    try testing.expect(changed.account.?.isUsable());
+    try testing.expect(changed.quota == null);
+    const new_host = try tmp.dir.readFileAlloc(io, "data/runtime-profiles/codex/probe/mock-host/auth.json", a, .limited(4096));
+    defer a.free(new_host);
+    try testing.expectEqualStrings(switched, new_host);
 }

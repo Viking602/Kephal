@@ -251,8 +251,8 @@ pub const Daemon = struct {
         if (map != .object) return;
         const entry = map.object.getPtr(runtime_id) orelse return;
         if (entry.* != .object) return;
+        if (!account.canReuseQuota(entry.object.get("Account"))) _ = entry.object.swapRemove("Quota");
         try entry.object.put(a, "Account", try std.json.parseFromSliceLeaky(std.json.Value, a, account_json, .{}));
-        if (!account.isUsable()) _ = entry.object.swapRemove("Quota");
         const updated = try std.json.Stringify.valueAlloc(self.allocator, map, .{});
         self.allocator.free(self.probe_json);
         self.probe_json = updated;
@@ -1889,13 +1889,6 @@ pub const Daemon = struct {
         return .{ .codec = .json, .body = updated };
     }
 
-    fn hasCachedRuntimeEntry(a: Allocator, probe_json: []const u8, runtime_id: []const u8) bool {
-        if (probe_json.len == 0 or runtime_id.len == 0) return false;
-        var parsed = std.json.parseFromSlice(std.json.Value, a, probe_json, .{}) catch return false;
-        defer parsed.deinit();
-        return parsed.value == .object and parsed.value.object.contains(runtime_id);
-    }
-
     fn probeRuntimes(self: *Daemon, only: []const u8, cached_only: bool, force: bool) ![]u8 {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -1906,7 +1899,9 @@ pub const Daemon = struct {
             self.actor_mu.lockUncancelable(io);
             defer self.actor_mu.unlock(io);
             const fresh = if (self.last_full_probe_ms) |last| std.Io.Clock.awake.now(io).toMilliseconds() - last < 90_000 else false;
-            if (fresh or (only.len > 0 and hasCachedRuntimeEntry(a, self.probe_json, only))) {
+            // A targeted cache read precedes the GUI's explicit live refresh.
+            // Even a missing entry must not start a second network probe.
+            if (fresh or only.len > 0) {
                 return a.dupe(u8, self.probe_json);
             }
         }
@@ -1926,7 +1921,7 @@ pub const Daemon = struct {
                 self.actor_mu.lockUncancelable(io);
                 defer self.actor_mu.unlock(io);
                 const fresh = if (self.last_full_probe_ms) |last| std.Io.Clock.awake.now(io).toMilliseconds() - last < 90_000 else false;
-                if (cached_only and (fresh or (only.len > 0 and hasCachedRuntimeEntry(a, self.probe_json, only)))) {
+                if (cached_only and fresh) {
                     return a.dupe(u8, self.probe_json);
                 }
                 if (self.stopping.load(.acquire)) return error.Canceled;
@@ -6130,6 +6125,21 @@ test "Pi OAuth signs out the stored alias in the configured profile, publishes t
         defer t.allocator.free(raw);
         try t.expectEqualStrings(kept, raw);
     }
+}
+
+test "targeted CachedOnly miss returns the in-memory catalog without entering the live probe queue" {
+    const t = std.testing;
+    const d = try Daemon.init(t.allocator, ":memory:", "0.2.0", "release:1:1", "/tmp/kephal");
+    defer d.deinit();
+    t.allocator.free(d.probe_json);
+    d.probe_json = try t.allocator.dupe(u8, "{\"pi\":{}}");
+    // The live path would fail immediately after acquiring the queue mutex.
+    d.stopping.store(true, .release);
+    defer d.stopping.store(false, .release);
+    const res = try d.probeRuntimes("codex", true, false);
+    defer t.allocator.free(res);
+    try t.expectEqualStrings(d.probe_json, res);
+    try t.expectError(error.InvalidParams, d.probeRuntimes("unrecognized", true, false));
 }
 
 test "onRuntimeInstallFinished updates probe_json immediately without clearing full probe freshness" {

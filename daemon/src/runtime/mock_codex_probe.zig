@@ -49,6 +49,9 @@ pub fn main(init: std.process.Init) !void {
             var dir = try std.Io.Dir.cwd().openDir(init.io, home, .{});
             defer dir.close(init.io);
             try dir.rename("mock-refreshed.json", dir, "auth.json", init.io);
+            if (init.environ_map.get("KEPHAL_TEST_SWITCH_ACCOUNT") != null) {
+                try dir.rename("mock-switch.json", dir, "mock-host/auth.json", init.io);
+            }
         }
         if (step.reply.len == 0) continue;
         try stdout.writeStreamingAll(init.io, step.reply);

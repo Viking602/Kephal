@@ -441,6 +441,7 @@ pub const ProbeResult = struct {
     account: ?auth_probe.AccountInfo = null,
     quota: ?auth_probe.QuotaInfo = null,
     models_json: []u8 = &.{},
+    account_changed: bool = false,
     diagnostic: []u8 = &.{},
     available: bool = false,
     timed_out: bool = false,
@@ -2608,6 +2609,12 @@ fn probeRuntimeAlloc(
             res.account = auth_job.out.account;
             auth_job.out.account = null;
         }
+        // The model worker was launched alongside the old account probe.
+        // Its response (including a 401) cannot be used for the new login.
+        if (auth_job.out.account_changed) {
+            res.account_changed = true;
+            return res;
+        }
         if (auth_job.out.quota != null) {
             res.quota = auth_job.out.quota;
             auth_job.out.quota = null;
@@ -2625,7 +2632,11 @@ fn probeRuntimeAlloc(
                 if (std.mem.eql(u8, spec.id, "codex") and res.models_json.len == 0) {
                     if (probeCodexModelsJsonAlloc(a, path, child_env, settings, data_dir, @min(@max(timeout_ms, 3000), 12_000), cancel)) |retried| {
                         res.models_json = retried;
-                    } else |_| {}
+                    } else |err| {
+                        // A second explicit rejection invalidates stale cached
+                        // models even though the quota request succeeded.
+                        if (err == error.AuthFailed) res.models_json = try a.dupe(u8, "[]");
+                    }
                 }
             } else {
                 if (res.account == null) res.account = .{};
@@ -2831,16 +2842,17 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
             };
         }
 
-        // Quota: prefer fresh probe; preserve cached quota only while account is still usable.
+        // A cached quota may only follow the same account and workspace.
         if (r.quota) |*q| {
             if (account_usable or !has_account) {
                 const q_raw = try q.toJsonAlloc(a);
                 defer a.free(q_raw);
                 try rb.fieldRaw(a, &f, "Quota", q_raw);
             }
-        } else if (account_usable) {
+        } else if (account_usable and !r.account_changed) {
             if (extra_obj) |eo| {
-                if (eo.get("Quota")) |v| if (v != .null) {
+                const same_login = if (live_acc_ptr) |acc| acc.canReuseQuota(eo.get("Account")) else true;
+                if (eo.get("Quota")) |v| if (same_login and v != .null) {
                     const raw = try std.json.Stringify.valueAlloc(a, v, .{});
                     defer a.free(raw);
                     try rb.fieldRaw(a, &f, "Quota", raw);
@@ -2862,7 +2874,7 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
                 }
             }
         } else if (extra_obj) |eo| {
-            if (eo.get("Models")) |v| if (v != .null) {
+            if (eo.get("Models")) |v| if (!r.account_changed and v != .null) {
                 if (try filterModelsValueForAccountAlloc(a, spec.id, v, has_account, account_usable, live_acc_ptr, cached_acc_obj)) |filtered| {
                     defer a.free(filtered);
                     try rb.fieldRaw(a, &f, "Models", filtered);
@@ -3629,6 +3641,44 @@ test "sharedProcIo prevents concurrent child spawns from leaking stdio pipe hand
     }
     for (fast_ths) |th| th.join();
     for (fasts) |fj| try testing.expect(fj.ok);
+}
+
+test "quota cache requires the same usable login, plan and workspace" {
+    const a = testing.allocator;
+    const cached = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"Account":{"logged_in":true,"auth_method":"chatgpt","email":"alice@test","workspace":"one","plan":"Pro"},"Quota":{"credits":"100"},"Models":[{"id":"cached"}]}
+    , .{});
+    defer cached.deinit();
+    const Case = struct {
+        email: []const u8 = "ALICE@test",
+        workspace: []const u8 = "one",
+        plan: []const u8 = "Pro",
+        changed: bool = false,
+        keep: bool = false,
+    };
+    for ([_]Case{
+        .{ .keep = true },       .{ .email = "bob@test" }, .{ .email = "" },
+        .{ .workspace = "two" }, .{ .plan = "Team" },      .{ .changed = true },
+    }) |case| {
+        var r: ProbeResult = .{
+            .available = true,
+            .account_changed = case.changed,
+            .account = .{
+                .logged_in = true,
+                .auth_method = try a.dupe(u8, "chatgpt"),
+                .email = try a.dupe(u8, case.email),
+                .plan = try a.dupe(u8, case.plan),
+                .workspace = try a.dupe(u8, case.workspace),
+            },
+        };
+        defer r.deinit(a);
+        const raw = try infoJsonAlloc(a, findSpec("codex").?, &r, cached.value);
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(case.keep, parsed.value.object.contains("Quota"));
+        if (case.changed) try testing.expect(!parsed.value.object.contains("Models"));
+    }
 }
 
 test "infoJsonAlloc strips stale models and quota for expired accounts and filters expired multi-OAuth providers" {
