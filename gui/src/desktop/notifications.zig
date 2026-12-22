@@ -765,15 +765,15 @@ fn findAssistantSnippet(
     else
         null;
     if (entries) |list| {
-        var i = list.len;
-        while (i > 0) {
-            i -= 1;
-            const e = list[i];
+        var answer: protocol.TurnReply = .{};
+        for (list, 0..) |e, i| {
             if (run_id.len > 0 and e.RunID.len > 0 and !std.mem.eql(u8, e.RunID, run_id)) continue;
-            if (std.ascii.eqlIgnoreCase(e.Kind, "assistant")) {
-                const clean = sanitizeText(a, e.Text, body_max_runes) catch "";
-                if (clean.len > 0) return clean;
-            }
+            if (std.ascii.eqlIgnoreCase(e.Kind, "assistant") and std.mem.trim(u8, e.Text, " \t\r\n").len != 0)
+                answer.observe(i, e.Phase);
+        }
+        if (answer.last) |i| {
+            const clean = sanitizeText(a, list[i].Text, body_max_runes) catch "";
+            if (clean.len > 0) return clean;
         }
     }
     return sanitizeText(a, fallback_detail, body_max_runes) catch "";
@@ -1220,7 +1220,8 @@ test "engine matches main branch rules for runs, approvals, tasks, suppression, 
         .{ .ID = "r-sub", .ThreadID = "t-sub", .Kind = "agent", .State = "completed" },
     };
     const timeline = [_]protocol.Entry{
-        .{ .ID = "e1", .RunID = "r1", .Kind = "assistant", .Text = "Implemented native UNUserNotificationCenter." },
+        .{ .ID = "e1", .RunID = "r1", .Kind = "assistant", .Phase = .final_answer, .Text = "Implemented native UNUserNotificationCenter." },
+        .{ .ID = "e2", .RunID = "r1", .Kind = "assistant", .Phase = .commentary, .Text = "Late progress" },
     };
     const approvals = [_]protocol.Approval{
         .{ .ID = "a1", .ThreadID = "t2", .Method = "item/tool/requestUserInput", .Summary = "{\"questions\":[{\"question\":\"Deploy to staging?\"},{\"question\":\"Tag release?\"}]}", .State = "pending" },

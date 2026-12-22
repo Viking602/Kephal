@@ -766,7 +766,7 @@ pub const RelayManager = struct {
         if (!self.isInMemory()) {
             self.loadHostFileLocked();
             self.loadClientFileLocked();
-            self.worker_thread = std.Thread.spawn(.{}, hostWorkerLoop, .{self}) catch null;
+            self.worker_thread = std.Thread.spawn(shared.worker_thread, hostWorkerLoop, .{self}) catch null;
             if (self.cfg.enabled and self.cfg.relay_url.len > 0) {
                 self.host_gen += 1;
                 self.host_status = "connecting";

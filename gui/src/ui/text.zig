@@ -25,7 +25,7 @@ pub const Glyph = struct { face_idx: u16, glyph_id: u32, rect: [4]u32, bearing: 
 const Atlas = struct {
     pixels: []u8 = &.{},
     width: u32 = 1024,
-    height: u32 = 1024,
+    height: u32 = 256,
     bpp: u32,
     x: u32 = 1,
     y: u32 = 1,
@@ -37,7 +37,7 @@ const Atlas = struct {
     identity: ?u64 = null,
     replace: bool = false,
     fn addDirty(at: *Atlas, box: scene.gpu.UploadRect) void {
-        if (at.replace) {
+        if (at.replace or at.handle == 0) {
             at.dirty_rects[0] = .{ .x = 0, .y = 0, .w = at.width, .h = at.height };
             at.dirty_count = 1;
             return;
@@ -137,16 +137,66 @@ const Atlas = struct {
         at.dirty_count = 0;
     }
 };
+
+// Keep the four-way lookup fast for visible labels. Also bound total bytes:
+// one wrapped log line can cost as much as hundreds of short labels. A clock
+// sweep gives recently hit entries a second chance without sorting the cache.
+fn TextCache(comptime Entry: type, comptime sets: usize, comptime limit: usize) type {
+    return struct {
+        const Self = @This();
+        buckets: [sets][4]?*Entry = @splat(@splat(null)),
+        bytes: usize = 0,
+        cursor: usize = 0,
+
+        fn remove(self: *Self, slot: *?*Entry) void {
+            const entry = slot.* orelse return;
+            self.bytes -= entry.cacheBytes();
+            slot.* = null;
+            entry.evict();
+        }
+
+        fn trim(self: *Self, target: usize) void {
+            if (target == 0) {
+                for (&self.buckets) |*bucket| for (bucket) |*slot| self.remove(slot);
+                return;
+            }
+            while (self.bytes > target) {
+                const slot = &self.buckets[self.cursor / 4][self.cursor % 4];
+                self.cursor = (self.cursor + 1) % (sets * 4);
+                const entry = slot.* orelse continue;
+                if (entry.recent) {
+                    entry.recent = false;
+                    continue;
+                }
+                self.remove(slot);
+            }
+        }
+
+        fn insert(self: *Self, slot: *?*Entry, entry: *Entry) bool {
+            const size = entry.cacheBytes();
+            if (size > limit) return false;
+            self.remove(slot);
+            self.trim(limit - size);
+            slot.* = entry;
+            self.bytes += size;
+            return true;
+        }
+    };
+}
+
 pub const Engine = struct {
+    const shape_budget = 1 << 20;
+    const layout_budget = 4 << 20;
+    const inline_budget = 2 << 20;
     a: A,
     lib: ft.FT_Library,
     fonts: *catalog.Catalog,
     faces: *std.ArrayList(catalog.Face),
     coverage: std.AutoHashMapUnmanaged(Coverage, CoverageEntry) = .empty,
-    shapes: [512][4]?*ShapeData = @splat(@splat(null)),
+    shapes: TextCache(ShapeData, 512, shape_budget) = .{},
     shape_clock: u64 = 0,
-    layouts: [512][4]?*CachedLayout = @splat(@splat(null)),
-    inline_layouts: [64][4]?*CachedLayout = @splat(@splat(null)),
+    layouts: TextCache(CachedLayout, 512, layout_budget) = .{},
+    inline_layouts: TextCache(CachedLayout, 64, inline_budget) = .{},
     layout_clock: u64 = 0,
     buffer: *hb.hb_buffer_t,
     inline_bytes: std.ArrayList(u8) = .empty,
@@ -160,7 +210,7 @@ pub const Engine = struct {
     cache: std.AutoHashMapUnmanaged(Key, Glyph) = .empty,
     mask_scratch: std.ArrayList(u8) = .empty,
     mask: Atlas = .{ .bpp = 1 },
-    color: Atlas = .{ .width = 512, .height = 512, .bpp = 4 },
+    color: Atlas = .{ .width = 512, .height = 128, .bpp = 4 },
     version: u64 = 0,
     shape_hits: u32 = 0,
     shape_misses: u32 = 0,
@@ -188,26 +238,30 @@ pub const Engine = struct {
         e.a.free(e.color.pixels);
     }
     pub fn trimShapeCache(e: *Engine) void {
-        for (&e.layouts) |*bucket| for (bucket) |*slot| {
-            if (slot.*) |entry| entry.evict();
-            slot.* = null;
-        };
-        for (&e.inline_layouts) |*bucket| for (bucket) |*slot| {
-            if (slot.*) |entry| entry.evict();
-            slot.* = null;
-        };
-        e.inline_bytes.clearAndFree(e.a);
-        e.inline_styles.clearAndFree(e.a);
-        e.scratch_shape_styles.clearAndFree(e.a);
-        e.scratch_color_runs.clearAndFree(e.a);
-        e.scratch_levels.clearAndFree(e.a);
-        e.scratch_stops.clearAndFree(e.a);
-        e.scratch_cells.clearAndFree(e.a);
-        e.scratch_runs.clearAndFree(e.a);
-        for (&e.shapes) |*bucket| for (bucket) |*slot| {
-            if (slot.*) |data| data.release();
-            slot.* = null;
-        };
+        e.layouts.trim(0);
+        e.inline_layouts.trim(0);
+        e.shapes.trim(0);
+        e.trimScratch(0);
+    }
+    pub fn trimIdle(e: *Engine) void {
+        e.layouts.trim(layout_budget / 4);
+        e.inline_layouts.trim(inline_budget / 4);
+        e.shapes.trim(shape_budget / 4);
+        e.trimScratch(64 << 10);
+    }
+    fn trimScratch(e: *Engine, limit: usize) void {
+        // Clearing HarfBuzz contents keeps the largest run's backing buffers.
+        // Discard them along with the corresponding large Zig work arrays.
+        if (e.scratch_cells.capacity > 4096) {
+            if (hb.hb_buffer_create()) |fresh| {
+                hb.hb_buffer_destroy(e.buffer);
+                e.buffer = fresh;
+            }
+        }
+        inline for (.{ "inline_bytes", "inline_styles", "scratch_shape_styles", "scratch_color_runs", "scratch_levels", "scratch_stops", "scratch_cells", "scratch_runs", "mask_scratch" }) |name| {
+            const list = &@field(e, name);
+            if (list.capacity * @sizeOf(std.meta.Elem(@TypeOf(list.items))) > limit) list.clearAndFree(e.a);
+        }
     }
     pub fn fontKeys(e: *const Engine) [2]u16 {
         return .{ e.preferred_sans orelse e.fonts.sans, e.preferred_mono orelse e.fonts.mono };
@@ -560,8 +614,15 @@ pub const Engine = struct {
                 if (existing.matches(color_runs)) break :blk existing.retain();
             }
             const created = try ColorOverlay.create(e.a, color_runs);
-            if (data.last_colors) |old| old.release();
-            data.last_colors = created.retain();
+            if (!owned_data) {
+                const old_bytes = if (data.last_colors) |old| old.cacheBytes() else 0;
+                const next_bytes = e.shapes.bytes - old_bytes + created.cacheBytes();
+                if (next_bytes <= shape_budget) {
+                    if (data.last_colors) |old| old.release();
+                    data.last_colors = created.retain();
+                    e.shapes.bytes = next_bytes;
+                }
+            }
             break :blk created;
         };
         return if (owned_data) data.line(overlay) else data.retainWithColors(overlay);
@@ -617,7 +678,7 @@ pub const Engine = struct {
         hash.update(std.mem.asBytes(&prefs));
         if (levels) |lev| hash.update(lev);
         const h = hash.final();
-        const bucket = &e.shapes[h % e.shapes.len];
+        const bucket = &e.shapes.buckets[h % e.shapes.buckets.len];
         e.shape_clock +%= 1;
         var replace = &bucket[0];
         for (bucket) |*slot| {
@@ -630,6 +691,7 @@ pub const Engine = struct {
                 shapeStylesEqual(d.styles, shape_styles))
             {
                 d.used = e.shape_clock;
+                d.recent = true;
                 e.shape_hits +|= 1;
                 return e.attachColors(d, false, has_color, color_runs);
             }
@@ -738,9 +800,7 @@ pub const Engine = struct {
             .stops = e.scratch_stops.items,
         });
         // Bound retained shape memory while avoiding thrashing across long timelines.
-        if (data.backing.len <= 64 * 1024) {
-            if (replace.*) |old| old.release();
-            replace.* = data;
+        if (data.backing.len <= 64 * 1024 and e.shapes.insert(replace, data)) {
             return e.attachColors(data, false, has_color, color_runs);
         }
         return e.attachColors(data, true, has_color, color_runs);
@@ -907,7 +967,7 @@ pub const Engine = struct {
         digest.update(std.mem.asBytes(&[2]u16{ key.sans, key.mono }));
         digest.update(&.{ @backingInt(spec.weight), @intFromBool(spec.mono), @intFromBool(spec.italic), @intFromBool(spec.tnum), @intFromBool(spec.liga), @backingInt(wrap), @intFromBool(ellipsis) });
         const h = digest.final();
-        const bucket = &e.layouts[h % e.layouts.len];
+        const bucket = &e.layouts.buckets[h % e.layouts.buckets.len];
         e.layout_clock +%= 1;
         var replace = &bucket[0];
         for (bucket) |*slot| {
@@ -917,6 +977,7 @@ pub const Engine = struct {
             };
             if (entry.hash == h and std.meta.eql(entry.key, key) and std.mem.eql(u8, entry.text, bytes)) {
                 entry.used = e.layout_clock;
+                entry.recent = true;
                 e.layout_hits +|= 1;
                 return entry;
             }
@@ -932,8 +993,7 @@ pub const Engine = struct {
         var canonical = try e.wrapLines(e.a, bytes, spec, max_width, wrap, ellipsis);
         errdefer canonical.deinit();
         entry.* = .{ .key = key, .hash = h, .text = text_copy, .used = e.layout_clock, .canonical = canonical, .scratch = .{ .a = e.a, .metrics = canonical.metrics, .line_height = canonical.line_height } };
-        if (replace.*) |old| old.evict();
-        replace.* = entry;
+        entry.retired = !e.layouts.insert(replace, entry);
         return entry;
     }
 
@@ -1063,7 +1123,7 @@ pub const Engine = struct {
                 if (st.placeholder_advance != 0) digest.update(std.mem.asBytes(&st.placeholder_advance));
             }
             const h = digest.final();
-            const bucket = &e.inline_layouts[h % e.inline_layouts.len];
+            const bucket = &e.inline_layouts.buckets[h % e.inline_layouts.buckets.len];
             e.layout_clock +%= 1;
             var replace = &bucket[0];
             for (bucket) |*slot| {
@@ -1073,6 +1133,7 @@ pub const Engine = struct {
                 };
                 if (entry.hash == h and std.meta.eql(entry.key, key) and std.mem.eql(u8, entry.text, bytes) and stylesEqual(entry.styles, styles)) {
                     entry.used = e.layout_clock;
+                    entry.recent = true;
                     e.layout_hits +|= 1;
                     return entry.take(a);
                 }
@@ -1081,25 +1142,26 @@ pub const Engine = struct {
                 };
             }
             e.layout_misses +|= 1;
-            const entry = try e.a.create(CachedLayout);
-            errdefer e.a.destroy(entry);
-            const text_copy = try e.a.dupe(u8, bytes);
-            errdefer e.a.free(text_copy);
-            const styles_copy = try e.a.dupe(Style, styles);
-            errdefer e.a.free(styles_copy);
-            var canonical = try e.wrapInlineLines(e.a, text_copy, styles_copy, base_spec, max_width, wrap);
-            errdefer canonical.deinit();
-            entry.* = .{
-                .key = key,
-                .hash = h,
-                .text = text_copy,
-                .styles = styles_copy,
-                .used = e.layout_clock,
-                .canonical = canonical,
-                .scratch = .{ .a = e.a, .metrics = canonical.metrics, .line_height = canonical.line_height },
+            const entry = blk: {
+                const new = try e.a.create(CachedLayout);
+                errdefer e.a.destroy(new);
+                const text_copy = try e.a.dupe(u8, bytes);
+                errdefer e.a.free(text_copy);
+                const styles_copy = try e.a.dupe(Style, styles);
+                errdefer e.a.free(styles_copy);
+                const canonical = try e.wrapInlineLines(e.a, text_copy, styles_copy, base_spec, max_width, wrap);
+                new.* = .{
+                    .key = key,
+                    .hash = h,
+                    .text = text_copy,
+                    .styles = styles_copy,
+                    .used = e.layout_clock,
+                    .canonical = canonical,
+                    .scratch = .{ .a = e.a, .metrics = canonical.metrics, .line_height = canonical.line_height },
+                };
+                break :blk new;
             };
-            if (replace.*) |old| old.evict();
-            replace.* = entry;
+            entry.retired = !e.inline_layouts.insert(replace, entry);
             return entry.take(a);
         }
         return e.wrapInlineLines(a, bytes, styles, base_spec, max_width, wrap);
@@ -1239,6 +1301,10 @@ const ColorOverlay = struct {
     a: A,
     refs: usize = 1,
     runs: []ColorRun,
+
+    fn cacheBytes(o: *const ColorOverlay) usize {
+        return @sizeOf(ColorOverlay) + o.runs.len * @sizeOf(ColorRun);
+    }
 
     fn create(a: A, runs: []const ColorRun) !*ColorOverlay {
         const copy = try a.dupe(ColorRun, runs);
@@ -1473,6 +1539,7 @@ const ShapeData = struct {
     refs: usize = 1,
     hash: u64 = 0,
     used: u64 = 0,
+    recent: bool = false,
     text: []const u8 = "",
     styles: []const ShapeStyle = &.{},
     levels: []const u8 = &.{},
@@ -1485,6 +1552,12 @@ const ShapeData = struct {
     cells: []Cell = &.{},
     stops: []Stop = &.{},
     last_colors: ?*ColorOverlay = null,
+    fn cacheBytes(d: *const ShapeData) usize {
+        return @sizeOf(ShapeData) + d.backing.len + if (d.last_colors) |ov| ov.cacheBytes() else 0;
+    }
+    fn evict(d: *ShapeData) void {
+        d.release();
+    }
     fn line(d: *ShapeData, colors: ?*ColorOverlay) ShapedLine {
         return .{ .data = d, .colors = colors, .width = d.width, .ascent = d.ascent, .descent = d.descent, .line_height = d.line_height };
     }
@@ -1512,6 +1585,11 @@ pub const ShapedLine = struct {
     ascent: f32,
     descent: f32,
     line_height: f32,
+    /// Charge each reference conservatively even if several text flows share
+    /// one run. Exclude the mutable color cache owned by the text engine.
+    pub fn retainedBytes(l: ShapedLine) usize {
+        return @sizeOf(ShapeData) + l.data.backing.len + if (l.colors) |ov| ov.cacheBytes() else 0;
+    }
     pub fn retain(l: ShapedLine) ShapedLine {
         return l.data.retainWithColors(if (l.colors) |ov| ov.retain() else null);
     }
@@ -1523,7 +1601,7 @@ pub const ShapedLine = struct {
     pub fn emit(l: ShapedLine, s: *scene.Scene, x: f32, baseline: f32, color: scene.Vec4) !void {
         // Masks already encode the fractional positions relative to the run.
         const rx = @round(x);
-        const rb = @round(baseline);
+        const rb = snapBaseline(baseline);
         if (l.colors) |ov| {
             for (l.data.cells) |c| try emitGlyph(s, c.g, rx + c.x, rb, ov.colorAt(c.start) orelse color);
         } else {
@@ -1598,11 +1676,20 @@ const CachedLayout = struct {
     text: []const u8,
     styles: []const Style = &.{},
     used: u64,
+    recent: bool = false,
     canonical: Layout,
     scratch: Layout,
     leased: bool = false,
     read_refs: usize = 0,
     retired: bool = false,
+
+    fn cacheBytes(entry: *const CachedLayout) usize {
+        // Reserve space for the mutable lease even while it is checked out.
+        // Read-only callers never need to allocate this second copy.
+        const l = &entry.canonical;
+        const arrays = l.cells.capacity * @sizeOf(Cell) + l.stops.capacity * @sizeOf(Stop) + l.lines.capacity * @sizeOf(Line);
+        return @sizeOf(CachedLayout) + entry.text.len + entry.styles.len * @sizeOf(Style) + 2 * arrays;
+    }
 
     fn evict(entry: *CachedLayout) void {
         entry.retired = true;
@@ -1619,6 +1706,15 @@ const CachedLayout = struct {
         return .{ .entry = entry };
     }
     fn take(entry: *CachedLayout, a: A) !Layout {
+        // An oversized layout bypasses the cache. Transfer the only copy
+        // directly to the caller instead of cloning all glyph positions.
+        if (entry.retired) {
+            std.debug.assert(!entry.leased and entry.read_refs == 0);
+            const owned = entry.canonical;
+            entry.canonical = .{ .a = owned.a, .metrics = owned.metrics, .line_height = owned.line_height };
+            entry.evict();
+            return owned;
+        }
         // Layout callers may adjust tracking, tab stops and glyph positions.
         // Hand out a private reusable copy, preserving outstanding leases on eviction.
         var copy: Layout = if (entry.leased)
@@ -1730,7 +1826,7 @@ pub const Layout = struct {
     }
     pub fn emitGlyphs(l: Layout, s: *scene.Scene, left: f32, top: f32, ink: scene.Vec4) !void {
         for (l.lines.items, 0..) |line, j| {
-            const baseline = @round(top + l.metrics.ascent + num(j) * l.line_height);
+            const baseline = snapBaseline(top + l.metrics.ascent + num(j) * l.line_height);
             for (l.cells.items[line.first..line.end]) |c| try emitGlyph(s, c.g, @round(left) + c.x, baseline, c.color orelse ink);
             if (line.dots) |g| try emitGlyph(s, g, @round(left) + line.width - g.advance, baseline, ink);
         }
@@ -1777,6 +1873,21 @@ test "grayscale phases respect font grids and carry at the next whole pixel" {
     try std.testing.expectEqual(6, glyphPhase(-0.25, 4));
     try std.testing.expectEqual(0, glyphPhase(1.5, 1));
 }
+// A DIP -> pixel round trip at fractional scale can put the same half-pixel
+// baseline on either side of a tie (e.g. 764.4999 vs 764.5). Snap with a
+// 1/2048 px tolerance so cached scroll strips match newly shaped rows.
+fn snapBaseline(y: f32) f32 {
+    return @floor(y + (0.5 + 1.0 / 2048.0));
+}
+
+test "fractional scale keeps a half-pixel baseline aligned across scroll strips" {
+    const t = std.testing;
+    try t.expectEqual(785, snapBaseline(784.4999));
+    try t.expectEqual(snapBaseline(784.4999) - 75, snapBaseline(709.5));
+    try t.expectEqual(snapBaseline(709.5) - 710, snapBaseline(-0.5));
+    try t.expectEqual(784, snapBaseline(784.499));
+}
+
 fn emitGlyph(s: *scene.Scene, g: Glyph, x: f32, baseline: f32, ink: scene.Vec4) !void {
     const q = g.rect;
     if (q[2] == 0 or q[3] == 0) return;
@@ -2054,6 +2165,32 @@ test "warm wrapped layouts reuse storage and retain independent editable positio
     try std.testing.expect(next.lines.items.len > 1);
     e.trimShapeCache();
     try std.testing.expectEqual(original, next.cells.items[0].x);
+}
+
+test "byte eviction preserves a mutable lease and its independent read-only layout" {
+    const t = std.testing;
+    const a = t.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    var bytes: [1024]u8 = @splat('a');
+    var borrowed = try e.layoutLinesReadOnly(a, &bytes, .{}, 120, .word, false);
+    defer borrowed.deinit();
+    var edited = try e.layoutLines(a, &bytes, .{}, 120, .word, false);
+    defer edited.deinit();
+    const origin = borrowed.get().cells.items[0].x;
+    edited.cells.items[0].x += 9;
+    for (0..64) |i| {
+        _ = try std.fmt.bufPrint(&bytes, "line {d:0>3}", .{i});
+        var other = try e.layoutLinesReadOnly(a, &bytes, .{}, 120, .word, false);
+        other.deinit();
+        try t.expect(e.layouts.bytes <= Engine.layout_budget);
+        try t.expect(e.shapes.bytes <= Engine.shape_budget);
+    }
+    try t.expect(borrowed.entry.?.retired);
+    try t.expectEqual(origin, borrowed.get().cells.items[0].x);
+    try t.expectEqual(origin + 9, edited.cells.items[0].x);
+    e.trimIdle();
+    try t.expect(e.layouts.bytes <= Engine.layout_budget / 4);
 }
 
 test "invalid and truncated UTF-8 bytes sanitize gracefully without failing shaping or wrapping" {

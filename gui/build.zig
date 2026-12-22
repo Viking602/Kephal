@@ -252,6 +252,7 @@ pub fn build(b: *std.Build) void {
     platform.addImport("kit_appearance", kit_appearance);
 
     if (os_tag == .windows) {
+        platform.addImport("shared", shared.module("shared"));
         const win = b.addTranslateC(.{
             .root_source_file = b.path("src/platform/win32.h"),
             .target = target,
@@ -463,6 +464,41 @@ pub fn build(b: *std.Build) void {
         run_bench.setEnvironmentVariable(if (os_tag == .windows) "PATH" else "DYLD_LIBRARY_PATH", path);
     }
     b.step("perf-bench", "Run automated CPU and live-GPU performance benchmarks").dependOn(&run_bench.step);
+
+    const mem_mod = b.createModule(.{
+        .root_source_file = b.path("src/memory_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (os_tag == .macos) addMacOsSdk(b, mem_mod, macos_sdk);
+    inline for (.{ "app", "ui", "rich", "workbench", "workspace" }) |m| {
+        mem_mod.addImport(m, app_mod.import_table.get(m).?);
+    }
+    mem_mod.addImport("platform", platform);
+    mem_mod.addImport("gpu", gpu_mod);
+    const mem_exe = b.addExecutable(.{ .name = "kephal-memory-bench", .root_module = mem_mod });
+    const mem_bench = b.addRunArtifact(mem_exe);
+    const mem_gpu = b.addRunArtifact(mem_exe);
+    mem_gpu.addArg("gpu");
+    const mem_soak = b.addRunArtifact(mem_exe);
+    mem_soak.addArg("soak");
+    const mem_stream = b.addRunArtifact(mem_exe);
+    mem_stream.addArg("stream");
+    for ([_]*std.Build.Step.Run{ mem_bench, mem_gpu, mem_soak, mem_stream }) |run| {
+        run.stdio = .inherit;
+        if (lib_path) |path| {
+            run.setEnvironmentVariable(switch (os_tag) {
+                .windows => "PATH",
+                .macos => "DYLD_LIBRARY_PATH",
+                else => "LD_LIBRARY_PATH",
+            }, path);
+        }
+    }
+    b.step("memory-bench", "Measure retained GUI allocations without a window or daemon").dependOn(&mem_bench.step);
+    b.step("memory-gpu", "Measure 4K workbench scrolling in a separate offscreen renderer process").dependOn(&mem_gpu.step);
+    b.step("memory-soak", "Stream 51200 tool updates through the offscreen GPU workbench").dependOn(&mem_soak.step);
+    b.step("memory-stream", "Measure workbench process memory during 8192 updates of 128 KiB").dependOn(&mem_stream.step);
 
     // Live GPU smoke test step (available on Windows and macOS)
     const smoke_step = b.step("smoke-test", "Run live GPU desktop smoke test");

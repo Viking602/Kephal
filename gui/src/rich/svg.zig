@@ -462,12 +462,16 @@ inline fn colorToV4(c: Color) V4 {
     return .{ c[0], c[1], c[2], c[3] };
 }
 inline fn divColor(sum: V4, half: V4, mul: V4u64, win: u32, fast: bool) Color {
+    // Evaluate the checked `<4 x i32>` add before branching so LLVM keeps the
+    // overflow check in the same basic block instead of hoisting a cross-block
+    // `<4 x i1>` bitcast that miscompiles on AArch64 in ReleaseSafe.
+    const rounded = sum + half;
     if (fast) {
-        const q = (@as(V4u64, sum + half) * mul) >> @splat(32);
+        const q = (@as(V4u64, rounded) * mul) >> @splat(32);
         return .{ @intCast(q[0]), @intCast(q[1]), @intCast(q[2]), @intCast(q[3]) };
     }
     const wv: V4 = @splat(win);
-    const q = (sum + half) / wv;
+    const q = rounded / wv;
     return .{ @intCast(q[0]), @intCast(q[1]), @intCast(q[2]), @intCast(q[3]) };
 }
 fn activeRowBounds(pixels: []const Color, w: usize, h: usize) [2]usize {
@@ -661,15 +665,15 @@ fn filterPrimitives(a: Allocator, pool: *ScratchPool, nodes: []const Node, layer
                         ry1 = next_rows[1];
                     }
                     if (is_last) {
-                        const clear_top = @min(crop.y1, ry0);
-                        for (crop.y0..clear_top) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
-                        const copy_lo = @max(crop.y0, ry0);
-                        const copy_hi = @min(crop.y1, ry1);
+                        // A small or fully clipped blur can produce no rows
+                        // ({h, 0}). Split the crop into three ordered spans.
+                        const copy_lo = std.math.clamp(ry0, crop.y0, crop.y1);
+                        const copy_hi = std.math.clamp(ry1, copy_lo, crop.y1);
+                        for (crop.y0..copy_lo) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
                         for (copy_lo..copy_hi) |y| {
                             @memcpy(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], out[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0]);
                         }
-                        const clear_bot = @max(crop.y0, ry1);
-                        for (clear_bot..crop.y1) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+                        for (copy_hi..crop.y1) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
                         last_output_cropped = true;
                         next_buf = .{ .pixels = layer.pixels };
                     } else {
@@ -1331,6 +1335,55 @@ fn extractTextRunsInto(
             .anchor = st.anchor,
             .color = col,
         });
+    }
+}
+
+test "a Gaussian blur fully outside the crop clears the output in both directions" {
+    const a = std.testing.allocator;
+    // The padding includes the rectangle, but the three box passes do not
+    // reach the viewport. There are no output rows in the last pass.
+    inline for (.{ "-1.5", "5.25" }) |y| {
+        const source =
+            \\<svg viewBox="0 0 4 4"><defs><filter id="b" filterUnits="userSpaceOnUse" x="-2" y="-2" width="8" height="8">
+            \\<feGaussianBlur stdDeviation="0.5"/></filter></defs>
+        ++ "<rect width=\"4\" height=\"0.25\" y=\"" ++ y ++ "\" filter=\"url(#b)\"/></svg>";
+        const pixels = try rasterizeRgba(a, source, 4, 4, paint.black, false);
+        defer a.free(pixels);
+        try std.testing.expect(std.mem.allEqual(u8, pixels, 0));
+    }
+}
+
+test "a Gaussian blur rounds box sums safely for fast and fallback window sizes" {
+    const a = std.testing.allocator;
+    // Exercises `boxPassH`/`boxPassV` with radius 1 (`win = 3`) on a 1x1 target
+    // where `sum` starts at zero and `half` is `{1, 1, 1, 1}`.
+    const source =
+        \\<svg viewBox="0 0 24 24"><defs><filter id="b" filterUnits="userSpaceOnUse" x="-4" y="-4" width="32" height="32">
+        \\<feFlood flood-opacity="0" result="bg"/><feBlend in="SourceGraphic" in2="bg" result="shape"/>
+        \\<feGaussianBlur stdDeviation="5.4"/></filter></defs>
+        \\<g filter="url(#b)"><rect x="8" y="8" width="8" height="8" fill="#4285F4"/></g></svg>
+    ;
+    const pixels = try rasterizeRgba(a, source, 1, 1, paint.black, false);
+    defer a.free(pixels);
+    try std.testing.expectEqual(@as(usize, 4), pixels.len);
+    try std.testing.expect(pixels[3] > 0);
+
+    // Cover `divColor` directly across both `fast` and fallback paths with
+    // runtime-selected windows so ReleaseSafe builds exercise the branch.
+    const Case = struct { win: u32, sum: V4, expected: Color };
+    var cases = [_]Case{
+        .{ .win = 3, .sum = @splat(0), .expected = .{ 0, 0, 0, 0 } },
+        .{ .win = 3, .sum = @splat(3 * 255), .expected = .{ 255, 255, 255, 255 } },
+        .{ .win = 4089, .sum = @splat(0), .expected = .{ 0, 0, 0, 0 } },
+        .{ .win = 4089, .sum = @splat(4089 * 255), .expected = .{ 255, 255, 255, 255 } },
+    };
+    const vcases: *volatile [cases.len]Case = &cases;
+    for (0..cases.len) |idx| {
+        const c = vcases.*[idx];
+        const half: V4 = @splat(c.win / 2);
+        const fast = c.win <= 4088;
+        const mul: V4u64 = @splat(if (fast) ((@as(u64, 1) << 32) + c.win - 1) / c.win else 0);
+        try std.testing.expectEqual(c.expected, divColor(c.sum, half, mul, c.win, fast));
     }
 }
 

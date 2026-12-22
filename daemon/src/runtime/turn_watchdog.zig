@@ -1000,7 +1000,7 @@ pub const TurnStallWatchdog = struct {
         }
         self.hooks = hooks;
         self.mu.unlock(self.io);
-        self.thread = std.Thread.spawn(.{}, threadMain, .{self}) catch null;
+        self.thread = std.Thread.spawn(shared.worker_thread, threadMain, .{self}) catch null;
     }
 
     pub fn stop(self: *TurnStallWatchdog) void {

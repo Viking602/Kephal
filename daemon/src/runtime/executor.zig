@@ -173,7 +173,7 @@ const StderrCapture = struct {
     const max_bytes: usize = 16 << 10;
 
     fn start(self: *StderrCapture) void {
-        self.thread = std.Thread.spawn(.{}, drainLoop, .{self}) catch null;
+        self.thread = std.Thread.spawn(shared.worker_thread, drainLoop, .{self}) catch null;
     }
 
     fn drainLoop(self: *StderrCapture) void {
@@ -233,6 +233,7 @@ const LiveSink = struct {
     watchdog: ?*turn_watchdog.TurnStallWatchdog = null,
     outcome: ExecutionOutcome = .{},
     assistant_seq: i64 = 0,
+    assistant_phase: ?shared.protocol.AssistantPhase = null,
     assistant_id: [64]u8 = undefined,
     assistant_id_len: usize = 0,
     assistant_item_id: []u8 = &.{},
@@ -308,6 +309,7 @@ const LiveSink = struct {
 
     const TextItemState = struct {
         seq: i64,
+        phase: ?shared.protocol.AssistantPhase = null,
         id: [64]u8 = undefined,
         id_len: usize = 0,
         started_at: [32]u8 = undefined,
@@ -393,7 +395,7 @@ const LiveSink = struct {
         const eid = std.fmt.bufPrint(&eid_buf, "{s}-diag-{d}", .{ self.run_id, seq }) catch "diag";
         var ts_buf: [32]u8 = undefined;
         const ts = formatIsoNowBuf(&ts_buf);
-        self.upsertEntry(eid, seq, "diagnostic", "warning", trimmed, "completed", ts, ts, null);
+        self.upsertEntry(eid, seq, "diagnostic", "warning", trimmed, "completed", ts, ts, .{});
     }
 
     fn onEvent(ctx_ptr: *anyopaque, ev: core.TurnEvent) void {
@@ -430,13 +432,14 @@ const LiveSink = struct {
                 self.finishReasoningIfOpen();
                 self.noteStreamDelta();
                 self.outcome.text_bytes += ev.text.len;
+                const previous = if (ev.id.len != 0) self.assistant_items.getPtr(ev.id) else null;
+                const phase = ev.phase orelse if (previous) |item| item.phase else if (ev.id.len == 0) self.assistant_phase else null;
                 if (self.watchdog) |wd| {
-                    if (ev.interim) wd.noteWorkingEvent() else wd.noteReplyDelta(ev.text);
+                    if (phase == .commentary) wd.noteWorkingEvent() else wd.noteReplyDelta(ev.text);
                 }
                 if (ev.id.len > 0) {
                     self.finishAnonymousAssistantIfOpen();
-                    const existed = self.assistant_items.contains(ev.id);
-                    if (!existed) {
+                    if (previous == null) {
                         self.finishOpenTextItems(&self.assistant_items, "assistant", "", ev.id);
                     }
                     const gop = self.assistant_items.getOrPut(self.a, ev.id) catch return;
@@ -457,22 +460,13 @@ const LiveSink = struct {
                     } else {
                         gop.value_ptr.done = false;
                     }
+                    gop.value_ptr.phase = phase;
                     gop.value_ptr.buf.appendSlice(self.a, ev.text) catch return;
                     const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
                     if (newly_started or now_ms - gop.value_ptr.last_persist_ms >= stream_persist_interval_ms) {
                         gop.value_ptr.dirty = false;
                         gop.value_ptr.last_persist_ms = now_ms;
-                        self.upsertEntry(
-                            gop.value_ptr.id[0..gop.value_ptr.id_len],
-                            gop.value_ptr.seq,
-                            "assistant",
-                            "",
-                            gop.value_ptr.buf.items,
-                            "inProgress",
-                            gop.value_ptr.started_at[0..gop.value_ptr.started_len],
-                            "",
-                            null,
-                        );
+                        self.persistTextItem(gop.value_ptr, "assistant", "", "");
                     } else {
                         gop.value_ptr.dirty = true;
                     }
@@ -489,6 +483,7 @@ const LiveSink = struct {
                     self.assistant_started_len = ts.len;
                     self.setItemId(&self.assistant_item_id, "");
                 }
+                self.assistant_phase = phase;
                 self.assistant_buf.appendSlice(self.a, ev.text) catch return;
                 const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
                 if (newly_started or now_ms - self.last_assistant_persist_ms >= stream_persist_interval_ms) {
@@ -503,7 +498,7 @@ const LiveSink = struct {
                         "inProgress",
                         self.assistant_started_at[0..self.assistant_started_len],
                         "",
-                        null,
+                        .{ .phase = self.assistant_phase },
                     );
                 } else {
                     self.assistant_dirty = true;
@@ -512,78 +507,58 @@ const LiveSink = struct {
             .text_end => {
                 if (self.stream_span_start_ms > 0) self.noteStreamDelta();
                 self.finishReasoningIfOpen();
-                if (ev.id.len > 0) {
-                    if (self.assistant_items.getPtr(ev.id)) |item| {
-                        if (item.buf.items.len == 0 and ev.text.len > 0) {
-                            self.outcome.text_bytes += ev.text.len;
-                            item.buf.appendSlice(self.a, ev.text) catch {};
-                        }
-                        if (!item.done or item.dirty) {
-                            item.done = true;
-                            item.dirty = false;
-                            self.closeStreamSpan();
-                            var end_buf: [32]u8 = undefined;
-                            const ended = formatIsoNowBuf(&end_buf);
-                            self.upsertEntry(
-                                item.id[0..item.id_len],
-                                item.seq,
-                                "assistant",
-                                "",
-                                item.buf.items,
-                                "completed",
-                                item.started_at[0..item.started_len],
-                                ended,
-                                null,
-                            );
-                        }
-                    } else if (self.assistant_seq != 0) {
-                        if (self.assistant_buf.items.len == 0 and ev.text.len > 0) {
-                            self.outcome.text_bytes += ev.text.len;
-                            self.assistant_buf.appendSlice(self.a, ev.text) catch {};
-                        }
-                        self.finishAnonymousAssistantIfOpen();
-                    } else {
-                        self.closeStreamSpan();
-                        if (ev.text.len > 0) {
-                            self.outcome.text_bytes += ev.text.len;
-                            const seq = self.allocSeq();
-                            var item: TextItemState = .{ .seq = seq, .done = true };
-                            const eid = std.fmt.bufPrint(&item.id, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
-                            item.id_len = eid.len;
-                            const ts = formatIsoNowBuf(&item.started_at);
-                            item.started_len = ts.len;
-                            self.upsertEntry(item.id[0..item.id_len], seq, "assistant", "", ev.text, "completed", ts, ts, null);
-                            if (self.a.dupe(u8, ev.id)) |k_dup| {
-                                item.buf.appendSlice(self.a, ev.text) catch {};
-                                self.assistant_items.put(self.a, k_dup, item) catch {
-                                    self.a.free(k_dup);
-                                    item.buf.deinit(self.a);
-                                };
-                            } else |_| {}
-                        }
+                var phase = ev.phase;
+                const tracked = if (ev.id.len != 0) self.assistant_items.getPtr(ev.id) else null;
+                if (tracked) |item| {
+                    // The provider may only identify the phase on completion,
+                    // even after a later item has closed this one provisionally.
+                    phase = phase orelse item.phase;
+                    if (item.buf.items.len == 0 and ev.text.len > 0) {
+                        self.outcome.text_bytes += ev.text.len;
+                        item.buf.appendSlice(self.a, ev.text) catch {};
+                        item.dirty = true;
+                    }
+                    if (!item.done or item.dirty or phase != item.phase) {
+                        if (!item.done) self.closeStreamSpan();
+                        item.done = true;
+                        item.dirty = false;
+                        item.phase = phase;
+                        var end_buf: [32]u8 = undefined;
+                        self.persistTextItem(item, "assistant", "", formatIsoNowBuf(&end_buf));
                     }
                 } else if (self.assistant_seq != 0) {
+                    phase = phase orelse self.assistant_phase;
+                    self.assistant_phase = phase;
                     if (self.assistant_buf.items.len == 0 and ev.text.len > 0) {
                         self.outcome.text_bytes += ev.text.len;
                         self.assistant_buf.appendSlice(self.a, ev.text) catch {};
                     }
                     self.finishAnonymousAssistantIfOpen();
-                } else if (self.hasOpenTextItems(&self.assistant_items)) {
+                } else if (ev.id.len == 0 and self.hasOpenTextItems(&self.assistant_items)) {
                     self.finishOpenTextItems(&self.assistant_items, "assistant", "", "");
                 } else {
                     self.closeStreamSpan();
                     if (ev.text.len > 0) {
                         self.outcome.text_bytes += ev.text.len;
                         const seq = self.allocSeq();
-                        var eid_buf: [64]u8 = undefined;
-                        const eid = std.fmt.bufPrint(&eid_buf, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
-                        var ts_buf: [32]u8 = undefined;
-                        const ts = formatIsoNowBuf(&ts_buf);
-                        self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, null);
+                        var item: TextItemState = .{ .seq = seq, .done = true, .phase = phase };
+                        const eid = std.fmt.bufPrint(&item.id, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
+                        item.id_len = eid.len;
+                        const ts = formatIsoNowBuf(&item.started_at);
+                        item.started_len = ts.len;
+                        self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, .{ .phase = phase });
+                        if (ev.id.len != 0) {
+                            const k_dup = self.a.dupe(u8, ev.id) catch return;
+                            item.buf.appendSlice(self.a, ev.text) catch {};
+                            self.assistant_items.put(self.a, k_dup, item) catch {
+                                self.a.free(k_dup);
+                                item.buf.deinit(self.a);
+                            };
+                        }
                     }
                 }
                 if (self.watchdog) |wd| {
-                    if (ev.interim) wd.noteWorkingEvent() else wd.noteReplyEnd(self.outcome.text_bytes);
+                    if (phase == .commentary) wd.noteWorkingEvent() else wd.noteReplyEnd(self.outcome.text_bytes);
                 }
             },
             .reasoning_delta => {
@@ -621,17 +596,7 @@ const LiveSink = struct {
                     if (newly_started or now_ms - gop.value_ptr.last_persist_ms >= stream_persist_interval_ms) {
                         gop.value_ptr.dirty = false;
                         gop.value_ptr.last_persist_ms = now_ms;
-                        self.upsertEntry(
-                            gop.value_ptr.id[0..gop.value_ptr.id_len],
-                            gop.value_ptr.seq,
-                            "reasoning",
-                            "Thinking",
-                            gop.value_ptr.buf.items,
-                            "inProgress",
-                            gop.value_ptr.started_at[0..gop.value_ptr.started_len],
-                            "",
-                            null,
-                        );
+                        self.persistTextItem(gop.value_ptr, "reasoning", "Thinking", "");
                     } else {
                         gop.value_ptr.dirty = true;
                     }
@@ -662,7 +627,7 @@ const LiveSink = struct {
                         "inProgress",
                         self.reasoning_started_at[0..self.reasoning_started_len],
                         "",
-                        null,
+                        .{},
                     );
                 } else {
                     self.reasoning_dirty = true;
@@ -682,17 +647,7 @@ const LiveSink = struct {
                             self.closeStreamSpan();
                             var end_buf: [32]u8 = undefined;
                             const ended = formatIsoNowBuf(&end_buf);
-                            self.upsertEntry(
-                                item.id[0..item.id_len],
-                                item.seq,
-                                "reasoning",
-                                "Thinking",
-                                item.buf.items,
-                                "completed",
-                                item.started_at[0..item.started_len],
-                                ended,
-                                null,
-                            );
+                            self.persistTextItem(item, "reasoning", "Thinking", ended);
                         }
                     } else if (self.reasoning_seq != 0) {
                         if (self.reasoning_buf.items.len == 0 and ev.text.len > 0) {
@@ -710,7 +665,7 @@ const LiveSink = struct {
                             item.id_len = eid.len;
                             const ts = formatIsoNowBuf(&item.started_at);
                             item.started_len = ts.len;
-                            self.upsertEntry(item.id[0..item.id_len], seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, null);
+                            self.upsertEntry(item.id[0..item.id_len], seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, .{});
                             if (self.a.dupe(u8, ev.id)) |k_dup| {
                                 item.buf.appendSlice(self.a, ev.text) catch {};
                                 self.reasoning_items.put(self.a, k_dup, item) catch {
@@ -737,7 +692,7 @@ const LiveSink = struct {
                         const eid = std.fmt.bufPrint(&eid_buf, "{s}-reason-{d}", .{ self.run_id, seq }) catch "reason";
                         var ts_buf: [32]u8 = undefined;
                         const ts = formatIsoNowBuf(&ts_buf);
-                        self.upsertEntry(eid, seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, null);
+                        self.upsertEntry(eid, seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, .{});
                     }
                 }
                 if (self.watchdog) |wd| wd.noteActivity();
@@ -828,7 +783,7 @@ const LiveSink = struct {
                     st,
                     gop.value_ptr.started_at[0..gop.value_ptr.started_len],
                     ended,
-                    gop.value_ptr.exit_code,
+                    .{ .exit_code = gop.value_ptr.exit_code },
                 );
             },
             // A plan card, or a titled status card (Kind "event", e.g. compaction).
@@ -867,7 +822,7 @@ const LiveSink = struct {
                     st,
                     gop.value_ptr.started_at[0..gop.value_ptr.started_len],
                     ended,
-                    null,
+                    .{},
                 );
             },
             .usage => {
@@ -950,7 +905,7 @@ const LiveSink = struct {
                         if (self.usage_json.len > 0) self.a.free(self.usage_json);
                         self.usage_json = copy;
                     } else |_| {}
-                    self.upsertEntry(self.usage_id[0..self.usage_id_len], self.usage_seq, "usage", "Usage", ub.bytes(), "completed", "", "", null);
+                    self.upsertEntry(self.usage_id[0..self.usage_id_len], self.usage_seq, "usage", "Usage", ub.bytes(), "completed", "", "", .{});
                 }
             },
             .completed => {
@@ -966,7 +921,7 @@ const LiveSink = struct {
                     const eid = std.fmt.bufPrint(&eid_buf, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
                     var ts_buf: [32]u8 = undefined;
                     const ts = formatIsoNowBuf(&ts_buf);
-                    self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, null);
+                    self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, .{ .phase = .final_answer });
                 }
                 self.finishOpenTools("completed");
                 self.outcome.completed = true;
@@ -1019,22 +974,26 @@ const LiveSink = struct {
         return false;
     }
 
+    fn persistTextItem(self: *LiveSink, item: *const TextItemState, kind: []const u8, title: []const u8, ended: []const u8) void {
+        self.upsertEntry(
+            item.id[0..item.id_len],
+            item.seq,
+            kind,
+            title,
+            item.buf.items,
+            if (item.done) "completed" else "inProgress",
+            item.started_at[0..item.started_len],
+            ended,
+            .{ .phase = item.phase },
+        );
+    }
+
     fn flushDirtyTextItems(self: *LiveSink, map: *std.StringHashMapUnmanaged(TextItemState), kind: []const u8, title: []const u8) void {
         var it = map.valueIterator();
         while (it.next()) |item| {
             if (!item.dirty or item.done) continue;
             item.dirty = false;
-            self.upsertEntry(
-                item.id[0..item.id_len],
-                item.seq,
-                kind,
-                title,
-                item.buf.items,
-                "inProgress",
-                item.started_at[0..item.started_len],
-                "",
-                null,
-            );
+            self.persistTextItem(item, kind, title, "");
         }
     }
 
@@ -1053,17 +1012,7 @@ const LiveSink = struct {
                 ended = s;
                 break :blk s;
             };
-            self.upsertEntry(
-                kv.value_ptr.id[0..kv.value_ptr.id_len],
-                kv.value_ptr.seq,
-                kind,
-                title,
-                kv.value_ptr.buf.items,
-                "completed",
-                kv.value_ptr.started_at[0..kv.value_ptr.started_len],
-                ts,
-                null,
-            );
+            self.persistTextItem(kv.value_ptr, kind, title, ts);
         }
     }
 
@@ -1079,7 +1028,7 @@ const LiveSink = struct {
                 "inProgress",
                 self.assistant_started_at[0..self.assistant_started_len],
                 "",
-                null,
+                .{ .phase = self.assistant_phase },
             );
         }
         self.flushDirtyTextItems(&self.assistant_items, "assistant", "");
@@ -1094,7 +1043,7 @@ const LiveSink = struct {
                 "inProgress",
                 self.reasoning_started_at[0..self.reasoning_started_len],
                 "",
-                null,
+                .{},
             );
         }
         self.flushDirtyTextItems(&self.reasoning_items, "reasoning", "Thinking");
@@ -1113,7 +1062,7 @@ const LiveSink = struct {
                 "inProgress",
                 kv.value_ptr.started_at[0..kv.value_ptr.started_len],
                 "",
-                kv.value_ptr.exit_code,
+                .{ .exit_code = kv.value_ptr.exit_code },
             );
         }
     }
@@ -1133,9 +1082,10 @@ const LiveSink = struct {
                 "completed",
                 self.assistant_started_at[0..self.assistant_started_len],
                 ended,
-                null,
+                .{ .phase = self.assistant_phase },
             );
             self.assistant_seq = 0;
+            self.assistant_phase = null;
             self.assistant_buf.clearRetainingCapacity();
             self.setItemId(&self.assistant_item_id, "");
         }
@@ -1161,7 +1111,7 @@ const LiveSink = struct {
                 "completed",
                 self.reasoning_started_at[0..self.reasoning_started_len],
                 ended,
-                null,
+                .{},
             );
             self.reasoning_seq = 0;
             self.reasoning_buf.clearRetainingCapacity();
@@ -1192,7 +1142,7 @@ const LiveSink = struct {
                 status,
                 kv.value_ptr.started_at[0..kv.value_ptr.started_len],
                 ended,
-                kv.value_ptr.exit_code,
+                .{ .exit_code = kv.value_ptr.exit_code },
             );
         }
     }
@@ -1215,7 +1165,7 @@ const LiveSink = struct {
         status: []const u8,
         started_at: []const u8,
         ended_at: []const u8,
-        exit_code: ?i32,
+        extra: struct { exit_code: ?i32 = null, phase: ?shared.protocol.AssistantPhase = null },
     ) void {
         if (seq <= 0) return;
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -1233,12 +1183,13 @@ const LiveSink = struct {
         if (self.runtime_id.len > 0) rb.fieldString(self.a, &f, "Runtime", self.runtime_id) catch return;
         rb.fieldInt(self.a, &f, "Seq", seq) catch return;
         rb.fieldString(self.a, &f, "Kind", kind) catch return;
+        if (extra.phase) |phase| rb.fieldString(self.a, &f, "Phase", @tagName(phase)) catch return;
         if (title.len > 0) rb.fieldString(self.a, &f, "Title", title) catch return;
         rb.fieldString(self.a, &f, "Text", text) catch return;
         if (status.len > 0) rb.fieldString(self.a, &f, "Status", status) catch return;
         if (started_at.len > 0) rb.fieldString(self.a, &f, "StartedAt", started_at) catch return;
         if (ended_at.len > 0) rb.fieldString(self.a, &f, "EndedAt", ended_at) catch return;
-        if (exit_code) |ec| rb.fieldInt(self.a, &f, "ExitCode", @as(i64, ec)) catch return;
+        if (extra.exit_code) |ec| rb.fieldInt(self.a, &f, "ExitCode", @as(i64, ec)) catch return;
         rb.endObject(self.a) catch return;
 
         const ev_seq = self.daemon.store.upsertTimelineEntryWithEvent(
@@ -1756,15 +1707,27 @@ fn runCodexLive(
     defer daemon.allocator.free(settings_snap);
     var child_env = try buildChildEnv(a);
     defer child_env.deinit();
+    try auth_probe.applyProfileSetting(a, &child_env, settings_snap, "codex", "CODEX_HOME");
     const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
     const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &child_env);
     defer if (route) |r| r.deinit(a);
     const effective_model = if (route) |r| (r.upstream_model orelse spec.model) else spec.model;
     const route_fp: u64 = if (route) |r| r.fingerprint else 0;
 
+    var host_env = try child_env.clone(a);
+    defer host_env.deinit();
+    // Reconcile/sync Codex home auth before warm-pool lookup so a refreshed token
+    // is already on disk for warm reuse and account switches never reuse stale servers.
+    if (daemon.data_dir.len > 0 and !std.mem.eql(u8, daemon.data_dir, ":memory:")) {
+        if (codex_profile.prepare(a, io, daemon.data_dir, .home, &host_env)) |prepared_home| {
+            a.free(prepared_home);
+        } else |_| {}
+    }
+    const auth_fp = codex_profile.authIdentityFingerprint(a, io, &host_env);
+
     const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
-    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}", .{
-        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp, @intFromBool(cua_enabled), daemon.data_dir,
+    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}\x00{x}", .{
+        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp, @intFromBool(cua_enabled), daemon.data_dir, auth_fp,
     });
     defer a.free(pool_key);
 
@@ -1894,6 +1857,7 @@ fn runCodexLive(
         } else {
             discardWarmEntry(a, daemon, spec, sink, entry);
         }
+        codex_profile.syncBack(a, io, daemon.data_dir, .home, &host_env);
     }
 
     var codex_rt = try reg.codex.CodexAdapter.init(a, exe);
@@ -2105,7 +2069,7 @@ fn runCodexLive(
                 pa.deinit(st.a);
                 return;
             };
-            pa.thread = std.Thread.spawn(.{}, waitAskThread, .{ st, pa }) catch null;
+            pa.thread = std.Thread.spawn(shared.worker_thread, waitAskThread, .{ st, pa }) catch null;
             if (pa.thread == null) {
                 pa.settled.store(true, .release);
                 _ = warm_pool.runtime_asks.remove(gate_a, &pa.card_id);
@@ -2776,17 +2740,16 @@ fn prepareAgyProfileDirAlloc(
 
     const real_app = try std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli" });
     defer a.free(real_app);
-    for ([_][]const u8{ "antigravity-oauth-token", "installation_id", "bin", "builtin" }) |name| {
+    const tokens = @import("credential_files.zig").agy_tokens;
+    for (tokens ++ [_][]const u8{ "installation_id", "bin", "builtin" }, 0..) |name, i| {
         const src = try std.fs.path.join(a, &.{ real_app, name });
         defer a.free(src);
         const dst = try std.fs.path.join(a, &.{ app_dir, name });
         defer a.free(dst);
         if (std.Io.Dir.cwd().statFile(io, src, .{})) |_| {
             ensureSymlinkPath(io, src, dst);
-        } else |_| {
-            if (std.mem.eql(u8, name, "antigravity-oauth-token")) {
-                removeSymlinkIfExists(io, dst);
-            }
+        } else |err| {
+            if (i < tokens.len and err == error.FileNotFound) removeSymlinkIfExists(io, dst);
         }
     }
 
@@ -2828,6 +2791,40 @@ fn prepareAgyProfileDirAlloc(
 
     const brain_dir = try std.fs.path.join(a, &.{ state_root, "brain" });
     return .{ .gemini_dir = gemini_dir, .brain_dir = brain_dir };
+}
+
+test "AGY ACP links the same unified and legacy credentials as the probe and drops stale links" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const host = ".gemini/antigravity-cli/";
+    const acp = "profiles/runtime-profiles/agy/acp/antigravity-cli/";
+    const unified = "antigravity-oauth-token-unified";
+    const legacy = "antigravity-oauth-token";
+    try tmp.dir.createDirPath(io, host);
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ unified, .data = "unified" });
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(home);
+    const data = try std.fs.path.join(a, &.{ home, "profiles" });
+    defer a.free(data);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    var first = (try prepareAgyProfileDirAlloc(a, io, data, &env, "")).?;
+    defer first.deinit(a);
+    try t.expectEqual(.sym_link, (try tmp.dir.statFile(io, acp ++ unified, .{ .follow_symlinks = false })).kind);
+    const token = try tmp.dir.readFileAlloc(io, acp ++ unified, a, .limited(64));
+    defer a.free(token);
+    try t.expectEqualStrings("unified", token);
+    try tmp.dir.deleteFile(io, host ++ unified);
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ legacy, .data = "legacy" });
+    var second = (try prepareAgyProfileDirAlloc(a, io, data, &env, "")).?;
+    defer second.deinit(a);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, acp ++ unified, .{ .follow_symlinks = false }));
+    try t.expectEqual(.sym_link, (try tmp.dir.statFile(io, acp ++ legacy, .{ .follow_symlinks = false })).kind);
 }
 
 /// How a turn gets the earlier conversation of its thread.
@@ -4041,7 +4038,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                 sink.finishReasoningIfOpen();
                 sink.finishAssistantIfOpen();
                 const seq = sink.allocSeq();
-                sink.upsertEntry(approval_id, seq, "approval", ptitle, pkind, "pending", ts, "", null);
+                sink.upsertEntry(approval_id, seq, "approval", ptitle, pkind, "pending", ts, "", .{});
                 publishOpenCodeApproval(a, daemon, spec, approval_id, "pending", ptitle, pkind, &digest, "", ts);
                 const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5 * 60 * 1000;
                 const final_dec: core.ApprovalDecision = while (true) {
@@ -4059,7 +4056,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                 };
                 var end_buf: [32]u8 = undefined;
                 const ended = formatIsoNowBuf(&end_buf);
-                sink.upsertEntry(approval_id, seq, "approval", ptitle, pkind, state, ts, ended, null);
+                sink.upsertEntry(approval_id, seq, "approval", ptitle, pkind, state, ts, ended, .{});
                 publishOpenCodeApproval(a, daemon, spec, approval_id, state, ptitle, pkind, &digest, @tagName(final_dec), ended);
                 break :blk final_dec;
             };
@@ -4205,7 +4202,7 @@ pub fn runOpenCodeEphemeral(
         }
     };
     var watch: Watch = .{ .pid = child.id, .timeout_ms = timeout_ms };
-    const watch_thread = std.Thread.spawn(.{}, Watch.run, .{&watch}) catch null;
+    const watch_thread = std.Thread.spawn(shared.worker_thread, Watch.run, .{&watch}) catch null;
     defer {
         watch.done.store(true, .release);
         if (watch_thread) |t| t.join();
@@ -4536,10 +4533,11 @@ pub fn buildClaudeUserMessageAlloc(
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
 
-    const settings_snap = daemon.snapshotSettingsJsonAlloc() catch try a.dupe(u8, "{}");
-    defer a.free(settings_snap);
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
     var probe_env = try buildChildEnv(a);
     defer probe_env.deinit();
+    try auth_probe.applyProfileSetting(a, &probe_env, settings_snap, "claude", "CLAUDE_CONFIG_DIR");
     const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
     const claude_route = try providers.claudeRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &probe_env);
     defer if (claude_route) |r| r.deinit(a);
@@ -4547,14 +4545,14 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     const eff_model: []const u8 = if (claude_route) |r| r.upstream_model else spec.model;
 
     const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
-    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp, @intFromBool(cua_enabled) });
+    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp, @intFromBool(cua_enabled), probe_env.get("CLAUDE_CONFIG_DIR") orelse "" });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
             if (warm_pool.acquire(pool_key)) |warm| break :blk warm;
         }
-        var env = try buildChildEnv(a);
+        var env = try probe_env.clone(a);
         defer env.deinit();
         warm_pool.applyFastStartupEnv(&env);
         if (claude_route) |r| {
@@ -4865,17 +4863,18 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     const io = @import("../workspace/workspace.zig").sharedProcIo();
     const thinking = mapEffortToPiThinking(spec.effort);
 
-    const settings_snap = daemon.snapshotSettingsJsonAlloc() catch try a.dupe(u8, "{}");
-    defer a.free(settings_snap);
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
     var probe_env = try buildChildEnv(a);
     defer probe_env.deinit();
+    try auth_probe.applyProfileSetting(a, &probe_env, settings_snap, "pi", "PI_CODING_AGENT_DIR");
     const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
     const pi_route = try providers.piRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &probe_env);
     defer if (pi_route) |r| r.deinit(a);
     const route_fp: u64 = if (pi_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (pi_route) |r| r.upstream_model else spec.model;
 
-    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, thinking, route_fp });
+    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, thinking, route_fp, probe_env.get("PI_CODING_AGENT_DIR") orelse "" });
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -4886,7 +4885,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
                 break :blk warm;
             }
         }
-        var env = try buildChildEnv(a);
+        var env = try probe_env.clone(a);
         defer env.deinit();
         warm_pool.applyFastStartupEnv(&env);
         try env.put("PYTHONUTF8", "1");
@@ -5488,7 +5487,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             "Run failed";
         var ts_buf: [32]u8 = undefined;
         const ts = formatIsoNowBuf(&ts_buf);
-        sink.upsertEntry(eid, seq, "result", final_state, msg, final_state, ts, ts, null);
+        sink.upsertEntry(eid, seq, "result", final_state, msg, final_state, ts, ts, .{});
     }
 
     // Persist final Run state + bound ProviderID on thread + emit RunFinished (fenced by writer epoch!).
@@ -7465,8 +7464,8 @@ test "LiveSink + TurnStallWatchdog tracks open command tools across runtimes and
 
     // Earlier hung shell tool stays open while final reply streams.
     LiveSink.onEvent(&sink, .{ .kind = .tool_start, .id = "bash-1", .title = "Bash · rg -i foo", .status = "inProgress" });
-    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "Running the tests.", .interim = true });
-    LiveSink.onEvent(&sink, .{ .kind = .text_end, .interim = true });
+    LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "Running the tests.", .phase = .commentary });
+    LiveSink.onEvent(&sink, .{ .kind = .text_end });
     try io.sleep(.fromMilliseconds(180), .awake);
     try std.testing.expect(!wd.isSettled());
     try std.testing.expect(!ist.interrupted.load(.acquire));
@@ -7669,6 +7668,68 @@ test "applyDeferredHandoffAlloc preserves leading kephal context prefixes and co
     try std.testing.expect(std.mem.indexOf(u8, rendered, "<session_handoff source_agent=\"Codex\" target_agent=\"Claude Code\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Pooled WinHTTP session handle.") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Now optimize parallel handoff") != null);
+}
+
+test "Codex message phases survive coalescing, late completion, SQLite history and timeline deltas" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try Daemon.init(a, ":memory:", "test", "test", "/tmp/kephal-reply-test");
+    defer d.deinit();
+    try d.store.upsertProject("p", "/repo", "{\"ID\":\"p\",\"Path\":\"/repo\"}");
+    const thread = "{\"ID\":\"t\",\"ProjectID\":\"p\"}";
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "", thread, thread);
+    var live: LiveSink = .{ .a = a, .daemon = d, .thread_id = "t", .run_id = "r", .runtime_id = "codex" };
+    defer live.deinit();
+    var adapter = try reg.codex.CodexAdapter.init(a, "codex");
+    defer adapter.deinit();
+    var tracker: reg.codex.TurnUsage = .{};
+    const sink: core.TurnSink = .{ .ctx = &live, .emit_fn = LiveSink.onEvent };
+    const start =
+        \\{"method":"item/started","params":{"item":{"id":"p","type":"agentMessage","phase":"commentary"}}}
+        \\{"method":"item/agentMessage/delta","params":{"delta":"Running"}}
+        \\{"method":"item/agentMessage/delta","params":{"delta":" tests."}}
+    ;
+    var lines = std.mem.tokenizeScalar(u8, start, '\n');
+    while (lines.next()) |line| try adapter.handleNotificationLine(line, sink, &tracker);
+    sink.emit(.{ .kind = .stream_pause });
+    const raw_live = try d.store.queryThreadTimelineRaw("t", 0, 10);
+    defer d.store.allocator.free(raw_live);
+    const streaming = try shared.protocol.parse([]const shared.protocol.Entry, a, raw_live);
+    defer streaming.deinit();
+    try t.expectEqual(1, streaming.value.len);
+    try t.expect(streaming.value[0].Phase == .commentary);
+    try t.expectEqualStrings("inProgress", streaming.value[0].Status);
+    try t.expectEqualStrings("Running tests.", streaming.value[0].Text);
+    const cursor = try d.store.maxEventSeq();
+
+    const end =
+        \\{"method":"item/completed","params":{"item":{"id":"p","type":"agentMessage","text":"Running tests."}}}
+        \\{"method":"item/agentMessage/delta","params":{"itemId":"late","delta":"Checking."}}
+        \\{"method":"item/agentMessage/delta","params":{"itemId":"answer","delta":"Passed."}}
+        \\{"method":"item/completed","params":{"item":{"id":"late","type":"agentMessage","phase":"commentary","text":"Checking."}}}
+        \\{"method":"item/completed","params":{"item":{"id":"answer","type":"agentMessage","phase":"final_answer","text":"Passed."}}}
+        \\{"method":"item/completed","params":{"item":{"id":"extra","type":"agentMessage","delivery":"async","text":"Async."}}}
+        \\{"method":"turn/completed","params":{"turn":{"status":"completed"}}}
+    ;
+    lines = std.mem.tokenizeScalar(u8, end, '\n');
+    while (lines.next()) |line| try adapter.handleNotificationLine(line, sink, &tracker);
+    const delta = (try d.store.changedTimelineEntriesAlloc("t", cursor)) orelse return error.ExpectedDelta;
+    defer d.store.allocator.free(delta);
+    const history = try d.store.queryThreadTimelineRaw("t", 0, 10);
+    defer d.store.allocator.free(history);
+    for ([_][]const u8{ delta, history }) |json| {
+        const result = try shared.protocol.parse([]const shared.protocol.Entry, a, json);
+        defer result.deinit();
+        try t.expectEqual(4, result.value.len);
+        const phases = [_]shared.protocol.AssistantPhase{ .commentary, .commentary, .final_answer, .commentary };
+        for (result.value, phases) |entry, phase| {
+            try t.expectEqualStrings("assistant", entry.Kind);
+            try t.expectEqualStrings("completed", entry.Status);
+            try t.expectEqual(phase, entry.Phase.?);
+        }
+        try t.expectEqualStrings("Passed.", result.value[2].Text);
+        try t.expectEqualStrings(streaming.value[0].ID, result.value[0].ID);
+    }
 }
 
 test "LiveSink keeps item-tracked assistant message intact when background or unseen tools interleave mid-sentence" {

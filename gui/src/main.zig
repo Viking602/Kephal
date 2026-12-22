@@ -243,9 +243,28 @@ const Host = struct {
         was_idle: bool = true,
         last_unchanged: bool = false,
         input: u64 = 0,
-        idle_trim_at: i64 = 0,
-        idle_trimmed: bool = true,
+        trim: IdleTrim = .{},
         arbiter: motion.ProMotionArbiter = .{},
+    };
+
+    // One wake per settled frame sequence. Some compositor surfaces must
+    // remain live while visible, so their presence cannot re-arm this timer.
+    const IdleTrim = struct {
+        dirty: bool = false,
+        deadline: i64 = 0,
+        const delay_ms = 2500;
+
+        fn arm(t: *IdleTrim, now: i64, frequency: i64) bool {
+            if (!t.dirty or t.deadline != 0) return false;
+            t.deadline = now + @divTrunc(frequency * delay_ms, 1000);
+            return true;
+        }
+
+        fn take(t: *IdleTrim, now: i64) bool {
+            if (t.deadline == 0 or now < t.deadline) return false;
+            t.* = .{};
+            return true;
+        }
     };
 
     fn dispatch(h: *Host, loop: *Loop, frame_due: bool) !u32 {
@@ -313,17 +332,13 @@ const Host = struct {
             loop.was_visible = false;
             loop.was_idle = true;
             loop.last_unchanged = false;
-            loop.idle_trim_at = 0;
-            loop.idle_trimmed = true;
+            loop.trim = .{};
             loop.arbiter.reset();
             if (!h.bounds_dirty) h.window.cancelWake();
             return .idle;
         }
-        const now_ticks_for_trim = kit.platform.now();
         var consumed_idle_trim_timer = false;
-        if (timer_fired and loop.idle_trim_at != 0 and now_ticks_for_trim >= loop.idle_trim_at) {
-            loop.idle_trim_at = 0;
-            loop.idle_trimmed = true;
+        if (timer_fired and loop.trim.take(kit.platform.now())) {
             d.reclaimIdle();
             if (d.c.next_wake_at == 0) consumed_idle_trim_timer = true;
         }
@@ -406,7 +421,9 @@ const Host = struct {
             loop.last_unchanged = mode == .unchanged;
             if (d.c.serial != serial) {
                 loop.was_idle = false;
-                loop.idle_trimmed = false;
+                // endFrame can cancel the previous wake even when the new
+                // frame immediately settles (e.g. one pointer move).
+                loop.trim = .{ .dirty = true };
             }
             // Actions run after paint. Start the new surface or overlay before sleeping again.
             if (d.c.requested and (was_cli != d.work.surface.usesSessions() or (!had_overlay and d.overlay()))) {
@@ -433,15 +450,13 @@ const Host = struct {
         if (range.isIdle()) {
             loop.was_idle = true;
             loop.last_unchanged = false;
-            if (h.sample_seconds == 0 and d.wave == null and loop.idle_trim_at == 0 and d.c.next_wake_at == 0) {
-                const needs_gpu_trim = if (d.c.renderer) |r| r.hasTransientMemory() else false;
-                if (needs_gpu_trim or !loop.idle_trimmed) {
-                    loop.idle_trim_at = kit.platform.now() + @divTrunc(h.window.frequency * 25, 10);
-                    h.window.scheduleWakeAfterMs(2500);
-                }
+            if (!h.smoke_mode and d.wave == null and d.c.next_wake_at == 0 and
+                loop.trim.arm(kit.platform.now(), h.window.frequency))
+            {
+                h.window.scheduleWakeAfterMs(IdleTrim.delay_ms);
             }
         } else {
-            loop.idle_trim_at = 0;
+            loop.trim.deadline = 0;
         }
         return range;
     }
@@ -838,7 +853,7 @@ pub fn main(init: std.process.Init) !void {
     if (opts.smoke) {
         initial_win.width = 1440;
         initial_win.height = 900;
-    } else if (app.prefs.load(a, init.io, dir)) |saved| {
+    } else if (app.prefs.load(std.heap.c_allocator, init.io, dir)) |saved| {
         saved_prefs = saved;
         saved_thread = saved.value.Thread;
         initial_win = initialWindowFromPrefs(saved.value, kit.platform.systemPrefersDark());
@@ -870,15 +885,6 @@ pub fn main(init: std.process.Init) !void {
         } else |_| {}
     }
 
-    // Load persisted Vulkan pipeline cache (if present) so cold shader compilation is skipped.
-    var pipeline_cache_bytes: ?[]u8 = null;
-    defer if (pipeline_cache_bytes) |b| std.heap.c_allocator.free(b);
-    if (!opts.smoke and builtin.os.tag == .linux) {
-        if (std.fs.path.join(a, &.{ dir, "vk-pipeline-cache.bin" })) |cache_path| {
-            pipeline_cache_bytes = std.Io.Dir.cwd().readFileAlloc(init.io, cache_path, std.heap.c_allocator, .limited(32 << 20)) catch null;
-        } else |_| {}
-    }
-
     initial_win.defer_show = builtin.os.tag == .windows and !opts.smoke;
     host.window.openConfigured(&host, Host.event, opts.smoke, initial_win) catch |err| {
         logGuiError(init.io, dir, "startup.window_open", err);
@@ -891,9 +897,19 @@ pub fn main(init: std.process.Init) !void {
     profile_freq = host.window.frequency;
     profMark(host.window.frequency, "window.openConfigured");
     const size = host.window.size();
-    const renderer = kit.gpu.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes) catch |err| {
-        logGuiError(init.io, dir, "startup.renderer_open", err);
-        return err;
+    const renderer = blk: {
+        // vkCreatePipelineCache consumes its initial data synchronously.
+        var pipeline_cache_bytes: ?[]u8 = null;
+        defer if (pipeline_cache_bytes) |b| std.heap.c_allocator.free(b);
+        if (!opts.smoke and builtin.os.tag == .linux) {
+            if (std.fs.path.join(a, &.{ dir, "vk-pipeline-cache.bin" })) |cache_path| {
+                pipeline_cache_bytes = std.Io.Dir.cwd().readFileAlloc(init.io, cache_path, std.heap.c_allocator, .limited(32 << 20)) catch null;
+            } else |_| {}
+        }
+        break :blk kit.gpu.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes) catch |err| {
+            logGuiError(init.io, dir, "startup.renderer_open", err);
+            return err;
+        };
     };
     defer renderer.close();
     renderer.direct_window = switch (builtin.os.tag) {
@@ -905,7 +921,9 @@ pub fn main(init: std.process.Init) !void {
         renderer.backend.target.mailbox = std.mem.eql(u8, value, "MAILBOX");
         renderer.backend.target.stale = true;
     };
-    var d = root.Desktop.init(std.heap.c_allocator, init.io, desktopConfig(opts, dir, exe), renderer) catch |err| {
+    const prefs = saved_prefs;
+    saved_prefs = null;
+    var d = root.Desktop.initWithPrefs(std.heap.c_allocator, init.io, desktopConfig(opts, dir, exe), renderer, prefs) catch |err| {
         logGuiError(init.io, dir, "startup.desktop_init", err);
         return err;
     };
@@ -949,6 +967,22 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 }
+test "idle trim runs once per settled sequence, including after a replacement frame" {
+    const t = std.testing;
+    var trim: Host.IdleTrim = .{};
+    try t.expect(!trim.arm(10, 1000));
+    trim = .{ .dirty = true };
+    try t.expect(trim.arm(100, 1000));
+    try t.expect(!trim.arm(200, 1000));
+    try t.expect(!trim.take(2599));
+    trim = .{ .dirty = true };
+    try t.expect(trim.arm(2600, 1000));
+    try t.expect(!trim.take(2600));
+    try t.expect(trim.take(5100));
+    try t.expect(!trim.take(5101));
+    try t.expect(!trim.arm(5102, 1000));
+}
+
 test "desktop flags validate missing paths and support offline mode" {
     const opts = try Opts.parse(&.{ "--data-dir", "custom", "--daemon-exe", "daemon", "--no-daemon" });
     try std.testing.expectEqualStrings("custom", opts.dir.?);

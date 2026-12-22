@@ -104,7 +104,7 @@ pub const Manager = struct {
             j.cancel.store(false, .release);
             j.method = method;
             j.upgrade = params.Upgrade;
-            j.thread = try std.Thread.spawn(.{}, worker, .{ self, daemon, rt, settings });
+            j.thread = try std.Thread.spawn(@import("shared").worker_thread, worker, .{ self, daemon, rt, settings });
             j.result = .{ .state = .running };
         }
         // A finishing worker may still be publishing its event under actor_mu.

@@ -565,6 +565,36 @@ pub const Run = struct {
     Delegations: ?[]const AgentMention = null,
 };
 
+/// Only set for assistant text when the runtime identifies its role in the
+/// turn. An item's completion status alone does not make it the final answer.
+pub const AssistantPhase = enum { commentary, final_answer };
+
+/// Feed visible assistant items of one run in timeline order. Use indices
+/// from the full list so tools and user messages break untagged text blocks.
+pub const TurnReply = struct {
+    last: ?usize = null,
+    first_legacy: usize = 0,
+    explicit: bool = false,
+
+    pub fn observe(self: *TurnReply, index: usize, phase: ?AssistantPhase) void {
+        if (phase == .final_answer) {
+            self.explicit = true;
+            self.last = index;
+        } else if (!self.explicit) {
+            // Some providers split a reply into adjacent untagged messages.
+            // A trailing progress update cannot stand in for a missing reply.
+            if (self.last == null or self.last.? + 1 != index) self.first_legacy = index;
+            self.last = if (phase == null) index else null;
+        }
+    }
+
+    pub fn includes(self: TurnReply, index: usize, phase: ?AssistantPhase) bool {
+        if (self.explicit) return phase == .final_answer;
+        const last = self.last orelse return false;
+        return phase == null and index >= self.first_legacy and index <= last;
+    }
+};
+
 pub const Entry = struct {
     ID: String = "",
     ThreadID: String = "",
@@ -572,6 +602,7 @@ pub const Entry = struct {
     Runtime: String = "",
     Seq: i64 = 0,
     Kind: String = "",
+    Phase: ?AssistantPhase = null,
     Title: String = "",
     Status: String = "",
     Text: String = "",
@@ -781,6 +812,27 @@ pub const UpdaterStatusState = struct {
     check: UpdaterCheck = .{},
     job: ?UpdaterJob = null,
 };
+
+test "turn reply requires an answer and prefers explicit parts to untagged messages" {
+    const t = std.testing;
+    var reply: TurnReply = .{};
+    reply.observe(0, null);
+    reply.observe(2, null);
+    reply.observe(3, null);
+    try t.expect(!reply.includes(0, null));
+    try t.expect(reply.includes(2, null) and reply.includes(3, null));
+    reply.observe(4, .commentary);
+    try t.expect(reply.last == null);
+    try t.expect(!reply.includes(4, .commentary));
+    reply.observe(5, null);
+    reply.observe(6, .final_answer);
+    reply.observe(8, .final_answer);
+    reply.observe(9, .commentary);
+    reply.observe(10, null);
+    try t.expectEqual(8, reply.last.?);
+    try t.expect(reply.includes(6, .final_answer) and reply.includes(8, .final_answer));
+    try t.expect(!reply.includes(5, null) and !reply.includes(10, null));
+}
 
 test "golden RPC fixtures parse cleanly into shared protocol structs" {
     const a = std.testing.allocator;

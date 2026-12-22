@@ -240,7 +240,6 @@ pub const State = struct {
     site_data_loading: bool = false,
     dismissed_downloads_strip: bool = false,
     caches: std.ArrayList(TabCache) = .empty,
-    scratch: std.ArrayList(u8) = .empty,
     renderer: ?*R = null,
     synced_tab: ?u64 = null,
     synced_url: u64 = 0,
@@ -278,12 +277,27 @@ pub const State = struct {
     pub fn deinit(self: *State) void {
         for (self.caches.items) |*entry| entry.deinit(self.a, self.renderer);
         self.caches.deinit(self.a);
-        self.scratch.deinit(self.a);
         self.address.deinit();
         self.find.deinit();
         self.newtab_search.deinit();
         self.dialog_input.deinit();
         self.* = undefined;
+    }
+
+    // After submission, prefer one complete representation per inactive tab.
+    // A pending publication owns its pixels until upload. Otherwise the GPU
+    // has the latest frame and the CPU copy only helps compare live updates.
+    pub fn trimFrames(self: *State, idle: bool) void {
+        for (self.caches.items) |*entry| {
+            if (entry.texture.handle == 0) continue;
+            const showing = self.active_tab == entry.tab_id and self.viewport_visible;
+            if (entry.pending == null) {
+                if (!showing or idle) entry.pixels.clearAndFree(self.a);
+            } else if (!showing and self.texture != entry.texture.handle) {
+                entry.texture.drop(self.renderer);
+                entry.uploaded_seq = null;
+            }
+        }
     }
 
     /// Drop page input, popovers and frame textures on a project boundary.
@@ -340,21 +354,20 @@ pub const State = struct {
         if (entry.pool == reader.pool) {
             if (latest) |seq| if (selected.seq <= seq) return false;
         }
-        const frame = (try reader.tryReadFrame(self.a, &self.scratch)) orelse return false;
-        const unchanged = entry.last_pixels_seq != null and frame.width == entry.last_width and
-            frame.height == entry.last_height and std.mem.eql(u8, entry.pixels.items, self.scratch.items);
+        var same_pixels = false;
+        const frame = (try reader.tryReadFrameComparing(self.a, &entry.pixels, &same_pixels)) orelse return false;
+        const unchanged = same_pixels and entry.last_pixels_seq != null and frame.width == entry.last_width and frame.height == entry.last_height;
         entry.last_pixels_seq = frame.seq;
         entry.last_width = frame.width;
         entry.last_height = frame.height;
         entry.pool = reader.pool;
         if (unchanged) return false;
-        std.mem.swap(std.ArrayList(u8), &entry.pixels, &self.scratch);
         entry.pending = .{ .seq = frame.seq, .width = frame.width, .height = frame.height };
         return true;
     }
 
     /// Call on the UI owner for each publication, before the producer reuses the
-    /// slot. The retained RGBA copy and GPU texture outlive the reader.
+    /// slot. Pending pixels are independent of the reader until GPU upload.
     pub fn publish(self: *State, c: *C, reader: *shm.Reader, notice: shm.EngineMsg, sink: Sink) !void {
         reader.selectFrame(notice) catch |err| {
             if (std.mem.eql(u8, notice.type, "shm_frame")) sink.emit(.{ .browser_frame_read = notice.frameRead() });
@@ -678,13 +691,10 @@ fn decodeFavicon(a: A, src: []const u8) !?rich.image_decode.DecodedImage {
     const bytes = try a.alloc(u8, len);
     defer a.free(bytes);
     decoder.decode(bytes, encoded) catch return null;
-    var image = rich.image_decode.decode(a, bytes) catch |err| switch (err) {
+    return rich.image_decode.decodeToFit(a, bytes, 64, 64, null) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
-    errdefer image.deinit(a);
-    try rich.image_decode.downscaleToFit(a, &image, 64, 64);
-    return image;
 }
 
 pub fn paintFavicon(c: *C, s: *State, tab: Record, r: Rect) !void {
@@ -1892,6 +1902,37 @@ test "the new-tab search box supports shortcuts before the engine creates a tab"
     try host.send(c, .{ .key_down = testKey('T', .{ .ctrl = true }) });
     try tester.advance(16);
     try t.expectEqual(1, host.new_tabs);
+}
+
+test "browser trim keeps pending pixels and the current texture across tab changes" {
+    const t = std.testing;
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    state.active_tab = 1;
+    state.viewport_visible = true;
+    state.texture = 11;
+    for (1..5) |id_value| {
+        const item = try state.cache(id_value);
+        try item.pixels.appendSlice(state.a, &.{ 1, 2, 3, 255 });
+        item.texture.handle = 10 + id_value;
+        item.uploaded_seq = 1;
+        if (id_value > 2) item.pending = .{ .seq = 2, .width = 1, .height = 1 };
+    }
+    (try state.cache(4)).texture.handle = 0;
+    state.trimFrames(false);
+    try t.expectEqual(4, (try state.cache(1)).pixels.items.len);
+    try t.expectEqual(0, (try state.cache(2)).pixels.capacity);
+    try t.expectEqual(12, (try state.cache(2)).texture.handle);
+    try t.expectEqual(0, (try state.cache(3)).texture.handle);
+    try t.expectEqual(null, (try state.cache(3)).uploaded_seq);
+    state.trimFrames(true);
+    try t.expectEqual(0, (try state.cache(1)).pixels.capacity);
+    try t.expectEqual(11, (try state.cache(1)).texture.handle);
+    for (3..5) |id_value| {
+        const item = try state.cache(id_value);
+        try t.expectEqual(2, item.pending.?.seq);
+        try t.expectEqualSlices(u8, &.{ 1, 2, 3, 255 }, item.pixels.items);
+    }
 }
 
 test "browser switching and hard reload stay within the visible tab list" {

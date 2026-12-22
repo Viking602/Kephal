@@ -341,7 +341,7 @@ pub const CefTab = struct {
 
     fn releaseBrowser(self: *CefTab, close_browser: bool) void {
         self.awake = false;
-        self.ring.release();
+        self.ring.release(self.backend.hub);
         if (self.pending_dialog_cb) |cb| {
             self.pending_dialog_cb = null;
             self.pending_dialog_id = 0;
@@ -1491,8 +1491,10 @@ pub const CefBackend = struct {
         self.download_tabs.put(self.a, tab_id, tab) catch return false;
 
         tab.keep_alive = false;
+        tab.awake = false;
         tab.setFocus(false);
         tab.setAwake(false);
+        tab.ring.release(self.hub);
         tab.answerPermission(tab.permission.id, false, true);
         if (tab.host) |h| {
             if (h.set_audio_muted) |f| f(h, 1);
@@ -1532,7 +1534,7 @@ pub const CefBackend = struct {
                 tab.setAwake(true);
             } else {
                 tab.setAwake(false);
-                tab.ring.release();
+                tab.ring.release(self.hub);
             }
         }
     }

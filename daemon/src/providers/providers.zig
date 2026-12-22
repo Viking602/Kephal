@@ -180,14 +180,14 @@ pub fn readCodexHostOAuthForAccountAlloc(a: Allocator, child_env: ?*const std.pr
     const io = std.Io.Threaded.global_single_threaded.io();
     const raw = std.Io.Dir.cwd().readFileAlloc(io, auth_path, a, .limited(256 * 1024)) catch return null;
     defer a.free(raw);
-    const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return null;
+    const Doc = @import("../runtime/credential_files.zig").CodexAuthFile;
+    const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const tokens = parsed.value.object.get("tokens") orelse return null;
-    if (tokens != .object) return null;
-    const access = qJsonStr(tokens.object, "access_token");
+    if (parsed.value.method() != .oauth) return null;
+    const tokens = parsed.value.tokens orelse return null;
+    const access = std.mem.trim(u8, tokens.access_token orelse "", " \t\r\n");
     if (access.len == 0) return null;
-    const acc_id = qJsonStr(tokens.object, "account_id");
+    const acc_id = std.mem.trim(u8, tokens.account_id orelse "", " \t\r\n");
     if (expected) |account| {
         const id = qJsonStr(account, "account_id");
         if (id.len > 0 and !std.mem.eql(u8, id, acc_id)) return error.CodexOAuthAccountChanged;
@@ -201,12 +201,9 @@ pub fn readCodexHostOAuthForAccountAlloc(a: Allocator, child_env: ?*const std.pr
                 return error.CodexOAuthAccountChanged;
         }
     }
-    return .{
-        .access_token = a.dupe(u8, access) catch return null,
-        .account_id = a.dupe(u8, acc_id) catch {
-            return null;
-        },
-    };
+    const owned = try a.dupe(u8, access);
+    errdefer a.free(owned);
+    return .{ .access_token = owned, .account_id = try a.dupe(u8, acc_id) };
 }
 
 pub const CodexOAuthEndpoint = struct {
@@ -844,7 +841,10 @@ fn relayTranslatedStream(comptime Translation: type, a: Allocator, cfd: std.c.fd
         fn start(self: *@This()) void {
             self.started = true;
             self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-            if (@hasDecl(Translation, "initial_event")) self.write(Translation.initial_event);
+            if (@hasDecl(Translation, "initialEvent")) {
+                const event = Translation.initialEvent();
+                self.write(&event);
+            }
         }
         fn finish(self: *@This()) void {
             if (self.failed or self.sse.done) return;
@@ -2147,6 +2147,19 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
     return rb.buf.toOwnedSlice(a);
 }
 
+// Claude uses the message ID as the boundary for per-message token usage.
+// Allocate once per response, including parallel requests on the same proxy.
+var anthropic_message_seq = std.atomic.Value(u64).init(0);
+const AnthropicMessageId = [36]u8;
+
+fn nextAnthropicMessageId() AnthropicMessageId {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var bytes: [16]u8 = undefined;
+    io.randomSecure(bytes[0..8]) catch std.mem.writeInt(i64, bytes[0..8], std.Io.Clock.real.now(io).toMilliseconds(), .big);
+    std.mem.writeInt(u64, bytes[8..], anthropic_message_seq.fetchAdd(1, .monotonic), .big);
+    return "msg_".* ++ std.fmt.bytesToHex(bytes, .lower);
+}
+
 fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, chat_body, .{});
     defer parsed.deinit();
@@ -2165,7 +2178,10 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
     };
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
-    try rb.appendRaw(a, "{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[");
+    const message_id = nextAnthropicMessageId();
+    try rb.appendRaw(a, "{\"id\":\"");
+    try rb.appendRaw(a, &message_id);
+    try rb.appendRaw(a, "\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[");
     var cf = true;
     if (text.len > 0 or tool_calls == null) {
         cf = false;
@@ -2210,7 +2226,12 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
 /// so interleaved tool-call argument chunks stay intact and emit as valid sequential Anthropic
 /// `tool_use` content blocks.
 const ChatToAnthropicSse = struct {
-    const initial_event = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_kephal\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
+    const start_prefix = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"";
+    const start_suffix = "\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
+
+    fn initialEvent() [start_prefix.len + @sizeOf(AnthropicMessageId) + start_suffix.len]u8 {
+        return start_prefix.* ++ nextAnthropicMessageId() ++ start_suffix.*;
+    }
 
     const ToolSlot = struct {
         slot: i64,
@@ -3108,7 +3129,7 @@ pub const PiRoute = struct {
 fn stageIsolatedPiDirAlloc(
     a: Allocator,
     data_dir: []const u8,
-    child_env: ?*const std.process.Environ.Map,
+    child_env: *const std.process.Environ.Map,
     slug: []const u8,
     models_json: []const u8,
 ) ![]u8 {
@@ -3116,24 +3137,18 @@ fn stageIsolatedPiDirAlloc(
     const dir = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "pi", "routed", slug });
     errdefer a.free(dir);
     try std.Io.Dir.cwd().createDirPath(io, dir);
-    // Copy host ~/.pi/agent/auth.json read-only into isolated dir (0-invasive to host files!).
-    const home: []const u8 = if (child_env) |ce|
-        (ce.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse ce.get("HOME") orelse "")
-    else if (std.c.getenv(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME")) |p|
-        std.mem.span(p)
-    else
-        "";
-    if (home.len > 0) {
-        if (std.fs.path.join(a, &.{ home, ".pi", "agent", "auth.json" })) |src_auth| {
-            defer a.free(src_auth);
-            if (std.Io.Dir.cwd().readFileAlloc(io, src_auth, a, .limited(256 * 1024))) |bytes| {
-                defer a.free(bytes);
-                if (std.fs.path.join(a, &.{ dir, "auth.json" })) |dst_auth| {
-                    defer a.free(dst_auth);
-                    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst_auth, .data = bytes }) catch {};
-                } else |_| {}
-            } else |_| {}
-        } else |_| {}
+    // Use the same source as Pi's status and login commands. A route may
+    // survive logout, so invalidate a stale copy even when HOME is absent.
+    const dst_auth = try std.fs.path.join(a, &.{ dir, "auth.json" });
+    defer a.free(dst_auth);
+    if (try @import("../runtime/auth.zig").piAgentDirAlloc(a, child_env)) |source| {
+        defer a.free(source);
+        const src_auth = try std.fs.path.join(a, &.{ source, "auth.json" });
+        defer a.free(src_auth);
+        if (!std.mem.eql(u8, src_auth, dst_auth))
+            try @import("../runtime/credential_files.zig").mirror(a, io, src_auth, dst_auth);
+    } else {
+        std.Io.Dir.cwd().deleteFile(io, dst_auth) catch |err| if (err != error.FileNotFound) return err;
     }
     const models_path = try std.fs.path.join(a, &.{ dir, "models.json" });
     defer a.free(models_path);
@@ -4315,6 +4330,80 @@ test "provider policy: custom providers serve all agents except agy and sanitize
     try std.testing.expect(jsonEnabled(mixed_models[1].object));
 }
 
+test "Pi routing mirrors the selected agent directory and clears stale credentials on logout" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".pi/agent");
+    try tmp.dir.createDirPath(io, "selected pi");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/agent/auth.json", .data = "default" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "selected pi/auth.json", .data = "selected" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const selected = try tmp.dir.realPathFileAlloc(io, "selected pi", a);
+    defer a.free(selected);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    const path = "runtime-profiles/pi/routed/test/auth.json";
+    for ([_][]const u8{ "default", "selected", "" }, 0..) |want, step| {
+        if (step == 1) try env.put("PI_CODING_AGENT_DIR", selected);
+        if (step == 2) try tmp.dir.deleteFile(io, "selected pi/auth.json");
+        const dir = try stageIsolatedPiDirAlloc(a, root, &env, "test", "{}");
+        defer a.free(dir);
+        if (want.len == 0) {
+            try t.expectError(error.FileNotFound, tmp.dir.access(io, path, .{}));
+        } else {
+            const bytes = try tmp.dir.readFileAlloc(io, path, a, .limited(128));
+            defer a.free(bytes);
+            try t.expectEqualStrings(want, bytes);
+        }
+    }
+    const raw = try tmp.dir.readFileAlloc(io, ".pi/agent/auth.json", a, .limited(128));
+    defer a.free(raw);
+    try t.expectEqualStrings("default", raw);
+}
+
+test "Claude bridge assigns distinct message IDs across successive JSON and SSE responses" {
+    const t = std.testing;
+    const upstream =
+        \\{"id":"same-upstream-id","choices":[{"message":{"content":"hello","tool_calls":[{"id":"call_A","function":{"name":"run","arguments":"{}"}}]}}]}
+    ;
+    var ids: [4]AnthropicMessageId = undefined;
+    for (&ids, 0..) |*id, i| {
+        const stream = i >= 2;
+        const start = if (stream) ChatToAnthropicSse.initialEvent() else undefined;
+        const body = if (stream) blk: {
+            const prefix = "event: message_start\ndata: ";
+            try t.expect(std.mem.startsWith(u8, &start, prefix));
+            try t.expect(std.mem.endsWith(u8, &start, "\n\n"));
+            break :blk start[prefix.len .. start.len - 2];
+        } else try translateChatResponseToAnthropicAlloc(t.allocator, upstream);
+        defer if (!stream) t.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, body, .{});
+        defer parsed.deinit();
+        const msg = if (stream) parsed.value.object.get("message").?.object else parsed.value.object;
+        const mid = msg.get("id").?.string;
+        try t.expect(std.mem.startsWith(u8, mid, "msg_"));
+        try t.expectEqual(id.len, mid.len);
+        for (ids[0..i]) |*prev| try t.expect(!std.mem.eql(u8, mid, prev));
+        @memcpy(id, mid);
+        try t.expectEqualStrings("assistant", msg.get("role").?.string);
+        const content = msg.get("content").?.array.items;
+        if (stream) {
+            try t.expectEqualStrings("message_start", parsed.value.object.get("type").?.string);
+            try t.expectEqual(0, content.len);
+            try t.expectEqual(0, msg.get("usage").?.object.get("output_tokens").?.integer);
+        } else {
+            try t.expectEqualStrings("hello", content[0].object.get("text").?.string);
+            try t.expectEqualStrings("call_A", content[1].object.get("id").?.string);
+            try t.expectEqualStrings("tool_use", msg.get("stop_reason").?.string);
+        }
+    }
+}
+
 test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and Codex<->Anthropic tools" {
     const a = std.testing.allocator;
 
@@ -4532,6 +4621,36 @@ test "provider policy: codexRouteAlloc and claudeRouteAlloc support all protocol
     try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"tools\":[{\"type\":\"function\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"tool_calls\":[{\"id\":\"call_1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"role\":\"tool\",\"tool_call_id\":\"call_1\"") != null);
+}
+
+test "Codex bridge never selects tokens left over from another login mode" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", root);
+    for ([_][]const u8{
+        "{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"fixture\",\"tokens\":{\"access_token\":\"old\"}}",
+        "{\"auth_mode\":\"personalAccessToken\",\"personal_access_token\":\"fixture\",\"tokens\":{\"access_token\":\"old\"}}",
+        "{\"other_sessions\":[{\"tokens\":{\"access_token\":\"inactive\"}}]}",
+        "{\"tokens\":{\"access_token\":\"  \"}}",
+    }) |raw| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = raw });
+        const result = readCodexHostOAuthAlloc(a, &env);
+        defer if (result) |auth| auth.deinit(a);
+        try t.expect(result == null);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data =
+        \\{"auth_mode":"chatgpt","OPENAI_API_KEY":"inactive","tokens":{"access_token":"active","account_id":"team"}}
+    });
+    const current = readCodexHostOAuthAlloc(a, &env) orelse return error.MissingActiveOAuth;
+    defer current.deinit(a);
+    try t.expectEqualStrings("active", current.access_token);
+    try t.expectEqualStrings("team", current.account_id);
 }
 
 test "provider policy: only Codex OAuth can be shared and is enabled by default" {

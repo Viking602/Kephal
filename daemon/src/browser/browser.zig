@@ -1300,7 +1300,7 @@ pub const BrowserManager = struct {
             }
             self.sendVisibleTabsLocked();
         }
-        self.reader_thread = std.Thread.spawn(.{}, controlReadLoop, .{self}) catch null;
+        self.reader_thread = std.Thread.spawn(shared.worker_thread, controlReadLoop, .{self}) catch null;
     }
 
     /// Use "fd" as the engine control channel: say hello, open the tabs that the engine

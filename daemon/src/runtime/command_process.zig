@@ -50,7 +50,7 @@ pub const Watch = struct {
             .deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms,
         };
         errdefer w.closeGroup();
-        w.thread = try std.Thread.spawn(.{}, monitor, .{w});
+        w.thread = try std.Thread.spawn(@import("shared").worker_thread, monitor, .{w});
     }
 
     fn closeGroup(w: *Watch) void {

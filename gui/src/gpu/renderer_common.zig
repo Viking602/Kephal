@@ -32,8 +32,29 @@ pub fn disjoint(alloc: std.mem.Allocator, fragments: *std.ArrayList(Scissor), re
     return result.items;
 }
 
+/// Retain at most 8 MiB of off-frame masks, newest frames first. The current
+/// frame is never a victim of the byte limit. Vulkan uses one byte per pixel,
+/// D3D11 and Metal use four. Clip keys exclude caller-owned images and canvases.
+pub fn maskAgeLimit(r: anytype, max_idle: u64, pixel_bytes: u64) u64 {
+    var ages: [31]u64 = @splat(0);
+    var iter = r.textures.valueIterator();
+    while (iter.next()) |entry| {
+        if (entry.clip_key == null) continue;
+        const age = r.frame -| entry.last_frame;
+        if (age == 0 or age > max_idle) continue;
+        ages[@min(age, ages.len - 1)] += @as(u64, entry.image.width) * entry.image.height * pixel_bytes;
+    }
+    var remaining: u64 = 8 << 20;
+    for (ages[1..], 1..) |bytes, age| {
+        if (bytes > remaining) return age - 1;
+        remaining -= bytes;
+    }
+    return max_idle;
+}
+
 /// Collect handles in bounded batches so drop never invalidates a live iterator.
-pub fn sweep(r: anytype, max_idle: u64, include_textures: bool) !void {
+pub fn sweep(r: anytype, max_idle: u64, include_textures: bool, mask_pixel_bytes: u64) !void {
+    const mask_age = maskAgeLimit(r, max_idle, mask_pixel_bytes);
     var stale: [64]u64 = undefined;
     while (true) {
         var n: usize = 0;
@@ -41,7 +62,8 @@ pub fn sweep(r: anytype, max_idle: u64, include_textures: bool) !void {
         while (iter.next()) |e| {
             if (e.value_ptr.kind == .blurred) continue;
             if (!include_textures and e.value_ptr.kind == .texture) continue;
-            if (r.frame -| e.value_ptr.last_frame > max_idle) {
+            const age = if (e.value_ptr.clip_key != null) mask_age else max_idle;
+            if (r.frame -| e.value_ptr.last_frame > age) {
                 stale[n] = e.key_ptr.*;
                 n += 1;
                 if (n == stale.len) break;
@@ -79,7 +101,12 @@ test "damage clips to the surface, removes exclusions and covers each remaining 
 
 test "sweep keeps pinned and recent entries across batches and canvas-only passes" {
     const t = std.testing;
-    const Entry = struct { kind: enum { blurred, texture, canvas }, last_frame: u64 };
+    const Entry = struct {
+        kind: enum { blurred, texture, canvas },
+        last_frame: u64,
+        clip_key: ?u64 = null,
+        image: struct { width: u32 = 0, height: u32 = 0 } = .{},
+    };
     const Resources = struct {
         textures: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
         frame: u64 = 10,
@@ -93,10 +120,25 @@ test "sweep keeps pinned and recent entries across batches and canvas-only passe
     try r.textures.put(t.allocator, 70, .{ .kind = .texture, .last_frame = 1 });
     try r.textures.put(t.allocator, 71, .{ .kind = .blurred, .last_frame = 0 });
     try r.textures.put(t.allocator, 72, .{ .kind = .canvas, .last_frame = 7 });
-    try sweep(&r, 3, false);
+    try sweep(&r, 3, false, 4);
     try t.expectEqual(3, r.textures.count());
-    try sweep(&r, 3, true);
+    try sweep(&r, 3, true, 4);
     try t.expect(!r.textures.contains(70));
     try t.expect(r.textures.contains(71));
+    try t.expect(r.textures.contains(72));
+    for (0..4) |i| {
+        try r.textures.put(t.allocator, i, .{
+            .kind = .canvas,
+            .last_frame = r.frame - i,
+            .clip_key = i,
+            .image = .{ .width = 1024, .height = 1024 },
+        });
+    }
+    try sweep(&r, 3, false, 1);
+    try t.expect(r.textures.contains(3));
+    try sweep(&r, 3, false, 4);
+    try t.expect(r.textures.contains(0));
+    try t.expect(r.textures.contains(2));
+    try t.expect(!r.textures.contains(3));
     try t.expect(r.textures.contains(72));
 }

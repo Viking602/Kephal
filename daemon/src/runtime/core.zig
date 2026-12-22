@@ -136,8 +136,9 @@ pub const TurnEvent = struct {
     /// True for out-of-band/background tool activity (e.g. Codex `subAgentActivity`)
     /// that must never split an actively streaming assistant/reasoning message.
     background: bool = false,
-    /// An explicit progress message is visible text, but cannot finish a turn.
-    interim: bool = false,
+    /// A completed progress item is still part of the work. Preserve the
+    /// absence of a phase for providers that only report text boundaries.
+    phase: ?shared.protocol.AssistantPhase = null,
     exit_code: ?i32 = null,
     input_tokens: i64 = 0,
     output_tokens: i64 = 0,

@@ -991,7 +991,7 @@ pub const Engine = struct {
             .human => unreachable,
         }
         _ = self.workers.fetchAdd(1, .acq_rel);
-        const t = std.Thread.spawn(.{}, workerMain, .{j}) catch |e| {
+        const t = std.Thread.spawn(shared.worker_thread, workerMain, .{j}) catch |e| {
             _ = self.workers.fetchSub(1, .acq_rel);
             return e;
         };
@@ -1526,7 +1526,7 @@ fn runShell(j: *Job) Outcome {
     var wd: ?std.Thread = null;
     if (j.timeout_sec > 0) {
         const deadline = std.Io.Clock.awake.now(gio()).toMilliseconds() + j.timeout_sec * 1000;
-        wd = std.Thread.spawn(.{}, watchdog, .{ j, deadline }) catch null;
+        wd = std.Thread.spawn(shared.worker_thread, watchdog, .{ j, deadline }) catch null;
     }
     const term = child.wait(io);
     // wait closed the Windows handle: stop() must not use it any more.
@@ -1798,14 +1798,14 @@ fn finalAssistantText(eng: *Engine, thread_id: []const u8, run_id: []const u8) !
     defer d.actor_mu.unlock(gio());
     const raw = try d.store.queryThreadTimelineRaw(thread_id, 0, 1000);
     defer d.store.allocator.free(raw);
-    const E = struct { RunID: []const u8 = "", Kind: []const u8 = "", Text: []const u8 = "" };
+    const E = struct { RunID: []const u8 = "", Kind: []const u8 = "", Text: []const u8 = "", Phase: ?shared.protocol.AssistantPhase = null };
     const p = try std.json.parseFromSlice([]const E, a, raw, parse_opts);
     defer p.deinit();
-    var last: []const u8 = "";
-    for (p.value) |e| if (std.mem.eql(u8, e.Kind, "assistant") and std.mem.eql(u8, e.RunID, run_id) and e.Text.len > 0) {
-        last = e.Text;
+    var answer: shared.protocol.TurnReply = .{};
+    for (p.value, 0..) |e, i| if (std.mem.eql(u8, e.Kind, "assistant") and std.mem.eql(u8, e.RunID, run_id) and std.mem.trim(u8, e.Text, " \t\r\n").len != 0) {
+        answer.observe(i, e.Phase);
     };
-    return a.dupe(u8, last);
+    return a.dupe(u8, if (answer.last) |i| p.value[i].Text else "");
 }
 
 test "shell outcome maps exit codes and last-line JSON to ports" {

@@ -58,7 +58,7 @@ pub const Surface = struct {
     conn: ?local_stream.Conn = null,
     stopping: bool = false,
     failed: ?anyerror = null,
-    readers: std.AutoHashMapUnmanaged(u64, shm.Reader) = .empty,
+    readers: shm.Readers = .{},
     pub fn open(d: *D, path: Str) !*Surface {
         const s = try d.a.create(Surface);
         errdefer d.a.destroy(s);
@@ -68,7 +68,7 @@ pub const Surface = struct {
         debugLog(d.io, "surface open path={s} pid={d}", .{ path, pid });
         try s.send(shm.HostMsg{ .type = "hello", .pid = pid, .role = "surface", .shm_frames = true });
         errdefer s.clear();
-        s.thread = try std.Thread.spawn(.{}, run, .{s});
+        s.thread = try std.Thread.spawn(root.app.worker_thread, run, .{s});
         return s;
     }
     fn clear(s: *Surface) void {
@@ -76,8 +76,6 @@ pub const Surface = struct {
         s.outgoing.deinit(s.a);
         for (s.incoming.items) |msg| msg.deinit();
         s.incoming.deinit(s.a);
-        var it = s.readers.valueIterator();
-        while (it.next()) |r| r.close();
         s.readers.deinit(s.a);
     }
     pub fn close(s: *Surface) void {
@@ -121,7 +119,7 @@ pub const Surface = struct {
         s.conn = conn;
         const conn_ptr: *local_stream.Conn = &s.conn.?;
         s.mutex.unlock(s.io);
-        const writer = std.Thread.spawn(.{}, writeLoop, .{ s, conn_ptr }) catch |err| {
+        const writer = std.Thread.spawn(root.app.worker_thread, writeLoop, .{ s, conn_ptr }) catch |err| {
             s.mutex.lockUncancelable(s.io);
             s.stopping = true;
             if (s.conn) |*c| c.close();
@@ -204,16 +202,19 @@ pub const Surface = struct {
             for (batch.items) |msg| msg.deinit();
             batch.deinit(s.a);
         }
-        for (batch.items) |msg| {
+        for (batch.items, 0..) |msg, i| {
             const v = msg.value;
             if (root.wb.same(v.type, "shm_pool")) {
-                var next = try shm.Reader.open(s.a, v);
-                errdefer next.close();
-                const slot = try s.readers.getOrPut(s.a, v.tab_id);
-                if (slot.found_existing) slot.value_ptr.close();
-                slot.value_ptr.* = next;
+                // A tab can close before we drain the announcement. Skip an
+                // already unlinked pool and still acknowledge its frames.
+                for (batch.items[i + 1 ..]) |later| {
+                    const e = later.value;
+                    if (e.tab_id == v.tab_id and e.pool == v.pool and root.wb.same(e.type, "shm_release")) break;
+                } else try s.readers.announce(s.a, v);
+            } else if (root.wb.same(v.type, "shm_release")) {
+                s.readers.release(v);
             } else if (root.wb.same(v.type, "shm_frame")) {
-                if (s.readers.getPtr(v.tab_id)) |reader| try d.pane.browser.publish(d.c, reader, v, d.pane.sink) else try s.send(v.frameRead());
+                if (s.readers.find(v)) |reader| try d.pane.browser.publish(d.c, reader, v, d.pane.sink) else try s.send(v.frameRead());
             } else if (root.wb.same(v.type, "tab_cursor")) {
                 try d.pane.browser.setCursor(d.c, v.tab_id, v.cursor);
             }

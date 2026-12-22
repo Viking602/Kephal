@@ -562,10 +562,13 @@ pub fn runEphemeralTurnAlloc(
 fn runCodexTitle(a: Allocator, exe: []const u8, data_dir: []const u8, model: []const u8, cwd: []const u8, prompt: []const u8, collector: *TitleCollector) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
 
-    var env = try executor.buildChildEnv(a);
+    var host_env = try executor.buildChildEnv(a);
+    defer host_env.deinit();
+    var env = try host_env.clone(a);
     defer env.deinit();
     const sqlite_home = try @import("codex_profile.zig").configureServer(a, io, data_dir, .ephemeral, &env);
     defer a.free(sqlite_home);
+    defer @import("codex_profile.zig").syncBack(a, io, data_dir, .ephemeral, &host_env);
 
     const argv = [_][]const u8{
         exe,
@@ -600,7 +603,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, data_dir: []const u8, model: []c
         .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
-    const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
+    const wd_thread = if (wd != null) (std.Thread.spawn(shared.worker_thread, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
         child.kill(io);
@@ -835,7 +838,7 @@ fn runClaudeTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const
         .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
-    const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
+    const wd_thread = if (wd != null) (std.Thread.spawn(shared.worker_thread, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
         child.kill(io);
@@ -910,7 +913,7 @@ fn runPiTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8,
         .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
-    const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
+    const wd_thread = if (wd != null) (std.Thread.spawn(shared.worker_thread, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
         child.kill(io);
@@ -967,7 +970,7 @@ fn runAgyTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8
         .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
-    const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
+    const wd_thread = if (wd != null) (std.Thread.spawn(shared.worker_thread, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
         child.kill(io);

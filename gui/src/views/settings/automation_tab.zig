@@ -239,15 +239,7 @@ pub fn paint(p: *Pane) !void {
         if (m.equal(job.status, "cancelled")) {
             try l.banner(p, s.local("Driver installation cancelled.", "已取消驱动安装或更新。"), .neutral);
         } else if (job.@"error".len > 0) {
-            const failure = if (m.equal(job.@"error", "Driver installer exited with an error. See the log below."))
-                s.local("Driver installation failed. See the log below.", "驱动安装或更新失败，请查看下方日志。")
-            else if (m.equal(job.@"error", "Driver installation timed out."))
-                s.local(job.@"error", "驱动安装超时，请检查网络后重试。")
-            else if (m.equal(job.@"error", "The selected driver is managed outside Kephal. Update it at its original location."))
-                s.local(job.@"error", "驱动路径与默认安装位置不一致。请检查路径，或通过原安装方式更新。")
-            else
-                job.@"error";
-            try l.banner(p, failure, .danger);
+            try l.banner(p, try localizeInstallError(s, f, job.@"error"), .danger);
         }
         try driverLog(p, job);
         if (drv.@"error".len > 0) try l.banner(p, drv.@"error", .danger);
@@ -485,6 +477,45 @@ pub fn paint(p: *Pane) !void {
     }
 }
 
+fn localizeInstallError(s: *const m.SettingsState, f: anytype, raw: m.Str) !m.Str {
+    if (m.equal(raw, "Driver installer exited with an error. See the log below."))
+        return s.local("Driver installation failed. See the log below.", "驱动安装或更新失败，请查看下方日志。");
+    if (s.language() == .en) return raw;
+    if (m.equal(raw, "Driver installation timed out."))
+        return "驱动安装超时，请检查网络后重试。";
+    if (m.equal(raw, "The selected driver is managed outside Kephal. Update it at its original location."))
+        return "驱动路径与默认安装位置不一致。请检查路径，或通过原安装方式更新。";
+    if (m.equal(raw, "Could not find bash in PATH or standard system directories. Install bash or add it to PATH."))
+        return "未在 PATH 或系统目录中找到 bash，请先安装 bash 或将其加入 PATH。";
+    if (m.equal(raw, "Driver installer finished, but cua-driver binary was not found. See the log below.") or
+        m.equal(raw, "Driver installer finished, but cua-driver was not found. See the log below."))
+        return "驱动安装已完成，但未找到 cua-driver 可执行文件，请查看下方日志。";
+    if (m.equal(raw, "The driver did not report the requested version."))
+        return "已安装驱动未返回预期版本，请查看下方日志。";
+    if (m.equal(raw, "The installed driver could not be verified. See the log below."))
+        return "已安装驱动校验失败，请查看下方日志。";
+    if (m.equal(raw, "Failed to download the cua-driver installer. See the log below."))
+        return "下载驱动安装脚本失败，请检查网络后重试。";
+    if (m.equal(raw, "Driver recovery failed. The previous bundle was kept at the path in the log."))
+        return "驱动回滚恢复失败，旧版本已保留在日志所示路径。";
+
+    const prefixes = [_]struct { en: m.Str, zh: m.Str }{
+        .{ .en = "Driver installer exited with ", .zh = "驱动安装或更新失败：" },
+        .{ .en = "Failed to download cua-driver installer: ", .zh = "下载驱动安装脚本失败：" },
+        .{ .en = "Failed to launch driver installer ", .zh = "启动驱动安装器失败：" },
+        .{ .en = "Driver installer finished, but cua-driver was not found at ", .zh = "驱动安装已完成，但未找到 cua-driver：" },
+        .{ .en = "Installed driver could not be executed ", .zh = "无法运行已安装的驱动：" },
+        .{ .en = "Installed driver failed verification ", .zh = "已安装驱动校验失败：" },
+        .{ .en = "Installed driver at ", .zh = "驱动版本校验失败：" },
+    };
+    for (prefixes) |item| {
+        if (std.mem.startsWith(u8, raw, item.en)) {
+            return try f.fmt("{s}{s}", .{ item.zh, raw[item.en.len..] });
+        }
+    }
+    return raw;
+}
+
 test "desktop driver progress follows only the current percentage in the download output" {
     const t = std.testing;
     try t.expectEqualStrings("22.3%", downloadPercent(.{ .logs = &.{"#############                       22.3% "} }).?);
@@ -547,4 +578,50 @@ test "desktop driver log keeps its gap, follows new output and respects manual s
     job.id = "b";
     try a.advance(200);
     try t.expectEqual(scroll.height - view.h, scroll.offset);
+}
+
+test "desktop driver failure banner localizes actionable diagnostics in EN and ZH" {
+    const t = std.testing;
+    const Fmt = struct {
+        a: std.mem.Allocator,
+        bufs: std.ArrayList([]u8) = .empty,
+        fn deinit(self: *@This()) void {
+            for (self.bufs.items) |b| self.a.free(b);
+            self.bufs.deinit(self.a);
+        }
+        fn fmt(self: *@This(), comptime pattern: []const u8, args: anytype) !m.Str {
+            const s = try std.fmt.allocPrint(self.a, pattern, args);
+            try self.bufs.append(self.a, s);
+            return s;
+        }
+    };
+    var f: Fmt = .{ .a = t.allocator };
+    defer f.deinit();
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+
+    state.prefs.Language = "en";
+    try t.expectEqualStrings(
+        "Driver installation failed. See the log below.",
+        try localizeInstallError(&state, &f, "Driver installer exited with an error. See the log below."),
+    );
+    try t.expectEqualStrings(
+        "Failed to download cua-driver installer: HTTP 503",
+        try localizeInstallError(&state, &f, "Failed to download cua-driver installer: HTTP 503"),
+    );
+
+    state.prefs.Language = "zh-CN";
+    try t.expectEqualStrings(
+        "未在 PATH 或系统目录中找到 bash，请先安装 bash 或将其加入 PATH。",
+        try localizeInstallError(&state, &f, "Could not find bash in PATH or standard system directories. Install bash or add it to PATH."),
+    );
+    try t.expectEqualStrings(
+        "下载驱动安装脚本失败：HTTP 503",
+        try localizeInstallError(&state, &f, "Failed to download cua-driver installer: HTTP 503"),
+    );
+    try t.expectEqualStrings(
+        "驱动安装或更新失败：status 127: /bin/bash: No such file or directory",
+        try localizeInstallError(&state, &f, "Driver installer exited with status 127: /bin/bash: No such file or directory"),
+    );
 }

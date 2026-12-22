@@ -218,7 +218,9 @@ pub const Daemon = struct {
     fn onRuntimeAuthChanged(ctx: *anyopaque, runtime_id: []const u8, finished: bool) void {
         const self: *Daemon = @ptrCast(@alignCast(ctx));
         if (self.stopping.load(.acquire)) return;
-        if (finished and std.mem.eql(u8, runtime_id, "pi")) self.refreshPiAccount() catch {};
+        if (finished and (std.mem.eql(u8, runtime_id, "pi") or std.mem.eql(u8, runtime_id, "codex"))) {
+            self.refreshLocalAccount(runtime_id) catch {};
+        }
         const io = std.Io.Threaded.global_single_threaded.io();
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
@@ -227,9 +229,9 @@ pub const Daemon = struct {
         self.event_cv.broadcast(io);
     }
 
-    // Publish Pi's local auth.json state before the GUI sees RuntimeAuthFinished.
-    // A model or release check may still be blocked on the network.
-    fn refreshPiAccount(self: *Daemon) !void {
+    // Publish a runtime's local auth.json state (Pi / Codex) before the GUI sees
+    // RuntimeAuthFinished. A full model or quota probe may still be on the network.
+    fn refreshLocalAccount(self: *Daemon, runtime_id: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -237,7 +239,7 @@ pub const Daemon = struct {
         defer self.allocator.free(settings);
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, settings, .{});
         const env = try discover.Env.initProcess(a);
-        const status = try auth_probe.probeRuntimeStatusAlloc(a, "pi", "", &env.map, root, self.data_dir, 0, false, &self.stopping);
+        const status = try auth_probe.probeRuntimeStatusAlloc(a, runtime_id, "", &env.map, root, self.data_dir, 0, false, &self.stopping);
         const account = status.account orelse return;
         const account_json = try account.toJsonAlloc(a);
 
@@ -247,9 +249,10 @@ pub const Daemon = struct {
         if (self.stopping.load(.acquire) or !std.mem.eql(u8, settings, self.settings_json)) return;
         var map = try std.json.parseFromSliceLeaky(std.json.Value, a, self.probe_json, .{});
         if (map != .object) return;
-        const pi = map.object.getPtr("pi") orelse return;
-        if (pi.* != .object) return;
-        try pi.object.put(a, "Account", try std.json.parseFromSliceLeaky(std.json.Value, a, account_json, .{}));
+        const entry = map.object.getPtr(runtime_id) orelse return;
+        if (entry.* != .object) return;
+        if (!account.canReuseQuota(entry.object.get("Account"))) _ = entry.object.swapRemove("Quota");
+        try entry.object.put(a, "Account", try std.json.parseFromSliceLeaky(std.json.Value, a, account_json, .{}));
         const updated = try std.json.Stringify.valueAlloc(self.allocator, map, .{});
         self.allocator.free(self.probe_json);
         self.probe_json = updated;
@@ -1437,7 +1440,7 @@ pub const Daemon = struct {
                 .branch = jsonGetStr(t_obj, "ForkedFrom").len > 0,
             };
             _ = self.active_runs.fetchAdd(1, .acq_rel);
-            if (std.Thread.spawn(.{}, runWorkerEntry, .{ self, spec })) |worker_thr| {
+            if (std.Thread.spawn(shared.worker_thread, runWorkerEntry, .{ self, spec })) |worker_thr| {
                 worker_thr.detach();
             } else |_| {
                 _ = self.active_runs.fetchSub(1, .acq_rel);
@@ -1886,13 +1889,6 @@ pub const Daemon = struct {
         return .{ .codec = .json, .body = updated };
     }
 
-    fn hasCachedRuntimeEntry(a: Allocator, probe_json: []const u8, runtime_id: []const u8) bool {
-        if (probe_json.len == 0 or runtime_id.len == 0) return false;
-        var parsed = std.json.parseFromSlice(std.json.Value, a, probe_json, .{}) catch return false;
-        defer parsed.deinit();
-        return parsed.value == .object and parsed.value.object.contains(runtime_id);
-    }
-
     fn probeRuntimes(self: *Daemon, only: []const u8, cached_only: bool, force: bool) ![]u8 {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -1903,7 +1899,9 @@ pub const Daemon = struct {
             self.actor_mu.lockUncancelable(io);
             defer self.actor_mu.unlock(io);
             const fresh = if (self.last_full_probe_ms) |last| std.Io.Clock.awake.now(io).toMilliseconds() - last < 90_000 else false;
-            if (fresh or (only.len > 0 and hasCachedRuntimeEntry(a, self.probe_json, only))) {
+            // A targeted cache read precedes the GUI's explicit live refresh.
+            // Even a missing entry must not start a second network probe.
+            if (fresh or only.len > 0) {
                 return a.dupe(u8, self.probe_json);
             }
         }
@@ -1923,7 +1921,7 @@ pub const Daemon = struct {
                 self.actor_mu.lockUncancelable(io);
                 defer self.actor_mu.unlock(io);
                 const fresh = if (self.last_full_probe_ms) |last| std.Io.Clock.awake.now(io).toMilliseconds() - last < 90_000 else false;
-                if (cached_only and (fresh or (only.len > 0 and hasCachedRuntimeEntry(a, self.probe_json, only)))) {
+                if (cached_only and fresh) {
                     return a.dupe(u8, self.probe_json);
                 }
                 if (self.stopping.load(.acquire)) return error.Canceled;
@@ -2479,7 +2477,7 @@ pub const Daemon = struct {
             const is_logout = std.mem.eql(u8, method, "runtime.auth.logout");
             const exe = try self.resolveRuntimeExeForAuthAlloc(rt);
             defer a.free(exe);
-            const settings = if (std.mem.eql(u8, rt, "pi")) try self.snapshotSettingsJsonAlloc() else null;
+            const settings = if (std.mem.eql(u8, rt, "pi") or std.mem.eql(u8, rt, "codex")) try self.snapshotSettingsJsonAlloc() else null;
             defer if (settings) |s| a.free(s);
             try self.auth_mgr.startAction(rt, prov, p.value.CredentialID, exe, is_logout, p.value.NoBrowser or p.value.no_browser, settings orelse "{}");
             return .{ .codec = .json, .body = try self.auth_mgr.statusJsonAlloc(a) };
@@ -4373,7 +4371,7 @@ pub const Daemon = struct {
             // that has not started running yet.
             ctx.* = .{ .daemon = self, .conn = conn, .peer_pid = conn.peerPid() };
             self.registerClient(ctx);
-            const t = std.Thread.spawn(.{}, handleConnection, .{ctx}) catch {
+            const t = std.Thread.spawn(shared.worker_thread, handleConnection, .{ctx}) catch {
                 self.closeClient(ctx);
                 continue;
             };
@@ -6127,6 +6125,21 @@ test "Pi OAuth signs out the stored alias in the configured profile, publishes t
         defer t.allocator.free(raw);
         try t.expectEqualStrings(kept, raw);
     }
+}
+
+test "targeted CachedOnly miss returns the in-memory catalog without entering the live probe queue" {
+    const t = std.testing;
+    const d = try Daemon.init(t.allocator, ":memory:", "0.2.0", "release:1:1", "/tmp/kephal");
+    defer d.deinit();
+    t.allocator.free(d.probe_json);
+    d.probe_json = try t.allocator.dupe(u8, "{\"pi\":{}}");
+    // The live path would fail immediately after acquiring the queue mutex.
+    d.stopping.store(true, .release);
+    defer d.stopping.store(false, .release);
+    const res = try d.probeRuntimes("codex", true, false);
+    defer t.allocator.free(res);
+    try t.expectEqualStrings(d.probe_json, res);
+    try t.expectError(error.InvalidParams, d.probeRuntimes("unrecognized", true, false));
 }
 
 test "onRuntimeInstallFinished updates probe_json immediately without clearing full probe freshness" {

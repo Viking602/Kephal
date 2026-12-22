@@ -133,7 +133,7 @@ pub const TabRing = struct {
     }
 
     pub fn deinit(self: *TabRing) void {
-        self.release();
+        self.release(null);
         self.a.free(self.shm_dir);
     }
 
@@ -187,15 +187,23 @@ pub const TabRing = struct {
         if (retired) |r| r.destroy(self.a);
     }
 
-    pub fn release(self: *TabRing) void {
+    pub fn release(self: *TabRing, hub: ?*hub_mod.Hub) void {
         self.mu.lockUncancelable(self.io);
         const p = self.pool;
         const prev = self.prev_pool;
         self.pool = null;
         self.prev_pool = null;
         self.mu.unlock(self.io);
-        if (p) |cur| cur.destroy(self.a);
-        if (prev) |old| old.destroy(self.a);
+        // Unlinking the producer's file does not unmap GUI readers. The
+        // consumer may still be using the previous pool during a resize.
+        for ([_]?*ActivePool{ p, prev }) |maybe_pool| {
+            const retired = maybe_pool orelse continue;
+            if (hub) |h| {
+                var buf: [96]u8 = undefined;
+                h.sendFrame(wire.encodeShmReleaseLine(&buf, self.tab_id, retired.pool_id));
+            }
+            retired.destroy(self.a);
+        }
     }
 
     fn ensurePoolLocked(self: *TabRing, width: u32, height: u32, hub: *hub_mod.Hub) ?*ActivePool {
@@ -344,4 +352,16 @@ test "TabRing creates 3-slot SHM mapping, writes BGRA pixels, and tracks frame_r
     try std.testing.expectEqual(@as(u64, 0), p.in_flight[1]);
     ring.paintBgra(5, 2, 2, 2.0, &bgra, &hub);
     try std.testing.expectEqual(@as(u64, 5), p.in_flight[1]);
+
+    const old_id = p.pool_id;
+    ring.paintBgra(6, 1, 2, 2.0, &bgra, &hub);
+    try std.testing.expectEqual(old_id, ring.prev_pool.?.pool_id);
+    const resized_id = ring.pool.?.pool_id;
+    ring.release(&hub);
+    try std.testing.expect(ring.pool == null and ring.prev_pool == null);
+    ring.release(&hub);
+    ring.paintBgra(7, 1, 2, 2.0, &bgra, &hub);
+    try std.testing.expect(ring.pool.?.pool_id != resized_id);
+    ring.markRead(resized_id, 7);
+    try std.testing.expectEqual(7, ring.pool.?.in_flight[0]);
 }

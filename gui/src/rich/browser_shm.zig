@@ -333,6 +333,37 @@ const Mapping = struct {
     }
 };
 
+/// A surface holds one reader per awake tab. Pool numbers identify each
+/// mapping even across resize, sleep, or a quick wake of the same tab.
+pub const Readers = struct {
+    by_tab: std.AutoHashMapUnmanaged(u64, Reader) = .empty,
+
+    pub fn deinit(self: *Readers, a: Allocator) void {
+        var it = self.by_tab.valueIterator();
+        while (it.next()) |r| r.close();
+        self.by_tab.deinit(a);
+    }
+
+    pub fn announce(self: *Readers, a: Allocator, msg: EngineMsg) !void {
+        var next = try Reader.open(a, msg);
+        errdefer next.close();
+        const slot = try self.by_tab.getOrPut(a, msg.tab_id);
+        if (slot.found_existing) slot.value_ptr.close();
+        slot.value_ptr.* = next;
+    }
+
+    pub fn find(self: *Readers, msg: EngineMsg) ?*Reader {
+        const r = self.by_tab.getPtr(msg.tab_id) orelse return null;
+        return if (r.pool == msg.pool) r else null;
+    }
+
+    pub fn release(self: *Readers, msg: EngineMsg) void {
+        const r = self.find(msg) orelse return;
+        r.close();
+        _ = self.by_tab.remove(msg.tab_id);
+    }
+};
+
 pub const Reader = struct {
     mapping: Mapping,
     layout: Layout,
@@ -376,21 +407,50 @@ pub const Reader = struct {
     /// On success pixels borrow out_rgba until it is reused/deinitialized.
     /// On error, discard its contents. Null means no new published frame.
     pub fn tryReadFrame(self: *Reader, allocator: Allocator, out_rgba: *std.ArrayList(u8)) !?Frame {
+        return self.tryReadFrameComparing(allocator, out_rgba, null);
+    }
+
+    /// Optionally compare against the initialized pixels already in out_rgba.
+    /// Compare before overwriting each row so a second full frame isn't needed.
+    /// A failed allocation keeps both the old pixels and the publication intact.
+    pub fn tryReadFrameComparing(self: *Reader, allocator: Allocator, out_rgba: *std.ArrayList(u8), unchanged: ?*bool) !?Frame {
         if (self.mapping.bytes.len == 0) return error.Closed;
         const notice = self.selected orelse return null;
         if (self.last_seq) |seq| if (notice.seq <= seq) return null;
         const g = self.layout;
-        try out_rgba.resize(allocator, g.row * g.height);
+        const len = g.row * g.height;
+        var equal = unchanged != null and out_rgba.items.len == len;
+        if (out_rgba.capacity < len or out_rgba.capacity / 2 > len) {
+            const pixels = try allocator.alloc(u8, len);
+            out_rgba.deinit(allocator);
+            out_rgba.* = .fromOwnedSlice(pixels);
+            equal = false;
+        } else {
+            out_rgba.items.len = len;
+        }
         const source = self.mapping.bytes[notice.slot * g.slot_bytes ..];
         for (0..g.height) |y| {
             const src = source[y * g.stride ..][0..g.row];
             const dst = out_rgba.items[y * g.row ..][0..g.row];
             if (g.format == .rgba) {
+                if (equal and std.mem.eql(u8, dst, src)) continue;
+                equal = false;
                 @memcpy(dst, src);
             } else {
-                for (0..g.width) |x| dst[x * 4 ..][0..4].* = rgba(src[x * 4 ..][0..4].*, .bgra);
+                var x: usize = 0;
+                if (equal) {
+                    while (x < g.width) : (x += 1) {
+                        const pixel = rgba(src[x * 4 ..][0..4].*, .bgra);
+                        if (!std.mem.eql(u8, dst[x * 4 ..][0..4], &pixel)) {
+                            equal = false;
+                            break;
+                        }
+                    }
+                }
+                for (x..g.width) |i| dst[i * 4 ..][0..4].* = rgba(src[i * 4 ..][0..4].*, .bgra);
             }
         }
+        if (unchanged) |same| same.* = equal;
         const frame: Frame = .{ .width = g.width, .height = g.height, .stride = g.row, .seq = notice.seq, .format = .rgba, .pixels = out_rgba.items };
         self.last_seq = notice.seq;
         return frame;

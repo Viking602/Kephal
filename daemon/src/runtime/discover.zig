@@ -441,6 +441,7 @@ pub const ProbeResult = struct {
     account: ?auth_probe.AccountInfo = null,
     quota: ?auth_probe.QuotaInfo = null,
     models_json: []u8 = &.{},
+    account_changed: bool = false,
     diagnostic: []u8 = &.{},
     available: bool = false,
     timed_out: bool = false,
@@ -1360,10 +1361,15 @@ fn probeCodexModelsJsonAlloc(
 ) ![]u8 {
     const io = workspace.sharedProcIo();
 
-    var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
+    var host_env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
+    defer host_env.deinit();
+    var env = try host_env.clone(a);
     defer env.deinit();
     const sqlite_home = try @import("codex_profile.zig").configureServer(a, io, data_dir, .probe, &env);
     defer a.free(sqlite_home);
+    // Registered before child/dbg_th defers so LIFO order joins both child
+    // processes first and then promotes any refreshed OAuth token back to host.
+    defer @import("codex_profile.zig").syncBack(a, io, data_dir, .probe, &host_env);
 
     // Run `codex debug models` concurrently to retrieve exact context window limits per slug.
     const DebugJob = struct {
@@ -1415,7 +1421,7 @@ fn probeCodexModelsJsonAlloc(
         .env = &env,
         .timeout_ms = @min(@max(timeout_ms, 2500), 12_000),
     };
-    var dbg_th = std.Thread.spawn(.{}, DebugJob.run, .{&dbg_job}) catch null;
+    var dbg_th = std.Thread.spawn(shared.worker_thread, DebugJob.run, .{&dbg_job}) catch null;
     defer {
         if (dbg_th) |th| th.join();
         var kit = dbg_job.windows.keyIterator();
@@ -2572,9 +2578,11 @@ fn probeRuntimeAlloc(
         std.mem.eql(u8, spec.id, "claude") or
         std.mem.eql(u8, spec.id, "pi") or
         spec.models_argv.len > 0);
-    const latest_th = if (probe_network) std.Thread.spawn(.{}, LatestJob.run, .{&latest_job}) catch null else null;
-    const auth_th = std.Thread.spawn(.{}, AuthJob.run, .{&auth_job}) catch null;
-    const models_th = if (want_models) std.Thread.spawn(.{}, ModelsJob.run, .{&models_job}) catch null else null;
+    const latest_th = if (probe_network) std.Thread.spawn(shared.worker_thread, LatestJob.run, .{&latest_job}) catch null else null;
+    // Dim reads one local file. Its path depends on the verified CLI channel.
+    const is_dim = std.mem.eql(u8, spec.id, "dim");
+    const auth_th = if (is_dim) null else std.Thread.spawn(shared.worker_thread, AuthJob.run, .{&auth_job}) catch null;
+    const models_th = if (want_models) std.Thread.spawn(shared.worker_thread, ModelsJob.run, .{&models_job}) catch null else null;
 
     // Join all workers before returning a verification error: their arguments
     // borrow the path, environment and stack of this probe.
@@ -2592,7 +2600,9 @@ fn probeRuntimeAlloc(
     res.launch_json = launchPreviewAlloc(a, spec, settings, path);
     if (res.available) {
         if (latest_th == null and probe_network) latest_job.run();
-        if (auth_th == null) auth_job.run();
+        if (is_dim) {
+            auth_job.out = auth_probe.probeDimStatusAlloc(a, path, child_env, settings, data_dir, res.version) catch .{};
+        } else if (auth_th == null) auth_job.run();
         if (models_th == null and want_models) models_job.run();
         if (latest_job.out.latest.len > 0) {
             res.latest_version = latest_job.out.latest;
@@ -2603,6 +2613,12 @@ fn probeRuntimeAlloc(
             res.account = auth_job.out.account;
             auth_job.out.account = null;
         }
+        // The model worker was launched alongside the old account probe.
+        // Its response (including a 401) cannot be used for the new login.
+        if (auth_job.out.account_changed) {
+            res.account_changed = true;
+            return res;
+        }
         if (auth_job.out.quota != null) {
             res.quota = auth_job.out.quota;
             auth_job.out.quota = null;
@@ -2612,24 +2628,39 @@ fn probeRuntimeAlloc(
             models_job.out = &.{};
         }
         // Cross-validate live model probe auth errors against account status for single-account runtimes.
+        // If `auth_job` already proved live upstream auth (e.g. fetched fresh quota after a transparent
+        // token refresh), do not let an earlier racing model-list 401 mark the account expired.
         if (models_job.auth_error != .none and !std.mem.eql(u8, spec.id, "pi") and !std.mem.eql(u8, spec.id, "opencode")) {
-            if (res.account == null) res.account = .{};
-            const acc = &res.account.?;
-            if (!acc.isExpired()) {
-                const code = if (models_job.auth_error == .verification_required) "verification_required" else "expired";
-                const msg = if (models_job.auth_error == .verification_required)
-                    "Account requires verification. Sign in again to restore access."
-                else
-                    "Account session expired or unauthorized. Sign in again.";
-                acc.markExpired(a, code, msg) catch {};
-            }
-            if (res.quota) |*q| {
-                q.deinit(a);
-                res.quota = null;
-            }
-            if (res.models_json.len > 0) {
-                a.free(res.models_json);
-                res.models_json = &.{};
+            const auth_proved_live = res.quota != null and if (res.account) |acc| acc.isUsable() else false;
+            if (auth_proved_live) {
+                if (std.mem.eql(u8, spec.id, "codex") and res.models_json.len == 0) {
+                    if (probeCodexModelsJsonAlloc(a, path, child_env, settings, data_dir, @min(@max(timeout_ms, 3000), 12_000), cancel)) |retried| {
+                        res.models_json = retried;
+                    } else |err| {
+                        // A second explicit rejection invalidates stale cached
+                        // models even though the quota request succeeded.
+                        if (err == error.AuthFailed) res.models_json = try a.dupe(u8, "[]");
+                    }
+                }
+            } else {
+                if (res.account == null) res.account = .{};
+                const acc = &res.account.?;
+                if (!acc.isExpired()) {
+                    const code = if (models_job.auth_error == .verification_required) "verification_required" else "expired";
+                    const msg = if (models_job.auth_error == .verification_required)
+                        "Account requires verification. Sign in again to restore access."
+                    else
+                        "Account session expired or unauthorized. Sign in again.";
+                    acc.markExpired(a, code, msg) catch {};
+                }
+                if (res.quota) |*q| {
+                    q.deinit(a);
+                    res.quota = null;
+                }
+                if (res.models_json.len > 0) {
+                    a.free(res.models_json);
+                    res.models_json = &.{};
+                }
             }
         }
     }
@@ -2815,16 +2846,17 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
             };
         }
 
-        // Quota: prefer fresh probe; preserve cached quota only while account is still usable.
+        // A cached quota may only follow the same account and workspace.
         if (r.quota) |*q| {
             if (account_usable or !has_account) {
                 const q_raw = try q.toJsonAlloc(a);
                 defer a.free(q_raw);
                 try rb.fieldRaw(a, &f, "Quota", q_raw);
             }
-        } else if (account_usable) {
+        } else if (account_usable and !r.account_changed) {
             if (extra_obj) |eo| {
-                if (eo.get("Quota")) |v| if (v != .null) {
+                const same_login = if (live_acc_ptr) |acc| acc.canReuseQuota(eo.get("Account")) else true;
+                if (eo.get("Quota")) |v| if (same_login and v != .null) {
                     const raw = try std.json.Stringify.valueAlloc(a, v, .{});
                     defer a.free(raw);
                     try rb.fieldRaw(a, &f, "Quota", raw);
@@ -2846,7 +2878,7 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
                 }
             }
         } else if (extra_obj) |eo| {
-            if (eo.get("Models")) |v| if (v != .null) {
+            if (eo.get("Models")) |v| if (!r.account_changed and v != .null) {
                 if (try filterModelsValueForAccountAlloc(a, spec.id, v, has_account, account_usable, live_acc_ptr, cached_acc_obj)) |filtered| {
                     defer a.free(filtered);
                     try rb.fieldRaw(a, &f, "Models", filtered);
@@ -2997,7 +3029,7 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
             if (p.value == .object) cached[i] = p.value.object.get(spec.id);
         }
         if (only.len > 0 and !std.mem.eql(u8, only, spec.id) and cached[i] != null) continue;
-        threads[i] = std.Thread.spawn(.{}, ProbeJob.run, .{&jobs[i]}) catch blk: {
+        threads[i] = std.Thread.spawn(shared.worker_thread, ProbeJob.run, .{&jobs[i]}) catch blk: {
             jobs[i].run();
             break :blk null;
         };
@@ -3613,6 +3645,44 @@ test "sharedProcIo prevents concurrent child spawns from leaking stdio pipe hand
     }
     for (fast_ths) |th| th.join();
     for (fasts) |fj| try testing.expect(fj.ok);
+}
+
+test "quota cache requires the same usable login, plan and workspace" {
+    const a = testing.allocator;
+    const cached = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"Account":{"logged_in":true,"auth_method":"chatgpt","email":"alice@test","workspace":"one","plan":"Pro"},"Quota":{"credits":"100"},"Models":[{"id":"cached"}]}
+    , .{});
+    defer cached.deinit();
+    const Case = struct {
+        email: []const u8 = "ALICE@test",
+        workspace: []const u8 = "one",
+        plan: []const u8 = "Pro",
+        changed: bool = false,
+        keep: bool = false,
+    };
+    for ([_]Case{
+        .{ .keep = true },       .{ .email = "bob@test" }, .{ .email = "" },
+        .{ .workspace = "two" }, .{ .plan = "Team" },      .{ .changed = true },
+    }) |case| {
+        var r: ProbeResult = .{
+            .available = true,
+            .account_changed = case.changed,
+            .account = .{
+                .logged_in = true,
+                .auth_method = try a.dupe(u8, "chatgpt"),
+                .email = try a.dupe(u8, case.email),
+                .plan = try a.dupe(u8, case.plan),
+                .workspace = try a.dupe(u8, case.workspace),
+            },
+        };
+        defer r.deinit(a);
+        const raw = try infoJsonAlloc(a, findSpec("codex").?, &r, cached.value);
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(case.keep, parsed.value.object.contains("Quota"));
+        if (case.changed) try testing.expect(!parsed.value.object.contains("Models"));
+    }
 }
 
 test "infoJsonAlloc strips stale models and quota for expired accounts and filters expired multi-OAuth providers" {

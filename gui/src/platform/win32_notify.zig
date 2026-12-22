@@ -1127,7 +1127,7 @@ fn enqueueJob(job: Job) bool {
             wake_event = w.CreateEventW(null, 0, 0, null);
         }
         if (wake_event != null) {
-            if (std.Thread.spawn(.{}, workerMain, .{})) |th| {
+            if (std.Thread.spawn(@import("shared").worker_thread, workerMain, .{})) |th| {
                 th.detach();
                 worker_started = true;
             } else |_| {}
@@ -1577,9 +1577,9 @@ test "live WinRT COM ABI constructs ToastNotifier, XmlDocument, ToastNotificatio
 test "unpremultiplyRgbaAlloc converts premultiplied RGBA into straight PNG RGBA" {
     const t = std.testing;
     const premul = [_]u8{
-        0,   0,   0,   0, // transparent
-        12,  100, 80,  255, // opaque
-        17,  79,  63,  128, // 50% alpha
+        0, 0, 0, 0, // transparent
+        12, 100, 80, 255, // opaque
+        17, 79, 63, 128, // 50% alpha
         255, 255, 255, 128, // clamped overflow
     };
     const straight = try unpremultiplyRgbaAlloc(t.allocator, &premul);

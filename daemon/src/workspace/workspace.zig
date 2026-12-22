@@ -28,6 +28,7 @@ pub fn sharedProcIo() std.Io {
         if (!proc_io_ready.load(.monotonic)) {
             proc_io_instance = std.Io.Threaded.init(std.heap.c_allocator, .{
                 .environ = processEnviron(),
+                .stack_size = shared.worker_thread.stack_size,
             });
             proc_io_ready.store(true, .release);
         }

@@ -280,6 +280,7 @@ pub const Renderer = struct {
     queue_submissions: u64 = 0,
     pending_surface: [12]Box = undefined,
     pending_count: usize = 0,
+    last_canvas_frame: u64 = 0,
     history: [3]History = @splat(.{}),
     eviction: usize = 0,
     compositor: comp.Compositor = .{},
@@ -406,10 +407,22 @@ pub const Renderer = struct {
     }
     pub fn trimIdle(r: *Renderer, idle: u64, force: bool) void {
         if (r.cb != null) return;
+        // A direct drawable or a layer stack can keep presenting for an
+        // entire scroll without reading the fallback canvas. Only discard
+        // an already stale canvas. Deferred presentation and readback still
+        // require the last complete one. The next fallback sees full damage.
+        if (r.pending_count != 0 and !r.present_deferred and r.resources.canvas_image.tex != null and
+            r.resources.frame -| r.last_canvas_frame >= idle)
+        {
+            r.resources.canvas_image.deinit();
+            r.pending_surface[0] = r.full();
+            r.pending_count = 1;
+        }
         if (!r.valid_backdrop and !r.compositor.isActive()) r.releaseIdleBackdrop();
         for (r.samples.items) |*s| if (r.resources.frame -| s.last_frame > idle) {
             s.reset();
         };
+        if (force or r.resources.frame -| r.temporary.last_frame > idle) r.temporary.reset();
         r.resources.trim(idle, force);
         r.compositor.trimIdle(force);
         if (!r.compositor.scroll.visible and r.resources.scroll == 0) {
@@ -420,7 +433,6 @@ pub const Renderer = struct {
             m.Transaction.commit();
         }
         if (force) {
-            r.temporary.reset();
             for (&r.slots) |*s| if (s.page.capacity > 1024 * 1024) {
                 s.page.deinit();
             };
@@ -677,7 +689,7 @@ pub const Renderer = struct {
         const p_horiz = if (do_blur) try r.shaders.scrollDownHoriz() else null;
         const p_vert = if (do_blur) try r.shaders.scrollBlurV() else null;
         const mid = &r.resources.scratch[0];
-        if (do_blur) try mid.fitUsage(r.device, bk.width, bk.height, 7);
+        if (do_blur) try r.resources.fitScratch(0, bk.width, bk.height);
         const enc = m.get(r.cb, "computeCommandEncoder") orelse return error.MetalEncoder;
         defer m.end(enc);
         if (do_blur) {
@@ -742,14 +754,12 @@ pub const Renderer = struct {
         if (bk.has_blur == 0) return r.pass(source, out, Box.full(bk.width, bk.height), &bk.down, .down, false);
         if (try r.fusedBlur(source, r.resources.dummy.tex, out, bk, region, null)) return;
         const pair = &r.resources.scratch;
-        // Only the first intermediate needs shaderWrite. Keep the drawable and
-        // retained surfaces eligible for normal render-target compression.
-        try pair[0].fitUsage(r.device, bk.width, bk.height, 7);
+        try r.resources.fitScratch(0, bk.width, bk.height);
         if (bk.down.mode == 0 and bk.blur_h.mode == 0 and bk.blur_h.radius >= 0 and bk.blur_h.radius <= 32) {
             try r.horizontal(source, pair[0].tex, bk, region.horizontal);
             return r.pass(pair[0].tex, out, region.output, &bk.blur_v, .blur, partial);
         }
-        try pair[1].fit(r.device, bk.width, bk.height);
+        try r.resources.fitScratch(1, bk.width, bk.height);
         try r.pass(source, pair[0], region.down, &bk.down, .down, false);
         try r.pass(pair[0].tex, pair[1], region.horizontal, &bk.blur_h, .blur, false);
         try r.pass(pair[1].tex, out, region.output, &bk.blur_v, .blur, partial);
@@ -1007,12 +1017,17 @@ pub const Renderer = struct {
                 const region = if (partialSample(slot, b, bk)) draw.sampleRegion(bk, b) else SampleRegion.compute(bk, null);
                 const input = region.input.intersect(r.full());
                 if (input.empty()) return error.InvalidBackdrop;
+                try r.ensureCanvas();
                 try r.paint(r.resources.canvas_image.tex, list, &.{input}, .sample, &in);
                 if (slot.key != b.shader_textures[1]) return error.InvalidBackdrop;
                 if (backs.len == 1 and input.large()) in.prepared = .{ .area = input, .end = index };
             }
         }
         try r.paint(out, list, areas, mode, &in);
+    }
+    fn ensureCanvas(r: *Renderer) !void {
+        try r.resources.canvas_image.fit(r.device, r.backend.target.width, r.backend.target.height);
+        r.last_canvas_frame = r.resources.frame;
     }
     pub fn drawCanvas(r: *Renderer, id: u64, list: *const List) !u64 {
         if (r.cb == null) return error.NoFrame;
@@ -1626,12 +1641,12 @@ pub const Renderer = struct {
         const all = [_]Box{r.full()};
         const canvas = &r.resources.canvas_image;
         const frozen = &r.resources.frozen;
-        try canvas.fit(r.device, r.backend.target.width, r.backend.target.height);
         const window = if (present) r.acquire() else null;
         // During AppKit zoom the layer can exceed the logical viewport. Keep
         // layout and all vertex transforms on the exact-size canvas, then copy
         // only the visible pixels with the unscaled, scissored blit shader.
         const to_window = window != null and !window.?.padded and direct and mode == 3 and suffix != null;
+        if (!to_window) try r.ensureCanvas();
         const partial = mode == 1 or mode == 3;
         var areas: []const Box = if (partial and !was_layered) try r.dirty(boxes, all[0]) else &all;
         if (direct and !to_window and r.pending_count > 0) {
@@ -1806,6 +1821,43 @@ test "damage coalesces intersecting footprints without losing old scroll positio
     d.add(.{ .left = 0, .top = 5, .right = 40, .bottom = 45 });
     try std.testing.expectEqual(1, d.count);
     try std.testing.expectEqual(Box.full(40, 45), d.rects[0]);
+}
+
+test "direct Metal frames reclaim a stale canvas but preserve a deferred present" {
+    const t = std.testing;
+    const pool = m.Pool.init();
+    defer pool.deinit();
+    const r = Renderer.open(null, 512, 320, 1) catch |err| switch (err) {
+        error.NoMetalDevice => return error.SkipZigTest,
+        else => return err,
+    };
+    defer r.close();
+    try r.ensureCanvas();
+    r.resources.frame += 30;
+    r.trimIdle(30, false);
+    try t.expect(r.resources.canvas_image.tex != null);
+    r.pending_count = 1;
+    r.pending_surface[0] = Box.full(30, 30);
+    r.present_deferred = true;
+    r.trimIdle(30, false);
+    try t.expect(r.resources.canvas_image.tex != null);
+    r.present_deferred = false;
+    r.trimIdle(30, false);
+    try t.expect(r.resources.canvas_image.tex == null);
+    try t.expectEqual(r.full(), r.pending_surface[0]);
+    try r.ensureCanvas();
+    r.trimIdle(30, false);
+    try t.expect(r.resources.canvas_image.tex != null);
+
+    try r.resources.fitScratch(1, 80, 80);
+    try r.temporary.image.fit(r.device, 80, 80);
+    r.temporary.last_frame = r.resources.frame;
+    r.resources.frame += 31;
+    try r.resources.fitScratch(0, 16, 16);
+    r.trimIdle(30, false);
+    try t.expect(r.resources.scratch[0].tex != null);
+    try t.expect(r.resources.scratch[1].tex == null);
+    try t.expect(r.temporary.image.tex == null);
 }
 
 test "stalled Metal queue releases the UI thread without recycling in-flight buffers" {

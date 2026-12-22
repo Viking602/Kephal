@@ -1,0 +1,7 @@
+{
+  "Entries": [
+    {"ID":"m1","RunID":"r","Seq":1,"Kind":"assistant","Phase":"commentary","Status":"completed","Text":"Running tests."},
+    {"ID":"m2","RunID":"r","Seq":2,"Kind":"assistant","Phase":"final_answer","Status":"inProgress","Text":"All tests passed."},
+    {"ID":"m3","RunID":"legacy","Seq":3,"Kind":"assistant","Status":"completed","Text":"Older reply."}
+  ]
+}

@@ -336,13 +336,16 @@ pub const IslandData = struct {
     stops: []Stop = &.{},
     stamps: []Stamp = &.{},
     stamps_sigs: ?Scene.AtlasSigs = null,
-    has_images: bool = false,
+    // Retain only handle IDs. Textures remain owned by the renderer and can
+    // be evicted independently while an island is offscreen.
+    image_handles: []u64 = &.{},
 
     pub fn deinit(self: *IslandData, a: A) void {
         if (self.items.len > 0) a.free(self.items);
         if (self.clips.len > 0) a.free(self.clips);
         if (self.stops.len > 0) a.free(self.stops);
         if (self.stamps.len > 0) a.free(self.stamps);
+        if (self.image_handles.len > 0) a.free(self.image_handles);
         self.* = .{};
     }
 };
@@ -378,6 +381,23 @@ pub const Scene = struct {
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
         return .{ .a = a, .width = w, .height = h, .clear = clear };
     }
+    /// Reuse the root draw lists across frames. A text-heavy view can append
+    /// thousands of quads. Growing those lists inside the input/selection
+    /// arena would pin all intermediate allocations until the next frame.
+    pub fn reset(s: *Scene, w: u32, h: u32, clear: Vec4) void {
+        var fresh = init(s.a, w, h, clear);
+        inline for (.{ "items", "clips", "stops", "waves", "cached_runs" }) |field| {
+            const list = &@field(s, field);
+            const stride = @sizeOf(std.meta.Elem(@TypeOf(list.items)));
+            if (list.capacity > (512 * 1024) / stride and list.items.len < list.capacity / 4) {
+                list.clearAndFree(s.a);
+            } else {
+                list.clearRetainingCapacity();
+            }
+            @field(fresh, field) = list.*;
+        }
+        s.* = fresh;
+    }
     pub fn deinit(s: *Scene) void {
         s.items.deinit(s.a);
         s.clips.deinit(s.a);
@@ -402,21 +422,32 @@ pub const Scene = struct {
         const src_items = s.items.items[first_item..];
         const src_clips = s.clips.items[first_clip..];
         const src_stops = s.stops.items[first_stop..];
-        var has_images = false;
+        var image_count: usize = 0;
         for (src_items) |it| {
             if (it.effect != 0 or it.overlay_start != null) return null;
             if (it.clip != none and it.clip != outer_clip and it.clip < first_clip) return null;
             if (it.stops_len > 0 and it.stops_start < first_stop) return null;
-            if (it.image != 0 or it.textures[0] != 0 or it.textures[1] != 0) has_images = true;
+            for ([_]u64{ it.image, it.textures[0], it.textures[1] }) |handle| {
+                if (handle != 0) image_count += 1;
+            }
         }
         for (src_clips) |cl| {
             if (cl.parent != none and cl.parent != outer_clip and cl.parent < first_clip) return null;
         }
-        var out = IslandData{ .has_images = has_images };
+        var out: IslandData = .{};
         errdefer out.deinit(a);
+        if (image_count != 0) out.image_handles = try a.alloc(u64, image_count);
+        var image_idx: usize = 0;
         if (src_items.len > 0) {
             out.items = try a.alloc(Item, src_items.len);
             for (src_items, out.items) |src, *dst| {
+                if (image_count != 0) {
+                    for ([_]u64{ src.image, src.textures[0], src.textures[1] }) |handle| {
+                        if (handle == 0) continue;
+                        out.image_handles[image_idx] = handle;
+                        image_idx += 1;
+                    }
+                }
                 dst.* = src;
                 dst.clip = if (src.clip == outer_clip)
                     island_outer_clip
@@ -446,7 +477,7 @@ pub const Scene = struct {
     }
 
     pub fn registerCachedRun(s: *Scene, owner_alloc: A, first: usize, end: usize, data: *IslandData) !void {
-        if (end <= first or data.has_images) return;
+        if (end <= first or data.image_handles.len != 0) return;
         try s.cached_runs.append(s.a, .{ .first = first, .end = end, .data = data, .owner_alloc = owner_alloc });
     }
 
@@ -482,7 +513,7 @@ pub const Scene = struct {
                 if (src.stops_len > 0) it.stops_start = base_stop + src.stops_start;
                 s.items.appendAssumeCapacity(it);
             }
-            if (!data.has_images) {
+            if (data.image_handles.len == 0) {
                 try s.cached_runs.append(s.a, .{
                     .first = base_item,
                     .end = base_item + data.items.len,
@@ -1126,8 +1157,12 @@ pub const Scene = struct {
 
     pub fn render(s: *Scene, r: *R, c: *Cache, present: bool) !Mode {
         var arena = c.scratch.promote(c.allocator);
-        _ = arena.reset(.{ .retain_with_limit = 512 * 1024 });
-        defer c.scratch = arena.state;
+        defer {
+            // Draw packets have been copied into the backend by submit.
+            // Keep only the small working buffer between frames.
+            _ = arena.reset(.{ .retain_with_limit = 512 * 1024 });
+            c.scratch = arena.state;
+        }
         const a = arena.allocator();
         c.last_diff_ticks = 0;
         c.last_compile_ticks = 0;
@@ -1350,7 +1385,7 @@ pub const Scene = struct {
                 const overlaps_scroll = if (collapse_blit) |cb| !(run.end <= cb.first or run.first >= cb.end) else false;
                 const splits_scroll_base = if (s.scroll_base) |sb| (sb > run.first and sb < run.end) else false;
                 if (!overlaps_scroll and !splits_scroll_base and run.end <= s.items.items.len and
-                    !run.data.has_images and run.data.stamps.len == run_len and
+                    run.data.image_handles.len == 0 and run.data.stamps.len == run_len and
                     std.meta.eql(run.data.stamps_sigs, sigs))
                 {
                     if (overlay_start != null) {
@@ -1504,7 +1539,7 @@ pub const Scene = struct {
             for (s.cached_runs.items) |run| {
                 const run_len = run.end - run.first;
                 const aligned = if (collapse_blit) |cb| run.end <= cb.first else true;
-                if (!aligned or run.data.has_images or run.end > stamps.len) continue;
+                if (!aligned or run.data.image_handles.len != 0 or run.end > stamps.len) continue;
                 if (run.data.stamps.len == run_len and std.meta.eql(run.data.stamps_sigs, sigs)) continue;
                 if (run.data.stamps.len > 0) run.owner_alloc.free(run.data.stamps);
                 run.data.stamps = run.owner_alloc.dupe(Stamp, stamps[run.first..run.end]) catch &.{};
@@ -2778,14 +2813,17 @@ pub const Scene = struct {
             b.scissor = b.scissor.intersect(bounds(s.clips.items[ancestor].rect, 0));
             ancestor = s.clips.items[ancestor].parent;
         }
-        // When the whole visible clip lies inside the opaque core of every
-        // rounded parent, evaluate the one remaining rounded edge analytically
-        // in the fragment shader instead of allocating an offscreen mask pass.
+        // A small item can touch a child's rounded edge while remaining far
+        // from every rounded parent edge. Test only the pixels it can cover
+        // before allocating a mask the size of the entire clip. Recursive
+        // masks have no item bounds. Keep full renders as the reference.
+        const visible = s.clipBounds(idx);
+        const coverage = if (cached and !b.bounds.empty()) visible.intersect(b.bounds) else visible;
         if (ancestor != none and
             i.transform0[0] == 1 and i.transform0[1] == 0 and i.transform1[0] == 0 and i.transform1[1] == 1 and
-            s.opaqueClips(ancestor, s.clipBounds(idx)))
+            s.opaqueClips(ancestor, coverage))
         {
-            b.scissor = b.scissor.intersect(s.clipBounds(idx));
+            b.scissor = b.scissor.intersect(visible);
             ancestor = none;
         }
         if (ancestor == none) {
@@ -2795,7 +2833,6 @@ pub const Scene = struct {
             i.clip_radii = @splat(clip.radius);
             return;
         }
-        const visible = s.clipBounds(idx);
         b.scissor = b.scissor.intersect(visible);
         if (b.scissor.empty()) return;
         if (cached and !b.bounds.empty() and s.opaqueClips(idx, b.bounds.intersect(b.scissor))) return;
@@ -3687,6 +3724,26 @@ test "translated rounded content skips intermediate masks only inside opaque anc
         _ = try s.render(r, &cache, false);
         try std.testing.expectEqual(j == 0 or j == 3, s.clips.items[2].mask == 0);
         if (j == 0) try std.testing.expectEqual(0, r.resources.canvases.count());
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
+test "small items along a nested panel edge skip full-panel masks outside parent corners" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 240, 180, 1);
+    defer r.close();
+    const reference = try R.open(null, 240, 180, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    for ([_]f32{ 90, 11, 120 }) |x| {
+        var s = Scene.init(a, 240, 180, .{ 0.2, 0.3, 0.4, 1 });
+        defer s.deinit();
+        try s.pushClip(.{ 8, 3, 220, 170 }, 42);
+        try s.pushClip(.{ 10, 12, 216, 151 }, 14);
+        try s.box(.{ x, 9, 44, 21 }, 0, .{ 0.7, 0.1, 0.2, 0.8 });
+        _ = try s.render(r, &cache, false);
+        try std.testing.expectEqual(x == 11, s.clips.items[1].mask != 0);
         try expectWholePixels(&s, r, reference);
     }
 }

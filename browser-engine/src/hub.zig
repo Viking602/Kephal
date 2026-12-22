@@ -185,7 +185,7 @@ pub const Hub = struct {
             defer self.mu.unlock(self.io);
             // Once the writer owns a reference, publishing the client must be infallible.
             try self.clients.ensureUnusedCapacity(self.a, 1);
-            const th = try std.Thread.spawn(.{}, ClientConn.writeLoop, .{c});
+            const th = try std.Thread.spawn(shared.worker_thread, ClientConn.writeLoop, .{c});
             th.detach();
             break :blk self.clients.fetchPutAssumeCapacity(id, c);
         };

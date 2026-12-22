@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const command = @import("command_process.zig");
+const credentials = @import("credential_files.zig");
 const build_info = @import("../build_info.zig");
 const pty_mod = @import("../pty/pty.zig");
 const Allocator = std.mem.Allocator;
@@ -62,6 +63,20 @@ pub const AccountInfo = struct {
 
     pub fn isUsable(self: *const AccountInfo) bool {
         return self.logged_in and !self.isExpired();
+    }
+
+    /// Quotas belong to a login and workspace. A new usable login alone does
+    /// not tell us that the previous credit balance still applies.
+    pub fn canReuseQuota(self: *const AccountInfo, cached: ?std.json.Value) bool {
+        if (!self.isUsable() or self.email.len == 0) return false;
+        const prev = cached orelse return false;
+        if (prev != .object or !jsonBoolField(prev.object, "logged_in")) return false;
+        if (shared.account.isExpired(jsonBoolField(prev.object, "needs_relogin"), jsonTrimmedStr(prev.object, "status"), "")) return false;
+        return std.ascii.eqlIgnoreCase(self.email, jsonTrimmedStr(prev.object, "email")) and
+            std.mem.eql(u8, self.auth_method, jsonTrimmedStr(prev.object, "auth_method")) and
+            std.mem.eql(u8, self.workspace, jsonTrimmedStr(prev.object, "workspace")) and
+            std.mem.eql(u8, self.plan, jsonTrimmedStr(prev.object, "plan")) and
+            std.mem.eql(u8, self.endpoint, jsonTrimmedStr(prev.object, "endpoint"));
     }
 
     pub fn markExpired(self: *AccountInfo, a: Allocator, status_code: []const u8, msg: []const u8) !void {
@@ -239,6 +254,7 @@ pub const QuotaInfo = struct {
 pub const StatusProbeResult = struct {
     account: ?AccountInfo = null,
     quota: ?QuotaInfo = null,
+    account_changed: bool = false,
 
     pub fn deinit(self: *StatusProbeResult, a: Allocator) void {
         if (self.account) |*acc| acc.deinit(a);
@@ -502,6 +518,26 @@ pub fn buildRuntimeEnvAlloc(
     return env;
 }
 
+/// Use the profile selected for account probing when starting the matching
+/// runtime. Only propagate its directory override, leaving routing and
+/// sandbox environment construction to their respective callers.
+pub fn applyProfileSetting(
+    a: Allocator,
+    env: *std.process.Environ.Map,
+    settings_json: []const u8,
+    runtime_id: []const u8,
+    key: []const u8,
+) !void {
+    if (std.mem.indexOf(u8, settings_json, "\"env\"") == null) return;
+    const settings = try std.json.parseFromSlice(std.json.Value, a, settings_json, .{ .duplicate_field_behavior = .use_last });
+    defer settings.deinit();
+    var empty = std.process.Environ.Map.init(a);
+    defer empty.deinit();
+    var overrides = try buildRuntimeEnvAlloc(a, &empty, settings.value, runtime_id, &.{});
+    defer overrides.deinit();
+    if (overrides.get(key)) |dir| try env.put(key, std.mem.trim(u8, dir, " \t\r\n"));
+}
+
 test "Windows AGY status probes suppress the updater without changing the parent environment" {
     if (!is_windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -620,20 +656,22 @@ pub fn parseOpenAIJwtClaimsAlloc(a: Allocator, token: []const u8) !OpenAIJwtClai
 }
 
 pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
-    const Tokens = struct {
-        id_token: ?[]const u8 = null,
-        access_token: ?[]const u8 = null,
-        refresh_token: ?[]const u8 = null,
-    };
-    const Doc = struct {
-        auth_mode: ?[]const u8 = null,
-        OPENAI_API_KEY: ?[]const u8 = null,
-        tokens: ?Tokens = null,
-    };
-    const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    const parsed = std.json.parseFromSlice(credentials.CodexAuthFile, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
 
     const now_s = nowUnixSeconds();
+    const method = parsed.value.method();
+    switch (method) {
+        .invalid => return null,
+        .oauth => {},
+        else => {
+            var account: AccountInfo = .{ .logged_in = true, .checked_at = now_s };
+            errdefer account.deinit(a);
+            account.auth_method = try a.dupe(u8, @tagName(method));
+            account.status = try a.dupe(u8, "valid");
+            return account;
+        },
+    }
     if (parsed.value.tokens) |tok| {
         const id_tok = optStr(tok.id_token);
         const acc_tok = optStr(tok.access_token);
@@ -675,14 +713,6 @@ pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
             }
             return acc;
         }
-    }
-    if (std.mem.trim(u8, optStr(parsed.value.OPENAI_API_KEY), " \t\r\n").len > 0) {
-        return .{
-            .logged_in = true,
-            .auth_method = try a.dupe(u8, "api_key"),
-            .status = try a.dupe(u8, "valid"),
-            .checked_at = now_s,
-        };
     }
     return null;
 }
@@ -892,10 +922,42 @@ pub fn parseCodexRateLimitsResultAlloc(a: Allocator, result_obj: std.json.Object
     };
 }
 
+/// Fast read-only check for whether host Codex `auth.json` has a non-empty OAuth refresh token.
+fn codexAuthHasRefreshToken(a: Allocator, env: *const std.process.Environ.Map) bool {
+    const auth_path = (codexAuthPathAlloc(a, env) catch return false) orelse return false;
+    defer a.free(auth_path);
+    const raw = readFileLimitedAlloc(a, auth_path, 256 << 10) orelse return false;
+    defer a.free(raw);
+    const parsed = std.json.parseFromSlice(credentials.CodexAuthFile, a, raw, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    if (parsed.value.method() != .oauth) return false;
+    const tok = parsed.value.tokens orelse return false;
+    return std.mem.trim(u8, optStr(tok.refresh_token), " \t\r\n").len > 0;
+}
+
+/// Terminal OAuth revocation errors that cannot be recovered via `refreshToken: true`.
+pub fn looksLikeHardAuthRevocation(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for ([_][]const u8{
+        "invalid_grant",
+        "refresh_token_reused",
+        "invalid refresh token",
+        "refresh token expired",
+        "refresh token revoked",
+        "account_deactivated",
+        "account deactivated",
+        "account suspended",
+    }) |needle| {
+        if (containsIgnoreCase(text, needle)) return true;
+    }
+    return false;
+}
+
 const CodexAppServerProbe = struct {
     quota: ?QuotaInfo = null,
     auth_failed: bool = false,
     auth_error: []u8 = &.{},
+    refreshed: bool = false,
 
     fn deinit(self: *CodexAppServerProbe, a: Allocator) void {
         if (self.quota) |*q| q.deinit(a);
@@ -909,17 +971,18 @@ pub fn inspectCodexAppServerResponseAlloc(a: Allocator, id_num: i64, root: std.j
         defer a.free(err_msg);
         if (looksLikeAuthFailure(err_msg)) {
             out.auth_failed = true;
-            if (out.auth_error.len == 0) out.auth_error = a.dupe(u8, err_msg) catch &.{};
+            if (out.auth_error.len > 0) a.free(out.auth_error);
+            out.auth_error = a.dupe(u8, err_msg) catch &.{};
         }
         return;
     }
     const rv = root.get("result") orelse return;
     if (rv != .object) return;
-    if (id_num == 2) {
+    if (id_num == 2 or id_num == 5) {
         if (out.quota == null) {
             out.quota = parseCodexRateLimitsResultAlloc(a, rv.object) catch null;
         }
-    } else if (id_num == 3) {
+    } else if (id_num == 3 or id_num == 4) {
         // `account/read`: `{ "account": null, "requiresOpenaiAuth": true }` means Codex rejects the stored session.
         const req_auth = if (rv.object.get("requiresOpenaiAuth")) |v| (v == .bool and v.bool) else false;
         const has_acc = if (rv.object.get("account")) |v| (v != .null) else true;
@@ -935,8 +998,9 @@ pub fn inspectCodexAppServerResponseAlloc(a: Allocator, id_num: i64, root: std.j
 fn probeCodexAppServerAlloc(
     a: Allocator,
     cli_path: []const u8,
-    env: *std.process.Environ.Map,
+    host_env: *const std.process.Environ.Map,
     data_dir: []const u8,
+    can_refresh: bool,
     cancel: command.Cancel,
 ) CodexAppServerProbe {
     var out: CodexAppServerProbe = .{};
@@ -945,16 +1009,18 @@ fn probeCodexAppServerAlloc(
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
-    const sqlite_home = @import("codex_profile.zig").configureServer(temp, io, data_dir, .probe, env) catch return out;
 
-    var batch_env: ?std.process.Environ.Map = null;
-    defer if (batch_env) |*e| e.deinit();
+    // Clone host_env so configuring the isolated `.probe` CODEX_HOME never
+    // mutates the caller's environment (needed for fallback host checks & syncBack).
+    var child_env = host_env.clone(a) catch return out;
+    defer child_env.deinit();
+    const sqlite_home = @import("codex_profile.zig").configureServer(temp, io, data_dir, .probe, &child_env) catch return out;
+
     const ext = std.fs.path.extension(cli_path);
     var argv_list: std.ArrayList([]const u8) = .empty;
     if (is_windows and (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))) {
-        batch_env = env.clone(a) catch return out;
         const quoted = std.fmt.allocPrint(temp, "\"{s}\"", .{cli_path}) catch return out;
-        batch_env.?.put("KEPHAL_PROBE_CLI", quoted) catch return out;
+        child_env.put("KEPHAL_PROBE_CLI", quoted) catch return out;
         const system = std.unicode.wtf16LeToWtf8Alloc(temp, std.os.windows.getSystemDirectoryWtf16Le()) catch return out;
         const cmd = std.fs.path.join(temp, &.{ system, "cmd.exe" }) catch return out;
         argv_list.appendSlice(temp, &.{ cmd, "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%" }) catch return out;
@@ -966,7 +1032,7 @@ fn probeCodexAppServerAlloc(
     if (command.canceled(cancel)) return out;
     var child = std.process.spawn(io, .{
         .argv = argv_list.items,
-        .environ_map = if (batch_env) |*e| e else env,
+        .environ_map = &child_env,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -974,12 +1040,18 @@ fn probeCodexAppServerAlloc(
         .create_no_window = true,
     }) catch return out;
 
+    // Defer syncBack BEFORE watch.finish so LIFO order kills/waits the child
+    // first and then promotes any refreshed OAuth token back to host auth.json.
+    defer @import("codex_profile.zig").syncBack(temp, io, data_dir, .probe, host_env);
+
     var watch: command.Watch = undefined;
-    watch.start(&child, io, 7_000, cancel) catch return out;
+    watch.start(&child, io, 9_000, cancel) catch return out;
     defer watch.finish(&child);
 
     const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
     const req2 = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n";
+    const req4_refresh = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"account/read\",\"params\":{\"refreshToken\":true}}\n";
+    const req5_quota = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
 
     var stdin_file = child.stdin orelse return out;
     var stdout_file = child.stdout orelse return out;
@@ -990,6 +1062,7 @@ fn probeCodexAppServerAlloc(
     var sent_req2 = false;
     var got_id2 = false;
     var got_id3 = false;
+    var retried_refresh = false;
     var read_chunk: [4096]u8 = undefined;
 
     while (true) {
@@ -1013,6 +1086,32 @@ fn probeCodexAppServerAlloc(
                                 inspectCodexAppServerResponseAlloc(a, id_num, parsed.value.object, &out);
                                 if (id_num == 2) got_id2 = true;
                                 if (id_num == 3) got_id3 = true;
+                                if (got_id2 and got_id3) {
+                                    if (out.auth_failed and can_refresh and !retried_refresh and !looksLikeHardAuthRevocation(out.auth_error)) {
+                                        // Recoverable 401 (e.g. expired access_token while refresh_token is valid):
+                                        // ask Codex to refresh once before declaring the session expired.
+                                        retried_refresh = true;
+                                        out.auth_failed = false;
+                                        stdin_file.writeStreamingAll(io, req4_refresh) catch {
+                                            out.auth_failed = true;
+                                            return out;
+                                        };
+                                    } else {
+                                        return out;
+                                    }
+                                }
+                            } else if (id_num == 4 and retried_refresh) {
+                                inspectCodexAppServerResponseAlloc(a, id_num, parsed.value.object, &out);
+                                if (out.auth_failed) return out;
+                                out.refreshed = true;
+                                if (out.auth_error.len > 0) {
+                                    a.free(out.auth_error);
+                                    out.auth_error = &.{};
+                                }
+                                stdin_file.writeStreamingAll(io, req5_quota) catch return out;
+                            } else if (id_num == 5 and retried_refresh) {
+                                inspectCodexAppServerResponseAlloc(a, id_num, parsed.value.object, &out);
+                                return out;
                             }
                         }
                     }
@@ -1021,7 +1120,6 @@ fn probeCodexAppServerAlloc(
             const rest = line_buf.items.len - (nl + 1);
             if (rest > 0) std.mem.copyForwards(u8, line_buf.items[0..rest], line_buf.items[nl + 1 ..]);
             line_buf.items.len = rest;
-            if (got_id2 and got_id3) return out;
         }
     }
     return out;
@@ -1030,12 +1128,16 @@ fn probeCodexAppServerAlloc(
 fn probeCodexStatusAlloc(
     a: Allocator,
     cli_path: []const u8,
-    env: *std.process.Environ.Map,
+    env: *const std.process.Environ.Map,
     data_dir: []const u8,
     allow_cli: bool,
     cancel: command.Cancel,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
+    const profile = @import("codex_profile.zig");
+    const io = @import("../workspace/workspace.zig").sharedProcIo();
+    profile.reconcileHostFromProfiles(a, io, data_dir, env);
+    const before = if (allow_cli and cli_path.len > 0) profile.authIdentityFingerprint(a, io, env) else 0;
     var acc_opt = try readCodexLocalAccountAlloc(a, env);
     errdefer if (acc_opt) |*acc| acc.deinit(a);
     // Fallback for OS-keyring-only Codex login stores (`codex login status`).
@@ -1072,9 +1174,30 @@ fn probeCodexStatusAlloc(
     }
     if (acc_opt) |*acc| {
         acc.checked_at = now_s;
-        if (acc.isUsable() and allow_cli and cli_path.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "api_key")) {
-            var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir, cancel);
+        const has_quota = std.mem.eql(u8, acc.auth_method, "chatgpt") or std.mem.eql(u8, acc.auth_method, "chatgptauthtokens") or
+            std.mem.eql(u8, acc.auth_method, "oauth") or std.mem.eql(u8, acc.auth_method, "personal_access_token");
+        if (acc.isUsable() and allow_cli and cli_path.len > 0 and has_quota) {
+            const can_refresh = codexAuthHasRefreshToken(a, env);
+            var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir, can_refresh, cancel);
             defer live.deinit(a);
+            if (before != profile.authIdentityFingerprint(a, io, env)) {
+                // Neither a quota nor a 401 from the previous app-server can
+                // establish the state of a login made while it was running.
+                var current = (try readCodexLocalAccountAlloc(a, env)) orelse AccountInfo{
+                    .status = try a.dupe(u8, "signed_out"),
+                };
+                current.checked_at = now_s;
+                acc.deinit(a);
+                acc_opt = null;
+                return .{ .account = current, .account_changed = true };
+            }
+            if (live.refreshed) {
+                if (try readCodexLocalAccountAlloc(a, env)) |fresh| {
+                    acc.deinit(a);
+                    acc.* = fresh;
+                    acc.checked_at = now_s;
+                }
+            }
             if (live.auth_failed) {
                 const msg = if (live.auth_error.len > 0) live.auth_error else "Codex session expired or unauthorized. Sign in again.";
                 try acc.markExpired(a, "expired", msg);
@@ -1088,7 +1211,7 @@ fn probeCodexStatusAlloc(
                 acc_opt = null;
                 return .{ .account = res_acc, .quota = q };
             }
-            // If app-server returned no quota and no explicit error, verify with fast `codex login status`.
+            // If app-server returned no quota and no explicit error, verify against the unmutated host env.
             if (runCliAlloc(a, cli_path, &.{ "login", "status" }, 3_000, env, null, cancel)) |run_val| {
                 var run = run_val;
                 defer run.deinit(a);
@@ -1187,9 +1310,8 @@ pub fn mergeClaudeAuthText(a: Allocator, acc: *AccountInfo, raw: []const u8) !vo
     }
 }
 
-fn readClaudeSettingsEnvValueAlloc(a: Allocator, home: ?[]const u8, key: []const u8) ?[]u8 {
-    const h = home orelse return null;
-    const p = std.fs.path.join(a, &.{ h, ".claude", "settings.json" }) catch return null;
+fn readClaudeSettingsEnvValueAlloc(a: Allocator, config_dir: ?[]const u8, key: []const u8) ?[]u8 {
+    const p = std.fs.path.join(a, &.{ config_dir orelse return null, "settings.json" }) catch return null;
     defer a.free(p);
     const raw = readFileLimitedAlloc(a, p, 256 << 10) orelse return null;
     defer a.free(raw);
@@ -1204,9 +1326,8 @@ fn readClaudeSettingsEnvValueAlloc(a: Allocator, home: ?[]const u8, key: []const
     return if (t.len > 0) a.dupe(u8, t) catch null else null;
 }
 
-fn enrichClaudeAccountFromFiles(a: Allocator, acc: *AccountInfo, home: ?[]const u8) !void {
-    const h = home orelse return;
-    const p = try std.fs.path.join(a, &.{ h, ".claude.json" });
+fn enrichClaudeAccountFromFiles(a: Allocator, acc: *AccountInfo, state_dir: ?[]const u8) !void {
+    const p = try std.fs.path.join(a, &.{ state_dir orelse return, ".claude.json" });
     defer a.free(p);
     const raw = readFileLimitedAlloc(a, p, 2 << 20) orelse return;
     defer a.free(raw);
@@ -1238,9 +1359,8 @@ const ClaudeCredsMeta = struct {
     expires_at: i64 = 0,
 };
 
-fn readClaudeCredentialsMeta(a: Allocator, home: ?[]const u8) ClaudeCredsMeta {
-    const h = home orelse return .{};
-    const p = std.fs.path.join(a, &.{ h, ".claude", ".credentials.json" }) catch return .{};
+fn readClaudeCredentialsMeta(a: Allocator, config_dir: ?[]const u8) ClaudeCredsMeta {
+    const p = std.fs.path.join(a, &.{ config_dir orelse return .{}, ".credentials.json" }) catch return .{};
     defer a.free(p);
     const raw = readFileLimitedAlloc(a, p, 256 << 10) orelse return .{};
     defer a.free(raw);
@@ -1312,7 +1432,7 @@ fn probeClaudeStatusAlloc(
         };
         var j_json: CliJob = .{ .cancel = cancel, .a = a, .path = cli_path, .flag = "--json", .env = &env };
         var j_text: CliJob = .{ .cancel = cancel, .a = a, .path = cli_path, .flag = "--text", .env = &env };
-        const t = std.Thread.spawn(.{}, CliJob.run, .{&j_text}) catch null;
+        const t = std.Thread.spawn(shared.worker_thread, CliJob.run, .{&j_text}) catch null;
         j_json.run();
         if (t) |th| th.join() else j_text.run();
         json_out = j_json.out;
@@ -1321,19 +1441,29 @@ fn probeClaudeStatusAlloc(
         text_err = j_text.err_out;
     }
 
-    var acc = (try parseClaudeAuthJsonAlloc(a, json_out)) orelse AccountInfo{};
+    const parsed_json_acc = try parseClaudeAuthJsonAlloc(a, json_out);
+    const cli_parsed_json = parsed_json_acc != null;
+    var acc = parsed_json_acc orelse AccountInfo{};
     errdefer acc.deinit(a);
     acc.checked_at = now_s;
     try mergeClaudeAuthText(a, &acc, text_out);
 
+    // The default state file is ~/.claude.json, outside ~/.claude. A custom
+    // profile keeps its state, settings and credentials together. Never mix
+    // a configured account with the default profile's login or endpoint.
+    const custom = getEnvTrimmed(&env, "CLAUDE_CONFIG_DIR");
     const home = homeDirFromEnv(&env);
-    const creds = readClaudeCredentialsMeta(a, home);
+    const default_dir = if (custom == null and home != null) try std.fs.path.join(a, &.{ home.?, ".claude" }) else null;
+    defer if (default_dir) |dir| a.free(dir);
+    const config_dir: ?[]const u8 = custom orelse default_dir;
+    const state_dir = custom orelse home;
+    const creds = readClaudeCredentialsMeta(a, config_dir);
     if (creds.expires_at > 0) acc.expires_at = creds.expires_at;
 
     if (acc.endpoint.len == 0) {
         if (getEnvTrimmed(&env, "ANTHROPIC_BASE_URL")) |u| {
             try replaceOwned(a, &acc.endpoint, u);
-        } else if (readClaudeSettingsEnvValueAlloc(a, home, "ANTHROPIC_BASE_URL")) |u| {
+        } else if (readClaudeSettingsEnvValueAlloc(a, config_dir, "ANTHROPIC_BASE_URL")) |u| {
             defer a.free(u);
             try replaceOwned(a, &acc.endpoint, u);
         }
@@ -1342,11 +1472,11 @@ fn probeClaudeStatusAlloc(
         const key_method: ?[]const u8 = blk: {
             if (getEnvTrimmed(&env, "ANTHROPIC_AUTH_TOKEN") != null) break :blk "auth_token";
             if (getEnvTrimmed(&env, "ANTHROPIC_API_KEY") != null) break :blk "api_key";
-            if (readClaudeSettingsEnvValueAlloc(a, home, "ANTHROPIC_AUTH_TOKEN")) |v| {
+            if (readClaudeSettingsEnvValueAlloc(a, config_dir, "ANTHROPIC_AUTH_TOKEN")) |v| {
                 a.free(v);
                 break :blk "auth_token";
             }
-            if (readClaudeSettingsEnvValueAlloc(a, home, "ANTHROPIC_API_KEY")) |v| {
+            if (readClaudeSettingsEnvValueAlloc(a, config_dir, "ANTHROPIC_API_KEY")) |v| {
                 a.free(v);
                 break :blk "api_key";
             }
@@ -1362,9 +1492,12 @@ fn probeClaudeStatusAlloc(
     const had_prior_method = acc.auth_method.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "none");
     const cli_expired = looksLikeExpiredSession(json_out) or looksLikeExpiredSession(json_err) or
         looksLikeExpiredSession(text_out) or looksLikeExpiredSession(text_err);
+    const cli_responded_signed_out = cli_parsed_json or
+        looksLikeAuthFailure(json_out) or looksLikeAuthFailure(json_err) or
+        looksLikeAuthFailure(text_out) or looksLikeAuthFailure(text_err);
 
     if (acc.logged_in) {
-        try enrichClaudeAccountFromFiles(a, &acc, home);
+        try enrichClaudeAccountFromFiles(a, &acc, state_dir);
         const oauth_method = std.ascii.eqlIgnoreCase(acc.auth_method, "claudeai") or
             std.ascii.eqlIgnoreCase(acc.auth_method, "oauth") or
             std.ascii.eqlIgnoreCase(acc.auth_method, "oauth_token") or
@@ -1376,13 +1509,20 @@ fn probeClaudeStatusAlloc(
         }
     } else {
         // Check whether a previously signed-in Claude OAuth account expired / was invalidated.
-        try enrichClaudeAccountFromFiles(a, &acc, home);
+        // Only treat a missing login as expired when the CLI actually responded (never on a transient timeout).
+        try enrichClaudeAccountFromFiles(a, &acc, state_dir);
         const creds_expired = creds.has_creds and (!creds.has_refresh and creds.expires_at > 0 and creds.expires_at <= now_s + 30);
-        if (cli_expired or creds_expired or (allow_cli and (creds.has_creds or acc.email.len > 0 or had_prior_method))) {
+        if (cli_expired or creds_expired or (allow_cli and cli_responded_signed_out and (creds.has_creds or acc.email.len > 0 or had_prior_method))) {
             if (acc.auth_method.len == 0 or std.ascii.eqlIgnoreCase(acc.auth_method, "none")) {
                 try replaceOwned(a, &acc.auth_method, "claudeai");
             }
             try acc.markExpired(a, "expired", "Claude Code session expired or invalidated. Sign in again.");
+        } else if (allow_cli and !cli_responded_signed_out and (creds.has_creds or acc.email.len > 0 or had_prior_method)) {
+            acc.logged_in = true;
+            if (acc.auth_method.len == 0 or std.ascii.eqlIgnoreCase(acc.auth_method, "none")) {
+                try replaceOwned(a, &acc.auth_method, "claudeai");
+            }
+            try replaceOwned(a, &acc.status, "valid");
         } else {
             if (acc.auth_method.len == 0) try replaceOwned(a, &acc.auth_method, "none");
             try replaceOwned(a, &acc.status, "signed_out");
@@ -1699,7 +1839,20 @@ fn clearAgyAuthCaches(a: Allocator, data_dir: []const u8, is_logout: bool) void 
         } else |_| {}
     }
     if (is_logout) {
-        if (std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "probe-home", ".gemini", "antigravity-cli", "antigravity-oauth-token" })) |p| {
+        for (credentials.agy_tokens) |name| {
+            const p = std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "probe-home", ".gemini", "antigravity-cli", name }) catch continue;
+            defer a.free(p);
+            std.Io.Dir.cwd().deleteFile(io, p) catch {};
+            // ACP normally uses links. Never delete an independent regular
+            // file in that profile or follow the link into the user's home.
+            if (!is_windows) {
+                const link = std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "acp", "antigravity-cli", name }) catch continue;
+                defer a.free(link);
+                const st = std.Io.Dir.cwd().statFile(io, link, .{ .follow_symlinks = false }) catch continue;
+                if (st.kind == .sym_link) std.Io.Dir.cwd().deleteFile(io, link) catch {};
+            }
+        }
+        if (std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "probe-home", ".config", "gcloud", "application_default_credentials.json" })) |p| {
             defer a.free(p);
             std.Io.Dir.cwd().deleteFile(io, p) catch {};
         } else |_| {}
@@ -1728,16 +1881,6 @@ fn enrichAgyAccountFromLoginStatus(
         try replaceOwned(a, &acc.email, email);
         if (acc.logged_in) saveAgyDisplayEmail(a, data_dir, email);
     }
-}
-
-fn copyFileOrRemoveDst(a: Allocator, src: []const u8, dst: []const u8) void {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, src, a, .limited(256 << 10)) catch {
-        std.Io.Dir.cwd().deleteFile(io, dst) catch {};
-        return;
-    };
-    defer a.free(raw);
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = raw }) catch {};
 }
 
 fn copyFileIfExists(a: Allocator, src: []const u8, dst: []const u8) void {
@@ -1775,26 +1918,29 @@ pub fn prepareAgyProbeHomeAlloc(a: Allocator, data_dir: []const u8, real_home: ?
         probe_home = try std.fs.path.join(a, &.{ base_tmp, name });
         is_temp = true;
     }
-    errdefer a.free(probe_home);
+    errdefer {
+        if (is_temp) std.Io.Dir.cwd().deleteTree(io, probe_home) catch {};
+        a.free(probe_home);
+    }
 
     const cfg_dir = try std.fs.path.join(a, &.{ probe_home, ".gemini", "config" });
     defer a.free(cfg_dir);
     const app_dir = try std.fs.path.join(a, &.{ probe_home, ".gemini", "antigravity-cli" });
     defer a.free(app_dir);
-    std.Io.Dir.cwd().createDirPath(io, cfg_dir) catch return null;
-    std.Io.Dir.cwd().createDirPath(io, app_dir) catch return null;
+    try std.Io.Dir.cwd().createDirPath(io, cfg_dir);
+    try std.Io.Dir.cwd().createDirPath(io, app_dir);
 
     const real_app = try std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli" });
     defer a.free(real_app);
-    for ([_][]const u8{ "antigravity-oauth-token", "installation_id" }) |fname| {
+    for (credentials.agy_tokens ++ [_][]const u8{"installation_id"}) |fname| {
         const src = try std.fs.path.join(a, &.{ real_app, fname });
         defer a.free(src);
         const dst = try std.fs.path.join(a, &.{ app_dir, fname });
         defer a.free(dst);
-        if (std.mem.eql(u8, fname, "antigravity-oauth-token")) {
-            copyFileOrRemoveDst(a, src, dst);
-        } else {
+        if (std.mem.eql(u8, fname, "installation_id")) {
             copyFileIfExists(a, src, dst);
+        } else {
+            try credentials.mirror(a, io, src, dst);
         }
     }
     if (!is_windows) {
@@ -1825,17 +1971,21 @@ pub fn prepareAgyProbeHomeAlloc(a: Allocator, data_dir: []const u8, real_home: ?
         std.Io.Dir.cwd().createDirPath(io, adc_dst_dir) catch {};
         const adc_dst = try std.fs.path.join(a, &.{ adc_dst_dir, "application_default_credentials.json" });
         defer a.free(adc_dst);
-        copyFileIfExists(a, adc_src, adc_dst);
+        try credentials.mirror(a, io, adc_src, adc_dst);
     }
     return .{ .dir = probe_home, .is_temp = is_temp };
 }
 
 fn hasAgyLocalToken(a: Allocator, real_home: ?[]const u8) bool {
     const home = real_home orelse return false;
-    const tok_p = std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli", "antigravity-oauth-token" }) catch return false;
-    defer a.free(tok_p);
     const io = std.Io.Threaded.global_single_threaded.io();
-    if (std.Io.Dir.cwd().statFile(io, tok_p, .{})) |_| return true else |_| return false;
+    for (credentials.agy_tokens) |name| {
+        const tok_p = std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli", name }) catch return false;
+        defer a.free(tok_p);
+        const st = std.Io.Dir.cwd().statFile(io, tok_p, .{}) catch continue;
+        if (st.kind == .file and st.size != 0) return true;
+    }
+    return false;
 }
 
 pub fn classifyAgyCliFailureAlloc(
@@ -2096,7 +2246,7 @@ fn piOAuthDisplayName(id: []const u8) []const u8 {
     return formatPiProviderDisplayName(id);
 }
 
-fn piAgentDirAlloc(a: Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+pub fn piAgentDirAlloc(a: Allocator, env: *const std.process.Environ.Map) !?[]u8 {
     if (getEnvTrimmed(env, "PI_CODING_AGENT_DIR")) |dir| return try a.dupe(u8, dir);
     const home = homeDirFromEnv(env) orelse return null;
     return try std.fs.path.join(a, &.{ home, ".pi", "agent" });
@@ -2487,13 +2637,68 @@ fn extractDimOAuthEntryAlloc(
     return acc;
 }
 
-fn probeDimStatusAlloc(
+/// Dim installs several channels side by side. A missing or signed-out
+/// account in one of them must not expose an account from another one.
+fn dimChannelHome(cli_path: []const u8, cli_version: []const u8) []const u8 {
+    // Kephal's native archives call every channel "dimcode". Use the
+    // installed version when available, and the launcher name offline.
+    const version = @import("version.zig").extractSemver(cli_version);
+    if (version.len > 0) {
+        if (std.mem.indexOf(u8, version, "-alpha") != null) return ".dimcode-alpha";
+        if (std.mem.indexOf(u8, version, "-nightly") != null) return ".dimcode-nightly";
+        return ".dimcode";
+    }
+    const exe = std.fs.path.stem(cli_path);
+    if (std.ascii.eqlIgnoreCase(exe, "dima") or std.ascii.eqlIgnoreCase(exe, "dimcode-alpha")) return ".dimcode-alpha";
+    if (std.ascii.eqlIgnoreCase(exe, "dimn") or std.ascii.eqlIgnoreCase(exe, "dim-nightly") or
+        std.ascii.eqlIgnoreCase(exe, "dimcode-nightly")) return ".dimcode-nightly";
+    return ".dimcode";
+}
+
+fn dimAuthExists(a: Allocator, dir: []const u8) !bool {
+    const path = try std.fs.path.join(a, &.{ dir, "auth.json" });
+    defer a.free(path);
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// The configured directory is authoritative even when empty. Prefer a
+/// managed account to CLI discovery and keep signed-out files authoritative.
+fn dimAccountHomeAlloc(a: Allocator, env: *const std.process.Environ.Map, data_dir: []const u8, fallback: ?[]const u8) !?[]u8 {
+    if (getEnvTrimmed(env, "DIMCODE_HOME")) |dir| return try a.dupe(u8, dir);
+    if (data_dir.len > 0 and !std.mem.eql(u8, data_dir, ":memory:")) {
+        const managed = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "dim", "home" });
+        errdefer a.free(managed);
+        if (try dimAuthExists(a, managed)) return managed;
+        a.free(managed);
+    }
+    // Interactive sign-in lets the installed CLI choose its native directory.
+    const channel = fallback orelse return null;
+    const home = homeDirFromEnv(env) orelse return null;
+    const dir = try std.fs.path.join(a, &.{ home, channel });
+    errdefer a.free(dir);
+    if (std.mem.eql(u8, channel, ".dimcode") and !try dimAuthExists(a, dir)) {
+        const legacy = try std.fs.path.join(a, &.{ dir, "v2" });
+        errdefer a.free(legacy);
+        if (try dimAuthExists(a, legacy)) {
+            a.free(dir);
+            return legacy;
+        }
+        a.free(legacy);
+    }
+    return dir;
+}
+
+pub fn probeDimStatusAlloc(
     a: Allocator,
-    _: []const u8,
+    cli_path: []const u8,
     base_env: *const std.process.Environ.Map,
     settings: ?std.json.Value,
     data_dir: []const u8,
-    _: bool,
+    cli_version: []const u8,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "dim", &.{});
@@ -2501,12 +2706,7 @@ fn probeDimStatusAlloc(
 
     // Read DimAgent's `auth.json` directly instead of invoking `dima account`,
     // which would auto-spawn a detached `dimcode-server` daemon holding stdout pipes open.
-    const product_home: ?[]u8 = if (getEnvTrimmed(&env, "DIMCODE_HOME")) |h|
-        try a.dupe(u8, h)
-    else if (data_dir.len > 0 and !std.mem.eql(u8, data_dir, ":memory:"))
-        try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "dim", "home" })
-    else
-        null;
+    const product_home = try dimAccountHomeAlloc(a, &env, data_dir, dimChannelHome(cli_path, cli_version));
     defer if (product_home) |h| a.free(h);
 
     if (product_home) |ph| {
@@ -2516,23 +2716,6 @@ fn probeDimStatusAlloc(
             defer a.free(raw);
             if (try parseDimAuthJsonAlloc(a, raw)) |acc| {
                 return .{ .account = acc };
-            }
-        }
-    }
-
-    // Fall back to the user's host DimCode v2/v1 auth store when Kephal's isolated profile has not signed in yet.
-    if (homeDirFromEnv(&env)) |home| {
-        for ([_][]const []const u8{
-            &.{ home, ".dimcode", "v2", "auth.json" },
-            &.{ home, ".dimcode", "auth.json" },
-        }) |parts| {
-            const host_auth = try std.fs.path.join(a, parts);
-            defer a.free(host_auth);
-            if (readFileLimitedAlloc(a, host_auth, 256 << 10)) |raw| {
-                defer a.free(raw);
-                if (try parseDimAuthJsonAlloc(a, raw)) |acc| {
-                    return .{ .account = acc };
-                }
             }
         }
     }
@@ -2679,7 +2862,7 @@ pub fn probeRuntimeStatusAlloc(
         return probePiStatusAlloc(a, base_env, settings);
     }
     if (std.mem.eql(u8, runtime_id, "dim")) {
-        return probeDimStatusAlloc(a, cli_path, base_env, settings, data_dir, allow_cli);
+        return probeDimStatusAlloc(a, cli_path, base_env, settings, data_dir, "");
     }
     return .{};
 }
@@ -2832,6 +3015,7 @@ pub const RuntimeAuthManager = struct {
         runtime: []u8,
         provider: []u8 = &.{},
         pi_logout_dir: []u8 = &.{},
+        codex_home: []u8 = &.{},
         action: []u8 = &.{},
         state: []u8 = &.{},
         message: []u8 = &.{},
@@ -2850,6 +3034,7 @@ pub const RuntimeAuthManager = struct {
             a.free(self.runtime);
             if (self.provider.len > 0) a.free(self.provider);
             if (self.pi_logout_dir.len > 0) a.free(self.pi_logout_dir);
+            if (self.codex_home.len > 0) a.free(self.codex_home);
             if (self.action.len > 0) a.free(self.action);
             if (self.state.len > 0) a.free(self.state);
             if (self.message.len > 0) a.free(self.message);
@@ -2946,6 +3131,23 @@ pub const RuntimeAuthManager = struct {
         if (should_notify and rt_len > 0) mgr.notify(rt_buf[0..rt_len], false);
     }
 
+    fn syncCodexAuth(self: *RuntimeAuthManager, job: *LiveAuthJob, sess: *pty_mod.PtySession, io: std.Io) !void {
+        var env = std.process.Environ.Map.init(self.allocator);
+        defer env.deinit();
+        const is_logout = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.shutting_down.load(.acquire) or self.jobs.get("codex") != job or
+                job.session != sess or job.cancelled) return;
+            // Use the exact directory selected when this CLI was launched.
+            // Never fall back to a different host account if allocation fails.
+            if (job.codex_home.len == 0) return error.MissingHome;
+            try env.put("CODEX_HOME", job.codex_home);
+            break :blk std.mem.eql(u8, job.action, "logout");
+        };
+        try @import("codex_profile.zig").syncAfterHostAuthChange(self.allocator, io, self.data_dir, &env, is_logout);
+    }
+
     fn onPtyExit(ctx: *anyopaque, sess: *pty_mod.PtySession, exit_code: i32) void {
         const job: *LiveAuthJob = @ptrCast(@alignCast(ctx));
         const mgr = job.mgr;
@@ -2954,6 +3156,12 @@ pub const RuntimeAuthManager = struct {
         var rt_buf: [32]u8 = undefined;
         var rt_len: usize = 0;
         var active = false;
+        var auth_changed = false;
+        // Do file I/O outside the manager mutex, before publishing success.
+        const sync_failed = if (exit_code == 0 and std.mem.eql(u8, job.runtime, "codex")) blk: {
+            mgr.syncCodexAuth(job, sess, io) catch break :blk true;
+            break :blk false;
+        } else false;
         // Pi can exit 0 even when it didn't remove any credential.
         const logout_verified = if (exit_code == 0 and job.pi_logout_dir.len > 0) blk: {
             const remaining = piLogoutKeyAlloc(mgr.allocator, job.pi_logout_dir, job.provider) catch break :blk false;
@@ -2974,10 +3182,16 @@ pub const RuntimeAuthManager = struct {
                 replaceStr(mgr.allocator, &job.state, "cancelled");
                 replaceStr(mgr.allocator, &job.message, "Authentication cancelled.");
                 job.output.clearRetainingCapacity();
+            } else if (sync_failed) {
+                auth_changed = true;
+                replaceStr(mgr.allocator, &job.state, "failed");
+                replaceStr(mgr.allocator, &job.message, "Could not sync the Codex login. Check file permissions and retry.");
+                job.output.clearRetainingCapacity();
             } else if (!logout_verified) {
                 replaceStr(mgr.allocator, &job.state, "failed");
                 replaceStr(mgr.allocator, &job.message, "Could not verify Pi sign-out. Check the selected provider's credentials.");
             } else if (exit_code == 0) {
+                auth_changed = true;
                 const is_logout = std.mem.eql(u8, job.action, "logout");
                 if (std.mem.eql(u8, job.runtime, "agy")) {
                     const observed_email = if (!is_logout) parseAgyLoginStatusEmail(job.output.items) else "";
@@ -2996,6 +3210,7 @@ pub const RuntimeAuthManager = struct {
             rt_len = @min(job.runtime.len, rt_buf.len);
             @memcpy(rt_buf[0..rt_len], job.runtime[0..rt_len]);
         }
+        if (auth_changed) _ = @import("warm_pool.zig").evictRuntime(rt_buf[0..rt_len]);
         if (active and rt_len > 0) mgr.notify(rt_buf[0..rt_len], true);
     }
 
@@ -3026,6 +3241,7 @@ pub const RuntimeAuthManager = struct {
         var args: []const []const u8 = &.{};
         var overrides: std.ArrayList(pty_mod.SpawnOptions.EnvOverride) = .empty;
         var pi_logout_dir: []const u8 = "";
+        var codex_home: []const u8 = "";
         const custom_args: []const u8 = if (std.mem.eql(u8, runtime_id, "opencode")) blk: {
             const auth_args = try openCodeArgs(temp, provider, credential, is_logout, no_browser);
             var env = try (std.process.Environ{
@@ -3075,12 +3291,38 @@ pub const RuntimeAuthManager = struct {
             break :blk "";
         } else if (std.mem.eql(u8, runtime_id, "codex")) blk: {
             if (!is_logout) detachLegacyCodexAuthHardlinks(a, self.data_dir);
+            const settings = try std.json.parseFromSliceLeaky(std.json.Value, temp, if (settings_json.len > 0) settings_json else "{}", .{});
+            const empty = std.process.Environ.Map.init(temp);
+            const configured = try buildRuntimeEnvAlloc(temp, &empty, settings, "codex", &.{});
+            var base = try @import("discover.zig").Env.initProcess(temp);
+            var entries = configured.iterator();
+            while (entries.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const value = entry.value_ptr.*;
+                try base.map.put(key, value);
+                try overrides.append(temp, .{
+                    .key = try temp.dupeSentinel(u8, key, 0),
+                    .value = try temp.dupeSentinel(u8, value, 0),
+                });
+            }
+            if (try codexAuthPathAlloc(temp, &base.map)) |path| codex_home = std.fs.path.dirname(path) orelse "";
             break :blk if (is_logout) "logout" else if (no_browser) "login --device-auth" else "login";
         } else if (std.mem.eql(u8, runtime_id, "claude")) blk: {
+            var profile = std.process.Environ.Map.init(temp);
+            try applyProfileSetting(temp, &profile, settings_json, runtime_id, "CLAUDE_CONFIG_DIR");
+            if (profile.get("CLAUDE_CONFIG_DIR")) |dir| {
+                try overrides.append(temp, .{ .key = "CLAUDE_CONFIG_DIR", .value = try temp.dupeSentinel(u8, dir, 0) });
+            }
             break :blk if (is_logout) "auth logout" else "auth login";
         } else if (std.mem.eql(u8, runtime_id, "agy")) blk: {
             break :blk if (is_logout) "logout" else "login";
         } else if (std.mem.eql(u8, runtime_id, "dim")) blk: {
+            const base = try @import("discover.zig").Env.initProcess(temp);
+            const settings = try std.json.parseFromSliceLeaky(std.json.Value, temp, if (settings_json.len > 0) settings_json else "{}", .{});
+            const env = try buildRuntimeEnvAlloc(temp, &base.map, settings, "dim", &.{});
+            if (try dimAccountHomeAlloc(temp, &env, self.data_dir, null)) |dir| {
+                try overrides.append(temp, .{ .key = "DIMCODE_HOME", .value = try temp.dupeSentinel(u8, dir, 0) });
+            }
             break :blk if (is_logout) "logout" else "login";
         } else return error.InvalidParams;
 
@@ -3090,6 +3332,7 @@ pub const RuntimeAuthManager = struct {
         job.runtime = try a.dupe(u8, runtime_id);
         job.provider = try a.dupe(u8, provider);
         job.pi_logout_dir = try a.dupe(u8, pi_logout_dir);
+        job.codex_home = try a.dupe(u8, codex_home);
         job.action = try a.dupe(u8, if (is_logout) "logout" else "login");
         job.state = try a.dupe(u8, "running");
         job.message = try a.dupe(u8, if (is_logout) "Signing out…" else "Starting sign-in…");
@@ -3383,6 +3626,70 @@ test "Claude auth JSON and text merge cleanly including custom auth token and ba
     try testing.expectEqualStrings("http://127.0.0.1:3425", acc.endpoint);
 }
 
+test "AGY probe follows unified and legacy tokens through migration, fallback and logout" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const host = ".gemini/antigravity-cli/";
+    const probe = "data/runtime-profiles/agy/probe-home/.gemini/antigravity-cli/";
+    const unified = "antigravity-oauth-token-unified";
+    const legacy = "antigravity-oauth-token";
+    try tmp.dir.createDirPath(io, host);
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ "installation_id", .data = "instance" });
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ unified, .data = "u1" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const data = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    var res = try probeAgyStatusAlloc(a, "", &env, null, data, 0, false, null);
+    defer res.deinit(a);
+    try testing.expect(res.account.?.isUsable());
+
+    const Check = struct {
+        fn prepare(alloc: Allocator, dir: []const u8, home: []const u8) !void {
+            const profile = (try prepareAgyProbeHomeAlloc(alloc, dir, home)).?;
+            defer alloc.free(profile.dir);
+            try testing.expect(!profile.is_temp);
+        }
+        fn contents(dir: std.Io.Dir, path: []const u8, want: []const u8) !void {
+            const actual = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(100));
+            defer testing.allocator.free(actual);
+            try testing.expectEqualStrings(want, actual);
+        }
+    };
+    try Check.prepare(a, data, root);
+    try Check.contents(tmp.dir, probe ++ unified, "u1");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ legacy, .{}));
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ legacy, .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ unified, .data = "u2" });
+    try Check.prepare(a, data, root);
+    try Check.contents(tmp.dir, probe ++ unified, "u2");
+    try Check.contents(tmp.dir, probe ++ legacy, "old");
+    try tmp.dir.deleteFile(io, host ++ unified);
+    try Check.prepare(a, data, root);
+    try testing.expect(hasAgyLocalToken(a, root));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ unified, .{}));
+    try Check.contents(tmp.dir, probe ++ legacy, "old");
+    try tmp.dir.deleteFile(io, host ++ legacy);
+    try Check.prepare(a, data, root);
+    try testing.expect(!hasAgyLocalToken(a, root));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ legacy, .{}));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ unified, .data = "new" });
+    try tmp.dir.writeFile(io, .{ .sub_path = host ++ legacy, .data = "old" });
+    try Check.prepare(a, data, root);
+    clearAgyAuthCaches(a, data, true);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ legacy, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, probe ++ unified, .{}));
+    try Check.contents(tmp.dir, probe ++ "installation_id", "instance");
+    try Check.contents(tmp.dir, host ++ unified, "new");
+    try Check.contents(tmp.dir, host ++ legacy, "old");
+}
+
 test "parseAgyUsageJson parses groups, buckets, used_percent, and RFC3339 resets_at" {
     const a = testing.allocator;
     const sample =
@@ -3546,6 +3853,76 @@ test "parseAuthOutputHints extracts Google AI Ultra auth URL and OpenAI device c
     try testing.expectEqualStrings("Waiting for authentication...", hints.message);
 }
 
+test "Dim account discovery follows the selected channel and never revives an unrelated login" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const data = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    const Fixture = struct {
+        fn login(dir: std.Io.Dir, folder: []const u8, email: []const u8) !void {
+            try dir.createDirPath(t.io, folder);
+            const path = try std.fs.path.join(t.allocator, &.{ folder, "auth.json" });
+            defer t.allocator.free(path);
+            const bytes = try std.json.Stringify.valueAlloc(t.allocator, .{
+                .nextApiOauth = .{ .type = "oauth", .access = "fixture", .email = email },
+                .dimAccountState = .{ .state = "authenticated" },
+            }, .{});
+            defer t.allocator.free(bytes);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+        fn expect(base_env: *const std.process.Environ.Map, dir: []const u8, cli: []const u8, email: []const u8) !void {
+            var result = try probeRuntimeStatusAlloc(t.allocator, "dim", cli, base_env, null, dir, 0, false, null);
+            defer result.deinit(t.allocator);
+            const account = result.account orelse return error.MissingAccount;
+            try t.expectEqual(email.len > 0, account.isUsable());
+            try t.expectEqualStrings(email, account.email);
+        }
+    };
+    try Fixture.login(tmp.dir, ".dimcode-alpha", "alpha@example.invalid");
+    try Fixture.expect(&env, data, "dima", "alpha@example.invalid");
+    try Fixture.expect(&env, data, "dimn", "");
+    try Fixture.login(tmp.dir, ".dimcode-nightly", "nightly@example.invalid");
+    try Fixture.login(tmp.dir, ".dimcode/v2", "legacy@example.invalid");
+    try Fixture.expect(&env, data, "dimcode", "legacy@example.invalid");
+    try Fixture.login(tmp.dir, ".dimcode", "stable@example.invalid");
+    try Fixture.expect(&env, data, "dim", "stable@example.invalid");
+    try Fixture.expect(&env, data, "dima.cmd", "alpha@example.invalid");
+    try Fixture.expect(&env, data, "dimn.exe", "nightly@example.invalid");
+    try Fixture.expect(&env, data, "bin/dim-nightly", "nightly@example.invalid");
+    for ([_][2][]const u8{
+        .{ "dimcode 0.1.0-alpha.37", "alpha@example.invalid" },
+        .{ "dimcode 0.1.0-nightly.5", "nightly@example.invalid" },
+        .{ "dimcode 0.6.0-beta.0", "stable@example.invalid" },
+    }) |case| {
+        var result = try probeDimStatusAlloc(a, "bin/dimcode", &env, null, data, case[0]);
+        defer result.deinit(a);
+        try t.expectEqualStrings(case[1], result.account.?.email);
+    }
+    try t.expect(try dimAccountHomeAlloc(a, &env, data, null) == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".dimcode-alpha/auth.json", .data =
+        \\{"dimAccountState":{"state":"signed_out"}}
+    });
+    try Fixture.expect(&env, data, "dima", "");
+    try Fixture.login(tmp.dir, "data/runtime-profiles/dim/home", "isolated@example.invalid");
+    try Fixture.expect(&env, data, "dim", "isolated@example.invalid");
+    const selected = try std.fs.path.join(a, &.{ root, "selected dim" });
+    defer a.free(selected);
+    try env.put("DIMCODE_HOME", selected);
+    const login_dir = (try dimAccountHomeAlloc(a, &env, data, null)).?;
+    defer a.free(login_dir);
+    try t.expectEqualStrings(selected, login_dir);
+    try Fixture.expect(&env, data, "dim", "");
+    try Fixture.login(tmp.dir, "selected dim", "selected@example.invalid");
+    try Fixture.expect(&env, data, "dim", "selected@example.invalid");
+}
+
 test "parseDimAuthJson distinguishes signed out vs authenticated OAuth entries" {
     const a = testing.allocator;
     try testing.expect((try parseDimAuthJsonAlloc(a, "{\"dimAccountState\":{\"state\":\"signed_out\"}}")) == null);
@@ -3580,6 +3957,32 @@ test "parseCodexRateLimitsResult parses windows, comma credits, and reset cards"
 test "parseAgyLoginStatusEmail extracts email from agy login --status output" {
     try testing.expectEqualStrings("vikingchen602@gmail.com", parseAgyLoginStatusEmail("Signed in as vikingchen602@gmail.com (Google OAuth).\n"));
     try testing.expectEqualStrings("", parseAgyLoginStatusEmail("Not signed in.\n"));
+}
+
+test "Codex sign-out reports profile cleanup failure even after CLI exit zero" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(testing.io, "runtime-profiles/codex/probe/auth.json");
+    var mgr: RuntimeAuthManager = .{ .allocator = a, .data_dir = root };
+    defer mgr.deinit();
+    var sentinel: pty_mod.PtySession = undefined;
+    const job = try a.create(RuntimeAuthManager.LiveAuthJob);
+    job.* = .{
+        .mgr = &mgr,
+        .runtime = try a.dupe(u8, "codex"),
+        .codex_home = try a.dupe(u8, root),
+        .action = try a.dupe(u8, "logout"),
+        .state = try a.dupe(u8, "running"),
+        .session = &sentinel,
+    };
+    try mgr.jobs.put(a, job.runtime, job);
+    defer job.session = null;
+    RuntimeAuthManager.onPtyExit(job, &sentinel, 0);
+    try testing.expectEqualStrings("failed", job.state);
+    try testing.expect(std.mem.startsWith(u8, job.message, "Could not sync the Codex login"));
 }
 
 test "RuntimeAuthManager statusJsonAlloc omits succeeded/cancelled jobs and hides auth URL when failed" {
@@ -3837,4 +4240,201 @@ test "detachLegacyCodexAuthHardlinks unlinks stale Codex auth hardlinks without 
     try testing.expectEqualStrings("{\"keep\":true}", keep_raw);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".kephal/runtime-profiles/codex/home/auth.json", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".vortex/runtime-profiles/codex/home/auth.json", .{}));
+}
+
+test "looksLikeHardAuthRevocation separates terminal refresh failures from recoverable 401s" {
+    try testing.expect(looksLikeHardAuthRevocation("refresh_token_reused: token family revoked"));
+    try testing.expect(looksLikeHardAuthRevocation("HTTP 400 invalid_grant"));
+    try testing.expect(looksLikeHardAuthRevocation("account_deactivated"));
+    try testing.expect(!looksLikeHardAuthRevocation("HTTP 401 Unauthorized: access token expired"));
+    try testing.expect(!looksLikeHardAuthRevocation("Codex session expired or not authenticated. Sign in again."));
+}
+
+test "runtime launches use the same configured profile as probes without inheriting unrelated settings" {
+    const a = testing.allocator;
+    const settings =
+        \\{"settings":{"runtimes":{
+        \\  "codex":{"env":[{"key":"CODEX_HOME","value":"selected codex"}]},
+        \\  "claude":{"env":[{"key":"CLAUDE_CONFIG_DIR","value":"selected claude"},{"key":"ANTHROPIC_API_KEY","value":"separate"}]},
+        \\  "pi":{"env":[{"key":"PI_CODING_AGENT_DIR","value":"selected pi"}]}
+        \\}}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, settings, .{});
+    defer parsed.deinit();
+    const Item = struct { runtime: []const u8, key: []const u8 };
+    for ([_]Item{
+        .{ .runtime = "codex", .key = "CODEX_HOME" },
+        .{ .runtime = "claude", .key = "CLAUDE_CONFIG_DIR" },
+        .{ .runtime = "pi", .key = "PI_CODING_AGENT_DIR" },
+    }) |item| {
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put(item.key, "inherited");
+        try applyProfileSetting(a, &env, "{}", item.runtime, item.key);
+        try testing.expectEqualStrings("inherited", env.get(item.key).?);
+        var probe = try buildRuntimeEnvAlloc(a, &env, parsed.value, item.runtime, &.{});
+        defer probe.deinit();
+        try applyProfileSetting(a, &env, settings, item.runtime, item.key);
+        try testing.expectEqualStrings(probe.get(item.key).?, env.get(item.key).?);
+        try testing.expect(!std.mem.eql(u8, "inherited", env.get(item.key).?));
+        try testing.expect(env.get("ANTHROPIC_API_KEY") == null);
+    }
+}
+
+test "Claude fallback reads only the selected config directory and respects an empty profile" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".claude");
+    try tmp.dir.createDirPath(io, "other profile");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/settings.json", .data =
+        \\{"env":{"ANTHROPIC_API_KEY":"default-only","ANTHROPIC_BASE_URL":"https://default.test"}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude.json", .data =
+        \\{"oauthAccount":{"emailAddress":"default@claude.test"}}
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const custom = try tmp.dir.realPathFileAlloc(io, "other profile", a);
+    defer a.free(custom);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    try env.put("CLAUDE_CONFIG_DIR", custom);
+    var empty = try probeClaudeStatusAlloc(a, "", &env, null, true, null);
+    defer empty.deinit(a);
+    try testing.expect(!empty.account.?.logged_in and !empty.account.?.needs_relogin);
+    try testing.expect(empty.account.?.email.len == 0 and empty.account.?.endpoint.len == 0);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "other profile/.credentials.json", .data =
+        \\{"claudeAiOauth":{"accessToken":"local","refreshToken":"refresh","expiresAt":4102444800000}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other profile/settings.json", .data =
+        \\{"env":{"ANTHROPIC_BASE_URL":"https://other.test"}}
+    });
+    var fallback = try probeClaudeStatusAlloc(a, "", &env, null, true, null);
+    defer fallback.deinit(a);
+    try testing.expect(fallback.account.?.isUsable());
+    try testing.expectEqualStrings("https://other.test", fallback.account.?.endpoint);
+    try testing.expectEqual(4102444800, fallback.account.?.expires_at);
+    try testing.expectEqualStrings("", fallback.account.?.email);
+    try tmp.dir.writeFile(io, .{ .sub_path = "other profile/.claude.json", .data =
+        \\{"oauthAccount":{"emailAddress":"other@claude.test"}}
+    });
+    var selected = try probeClaudeStatusAlloc(a, "", &env, null, true, null);
+    defer selected.deinit(a);
+    try testing.expectEqualStrings("other@claude.test", selected.account.?.email);
+}
+
+test "probeClaudeStatusAlloc preserves valid local credentials when CLI probe produces no output" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".claude");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".claude/.credentials.json",
+        .data = "{\"claudeAiOauth\":{\"accessToken\":\"tok\",\"refreshToken\":\"ref\",\"expiresAt\":1999999999}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".claude.json",
+        .data = "{\"oauthAccount\":{\"emailAddress\":\"dev@claude.test\"}}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const missing_cli = try std.fs.path.join(a, &.{ root, "nonexistent-claude" });
+    defer a.free(missing_cli);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    if (is_windows) {
+        try env.put("SystemRoot", if (std.c.getenv("SystemRoot")) |sr| std.mem.span(sr) else "C:\\Windows");
+        try env.put("TEMP", root);
+    }
+
+    var res = try probeClaudeStatusAlloc(a, missing_cli, &env, null, true, null);
+    defer res.deinit(a);
+    try testing.expect(res.account != null);
+    try testing.expect(res.account.?.logged_in);
+    try testing.expect(!res.account.?.needs_relogin);
+    try testing.expectEqualStrings("valid", res.account.?.status);
+    try testing.expectEqualStrings("dev@claude.test", res.account.?.email);
+}
+
+test "probeCodexStatusAlloc recovers from 401 via refreshToken retry, promotes refreshed auth to host, and preserves caller env" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".codex");
+    try tmp.dir.createDirPath(io, "data/runtime-profiles/codex/probe");
+
+    const initial_host =
+        \\{"auth_mode":"chatgpt","tokens":{"access_token":"acc-1","refresh_token":"rt-1","account_id":"acct-1"},"last_refresh":"2026-12-21T10:00:00Z"}
+    ;
+    const stale_probe =
+        \\{"auth_mode":"chatgpt","tokens":{"access_token":"acc-0","refresh_token":"rt-0","account_id":"acct-1"},"last_refresh":"2026-12-03T10:00:00Z"}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/auth.json", .data = initial_host });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/auth.json", .data = stale_probe });
+
+    const refreshed =
+        \\{"auth_mode":"chatgpt","tokens":{"access_token":"acc-2","refresh_token":"rt-2","account_id":"acct-1"},"last_refresh":"2026-12-21T15:00:00Z"}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/mock-refreshed.json", .data = refreshed });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const data_dir = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data_dir);
+    const probe_home = try tmp.dir.realPathFileAlloc(io, "data/runtime-profiles/codex/probe", a);
+    defer a.free(probe_home);
+    const mock_exe = @import("test_options").mock_codex_probe;
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("KEPHAL_TEST_PROBE_HOME", probe_home);
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    if (is_windows) {
+        try env.put("SystemRoot", if (std.c.getenv("SystemRoot")) |sr| std.mem.span(sr) else "C:\\Windows");
+        try env.put("TEMP", root);
+    }
+
+    var res = try probeCodexStatusAlloc(a, mock_exe, &env, data_dir, true, null);
+    defer res.deinit(a);
+
+    try testing.expect(env.get("CODEX_HOME") == null);
+    try testing.expect(res.account != null);
+    try testing.expect(res.account.?.logged_in);
+    try testing.expect(!res.account.?.needs_relogin);
+    try testing.expect(res.quota != null);
+    try testing.expectEqual(@as(usize, 1), res.quota.?.buckets.len);
+    try testing.expectApproxEqAbs(@as(f64, 12.0), res.quota.?.buckets[0].used_percent, 0.01);
+
+    const host_after = try tmp.dir.readFileAlloc(io, ".codex/auth.json", a, .limited(4096));
+    defer a.free(host_after);
+    try testing.expectEqualStrings(refreshed, host_after);
+
+    // Repeat the 401 and refresh, this time changing the host account between
+    // the refresh and the quota reply. All writes stay inside the fixture.
+    try tmp.dir.createDirPath(io, "data/runtime-profiles/codex/probe/mock-host");
+    const mock_host = try tmp.dir.realPathFileAlloc(io, "data/runtime-profiles/codex/probe/mock-host", a);
+    defer a.free(mock_host);
+    try env.put("CODEX_HOME", mock_host);
+    try env.put("KEPHAL_TEST_SWITCH_ACCOUNT", "1");
+    const switched =
+        \\{"auth_mode":"chatgpt","tokens":{"access_token":"other","refresh_token":"other-rt","account_id":"acct-2"}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/mock-host/auth.json", .data = initial_host });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/mock-refreshed.json", .data = refreshed });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/runtime-profiles/codex/probe/mock-switch.json", .data = switched });
+    var changed = try probeCodexStatusAlloc(a, mock_exe, &env, data_dir, true, null);
+    defer changed.deinit(a);
+    try testing.expect(changed.account_changed);
+    try testing.expect(changed.account.?.isUsable());
+    try testing.expect(changed.quota == null);
+    const new_host = try tmp.dir.readFileAlloc(io, "data/runtime-profiles/codex/probe/mock-host/auth.json", a, .limited(4096));
+    defer a.free(new_host);
+    try testing.expectEqualStrings(switched, new_host);
 }

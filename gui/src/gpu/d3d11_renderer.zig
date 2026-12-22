@@ -115,12 +115,13 @@ const RawBuf = struct {
     buf: ?*ComObj = null,
     srv: ?*ComObj = null,
     capacity: u32 = 0,
+    peak_since_trim: usize = 0,
 
     fn ensure(self: *RawBuf, dev: *ComObj, byte_size: usize) !void {
         const need: u32 = @intCast(@max(256, std.mem.alignForward(usize, byte_size, 256)));
         if (self.buf != null and self.capacity >= need) return;
+        const cap = @max(need, @min(self.capacity *| 2, 512 * 1024));
         self.destroy();
-        const cap = @max(need, self.capacity * 2);
         const b = try d3d.createBuffer(dev, &.{
             .ByteWidth = cap,
             .Usage = d3d.D3D11_USAGE_DYNAMIC,
@@ -143,6 +144,7 @@ const RawBuf = struct {
 
     fn upload(self: *RawBuf, dev: *ComObj, ctx: *ComObj, bytes: []const u8) !*ComObj {
         try self.ensure(dev, @max(16, bytes.len));
+        self.peak_since_trim = @max(self.peak_since_trim, bytes.len);
         var mapped: d3d.D3D11_MAPPED_SUBRESOURCE = undefined;
         try d3d.map(ctx, self.buf.?, 0, d3d.D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         if (bytes.len > 0) {
@@ -153,10 +155,16 @@ const RawBuf = struct {
         return self.srv.?;
     }
 
+    fn trim(self: *RawBuf) void {
+        if (self.capacity > 512 * 1024 and self.peak_since_trim <= self.capacity / 4) self.destroy();
+        self.peak_since_trim = 0;
+    }
+
     fn destroy(self: *RawBuf) void {
         d3d.releaseOpt(&self.srv);
         d3d.releaseOpt(&self.buf);
         self.capacity = 0;
+        self.peak_since_trim = 0;
     }
 };
 
@@ -427,11 +435,11 @@ pub const Resources = struct {
     }
 
     pub fn sweep(r: *Resources, max_idle: u64) !void {
-        return common.sweep(r, max_idle, true);
+        return common.sweep(r, max_idle, true, 4);
     }
 
     pub fn sweepCanvases(r: *Resources, max_idle: u64) !void {
-        return common.sweep(r, max_idle, false);
+        return common.sweep(r, max_idle, false, 4);
     }
 
     pub fn deinit(r: *Resources) void {
@@ -785,6 +793,9 @@ pub const Renderer = struct {
 
     pub fn trimIdle(r: *Renderer, max_idle: u64, force_scratch: bool) void {
         if (r.cb != null) return;
+        r.inst_buf.trim();
+        r.stop_buf.trim();
+        if (force_scratch) d3d.releaseOpt(&r.staging);
         if (!r.valid_backdrop and r.resources.backdrop_image.tex != null) {
             d3d.omSetRenderTargets(r.ctx, &.{});
             r.resources.backdrop_image.destroy();
@@ -805,7 +816,15 @@ pub const Renderer = struct {
         if (r.cb != null) r.abandon();
         r.present_deferred = false;
         d3d.omSetRenderTargets(r.ctx, &.{});
-        d3d.flush(r.ctx);
+        r.unbindPixelSRVs();
+        r.unbindCompute();
+        d3d.vsSetSRVs(r.ctx, 0, &.{null});
+        // begin() recreates the retained surface, and each upload or readback
+        // lazily sizes its own buffer. Keep the swapchain and user textures.
+        r.resources.surface_img.destroy();
+        d3d.releaseOpt(&r.staging);
+        r.inst_buf.destroy();
+        r.stop_buf.destroy();
         r.resources.backdrop_image.destroy();
         for (r.samples.items) |*sample| {
             sample.image.destroy();
@@ -815,6 +834,7 @@ pub const Renderer = struct {
             sample.is_uniform = false;
         }
         r.resources.trimTransient(0, true) catch {};
+        d3d.flush(r.ctx);
         d3d.dxgiDeviceTrim(r.dev);
         r.invalidate();
     }

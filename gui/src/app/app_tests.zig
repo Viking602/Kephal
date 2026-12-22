@@ -235,7 +235,7 @@ test "persistent IPC v2 connection reuses pipe across calls, handles RawSegments
     defer a.free(dir);
 
     var listener = try shared.transport.Listener.bind(a, dir);
-    errdefer listener.close();
+    defer listener.close();
 
     const ServerState = struct {
         listener: *shared.transport.Listener,
@@ -305,7 +305,12 @@ test "persistent IPC v2 connection reuses pipe across calls, handles RawSegments
     const th = try std.Thread.spawn(.{}, ServerState.run, .{&srv});
     defer {
         srv.stop.store(true, .release);
-        listener.close();
+        // The client may disconnect before the stop flag is set. POSIX
+        // close on another thread need not wake a blocking accept.
+        if (shared.transport.Conn.dial(a, dir)) |wake| {
+            var peer = wake;
+            peer.close(a);
+        } else |_| {}
         th.join();
     }
 

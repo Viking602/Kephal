@@ -43,7 +43,7 @@ pub const PooledStderr = struct {
     pub fn create(a: Allocator, io: std.Io, file: std.Io.File) !*PooledStderr {
         const self = try a.create(PooledStderr);
         self.* = .{ .a = a, .io = io, .file = file };
-        self.thread = std.Thread.spawn(.{}, drainLoop, .{self}) catch null;
+        self.thread = std.Thread.spawn(@import("shared").worker_thread, drainLoop, .{self}) catch null;
         return self;
     }
 
@@ -189,7 +189,7 @@ pub const IdleReaper = struct {
     thread: std.Thread = undefined,
 
     pub fn start(self: *IdleReaper) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try std.Thread.spawn(@import("shared").worker_thread, run, .{self});
     }
 
     pub fn stop(self: *IdleReaper) void {
@@ -358,6 +358,30 @@ pub fn evictRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id
             };
         }
         if (by_runtime and (by_sid or by_key) and n < doomed.len) {
+            doomed[n] = pool_entries.swapRemove(i);
+            n += 1;
+            continue;
+        }
+        i += 1;
+    }
+    pool_mu.unlock(io);
+    for (doomed[0..n]) |e| e.killAndDestroy();
+    return n;
+}
+
+/// Kill all parked warm processes belonging to `runtime` (e.g. after login/logout
+/// or account switch so pooled servers never retain stale credentials).
+pub fn evictRuntime(runtime: []const u8) usize {
+    if (runtime.len == 0) return 0;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var doomed: [max_pooled_entries + 4]*WarmEntry = undefined;
+    var n: usize = 0;
+    pool_mu.lockUncancelable(io);
+    var i: usize = 0;
+    while (i < pool_entries.items.len) {
+        const e = pool_entries.items[i];
+        const by_runtime = e.key.len > runtime.len and std.mem.startsWith(u8, e.key, runtime) and e.key[runtime.len] == 0;
+        if (by_runtime and n < doomed.len) {
             doomed[n] = pool_entries.swapRemove(i);
             n += 1;
             continue;

@@ -595,7 +595,11 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
     else
         s.local("Interactive OAuth", "交互式 OAuth 登录");
 
-    const head = try p.flatRow(title_lbl, m.fallback(job.message, s.local("Follow the browser login prompt or paste callback below.", "请在浏览器中完成授权，或在下方粘贴回调码。")), if (running or failed) 172 else 92, 28, running);
+    const message = if (failed and m.equal(job.message, "Could not sync the Codex login. Check file permissions and retry."))
+        s.local(job.message, "无法同步 Codex 登录状态。请检查文件权限后重试。")
+    else
+        m.fallback(job.message, s.local("Follow the browser login prompt or paste callback below.", "请在浏览器中完成授权，或在下方粘贴回调码。"));
+    const head = try p.flatRow(title_lbl, message, if (running or failed) 172 else 92, 28, running);
     if (!head.intersect(p.view).isEmpty()) {
         try w.badge(c, rect(head.x, head.y + 4, 86, 20), state_lbl, tone);
         if (running and try l.settingsGlassButton(c, m.keyed(id("runtime.auth.cancel"), key), head, s.tr(.cancel), .x, true)) {
@@ -804,6 +808,10 @@ fn friendlyAuthMethod(s: *const m.SettingsState, raw: m.Str) m.Str {
     if (std.ascii.eqlIgnoreCase(t, "oauth") or std.ascii.eqlIgnoreCase(t, "oauth_token")) return s.local("OAuth account", "OAuth 账号");
     if (std.ascii.eqlIgnoreCase(t, "google")) return s.local("Google account", "Google 账号");
     if (std.ascii.eqlIgnoreCase(t, "api_key") or std.ascii.eqlIgnoreCase(t, "apikey")) return "API Key";
+    if (m.equal(t, "personal_access_token")) return s.local("Personal access token", "个人访问令牌");
+    if (m.equal(t, "agent_identity")) return s.local("Agent identity", "智能体身份");
+    if (m.equal(t, "bedrock_api_key")) return s.local("Bedrock API key", "Bedrock API 密钥");
+    if (m.equal(t, "bedrock_access_keys")) return s.local("Bedrock access keys", "Bedrock 访问密钥");
     if (std.ascii.eqlIgnoreCase(t, "auth_token")) return "Auth Token";
     if (std.ascii.eqlIgnoreCase(t, "codex_bridge")) return s.local("Bridged via Codex", "复用 Codex 凭据");
     if (std.ascii.eqlIgnoreCase(t, "custom_providers")) return s.local("Custom provider", "自定义供应商");

@@ -135,6 +135,7 @@ pub fn poseTransform(box: Box, pose: Pose, scale: f64, parent_flipped: bool) m.C
 pub const IoSurfaceSwap = struct {
     slots: [3]IoSurfaceTex = @splat(.{}),
     front: usize = 0,
+    swapped_since_trim: bool = false,
     layer: Obj = null,
     visible: bool = false,
     frame_box: Box = std.mem.zeroes(Box),
@@ -170,6 +171,23 @@ pub const IoSurfaceSwap = struct {
         s.visible = false;
     }
 
+    fn releaseBackBuffers(s: *IoSurfaceSwap) void {
+        for (&s.slots, 0..) |*slot, index| {
+            if (index != s.front) slot.deinit();
+        }
+    }
+
+    fn trim(s: *IoSurfaceSwap, release_all: bool, release_back: bool) void {
+        if (release_all or !s.visible) {
+            s.releaseSurfaces();
+        } else if (release_back or !s.swapped_since_trim) {
+            // A cached layer can stay on screen throughout a live run. After
+            // one full sweep without a swap, only its front is still needed.
+            s.releaseBackBuffers();
+        }
+        s.swapped_since_trim = false;
+    }
+
     pub fn ensureLayer(s: *IoSurfaceSwap, root: Obj, z_pos: f64) !void {
         if (s.layer != null and s.attached_root == root) return;
         if (s.layer != null) {
@@ -199,6 +217,7 @@ pub const IoSurfaceSwap = struct {
     pub fn presentBackGeom(s: *IoSurfaceSwap, root: Obj, z_pos: f64, box: Box, pose: Pose, key: u64, geom_key: u64, scale: f64, win_h: u32, flipped: bool) !void {
         try s.ensureLayer(root, z_pos);
         s.front = s.nextIndex();
+        s.swapped_since_trim = true;
         const surf = s.slots[s.front].surface;
         send(void, s.layer, "setContentsScale:", .{scale});
         send(void, s.layer, "setContents:", .{surf});
@@ -491,17 +510,18 @@ pub const Compositor = struct {
         }
     }
 
-    pub fn trimIdle(c: *Compositor, release_all: bool) void {
+    pub fn trimIdle(c: *Compositor, force: bool) void {
         const pool = m.Pool.init();
         defer pool.deinit();
         m.Transaction.begin();
-        if (release_all or !c.overlay.visible) c.overlay.releaseSurfaces();
-        if (release_all or !c.dock_lens.visible) c.dock_lens.releaseSurfaces();
-        if (release_all or !c.dock_shadow.visible) c.dock_shadow.releaseSurfaces();
-        if (release_all or !c.dock_chrome.visible) c.dock_chrome.releaseSurfaces();
-        for (&c.chrome) |*ch| {
-            if (release_all or !ch.visible) ch.releaseSurfaces();
-        }
+        // Only hideAll() makes the complete stack disposable. A visible
+        // layer's front surface is still on screen between 0 FPS wakeups.
+        const release_all = force and !c.anyVisible();
+        c.overlay.trim(release_all, force);
+        c.dock_lens.trim(release_all, force);
+        c.dock_shadow.trim(release_all, force);
+        c.dock_chrome.trim(release_all, force);
+        for (&c.chrome) |*ch| ch.trim(release_all, force);
         if (release_all) {
             c.scroll.releaseSurface();
             c.mode = .none;
@@ -667,6 +687,12 @@ test "CoreAnimation IOSurface scroll ring orientation and transform match Metal 
     }, 1, 1.0, 8, true);
     m.Transaction.commit();
     send(void, m.class("CATransaction"), "flush", .{});
+    _ = try swap.acquireBack(device, 4, 4);
+    swap.trim(false, false);
+    try std.testing.expect(swap.slots[swap.nextIndex()].tex != null);
+    swap.trim(false, false);
+    try std.testing.expect(swap.slots[swap.nextIndex()].tex == null);
+    try std.testing.expect(swap.slots[swap.front].tex == swap_tex);
     {
         const px = try renderAndRead(renderer, queue, out_tex, staging, 2.0);
         // Right column x=6 shows overscan scroll ring rows [0..6): BLUE, WHITE, RED.

@@ -258,6 +258,11 @@ pub fn encodeShmPoolLine(
     return rb.buf.toOwnedSlice(a);
 }
 
+/// Retire a mapping without invalidating a new pool for the same tab.
+pub fn encodeShmReleaseLine(buf: *[96]u8, tab_id: u64, pool: u64) []const u8 {
+    return std.fmt.bufPrint(buf, "{{\"type\":\"shm_release\",\"tab_id\":{d},\"pool\":{d}}}\n", .{ tab_id, pool }) catch unreachable;
+}
+
 /// Fast-path NDJSON line encoder for `tab_cursor`.
 pub fn encodeTabCursorLine(a: Allocator, tab_id: u64, cursor: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{{\"type\":\"tab_cursor\",\"tab_id\":{d},\"cursor\":\"{s}\"}}\n", .{ tab_id, cursor });
@@ -277,4 +282,8 @@ test "wire NDJSON fast-path encoders produce valid JSON" {
     const parsed_p = try std.json.parseFromSlice(std.json.Value, a, std.mem.trimEnd(u8, p_line, "\n"), .{});
     defer parsed_p.deinit();
     try std.testing.expectEqualStrings("bgra", parsed_p.value.object.get("pixel_fmt").?.string);
+
+    var buf: [96]u8 = undefined;
+    const release = encodeShmReleaseLine(&buf, std.math.maxInt(u64), std.math.maxInt(u64));
+    try std.testing.expectEqualStrings("{\"type\":\"shm_release\",\"tab_id\":18446744073709551615,\"pool\":18446744073709551615}\n", release);
 }

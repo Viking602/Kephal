@@ -432,6 +432,7 @@ const QueueDrag = struct {
 
 const CachedToolMeta = struct {
     sig: u64,
+    storage: []const u8 = "",
     motion: ToolMotion = .{},
     category: tools.ToolCategory,
     icon: b.rich.icons.IconId,
@@ -450,6 +451,22 @@ const CachedToolMeta = struct {
     agent_runtime: []const u8,
     agent_model: []const u8,
     agent_status: agents.Status,
+
+    fn ownText(self: *CachedToolMeta, a: std.mem.Allocator) !void {
+        const fields = .{ "verb_en", "verb_zh", "target", "site_host", "read_path", "agent_runtime", "agent_model" };
+        var len: usize = 0;
+        inline for (fields) |field| len += @field(self, field).len;
+        const bytes = try a.alloc(u8, len);
+        self.storage = bytes;
+        var pos: usize = 0;
+        inline for (fields) |field| {
+            const text = &@field(self, field);
+            const dst = bytes[pos..][0..text.len];
+            @memcpy(dst, text.*);
+            text.* = dst;
+            pos += dst.len;
+        }
+    }
 
     fn asToolInfo(self: CachedToolMeta) tools.ToolInfo {
         return .{
@@ -512,16 +529,15 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         (if (info.read_paths.len > 0) info.read_paths[0] else read_card.stripRangeSuffix(target))
     else
         "";
-    const aa = s.tool_cache_arena.allocator();
-    const tm = CachedToolMeta{
+    var tm = CachedToolMeta{
         .sig = sig,
         .category = info.category,
         .icon = info.icon,
-        .verb_en = if (info.verb_en.len > 0) try aa.dupe(u8, info.verb_en) else "",
-        .verb_zh = if (info.verb_zh.len > 0) try aa.dupe(u8, info.verb_zh) else "",
-        .target = if (target.len > 0) try aa.dupe(u8, target) else "",
-        .site_host = if (info.site_host.len > 0) try aa.dupe(u8, info.site_host) else "",
-        .read_path = if (raw_read_path.len > 0) try aa.dupe(u8, raw_read_path) else "",
+        .verb_en = info.verb_en,
+        .verb_zh = info.verb_zh,
+        .target = target,
+        .site_host = info.site_host,
+        .read_path = raw_read_path,
         .read_start_line = info.read_start_line,
         .read_end_line = info.read_end_line,
         .diff_add = info.diff_add,
@@ -529,16 +545,22 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .is_plan_update = info.is_plan_update,
         .listing = info.listing,
         .is_subagent = is_sub,
-        .agent_runtime = if (agent) |ag| try aa.dupe(u8, ag.runtime) else "",
-        .agent_model = if (agent) |ag| try aa.dupe(u8, ag.model) else "",
+        .agent_runtime = if (agent) |ag| ag.runtime else "",
+        .agent_model = if (agent) |ag| ag.model else "",
         .agent_status = if (agent) |ag| ag.status else .completed,
     };
+    // Repeated changes to the output length invalidate this entry. Keep just
+    // the latest strings instead of one allocation per delta until switch.
+    try tm.ownText(f.s.allocator);
+    errdefer f.s.allocator.free(tm.storage);
     const slot = try s.tool_cache.getOrPut(f.s.allocator, key);
     // A new payload or a completed run refreshes the metadata, not the identity
     // of the visible step. Keep its transition independent of output chunks.
-    const motion = if (slot.found_existing) slot.value_ptr.motion else ToolMotion{};
+    if (slot.found_existing) {
+        tm.motion = slot.value_ptr.motion;
+        f.s.allocator.free(slot.value_ptr.storage);
+    }
     slot.value_ptr.* = tm;
-    slot.value_ptr.motion = motion;
     return slot.value_ptr;
 }
 
@@ -576,10 +598,10 @@ pub const State = struct {
     streams: std.AutoHashMapUnmanaged(u64, stream.StreamPacer) = .empty,
     reasoning_sources: std.AutoHashMapUnmanaged(u64, struct { sig: u64, bytes: []u8 }) = .empty,
     docs: std.AutoHashMapUnmanaged(u64, Document) = .empty,
+    doc_bytes: usize = 0,
     tool_cache: std.AutoHashMapUnmanaged(u64, CachedToolMeta) = .empty,
     agent_reports: agents.Reports = .{},
     child_tools: std.AutoHashMapUnmanaged(u64, ToolMotion) = .empty,
-    tool_cache_arena: std.heap.ArenaAllocator,
     expanded: Set = .empty,
     ask: ask_card.AskState,
     markdown: render.MarkdownState = .{},
@@ -682,7 +704,7 @@ pub const State = struct {
         var list = b.core.virtual_list.VirtualList.init(a);
         list.setEstimatedHeight(44);
         list.setStickToBottom(true);
-        return .{ .list = list, .ask = .init(a), .queue_edit = try QueueEdit.init(a), .tool_cache_arena = std.heap.ArenaAllocator.init(a) };
+        return .{ .list = list, .ask = .init(a), .queue_edit = try QueueEdit.init(a) };
     }
     fn prependRows(s: *State, count: usize) !void {
         s.segment_keys_dirty = true;
@@ -723,6 +745,37 @@ pub const State = struct {
         while (it.next()) |source| a.free(source.bytes);
         s.reasoning_sources.clearRetainingCapacity();
     }
+    pub fn trimDocuments(s: *State, a: std.mem.Allocator, serial: u64, budget: usize) void {
+        // A count alone lets hundreds of multi-megabyte responses survive a
+        // scroll. Current-frame documents may still be used by selection.
+        while (s.docs.count() > 256 or s.doc_bytes > budget) {
+            var oldest_key: ?u64 = null;
+            var oldest_serial: u64 = std.math.maxInt(u64);
+            var it = s.docs.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.touched != serial and kv.value_ptr.touched < oldest_serial) {
+                    oldest_serial = kv.value_ptr.touched;
+                    oldest_key = kv.key_ptr.*;
+                }
+            }
+            const victim = oldest_key orelse break;
+            var gone = s.docs.fetchRemove(victim).?;
+            s.doc_bytes -= gone.value.doc.retainedBytes();
+            gone.value.doc.deinit();
+            if (s.reasoning_sources.fetchRemove(victim)) |source| a.free(source.value.bytes);
+        }
+    }
+    fn clearToolCache(s: *State, a: std.mem.Allocator) void {
+        var tools_it = s.tool_cache.valueIterator();
+        while (tools_it.next()) |tm| {
+            a.free(tm.storage);
+            tm.motion.deinit(a);
+        }
+        var child_it = s.child_tools.valueIterator();
+        while (child_it.next()) |motion| motion.deinit(a);
+        s.tool_cache.clearAndFree(a);
+        s.child_tools.clearAndFree(a);
+    }
     pub fn deinit(s: *State, a: std.mem.Allocator) void {
         s.clearStreams(a);
         s.morphs.deinit(a);
@@ -731,12 +784,10 @@ pub const State = struct {
         var iter = s.docs.valueIterator();
         while (iter.next()) |d| d.doc.deinit();
         s.docs.deinit(a);
-        s.tool_cache.deinit(a);
+        s.clearToolCache(a);
         s.agent_reports.sources.deinit(a);
-        s.tool_cache_arena.deinit();
         s.segments.deinit(a);
         s.inspected.deinit(a);
-        s.child_tools.deinit(a);
         s.step_choice.deinit(a);
         s.superseded_steps.deinit(a);
         s.usage.deinit(a);
@@ -780,6 +831,8 @@ fn document(f: *b.Frame, key: u64, text: []const u8) !*md.Document {
     const cached = slot.value_ptr;
     cached.touched = f.c.serial;
     if (cached.revision != f.store.dirty_chat or cached.doc.source.len != text.len) {
+        f.s.timeline.doc_bytes -= cached.doc.retainedBytes();
+        defer f.s.timeline.doc_bytes += cached.doc.retainedBytes();
         if (std.mem.startsWith(u8, text, cached.doc.source)) {
             if (text.len > cached.doc.source.len) try cached.doc.feed(text[cached.doc.source.len..]);
         } else {
@@ -1843,14 +1896,12 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     var duration = run_timing.duration_us;
     var first_time: ?i64 = null;
     var last_time: ?i64 = null;
-    var final: ?usize = null;
+    var answer: b.p.TurnReply = .{};
     var receipt: ?usize = null;
-    var steered = false;
     for (body, 0..) |g, i| {
         const e = entries[g.start];
-        if (inputEntry(e) or s.ask_replies.contains(g.start)) steered = true;
         if (b.same(e.Kind, "assistant")) {
-            final = i;
+            answer.observe(i, e.Phase);
             if (s.usage.fetchRemove(g.start)) |usage| receipt = usage.value;
         }
         header.calls += g.calls;
@@ -1867,18 +1918,31 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     if (duration == 0 and first_time != null and last_time != null) duration = @max(0, last_time.? - first_time.?);
     // Some providers send cumulative usage before the last assistant
     // message. Publish only the latest report below the final reply.
-    if (receipt) |i| try s.usage.put(a, body[final.?].start, i);
+    if (answer.last) |final| {
+        // Codex streams all deltas for an agentMessage into one entry. In
+        // pre-phase history a separate item just before it may be progress,
+        // even with no tool in between. Keep all explicitly tagged parts.
+        if (!answer.explicit and answer.first_legacy < final) {
+            // The current picker can default to Codex after a switch. Only
+            // use the runtime recorded on this message or its own run.
+            const recorded = b.p.canonicalRuntimeId(entries[body[final].start].Runtime);
+            const runtime = if (recorded.len != 0) recorded else runRuntime(f, run_id);
+            if (b.same(runtime, "codex")) answer.first_legacy = final;
+        }
+        if (receipt) |i| try s.usage.put(a, body[final].start, i);
+    }
     if (duration == 0) if (receipt) |i| {
         const usage = try tools.payload(f.c.temp(), entries[i].Text);
         duration = @intCast(@min(tools.number(usage.args, &.{ "duration_ms", "durationMs" }), std.math.maxInt(i64) / 1000) * 1000);
     };
     header.duration_us = duration;
     header.started_at_us = run_timing.started_at_us orelse first_time orelse input_started_us;
-    // Consecutive trailing assistant messages comprise the final answer.
-    var first_reply = final orelse body.len;
-    while (first_reply > 0 and b.same(entries[body[first_reply - 1].start].Kind, "assistant")) first_reply -= 1;
-    for (body, 0..) |g, i| {
-        if (!outsideReceipt(entries[g.start], i, first_reply, steered)) header.expandable = true;
+    // Neither a steer nor an answered question turns earlier work into a reply.
+    for (body, 0..) |*g, i| {
+        if (outsideReceipt(entries[g.start], i, answer)) continue;
+        header.expandable = true;
+        g.parent_turn = header.key;
+        g.superseded = s.superseded_steps.contains(g.key);
     }
     const has_receipt = header.expandable or duration > 0;
     var has_avatar = has_receipt;
@@ -1887,6 +1951,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
         g.omit_avatar = has_avatar;
         has_avatar = true;
     }
+    var show_work = false;
     if (has_receipt) {
         try s.segments.append(a, header);
         const want_open = s.expanded.contains(header.key);
@@ -1896,21 +1961,15 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
                 try startTurnFold(f, header.key, false);
             }
         }
-        const fold_p = s.turnFoldProgress(header.key, want_open);
-        if (want_open or fold_p > 0.001) for (body, 0..) |g, i| {
-            if (!outsideReceipt(entries[g.start], i, first_reply, steered)) {
-                var child = g;
-                child.parent_turn = header.key;
-                child.superseded = s.superseded_steps.contains(g.key);
-                try s.segments.append(a, child);
-            }
-        };
+        show_work = want_open or s.turnFoldProgress(header.key, want_open) > 0.001;
     }
-    for (body, 0..) |g, i| if (outsideReceipt(entries[g.start], i, first_reply, steered)) try s.segments.append(a, g);
+    // Keep steers and question cards in their original position when expanded.
+    for (body) |g| if (show_work or g.parent_turn == 0) try s.segments.append(a, g);
 }
 
-fn outsideReceipt(e: b.p.Entry, index: usize, first_reply: usize, steered: bool) bool {
-    return (b.same(e.Kind, "assistant") and (index >= first_reply or steered)) or inputEntry(e) or b.same(e.Kind, "changes") or b.same(e.Kind, "result") or ask_card.isAsyncUserInputEvent(e);
+fn outsideReceipt(e: b.p.Entry, index: usize, answer: b.p.TurnReply) bool {
+    if (b.same(e.Kind, "assistant")) return answer.includes(index, e.Phase);
+    return inputEntry(e) or b.same(e.Kind, "changes") or b.same(e.Kind, "result") or ask_card.isAsyncUserInputEvent(e);
 }
 
 const TurnStart = struct { entry: usize = 0, segment: usize = 0 };
@@ -2350,6 +2409,7 @@ fn tailActivity(f: *b.Frame) !Activity {
     if (s.latest_tool != null) return .{ .phase = .tool_shell, .verb = f.s.tr("Executing", "执行中") };
     if (s.latest) |i| {
         const e = f.store.timeline[i];
+        if (b.same(e.Kind, "assistant") and e.Phase == .commentary) return .{ .phase = .thinking, .verb = f.s.tr("Working", "处理中") };
         if (b.same(e.Kind, "assistant")) return replying(f);
         if (b.same(e.Kind, "reasoning")) return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中"), .detail = try reasoningPreview(f, e) };
     }
@@ -3070,8 +3130,21 @@ const ToolMotion = struct {
         }
     };
 
+    // A completed transition can share one string between both endpoints.
+    fn releaseUnused(self: *const ToolMotion, a: std.mem.Allocator, from: []const u8, to: []const u8) void {
+        if (from.ptr != self.from.custom.ptr and from.ptr != self.to.custom.ptr) a.free(from);
+        if (to.ptr != from.ptr and to.ptr != self.from.custom.ptr and to.ptr != self.to.custom.ptr) a.free(to);
+    }
+    fn deinit(self: *ToolMotion, a: std.mem.Allocator) void {
+        const empty = ToolMotion{};
+        empty.releaseUnused(a, self.from.custom, self.to.custom);
+    }
+
     fn update(self: *ToolMotion, f: *b.Frame, status: Status, raw: []const u8) !f32 {
         const c = f.c;
+        const old_from = self.from.custom;
+        const old_to = self.to.custom;
+        defer self.releaseUnused(f.s.allocator, old_from, old_to);
         // Keep only nonstandard provider labels across snapshot replacement.
         // Known aliases all share the same localized phase.
         var next = Phase{ .status = status, .custom = if (status == .unknown) raw else "" };
@@ -3079,7 +3152,7 @@ const ToolMotion = struct {
         if (!changed) {
             next = self.to;
         } else if (next.custom.len > 0) {
-            next.custom = try f.s.timeline.tool_cache_arena.allocator().dupe(u8, next.custom);
+            next.custom = try f.s.allocator.dupe(u8, next.custom);
         }
         const continuous = self.seen != 0 and c.serial -% self.seen <= 1;
         self.seen = c.serial;
@@ -3528,7 +3601,7 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
                     }
                     break :blk true;
                 };
-                height += try agentProse(f, b.keyId(e_key, "a"), rect(r.x, r.y + height, r.w, 0), e.Text, conv.running and is_tail, is_tail);
+                height += try agentProse(f, b.keyId(e_key, "a"), rect(r.x, r.y + height, r.w, 0), e.Text, conv.running and is_tail, is_tail and e.Phase != .commentary);
                 height += if (is_tail) @as(f32, 8) else 14;
             }
             idx += 1;
@@ -3961,6 +4034,212 @@ test "a submitted choice replaces just its question and never adds a user bubble
     try t.advance(33);
     try std.testing.expectEqual(1, s.segments.items.len);
     try std.testing.expectEqualStrings("Linux", (try selectedChoices(f.c, store.timeline, &s.ask_replies, 0)).?[0]);
+}
+
+test "a steer in legacy history keeps the trailing reply together and earlier work in the turn" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 720, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const history =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Timeline":[
+        \\{"Seq":1,"ID":"q","RunID":"r","Kind":"input","Text":"Check memory."},
+        \\{"Seq":2,"ID":"p1","RunID":"r","Kind":"assistant","Text":"I will inspect the graphs."},
+        \\{"Seq":3,"ID":"u","RunID":"r","Kind":"steer","Text":"Include Linux."},
+        \\{"Seq":4,"ID":"p2","RunID":"r","Kind":"assistant","Text":"Measuring both builds."},
+        \\{"Seq":5,"ID":"t","RunID":"r","Kind":"tool","Title":"Shell","Text":"test"},
+        \\{"Seq":6,"ID":"a1","RunID":"r","Kind":"assistant","Text":"Results:"},
+        \\{"Seq":7,"ID":"a2","RunID":"r","Kind":"assistant","Text":"Both passed."}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, history), "a");
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(5, s.segments.items.len);
+    try std.testing.expect(s.segments.items[1].kind == .turn and s.segments.items[1].expandable);
+    for (s.segments.items[2..], [_]usize{ 2, 5, 6 }) |g, expected| try std.testing.expectEqual(expected, g.start);
+
+    // Opening the receipt restores the original order on both sides of the steer.
+    try s.expanded.put(a, turnKey("a", "r"), {});
+    s.revision = null;
+    try t.advance(16);
+    try std.testing.expectEqual(8, s.segments.items.len);
+    for (s.segments.items[2..], 1..) |g, index| {
+        try std.testing.expectEqual(index, g.start);
+        try std.testing.expectEqual(index == 1 or index == 3 or index == 4, g.parent_turn != 0);
+    }
+
+    // Old Codex stores each complete agentMessage separately, even when no
+    // tools arrived between the last commentary and the final answer.
+    const codex_history =
+        \\{"Threads":[{"ID":"a","ProjectID":"p","Runtime":"claude"}],"Timeline":[
+        \\{"Seq":1,"ID":"q","RunID":"old","Kind":"input","Text":"Check memory."},
+        \\{"Seq":2,"ID":"p","Runtime":"codex","RunID":"old","Kind":"assistant","Text":"Checking."},
+        \\{"Seq":3,"ID":"a","Runtime":"codex","RunID":"old","Kind":"assistant","Text":"Passed."}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, codex_history), "a");
+    try t.advance(16);
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expect(s.segments.items[1].kind == .turn and s.segments.items[1].expandable);
+    try std.testing.expectEqual(2, s.segments.items[2].start);
+}
+
+test "progress stays live until the turn ends and never claims a reply receipt" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 720, true);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const head =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","State":
+    ;
+    const progress =
+        \\}],"Timeline":[{"Seq":1,"ID":"q","RunID":"r","Kind":"input","Text":"Check both."},
+        \\{"Seq":2,"ID":"p","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Checking.","Status":"completed"},
+        \\{"Seq":3,"ID":"usage","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":12}"}
+    ;
+    const live = head ++ "\"running\"" ++ progress;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live ++ "]}"), "a");
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expect(s.segments.items[2].activity_footer and !s.segments.items[2].live);
+    try std.testing.expect((try tailActivity(&f)).phase == .thinking);
+    try std.testing.expect(s.reply_finish == null and s.usage.count() == 0);
+    try std.testing.expect(ChatTestView.visible(t, b.id("trace.stop")));
+
+    const answer =
+        \\,{"Seq":4,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Both passed.","Status":
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live ++ answer ++ "\"inProgress\"}]}"), "a");
+    try t.advance(32);
+    try std.testing.expect((try tailActivity(&f)).phase == .streaming);
+    try std.testing.expect(s.usage.count() == 0);
+    try std.testing.expect(s.segments.items[3].live);
+
+    const done = head ++ "\"completed\"" ++ progress ++ answer ++ "\"completed\"}]}";
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, done), "a");
+    try t.advance(32);
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expectEqual(3, s.segments.items[2].start);
+    try std.testing.expectEqual(2, s.usage.get(3).?);
+    try std.testing.expect(!s.usage.contains(1));
+
+    // A late correction can change only the phase. The sender need not
+    // change the sequence, status or text for the workbench to reclassify it.
+    const revision = store.dirty_chat;
+    try store.applySnapshotV2(.{ .timeline_delta = true, .timeline = try b.p.parse(?[]const b.p.Entry, a,
+        \\[{"Seq":4,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Both passed.","Status":"completed"}]
+    ) }, "a");
+    try t.advance(32);
+    try std.testing.expect(store.dirty_chat != revision);
+    try std.testing.expectEqual(2, s.segments.items.len);
+    try std.testing.expectEqual(0, s.usage.count());
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"TimelineDelta":true,"Timeline":[
+        \\{"Seq":4,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Both passed.","Status":"completed"}]}
+    ), "a");
+    try t.advance(32);
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expectEqual(2, s.usage.get(3).?);
+
+    // A stopped turn can have a completed message and a token report, but no answer.
+    const stopped = head ++ "\"interrupted\"" ++ progress ++ "]}";
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, stopped), "a");
+    try t.advance(32);
+    try std.testing.expectEqual(2, s.segments.items.len);
+    try std.testing.expect(s.segments.items[1].expandable);
+    try std.testing.expectEqual(0, s.usage.count());
+}
+
+test "an inline choice keeps only explicit answer parts outside the completed turn" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 720, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const history =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Timeline":[
+        \\{"Seq":1,"ID":"q","RunID":"r","Kind":"input","Text":"Check."},
+        \\{"Seq":2,"ID":"p1","RunID":"r","Kind":"assistant","Text":"Before the question."},
+        \\{"Seq":3,"ID":"ask","RunID":"r","Kind":"event","Title":"async_user_input","Text":"{\"questions\":[{\"question\":\"Target?\",\"options\":[\"Mac\",\"Linux\"]}]}"},
+        \\{"Seq":4,"ID":"u","RunID":"r","Kind":"steer","Text":"Target?: Mac","AskReply":{"QuestionID":"ask","Choices":["Mac"]}},
+        \\{"Seq":5,"ID":"p2","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Checking."},
+        \\{"Seq":6,"ID":"a1","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Results:"},
+        \\{"Seq":7,"ID":"t","RunID":"r","Kind":"tool","Title":"Shell","Text":"background"},
+        \\{"Seq":8,"ID":"a2","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Passed."},
+        \\{"Seq":9,"ID":"p3","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Late progress."},
+        \\{"Seq":10,"ID":"usage","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":42}"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, history), "a");
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(5, s.segments.items.len);
+    for (s.segments.items[2..], [_]usize{ 2, 5, 7 }) |g, index| try std.testing.expectEqual(index, g.start);
+    try std.testing.expectEqualStrings("Mac", (try selectedChoices(f.c, store.timeline, &s.ask_replies, 2)).?[0]);
+    try std.testing.expectEqual(1, s.usage.count());
+    try std.testing.expectEqual(9, s.usage.get(7).?);
+}
+
+test "tool refresh owns provider labels and document eviction keeps the current frame" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 860, 480, false);
+    defer tester.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var frame = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    var buffer: [64]u8 = undefined;
+    for (1..129) |i| {
+        try tester.ctx.beginFrame(860, 480, 1, @as(f64, @floatFromInt(i)) / 60);
+        const custom = try std.fmt.bufPrint(&buffer, "provider-{d}", .{i % 3});
+        const cached_meta = try cachedToolMeta(&frame, tester.ctx.temp(), .{
+            .ID = "build",
+            .Kind = "tool",
+            .Title = "Shell",
+            .Text = "zig build test",
+            .Status = custom,
+        }, true);
+        _ = try cached_meta.motion.update(&frame, .unknown, custom);
+        @memset(&buffer, '?');
+        try t.expect(std.mem.startsWith(u8, cached_meta.motion.to.custom, "provider-"));
+        try t.expectEqual(1, work.timeline.tool_cache.count());
+        _ = try tester.ctx.finishFrame(false);
+    }
+    const old = try document(&frame, 10, "first **report**");
+    try t.expectEqual(old.retainedBytes(), work.timeline.doc_bytes);
+    tester.ctx.serial += 1;
+    _ = try document(&frame, 11, "current");
+    const current = try document(&frame, 11, "current reply");
+    const bytes = current.retainedBytes();
+    work.timeline.trimDocuments(a, tester.ctx.serial, 0);
+    try t.expect(!work.timeline.docs.contains(10));
+    try t.expectEqualStrings("current reply", work.timeline.docs.get(11).?.doc.source);
+    try t.expectEqual(bytes, work.timeline.doc_bytes);
+    work.timeline.trimDocuments(a, tester.ctx.serial + 1, 0);
+    try t.expectEqual(0, work.timeline.doc_bytes);
+    try t.expectEqual(0, work.timeline.docs.count());
 }
 
 test "tool bursts keep one execution label and animate each new call once" {
@@ -5999,7 +6278,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const total = s.segments.items.len;
     // When scrolling up through unmeasured history, skip trailing segment rows
     // that earlier rows already pushed completely below the viewport in this frame.
-    if (i < total and !s.list.following_bottom and s.paint_offset > 0.5 and r.y > c.layer.clip.bottom() + 96 and c.selection.state.anchor == null and !c.selection.state.dragging) {
+    if (i < total and !s.list.following_bottom and s.paint_offset > 0.5 and r.y > c.layer.clip.bottom() + 96 and !c.selection.needsOffscreenBlocks()) {
         s.rows_painted -= 1;
         return;
     }
@@ -6733,10 +7012,9 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.ask = .init(f.s.allocator);
         var doc_it = s.docs.valueIterator();
         while (doc_it.next()) |d| d.doc.deinit();
-        s.docs.clearRetainingCapacity();
-        s.tool_cache.clearRetainingCapacity();
-        s.child_tools.clearRetainingCapacity();
-        _ = s.tool_cache_arena.reset(.free_all);
+        s.docs.clearAndFree(f.s.allocator);
+        s.doc_bytes = 0;
+        s.clearToolCache(f.s.allocator);
         s.markdown.clearFragments(f.s.allocator);
         s.markdown.source_blocks.clearRetainingCapacity();
         s.annotations.clear(f.s.allocator);
@@ -7044,8 +7322,9 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
     s.segment_keys_dirty = false;
 }
 
-// Turn children are contiguous. Give the group one moving bottom edge:
-// complete rows above it, one clipped row at the edge, and zero height below.
+// Give each contiguous group of turn children one moving bottom edge.
+// A steer or question can separate two groups controlled by the same header.
+// Show complete rows above it, one clipped row at the edge, and zero height below.
 // Measurements stay at natural height, including those outside the viewport.
 fn layoutTurnFolds(s: *State, scale: f32, viewport: f32) void {
     if (s.turn_folds.count() == 0) return;
@@ -7790,24 +8069,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             c.requestFrame();
         }
     }
-    // Retain parsed Markdown ASTs in a bounded LRU cache so scrolling through
-    // long conversations does not re-parse off-screen turns every frame.
-    const max_cached_docs: usize = 256;
-    while (s.docs.count() > max_cached_docs) {
-        var oldest_key: ?u64 = null;
-        var oldest_serial: u64 = std.math.maxInt(u64);
-        var it = s.docs.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_serial) {
-                oldest_serial = kv.value_ptr.touched;
-                oldest_key = kv.key_ptr.*;
-            }
-        }
-        const victim = oldest_key orelse break;
-        var gone = s.docs.fetchRemove(victim).?;
-        gone.value.doc.deinit();
-        if (s.reasoning_sources.fetchRemove(victim)) |source| f.s.allocator.free(source.value.bytes);
-    }
+    s.trimDocuments(f.s.allocator, c.serial, 8 << 20);
 }
 
 const AskDockMetrics = struct {

@@ -29,10 +29,7 @@ fn download(client: *http.Client, login: []const u8) anyerror!decode.DecodedImag
         .resolve = githubHost,
     });
     defer res.deinit(allocator);
-    var image = try decode.decode(allocator, res.bytes);
-    errdefer image.deinit(allocator);
-    try decode.downscaleToFit(allocator, &image, 96, 96);
-    return image;
+    return decode.decodeToFit(allocator, res.bytes, 96, 96, null);
 }
 
 pub const Photo = struct { texture: u64, width: u32, height: u32 };
@@ -77,7 +74,10 @@ pub const Cache = struct {
     renderer: *ui.gpu.Renderer,
     pub fn create(a: std.mem.Allocator, r: *ui.gpu.Renderer) !*Cache {
         const self = try a.create(Cache);
-        self.* = .{ .threads = Io.Threaded.init(allocator, .{ .concurrent_limit = .limited(16) }), .renderer = r };
+        self.* = .{ .threads = Io.Threaded.init(allocator, .{
+            .concurrent_limit = .limited(16),
+            .stack_size = @import("app").worker_thread.stack_size,
+        }), .renderer = r };
         self.client = .init(allocator, self.threads.io(), .{ .max_idle = 4, .max_in_flight = 4 });
         return self;
     }

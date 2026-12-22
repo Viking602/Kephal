@@ -72,7 +72,7 @@ pub const Background = struct {
         const self = try a.create(Background);
         errdefer a.destroy(self);
         self.* = .{ .d = d };
-        self.thread = try std.Thread.spawn(.{}, loop, .{self});
+        self.thread = try std.Thread.spawn(@import("shared").worker_thread, loop, .{self});
         return self;
     }
 
