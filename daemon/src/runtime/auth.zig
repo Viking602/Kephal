@@ -656,20 +656,22 @@ pub fn parseOpenAIJwtClaimsAlloc(a: Allocator, token: []const u8) !OpenAIJwtClai
 }
 
 pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
-    const Tokens = struct {
-        id_token: ?[]const u8 = null,
-        access_token: ?[]const u8 = null,
-        refresh_token: ?[]const u8 = null,
-    };
-    const Doc = struct {
-        auth_mode: ?[]const u8 = null,
-        OPENAI_API_KEY: ?[]const u8 = null,
-        tokens: ?Tokens = null,
-    };
-    const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    const parsed = std.json.parseFromSlice(credentials.CodexAuthFile, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
 
     const now_s = nowUnixSeconds();
+    const method = parsed.value.method();
+    switch (method) {
+        .invalid => return null,
+        .oauth => {},
+        else => {
+            var account: AccountInfo = .{ .logged_in = true, .checked_at = now_s };
+            errdefer account.deinit(a);
+            account.auth_method = try a.dupe(u8, @tagName(method));
+            account.status = try a.dupe(u8, "valid");
+            return account;
+        },
+    }
     if (parsed.value.tokens) |tok| {
         const id_tok = optStr(tok.id_token);
         const acc_tok = optStr(tok.access_token);
@@ -711,14 +713,6 @@ pub fn parseCodexAuthJsonAlloc(a: Allocator, raw: []const u8) !?AccountInfo {
             }
             return acc;
         }
-    }
-    if (std.mem.trim(u8, optStr(parsed.value.OPENAI_API_KEY), " \t\r\n").len > 0) {
-        return .{
-            .logged_in = true,
-            .auth_method = try a.dupe(u8, "api_key"),
-            .status = try a.dupe(u8, "valid"),
-            .checked_at = now_s,
-        };
     }
     return null;
 }
@@ -934,10 +928,9 @@ fn codexAuthHasRefreshToken(a: Allocator, env: *const std.process.Environ.Map) b
     defer a.free(auth_path);
     const raw = readFileLimitedAlloc(a, auth_path, 256 << 10) orelse return false;
     defer a.free(raw);
-    const Tokens = struct { refresh_token: ?[]const u8 = null };
-    const Doc = struct { tokens: ?Tokens = null };
-    const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return false;
+    const parsed = std.json.parseFromSlice(credentials.CodexAuthFile, a, raw, .{ .ignore_unknown_fields = true }) catch return false;
     defer parsed.deinit();
+    if (parsed.value.method() != .oauth) return false;
     const tok = parsed.value.tokens orelse return false;
     return std.mem.trim(u8, optStr(tok.refresh_token), " \t\r\n").len > 0;
 }
@@ -1181,7 +1174,9 @@ fn probeCodexStatusAlloc(
     }
     if (acc_opt) |*acc| {
         acc.checked_at = now_s;
-        if (acc.isUsable() and allow_cli and cli_path.len > 0 and !std.ascii.eqlIgnoreCase(acc.auth_method, "api_key")) {
+        const has_quota = std.mem.eql(u8, acc.auth_method, "chatgpt") or std.mem.eql(u8, acc.auth_method, "chatgptauthtokens") or
+            std.mem.eql(u8, acc.auth_method, "oauth") or std.mem.eql(u8, acc.auth_method, "personal_access_token");
+        if (acc.isUsable() and allow_cli and cli_path.len > 0 and has_quota) {
             const can_refresh = codexAuthHasRefreshToken(a, env);
             var live = probeCodexAppServerAlloc(a, cli_path, env, data_dir, can_refresh, cancel);
             defer live.deinit(a);

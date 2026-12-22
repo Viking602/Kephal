@@ -808,6 +808,10 @@ fn friendlyAuthMethod(s: *const m.SettingsState, raw: m.Str) m.Str {
     if (std.ascii.eqlIgnoreCase(t, "oauth") or std.ascii.eqlIgnoreCase(t, "oauth_token")) return s.local("OAuth account", "OAuth 账号");
     if (std.ascii.eqlIgnoreCase(t, "google")) return s.local("Google account", "Google 账号");
     if (std.ascii.eqlIgnoreCase(t, "api_key") or std.ascii.eqlIgnoreCase(t, "apikey")) return "API Key";
+    if (m.equal(t, "personal_access_token")) return s.local("Personal access token", "个人访问令牌");
+    if (m.equal(t, "agent_identity")) return s.local("Agent identity", "智能体身份");
+    if (m.equal(t, "bedrock_api_key")) return s.local("Bedrock API key", "Bedrock API 密钥");
+    if (m.equal(t, "bedrock_access_keys")) return s.local("Bedrock access keys", "Bedrock 访问密钥");
     if (std.ascii.eqlIgnoreCase(t, "auth_token")) return "Auth Token";
     if (std.ascii.eqlIgnoreCase(t, "codex_bridge")) return s.local("Bridged via Codex", "复用 Codex 凭据");
     if (std.ascii.eqlIgnoreCase(t, "custom_providers")) return s.local("Custom provider", "自定义供应商");

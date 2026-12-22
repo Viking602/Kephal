@@ -44,7 +44,7 @@ const AuthMeta = struct {
     has_tokens: bool = false,
     has_access: bool = false,
     has_refresh: bool = false,
-    has_api_key: bool = false,
+    non_oauth: bool = false,
     auth_mode: []u8 = &.{},
     account_id: []u8 = &.{},
     last_refresh_sec: i64 = 0,
@@ -60,7 +60,7 @@ const AuthMeta = struct {
     }
 
     fn isLoggedIn(self: *const AuthMeta) bool {
-        return self.has_tokens or self.has_api_key;
+        return self.has_tokens or self.non_oauth;
     }
 
     fn sameAccount(self: *const AuthMeta, other: *const AuthMeta) bool {
@@ -146,32 +146,24 @@ fn parseJwtTimingAlloc(a: Allocator, token: []const u8) JwtTiming {
 
 fn parseAuthMetaAlloc(a: Allocator, raw: []const u8) AuthMeta {
     var out: AuthMeta = .{ .hash = std.hash.Wyhash.hash(0, raw) };
-    const Tokens = struct {
-        id_token: ?[]const u8 = null,
-        access_token: ?[]const u8 = null,
-        refresh_token: ?[]const u8 = null,
-        account_id: ?[]const u8 = null,
-    };
-    const Doc = struct {
-        auth_mode: ?[]const u8 = null,
-        OPENAI_API_KEY: ?[]const u8 = null,
-        last_refresh: ?[]const u8 = null,
-        tokens: ?Tokens = null,
-    };
+    const Doc = @import("credential_files.zig").CodexAuthFile;
     const parsed = std.json.parseFromSlice(Doc, a, raw, .{ .ignore_unknown_fields = true }) catch return out;
     defer parsed.deinit();
     out.valid_json = true;
 
-    if (parsed.value.last_refresh) |lr| {
-        if (shared.time.parse(std.mem.trim(u8, lr, " \t\r\n"), .{ .allow_space = true, .allow_leap_second = true })) |ts| {
+    const method = parsed.value.method();
+    if (method == .invalid) return out;
+    if (method != .oauth) {
+        out.non_oauth = true;
+        out.auth_mode = a.dupe(u8, @tagName(method)) catch &.{};
+        return out;
+    }
+    if (parsed.value.last_refresh) |lr| if (lr == .string) {
+        if (shared.time.parse(std.mem.trim(u8, lr.string, " \t\r\n"), .{ .allow_space = true, .allow_leap_second = true })) |ts| {
             out.last_refresh_sec = ts.seconds;
             out.last_refresh_us = ts.micros;
         }
-    }
-
-    if (parsed.value.OPENAI_API_KEY) |k| {
-        if (std.mem.trim(u8, k, " \t\r\n").len > 0) out.has_api_key = true;
-    }
+    };
 
     var id_jwt: JwtTiming = .{};
     defer id_jwt.deinit(a);
@@ -203,7 +195,6 @@ fn parseAuthMetaAlloc(a: Allocator, raw: []const u8) AuthMeta {
             if (t.len > 0) break :blk t;
         }
         if (out.has_tokens) break :blk "chatgpt";
-        if (out.has_api_key) break :blk "api_key";
         break :blk "";
     };
     if (mode_src.len > 0) {
@@ -317,7 +308,19 @@ fn reconcileHostFromProfilesLocked(a: Allocator, io: std.Io, data_dir: []const u
     const latest_host_raw = try host_dir.readFileAlloc(io, base, a, .limited(max_auth_bytes));
     defer a.free(latest_host_raw);
     if (!std.mem.eql(u8, latest_host_raw, host_raw)) return error.CodexAuthChanged;
-    try atomicWriteFileInDir(io, host_dir, base, winner);
+    // The profile can predate additions or removals in other_sessions. Only
+    // promote the active token set, preserving all host-owned metadata.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var current = try std.json.parseFromSliceLeaky(std.json.Value, scratch, host_raw, .{});
+    const refreshed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, winner, .{});
+    for ([_][]const u8{ "tokens", "last_refresh" }) |field| {
+        if (refreshed.object.get(field)) |value| try current.object.put(scratch, field, value);
+    }
+    const updated = try std.json.Stringify.valueAlloc(scratch, current, .{});
+    if (updated.len > max_auth_bytes) return error.CodexAuthTooLarge;
+    try atomicWriteFileInDir(io, host_dir, base, updated);
 }
 
 /// Ensures `dir/auth.json` reflects the canonical `host_real` file:
@@ -547,6 +550,9 @@ pub fn syncAfterHostAuthChange(a: Allocator, io: std.Io, data_dir: []const u8, h
         defer dir.close(io);
         if (real != null and !logged_out) {
             syncProfileDirFromHostLocked(a, io, dir, prof, real.?, raw.?, &meta) catch |err| {
+                // The CLI has already signed in. A busy profile or a later
+                // refresh is reconciled again by prepare before its next use.
+                if (err == error.WouldBlock or err == error.CodexAuthRefreshPending) continue;
                 if (failure == null) failure = err;
             };
         } else {
@@ -576,7 +582,7 @@ pub fn authIdentityFingerprint(a: Allocator, io: std.Io, host_env: *const Env) u
     h.update(meta.account_id);
     // Without an account ID or email, err on the side of a new process
     // whenever the login changes, even for a same-account refresh.
-    if ((meta.has_api_key and !meta.has_tokens) or (meta.has_tokens and meta.account_id.len == 0)) {
+    if (meta.non_oauth or (meta.has_tokens and meta.account_id.len == 0)) {
         h.update(&.{0});
         h.update(std.mem.asBytes(&meta.hash));
     }
@@ -687,6 +693,87 @@ test "unidentified Codex logins cannot replace the host account or reuse a warm 
     try t.expect(before != authIdentityFingerprint(a, t.io, &env));
 }
 
+test "Codex local discovery and warm sessions recognize non-OAuth login files without exposing credentials" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    var env = Env.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", root);
+    const Case = struct { raw: []const u8, method: []const u8 };
+    var last: u64 = 0;
+    for ([_]Case{
+        .{ .raw = "{\"auth_mode\":\"personalAccessToken\",\"personal_access_token\":\"fixture-A\"}", .method = "personal_access_token" },
+        .{ .raw = "{\"auth_mode\":\"personalAccessToken\",\"personal_access_token\":\"fixture-B\"}", .method = "personal_access_token" },
+        .{ .raw = "{\"agent_identity\":\"fixture-jwt\",\"auth_mode\":\"agentIdentity\"}", .method = "agent_identity" },
+        .{ .raw = "{\"auth_mode\":\"agentIdentity\",\"agent_identity\":{\"agent_runtime_id\":\"r\",\"agent_private_key\":\"fixture-private\"}}", .method = "agent_identity" },
+        .{ .raw = "{\"bedrock_api_key\":{\"api_key\":\"fixture-A\",\"region\":\"us-east-1\"}}", .method = "bedrock_api_key" },
+        .{ .raw = "{\"bedrock_access_keys\":{\"access_key_id\":\"fixture-id\",\"secret_access_key\":\"fixture-private\"}}", .method = "bedrock_access_keys" },
+        .{ .raw = "{\"personal_access_token\":\"fixture-C\"}", .method = "personal_access_token" },
+        .{ .raw = "{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"fixture-key\"}", .method = "api_key" },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = case.raw });
+        var result = try auth.probeRuntimeStatusAlloc(a, "codex", "", &env, null, root, 0, false, null);
+        defer result.deinit(a);
+        try t.expect(result.account.?.isUsable());
+        try t.expectEqualStrings(case.method, result.account.?.auth_method);
+        const status = try result.account.?.toJsonAlloc(a);
+        defer a.free(status);
+        try t.expect(std.mem.indexOf(u8, status, "fixture-") == null);
+        const fp = authIdentityFingerprint(a, t.io, &env);
+        try t.expect(fp != last);
+        last = fp;
+    }
+    for ([_][]const u8{
+        "{\"personal_access_token\":\"  \"}",
+        "{\"auth_mode\":\"agentIdentity\",\"agent_identity\":{\"agent_runtime_id\":\"r\"}}",
+        "{\"bedrock_access_keys\":{\"access_key_id\":\"fixture-id\"}}",
+        "{\"bedrock_api_key\":{\"api_key\":\"fixture-key\"}}",
+        "{\"auth_mode\":\"personalAccessToken\",\"OPENAI_API_KEY\":\"fixture-key\"}",
+    }) |raw| {
+        var invalid = try auth.parseCodexAuthJsonAlloc(a, raw);
+        defer if (invalid) |*account| account.deinit(a);
+        try t.expect(invalid == null);
+    }
+}
+
+test "Codex OAuth refresh preserves host session metadata and other saved accounts" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    var env = Env.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", root);
+    const host =
+        \\{"tokens":{"account_id":"a","access_token":"x","refresh_token":"r1"},"last_refresh":"2026-12-20T00:00:00Z","session":{"workspaces":[{"account_id":"a","name":"current"}]},"other_sessions":[{"tokens":{"account_id":"b","access_token":"saved"}}]}
+    ;
+    const refreshed =
+        \\{"tokens":{"account_id":"a","access_token":"y","refresh_token":"r2"},"last_refresh":"2026-12-21T00:00:00Z","other_sessions":[]}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = host });
+    var probe = try openProfileDir(t.io, root, .probe, true);
+    defer probe.close(t.io);
+    try probe.writeFile(t.io, .{ .sub_path = "auth.json", .data = refreshed });
+    syncBack(a, t.io, root, .probe, &env);
+    var buf: [1024]u8 = undefined;
+    const after = try tmp.dir.readFile(t.io, "auth.json", &buf);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, after, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try t.expectEqualStrings("r2", obj.get("tokens").?.object.get("refresh_token").?.string);
+    try t.expectEqualStrings("2026-12-21T00:00:00Z", obj.get("last_refresh").?.string);
+    try t.expect(obj.contains("session"));
+    try t.expectEqualStrings("current", obj.get("session").?.object.get("workspaces").?.array.items[0].object.get("name").?.string);
+    try t.expectEqual(1, obj.get("other_sessions").?.array.items.len);
+    try t.expectEqualStrings("saved", obj.get("other_sessions").?.array.items[0].object.get("tokens").?.object.get("access_token").?.string);
+}
+
 test "Codex preserves a pending refresh through host lock contention and a stale reverse sync" {
     const t = std.testing;
     const a = t.allocator;
@@ -722,6 +809,13 @@ test "Codex preserves a pending refresh through host lock contention and a stale
     var meta = parseAuthMetaAlloc(a, old);
     defer meta.deinit(a);
     try t.expectError(error.CodexAuthRefreshPending, syncProfileDirFromHostLocked(a, t.io, probe, .probe, host, old, &meta));
+    // A pending newer token or an external lock is not a failed sign-in.
+    try syncAfterHostAuthChange(a, t.io, root, &env, false);
+    {
+        const guard = try lockAuthFile(t.io, probe, "auth.json");
+        defer guard.close(t.io);
+        try syncAfterHostAuthChange(a, t.io, root, &env, false);
+    }
     try t.expectEqualStrings(newer, try probe.readFile(t.io, "auth.json", &buf));
     syncBack(a, t.io, root, .probe, &env);
     try t.expectEqualStrings(newer, try tmp.dir.readFile(t.io, "auth.json", &buf));
