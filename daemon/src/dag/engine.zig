@@ -1798,14 +1798,14 @@ fn finalAssistantText(eng: *Engine, thread_id: []const u8, run_id: []const u8) !
     defer d.actor_mu.unlock(gio());
     const raw = try d.store.queryThreadTimelineRaw(thread_id, 0, 1000);
     defer d.store.allocator.free(raw);
-    const E = struct { RunID: []const u8 = "", Kind: []const u8 = "", Text: []const u8 = "" };
+    const E = struct { RunID: []const u8 = "", Kind: []const u8 = "", Text: []const u8 = "", Phase: ?shared.protocol.AssistantPhase = null };
     const p = try std.json.parseFromSlice([]const E, a, raw, parse_opts);
     defer p.deinit();
-    var last: []const u8 = "";
-    for (p.value) |e| if (std.mem.eql(u8, e.Kind, "assistant") and std.mem.eql(u8, e.RunID, run_id) and e.Text.len > 0) {
-        last = e.Text;
+    var answer: shared.protocol.TurnReply = .{};
+    for (p.value, 0..) |e, i| if (std.mem.eql(u8, e.Kind, "assistant") and std.mem.eql(u8, e.RunID, run_id) and std.mem.trim(u8, e.Text, " \t\r\n").len != 0) {
+        answer.observe(i, e.Phase);
     };
-    return a.dupe(u8, last);
+    return a.dupe(u8, if (answer.last) |i| p.value[i].Text else "");
 }
 
 test "shell outcome maps exit codes and last-line JSON to ports" {

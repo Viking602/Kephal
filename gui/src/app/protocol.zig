@@ -11,6 +11,7 @@ pub const BotThread = wire.BotThread;
 pub const BotDispatch = wire.BotDispatch;
 pub const BotState = wire.BotState;
 pub const BotRequest = wire.BotRequest;
+pub const TurnReply = wire.TurnReply;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;
 pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always, .duplicate_field_behavior = .use_last };
@@ -239,6 +240,7 @@ pub const Entry = struct {
     RunID: String = "",
     Runtime: String = "",
     Kind: String = "",
+    Phase: ?wire.AssistantPhase = null,
     Title: String = "",
     Text: String = "",
     AskReply: ?QuestionReply = null,

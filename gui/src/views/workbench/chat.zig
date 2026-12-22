@@ -1843,14 +1843,12 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     var duration = run_timing.duration_us;
     var first_time: ?i64 = null;
     var last_time: ?i64 = null;
-    var final: ?usize = null;
+    var answer: b.p.TurnReply = .{};
     var receipt: ?usize = null;
-    var steered = false;
     for (body, 0..) |g, i| {
         const e = entries[g.start];
-        if (inputEntry(e) or s.ask_replies.contains(g.start)) steered = true;
         if (b.same(e.Kind, "assistant")) {
-            final = i;
+            answer.observe(i, e.Phase);
             if (s.usage.fetchRemove(g.start)) |usage| receipt = usage.value;
         }
         header.calls += g.calls;
@@ -1867,18 +1865,31 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     if (duration == 0 and first_time != null and last_time != null) duration = @max(0, last_time.? - first_time.?);
     // Some providers send cumulative usage before the last assistant
     // message. Publish only the latest report below the final reply.
-    if (receipt) |i| try s.usage.put(a, body[final.?].start, i);
+    if (answer.last) |final| {
+        // Codex streams all deltas for an agentMessage into one entry. In
+        // pre-phase history a separate item just before it may be progress,
+        // even with no tool in between. Keep all explicitly tagged parts.
+        if (!answer.explicit and answer.first_legacy < final) {
+            // The current picker can default to Codex after a switch. Only
+            // use the runtime recorded on this message or its own run.
+            const recorded = b.p.canonicalRuntimeId(entries[body[final].start].Runtime);
+            const runtime = if (recorded.len != 0) recorded else runRuntime(f, run_id);
+            if (b.same(runtime, "codex")) answer.first_legacy = final;
+        }
+        if (receipt) |i| try s.usage.put(a, body[final].start, i);
+    }
     if (duration == 0) if (receipt) |i| {
         const usage = try tools.payload(f.c.temp(), entries[i].Text);
         duration = @intCast(@min(tools.number(usage.args, &.{ "duration_ms", "durationMs" }), std.math.maxInt(i64) / 1000) * 1000);
     };
     header.duration_us = duration;
     header.started_at_us = run_timing.started_at_us orelse first_time orelse input_started_us;
-    // Consecutive trailing assistant messages comprise the final answer.
-    var first_reply = final orelse body.len;
-    while (first_reply > 0 and b.same(entries[body[first_reply - 1].start].Kind, "assistant")) first_reply -= 1;
-    for (body, 0..) |g, i| {
-        if (!outsideReceipt(entries[g.start], i, first_reply, steered)) header.expandable = true;
+    // Neither a steer nor an answered question turns earlier work into a reply.
+    for (body, 0..) |*g, i| {
+        if (outsideReceipt(entries[g.start], i, answer)) continue;
+        header.expandable = true;
+        g.parent_turn = header.key;
+        g.superseded = s.superseded_steps.contains(g.key);
     }
     const has_receipt = header.expandable or duration > 0;
     var has_avatar = has_receipt;
@@ -1887,6 +1898,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
         g.omit_avatar = has_avatar;
         has_avatar = true;
     }
+    var show_work = false;
     if (has_receipt) {
         try s.segments.append(a, header);
         const want_open = s.expanded.contains(header.key);
@@ -1896,21 +1908,15 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
                 try startTurnFold(f, header.key, false);
             }
         }
-        const fold_p = s.turnFoldProgress(header.key, want_open);
-        if (want_open or fold_p > 0.001) for (body, 0..) |g, i| {
-            if (!outsideReceipt(entries[g.start], i, first_reply, steered)) {
-                var child = g;
-                child.parent_turn = header.key;
-                child.superseded = s.superseded_steps.contains(g.key);
-                try s.segments.append(a, child);
-            }
-        };
+        show_work = want_open or s.turnFoldProgress(header.key, want_open) > 0.001;
     }
-    for (body, 0..) |g, i| if (outsideReceipt(entries[g.start], i, first_reply, steered)) try s.segments.append(a, g);
+    // Keep steers and question cards in their original position when expanded.
+    for (body) |g| if (show_work or g.parent_turn == 0) try s.segments.append(a, g);
 }
 
-fn outsideReceipt(e: b.p.Entry, index: usize, first_reply: usize, steered: bool) bool {
-    return (b.same(e.Kind, "assistant") and (index >= first_reply or steered)) or inputEntry(e) or b.same(e.Kind, "changes") or b.same(e.Kind, "result") or ask_card.isAsyncUserInputEvent(e);
+fn outsideReceipt(e: b.p.Entry, index: usize, answer: b.p.TurnReply) bool {
+    if (b.same(e.Kind, "assistant")) return answer.includes(index, e.Phase);
+    return inputEntry(e) or b.same(e.Kind, "changes") or b.same(e.Kind, "result") or ask_card.isAsyncUserInputEvent(e);
 }
 
 const TurnStart = struct { entry: usize = 0, segment: usize = 0 };
@@ -2350,6 +2356,7 @@ fn tailActivity(f: *b.Frame) !Activity {
     if (s.latest_tool != null) return .{ .phase = .tool_shell, .verb = f.s.tr("Executing", "执行中") };
     if (s.latest) |i| {
         const e = f.store.timeline[i];
+        if (b.same(e.Kind, "assistant") and e.Phase == .commentary) return .{ .phase = .thinking, .verb = f.s.tr("Working", "处理中") };
         if (b.same(e.Kind, "assistant")) return replying(f);
         if (b.same(e.Kind, "reasoning")) return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中"), .detail = try reasoningPreview(f, e) };
     }
@@ -3528,7 +3535,7 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
                     }
                     break :blk true;
                 };
-                height += try agentProse(f, b.keyId(e_key, "a"), rect(r.x, r.y + height, r.w, 0), e.Text, conv.running and is_tail, is_tail);
+                height += try agentProse(f, b.keyId(e_key, "a"), rect(r.x, r.y + height, r.w, 0), e.Text, conv.running and is_tail, is_tail and e.Phase != .commentary);
                 height += if (is_tail) @as(f32, 8) else 14;
             }
             idx += 1;
@@ -3961,6 +3968,170 @@ test "a submitted choice replaces just its question and never adds a user bubble
     try t.advance(33);
     try std.testing.expectEqual(1, s.segments.items.len);
     try std.testing.expectEqualStrings("Linux", (try selectedChoices(f.c, store.timeline, &s.ask_replies, 0)).?[0]);
+}
+
+test "a steer in legacy history keeps the trailing reply together and earlier work in the turn" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 720, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const history =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Timeline":[
+        \\{"Seq":1,"ID":"q","RunID":"r","Kind":"input","Text":"Check memory."},
+        \\{"Seq":2,"ID":"p1","RunID":"r","Kind":"assistant","Text":"I will inspect the graphs."},
+        \\{"Seq":3,"ID":"u","RunID":"r","Kind":"steer","Text":"Include Linux."},
+        \\{"Seq":4,"ID":"p2","RunID":"r","Kind":"assistant","Text":"Measuring both builds."},
+        \\{"Seq":5,"ID":"t","RunID":"r","Kind":"tool","Title":"Shell","Text":"test"},
+        \\{"Seq":6,"ID":"a1","RunID":"r","Kind":"assistant","Text":"Results:"},
+        \\{"Seq":7,"ID":"a2","RunID":"r","Kind":"assistant","Text":"Both passed."}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, history), "a");
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(5, s.segments.items.len);
+    try std.testing.expect(s.segments.items[1].kind == .turn and s.segments.items[1].expandable);
+    for (s.segments.items[2..], [_]usize{ 2, 5, 6 }) |g, expected| try std.testing.expectEqual(expected, g.start);
+
+    // Opening the receipt restores the original order on both sides of the steer.
+    try s.expanded.put(a, turnKey("a", "r"), {});
+    s.revision = null;
+    try t.advance(16);
+    try std.testing.expectEqual(8, s.segments.items.len);
+    for (s.segments.items[2..], 1..) |g, index| {
+        try std.testing.expectEqual(index, g.start);
+        try std.testing.expectEqual(index == 1 or index == 3 or index == 4, g.parent_turn != 0);
+    }
+
+    // Old Codex stores each complete agentMessage separately, even when no
+    // tools arrived between the last commentary and the final answer.
+    const codex_history =
+        \\{"Threads":[{"ID":"a","ProjectID":"p","Runtime":"claude"}],"Timeline":[
+        \\{"Seq":1,"ID":"q","RunID":"old","Kind":"input","Text":"Check memory."},
+        \\{"Seq":2,"ID":"p","Runtime":"codex","RunID":"old","Kind":"assistant","Text":"Checking."},
+        \\{"Seq":3,"ID":"a","Runtime":"codex","RunID":"old","Kind":"assistant","Text":"Passed."}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, codex_history), "a");
+    try t.advance(16);
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expect(s.segments.items[1].kind == .turn and s.segments.items[1].expandable);
+    try std.testing.expectEqual(2, s.segments.items[2].start);
+}
+
+test "progress stays live until the turn ends and never claims a reply receipt" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 720, true);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const head =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","State":
+    ;
+    const progress =
+        \\}],"Timeline":[{"Seq":1,"ID":"q","RunID":"r","Kind":"input","Text":"Check both."},
+        \\{"Seq":2,"ID":"p","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Checking.","Status":"completed"},
+        \\{"Seq":3,"ID":"usage","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":12}"}
+    ;
+    const live = head ++ "\"running\"" ++ progress;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live ++ "]}"), "a");
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expect(s.segments.items[2].activity_footer and !s.segments.items[2].live);
+    try std.testing.expect((try tailActivity(&f)).phase == .thinking);
+    try std.testing.expect(s.reply_finish == null and s.usage.count() == 0);
+    try std.testing.expect(ChatTestView.visible(t, b.id("trace.stop")));
+
+    const answer =
+        \\,{"Seq":4,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Both passed.","Status":
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live ++ answer ++ "\"inProgress\"}]}"), "a");
+    try t.advance(32);
+    try std.testing.expect((try tailActivity(&f)).phase == .streaming);
+    try std.testing.expect(s.usage.count() == 0);
+    try std.testing.expect(s.segments.items[3].live);
+
+    const done = head ++ "\"completed\"" ++ progress ++ answer ++ "\"completed\"}]}";
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, done), "a");
+    try t.advance(32);
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expectEqual(3, s.segments.items[2].start);
+    try std.testing.expectEqual(2, s.usage.get(3).?);
+    try std.testing.expect(!s.usage.contains(1));
+
+    // A late correction can change only the phase. The sender need not
+    // change the sequence, status or text for the workbench to reclassify it.
+    const revision = store.dirty_chat;
+    try store.applySnapshotV2(.{ .timeline_delta = true, .timeline = try b.p.parse(?[]const b.p.Entry, a,
+        \\[{"Seq":4,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Both passed.","Status":"completed"}]
+    ) }, "a");
+    try t.advance(32);
+    try std.testing.expect(store.dirty_chat != revision);
+    try std.testing.expectEqual(2, s.segments.items.len);
+    try std.testing.expectEqual(0, s.usage.count());
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"TimelineDelta":true,"Timeline":[
+        \\{"Seq":4,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Both passed.","Status":"completed"}]}
+    ), "a");
+    try t.advance(32);
+    try std.testing.expectEqual(3, s.segments.items.len);
+    try std.testing.expectEqual(2, s.usage.get(3).?);
+
+    // A stopped turn can have a completed message and a token report, but no answer.
+    const stopped = head ++ "\"interrupted\"" ++ progress ++ "]}";
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, stopped), "a");
+    try t.advance(32);
+    try std.testing.expectEqual(2, s.segments.items.len);
+    try std.testing.expect(s.segments.items[1].expandable);
+    try std.testing.expectEqual(0, s.usage.count());
+}
+
+test "an inline choice keeps only explicit answer parts outside the completed turn" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 720, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const history =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Timeline":[
+        \\{"Seq":1,"ID":"q","RunID":"r","Kind":"input","Text":"Check."},
+        \\{"Seq":2,"ID":"p1","RunID":"r","Kind":"assistant","Text":"Before the question."},
+        \\{"Seq":3,"ID":"ask","RunID":"r","Kind":"event","Title":"async_user_input","Text":"{\"questions\":[{\"question\":\"Target?\",\"options\":[\"Mac\",\"Linux\"]}]}"},
+        \\{"Seq":4,"ID":"u","RunID":"r","Kind":"steer","Text":"Target?: Mac","AskReply":{"QuestionID":"ask","Choices":["Mac"]}},
+        \\{"Seq":5,"ID":"p2","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Checking."},
+        \\{"Seq":6,"ID":"a1","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Results:"},
+        \\{"Seq":7,"ID":"t","RunID":"r","Kind":"tool","Title":"Shell","Text":"background"},
+        \\{"Seq":8,"ID":"a2","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Passed."},
+        \\{"Seq":9,"ID":"p3","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Late progress."},
+        \\{"Seq":10,"ID":"usage","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":42}"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, history), "a");
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(5, s.segments.items.len);
+    for (s.segments.items[2..], [_]usize{ 2, 5, 7 }) |g, index| try std.testing.expectEqual(index, g.start);
+    try std.testing.expectEqualStrings("Mac", (try selectedChoices(f.c, store.timeline, &s.ask_replies, 2)).?[0]);
+    try std.testing.expectEqual(1, s.usage.count());
+    try std.testing.expectEqual(9, s.usage.get(7).?);
 }
 
 test "tool bursts keep one execution label and animate each new call once" {
@@ -7044,8 +7215,9 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
     s.segment_keys_dirty = false;
 }
 
-// Turn children are contiguous. Give the group one moving bottom edge:
-// complete rows above it, one clipped row at the edge, and zero height below.
+// Give each contiguous group of turn children one moving bottom edge.
+// A steer or question can separate two groups controlled by the same header.
+// Show complete rows above it, one clipped row at the edge, and zero height below.
 // Measurements stay at natural height, including those outside the viewport.
 fn layoutTurnFolds(s: *State, scale: f32, viewport: f32) void {
     if (s.turn_folds.count() == 0) return;

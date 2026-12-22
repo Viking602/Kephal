@@ -53,6 +53,11 @@ pub const Notification = struct {
     turn_id: []const u8,
 };
 
+fn agentPhase(item: ?std.json.ObjectMap) ?shared.protocol.AssistantPhase {
+    if (std.mem.eql(u8, getStr(item, "delivery"), "async")) return .commentary;
+    return std.meta.stringToEnum(shared.protocol.AssistantPhase, getStr(item, "phase"));
+}
+
 /// One tracker per turn, never shared by concurrent users of the adapter.
 pub const TurnUsage = struct {
     thread_id: []const u8 = "",
@@ -62,7 +67,7 @@ pub const TurnUsage = struct {
     spend: Tokens = .{},
     active_agent_msg_id: [128]u8 = undefined,
     active_agent_msg_id_len: usize = 0,
-    active_agent_interim: bool = false,
+    active_agent_phase: ?shared.protocol.AssistantPhase = null,
     active_reasoning_id: [128]u8 = undefined,
     active_reasoning_id_len: usize = 0,
 
@@ -262,15 +267,13 @@ pub const CodexAdapter = struct {
             const delta = getStr(params, "delta");
             const raw_iid = getItemId(params);
             const iid = if (raw_iid.len > 0) raw_iid else tracker.activeAgentMsgId();
-            const phase = getStr(params, "phase");
             const same_item = std.mem.eql(u8, tracker.activeAgentMsgId(), iid);
-            const interim = std.mem.eql(u8, phase, "commentary") or
-                (phase.len == 0 and same_item and tracker.active_agent_interim);
-            if (phase.len != 0 and iid.len > 0) {
+            const phase = agentPhase(params) orelse if (same_item) tracker.active_agent_phase else null;
+            if (phase != null and iid.len > 0) {
                 if (!same_item) tracker.setActiveAgentMsgId(iid);
-                tracker.active_agent_interim = interim;
+                tracker.active_agent_phase = phase;
             }
-            if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = iid, .text = delta, .interim = interim });
+            if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = iid, .text = delta, .phase = phase });
         } else if (std.mem.eql(u8, method, "item/reasoning/summaryTextDelta") or std.mem.eql(u8, method, "item/reasoning/textDelta")) {
             const delta = getStr(params, "delta");
             const raw_iid = getItemId(params);
@@ -334,23 +337,26 @@ pub const CodexAdapter = struct {
             if (iid.len == 0) return;
 
             if (std.mem.eql(u8, kind, "agentMessage")) {
-                const phase = getStr(item, "phase");
-                const same_item = std.mem.eql(u8, tracker.activeAgentMsgId(), iid);
-                const interim = std.mem.eql(u8, phase, "commentary") or std.mem.eql(u8, getStr(item, "delivery"), "async") or
-                    (done and same_item and phase.len == 0 and tracker.active_agent_interim);
-                if (!done) {
-                    tracker.setActiveAgentMsgId(iid);
-                    tracker.active_agent_interim = interim;
-                } else if (same_item) {
-                    tracker.setActiveAgentMsgId("");
-                    tracker.active_agent_interim = false;
-                }
-                const msg_text = getStr(item, "text");
                 const async_payload = buildAsyncAgentQuestionsAlloc(a, iid, item) catch null;
                 defer if (async_payload) |p| a.free(p);
+                const same_item = std.mem.eql(u8, tracker.activeAgentMsgId(), iid);
+                // A question card can omit delivery. Its accompanying text is
+                // still an update, even if the user answers after this turn.
+                const phase: ?shared.protocol.AssistantPhase = if (async_payload != null)
+                    .commentary
+                else
+                    agentPhase(item) orelse if (done and same_item) tracker.active_agent_phase else null;
+                if (!done) {
+                    tracker.setActiveAgentMsgId(iid);
+                    tracker.active_agent_phase = phase;
+                } else if (same_item) {
+                    tracker.setActiveAgentMsgId("");
+                    tracker.active_agent_phase = null;
+                }
+                const msg_text = getStr(item, "text");
                 if (async_payload) |payload| {
                     if (done and std.mem.trim(u8, msg_text, " \t\r\n").len > 0) {
-                        sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed", .interim = interim });
+                        sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed", .phase = phase });
                     }
                     var ev_id_buf: [128]u8 = undefined;
                     const ev_id = std.fmt.bufPrint(&ev_id_buf, "async-ask-{s}", .{iid}) catch "async-ask";
@@ -365,7 +371,7 @@ pub const CodexAdapter = struct {
                     return;
                 }
                 if (done) {
-                    sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed", .interim = interim });
+                    sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed", .phase = phase });
                 }
                 return;
             }
@@ -968,6 +974,7 @@ test "Codex agentMessage with async delivery and questions emits async_user_inpu
     const Recorder = struct {
         a: Allocator,
         text_ends: usize = 0,
+        last_phase: ?shared.protocol.AssistantPhase = null,
         event_count: usize = 0,
         last_id: []u8 = &.{},
         last_title: []u8 = &.{},
@@ -986,6 +993,7 @@ test "Codex agentMessage with async delivery and questions emits async_user_inpu
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (ev.kind == .text_end) {
                 self.text_ends += 1;
+                self.last_phase = ev.phase;
             } else if (ev.kind == .event) {
                 self.event_count += 1;
                 if (self.last_id.len > 0) self.a.free(self.last_id);
@@ -1035,6 +1043,11 @@ test "Codex agentMessage with async delivery and questions emits async_user_inpu
     try std.testing.expectEqual(@as(usize, 1), rec.text_ends);
     try std.testing.expectEqual(@as(usize, 3), rec.event_count);
     try std.testing.expectEqualStrings("async-ask-m2", rec.last_id);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"item":{"id":"m3","type":"agentMessage","text":"Checking.","questions":[{"title":"Next step?"}]}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(@as(usize, 2), rec.text_ends);
+    try std.testing.expect(rec.last_phase == .commentary);
 }
 
 test "Codex inherits active agentMessage itemId on deltas and marks subAgentActivity background" {
@@ -1082,17 +1095,17 @@ test "Codex inherits active agentMessage itemId on deltas and marks subAgentActi
     try std.testing.expect(rec.subagent_bg);
 }
 
-test "Codex commentary stays interim through deltas and completion, without affecting the next reply" {
+test "Codex keeps each message phase through deltas and completion without affecting the next reply" {
     var adapter = try CodexAdapter.init(std.testing.allocator, "codex");
     defer adapter.deinit();
     var tracker: TurnUsage = .{};
     const Capture = struct {
-        interim: [7]bool = @splat(false),
+        phases: [11]?shared.protocol.AssistantPhase = @splat(null),
         count: usize = 0,
         fn receive(ctx: *anyopaque, ev: core.TurnEvent) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (ev.kind != .text_delta and ev.kind != .text_end) return;
-            self.interim[self.count] = ev.interim;
+            self.phases[self.count] = ev.phase;
             self.count += 1;
         }
     };
@@ -1107,9 +1120,17 @@ test "Codex commentary stays interim through deltas and completion, without affe
         \\{"method":"item/completed","params":{"item":{"id":"p3","type":"agentMessage","text":"Checking."}}}
         \\{"method":"item/agentMessage/delta","params":{"itemId":"f","delta":"All passed."}}
         \\{"method":"item/completed","params":{"item":{"id":"f","type":"agentMessage","phase":"final_answer","text":"All passed."}}}
+        \\{"method":"item/started","params":{"item":{"id":"f2","type":"agentMessage","phase":"final_answer"}}}
+        \\{"method":"item/agentMessage/delta","params":{"delta":"Details."}}
+        \\{"method":"item/completed","params":{"item":{"id":"f2","type":"agentMessage","text":"Details."}}}
+        \\{"method":"item/completed","params":{"item":{"id":"p4","type":"agentMessage","delivery":"async","text":"Checking."}}}
+        \\{"method":"item/completed","params":{"item":{"id":"other","type":"agentMessage","phase":"unrecognized","text":"Other."}}}
     ;
     var it = std.mem.tokenizeScalar(u8, lines, '\n');
     while (it.next()) |line| try adapter.handleNotificationLine(line, sink, &tracker);
-    try std.testing.expectEqual(7, capture.count);
-    try std.testing.expectEqualSlices(bool, &.{ true, true, true, true, true, false, false }, &capture.interim);
+    try std.testing.expectEqualSlices(?shared.protocol.AssistantPhase, &.{
+        .commentary, .commentary,   .commentary,   .commentary,   .commentary,
+        null,        .final_answer, .final_answer, .final_answer, .commentary,
+        null,
+    }, capture.phases[0..capture.count]);
 }
