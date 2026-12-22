@@ -661,15 +661,15 @@ fn filterPrimitives(a: Allocator, pool: *ScratchPool, nodes: []const Node, layer
                         ry1 = next_rows[1];
                     }
                     if (is_last) {
-                        const clear_top = @min(crop.y1, ry0);
-                        for (crop.y0..clear_top) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
-                        const copy_lo = @max(crop.y0, ry0);
-                        const copy_hi = @min(crop.y1, ry1);
+                        // A small or fully clipped blur can produce no rows
+                        // ({h, 0}). Split the crop into three ordered spans.
+                        const copy_lo = std.math.clamp(ry0, crop.y0, crop.y1);
+                        const copy_hi = std.math.clamp(ry1, copy_lo, crop.y1);
+                        for (crop.y0..copy_lo) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
                         for (copy_lo..copy_hi) |y| {
                             @memcpy(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], out[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0]);
                         }
-                        const clear_bot = @max(crop.y0, ry1);
-                        for (clear_bot..crop.y1) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+                        for (copy_hi..crop.y1) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
                         last_output_cropped = true;
                         next_buf = .{ .pixels = layer.pixels };
                     } else {
@@ -1331,6 +1331,21 @@ fn extractTextRunsInto(
             .anchor = st.anchor,
             .color = col,
         });
+    }
+}
+
+test "a Gaussian blur fully outside the crop clears the output in both directions" {
+    const a = std.testing.allocator;
+    // The padding includes the rectangle, but the three box passes do not
+    // reach the viewport. There are no output rows in the last pass.
+    inline for (.{ "-1.5", "5.25" }) |y| {
+        const source =
+            \\<svg viewBox="0 0 4 4"><defs><filter id="b" filterUnits="userSpaceOnUse" x="-2" y="-2" width="8" height="8">
+            \\<feGaussianBlur stdDeviation="0.5"/></filter></defs>
+        ++ "<rect width=\"4\" height=\"0.25\" y=\"" ++ y ++ "\" filter=\"url(#b)\"/></svg>";
+        const pixels = try rasterizeRgba(a, source, 4, 4, paint.black, false);
+        defer a.free(pixels);
+        try std.testing.expect(std.mem.allEqual(u8, pixels, 0));
     }
 }
 
