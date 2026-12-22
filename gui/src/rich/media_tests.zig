@@ -20,6 +20,46 @@ fn publication() shm.EngineMsg {
     return .{ .type = "shm_frame", .tab_id = 12, .pool = 7, .slot = 2, .frame_id = 8, .width = 2, .height = 2 };
 }
 
+test "releasing a sleeping tab unmaps its ring without dropping a newer pool or another tab" {
+    var names: [3][96]u8 = undefined;
+    const first = pool(try nameFor(&names[0], false), "bgra");
+    var second = pool(try nameFor(&names[1], false), "bgra");
+    second.tab_id = 13;
+    var next = pool(try nameFor(&names[2], false), "bgra");
+    next.pool = 8;
+    var writers: [3]shm.Writer = undefined;
+    var n: usize = 0;
+    defer for (writers[0..n]) |*w| w.close();
+    var readers: shm.Readers = .{};
+    defer readers.deinit(a);
+    for ([_]shm.EngineMsg{ first, second, next }) |msg| {
+        writers[n] = try shm.Writer.create(a, msg);
+        n += 1;
+        try readers.announce(a, msg);
+    }
+    const stale = (try shm.parseJson(shm.EngineMsg, a,
+        \\{"type":"shm_release","tab_id":12,"pool":7}
+    ));
+    defer stale.deinit();
+    readers.release(stale.value);
+    try t.expect(readers.find(first) == null);
+    try t.expect(readers.find(next) != null);
+    const release = shm.EngineMsg{ .type = "shm_release", .tab_id = next.tab_id, .pool = next.pool };
+    readers.release(release);
+    readers.release(release);
+    try t.expect(readers.find(next) == null);
+    try t.expectEqual(1, readers.by_tab.count());
+    var event = publication();
+    event.tab_id = second.tab_id;
+    const reader = readers.find(event).?;
+    @memset(try writers[1].slot(event.slot), 42);
+    try reader.selectFrame(event);
+    var rgba: std.ArrayList(u8) = .empty;
+    defer rgba.deinit(a);
+    const frame = (try reader.tryReadFrame(a, &rgba)).?;
+    try t.expectEqual(42, frame.pixels[0]);
+}
+
 fn ringRoundTrip(fmt: []const u8, named: bool) !void {
     var name_buf: [96]u8 = undefined;
     const msg = pool(try nameFor(&name_buf, named), fmt);
@@ -53,16 +93,33 @@ fn ringRoundTrip(fmt: []const u8, named: bool) !void {
     const before = out.items.ptr;
     event.frame_id += 1;
     try reader.selectFrame(event);
-    const second = (try reader.tryReadFrame(a, &out)).?;
+    var same = true;
+    const second = (try reader.tryReadFrameComparing(a, &out, &same)).?;
+    try t.expect(!same);
     try t.expectEqual(before, second.pixels.ptr);
     try t.expectEqual(@as(u64, 9), second.seq);
     try t.expect(!std.mem.eql(u8, &expected, second.pixels));
     try reader.verifyFrame(second);
+    // Padding changes never affect the visible image. A successful duplicate
+    // still consumes the publication without allocating a scratch buffer.
+    slot[8] ^= 1;
+    event.frame_id += 1;
+    try reader.selectFrame(event);
+    const third = (try reader.tryReadFrameComparing(a, &out, &same)).?;
+    try t.expect(same);
+    try t.expectEqual(before, third.pixels.ptr);
+    try t.expectEqual(@as(u64, 10), third.seq);
+    slot[19] ^= 1;
+    event.frame_id += 1;
+    try reader.selectFrame(event);
+    const fourth = (try reader.tryReadFrameComparing(a, &out, &same)).?;
+    try t.expect(!same);
+    try reader.verifyFrame(fourth);
     try t.expectEqualStrings("frame_read", event.frameRead().type);
     try t.expectEqual(event.frame_id, event.frameRead().frame_id);
     reader.close();
     writer.close();
-    try t.expectEqual(@as(u8, 255), second.pixels[15]);
+    try t.expectEqual(@as(u8, 254), fourth.pixels[15]);
     try t.expectError(error.Closed, reader.tryReadFrame(a, &out));
     try t.expectError(error.Closed, writer.slot(2));
     if (named) try t.expectError(error.OpenMappingFailed, shm.Reader.openNamed(a, msg)) else try t.expectError(error.OpenMappingFailed, shm.Reader.open(a, msg));
