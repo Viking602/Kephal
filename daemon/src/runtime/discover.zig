@@ -2579,7 +2579,9 @@ fn probeRuntimeAlloc(
         std.mem.eql(u8, spec.id, "pi") or
         spec.models_argv.len > 0);
     const latest_th = if (probe_network) std.Thread.spawn(shared.worker_thread, LatestJob.run, .{&latest_job}) catch null else null;
-    const auth_th = std.Thread.spawn(shared.worker_thread, AuthJob.run, .{&auth_job}) catch null;
+    // Dim reads one local file. Its path depends on the verified CLI channel.
+    const is_dim = std.mem.eql(u8, spec.id, "dim");
+    const auth_th = if (is_dim) null else std.Thread.spawn(shared.worker_thread, AuthJob.run, .{&auth_job}) catch null;
     const models_th = if (want_models) std.Thread.spawn(shared.worker_thread, ModelsJob.run, .{&models_job}) catch null else null;
 
     // Join all workers before returning a verification error: their arguments
@@ -2598,7 +2600,9 @@ fn probeRuntimeAlloc(
     res.launch_json = launchPreviewAlloc(a, spec, settings, path);
     if (res.available) {
         if (latest_th == null and probe_network) latest_job.run();
-        if (auth_th == null) auth_job.run();
+        if (is_dim) {
+            auth_job.out = auth_probe.probeDimStatusAlloc(a, path, child_env, settings, data_dir, res.version) catch .{};
+        } else if (auth_th == null) auth_job.run();
         if (models_th == null and want_models) models_job.run();
         if (latest_job.out.latest.len > 0) {
             res.latest_version = latest_job.out.latest;

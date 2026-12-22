@@ -2637,13 +2637,68 @@ fn extractDimOAuthEntryAlloc(
     return acc;
 }
 
-fn probeDimStatusAlloc(
+/// Dim installs several channels side by side. A missing or signed-out
+/// account in one of them must not expose an account from another one.
+fn dimChannelHome(cli_path: []const u8, cli_version: []const u8) []const u8 {
+    // Kephal's native archives call every channel "dimcode". Use the
+    // installed version when available, and the launcher name offline.
+    const version = @import("version.zig").extractSemver(cli_version);
+    if (version.len > 0) {
+        if (std.mem.indexOf(u8, version, "-alpha") != null) return ".dimcode-alpha";
+        if (std.mem.indexOf(u8, version, "-nightly") != null) return ".dimcode-nightly";
+        return ".dimcode";
+    }
+    const exe = std.fs.path.stem(cli_path);
+    if (std.ascii.eqlIgnoreCase(exe, "dima") or std.ascii.eqlIgnoreCase(exe, "dimcode-alpha")) return ".dimcode-alpha";
+    if (std.ascii.eqlIgnoreCase(exe, "dimn") or std.ascii.eqlIgnoreCase(exe, "dim-nightly") or
+        std.ascii.eqlIgnoreCase(exe, "dimcode-nightly")) return ".dimcode-nightly";
+    return ".dimcode";
+}
+
+fn dimAuthExists(a: Allocator, dir: []const u8) !bool {
+    const path = try std.fs.path.join(a, &.{ dir, "auth.json" });
+    defer a.free(path);
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// The configured directory is authoritative even when empty. Prefer a
+/// managed account to CLI discovery and keep signed-out files authoritative.
+fn dimAccountHomeAlloc(a: Allocator, env: *const std.process.Environ.Map, data_dir: []const u8, fallback: ?[]const u8) !?[]u8 {
+    if (getEnvTrimmed(env, "DIMCODE_HOME")) |dir| return try a.dupe(u8, dir);
+    if (data_dir.len > 0 and !std.mem.eql(u8, data_dir, ":memory:")) {
+        const managed = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "dim", "home" });
+        errdefer a.free(managed);
+        if (try dimAuthExists(a, managed)) return managed;
+        a.free(managed);
+    }
+    // Interactive sign-in lets the installed CLI choose its native directory.
+    const channel = fallback orelse return null;
+    const home = homeDirFromEnv(env) orelse return null;
+    const dir = try std.fs.path.join(a, &.{ home, channel });
+    errdefer a.free(dir);
+    if (std.mem.eql(u8, channel, ".dimcode") and !try dimAuthExists(a, dir)) {
+        const legacy = try std.fs.path.join(a, &.{ dir, "v2" });
+        errdefer a.free(legacy);
+        if (try dimAuthExists(a, legacy)) {
+            a.free(dir);
+            return legacy;
+        }
+        a.free(legacy);
+    }
+    return dir;
+}
+
+pub fn probeDimStatusAlloc(
     a: Allocator,
-    _: []const u8,
+    cli_path: []const u8,
     base_env: *const std.process.Environ.Map,
     settings: ?std.json.Value,
     data_dir: []const u8,
-    _: bool,
+    cli_version: []const u8,
 ) !StatusProbeResult {
     const now_s = nowUnixSeconds();
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "dim", &.{});
@@ -2651,12 +2706,7 @@ fn probeDimStatusAlloc(
 
     // Read DimAgent's `auth.json` directly instead of invoking `dima account`,
     // which would auto-spawn a detached `dimcode-server` daemon holding stdout pipes open.
-    const product_home: ?[]u8 = if (getEnvTrimmed(&env, "DIMCODE_HOME")) |h|
-        try a.dupe(u8, h)
-    else if (data_dir.len > 0 and !std.mem.eql(u8, data_dir, ":memory:"))
-        try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "dim", "home" })
-    else
-        null;
+    const product_home = try dimAccountHomeAlloc(a, &env, data_dir, dimChannelHome(cli_path, cli_version));
     defer if (product_home) |h| a.free(h);
 
     if (product_home) |ph| {
@@ -2666,23 +2716,6 @@ fn probeDimStatusAlloc(
             defer a.free(raw);
             if (try parseDimAuthJsonAlloc(a, raw)) |acc| {
                 return .{ .account = acc };
-            }
-        }
-    }
-
-    // Fall back to the user's host DimCode v2/v1 auth store when Kephal's isolated profile has not signed in yet.
-    if (homeDirFromEnv(&env)) |home| {
-        for ([_][]const []const u8{
-            &.{ home, ".dimcode", "v2", "auth.json" },
-            &.{ home, ".dimcode", "auth.json" },
-        }) |parts| {
-            const host_auth = try std.fs.path.join(a, parts);
-            defer a.free(host_auth);
-            if (readFileLimitedAlloc(a, host_auth, 256 << 10)) |raw| {
-                defer a.free(raw);
-                if (try parseDimAuthJsonAlloc(a, raw)) |acc| {
-                    return .{ .account = acc };
-                }
             }
         }
     }
@@ -2829,7 +2862,7 @@ pub fn probeRuntimeStatusAlloc(
         return probePiStatusAlloc(a, base_env, settings);
     }
     if (std.mem.eql(u8, runtime_id, "dim")) {
-        return probeDimStatusAlloc(a, cli_path, base_env, settings, data_dir, allow_cli);
+        return probeDimStatusAlloc(a, cli_path, base_env, settings, data_dir, "");
     }
     return .{};
 }
@@ -3284,6 +3317,12 @@ pub const RuntimeAuthManager = struct {
         } else if (std.mem.eql(u8, runtime_id, "agy")) blk: {
             break :blk if (is_logout) "logout" else "login";
         } else if (std.mem.eql(u8, runtime_id, "dim")) blk: {
+            const base = try @import("discover.zig").Env.initProcess(temp);
+            const settings = try std.json.parseFromSliceLeaky(std.json.Value, temp, if (settings_json.len > 0) settings_json else "{}", .{});
+            const env = try buildRuntimeEnvAlloc(temp, &base.map, settings, "dim", &.{});
+            if (try dimAccountHomeAlloc(temp, &env, self.data_dir, null)) |dir| {
+                try overrides.append(temp, .{ .key = "DIMCODE_HOME", .value = try temp.dupeSentinel(u8, dir, 0) });
+            }
             break :blk if (is_logout) "logout" else "login";
         } else return error.InvalidParams;
 
@@ -3812,6 +3851,76 @@ test "parseAuthOutputHints extracts Google AI Ultra auth URL and OpenAI device c
     try testing.expectEqualStrings("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=123", hints.url);
     try testing.expectEqualStrings("WXYZ-9876", hints.code);
     try testing.expectEqualStrings("Waiting for authentication...", hints.message);
+}
+
+test "Dim account discovery follows the selected channel and never revives an unrelated login" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const data = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put(if (is_windows) "USERPROFILE" else "HOME", root);
+    const Fixture = struct {
+        fn login(dir: std.Io.Dir, folder: []const u8, email: []const u8) !void {
+            try dir.createDirPath(t.io, folder);
+            const path = try std.fs.path.join(t.allocator, &.{ folder, "auth.json" });
+            defer t.allocator.free(path);
+            const bytes = try std.json.Stringify.valueAlloc(t.allocator, .{
+                .nextApiOauth = .{ .type = "oauth", .access = "fixture", .email = email },
+                .dimAccountState = .{ .state = "authenticated" },
+            }, .{});
+            defer t.allocator.free(bytes);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+        fn expect(base_env: *const std.process.Environ.Map, dir: []const u8, cli: []const u8, email: []const u8) !void {
+            var result = try probeRuntimeStatusAlloc(t.allocator, "dim", cli, base_env, null, dir, 0, false, null);
+            defer result.deinit(t.allocator);
+            const account = result.account orelse return error.MissingAccount;
+            try t.expectEqual(email.len > 0, account.isUsable());
+            try t.expectEqualStrings(email, account.email);
+        }
+    };
+    try Fixture.login(tmp.dir, ".dimcode-alpha", "alpha@example.invalid");
+    try Fixture.expect(&env, data, "dima", "alpha@example.invalid");
+    try Fixture.expect(&env, data, "dimn", "");
+    try Fixture.login(tmp.dir, ".dimcode-nightly", "nightly@example.invalid");
+    try Fixture.login(tmp.dir, ".dimcode/v2", "legacy@example.invalid");
+    try Fixture.expect(&env, data, "dimcode", "legacy@example.invalid");
+    try Fixture.login(tmp.dir, ".dimcode", "stable@example.invalid");
+    try Fixture.expect(&env, data, "dim", "stable@example.invalid");
+    try Fixture.expect(&env, data, "dima.cmd", "alpha@example.invalid");
+    try Fixture.expect(&env, data, "dimn.exe", "nightly@example.invalid");
+    try Fixture.expect(&env, data, "bin/dim-nightly", "nightly@example.invalid");
+    for ([_][2][]const u8{
+        .{ "dimcode 0.1.0-alpha.37", "alpha@example.invalid" },
+        .{ "dimcode 0.1.0-nightly.5", "nightly@example.invalid" },
+        .{ "dimcode 0.6.0-beta.0", "stable@example.invalid" },
+    }) |case| {
+        var result = try probeDimStatusAlloc(a, "bin/dimcode", &env, null, data, case[0]);
+        defer result.deinit(a);
+        try t.expectEqualStrings(case[1], result.account.?.email);
+    }
+    try t.expect(try dimAccountHomeAlloc(a, &env, data, null) == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".dimcode-alpha/auth.json", .data =
+        \\{"dimAccountState":{"state":"signed_out"}}
+    });
+    try Fixture.expect(&env, data, "dima", "");
+    try Fixture.login(tmp.dir, "data/runtime-profiles/dim/home", "isolated@example.invalid");
+    try Fixture.expect(&env, data, "dim", "isolated@example.invalid");
+    const selected = try std.fs.path.join(a, &.{ root, "selected dim" });
+    defer a.free(selected);
+    try env.put("DIMCODE_HOME", selected);
+    const login_dir = (try dimAccountHomeAlloc(a, &env, data, null)).?;
+    defer a.free(login_dir);
+    try t.expectEqualStrings(selected, login_dir);
+    try Fixture.expect(&env, data, "dim", "");
+    try Fixture.login(tmp.dir, "selected dim", "selected@example.invalid");
+    try Fixture.expect(&env, data, "dim", "selected@example.invalid");
 }
 
 test "parseDimAuthJson distinguishes signed out vs authenticated OAuth entries" {
