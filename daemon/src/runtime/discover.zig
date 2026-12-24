@@ -491,10 +491,10 @@ pub fn fixedCliArgv(arena: Allocator, path: []const u8, args: []const []const u8
 
 /// Run `<path> --version` (bounded) and classify availability.
 pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, environ_map: *const std.process.Environ.Map) !ProbeResult {
-    return verifyExecutable(a, path, timeout_ms, environ_map, null);
+    return verifyExecutable(a, path, timeout_ms, environ_map, null, null);
 }
 
-fn verifyExecutable(a: Allocator, path: []const u8, timeout_ms: i64, environ_map: *const std.process.Environ.Map, cancel: command.Cancel) !ProbeResult {
+fn verifyExecutable(a: Allocator, path: []const u8, timeout_ms: i64, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8, cancel: command.Cancel) !ProbeResult {
     var res: ProbeResult = .{ .path = try a.dupe(u8, path) };
     errdefer res.deinit(a);
 
@@ -507,6 +507,7 @@ fn verifyExecutable(a: Allocator, path: []const u8, timeout_ms: i64, environ_map
     while (true) : (attempt += 1) {
         run = command.run(a, .{
             .argv = argv,
+            .cwd = if (cwd) |dir| .{ .path = dir } else .inherit,
             .environ_map = &env,
             .timeout_ms = timeout_ms,
             .cancel = cancel,
@@ -2124,7 +2125,11 @@ fn probeListModelsJsonAlloc(
 
     var env = try base_env.clone(a);
     defer env.deinit();
-    if (spec.profile_env) |apply| try apply(a, io, data_dir, &env);
+    const is_oc = std.mem.eql(u8, spec.id, opencode.runtime_id);
+    const cwd = if (is_oc) try opencode.applyProbeEnv(a, io, data_dir, &env) else blk: {
+        if (spec.profile_env) |apply| try apply(a, io, data_dir, &env);
+        break :blk null;
+    };
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -2132,6 +2137,7 @@ fn probeListModelsJsonAlloc(
 
     var child = try std.process.spawn(io, .{
         .argv = argv,
+        .cwd = if (cwd) |dir| .{ .path = dir } else .inherit,
         .environ_map = &env,
         .stdin = .pipe,
         .stdout = .pipe,
@@ -2167,7 +2173,7 @@ fn probeListModelsJsonAlloc(
             try out.appendSlice(a, buf[0..n]);
         }
     }
-    const catalog_bytes: ?[]u8 = if (std.mem.eql(u8, spec.id, "opencode"))
+    const catalog_bytes: ?[]u8 = if (is_oc)
         readOpenCodeModelsCatalogAlloc(a, io, &env, base_env)
     else
         null;
@@ -2448,7 +2454,7 @@ fn probeRuntimeAlloc(
 ) !ProbeResult {
     if (command.canceled(cancel)) return error.Canceled;
     const lookup_dir = if (child_env.get("KEPHAL_TEST_RUNTIME_DIR") != null) "" else data_dir;
-    const path = (try resolveRuntimeAlloc(a, lookup_dir, spec, configured, dirs, child_env.get("PATHEXT"))) orelse {
+    var path = (try resolveRuntimeAlloc(a, lookup_dir, spec, configured, dirs, child_env.get("PATHEXT"))) orelse {
         const cfg = std.mem.trim(u8, configured, " \t\r\n");
         return .{
             .launch_json = launchPreviewAlloc(a, spec, settings, ""),
@@ -2464,7 +2470,18 @@ fn probeRuntimeAlloc(
     const is_oc = std.mem.eql(u8, spec.id, "opencode");
     var verified: ?ProbeResult = null;
     if (is_oc) {
-        var check = try verifyExecutable(a, path, timeout_ms, child_env, cancel);
+        const io = workspace.sharedProcIo();
+        var env = try child_env.clone(a);
+        defer env.deinit();
+        const cwd = try opencode.applyProbeEnv(a, io, data_dir, &env);
+        if (cwd != null and !std.fs.path.isAbsolute(path)) {
+            const parent = try std.process.currentPathAlloc(io, a);
+            defer a.free(parent);
+            const absolute = try std.fs.path.join(a, &.{ parent, path });
+            a.free(path);
+            path = absolute;
+        }
+        var check = try verifyExecutable(a, path, timeout_ms, &env, cwd, cancel);
         if (!check.available) return check;
         if (!isOpenCode2(check.version)) {
             errdefer check.deinit(a);
@@ -2475,8 +2492,9 @@ fn probeRuntimeAlloc(
         verified = check;
     }
 
-    // Run `<cli> --version`, upstream latest-version check, and per-runtime login/quota probe
-    // concurrently so total wall-clock latency stays bounded by the slowest single check.
+    // Keep network checks and independent runtimes concurrent. AGY's CLI probes
+    // share a writable home. OpenCode's two standalone servers can race each
+    // other bootstrapping or migrating the same profile database.
     const LatestJob = struct {
         cancel: command.Cancel,
         a: Allocator,
@@ -2573,37 +2591,42 @@ fn probeRuntimeAlloc(
         .timeout_ms = @min(@max(timeout_ms, 3000), 25_000),
     };
 
-    const want_models = probe_auth_cli and (std.mem.eql(u8, spec.id, "agy") or
+    const is_agy = std.mem.eql(u8, spec.id, "agy");
+    const serial_profile = is_agy or is_oc;
+    const want_models = probe_auth_cli and (is_agy or
         std.mem.eql(u8, spec.id, "codex") or
         std.mem.eql(u8, spec.id, "claude") or
         std.mem.eql(u8, spec.id, "pi") or
         spec.models_argv.len > 0);
-    const latest_th = if (probe_network) std.Thread.spawn(shared.worker_thread, LatestJob.run, .{&latest_job}) catch null else null;
-    // Dim reads one local file. Its path depends on the verified CLI channel.
-    const is_dim = std.mem.eql(u8, spec.id, "dim");
-    const auth_th = if (is_dim) null else std.Thread.spawn(shared.worker_thread, AuthJob.run, .{&auth_job}) catch null;
-    const models_th = if (want_models) std.Thread.spawn(shared.worker_thread, ModelsJob.run, .{&models_job}) catch null else null;
-
-    // Join all workers before returning a verification error: their arguments
-    // borrow the path, environment and stack of this probe.
-    const verification = if (verified) |check| check else verifyExecutable(a, path, timeout_ms, child_env, cancel);
-    if (latest_th) |th| th.join();
-    if (auth_th) |th| th.join();
-    if (models_th) |th| th.join();
     defer latest_job.out.deinit(a);
     defer auth_job.out.deinit(a);
     defer if (models_job.out.len > 0) a.free(models_job.out);
 
-    var res = try verification;
+    const latest_th = if (probe_network) std.Thread.spawn(shared.worker_thread, LatestJob.run, .{&latest_job}) catch null else null;
+    var res = checks: {
+        defer if (latest_th) |th| th.join();
+        // Dim reads one local file. Its path depends on the verified CLI channel.
+        const is_dim = std.mem.eql(u8, spec.id, "dim");
+        const auth_th = if (is_dim or serial_profile) null else std.Thread.spawn(shared.worker_thread, AuthJob.run, .{&auth_job}) catch null;
+        const models_th = if (want_models and !serial_profile) std.Thread.spawn(shared.worker_thread, ModelsJob.run, .{&models_job}) catch null else null;
+        // Join before propagating errors since jobs borrow this stack and environment.
+        const verification = if (verified) |check| check else verifyExecutable(a, path, timeout_ms, child_env, null, cancel);
+        if (auth_th) |th| th.join();
+        if (models_th) |th| th.join();
+        const check = try verification;
+        if (check.available and !command.canceled(cancel)) {
+            if (is_dim) {
+                auth_job.out = auth_probe.probeDimStatusAlloc(a, path, child_env, settings, data_dir, check.version) catch .{};
+            } else if (auth_th == null) auth_job.run();
+            if (models_th == null and want_models and !command.canceled(cancel)) models_job.run();
+        }
+        break :checks check;
+    };
     errdefer res.deinit(a);
     if (command.canceled(cancel)) return error.Canceled;
     res.launch_json = launchPreviewAlloc(a, spec, settings, path);
     if (res.available) {
         if (latest_th == null and probe_network) latest_job.run();
-        if (is_dim) {
-            auth_job.out = auth_probe.probeDimStatusAlloc(a, path, child_env, settings, data_dir, res.version) catch .{};
-        } else if (auth_th == null) auth_job.run();
-        if (models_th == null and want_models) models_job.run();
         if (latest_job.out.latest.len > 0) {
             res.latest_version = latest_job.out.latest;
             latest_job.out.latest = &.{};
@@ -3263,6 +3286,99 @@ test "probe reports available runtime with path+version and unavailable runtime 
     defer missing.deinit(a);
     try testing.expect(!missing.available);
     try testing.expect(missing.diagnostic.len > 0);
+}
+
+test "macOS OpenCode discovery stays inside a dedicated home and reuses profile data across restarts" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "opencode",
+        .flags = .{ .permissions = .executable_file },
+        .data =
+        \\#!/bin/sh
+        \\set -eu
+        \\profile="$TEST_ROOT/runtime-profiles/opencode"
+        \\test "$HOME" = "$profile/probe"
+        \\test "$PWD" = "$HOME"
+        \\test "$(pwd -P)" = "$HOME"
+        \\test -z "${OLDPWD:-}"
+        \\test "$XDG_CONFIG_HOME" = "$profile/config"
+        \\test "$XDG_CACHE_HOME" = "$profile/cache"
+        \\test "$XDG_DATA_HOME" = "$profile/data"
+        \\test "$XDG_STATE_HOME" = "$profile/state"
+        \\case "$1" in
+        \\  --version) echo '2.6.3' ;;
+        \\  auth)
+        \\    test -f "$XDG_DATA_HOME/fixture"
+        \\    : > "$XDG_DATA_HOME/initialized"
+        \\    echo '[{"id":"openai","connections":[{"type":"credential","id":"cred_test","method":"oauth"}]}]' ;;
+        \\  models)
+        \\    test -f "$XDG_DATA_HOME/initialized"
+        \\    echo 'openai/test-model' ;;
+        \\  *) exit 1 ;;
+        \\esac
+        ,
+    });
+    var env = Env.initEmpty(a);
+    defer env.deinit();
+    try env.map.put("PATH", root);
+    try env.map.put("TEST_ROOT", root);
+    try env.map.put("HOME", root);
+    try env.map.put("PWD", root);
+    try env.map.put("OLDPWD", root);
+    try tmp.dir.createDirPath(testing.io, "runtime-profiles/opencode/data");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "runtime-profiles/opencode/data/fixture", .data = "" });
+    for (0..2) |_| {
+        var result = try probeRuntimeAlloc(a, findSpec("opencode").?, "", &.{root}, &env.map, null, root, 5000, false, true, null);
+        defer result.deinit(a);
+        try testing.expect(result.available);
+        try testing.expect(result.account != null and result.account.?.logged_in);
+        try testing.expect(std.mem.indexOf(u8, result.models_json, "openai/test-model") != null);
+        try testing.expectEqualStrings(root, env.map.get("HOME").?);
+        try testing.expectEqualStrings(root, env.map.get("PWD").?);
+        try testing.expectEqualStrings(root, env.map.get("OLDPWD").?);
+    }
+}
+
+test "AGY discovery verifies the CLI and finishes usage before starting ACP" {
+    if (is_windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "agy",
+        .flags = .{ .permissions = .executable_file },
+        .data =
+        \\#!/bin/sh
+        \\case "$1" in
+        \\  --version) echo 'agy 1.2.3'; : > "$0.verified" ;;
+        \\  usage)
+        \\    test -f "$0.verified" || exit 1
+        \\    echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"id":"weekly","remaining_fraction":0.5}]}]}}}'
+        \\    : > "$0.used" ;;
+        \\  acp)
+        \\    read -r init && read -r session || exit 1
+        \\    test -f "$0.used" || exit 1
+        \\    echo '{"id":2,"result":{"models":{"availableModels":[{"modelId":"gemini-4-neon"}]}}}' ;;
+        \\  *) exit 1 ;;
+        \\esac
+        ,
+    });
+    var env = Env.initEmpty(a);
+    defer env.deinit();
+    try env.map.put("PATH", root);
+    try env.map.put("HOME", root);
+    var result = try probeRuntimeAlloc(a, findSpec("agy").?, "", &.{root}, &env.map, null, root, 3000, false, true, null);
+    defer result.deinit(a);
+    try testing.expect(result.available);
+    try testing.expect(result.quota != null);
+    try testing.expect(std.mem.indexOf(u8, result.models_json, "gemini-4-neon") != null);
 }
 
 test "infoJson recomputes UpdateAvailable against cached LatestVersion when version changes" {

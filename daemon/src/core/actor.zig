@@ -1996,6 +1996,19 @@ pub const Daemon = struct {
         }
     }
 
+    /// Wait for the next maintenance interval without waking idle workers to
+    /// poll a flag. Each owner signals its own event before joining the thread.
+    pub fn waitBackgroundInterval(self: *const Daemon, stop_event: *std.Io.Event, ms: i64) bool {
+        if (self.stopping.load(.acquire)) return false;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        stop_event.waitTimeout(io, .{
+            .duration = .{ .raw = .fromMilliseconds(@max(0, ms)), .clock = .awake },
+        }) catch |err| {
+            return err == error.Timeout and !stop_event.isSet() and !self.stopping.load(.acquire);
+        };
+        return false;
+    }
+
     /// Silently refreshes runtime & custom-provider quotas in daemon RAM without
     /// holding `actor_mu` across network/CLI I/O, then broadcasts `QuotaUpdated`
     /// so connected GUI windows sync cached quotas without auto-fetching on click.
@@ -2617,7 +2630,7 @@ pub const Daemon = struct {
             defer a.free(settings_snap);
             const ex = try cua.extractConfigAlloc(a, settings_snap);
             defer ex.deinit(a);
-            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
+            return .{ .codec = .json, .body = try cua.probeStateJsonAlloc(a, ex.cfg, null, &self.stopping) };
         }
         if (std.mem.eql(u8, method, "computer.check_update")) {
             const settings_snap = try self.snapshotSettingsJsonAlloc();
@@ -2638,7 +2651,7 @@ pub const Daemon = struct {
             } else {
                 force = true;
             }
-            return .{ .codec = .json, .body = try cua.checkUpdateStateJsonAlloc(a, ex.cfg, force) };
+            return .{ .codec = .json, .body = try cua.probeStateJsonAlloc(a, ex.cfg, force, &self.stopping) };
         }
         if (std.mem.eql(u8, method, "computer.grant_permissions")) {
             const settings_snap = try self.snapshotSettingsJsonAlloc();

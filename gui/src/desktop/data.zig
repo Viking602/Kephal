@@ -169,6 +169,7 @@ pub const Models = struct {
     install_status: ?p.InstallStatusResponse = null,
     install_ticket: u64 = 0,
     probe_ticket: u64 = 0,
+    missing_models_probe: ?u64 = null,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
     pi_compat_target: Str = "",
     pi_compat: ?p.PiCompatReport = null,
@@ -2358,6 +2359,7 @@ fn consume(d: *D, node: *const Item) !void {
         same(method, "providers.save") or same(method, "providers.delete");
     const project_patch = same(method, "project.settings.save") or same(method, "project.settings.reset");
     if (m.computer_poll == node.ticket) m.computer_poll = null;
+    if (m.missing_models_probe == node.ticket) m.missing_models_probe = null;
     const github_load = gitHubLoad(d, method);
     if (github_load) |load| {
         if (node.ticket < d.scope_start or (load.ticket != 0 and load.ticket != node.ticket)) return;
@@ -2946,8 +2948,10 @@ fn consume(d: *D, node: *const Item) !void {
                 break :blk false;
             };
             if (params.CachedOnly) {
-                if (params.Runtime.len == 0 and (runtimes.len < 5 or missing_models)) {
-                    try d.rpc("probe", .{});
+                // Multiple cached replies can describe the same incomplete
+                // catalog while the first live probe is still queued or running.
+                if (params.Runtime.len == 0 and (runtimes.len < 5 or missing_models) and m.missing_models_probe == null) {
+                    m.missing_models_probe = try d.submit("probe", .{});
                 }
                 if (runtimes.len < m.runtimes.len) return;
             }
@@ -4065,6 +4069,29 @@ test "PR links select the sidebar, verify the repository and ignore stale detail
     try consume(&d, &job);
     try t.expect(d.pane.git.pending_pr_link == null and d.pane.git.detail_load.status == .ready);
     try t.expectEqualStrings("target", d.catalog.pr_detail.?.Title);
+}
+
+test "replaying cached catalogs with missing models schedules one live probe and permits retry" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    // No daemon. Deliver completions explicitly, independently of worker timing.
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"cache","result":{"codex":{},"agy":{},"claude":{"Available":true,"Models":[]},"pi":{},"dim":{},"opencode":{}}}
+    , "cache");
+    defer reply.deinit();
+    var cached = Item{ .allocator = t.allocator, .method = "probe", .params_json = "{\"CachedOnly\":true}", .outcome = .{ .rpc = reply } };
+    for (0..37) |i| {
+        cached.ticket = 10 + i;
+        try consume(&d, &cached);
+    }
+    try t.expectEqual(1, d.request_id);
+    const failed = Item{ .allocator = t.allocator, .method = "probe", .ticket = 1, .outcome = .{ .rpc = error.Timeout } };
+    try consume(&d, &failed);
+    cached.ticket += 1;
+    try consume(&d, &cached);
+    try t.expectEqual(2, d.request_id);
 }
 
 test "an unchanged driver status supersedes older installation progress" {

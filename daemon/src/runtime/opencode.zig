@@ -72,6 +72,30 @@ pub fn applyProfileEnv(a: Allocator, io: std.Io, data_dir: []const u8, env: *std
     }
 }
 
+/// Standalone discovery may inspect the directory it starts in, including
+/// mounted volumes under the macOS home directory. Keep background commands
+/// out of the user's workspace while sharing the real profile's XDG stores.
+/// The returned working directory is owned by the child's environment.
+pub fn applyProbeEnv(a: Allocator, io: std.Io, data_dir: []const u8, env: *std.process.Environ.Map) !?[]const u8 {
+    if (@import("builtin").os.tag != .macos or data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) {
+        try applyProfileEnv(a, io, data_dir, env);
+        return null;
+    }
+    const cwd = if (std.fs.path.isAbsolute(data_dir)) null else try std.process.currentPathAlloc(io, a);
+    defer if (cwd) |p| a.free(p);
+    const absolute = if (cwd) |p| try std.fs.path.join(a, &.{ p, data_dir }) else null;
+    defer if (absolute) |p| a.free(p);
+    const base = absolute orelse data_dir;
+    try applyProfileEnv(a, io, base, env);
+    const home = try std.fs.path.join(a, &.{ base, "runtime-profiles", runtime_id, "probe" });
+    defer a.free(home);
+    try std.Io.Dir.cwd().createDirPath(io, home);
+    try env.put("HOME", home);
+    try env.put("PWD", home);
+    _ = env.swapRemove("OLDPWD");
+    return env.get("HOME");
+}
+
 /// The answer that the Kephal permission mode gives without a card, or null to ask the user.
 pub fn autoDecision(permission_mode: []const u8, kind: []const u8) ?core.ApprovalDecision {
     if (std.ascii.eqlIgnoreCase(permission_mode, "full-access")) return .allow_once;
