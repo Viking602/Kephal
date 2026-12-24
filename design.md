@@ -197,7 +197,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 | **Axis 3：前景文字清晰度** | `WallpaperTextClarity` (`0..100%`) | `50%` | 仅在开启壁纸且玻璃非不透明时介入，直接加深前景墨色对比度（`enhancePaletteTextClarity`）；**严格禁止使用文字描边、发光或底托块** |
 
 > **数学预折叠高斯模糊法则（Zero-Split Pre-Folded Bokeh）**：
-> 两次级联高斯模糊等价于单次高斯模糊 $\sigma_{\text{eff}} = \sqrt{\sigma_0^2 + \sigma_1^2}$。Kephal 将 L0 壁纸模糊与 L1 壳层岛屿模糊在 `ensureBackdropCanvas` 中一次性折叠绘制进设备像素级 `ui.Canvas` 缓存纹理中，使 L1 壳层岛屿本身无需触发耗时的 Metal TBDR 实时背景重采样模糊（`Radius = 0`），既保留完全一致的物理光学景深，又将每帧渲染耗时压至极低。
+> 两次级联高斯模糊等价于单次高斯模糊 $\sigma_{\text{eff}} = \sqrt{\sigma_0^2 + \sigma_1^2}$。Kephal 将 L0 壁纸模糊与 L1 壳层岛屿模糊在 `ensureBackdropCanvas` 中一次性折叠绘制进设备像素级 `ui.Canvas` 缓存纹理中，使 L1 壳层岛屿本身无需触发耗时的 实时背景重采样模糊（`Radius = 0`），既保留完全一致的物理光学景深，又将每帧渲染耗时压至极低。
 
 ### 4.2 四级材质分层（L0 – L3）
 
@@ -456,7 +456,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 
 ---
 
-## 10. GPU 渲染与性能硬性红线（Metal / D3D11 / OpenGL）
+## 10. 渲染与性能硬性红线（Core Animation / D3D11 / Vulkan）
 
 Kephal 是全天常驻的桌面开发工具，以下性能规范属于**不可妥协的工程红线（P0 Invariants）**：
 
@@ -476,14 +476,14 @@ Kephal 是全天常驻的桌面开发工具，以下性能规范属于**不可�
    - 只要 `workbench-backdrop` 已不透明铺满窗口，**必须调用 `c.Root().Background(ui.Transparent)`**，省去每帧一次隐藏的 5.18MP+（Retina 2880×1800）全窗实心填充 Pass。
 2. **严禁对大区域 / 全屏使用 `MaskRadialGradient` 或动态渐变 `ClipMask`**：
    - 已移除的 Go/MyGo 管线中，`MaskRadialGradient` 会在 CPU 逐帧光栅化数十 MB 的 `raster.ClipMask` 并上传至 GPU（2880×1800 下高达 ~20.7 MB/帧、~388ms CPU 编码耗时）。
-   - 全屏或大尺寸动态遮罩混合**必须走 SPIR-V 片元着色器**：圆角、裁切与渐变由 `gui/src/gpu/vk_shaders.zig` 的特化常量管线在 GPU 上求值（实例字段 `clip` / `clip_radii` 与 `theme_wave.spv` 见 `gui/src/gpu/vk_renderer.zig`，场景编译见 `gui/src/ui/scene.zig`）。单帧 CPU 编码 `< 2.5ms` 与 `maskedClipOps == 0` 两项实测基线尚未在 Zig 管线上复测。
+   - macOS 由 AppKit 管理窗口，Core Animation 合成保留的 CALayer。主题切换用图层蒙版动画。Windows 和 Linux 的全屏遮罩分别用 D3D11 和 Vulkan 片元着色器。三端共享 `gui/src/ui/scene.zig` 生成的绘制指令。
 3. **严禁对含内部 `.Clip()` / `ui.Scroll` / `ui.List` 的浮层使用 `Scale` 进出场动画，大列表必须使用 `ui.List` 虚拟化**：
-   - 已移除的 Go/MyGo 渲染管线中，任何非平移变换（如 `Scale: 0.92`）都会触发子级裁切 `c.moved = true`，绕过 GPU 解析裁切退回 CPU 逐像素蒙版光栅化（实测在 M3 Max 上使模型菜单掉至 ~22 FPS、`45–65ms/帧`）。纯 Zig 管线把每个实例的仿射 / 投影变换写入 `Instance.transform0..2` 交由 GPU 求值（`gui/src/gpu/vk_renderer.zig`），该 CPU 回退不再存在；浮层仍按下一条的纯平移 + 不透明度规则实现。
+   - 已移除的 Go/MyGo 渲染管线中，任何非平移变换（如 `Scale: 0.92`）都会触发子级裁切 `c.moved = true`，绕过 GPU 解析裁切退回 CPU 逐像素蒙版光栅化（实测在 M3 Max 上使模型菜单掉至 ~22 FPS、`45–65ms/帧`）。Mac 上可单独移动的内容优先复用图层，其他平台通过 `Instance.transform0..2` 传递变换。
    - 浮层与下拉菜单（`panelCornerOpenTransition`）统一使用**纯平移 + 不透明度**（`Opacity: 0` + `Y: ±7`），并通过兄弟 `ZIndex(-1)` 玻璃背景与无外层圆角 `.Clip()` 分离内部 `ui.List` 滚动区；模型选择器等多条目目录必须使用 `ui.List` 虚拟化（仅构建当前可见行）。
    - **Apple M3 Max（`2880×1800` Retina 120Hz，75 模型）模型菜单展开基线**：`avgEnc = 0.28ms`（较旧方案 `16.71ms` 下降 **98.3%**）、`avgGPU = 0.97ms`、`maskedClips = 0`。
-4. **显式设备像素级 `ui.Canvas` 缓存底图**：
-   - 全屏无文字背景（主题极光渐变 / 预折叠模糊壁纸）必须绘制进按设备物理像素（`pixW × pixH`）建键的双缓冲 `ui.Canvas`（`backdropCur` / `backdropOld`），避免 Affine 缩放管线开销，且免疫新图标载入 `MaskAtlas` 扩容引发的 `.Cache()` 误失效。
-5. **控制 Metal TBDR Backdrop Blur 渲染通道拆分**：
+4. **按设备像素缓存底图**
+   - 按窗口物理尺寸、缩放和主题标记底图有效性。macOS 保留底图和前景图层，滚动时通过位移复用正文，只补绘新露出或发生变化的区域。主题切换完成后释放旧图层，避免保留两份完整画面。
+5. **限制背景模糊的重复采样和渲染通道拆分**：
    - L1 静态悬浮壳层（顶栏、侧栏、左右中岛屿、会话子顶栏）与小尺寸浮动胶囊（回到底部按钮）**严禁使用实时 `glass.Glass` 背景模糊**，统一使用零拆分 `translucentGlassMaterial` + 预折叠模糊底图。
    - L2 悬浮 Composer 保留真实实时玻璃模糊，通过 **`MinHeight(115)`** 确保 1x 缩放下模糊半径 `>= 4.025px`，使模糊走降采样通道（纯 Zig 管线由 `gui/src/gpu/vk_renderer.zig` 的 `VkBackdrop.down` 降采样加 `blur_h` / `blur_v` 两趟高斯实现；`7.7×` 采样削减与 `0.74M` taps 为 Go/MyGo 时期实测，尚未在 Zig 管线复测）；在 `themeWave` 期间保持同一 `liquidDockMaterial` 不降级切换，杜绝波纹结束时的二次渲染跳变。
 6. **静态前景离屏缓存纪律（`.Cache()`）**：
