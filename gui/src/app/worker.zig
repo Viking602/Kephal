@@ -1,6 +1,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const rpc = @import("ipc_client.zig");
+const HistoryCache = @import("history.zig").Cache;
 const v2_conn = @import("v2_conn.zig");
 const p = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
@@ -117,12 +118,14 @@ pub const Completion = struct {
     timeout_ms: u32 = 0,
     streaming: bool = false,
     selection_read: bool = false,
+    whole_before: i64 = 0,
     /// Periodic recovery signal. A successful ping here requests a snapshot
     /// while event polling is degraded; a failed ping requests a launcher probe.
     recovery_poll: bool = false,
     outcome: union(enum) {
         pending,
         rpc: anyerror!rpc.CallResult,
+        history_loaded: anyerror!*HistoryCache,
         events: EventBatch,
         connection: ?anyerror,
     } = .pending,
@@ -135,6 +138,7 @@ pub const Completion = struct {
         a.free(node.params_json);
         node.decoded.deinit();
         switch (node.outcome) {
+            .history_loaded => |res| if (res) |cache| cache.release() else |_| {},
             .rpc => |res| if (res) |r| r.deinit() else |_| {},
             .events => |batch| batch.deinit(),
             else => {},
@@ -211,6 +215,23 @@ test "superseding a selection read preserves writes and unrelated reads" {
     try std.testing.expect(q.pop() == &other and q.pop() == &send and q.pop() == &edit);
     try std.testing.expect(q.removeSelectionRead("snapshot") == &snap);
     try std.testing.expect(q.head == null and q.tail == null and q.len == 0);
+    var drawer = Completion{ .allocator = std.testing.allocator, .method = "history" };
+    var page = Completion{ .allocator = std.testing.allocator, .method = "history", .selection_read = true };
+    q.push(&drawer);
+    q.push(&page);
+    try std.testing.expect(q.removeSelectionRead("history") == &page);
+    try std.testing.expect(q.pop() == &drawer and q.len == 0);
+}
+
+test "drawer history is independent of the selected conversation" {
+    const t = std.testing;
+    const res = try rpc.framing.decodeResponse(t.allocator,
+        \\{"request_id":"drawer","version":1,"result":{"Entries":[{"Seq":1,"Kind":"input","Text":"a cold page"}]}}
+    , "drawer");
+    defer res.deinit();
+    const other = AsyncWorker.preDecode(t.allocator, "history", res);
+    defer other.deinit();
+    try t.expect(other == .none);
 }
 
 fn isTerminalInputMethod(method: []const u8) bool {
@@ -287,7 +308,6 @@ fn isBackgroundMethod(method: []const u8) bool {
         "sandbox.test",
         "storage.maintain",
         "bot.models.test",
-        "thread.generate_title",
         "updater.check",
         "updater.download",
     };
@@ -327,11 +347,12 @@ fn isGitHubMethod(method: []const u8) bool {
     return std.mem.startsWith(u8, method, "github.");
 }
 
-const Lane = enum { fg, snapshot, query, workspace, bg, github, input };
+const Lane = enum { fg, snapshot, history, query, workspace, bg, title, github, input };
 
 fn classifyLane(method: []const u8, params_json: []const u8, streaming: bool) Lane {
     if (streaming) return .fg;
     if (std.mem.eql(u8, method, "snapshot")) return .snapshot;
+    if (std.mem.eql(u8, method, "thread.generate_title")) return .title;
     if (isTerminalInputMethod(method)) return .input;
     if (isFastQuery(method, params_json)) return .query;
     if (isWorkspaceMethod(method)) return .workspace;
@@ -402,6 +423,61 @@ test "Issue #61: slow network, maintenance, git, and GitHub RPCs stay off Lane.f
     try std.testing.expectEqual(Lane.bg, classifyLane("providers.quotas", "{\"force\":true}", false));
 }
 
+test "automatic and manual titles never queue behind probes or block interactive requests" {
+    const auto = classifyLane("thread.generate_title", "{\"Force\":false}", false);
+    try std.testing.expectEqual(auto, classifyLane("thread.generate_title", "{\"Force\":true}", false));
+    for ([_][]const u8{ "probe", "providers.quotas", "computer.check_update", "run.send", "thread.markers", "snapshot" }) |method| {
+        try std.testing.expect(auto != classifyLane(method, "{}", false));
+    }
+}
+
+test "a slow probe and another thread's title do not delay titles for the same conversation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    var listener = try shared.transport.Listener.bind(t.allocator, dir);
+    defer listener.close();
+    // Start the background loop without also starting an events subscription.
+    const w = try AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = dir }, null, null);
+    defer w.destroy();
+    w.bg_thread = try std.Thread.spawn(shared.worker_thread, AsyncWorker.rpcLoop, .{ w, Lane.bg });
+    _ = try w.submit("probe", "", "{}", 5000);
+    var probe = try listener.accept();
+    defer probe.close(t.allocator);
+    const blocked = try probe.readV2Frame(t.allocator);
+    try t.expectEqualStrings("probe", (try shared.frame.V2Request.decode(blocked.body)).method);
+
+    _ = try w.submit("thread.generate_title", "slow", "{\"ThreadID\":\"a\"}", 5000);
+    var slow = try listener.accept();
+    defer slow.close(t.allocator);
+    const waiting = try slow.readV2Frame(t.allocator);
+    try t.expectEqualStrings("slow", (try shared.frame.V2Request.decode(waiting.body)).command_id);
+    _ = try w.submit("thread.generate_title", "queued", "{\"ThreadID\":\"a\",\"Force\":true}", 5000);
+    const ticket = try w.submit("thread.generate_title", "auto", "{\"ThreadID\":\"b\",\"Force\":false}", 5000);
+    _ = try w.submit("thread.generate_title", "manual", "{\"ThreadID\":\"b\",\"Force\":true}", 5000);
+    {
+        w.mutex.lockUncancelable(t.io);
+        defer w.mutex.unlock(t.io);
+        try t.expectEqual(2, w.title_queues.count());
+        try t.expectEqual(1, w.title_queues.get("a").?.len);
+    }
+    var titles = try listener.accept();
+    defer titles.close(t.allocator);
+    defer w.stop();
+    const first = try titles.readV2Frame(t.allocator);
+    try t.expectEqualStrings("auto", (try shared.frame.V2Request.decode(first.body)).command_id);
+    try titles.writeV2Frame(t.allocator, .{ .kind = .res_ok, .stream_id = first.header.stream_id, .body_len = 0 }, "{}");
+    // Receiving the second request implies the first completion was published.
+    const second = try titles.readV2Frame(t.allocator);
+    try t.expectEqualStrings("manual", (try shared.frame.V2Request.decode(second.body)).command_id);
+    const done = w.take() orelse return error.MissingCompletion;
+    defer done.deinit();
+    try t.expectEqual(ticket, done.ticket);
+    _ = try done.outcome.rpc;
+}
+
 test "CachedOnly probes route to the fast query lane while live probes stay on the background lane" {
     try std.testing.expect(isFastQuery("files", "{\"ProjectID\":\"p1\"}"));
     try std.testing.expect(isFastQuery("thread.markers", "{\"ThreadID\":\"t1\"}"));
@@ -458,9 +534,12 @@ pub const AsyncWorker = struct {
     cv: std.Io.Condition = .init,
     pending: Queue = .{},
     snapshot_pending: Queue = .{},
+    history_pending: Queue = .{},
     query_pending: Queue = .{},
     workspace_pending: Queue = .{},
     bg_pending: Queue = .{},
+    // Entries also track the lifetime of the short-lived title workers.
+    title_queues: std.StringHashMapUnmanaged(Queue) = .empty,
     github_pending: Queue = .{},
     input_pending: Queue = .{},
     ready: Queue = .{},
@@ -469,6 +548,8 @@ pub const AsyncWorker = struct {
     next_ticket: u64 = 1,
     rpc_busy: bool = false,
     snapshot_busy: bool = false,
+    history_busy: bool = false,
+    history_ticket: std.atomic.Value(u64) = .init(0),
     query_busy: bool = false,
     workspace_busy: bool = false,
     bg_busy: bool = false,
@@ -476,6 +557,7 @@ pub const AsyncWorker = struct {
     input_busy: bool = false,
     rpc_thread: std.Thread,
     snapshot_thread: ?std.Thread = null,
+    history_thread: ?std.Thread = null,
     query_thread: ?std.Thread,
     workspace_thread: ?std.Thread = null,
     bg_thread: ?std.Thread,
@@ -553,6 +635,7 @@ pub const AsyncWorker = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.stopping.set(io);
+        self.history_ticket.store(0, .release);
         self.cv.broadcast(io);
     }
 
@@ -560,15 +643,22 @@ pub const AsyncWorker = struct {
         self.stop();
         self.rpc_thread.join();
         if (self.snapshot_thread) |thread| thread.join();
+        if (self.history_thread) |thread| thread.join();
         if (self.query_thread) |thread| thread.join();
         if (self.workspace_thread) |thread| thread.join();
         if (self.bg_thread) |thread| thread.join();
         if (self.github_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
+        const io = self.client.io;
+        self.mutex.lockUncancelable(io);
+        while (self.title_queues.count() != 0) self.cv.waitUncancelable(io, &self.mutex);
+        self.mutex.unlock(io);
+        self.title_queues.deinit(self.allocator);
         self.stopping.deinit();
         while (self.pending.pop()) |node| node.deinit();
         while (self.snapshot_pending.pop()) |node| node.deinit();
+        while (self.history_pending.pop()) |node| node.deinit();
         while (self.query_pending.pop()) |node| node.deinit();
         while (self.workspace_pending.pop()) |node| node.deinit();
         while (self.bg_pending.pop()) |node| node.deinit();
@@ -586,24 +676,55 @@ pub const AsyncWorker = struct {
         return self.enqueue(method, "", params, 5000, .stream);
     }
     pub fn submitSelection(self: *AsyncWorker, read: enum { snapshot, @"thread.markers" }, params: []const u8) !u64 {
-        return self.enqueue(@tagName(read), "", params, if (read == .snapshot) 10000 else 5000, .selection);
+        return self.enqueue(@tagName(read), "", params, switch (read) {
+            .snapshot => 10000,
+            .@"thread.markers" => 5000,
+        }, .selection);
     }
-    fn enqueue(self: *AsyncWorker, method: []const u8, command_id: []const u8, params_json: []const u8, timeout_ms: u32, mode: enum { normal, stream, selection }) !u64 {
+    pub fn loadHistory(self: *AsyncWorker, thread: []const u8, before: i64) !u64 {
+        const params = try std.json.Stringify.valueAlloc(self.allocator, p.HistoryParams{
+            .ThreadID = thread,
+            .Before = before,
+            .Whole = true,
+        }, .{ .emit_null_optional_fields = false });
+        defer self.allocator.free(params);
+        return self.enqueue("history", "", params, 45000, .{ .whole = before });
+    }
+
+    const Mode = union(enum) {
+        normal,
+        stream,
+        selection,
+        whole: i64,
+    };
+
+    fn enqueue(self: *AsyncWorker, method: []const u8, command_id: []const u8, params_json: []const u8, timeout_ms: u32, mode: Mode) !u64 {
         const streaming = mode == .stream;
         const a = self.allocator;
         const node = try a.create(Completion);
-        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection };
+        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection or mode == .whole };
         errdefer node.deinit();
         node.method = try a.dupe(u8, method);
         node.command_id = try a.dupe(u8, command_id);
         node.params_json = try a.dupe(u8, params_json);
+        const route = classifyLane(method, params_json, streaming);
+        const title = if (route == .title) try p.parse(struct { ThreadID: []const u8 }, a, params_json) else null;
+        defer if (title) |params| params.deinit();
         const io = self.client.io;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.stopping.isSet()) return error.Stopped;
         node.ticket = self.next_ticket;
         self.next_ticket += 1;
-        if (mode == .selection) {
+        if (mode == .whole) {
+            // Isolate the one large read from snapshot switches, typing and
+            // clicks, even when the previous selected thread is still loading.
+            if (self.history_thread == null) self.history_thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.history });
+            node.whole_before = mode.whole;
+            self.history_ticket.store(node.ticket, .release);
+            if (self.history_pending.pop()) |old| old.deinit();
+            self.history_pending.push(node);
+        } else if (node.selection_read) {
             const lane = if (self.snapshot_thread != null and std.mem.eql(u8, method, "snapshot"))
                 &self.snapshot_pending
             else if (self.query_thread != null and isFastQueryMethod(method))
@@ -612,7 +733,8 @@ pub const AsyncWorker = struct {
                 &self.pending;
             if (lane.removeSelectionRead(method)) |old| old.deinit();
             lane.push(node);
-        } else switch (classifyLane(method, params_json, streaming)) {
+        } else switch (route) {
+            .history => unreachable,
             .snapshot => {
                 if (self.snapshot_thread != null) self.snapshot_pending.push(node) else self.pending.push(node);
             },
@@ -649,10 +771,50 @@ pub const AsyncWorker = struct {
             .bg => {
                 if (self.bg_thread != null) self.bg_pending.push(node) else self.pending.push(node);
             },
+            .title => try self.enqueueTitleLocked(title.?.value.ThreadID, node),
             .fg => self.pending.push(node),
         }
         self.cv.broadcast(io);
         return node.ticket;
+    }
+
+    // Only requests that may update the same title must preserve submission order.
+    // The key outlives the first completion, which the UI may free immediately.
+    fn enqueueTitleLocked(self: *AsyncWorker, thread_id: []const u8, node: *Completion) !void {
+        const id = std.mem.trim(u8, thread_id, " \t\r\n");
+        if (id.len == 0) return error.InvalidParams;
+        if (self.title_queues.getPtr(id)) |q| return q.push(node);
+        const key = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(key);
+        var queue: Queue = .{};
+        queue.push(node);
+        try self.title_queues.putNoClobber(self.allocator, key, queue);
+        errdefer _ = self.title_queues.remove(key);
+        const thread = try std.Thread.spawn(shared.worker_thread, titleLoop, .{ self, key });
+        thread.detach();
+    }
+
+    fn titleLoop(self: *AsyncWorker, key: []const u8) void {
+        const io = self.client.io;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        defer {
+            // Unregister atomically with the empty check. No enqueue can strand
+            // work on a retiring connection, and destroy waits for this cleanup.
+            var pending = self.title_queues.fetchRemove(key).?.value;
+            self.allocator.free(key);
+            while (pending.pop()) |node| node.deinit();
+            self.cv.broadcast(io);
+        }
+        var conn = v2_conn.PersistentConn.init(self.allocator, io, self.client.data_dir, self.client.stop);
+        defer conn.deinit();
+        while (!self.stopping.isSet()) {
+            const job = self.title_queues.getPtr(key).?.pop() orelse break;
+            self.mutex.unlock(io);
+            job.outcome = .{ .rpc = conn.call(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms) };
+            self.publish(job);
+            self.mutex.lockUncancelable(io);
+        }
     }
 
     pub fn take(self: *AsyncWorker) ?*Completion {
@@ -742,6 +904,36 @@ pub const AsyncWorker = struct {
         if (needs_wake) if (self.wake_fn) |wake| wake(self.wake_context);
     }
 
+    const HistorySource = struct {
+        conn: *v2_conn.PersistentConn,
+        allocator: Allocator,
+        thread: []const u8,
+        timeout_ms: u32,
+
+        pub fn read(self: HistorySource, before: i64) !std.json.Parsed(p.History) {
+            return self.conn.typed(p.History, self.allocator, "history", "", p.HistoryParams{
+                .ThreadID = self.thread,
+                .Before = before,
+                .Limit = 1000,
+                .Compact = true,
+            }, self.timeout_ms);
+        }
+    };
+
+    fn fetchHistory(self: *AsyncWorker, conn: *v2_conn.PersistentConn, job: *Completion) !*HistoryCache {
+        const selection = @import("history.zig").Selection{ .latest = &self.history_ticket, .ticket = job.ticket };
+        const reply = try conn.call(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms);
+        return HistoryCache.open(self.allocator, reply, job.whole_before, selection) catch |err| {
+            if (err == error.OutOfMemory or err == error.Superseded) return err;
+            // A legacy daemon, corrupt block or over-budget transfer can still
+            // be read to completion here without involving the event loop.
+            const scope = try p.parse(p.HistoryParams, self.allocator, job.params_json);
+            defer scope.deinit();
+            const source = HistorySource{ .conn = conn, .allocator = self.allocator, .thread = scope.value.ThreadID, .timeout_ms = job.timeout_ms };
+            return HistoryCache.collect(self.allocator, job.whole_before, source, selection);
+        };
+    }
+
     fn rpcLoop(self: *AsyncWorker, lane: Lane) void {
         const io = self.client.io;
         var conn = v2_conn.PersistentConn.init(self.allocator, io, self.client.data_dir, self.client.stop);
@@ -749,18 +941,22 @@ pub const AsyncWorker = struct {
         const queue = switch (lane) {
             .fg => &self.pending,
             .snapshot => &self.snapshot_pending,
+            .history => &self.history_pending,
             .query => &self.query_pending,
             .workspace => &self.workspace_pending,
             .bg => &self.bg_pending,
+            .title => unreachable, // Per-conversation workers use titleLoop.
             .github => &self.github_pending,
             .input => &self.input_pending,
         };
         const busy = switch (lane) {
             .fg => &self.rpc_busy,
             .snapshot => &self.snapshot_busy,
+            .history => &self.history_busy,
             .query => &self.query_busy,
             .workspace => &self.workspace_busy,
             .bg => &self.bg_busy,
+            .title => unreachable,
             .github => &self.github_busy,
             .input => &self.input_busy,
         };
@@ -772,6 +968,17 @@ pub const AsyncWorker = struct {
             busy.* = node != null;
             self.mutex.unlock(io);
             const job = node orelse return;
+            defer {
+                self.mutex.lockUncancelable(io);
+                busy.* = false;
+                self.cv.broadcast(io);
+                self.mutex.unlock(io);
+            }
+            if (job.whole_before > 0) {
+                job.outcome = .{ .history_loaded = self.fetchHistory(&conn, job) };
+                self.publish(job);
+                continue;
+            }
             const call_res = if (job.streaming)
                 self.client.request(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms, self, deliverStream)
             else
@@ -783,10 +990,6 @@ pub const AsyncWorker = struct {
             }
             job.outcome = .{ .rpc = call_res };
             self.publish(job);
-            self.mutex.lockUncancelable(io);
-            busy.* = false;
-            self.cv.broadcast(io);
-            self.mutex.unlock(io);
         }
     }
 

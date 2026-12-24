@@ -431,6 +431,7 @@ pub const UiContext = struct {
     active: [2]bool = .{ false, false },
     scroll: [2]bool = .{ false, false },
     ambient: [2]bool = .{ false, false },
+    settled_run: bool = false,
     rate_demand: [2]core.motion.FrameRateRange = .{ .idle, .idle },
     next_wake_at: f64 = 0,
     pointer_tracks: std.ArrayList(bool) = .empty,
@@ -554,11 +555,31 @@ pub const UiContext = struct {
     /// Request continuous frames at a subtle 24 Hz cadence (evenly dividing 120 Hz ProMotion)
     /// for tiny breathing dots, sidebar spinners, and gentle status shimmers.
     pub fn animateSubtle(c: *UiContext) void {
+        if (c.parkIndicator()) return;
         c.requestFrameRate(core.motion.FrameRateRange.subtle(c.refreshRate()));
+    }
+    /// Keep decorative spinners behind a blocking menu off the frame clock.
+    /// A waiting run only needs its one-second status update. Streaming,
+    /// scrolling and the menu's own animation keep their independent cadence.
+    pub fn parkIndicator(c: *UiContext) bool {
+        if (c.layer != c.root) return false;
+        if (c.layout.focus_trap == null) {
+            if (!c.settled_run) return false;
+            c.scheduleRefresh(1);
+            return true;
+        }
+        // Keep parked indicators out of static islands so they resume on close.
+        c.animation_marks +%= 1;
+        return true;
     }
     /// Schedule a single future wake without spinning at monitor refresh rate.
     pub fn scheduleWake(c: *UiContext, delay_sec: f64) void {
-        if (c.paused() or !std.math.isFinite(delay_sec)) return;
+        if (c.paused()) return;
+        c.scheduleRefresh(delay_sec);
+    }
+    /// Data refresh deadlines are independent of the Reduce Motion setting.
+    pub fn scheduleRefresh(c: *UiContext, delay_sec: f64) void {
+        if (!c.scheduler.window_visible or !std.math.isFinite(delay_sec)) return;
         c.animation_marks +%= 1;
         const at = c.now + @max(0.001, delay_sec);
         if (c.next_wake_at == 0 or at < c.next_wake_at) c.next_wake_at = at;
@@ -1923,6 +1944,37 @@ test "UiContext ProMotion rate demands merge without throttling and respect subt
     // Beginning the next frame clears per-frame rate demands back to 0 FPS.
     try c.beginFrame(800, 600, 1, 1.016);
     try std.testing.expectEqual(@as(u32, 0), c.animationRate());
+}
+
+test "a focus trap parks only background decorations and keeps data deadlines" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(800, 600, 1, 1);
+    c.layout.focus_trap = 42;
+    const before = c.animation_marks;
+    c.animateSubtle();
+    try t.expectEqual(0, c.animationRate());
+    try t.expect(c.animation_marks > before);
+    try c.pushOverlay(42, false);
+    c.animateSubtle();
+    try t.expectEqual(24, c.animationRate());
+    c.popOverlay();
+    c.layout.focus_trap = null;
+    try c.beginFrame(800, 600, 1, 1);
+    c.settled_run = true;
+    c.animateSubtle();
+    try t.expectEqual(0, c.animationRate());
+    try t.expectEqual(2, c.next_wake_at);
+    c.animateAmbient();
+    try t.expect(c.animationRate() > 0);
+    c.next_wake_at = 0;
+    c.scheduler.reduce_motion = true;
+    c.scheduleRefresh(1);
+    try t.expectEqual(2, c.next_wake_at);
+    c.scheduler.window_visible = false;
+    c.scheduleRefresh(0.5);
+    try t.expectEqual(2, c.next_wake_at);
 }
 
 test "releaseFrameArenas detaches selection and preserves queued input events without use-after-free" {

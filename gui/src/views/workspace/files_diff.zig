@@ -1252,6 +1252,7 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
             c.requestFrame();
         }
     }
+    const refresh_first = c.scene.items.items.len;
     if (show_refresh) {
         const refresh_rect = rect(inset.right() - refresh_size, inset.y + 1, refresh_size, refresh_size);
         if ((try w.iconButton(c, ids.tree_refresh, refresh_rect, .refresh, .{
@@ -1266,8 +1267,11 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
         s.tree_scroll_anim.reset(0);
     }
     var list_top = filter_rect.bottom() + 5;
+    const progress_first = c.scene.items.items.len;
     if (s.files_refreshing) {
-        const bar = rect(r.x, list_top, r.w, 2);
+        // Use the existing gap. A transient refresh must not move the
+        // scroll viewport or invalidate the whole retained tree layer.
+        const bar = rect(r.x, list_top - 3, r.w, 2);
         try c.box(bar, 1, ui.theme.withAlpha(p.accent, if (p.dark) 0.14 else 0.08));
         if (c.paused()) {
             try c.box(rect(bar.x + bar.w * 0.33, bar.y, bar.w * 0.34, 2), 1, ui.theme.withAlpha(p.accent, 0.45));
@@ -1287,8 +1291,8 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
             }
             if (!bar.intersect(c.layer.clip).isEmpty()) c.animateAmbient();
         }
-        list_top += 3;
     }
+    c.scene.markFileRefresh(refresh_first, progress_first);
     if (s.pending_delete_path != null) {
         const del_bar = rect(r.x, list_top, r.w, 38);
         try paintDeleteConfirmBar(c, del_bar, s, sink);
@@ -1342,6 +1346,8 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
 
             // Pass 1: hit regions, hover fills, folder chevrons, and filename labels (batched in mask atlas).
             for (vis_slice, 0..) |index, i| {
+                const first = c.scene.items.items.len;
+                defer if (ui.gpu.tracks_drawables) c.scene.markListRow(first, n(range.first + i) * row_pitch * c.scale);
                 const node = s.nodes[index];
                 const item = rect(list.x + 4, list.y + range.offset + n(i) * row_pitch, list.w - 8, row_pitch - 1);
                 const row_id = std.hash.Wyhash.hash(ids.tree, node.Path);
@@ -1355,7 +1361,9 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                 if (ctx_target) {
                     try c.border(item, 7, ui.glass.glassHoverBg(p), ui.theme.withAlpha(p.accent, 0.45), 1);
                 } else if (!selected and row_hot) {
+                    const hover_start = c.scene.items.items.len;
                     try c.box(item, 7, ui.glass.glassHoverBg(p));
+                    c.scene.markFileOverlay(hover_start, false);
                 }
                 if (c.contextClick(row_id) orelse c.contextClick(cp_id)) |pt| {
                     try s.setTreeCtxTarget(node.Path, node.Directory);
@@ -1401,13 +1409,17 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                 const trail_w: f32 = if (row_hot) 26 else 4;
                 try c.labelStyled(rect(x + 34, item.y, @max(0, item.right() - x - 34 - trail_w), item.h), if (node.Name.len > 0) node.Name else basename(node.Path), .{ .px = 12.5, .weight = if (node.Directory) w.numericWeight(520) else w.numericWeight(440), .color = p.text, .ellipsis = true });
                 if (row_hot) {
+                    const copy_start = c.scene.items.items.len;
                     const cpr = rect(item.right() - 24, item.y + 3.5, 22, 22);
                     const cph = try w.iconButton(c, cp_id, cpr, .copy, .{ .tooltip = tr(s.ui_language, "Copy path", "复制路径") });
+                    c.scene.markFileOverlay(copy_start, true);
                     if (cph.clicked) copyTextToClipboard(c, node.Path);
                 }
             }
             // Pass 2: file & folder color icons batched together (prevents alternating mask/color draw splits).
-            for (icon_tasks[0..icon_count]) |task| {
+            for (icon_tasks[0..icon_count], 0..) |task, i| {
+                const first = c.scene.items.items.len;
+                defer if (ui.gpu.tracks_drawables) c.scene.markListRow(first, n(range.first + i) * row_pitch * c.scale);
                 if (task.dir) {
                     try c.icons.drawFileIcon(c.scene, if (task.opened) .file_folder_open else .file_folder, task.mark, &c.palette, c.scale);
                 } else {
@@ -2761,6 +2773,16 @@ test "file tree toolbar refresh button emits refresh_files and disables without 
     try tester.click(btn.x + btn.w / 2, btn.y + btn.h / 2);
     try tester.frame();
     try t.expectEqual(@as(usize, 1), host.refreshes);
+
+    const file = std.hash.Wyhash.hash(ids.tree, "README.md");
+    const tree = Host.region(tester.ctx, ids.tree) orelse return error.MissingTree;
+    const row = Host.region(tester.ctx, file) orelse return error.MissingFileRow;
+    for ([_]bool{ true, false }) |refreshing| {
+        st.files_refreshing = refreshing;
+        try tester.frame();
+        try t.expectEqual(tree, Host.region(tester.ctx, ids.tree).?);
+        try t.expectEqual(row, Host.region(tester.ctx, file).?);
+    }
 
     // Without an active workspace, clicking the toolbar refresh button must not emit `.refresh_files`.
     st.has_workspace = false;

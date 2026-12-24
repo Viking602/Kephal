@@ -8,7 +8,18 @@ const rect = b.rect;
 const remote = @import("remote_image.zig");
 const HttpClient = @import("app").http.Client;
 
-pub const ImageSize = enum { thumbnail, full, inline_view };
+pub const ImageSize = enum {
+    thumbnail,
+    full,
+    inline_view,
+    inline_group,
+
+    // A grouped image and a standalone image share one slot. Upgrade in
+    // place if a standalone view later asks for a larger raster.
+    fn slot(size: ImageSize) usize {
+        return @backingInt(if (size == .inline_group) ImageSize.inline_view else size);
+    }
+};
 pub const Texture = struct {
     handle: u64,
     width: u32,
@@ -22,6 +33,7 @@ pub const Texture = struct {
 const Entry = struct {
     project_root_len: usize = 0,
     original: ?[2]u32 = null,
+    local_inline: bool = false,
     textures: [3]?Texture = .{ null, null, null },
     last_used: [3]u64 = .{ 0, 0, 0 },
     last_serial: [3]u64 = .{ 0, 0, 0 },
@@ -154,6 +166,7 @@ fn rasterLimit(size: ImageSize, dpi_scale: f32) [2]u32 {
     const scale = @max(1.5, quantizedDpiScale(dpi_scale));
     return switch (size) {
         .thumbnail => .{ 256, 256 },
+        .inline_group => .{ @intFromFloat(260 * scale), @intFromFloat(200 * scale) },
         .inline_view => .{ @intFromFloat(480 * scale), @intFromFloat(320 * scale) },
         .full => .{ 2048, 2048 },
     };
@@ -161,7 +174,7 @@ fn rasterLimit(size: ImageSize, dpi_scale: f32) [2]u32 {
 
 fn needsHigherResolution(tex: Texture, size: ImageSize, dpi_scale: f32) bool {
     if (tex.is_svg) return tex.svg_scale > 0 and @abs(tex.svg_scale - dpi_scale) > 0.05;
-    if (size != .inline_view or (tex.width == tex.original_width and tex.height == tex.original_height)) return false;
+    if ((size != .inline_view and size != .inline_group) or (tex.width == tex.original_width and tex.height == tex.original_height)) return false;
     const target = rasterLimit(size, dpi_scale);
     return tex.width < target[0] and tex.height < target[1];
 }
@@ -211,6 +224,41 @@ fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, si
     };
 }
 
+// Keep large local attachments on disk while resizing. PNG uses
+// the row decoder, JPEG uses ImageIO on the same checked descriptor.
+fn streamLocalPreview(a: std.mem.Allocator, io: std.Io, job: DecodeJob, res: *DecodedResult) !bool {
+    if (job.size != .inline_view and job.size != .inline_group) return false;
+    const jpeg = std.ascii.endsWithIgnoreCase(job.path, ".jpg") or std.ascii.endsWithIgnoreCase(job.path, ".jpeg");
+    if (!jpeg and !std.ascii.endsWithIgnoreCase(job.path, ".png")) return false;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const local = b.markdown_view.ExternalFile{ .path = job.path, .project_root_len = job.project_root_len };
+    const target = try local.checkedPath(arena.allocator(), io);
+    const file = try std.Io.Dir.cwd().openFile(io, target, .{ .allow_directory = false });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size > 128 << 20) return error.InvalidImage;
+    var buf: [32768]u8 = undefined;
+    var reader = file.reader(io, &buf);
+    const limit = rasterLimit(job.size, job.dpi_scale);
+    var original: [2]u32 = undefined;
+    const img = (if (jpeg)
+        decode.decodeJpegFilePreview(a, io, file, @intCast(stat.size), limit[0], limit[1], &original)
+    else
+        decode.decodePngPreview(a, &reader.interface, @intCast(stat.size), limit[0], limit[1], &original)) catch |err| switch (err) {
+        error.UnsupportedImage => return false,
+        else => return err,
+    };
+    res.ok = true;
+    res.size_bytes = @intCast(stat.size);
+    res.pixels = img.pixels;
+    res.width = img.width;
+    res.height = img.height;
+    res.original_width = original[0];
+    res.original_height = original[1];
+    return true;
+}
+
 const AsyncDecoder = struct {
     const Batch = struct {
         slots: [32]DecodedResult = undefined,
@@ -230,14 +278,20 @@ const AsyncDecoder = struct {
     pending: std.ArrayList(DecodeJob) = .empty,
     ready: Batch = .{},
     ready_bytes: usize = 0,
+    ready_limit: usize = 8 << 20,
+    stream_previews: bool = false,
     redraw: bool = false,
     stopping: bool = false,
     thread: std.Thread,
 
-    fn start(a: std.mem.Allocator, io: std.Io, window: ?*b.ui.platform.Window) !*AsyncDecoder {
+    fn start(a: std.mem.Allocator, io: std.Io, window: ?*b.ui.platform.Window, compact: bool) !*AsyncDecoder {
         const self = try a.create(AsyncDecoder);
         errdefer a.destroy(self);
         self.* = .{ .allocator = a, .io = io, .http = .init(a, io, .{ .max_idle = 8 }), .window = window, .thread = undefined };
+        if (compact) {
+            self.ready_limit = 512 << 10;
+            self.stream_previews = true;
+        }
         self.thread = try std.Thread.spawn(@import("app").worker_thread, workerLoop, .{self});
         return self;
     }
@@ -281,7 +335,7 @@ const AsyncDecoder = struct {
     // Bound CPU copies until the UI consumes the batch. A single large decode
     // can cross the byte threshold; shutdown must still wake a blocked worker.
     fn canDecode(self: *const AsyncDecoder) bool {
-        return self.pending.items.len != 0 and self.ready.len < self.ready.slots.len and self.ready_bytes < 8 * 1024 * 1024;
+        return self.pending.items.len != 0 and self.ready.len < self.ready.slots.len and self.ready_bytes < self.ready_limit;
     }
 
     fn workerLoop(self: *AsyncDecoder) void {
@@ -299,13 +353,18 @@ const AsyncDecoder = struct {
             var res = DecodedResult{ .path = job.path, .size = job.size };
             blk: {
                 const is_favicon = std.mem.startsWith(u8, job.path, "favicon://");
+                const is_https = std.ascii.startsWithIgnoreCase(job.path, "https://");
+                if (self.stream_previews and !is_favicon and !is_https and (streamLocalPreview(a, self.io, job, &res) catch break :blk)) break :blk;
+                // Local attachments can be up to 128 MiB. Return their input
+                // pages immediately after decoding, independently of the preview.
+                const source = if (is_favicon or is_https) a else std.heap.page_allocator;
                 const bytes = (if (is_favicon)
                     remote.fetchFavicon(a, &self.http, job.path["favicon://".len..])
-                else if (std.ascii.startsWithIgnoreCase(job.path, "https://"))
+                else if (is_https)
                     remote.fetch(a, &self.http, job.path)
                 else
-                    readLocalImage(a, self.io, job.path, job.project_root_len)) catch break :blk;
-                defer a.free(bytes);
+                    readLocalImage(source, self.io, job.path, job.project_root_len)) catch break :blk;
+                defer source.free(bytes);
                 const img = decodeFileBytes(a, job.path, bytes, job.size, job.dpi_scale) catch break :blk;
                 res.ok = true;
                 res.size_bytes = @intCast(bytes.len);
@@ -344,6 +403,10 @@ pub const ImageCache = struct {
     gallery_storage: std.heap.ArenaAllocator.State = .{},
     max_gpu_bytes: usize = default_max_gpu_bytes,
     gpu_bytes: usize = 0,
+    compact_local: bool = false,
+    local_bytes: usize = 0,
+    local_serial: ?u64 = null,
+    pinned_bytes: usize = 0,
     access_clock: u64 = 0,
     drained_serial: ?u64 = null,
 
@@ -354,55 +417,78 @@ pub const ImageCache = struct {
         return @as(usize, tex.width) * @as(usize, tex.height) * 4;
     }
     fn storeTexture(self: *ImageCache, c: *b.C, r: *Renderer, entry: *Entry, idx: usize, tex: Texture) void {
-        if (entry.textures[idx]) |old| {
-            r.resources.drop(old.handle) catch {};
-            self.gpu_bytes -|= textureGpuBytes(old);
-        }
-        self.access_clock +%= 1;
+        self.removeTexture(r, entry, idx);
         entry.original = .{ tex.original_width, tex.original_height };
         entry.textures[idx] = tex;
-        entry.last_used[idx] = self.access_clock;
-        entry.last_serial[idx] = c.serial;
+        self.touch(c, entry, idx);
         self.gpu_bytes +|= textureGpuBytes(tex);
+        if (entry.local_inline and idx == ImageSize.inline_view.slot()) self.local_bytes +|= textureGpuBytes(tex);
         self.trim(r, c);
     }
+    fn touch(self: *ImageCache, c: *const b.C, entry: *Entry, idx: usize) void {
+        self.access_clock +%= 1;
+        if (entry.local_inline and idx == ImageSize.inline_view.slot()) {
+            if (self.local_serial != c.serial) {
+                self.local_serial = c.serial;
+                self.pinned_bytes = 0;
+            }
+            if (entry.last_used[idx] == 0 or entry.last_serial[idx] != c.serial) self.pinned_bytes += textureGpuBytes(entry.textures[idx].?);
+        }
+        entry.last_used[idx] = self.access_clock;
+        entry.last_serial[idx] = c.serial;
+    }
+
     /// Dimensions survive eviction, so an off-screen block never needs a
     /// texture just to maintain its height and scroll anchor.
     pub fn originalSize(self: *const ImageCache, path: []const u8) ?[2]u32 {
         return (self.entries.getPtr(path) orelse return null).original;
     }
 
+    fn removeTexture(self: *ImageCache, r: *Renderer, entry: *Entry, idx: usize) void {
+        const tex = entry.textures[idx] orelse return;
+        r.resources.drop(tex.handle) catch {};
+        self.gpu_bytes -|= textureGpuBytes(tex);
+        if (entry.local_inline and idx == ImageSize.inline_view.slot()) {
+            self.local_bytes -= textureGpuBytes(tex);
+            if (self.local_serial == entry.last_serial[idx]) self.pinned_bytes -= textureGpuBytes(tex);
+        }
+        entry.textures[idx] = null;
+        entry.last_used[idx] = 0;
+        entry.last_serial[idx] = 0;
+    }
+
+    fn evictOldest(self: *ImageCache, r: *Renderer, c: *const b.C, idx: usize, local_only: bool) bool {
+        var oldest: ?*Entry = null;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            if ((local_only and !entry.local_inline) or entry.last_serial[idx] == c.serial) continue;
+            const tex = entry.textures[idx] orelse continue;
+            if (c.islandUsesTexture(tex.handle)) {
+                self.touch(c, entry, idx);
+                continue;
+            }
+            if (oldest == null or entry.last_used[idx] < oldest.?.last_used[idx]) oldest = entry;
+        }
+        self.removeTexture(r, oldest orelse return false, idx);
+        return true;
+    }
+
+    // Uploads are drained before drawing. Wait until the last paint to see
+    // which previews are on screen. Skip the map walk if every local texture
+    // was painted. Remote images keep their budget to avoid refetching.
+    pub fn trimLocal(self: *ImageCache, r: *Renderer, c: *const b.C) void {
+        if (!self.compact_local) return;
+        while (self.local_bytes > 2 << 20) {
+            if (self.local_serial == c.serial and self.local_bytes == self.pinned_bytes) break;
+            if (!self.evictOldest(r, c, ImageSize.inline_view.slot(), true)) break;
+        }
+    }
     pub fn trim(self: *ImageCache, r: *Renderer, c: *const b.C) void {
         while (self.gpu_bytes > self.max_gpu_bytes) {
-            var victim_entry: ?*Entry = null;
-            var victim_idx: usize = 0;
-            var victim_used: u64 = std.math.maxInt(u64);
-            // Prefer evicting stale full-resolution lightbox textures before inline/thumbnail slots.
-            for ([_]usize{ @backingInt(ImageSize.full), @backingInt(ImageSize.inline_view), @backingInt(ImageSize.thumbnail) }) |pass_idx| {
-                var it = self.entries.valueIterator();
-                while (it.next()) |entry| {
-                    const tex = entry.textures[pass_idx] orelse continue;
-                    if (entry.last_serial[pass_idx] == c.serial) continue;
-                    if (c.islandUsesTexture(tex.handle)) {
-                        entry.last_serial[pass_idx] = c.serial;
-                        continue;
-                    }
-                    if (entry.last_used[pass_idx] < victim_used) {
-                        victim_used = entry.last_used[pass_idx];
-                        victim_entry = entry;
-                        victim_idx = pass_idx;
-                    }
-                }
-                if (victim_entry != null) break;
-            }
-            const entry = victim_entry orelse break;
-            if (entry.textures[victim_idx]) |tex| {
-                r.resources.drop(tex.handle) catch {};
-                self.gpu_bytes -|= textureGpuBytes(tex);
-                entry.textures[victim_idx] = null;
-                entry.last_used[victim_idx] = 0;
-                entry.last_serial[victim_idx] = 0;
-            }
+            // Prefer stale lightbox textures before inline and thumbnail slots.
+            for ([_]ImageSize{ .full, .inline_view, .thumbnail }) |size| {
+                if (self.evictOldest(r, c, size.slot(), false)) break;
+            } else break;
         }
     }
     pub fn deinit(self: *ImageCache, renderer: *Renderer) !void {
@@ -427,6 +513,9 @@ pub const ImageCache = struct {
         self.entries.deinit(self.allocator);
         self.entries = .empty;
         self.gpu_bytes = 0;
+        self.local_bytes = 0;
+        self.pinned_bytes = 0;
+        self.local_serial = null;
         if (failure) |err| return err;
     }
 
@@ -438,9 +527,9 @@ pub const ImageCache = struct {
         self.drained_serial = c.serial;
         var batch = dec.takeReady();
         defer batch.deinit(self.allocator);
-        for (batch.slots[0..batch.len]) |item| {
+        for (batch.slots[0..batch.len]) |*item| {
             const entry = self.entries.getPtr(item.path) orelse continue;
-            const idx = @backingInt(item.size);
+            const idx = item.size.slot();
             entry.in_flight[idx] = false;
             if (!item.ok) {
                 if (std.mem.startsWith(u8, item.path, "favicon://")) {
@@ -459,11 +548,12 @@ pub const ImageCache = struct {
                 continue;
             }
             if (item.svg_texts.len > 0) compositeSvgTexts(self.allocator, c, item.pixels, item.width, item.height, item.svg_texts);
-            if (r.cb == null) r.begin() catch {
+            const preview_id = if (@hasDecl(Renderer, "storeInlinePreview") and idx == ImageSize.inline_view.slot()) r.storeInlinePreview(item.width, item.height, self.allocator, &item.pixels) else null;
+            if (preview_id == null and r.cb == null) r.begin() catch {
                 entry.retry_after = c.now + 2;
                 continue;
             };
-            const handle = r.uploadImage(0, item.width, item.height, 2, .{ .x = 0, .y = 0, .w = item.width, .h = item.height }, item.pixels, @as(usize, item.width) * 4) catch {
+            const handle = preview_id orelse r.uploadImage(0, item.width, item.height, 2, .{ .x = 0, .y = 0, .w = item.width, .h = item.height }, item.pixels, @as(usize, item.width) * 4) catch {
                 entry.retry_after = c.now + 5;
                 continue;
             };
@@ -494,7 +584,7 @@ pub const ImageCache = struct {
 
     pub fn isInFlight(self: *const ImageCache, path: []const u8, size: ImageSize) bool {
         const entry = self.entries.getPtr(path) orelse return false;
-        return entry.in_flight[@backingInt(size)];
+        return entry.in_flight[size.slot()];
     }
 
     pub fn get(self: *ImageCache, c: *b.C, path: []const u8, size: ImageSize) !?Texture {
@@ -505,11 +595,9 @@ pub const ImageCache = struct {
         if (c.renderer) |r| try self.drainDecoded(c, r);
         const entry = self.entries.getPtr(path) orelse return null;
         for ([_]ImageSize{ .thumbnail, .inline_view }) |size| {
-            const idx = @backingInt(size);
+            const idx = size.slot();
             if (entry.textures[idx]) |tex| {
-                self.access_clock +%= 1;
-                entry.last_used[idx] = self.access_clock;
-                entry.last_serial[idx] = c.serial;
+                self.touch(c, entry, idx);
                 return tex;
             }
         }
@@ -524,13 +612,13 @@ pub const ImageCache = struct {
             const key = try self.allocator.dupe(u8, path);
             errdefer self.allocator.free(key);
             const kv = try self.entries.getOrPut(self.allocator, key);
-            kv.value_ptr.* = .{};
+            kv.value_ptr.* = .{ .local_inline = !std.ascii.startsWithIgnoreCase(path, "https://") and !std.mem.startsWith(u8, path, "favicon://") };
             break :fresh kv.value_ptr;
         };
         // Keep the same boundary if the lightbox needs a fresh full-size decode.
         if (root_len != 0) entry.project_root_len = root_len;
         const project_root_len = entry.project_root_len;
-        const idx = @backingInt(size);
+        const idx = size.slot();
         const dpi = quantizedDpiScale(c.scale);
         const slot = &entry.textures[idx];
         // A placeholder or a lower-resolution image with an outstanding
@@ -539,12 +627,10 @@ pub const ImageCache = struct {
             c.island_image_pending = true;
         };
         if (slot.*) |image| {
-            self.access_clock +%= 1;
-            entry.last_used[idx] = self.access_clock;
-            entry.last_serial[idx] = c.serial;
+            self.touch(c, entry, idx);
             if (needsHigherResolution(image, size, dpi) and !entry.in_flight[idx] and c.now >= entry.retry_after) {
                 if (c.window != null or std.ascii.startsWithIgnoreCase(path, "https://")) {
-                    if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
+                    if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window, self.compact_local);
                     entry.in_flight[idx] = true;
                     self.decoder.?.enqueue(path, size, dpi, project_root_len) catch {
                         entry.in_flight[idx] = false;
@@ -562,9 +648,7 @@ pub const ImageCache = struct {
                 else
                     inline_tex.width == inline_tex.original_width and inline_tex.height == inline_tex.original_height;
                 if (full_resolution) {
-                    self.access_clock +%= 1;
-                    entry.last_used[inline_idx] = self.access_clock;
-                    entry.last_serial[inline_idx] = c.serial;
+                    self.touch(c, entry, inline_idx);
                     return inline_tex;
                 }
             }
@@ -573,7 +657,7 @@ pub const ImageCache = struct {
         if (c.window == null and std.mem.startsWith(u8, path, "favicon://")) return null;
         if (c.window != null or std.ascii.startsWithIgnoreCase(path, "https://")) {
             if (!entry.in_flight[idx]) {
-                if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
+                if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window, self.compact_local);
                 entry.in_flight[idx] = true;
                 self.decoder.?.enqueue(path, size, dpi, project_root_len) catch {
                     entry.in_flight[idx] = false;
@@ -1511,11 +1595,14 @@ test "inline images follow DPI and retain full lightbox resolution" {
     const t = std.testing;
     try t.expectEqual([2]u32{ 720, 480 }, rasterLimit(.inline_view, 1));
     try t.expectEqual([2]u32{ 960, 640 }, rasterLimit(.inline_view, 2));
+    try t.expectEqual([2]u32{ 520, 400 }, rasterLimit(.inline_group, 2));
+    try t.expectEqual(ImageSize.inline_view.slot(), ImageSize.inline_group.slot());
     try t.expectEqual([2]u32{ 2048, 2048 }, rasterLimit(.full, 1));
     const tex: Texture = .{ .handle = 1, .width = 720, .height = 405, .original_width = 3840, .original_height = 2160 };
     try t.expect(needsHigherResolution(tex, .inline_view, 2));
     try t.expect(!needsHigherResolution(tex, .inline_view, 1));
     try t.expect(!needsHigherResolution(tex, .thumbnail, 2));
+    try t.expect(!needsHigherResolution(tex, .inline_group, 2));
 }
 
 test "a backlogged image decoder resumes after handing off its ready pixels" {
@@ -1566,4 +1653,51 @@ test "lightbox durations follow activation source and remaining travel" {
     try std.testing.expectEqual(@as(f64, 0.2), lb.gallery_slide_tween.duration);
     lb.closeInput(true);
     try std.testing.expectEqual(@as(f64, 0.2), lb.morph.duration);
+}
+
+test "compact previews evict only unpinned local pixels and retain dimensions" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    const r = try a.create(Renderer);
+    defer a.destroy(r);
+    r.resources.textures = .empty;
+    defer r.resources.textures.deinit(a);
+    var cache = ImageCache.init(a, t.io);
+    defer cache.entries.deinit(a);
+    const idx = ImageSize.inline_view.slot();
+    const paths = [_][]const u8{ "old.png", "new.png", "visible.png", "https://example.org/photo" };
+    try c.beginFrame(640, 480, 1, 1);
+    for (paths, 1..) |path, i| {
+        try cache.entries.put(a, path, .{ .local_inline = i < paths.len });
+        cache.storeTexture(c, r, cache.entries.getPtr(path).?, idx, .{ .handle = i, .width = 512, .height = 512, .original_width = 2050, .original_height = 2050 });
+    }
+    try t.expectEqual(3 << 20, cache.local_bytes);
+    try t.expectEqual(cache.local_bytes, cache.pinned_bytes);
+    cache.compact_local = true;
+    cache.trimLocal(r, c);
+    try t.expectEqual(4 << 20, cache.gpu_bytes);
+    _ = try c.finishFrame(false);
+    try c.beginFrame(640, 480, 1, 2);
+    const visible = cache.entries.getPtr(paths[2]).?;
+    for (0..2) |_| cache.touch(c, visible, idx);
+    try t.expectEqual(1 << 20, cache.pinned_bytes);
+    cache.compact_local = false;
+    cache.trimLocal(r, c);
+    try t.expectEqual(3 << 20, cache.local_bytes);
+    cache.compact_local = true;
+    cache.trimLocal(r, c);
+    try t.expectEqual(2 << 20, cache.local_bytes);
+    try t.expectEqual(3 << 20, cache.gpu_bytes);
+    try t.expect(cache.entries.getPtr(paths[0]).?.textures[idx] == null);
+    try t.expectEqual([2]u32{ 2050, 2050 }, cache.originalSize(paths[0]).?);
+    for (paths[1..]) |path| try t.expect(cache.entries.getPtr(path).?.textures[idx] != null);
+    cache.storeTexture(c, r, visible, idx, .{ .handle = 37, .width = 900, .height = 600, .original_width = 2050, .original_height = 2050 });
+    cache.trimLocal(r, c);
+    try t.expectEqual(900 * 600 * 4, cache.local_bytes);
+    try t.expectEqual(cache.local_bytes, cache.pinned_bytes);
+    try t.expectEqual(37, visible.textures[idx].?.handle);
+    try t.expectEqual(4, cache.entries.getPtr(paths[3]).?.textures[idx].?.handle);
+    _ = try c.finishFrame(false);
 }

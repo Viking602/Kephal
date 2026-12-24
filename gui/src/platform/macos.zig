@@ -22,6 +22,7 @@ const Callbacks = extern struct {
     on_close_requested: *const fn (*anyopaque) callconv(.c) void,
     on_wake: *const fn (*anyopaque) callconv(.c) void,
     is_caption_point: *const fn (*anyopaque, f32, f32) callconv(.c) bool,
+    consume_titlebar_repeat: *const fn (*anyopaque, f32, f32, bool) callconv(.c) bool,
 };
 
 extern "c" fn kephal_macos_window_open(*const Callbacks, bool, *u32, *u32) ?*Handle;
@@ -275,6 +276,21 @@ pub fn notifyAsync(_: std.mem.Allocator, spec: ui.NotifySpec, tag: u64) void {
 }
 
 pub const Window = struct {
+    // Dispatch can call AppKit before and after the native event pump.
+    // Its short-lived objects should not accumulate in the outer run loop.
+    pub const DispatchPool = struct {
+        token: *anyopaque,
+        extern "objc" fn objc_autoreleasePoolPush() *anyopaque;
+        extern "objc" fn objc_autoreleasePoolPop(pool: *anyopaque) void;
+
+        pub fn init() DispatchPool {
+            return .{ .token = objc_autoreleasePoolPush() };
+        }
+        pub fn deinit(pool: DispatchPool) void {
+            objc_autoreleasePoolPop(pool.token);
+        }
+    };
+
     handle: ?*Handle = null,
     frequency: i64 = 1_000_000_000,
     refresh_hz: u32 = 60,
@@ -285,6 +301,7 @@ pub const Window = struct {
     title_height: i32 = 50,
     caption_buttons_width: i32 = 0,
     caption_exclusions: []const @import("core").geometry.Rect = &.{},
+    titlebar_control_down: bool = false,
     modal: bool = false,
     caret: ?[3]i32 = null,
     cursor: ui.Cursor = .arrow,
@@ -314,6 +331,7 @@ pub const Window = struct {
             .on_close_requested = onCloseRequested,
             .on_wake = onWake,
             .is_caption_point = isCaptionPoint,
+            .consume_titlebar_repeat = consumeTitlebarRepeat,
         };
         var dpi: u32 = 96;
         var hz: u32 = 60;
@@ -598,14 +616,41 @@ pub const Window = struct {
     fn onWake(ptr: *anyopaque) callconv(.c) void {
         fromCtx(ptr).send(.wake);
     }
+    fn titlebarControl(self: *const Window, dip_x: f32, dip_y: f32) bool {
+        for (self.caption_exclusions) |r| {
+            if (r.contains(.{ .x = dip_x, .y = dip_y })) return true;
+        }
+        return false;
+    }
+
+    fn consumeTitlebarRepeat(ptr: *anyopaque, x: f32, y: f32, repeated: bool) callconv(.c) bool {
+        const self = fromCtx(ptr);
+        // Opening a panel can change the hit map before the next mouse-down.
+        // Keep the whole click sequence with the control that started it.
+        self.titlebar_control_down = (repeated and self.titlebar_control_down) or self.titlebarControl(x, y);
+        return repeated and self.titlebar_control_down;
+    }
+
     fn isCaptionPoint(ptr: *anyopaque, dip_x: f32, dip_y: f32) callconv(.c) bool {
         const self = fromCtx(ptr);
         if (self.modal) return false;
         if (dip_y < 0 or dip_y >= @as(f32, @floatFromInt(self.title_height))) return false;
         if (dip_x < self.titlebarInsets().left) return false;
-        for (self.caption_exclusions) |r| {
-            if (r.contains(.{ .x = dip_x, .y = dip_y })) return false;
-        }
-        return true;
+        return !self.titlebarControl(dip_x, dip_y);
     }
 };
+
+test "titlebar double click stays with its control across a popover relayout" {
+    const t = std.testing;
+    var win: Window = .{ .caption_exclusions = &.{.{ .x = 520, .y = 17, .w = 26, .h = 26 }} };
+    try t.expect(!Window.isCaptionPoint(&win, 533, 30));
+    try t.expect(!Window.consumeTitlebarRepeat(&win, 533, 30, false));
+    try t.expect(Window.consumeTitlebarRepeat(&win, 533, 30, true));
+    win.caption_exclusions = &.{};
+    try t.expect(Window.consumeTitlebarRepeat(&win, 534, 30, true));
+    try t.expect(!Window.consumeTitlebarRepeat(&win, 300, 30, false));
+    try t.expect(!Window.consumeTitlebarRepeat(&win, 300, 30, true));
+    try t.expect(Window.isCaptionPoint(&win, 300, 30));
+    try t.expect(!Window.consumeTitlebarRepeat(&win, 533, 130, false));
+    try t.expect(!Window.consumeTitlebarRepeat(&win, 533, 130, true));
+}

@@ -1,4 +1,4 @@
-//! CPU draw lists shared by Metal, Direct3D 11 and Vulkan. Only plain values
+//! CPU draw lists shared by Core Animation, Direct3D 11 and Vulkan. Only plain values
 //! and renderer-owned texture IDs cross the backend boundary.
 const std = @import("std");
 pub const UploadRect = extern struct { x: u32, y: u32, w: u32, h: u32 };

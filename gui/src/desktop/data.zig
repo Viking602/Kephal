@@ -2349,6 +2349,7 @@ fn consume(d: *D, node: *const Item) !void {
             if (err != null and node.recovery_poll) d.recovery_due = true;
             return;
         },
+        .history_loaded => return,
         .pending => unreachable,
         .rpc => {},
     }
@@ -2436,7 +2437,6 @@ fn consume(d: *D, node: *const Item) !void {
                 m.subagent_timeline_in_flight = false;
                 return;
             }
-            d.pending_history_target_seq = 0;
         }
         if (same(method, "files")) {
             const matches_refresh = d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket;
@@ -2543,7 +2543,6 @@ fn consume(d: *D, node: *const Item) !void {
                 m.subagent_timeline_in_flight = false;
                 return;
             }
-            d.pending_history_target_seq = 0;
         }
         if (same(method, "updater.check")) {
             showUpdateHint(d);
@@ -2668,13 +2667,6 @@ fn consume(d: *D, node: *const Item) !void {
             // idle settle, and exit so completed turns stay fresh without stalling frames.
             d.bootstrap.dirty = true;
         }
-        if (d.pending_history_target_seq > 0) {
-            if (d.store.has_older and d.store.oldest_seq > d.pending_history_target_seq) {
-                try d.loadOlderHistoryToSeq(d.pending_history_target_seq);
-            } else if (!d.store.timeline_pending) {
-                d.pending_history_target_seq = 0;
-            }
-        }
         // Browser state can arrive before the first project/thread snapshot.
         try projectBrowserTabs(d, m.browser_tabs);
         if (m.first_snapshot and d.store.snapshot != null) {
@@ -2743,13 +2735,6 @@ fn consume(d: *D, node: *const Item) !void {
             dest.* = arena;
             arena = .init(d.a);
             return;
-        }
-        if (d.pending_history_target_seq > 0) {
-            if (d.store.has_older and d.store.oldest_seq > d.pending_history_target_seq) {
-                try d.loadOlderHistoryToSeq(d.pending_history_target_seq);
-            } else {
-                d.pending_history_target_seq = 0;
-            }
         }
         return;
     }

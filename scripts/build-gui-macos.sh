@@ -60,8 +60,8 @@ fi
     cp -f zig-out/bin/kephal-gui "$destination/kephal-gui"
 )
 chmod u+w "$destination/kephal-gui"
-if otool -L "$destination/kephal-gui" | grep -Eiq "lib(MoltenVK|vulkan)"; then
-    echo "Unexpected Vulkan dependency in the native Metal build" >&2
+if otool -L "$destination/kephal-gui" | grep -Eiq 'lib(MoltenVK|vulkan)|/Metal(Kit)?\.framework/'; then
+    echo "Unexpected graphics library in the Core Animation build" >&2
     exit 1
 fi
 # Bundle non-system dynamic libraries (e.g., Homebrew freetype/harfbuzz and their

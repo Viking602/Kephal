@@ -60,13 +60,25 @@ pub const NavState = struct {
     halo_fraction: f32 = 0,
     hovered: ?usize = null,
     dragging: bool = false,
-    scroll: ?struct { from: f64, to: f64, at: f64 } = null,
+    // Retain the original selection through small pointer jitter. A null
+    // origin during a press means the pointer already started scrubbing.
+    press_y: ?f32 = null,
+    scroll: ?struct { from: f64, to: f64, at: f64, historical: bool } = null,
     flash_key: ?u64 = null,
     flash_until: f64 = 0,
     pending_jump_seq: i64 = 0,
     markers: std.ArrayList(Marker) = .empty,
+    // Positions of markers belonging to the materialized pages, in order.
+    loaded: std.ArrayList(usize) = .empty,
+
+    fn scrubbing(self: *const NavState, y: f32) bool {
+        if (!self.dragging) return false;
+        const origin = self.press_y orelse return true;
+        return @abs(y - origin) >= 3;
+    }
 
     pub fn deinit(self: *NavState, a: A) void {
+        self.loaded.deinit(a);
         self.markers.deinit(a);
         self.* = .{};
     }
@@ -121,35 +133,59 @@ fn unloadedKey(seq: i64) u64 {
     return b.keyId(b.id("chat.nav.unloaded"), std.mem.asBytes(&seq));
 }
 
+fn markerIndex(markers: []const b.p.NavMarker, seq: i64) usize {
+    var lo: usize = 0;
+    var hi = markers.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (markers[mid].Seq < seq) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
 fn markerTimestampUs(f: *const b.Frame, entry: b.p.Entry) ?i64 {
     if (b.chat.entrySentTimeUs(f, entry)) |us| return us;
-    for (f.store.nav_markers) |nm| {
-        if (nm.Seq == entry.Seq) {
-            if (b.chat.timestamp(nm.StartedAt)) |us| return us;
-            break;
-        }
-    }
+    const markers = f.store.nav_markers;
+    const i = markerIndex(markers, entry.Seq);
+    if (i < markers.len and markers[i].Seq == entry.Seq) return b.chat.timestamp(markers[i].StartedAt);
     return null;
 }
 
-/// Scans persistent thread markers plus loaded timeline segments to extract one
-/// chronological navigation node per user-initiated message, including earlier
-/// unloaded pages and initial loading before the full timeline arrives.
-pub fn extractMarkers(f: *b.Frame) !void {
-    const s = &f.s.timeline;
-    const nav = &s.navigator;
-    nav.markers.clearRetainingCapacity();
-    const a = f.s.allocator;
-    const entries = f.store.timeline;
-    const history_offset: usize = @intFromBool(s.history_slot);
-    const first_loaded_seq: i64 = if (entries.len > 0) entries[0].Seq else std.math.maxInt(i64);
+const MarkerWriter = struct {
+    nav: *NavState,
+    a: A,
+    reuse: bool,
+    count: usize = 0,
 
-    if (f.store.nav_markers.len > 0 and (entries.len == 0 or f.store.has_older)) {
-        for (f.store.nav_markers) |nm| {
-            if (entries.len > 0 and nm.Seq >= first_loaded_seq) continue;
+    fn put(self: *MarkerWriter, m: Marker) !void {
+        if (m.loaded) try self.nav.loaded.append(self.a, self.count);
+        if (self.count < self.nav.markers.items.len) {
+            self.nav.markers.items[self.count] = m;
+        } else try self.nav.markers.append(self.a, m);
+        self.count += 1;
+    }
+
+    fn unloaded(self: *MarkerWriter, f: *b.Frame, first: i64, end: i64) !void {
+        if (first >= end) return;
+        const all = f.store.nav_markers;
+        const rows = all[markerIndex(all, first)..markerIndex(all, end)];
+        if (rows.len == 0) return;
+        // A single tail delta cannot change the store's independent marker
+        // arena. Skip both the prefix and the gap if they are still in place.
+        // Loaded entries always refresh their borrowed strings below.
+        const old = self.nav.markers.items;
+        const next = self.count + rows.len;
+        if (self.reuse and next <= old.len and !old[self.count].loaded and !old[next - 1].loaded and
+            old[self.count].seq == rows[0].Seq and old[next - 1].seq == rows[rows.len - 1].Seq)
+        {
+            self.count = next;
+            return;
+        }
+        try self.nav.markers.ensureTotalCapacity(self.a, next);
+        for (rows) |nm| {
             const is_steer = b.same(nm.Kind, "steer");
             const fallback_title = if (is_steer) f.s.tr("Steering message", "中途插话") else f.s.tr("User message", "用户消息");
-            try nav.markers.append(a, .{
+            try self.put(.{
                 .list_index = 0,
                 .segment_key = unloadedKey(nm.Seq),
                 .seq = nm.Seq,
@@ -161,52 +197,69 @@ pub fn extractMarkers(f: *b.Frame) !void {
             });
         }
     }
+};
+
+/// Scans persistent thread markers plus loaded timeline segments to extract one
+/// chronological navigation node per user-initiated message, including earlier
+/// unloaded pages and initial loading before the full timeline arrives.
+pub fn extractMarkers(f: *b.Frame) !void {
+    const s = &f.s.timeline;
+    const nav = &s.navigator;
+    nav.loaded.clearRetainingCapacity();
+    var writer = MarkerWriter{
+        .nav = nav,
+        .a = f.s.allocator,
+        .reuse = s.revision != null and s.revision == f.store.tail_delta_from and !f.s.bot_active,
+    };
+    const entries = f.store.timeline;
+    const history_offset: usize = @intFromBool(s.history_slot);
+    const first_loaded_seq: i64 = if (entries.len > 0) entries[0].Seq else std.math.maxInt(i64);
+
+    if (entries.len == 0 or f.store.has_older) try writer.unloaded(f, 0, first_loaded_seq);
 
     for (s.segments.items, 0..) |seg, si| {
         if (seg.kind != .entry or seg.start >= entries.len) continue;
         const e = entries[seg.start];
         if (e.AskReply != null) continue;
-        const list_idx = si + history_offset;
-        if (b.same(e.Kind, "input") or b.same(e.Kind, "user")) {
-            const sp = splitHeadline(e.Text, f.s.tr("User message", "用户消息"));
-            try nav.markers.append(a, .{
-                .list_index = list_idx,
-                .segment_key = seg.key,
-                .seq = e.Seq,
-                .loaded = true,
-                .kind = .user,
-                .title = sp.title,
-                .preview = sp.preview,
-                .started_at_us = markerTimestampUs(f, e),
-            });
-        } else if (b.same(e.Kind, "steer")) {
-            const sp = splitHeadline(e.Text, f.s.tr("Steering message", "中途插话"));
-            try nav.markers.append(a, .{
-                .list_index = list_idx,
-                .segment_key = seg.key,
-                .seq = e.Seq,
-                .loaded = true,
-                .kind = .steer,
-                .title = sp.title,
-                .preview = sp.preview,
-                .started_at_us = markerTimestampUs(f, e),
-            });
-        }
+        const steer = b.same(e.Kind, "steer");
+        if (!steer and !b.same(e.Kind, "input") and !b.same(e.Kind, "user")) continue;
+        const sp = splitHeadline(e.Text, if (steer) f.s.tr("Steering message", "中途插话") else f.s.tr("User message", "用户消息"));
+        try writer.put(.{
+            .list_index = si + history_offset,
+            .segment_key = seg.key,
+            .seq = e.Seq,
+            .kind = if (steer) .steer else .user,
+            .title = sp.title,
+            .preview = sp.preview,
+            .started_at_us = markerTimestampUs(f, e),
+        });
     }
+    nav.markers.shrinkRetainingCapacity(writer.count);
 }
 
-pub fn activateMarker(f: *b.Frame, marker: Marker) !void {
+fn historicalMarker(f: *const b.Frame, marker: Marker) bool {
+    return !f.s.bot_active and marker.seq > 0 and marker.seq < f.store.oldest_seq;
+}
+
+fn positionMarker(f: *b.Frame, y: f64, historical: bool) void {
+    const list = &f.s.timeline.list;
+    list.scrollTo(y);
+    // An entire page of folded tool calls can fit in the viewport. Clamping
+    // its target to the bottom should not enable live follow.
+    if (historical) list.following_bottom = false;
+}
+
+fn activateMarker(f: *b.Frame, marker: Marker) void {
     const s = &f.s.timeline;
     if (marker.loaded) {
         s.navigator.pending_jump_seq = 0;
         jumpTo(f, marker);
-        if (marker.list_index + 1 >= s.list.itemCount()) s.list.following_bottom = true;
+        if (marker.list_index + 1 >= s.list.itemCount() and !historicalMarker(f, marker)) s.list.following_bottom = true;
         return;
     }
     s.list.following_bottom = false;
     s.navigator.scroll = null;
     s.navigator.pending_jump_seq = marker.seq;
-    try f.emit(.{ .load_history_to_seq = marker.seq });
     f.c.requestFrame();
 }
 
@@ -216,20 +269,25 @@ pub fn resolvePendingJump(f: *b.Frame) void {
     const target = nav.pending_jump_seq;
     if (target <= 0) return;
     var fallback_marker: ?Marker = null;
-    for (nav.markers.items) |m| {
-        if (!m.loaded) continue;
+    for (nav.loaded.items) |i| {
+        const m = nav.markers.items[i];
         if (m.seq == target) {
             nav.pending_jump_seq = 0;
-            jumpTo(f, m);
+            // The previous scroll offset belongs to a different page.
+            // Tweening from it would sweep through unrelated messages.
+            positionMarker(f, s.list.rowOffset(m.list_index), historicalMarker(f, m));
+            nav.scroll = null;
+            nav.triggerFlash(m.segment_key, f.c.workbench_time);
+            f.c.requestFrame();
             return;
         }
         if (fallback_marker == null and m.seq > target) {
             fallback_marker = m;
         }
     }
-    if (!f.store.timeline_pending and !f.store.has_older and !f.store.loading_older) {
+    if (!f.store.timeline_pending and !f.store.loading_older) {
         nav.pending_jump_seq = 0;
-        if (fallback_marker) |m| jumpTo(f, m);
+        if (!f.store.has_older) if (fallback_marker) |m| jumpTo(f, m);
     }
 }
 
@@ -237,10 +295,11 @@ pub fn jumpTo(f: *b.Frame, marker: Marker) void {
     const s = &f.s.timeline;
     s.list.following_bottom = false;
     const target_offset = s.list.rowOffset(marker.list_index);
+    const historical = historicalMarker(f, marker);
     if (f.c.scheduler.reduce_motion or f.c.instant_transition) {
-        s.list.scrollTo(target_offset);
+        positionMarker(f, target_offset, historical);
         s.navigator.scroll = null;
-    } else s.navigator.scroll = .{ .from = s.list.scroll_y, .to = target_offset, .at = f.c.workbench_time };
+    } else s.navigator.scroll = .{ .from = s.list.scroll_y, .to = target_offset, .at = f.c.workbench_time, .historical = historical };
     s.navigator.triggerFlash(marker.segment_key, f.c.workbench_time);
     f.c.requestFrame();
 }
@@ -255,7 +314,7 @@ pub fn advance(f: *b.Frame) void {
     };
     const scroll = s.navigator.scroll orelse return;
     const u: f64 = if (f.c.instant_transition or f.c.scheduler.reduce_motion) 1 else std.math.clamp((f.c.workbench_time - scroll.at) / 0.22, 0, 1);
-    s.list.scrollTo(std.math.lerp(scroll.from, scroll.to, b.core.motion.Easing.sample(.easeOutCubic, u)));
+    positionMarker(f, std.math.lerp(scroll.from, scroll.to, b.core.motion.Easing.sample(.easeOutCubic, u)), scroll.historical);
     if (u >= 1) s.navigator.scroll = null else if (!f.c.paused()) f.c.animate();
 }
 
@@ -268,42 +327,46 @@ fn railRect(r: b.R, top: f32, n: usize, max_scroll: f64) ?b.R {
     return rect(r.x + @as(f32, if (narrow) 4 else 10), r.y + top + 10 + (available - h) / 2, if (narrow) 18 else 24, h);
 }
 
-fn sampledMarkers(a: A, markers: []const Marker, slots: usize, active: usize) ![]const Marker {
-    if (markers.len <= slots) return markers;
-    const picked = try a.alloc(bool, markers.len);
-    @memset(picked, false);
-    picked[0] = true;
-    picked[markers.len - 1] = true;
-    const clamped_active = @min(active, markers.len - 1);
-    picked[clamped_active] = true;
-    var count: usize = if (clamped_active == 0 or clamped_active == markers.len - 1) 2 else 3;
-    for (markers, 0..) |m, i| {
-        if (count >= slots) break;
-        if (!picked[i] and m.kind.isPriority()) {
-            picked[i] = true;
-            count += 1;
-        }
+fn pickIndex(picked: *std.ArrayList(usize), index: usize) void {
+    var lo: usize = 0;
+    var hi = picked.items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const other = picked.items[mid];
+        if (index == other) return;
+        if (index < other) hi = mid else lo = mid + 1;
+    }
+    picked.insertAssumeCapacity(lo, index);
+}
+
+// The rail only has room for a few dozen ticks. Sample their original
+// positions directly, without a full-size bitmap or a scan of older pages.
+fn sampledIndices(a: A, nav: *const NavState, slots: usize, active: usize) ![]const usize {
+    const markers = nav.markers.items;
+    if (markers.len <= slots) {
+        const all = try a.alloc(usize, markers.len);
+        for (all, 0..) |*index, i| index.* = i;
+        return all;
+    }
+    std.debug.assert(slots >= 3);
+    var picked = try std.ArrayList(usize).initCapacity(a, slots);
+    pickIndex(&picked, 0);
+    pickIndex(&picked, markers.len - 1);
+    pickIndex(&picked, @min(active, markers.len - 1));
+    // Unloaded entries are always user or steering messages.
+    for (nav.loaded.items) |i| {
+        if (picked.items.len == slots) break;
+        if (markers[i].kind.isPriority()) pickIndex(&picked, i);
     }
     for (1..slots + 1) |k| {
-        if (count >= slots) break;
-        const i: usize = @intFromFloat(@round(b.num(k) * b.num(markers.len - 1) / b.num(slots + 1)));
-        if (!picked[i]) {
-            picked[i] = true;
-            count += 1;
-        }
+        if (picked.items.len == slots) break;
+        pickIndex(&picked, @intFromFloat(@round(b.num(k) * b.num(markers.len - 1) / b.num(slots + 1))));
     }
-    for (picked) |*keep| {
-        if (count >= slots) break;
-        if (!keep.*) {
-            keep.* = true;
-            count += 1;
-        }
+    for (0..slots) |i| {
+        if (picked.items.len == slots) break;
+        pickIndex(&picked, i);
     }
-    var result: std.ArrayList(Marker) = .empty;
-    for (markers, picked) |m, keep| if (keep) {
-        try result.append(a, m);
-    };
-    return result.items;
+    return picked.items;
 }
 
 /// Reports whether a timeline row paints its arrival highlight on its own message bubble.
@@ -371,8 +434,8 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     var found_visible = false;
     var found_before = false;
     var first_loaded: ?usize = null;
-    for (nav.markers.items, 0..) |m, i| {
-        if (!m.loaded) continue;
+    for (nav.loaded.items) |i| {
+        const m = nav.markers.items[i];
         if (first_loaded == null) first_loaded = i;
         if (m.list_index >= range.first and m.list_index < range.last) {
             active = i;
@@ -390,10 +453,11 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         active = nav.markers.items.len - 1;
     }
     const max_slots: usize = @max(3, 1 + @as(usize, @intFromFloat(@max(@as(f32, 0), (rail.h - 16) / 8.5))));
-    const markers = try sampledMarkers(c.temp(), nav.markers.items, max_slots, active);
-    const has_unloaded = markers.len > 0 and !markers[0].loaded;
-    var loaded_first_slot: usize = markers.len;
-    for (markers, 0..) |m, i| {
+    const indices = try sampledIndices(c.temp(), nav, max_slots, active);
+    const has_unloaded = indices.len > 0 and !nav.markers.items[indices[0]].loaded;
+    var loaded_first_slot: usize = indices.len;
+    for (indices, 0..) |index, i| {
+        const m = nav.markers.items[index];
         if (m.loaded) {
             loaded_first_slot = i;
             break;
@@ -403,23 +467,24 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     try c.region(rail_id, rail, true, .pointer);
 
     const rail_hovered = rail.contains(c.pointer) and c.layout.focus_trap == null;
+    const previous_target = nav.pending_jump_seq;
     for (c.events.items) |ev| {
-        if (ev.input == .key and ev.input.key.mods.primary() and ev.input.key.mods.alt and markers.len > 0) {
+        if (ev.input == .key and ev.input.key.mods.primary() and ev.input.key.mods.alt and indices.len > 0) {
             if (ev.input.key.code == .up or ev.input.key.code == .down) {
                 const target_i: usize = if (ev.input.key.code == .up) (active -| 1) else @min(nav.markers.items.len - 1, active + 1);
-                try activateMarker(f, nav.markers.items[target_i]);
+                activateMarker(f, nav.markers.items[target_i]);
                 continue;
             }
         }
         if (ev.target != rail_id) continue;
-        if (ev.input == .key and markers.len > 0) {
+        if (ev.input == .key and indices.len > 0) {
             switch (ev.input.key.code) {
-                .up => try activateMarker(f, nav.markers.items[active -| 1]),
-                .down => try activateMarker(f, nav.markers.items[@min(nav.markers.items.len - 1, active + 1)]),
-                .home => try activateMarker(f, nav.markers.items[0]),
+                .up => activateMarker(f, nav.markers.items[active -| 1]),
+                .down => activateMarker(f, nav.markers.items[@min(nav.markers.items.len - 1, active + 1)]),
+                .home => activateMarker(f, nav.markers.items[0]),
                 .end => {
                     const last = nav.markers.items[nav.markers.items.len - 1];
-                    try activateMarker(f, last);
+                    activateMarker(f, last);
                     if (last.loaded) s.list.following_bottom = true;
                 },
                 else => {},
@@ -427,27 +492,35 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
             continue;
         }
         if (ev.input == .up or ev.input == .blur) {
-            if (ev.input == .up and nav.dragging and markers.len > 0) {
-                const chosen = markers[nearestMarkerIndex(rail, c.pointer.y, markers.len)];
-                if (!chosen.loaded and nav.pending_jump_seq != chosen.seq) {
-                    try activateMarker(f, chosen);
-                }
+            // An append or a completed history read can resample the ticks
+            // between down and up. Only an actual drag selects a new tick.
+            if (ev.input == .up and nav.scrubbing(ev.input.up.y)) {
+                const chosen = nav.markers.items[indices[nearestMarkerIndex(rail, ev.input.up.y, indices.len)]];
+                // A coalesced drag can arrive without any move event. Short
+                // lists have no scroll travel to position the chosen marker.
+                if (!chosen.loaded or nav.press_y != null or s.list.maxScroll() <= 0) activateMarker(f, chosen);
             }
             nav.dragging = false;
+            nav.press_y = null;
+            continue;
         }
-        if (ev.input != .down and ev.input != .move) continue;
-        if (ev.input == .down) nav.dragging = true;
-        const y = if (ev.input == .down) ev.input.down.y else ev.input.move.y;
-        if (!nav.dragging and !ev.dragging) continue;
-        const frac = std.math.clamp((y - rail.y - 8) / @max(1, rail.h - 16), 0, 1);
-        if (ev.input == .move and nav.dragging) {
+        if (ev.input == .down) {
+            nav.dragging = true;
+            nav.press_y = ev.input.down.y;
+            const chosen = nav.markers.items[indices[nearestMarkerIndex(rail, ev.input.down.y, indices.len)]];
+            activateMarker(f, chosen);
+        } else if (ev.input == .move and nav.scrubbing(ev.input.move.y)) {
+            nav.press_y = null;
+            nav.scroll = null;
+            nav.pending_jump_seq = 0;
             if (s.list.maxScroll() > 0) {
-                const scrub_frac: f64 = if (!has_unloaded or loaded_first_slot == 0 or markers.len <= 1)
+                const frac = std.math.clamp((ev.input.move.y - rail.y - 8) / @max(1, rail.h - 16), 0, 1);
+                const scrub_frac: f64 = if (!has_unloaded or loaded_first_slot == 0 or indices.len <= 1)
                     frac
-                else if (loaded_first_slot >= markers.len)
+                else if (loaded_first_slot >= indices.len)
                     0
                 else blk: {
-                    const start_f = @as(f64, @floatFromInt(loaded_first_slot)) / @as(f64, @floatFromInt(markers.len - 1));
+                    const start_f = @as(f64, @floatFromInt(loaded_first_slot)) / @as(f64, @floatFromInt(indices.len - 1));
                     break :blk std.math.clamp((@as(f64, frac) - start_f) / @max(0.001, 1.0 - start_f), 0.0, 1.0);
                 };
                 // Direct scrub during drag instead of restarting 220ms tween per pixel.
@@ -455,15 +528,14 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
                 s.list.following_bottom = scrub_frac >= 0.995;
                 c.requestFrame();
             }
-        } else {
-            const chosen = markers[nearestMarkerIndex(rail, y, markers.len)];
-            try activateMarker(f, chosen);
         }
     }
-    nav.hovered = if ((rail_hovered or nav.dragging) and markers.len > 0) nearestMarkerIndex(rail, c.pointer.y, markers.len) else null;
-    const active_idx = for (markers, 0..) |m, i| {
-        if (m.segment_key == nav.markers.items[active].segment_key) break i;
-    } else 0;
+    // A down, drag, and release may arrive in one input batch. Only the
+    // final selection should reach the history worker.
+    if (nav.pending_jump_seq > 0 and nav.pending_jump_seq != previous_target)
+        try f.emit(.{ .load_history_to_seq = nav.pending_jump_seq });
+    nav.hovered = if ((rail_hovered or nav.dragging) and indices.len > 0) nearestMarkerIndex(rail, c.pointer.y, indices.len) else null;
+    const active_idx = std.mem.indexOfScalar(usize, indices, active) orelse 0;
 
     const hovered = rail_hovered or nav.dragging;
     const narrow = rail.w == 18;
@@ -475,9 +547,10 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         nav.halo_fraction = @floatCast(s.list.scroll_y / @max(1, s.list.maxScroll()));
     nav.halo_tick = if (hovered) null else tick;
     const fraction = nav.halo_fraction;
-    const focus_y = if (hovered) c.pointer.y else if (!has_unloaded and s.list.maxScroll() > 24 and markers.len >= 2) rail.y + 8 + (rail.h - 16) * fraction else tickY(rail, active_idx, markers.len);
-    for (markers, 0..) |m, i| {
-        const ty = tickY(rail, i, markers.len);
+    const focus_y = if (hovered) c.pointer.y else if (!has_unloaded and s.list.maxScroll() > 24 and indices.len >= 2) rail.y + 8 + (rail.h - 16) * fraction else tickY(rail, active_idx, indices.len);
+    for (indices, 0..) |index, i| {
+        const m = nav.markers.items[index];
+        const ty = tickY(rail, i, indices.len);
         const focused = if (nav.hovered) |idx| idx == i else i == active_idx;
         const active_tick = i == active_idx;
         const loading_tick = !m.loaded and nav.pending_jump_seq == m.seq;
@@ -502,8 +575,8 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     }
 
     if (nav.hovered) |hi| {
-        const m = markers[hi];
-        const ty = tickY(rail, hi, markers.len);
+        const m = nav.markers.items[indices[hi]];
+        const ty = tickY(rail, hi, indices.len);
         const time_lbl = if (m.started_at_us) |us|
             try b.chat.formatLocalTimestamp(c.temp(), us)
         else
@@ -520,9 +593,7 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         try c.pushOverlay(null, false);
         defer c.popOverlay();
         try b.ui.glass.paintOverlayGlass(c, pop, 12, .popover);
-        const chronological = for (nav.markers.items, 0..) |original, i| {
-            if (original.segment_key == m.segment_key) break i;
-        } else hi;
+        const chronological = indices[hi];
         const pos_lbl = try std.fmt.allocPrint(c.temp(), "{d} / {d}", .{ chronological + 1, nav.markers.items.len });
         const pos_w = try b.tnumWidth(c, pos_lbl, 10.5, .regular);
         const loading_this = !m.loaded and nav.pending_jump_seq == m.seq;
@@ -555,6 +626,198 @@ test "navigator left rail, sparse thresholds and slot pitch" {
     try std.testing.expect(railRect(rect(0, 0, 840, 300), 0, 0, 500) == null);
     try std.testing.expectEqual(@as(f32, 4), railRect(rect(0, 0, 839, 300), 0, 1, 61).?.x);
     try std.testing.expectEqual(@as(f32, 33), railRect(rect(0, 0, 840, 300), 0, 3, 0).?.h);
+}
+
+test "a short rail keeps endpoints, the active message and priority ticks in chronological order" {
+    const t = std.testing;
+    const a = t.allocator;
+    var nav: NavState = .{};
+    defer nav.deinit(a);
+    for (0..513) |i| {
+        const loaded = i == 8 or i == 252 or i == 444 or i == 491;
+        if (loaded) try nav.loaded.append(a, i);
+        try nav.markers.append(a, .{
+            .segment_key = i + 1,
+            .list_index = i,
+            .loaded = loaded,
+            .kind = if (i == 8) .approval else if (i == 444) .error_item else .user,
+            .title = "",
+        });
+    }
+    for ([_]usize{ 0, 252, 444, 512 }) |active| {
+        for ([_]usize{ 5, 13, 48, 512, 520 }) |slots| {
+            const sampled = try sampledIndices(a, &nav, slots, active);
+            defer a.free(sampled);
+            try t.expectEqual(@min(slots, nav.markers.items.len), sampled.len);
+            for (sampled[1..], sampled[0 .. sampled.len - 1]) |index, prev| try t.expect(prev < index);
+            for ([_]usize{ 0, 8, active, 444, 512 }) |index| try t.expect(std.mem.indexOfScalar(usize, sampled, index) != null);
+        }
+    }
+}
+
+test "markers keep their order when the full prefix arrives during a pending jump" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "nav-gap");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    store.oldest_seq = 5000;
+    store.has_older = true;
+    store.loading_older = true;
+    store.nav_markers = &.{
+        .{ .Seq = 1, .Kind = "input" },
+        .{ .Seq = 100, .Kind = "input" },
+        .{ .Seq = 120, .Kind = "steer" },
+        .{ .Seq = 121, .Kind = "input" },
+        .{ .Seq = 3500, .Kind = "steer" },
+        .{ .Seq = 5000, .Kind = "input" },
+    };
+    store.timeline = &.{.{ .Seq = 5000, .Kind = "input", .Text = "live" }};
+    try c.beginFrame(900, 600, 1, 1.0);
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    const s = &state.timeline;
+    try s.segments.append(a, .{ .kind = .entry, .start = 0, .end = 1, .key = 105 });
+    try extractMarkers(&f);
+    const nav = &s.navigator;
+    try t.expectEqualSlices(usize, &.{5}, nav.loaded.items);
+    nav.pending_jump_seq = 120;
+    resolvePendingJump(&f);
+    try t.expectEqual(120, nav.pending_jump_seq);
+    store.timeline = &.{
+        .{ .Seq = 1, .Kind = "input", .Text = "start" },
+        .{ .Seq = 100, .Kind = "input", .Text = "one" },
+        .{ .Seq = 120, .Kind = "steer", .Text = "two" },
+        .{ .Seq = 121, .Kind = "input", .Text = "three" },
+        .{ .Seq = 3500, .Kind = "steer", .Text = "four" },
+        .{ .Seq = 5000, .Kind = "input", .Text = "live" },
+    };
+    store.has_older = false;
+    store.loading_older = false;
+    s.segments.clearRetainingCapacity();
+    for (0..6) |i| try s.segments.append(a, .{ .kind = .entry, .start = i, .end = i + 1, .key = i + 100 });
+    try extractMarkers(&f);
+    try t.expectEqual(store.nav_markers.len, nav.markers.items.len);
+    try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4, 5 }, nav.loaded.items);
+    s.revision = 10;
+    store.tail_delta_from = 10;
+    var moved = store.timeline[0..6].*;
+    moved[5].Text = "relocated live prompt";
+    store.timeline = &moved;
+    try extractMarkers(&f);
+    try t.expectEqualStrings("relocated live prompt", nav.markers.items[5].title);
+    for (store.nav_markers, nav.markers.items) |expected, marker| {
+        try t.expectEqual(expected.Seq, marker.seq);
+        try t.expect(marker.loaded);
+    }
+    try s.list.setItemCount(6);
+    s.list.viewport_h = 50;
+    resolvePendingJump(&f);
+    try t.expectEqual(0, nav.pending_jump_seq);
+    try t.expectEqual(s.list.rowOffset(2), s.list.scroll_y);
+    try t.expectEqual(102, nav.flash_key.?);
+    try t.expect(nav.scroll == null);
+
+    // Collapsing the tool groups can remove all scroll travel. Both kinds
+    // of jump must keep the historical selection off live follow.
+    s.list.setViewportHeight(1000);
+    s.list.setStickToBottom(true);
+    try t.expectEqual(0, s.list.maxScroll());
+    nav.pending_jump_seq = 100;
+    resolvePendingJump(&f);
+    try t.expect(!s.list.following_bottom);
+    activateMarker(&f, nav.markers.items[2]);
+    c.workbench_time += 1;
+    advance(&f);
+    try t.expect(!s.list.following_bottom and nav.scroll == null);
+    c.scheduler.reduce_motion = true;
+    activateMarker(&f, nav.markers.items[1]);
+    try t.expect(!s.list.following_bottom);
+    activateMarker(&f, nav.markers.items[5]);
+    try t.expect(s.list.following_bottom);
+}
+
+test "a click on the long history rail keeps the pressed message across a live append" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "rail");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    const list = &state.timeline.list;
+    try list.setItemCount(1);
+    list.setViewportHeight(420);
+    const nav = &state.timeline.navigator;
+    for (0..4096) |i| try nav.markers.append(a, .{
+        .segment_key = i + 1,
+        .seq = @intCast(i * 16 + 1),
+        .list_index = 0,
+        .loaded = i == 4095,
+        .kind = .user,
+        .title = "message",
+    });
+    try nav.loaded.append(a, 4095);
+    const r = rect(280, 100, 960, 420);
+    const rail = railRect(r, state.timeline.top_pad, nav.markers.items.len, list.maxScroll()).?;
+    const x = rail.x + 3;
+    const y = rail.y + rail.h * 0.75;
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    try c.beginFrame(1280, 720, 1, 0);
+    try paint(&f, r);
+    _ = try c.finishFrame(false);
+    try t.expectEqual(b.id("chat.nav.rail"), c.hitIdAt(x, y).?);
+
+    try c.feed(.{ .down = .{ .x = x, .y = y } });
+    try c.beginFrame(1280, 720, 1, 0.016);
+    try paint(&f, r);
+    try t.expectEqual(1, f.actions.items.len);
+    const pressed = f.actions.items[0].load_history_to_seq;
+    try t.expect(pressed > 1 and pressed < 65521);
+    try t.expectEqual(pressed, nav.pending_jump_seq);
+    _ = try c.finishFrame(false);
+    f.actions = .empty;
+
+    // New messages can change the sample under a stationary pointer.
+    try nav.markers.append(a, .{ .segment_key = 4097, .seq = 65537, .list_index = 0, .kind = .user, .title = "live" });
+    try nav.loaded.append(a, 4096);
+    try c.feed(.{ .move = .{ .x = x, .y = y + 1 } });
+    try c.feed(.{ .up = .{ .x = x, .y = y + 1 } });
+    try c.beginFrame(1280, 720, 1, 0.064);
+    try paint(&f, r);
+    try t.expectEqual(pressed, nav.pending_jump_seq);
+    try t.expectEqual(0, f.actions.items.len);
+    try t.expect(!nav.dragging);
+    _ = try c.finishFrame(false);
+
+    // Coalesced events must not issue a second read for the tick we pressed.
+    const first_y = rail.y + 8;
+    try c.feed(.{ .down = .{ .x = x, .y = y } });
+    try c.feed(.{ .move = .{ .x = x, .y = first_y } });
+    try c.feed(.{ .up = .{ .x = x, .y = first_y } });
+    try c.feed(.{ .move = .{ .x = x, .y = y } });
+    try c.beginFrame(1280, 720, 1, 0.080);
+    try paint(&f, r);
+    try t.expectEqual(1, f.actions.items.len);
+    try t.expectEqual(1, f.actions.items[0].load_history_to_seq);
+    try t.expectEqual(1, nav.pending_jump_seq);
+    _ = try c.finishFrame(false);
+    f.actions = .empty;
+
+    // A drag back to the live end still works with no scrollable rows.
+    const last_y = rail.y + rail.h - 8;
+    try c.feed(.{ .down = .{ .x = x, .y = first_y } });
+    try c.feed(.{ .move = .{ .x = x, .y = last_y } });
+    try c.feed(.{ .up = .{ .x = x, .y = last_y } });
+    try c.beginFrame(1280, 720, 1, 0.096);
+    try paint(&f, r);
+    try t.expectEqual(0, nav.pending_jump_seq);
+    try t.expectEqual(0, f.actions.items.len);
+    try t.expect(list.following_bottom);
+    _ = try c.finishFrame(false);
 }
 
 test "navigator tooltip carries consistent local timestamps for unloaded and loaded markers" {

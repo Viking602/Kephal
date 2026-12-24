@@ -88,6 +88,8 @@ const impl = switch (builtin.os.tag) {
     else => @import("stub.zig"),
 };
 
+pub const desktop_allocator = if (builtin.os.tag == .macos) @import("large_allocator.zig").allocator else std.heap.c_allocator;
+
 /// refreshRate reports the live display cadence (at least 1 Hz). drawable and
 /// focused describe whether the host can present and advance foreground motion.
 /// needsInitialPresent permits the first buffer on platforms that require one to map.
@@ -652,6 +654,7 @@ test "macOS pasteboard reads file URLs, Finder file reference URLs, and legacy N
 }
 
 test {
+    if (builtin.os.tag == .macos) _ = @import("large_allocator.zig");
     if (builtin.os.tag == .windows or builtin.os.tag == .linux) _ = impl;
     _ = @import("linux_tray.zig");
     _ = process_metrics;

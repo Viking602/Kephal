@@ -214,10 +214,48 @@ fn estimateTokens(s: []const u8) i64 {
     if (s.len == 0) return 0;
     var ascii: usize = 0;
     var other: usize = 0;
-    for (s) |ch| {
+    // Each incoming tool delta invalidates the run metrics, even if the
+    // long assistant text on screen hasn't changed. Count UTF-8 leading
+    // bytes in parallel without holding onto any message storage.
+    var rest = s;
+    const Bytes = @Vector(16, u8);
+    const Counts = @Vector(16, u16);
+    while (rest.len >= 16) {
+        var single: Bytes = @splat(0);
+        var multi: Bytes = @splat(0);
+        // At most 255 increments per lane before widening.
+        const blocks: usize = @min(rest.len / 16, 255);
+        for (0..blocks) |i| {
+            const bytes: Bytes = rest[i * 16 ..][0..16].*;
+            single += @intFromBool(bytes < @as(Bytes, @splat(0x80)));
+            multi += @intFromBool(bytes >= @as(Bytes, @splat(0xc0)));
+        }
+        ascii += @reduce(.Add, @as(Counts, single));
+        other += @reduce(.Add, @as(Counts, multi));
+        rest = rest[blocks * 16 ..];
+    }
+    for (rest) |ch| {
         if (ch < 0x80) ascii += 1 else if (ch & 0xc0 != 0x80) other += 1;
     }
     return @intFromFloat(@max(1, @round(b.num(ascii) / 4 + b.num(other) / 1.5)));
+}
+
+test "streaming token estimates count byte classes across partial UTF-8 and vector boundaries" {
+    const t = std.testing;
+    try t.expectEqual(0, estimateTokens(""));
+    var bytes: [8193]u8 = undefined;
+    for (&bytes, 0..) |*v, i| v.* = @truncate(i * 131);
+    for ([_]usize{ 1, 15, 16, 17, 4080, 4095, 4096, 8193 }) |len| {
+        var ascii: usize = 0;
+        var other: usize = 0;
+        for (bytes[0..len]) |v| {
+            if (v < 0x80) ascii += 1 else if (v & 0xc0 != 0x80) other += 1;
+        }
+        const expected: i64 = @intFromFloat(@max(1, @round(b.num(ascii) / 4 + b.num(other) / 1.5)));
+        try t.expectEqual(expected, estimateTokens(bytes[0..len]));
+    }
+    @memset(&bytes, 'a');
+    try t.expectEqual(2048, estimateTokens(&bytes));
 }
 
 fn cacheHitRate(input: i64, read: i64, write: i64, known: bool) ?f32 {

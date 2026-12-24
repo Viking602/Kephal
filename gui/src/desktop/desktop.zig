@@ -35,7 +35,74 @@ pub const Config = struct {
 pub fn startSurface(launch: ?wb.Surface, prefs: app.prefs.Prefs) wb.Surface {
     return launch orelse wb.Surface.parse(prefs.Surface) orelse if (prefs.CLIMode) .cli else .desktop;
 }
-const Wave = struct { old: u64, new: u64 = 0, new_canvas: u64 = 2, start: f64, origin: [2]f32 };
+
+pub fn daemonBuildId(io: std.Io, exe: Str, buf: *[96]u8) Str {
+    const st = std.Io.Dir.cwd().statFile(io, exe, .{}) catch return "";
+    return std.fmt.bufPrint(buf, "release:{d}:{d}", .{ st.size, st.mtime.nanoseconds }) catch "";
+}
+
+/// The launcher and its arguments live through Desktop.deinit. Window
+/// creation and daemon startup run independently. Only the UI thread adopts
+/// a completed worker, together with the tickets for its initial selection.
+pub const EarlyStart = struct {
+    project: Str,
+    thread_id: Str,
+    done: std.atomic.Value(bool) = .init(false),
+    err: ?anyerror = null,
+    worker: ?*app.worker.AsyncWorker = null,
+    snapshot: ?u64 = null,
+    files: ?u64 = null,
+};
+
+const Wave = struct {
+    old: u64,
+    new: u64 = 0,
+    new_canvas: u64 = 2,
+    start: f64,
+    origin: [2]f32,
+    composited: bool = false,
+    const duration = if (@hasDecl(draw.gpu.Renderer, "theme_wave_seconds")) draw.gpu.Renderer.theme_wave_seconds else 0.38;
+};
+// One outstanding rasterization at most. Only the UI thread touches AppKit.
+// A subsequent palette change supersedes a pending result without blocking.
+const DockIcon = struct {
+    thread: ?std.Thread = null,
+    ready: std.atomic.Value(bool) = .init(false),
+    key: u32 = 0,
+    pixels: ?[]u8 = null,
+
+    fn start(job: *DockIcon, key: u32, pal: ui.theme.Palette, wnd: ?*Window) !void {
+        std.debug.assert(job.thread == null and job.pixels == null);
+        job.key = key;
+        job.ready.store(false, .monotonic);
+        job.thread = try std.Thread.spawn(app.worker_thread, rasterize, .{ job, pal, wnd });
+    }
+
+    fn rasterize(job: *DockIcon, pal: ui.theme.Palette, wnd: ?*Window) void {
+        job.pixels = rich.kephal_brand.rasterizeAppIcon(
+            std.heap.page_allocator,
+            256,
+            Desktop.colorToRgb(Desktop.brandAccent(pal)),
+            Desktop.colorToRgb(pal.canvas),
+            Desktop.colorToRgb(pal.bg2),
+            pal.dark,
+            true,
+        ) catch null;
+        job.ready.store(true, .release);
+        Desktop.wake(wnd);
+    }
+
+    fn finish(job: *DockIcon, wanted: ?u32) ?[]u8 {
+        const thread = job.thread orelse return null;
+        thread.join();
+        job.thread = null;
+        const pixels = job.pixels orelse return null;
+        job.pixels = null;
+        if (wanted == job.key) return pixels;
+        std.heap.page_allocator.free(pixels);
+        return null;
+    }
+};
 const Appearance = @import("kit_appearance").Appearance;
 
 fn systemAppearance() Appearance {
@@ -66,6 +133,7 @@ pub const Desktop = struct {
     prefs_dirty: bool = false,
     worker: ?*app.worker.AsyncWorker = null,
     starter: ?std.Thread = null,
+    early_start: ?*EarlyStart = null,
     start_done: std.atomic.Value(bool) = .init(false),
     start_error: ?anyerror = null,
     restart_phase: enum { idle, shutdown, queued, launching, reconnecting } = .idle,
@@ -162,13 +230,13 @@ pub const Desktop = struct {
     pane_reload_after_ms: i64 = 0,
     citation: ?struct { ticket: u64, first: usize, last: usize } = null,
     history_at_top: bool = false,
-    pending_history_target_seq: i64 = 0,
     refresh_change_summary: bool = true,
     // Pending new-session composer selections before the first message creates the thread (matches Go MyGo UI).
     new_perm_mode: Str = "",
     new_service_tier: Str = "",
     new_orchestrator: ?app.protocol.OrchestratorConfig = null,
     last_app_icon_key: ?u32 = null,
+    dock_icon: DockIcon = .{},
     last_notify_icon_key: ?u32 = null,
     pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.gpu.Renderer) !Desktop {
         return initWithPrefs(a, io, config, renderer, null);
@@ -183,13 +251,16 @@ pub const Desktop = struct {
             try app.protocol.parse(app.prefs.Prefs, a, "{}");
         errdefer prefs.deinit();
         var fingerprint: [96]u8 = undefined;
-        const build_id = if (std.Io.Dir.cwd().statFile(io, config.daemon_exe, .{})) |st| try std.fmt.bufPrint(&fingerprint, "release:{d}:{d}", .{ st.size, st.mtime.nanoseconds }) else |_| "";
+        const build_id = daemonBuildId(io, config.daemon_exe, &fingerprint);
         var store = try app.AppStore.init(a, build_id);
         errdefer store.deinit();
         try store.select(prefs.value.Project, prefs.value.Thread);
         var work = try wb.WorkbenchState.init(a);
         errdefer work.deinit();
-        if (renderer != null) work.images = wb.image_lightbox.ImageCache.init(a, io);
+        if (renderer != null) {
+            work.images = wb.image_lightbox.ImageCache.init(a, io);
+            work.images.?.compact_local = @hasDecl(draw.gpu.Renderer, "supports_ca_layers");
+        }
         work.side.width = std.math.clamp(prefs.value.Sidebar, 160, 640);
         work.side.mode = if (prefs.value.SidebarHidden or prefs.value.SidebarRail) .rail else .expanded;
         try work.side.setCollapsedProjects(a, prefs.value.CollapsedProjects);
@@ -261,7 +332,7 @@ pub const Desktop = struct {
                 d.store.timeline_cutoff = 0;
                 d.store.bootstrap_hydrated = true;
                 d.store.refresh_snapshot = true;
-                d.bootstrap.updateSnapshot(d.a, loaded.thread_id, loaded.snapshot_json);
+                d.bootstrap.rememberPersisted(d.a, loaded.thread_id);
             } else |_| {}
         }
         if (loaded.settings_json.len > 0) {
@@ -296,11 +367,19 @@ pub const Desktop = struct {
         var keep: usize = 0;
         while (keep < max_keep) {
             const entry = full_tl[full_tl.len - 1 - keep];
-            const entry_bytes = entry.ID.len + entry.Title.len + entry.Text.len + entry.OutputHead.len + entry.OutputTail.len + 256;
+            const strings = entry.ID.len + entry.Title.len + entry.Text.len + entry.OutputHead.len + entry.OutputTail.len;
+            if (strings >= bootstrap_cache.max_snapshot_bytes) break;
+            const entry_bytes = strings + 256;
             if (keep > 0 and est_bytes + entry_bytes > pre_budget) break;
             est_bytes += entry_bytes;
             keep += 1;
         }
+        // Escaping and nested attachment fields can exceed the estimate by
+        // many MiB. Bound the writer itself and reuse its storage when cutting
+        // the tail, even when the very last entry cannot fit.
+        const limit = bootstrap_cache.max_snapshot_bytes;
+        var storage = try a.alloc(u8, @min(limit, est_bytes + 64 * 1024));
+        errdefer a.free(storage);
         while (true) {
             if (keep < full_tl.len) {
                 out.Timeline = full_tl[full_tl.len - keep ..];
@@ -309,10 +388,19 @@ pub const Desktop = struct {
                 out.Timeline = snap.Timeline;
                 out.HasOlder = snap.HasOlder;
             }
-            const json_bytes = try std.json.Stringify.valueAlloc(a, out, .{ .emit_null_optional_fields = false });
-            if (json_bytes.len <= bootstrap_cache.max_snapshot_bytes) return json_bytes;
-            a.free(json_bytes);
-            if (keep == 0) return null;
+            var writer = std.Io.Writer.fixed(storage);
+            if (std.json.Stringify.value(out, .{ .emit_null_optional_fields = false }, &writer)) {
+                return try a.realloc(storage, writer.end);
+            } else |err| switch (err) {
+                error.WriteFailed => if (storage.len < limit) {
+                    storage = try a.realloc(storage, limit);
+                    continue;
+                },
+            }
+            if (keep == 0) {
+                a.free(storage);
+                return null;
+            }
             keep = if (keep > 1) keep / 2 else 0;
         }
     }
@@ -399,12 +487,11 @@ pub const Desktop = struct {
         };
     }
     pub fn deinit(d: *Desktop) void {
+        d.clearWave();
+        _ = d.dock_icon.finish(null);
         if (d.window != null) platform.setNotificationHandlers(null, null, null, null);
         d.fs_watcher.deinit();
-        if (d.starter) |t| {
-            t.join();
-            d.starter = null;
-        }
+        d.joinStarter();
         if (d.os_fonts_thread) |t| {
             t.join();
             d.os_fonts_thread = null;
@@ -694,6 +781,10 @@ pub const Desktop = struct {
         try d.ensure(.startup);
     }
     pub fn attachEarlyWorker(d: *Desktop, worker: *app.worker.AsyncWorker, snapshot_ticket: ?u64, files_ticket: ?u64) !void {
+        d.adoptWorker(worker, snapshot_ticket, files_ticket);
+        try d.ensure(.startup);
+    }
+    fn adoptWorker(d: *Desktop, worker: *app.worker.AsyncWorker, snapshot_ticket: ?u64, files_ticket: ?u64) void {
         d.worker = worker;
         if (snapshot_ticket) |ticket| {
             d.store.pending_snapshot = ticket;
@@ -705,7 +796,22 @@ pub const Desktop = struct {
                 d.pane.files.files_refreshing = true;
             }
         }
-        try d.ensure(.startup);
+    }
+    fn joinStarter(d: *Desktop) void {
+        const thread = d.starter orelse return;
+        thread.join();
+        d.starter = null;
+        const early = d.early_start orelse return;
+        d.early_start = null;
+        d.start_error = early.err;
+        if (early.worker) |worker| {
+            early.worker = null;
+            // A user can switch projects or threads while a slow daemon is
+            // starting. Never let its original ticket replace that selection.
+            const current = std.mem.eql(u8, d.store.active_thread, early.thread_id) and
+                std.mem.eql(u8, d.store.active_project, early.project);
+            d.adoptWorker(worker, if (current) early.snapshot else null, if (current) early.files else null);
+        }
     }
     const Launch = enum { startup, restart, recover };
 
@@ -733,10 +839,7 @@ pub const Desktop = struct {
     /// Close our worker/terminal sockets first, then shut down the backend daemon iff it has no
     /// active tasks/runs/terminals and no other connected clients.
     pub fn shutdownDaemonIfIdle(d: *Desktop) void {
-        if (d.starter) |t| {
-            t.join();
-            d.starter = null;
-        }
+        d.joinStarter();
         data.stopTerminal(d);
         if (d.worker) |worker| {
             worker.destroy();
@@ -747,12 +850,14 @@ pub const Desktop = struct {
     }
     pub fn drain(d: *Desktop) !void {
         d.awakened = false;
+        if (@import("builtin").os.tag == .macos and d.dock_icon.thread != null and d.dock_icon.ready.load(.acquire)) {
+            if (d.window) |wnd| d.syncAppIcon(wnd, d.c.palette);
+        }
         if (d.work.images) |*cache| {
             if (cache.takeRedraw()) d.c.requestFrame();
         }
-        if (d.starter != null and d.start_done.load(.acquire)) {
-            d.starter.?.join();
-            d.starter = null;
+        if (d.starter != null and (if (d.early_start) |early| early.done.load(.acquire) else d.start_done.load(.acquire))) {
+            d.joinStarter();
             if (d.start_error) |err| {
                 if (d.restart_phase == .launching) {
                     d.restart_phase = .idle;
@@ -771,7 +876,7 @@ pub const Desktop = struct {
                     d.reconnect_deadline_ms = std.Io.Clock.awake.now(d.io).toMilliseconds() + 15_000;
                 }
                 d.store.refresh_info = true;
-                d.store.refresh_snapshot = true;
+                if (d.store.pending_snapshot == null) d.store.refresh_snapshot = true;
                 d.store.refresh_settings = true;
                 if (d.catalog.runtimes.len == 0) d.catalog.catalog_refresh = true;
                 d.pane_reload_retries = 0;
@@ -1104,7 +1209,6 @@ pub const Desktop = struct {
         prefs.Project = next_project;
         prefs.Thread = next_thread;
         d.history_at_top = false;
-        d.pending_history_target_seq = 0;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
         if (d.worker) |q| d.store.submitPendingSelections(q) catch |err| if (err != error.Stopped) return err;
         d.files_refresh_ticket = 0;
@@ -1120,29 +1224,12 @@ pub const Desktop = struct {
         }
         try data.scopeChanged(d, same_workspace, project_changed);
     }
-    pub fn loadOlderHistory(d: *Desktop) !void {
-        return d.loadOlderHistoryInternal(0);
-    }
     pub fn loadOlderHistoryToSeq(d: *Desktop, target_seq: i64) !void {
-        if (target_seq <= 0) return;
-        d.pending_history_target_seq = target_seq;
-        const store = &d.store;
-        if (store.oldest_seq > 0 and target_seq >= store.oldest_seq) {
-            d.pending_history_target_seq = 0;
-            return;
-        }
-        return d.loadOlderHistoryInternal(target_seq);
-    }
-    fn loadOlderHistoryInternal(d: *Desktop, min_seq: i64) !void {
-        const store = &d.store;
-        if (!store.has_older or store.loading_older or store.oldest_seq <= 0 or store.active_thread.len == 0) return;
-        store.pending_history = try d.submit("history", app.protocol.HistoryParams{
-            .ThreadID = store.active_thread,
-            .Before = store.oldest_seq,
-            .MinSeq = min_seq,
-            .Limit = 80,
-        });
-        store.loading_older = true;
+        // The navigator owns its target until the complete timeline arrives.
+        // A zero target is the explicit retry action after a transport error.
+        if (d.store.timeline_pending or target_seq >= d.store.oldest_seq) return;
+        const queue = d.worker orelse return error.DaemonOffline;
+        d.store.requestHistory(queue);
         d.c.requestFrame();
     }
 
@@ -1174,14 +1261,34 @@ pub const Desktop = struct {
         const windows = @import("builtin").os.tag == .windows;
         const dpi: u32 = if (windows) wnd.dpi else 0;
         const key = (dpi << 8) | (@as(u32, @backingInt(pal.preset)) << 1) | @intFromBool(pal.dark);
+        if (@import("builtin").os.tag == .macos) {
+            if (d.dock_icon.thread != null) {
+                if (!d.dock_icon.ready.load(.acquire)) return;
+                if (d.dock_icon.finish(key)) |rgba| {
+                    defer std.heap.page_allocator.free(rgba);
+                    wnd.setAppIcon(rgba, 256, 256);
+                    d.last_app_icon_key = key;
+                    return;
+                }
+                // Don't retry a failed allocation on every wake.
+                if (d.dock_icon.key == key) return;
+            }
+            if (d.last_app_icon_key == key) return;
+            if (d.dock_icon.start(key, pal, wnd)) |_| return else |_| {}
+            // If no thread could be started, use the synchronous path below.
+        }
         if (d.last_app_icon_key == key) return;
+        // The Dock icon's supersampled SVG uses three multi-MiB scratch
+        // images just once per theme. Return their pages to macOS as soon
+        // as AppKit has copied the final 256 px icon.
+        const icon_allocator = if (@import("builtin").os.tag == .macos) std.heap.page_allocator else d.a;
         // Task Manager reads the small window icon independently of the
         // executable icon. Rasterize at both native sizes, including on DPI changes.
         for (0..if (windows) @as(usize, 2) else 1) |index| {
             const small = index == 1;
             const icon_size: u16 = if (windows) wnd.iconSize(small) else 256;
             const rgba = rich.kephal_brand.rasterizeAppIcon(
-                d.a,
+                icon_allocator,
                 icon_size,
                 colorToRgb(brandAccent(pal)),
                 colorToRgb(pal.canvas),
@@ -1189,7 +1296,7 @@ pub const Desktop = struct {
                 pal.dark,
                 @import("builtin").os.tag == .macos,
             ) catch return;
-            defer d.a.free(rgba);
+            defer icon_allocator.free(rgba);
             if (windows) wnd.setWindowIcon(rgba, icon_size, small) else wnd.setAppIcon(rgba, icon_size, icon_size);
         }
         if (windows and !wnd.smoke) {
@@ -1340,7 +1447,9 @@ pub const Desktop = struct {
         var tnum_layout = d.c.text.layoutLines(d.c.temp(), "· 0123456789", .{ .px = 11 * scale, .tnum = true }, 0, .none, false) catch null;
         if (tnum_layout) |*l| l.deinit();
 
-        if (d.c.renderer) |r| r.prewarmOverlayPipelines();
+        if (@hasDecl(draw.gpu.Renderer, "prewarmOverlayPipelines")) {
+            if (d.c.renderer) |r| r.prewarmOverlayPipelines();
+        }
     }
     /// Post-Frame-1 warmup off the critical startup path: starts async OS font
     /// enumeration and pre-rasterizes Settings nav/Appearance and Model Picker
@@ -1611,8 +1720,13 @@ pub const Desktop = struct {
         }
         try c.platformEvent(ev);
     }
+    pub fn needsWaveFrame(d: *const Desktop) bool {
+        if (d.wave_origin != null) return true;
+        const wave = d.wave orelse return false;
+        return !wave.composited or wave.new == 0;
+    }
     pub fn frameRequested(d: *Desktop) bool {
-        return d.c.needsFrame() or d.wave != null or d.wave_origin != null;
+        return d.c.needsFrame() or d.needsWaveFrame();
     }
     fn wallpaperPaint(d: *Desktop) !void {
         const c = d.c;
@@ -1831,12 +1945,18 @@ pub const Desktop = struct {
             .studio => try studio.paint(c, bounds, &d.studio),
             .workspace => {
                 const ws_t0 = c.beginLap();
+                const pane_start = c.scene.items.items.len;
                 const can_cache = d.workspaceCanCache();
                 const ws_sig = if (can_cache) d.workspaceIslandSig() else 0;
                 if (!(can_cache and try c.tryReplayIsland(wb.id("island.workspace"), bounds, ws_sig))) {
                     const rec = if (can_cache) c.beginIslandRecord(wb.id("island.workspace"), bounds, ws_sig) else w.IslandRecorder{};
                     try workspace.paintOnGlass(c, bounds, &d.pane);
                     try c.finishIslandRecord(rec);
+                }
+                if (c.scene.scroll_blit) |*scroll| {
+                    const pane_end = c.scene.items.items.len;
+                    if (!scroll.sidebar and !d.work.workspace_overlay and pane_start >= scroll.end and pane_end > pane_start)
+                        scroll.workspace = .{ .first = pane_start, .end = pane_end };
                 }
                 c.endLap(.workspace, ws_t0);
             },
@@ -1848,7 +1968,7 @@ pub const Desktop = struct {
         }
     }
 
-    fn clearWave(d: *Desktop) void {
+    pub fn clearWave(d: *Desktop) void {
         if (d.wave) |w_state| {
             if (d.c.renderer) |r| {
                 if (w_state.old != 0) r.resources.drop(w_state.old) catch {};
@@ -1861,8 +1981,8 @@ pub const Desktop = struct {
     fn effect(c: *w.UiContext) !void {
         const d: *Desktop = @ptrCast(@alignCast(c.user_data.?));
         const tr = &d.wave.?;
-        if (tr.new == 0) tr.new = try c.scene.captureCanvas(c.renderer.?, tr.new_canvas);
-        const t: f32 = @floatCast(std.math.clamp((c.now - tr.start) / 0.38, 0, 1));
+        if (tr.new == 0) tr.new = try c.scene.captureThemeBackdrop(c.renderer.?, tr.new_canvas);
+        const t: f32 = @floatCast(std.math.clamp((c.now - tr.start) / Wave.duration, 0, 1));
         if (t >= 1) {
             d.clearWave();
             return;
@@ -1872,13 +1992,17 @@ pub const Desktop = struct {
         c.scene.reset(d.size.w, d.size.h, c.palette.canvas);
         const dx = @max(tr.origin[0], num(d.size.w) - tr.origin[0]);
         const dy = @max(tr.origin[1], num(d.size.h) - tr.origin[1]);
-        const alpha = (1 - t) * (1 - t) * @min(1, t * 8);
+        // A native reveal animates the mask itself. Keep the draw command
+        // stable on intervening frames and wake once to retire the two trees.
+        if (tr.composited) c.scheduleRefresh(tr.start + Wave.duration - c.now);
+        const alpha = if (tr.composited) 1 else (1 - t) * (1 - t) * @min(1, t * 8);
+        const progress = if (tr.composited) 1 else ui.theme.themeWaveEase(t);
         const ring_k: f32 = if (c.palette.dark) 0.34 else 0.30;
-        try c.scene.themeWave(tr.new, tr.old, tr.origin, ui.theme.themeWaveEase(t) * (@sqrt(dx * dx + dy * dy) + 28 * c.scale), alpha, ui.theme.withAlpha(c.palette.accent, ring_k * alpha), ui.theme.withAlpha(c.palette.accent, 0.09 * alpha), c.serial, c.scale);
+        try c.scene.themeWave(tr.new, tr.old, tr.origin, progress * (@sqrt(dx * dx + dy * dy) + 28 * c.scale), alpha, ui.theme.withAlpha(c.palette.accent, ring_k * alpha), ui.theme.withAlpha(c.palette.accent, 0.09 * alpha), if (tr.composited) tr.new else c.serial, c.scale);
         d.wave_frames += 1;
     }
-    /// Reclaim idle GPU scratch (including the full-window frozen backdrop) and
-    /// stale off-screen text flows after the window settles to 0-FPS idle.
+    /// Reclaim idle GPU scratch and stale off-screen text flows. A mounted
+    /// chat still needs the displayed prefix and its visible ring.
     /// Keep `c.arena` and `c.input_arena` intact while visible so interactive
     /// text selection hit-testing and queued events never dangle.
     pub fn reclaimIdle(d: *Desktop) void {
@@ -1887,8 +2011,9 @@ pub const Desktop = struct {
             if (d.wave == null) {
                 if (d.work.images) |*cache| cache.trim(r, d.c);
                 r.trimIdle(2, true);
-                r.releaseIdleBackdrop();
-                d.c.cache.scroll_blit_valid = false;
+                const mounted = if (@hasDecl(ui.scene.gpu.Renderer, "retainsChatBase")) r.retainsChatBase() else false;
+                if (!mounted) r.releaseIdleBackdrop();
+                if (!mounted or !r.hasScrollLayer()) d.c.cache.scroll_blit_valid = false;
             }
         }
         d.c.text.trimIdle();
@@ -1902,6 +2027,7 @@ pub const Desktop = struct {
     /// Reclaim recreatable GPU targets and CPU layout caches when the window is
     /// minimized, occluded, hidden, or screen-locked.
     pub fn reclaimBackground(d: *Desktop) void {
+        d.clearWave();
         if (d.c.renderer) |r| r.reclaimBackground();
         d.pane.browser.trimFrames(true);
         d.c.cache.scroll_blit_valid = false;
@@ -1948,13 +2074,17 @@ pub const Desktop = struct {
                 var previous = c.root.scene;
                 previous.items.items = previous.items.items[0..@min(d.backdrop_items, previous.items.items.len)];
                 const new_canvas: u64 = if (d.wave) |current| 3 - current.new_canvas else 2;
-                const old = if (d.wave) |current|
-                    (if (current.new != 0) current.new else try previous.captureCanvas(r.?, 1))
-                else
-                    try previous.captureCanvas(r.?, 1);
+                const composited = @hasDecl(draw.gpu.Renderer, "compositesThemeWave") and r.?.compositesThemeWave();
+                const old = if (d.wave) |current| blk: {
+                    // A second click promotes the current destination. Keep
+                    // its handle alive and discard the superseded source.
+                    if (current.new == 0) break :blk current.old;
+                    if (current.old != current.new) r.?.resources.drop(current.old) catch {};
+                    break :blk current.new;
+                } else try previous.captureThemeBackdrop(r.?, 1);
                 const ox = std.math.clamp(if (p.x >= 0) p.x else 28.0, 1.0, @max(1.0, num(width) / scale - 1.0));
                 const oy = std.math.clamp(if (p.y >= 0) p.y else @max(1.0, num(height) / scale - 56.0), 1.0, @max(1.0, num(height) / scale - 1.0));
-                d.wave = .{ .old = old, .new_canvas = new_canvas, .start = now, .origin = .{ ox * scale, oy * scale } };
+                d.wave = .{ .old = old, .new_canvas = new_canvas, .start = now, .origin = .{ ox * scale, oy * scale }, .composited = composited };
             }
             d.wave_origin = null;
         }
@@ -2008,7 +2138,7 @@ pub const Desktop = struct {
             d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));
             d.refresh_change_summary = false;
         }
-        const needs_backdrop = if (d.wave) |wave| wave.new == 0 or now >= wave.start + 0.38 else true;
+        const needs_backdrop = if (d.wave) |wave| wave.new == 0 or now >= wave.start + Wave.duration else true;
         const bk_t0 = c.beginLap();
         if (needs_backdrop) {
             const bk_sig = d.backdropIslandSig();
@@ -2044,24 +2174,20 @@ pub const Desktop = struct {
         defer d.work.bots = .{};
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
         if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
-        if (d.work.mode == .chat and !d.stageTerminal() and !d.overlay()) {
+        // Bot conversations use their own paged API. Ordinary conversations
+        // have no scrolling, gap or return-to-bottom history requests.
+        if (d.work.bot_active and d.work.mode == .chat and !d.stageTerminal() and !d.overlay()) {
             const list = &d.work.timeline.list;
-            const more = if (d.work.bot_active) d.bots.has_older else d.store.has_older;
-            const loading = if (d.work.bot_active) d.bots.pending == .paging else d.store.loading_older;
-            const reading_history = more and !list.following_bottom;
-            const at_top = reading_history and list.scroll_y < 1;
-            // Fetch during the last viewport of upward input. A stationary
-            // reader must not trigger a cascade of pages after a prepend.
-            const near_top = reading_history and @min(list.scroll_y, list.target_y) <= list.viewport_h;
-            if (near_top and d.worker != null and !loading) {
-                const scroll_up = for (c.events.items) |ev| {
-                    if (ev.target == wb.id("chat.list") and ev.input == .scroll and ev.input.scroll.dy < 0) break true;
-                } else false;
-                if ((at_top and !d.history_at_top) or scroll_up) {
-                    const request = if (d.work.bot_active) bots.loadOlder(d) else d.loadOlderHistory();
-                    request catch |err| d.notice(@errorName(err));
-                }
-            }
+            const nav = &d.work.timeline.navigator;
+            const dy = for (c.events.items) |ev| {
+                if (ev.target == wb.id("chat.list") and ev.input == .scroll) break ev.input.scroll.dy;
+            } else 0;
+            const reading = d.bots.has_older and !list.following_bottom;
+            const at_top = reading and list.scroll_y < 1;
+            const arrived = dy == 0 and at_top and !d.history_at_top and list.maxScroll() > 0;
+            if (d.worker != null and d.bots.pending != .paging and nav.scroll == null and nav.pending_jump_seq == 0 and
+                !nav.dragging and reading and @min(list.scroll_y, list.target_y) <= list.viewport_h and (arrived or dy < 0))
+                bots.loadOlder(d) catch |err| d.notice(@errorName(err));
             d.history_at_top = at_top;
         }
         if (d.work.mode != .chat) try d.paintSurface(d.work.content_rect, d.work.stage_rect, .studio);
@@ -2155,6 +2281,7 @@ pub const Desktop = struct {
         // Periodically reclaim stale offscreen clip masks, scroll-blit caches,
         // and transient blur/upload buffers without invalidating caller-owned textures.
         if (r) |renderer| if (renderer.cb == null and d.wave == null) {
+            if (d.work.images) |*cache| cache.trimLocal(renderer, c);
             if (c.serial % 60 == 0 or now - d.last_mem_trim_at >= 2.0) {
                 const scroll_idle = c.scene.scroll_blit == null and now - d.last_scroll_blit_at >= 2.5;
                 d.pane.browser.trimFrames(false);
@@ -2162,7 +2289,13 @@ pub const Desktop = struct {
                 // Age by recently rendered frames, including during a live run.
                 // A 1 Hz status update should not pin old full-size masks for minutes.
                 renderer.trimIdle(30, scroll_idle);
-                d.work.timeline.markdown.trimStaleFlows(c.serial, 30);
+                d.work.timeline.markdown.trimStaleFlows(c.serial, if (@import("builtin").os.tag == .macos) 12 else 30);
+                if (@import("builtin").os.tag == .macos and renderer.retainsChatBase() and
+                    now - d.last_alloc_reclaim_at >= 1.8)
+                {
+                    platform.reclaimAllocatorMemory();
+                    d.last_alloc_reclaim_at = now;
+                }
                 d.last_mem_trim_at = now;
             }
         };
@@ -2233,8 +2366,6 @@ pub const Desktop = struct {
     }
 };
 
-pub const loadOlderHistory = Desktop.loadOlderHistory;
-
 test "theme waves keep the root draw lists alive across frame arena resets" {
     const t = std.testing;
     var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
@@ -2258,35 +2389,62 @@ test "theme waves keep the root draw lists alive across frame arena resets" {
     try t.expectEqual(3, d.wave_frames);
 }
 
-test "first terminal transition animates without compiling another Metal pipeline and settles" {
+test "Dock icon worker discards superseded palettes and joins on shutdown" {
+    if (@import("builtin").os.tag != .macos) return;
+    const t = std.testing;
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.dock_icon.start(1, d.c.palette, null);
+    try t.expect(d.dock_icon.finish(2) == null);
+    try t.expect(d.dock_icon.pixels == null);
+    try d.dock_icon.start(2, d.c.palette, null);
+    const pixels = d.dock_icon.finish(2) orelse return error.MissingIcon;
+    defer std.heap.page_allocator.free(pixels);
+    try t.expectEqual(256 * 256 * 4, pixels.len);
+    try d.dock_icon.start(3, d.c.palette, null);
+}
+
+test "composited theme waves wait for one cleanup deadline while retaining a stable scene" {
+    const t = std.testing;
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.size = .{ .w = 800, .h = 600 };
+    d.wave = .{ .old = 101, .new = 102, .origin = .{ 70, 30 }, .start = 1, .composited = true };
+    const c = d.c;
+    c.user_data = &d;
+    c.scheduler.window_visible = true;
+    try t.expect(!d.needsWaveFrame());
+    for ([_]f64{ 1, 1.2, 1.4 }, 0..) |now, i| {
+        try c.beginFrame(800, 600, 1, now);
+        try Desktop.effect(c);
+        if (i < 2) {
+            try t.expectApproxEqAbs(1 + Wave.duration, c.next_wake_at, 1e-6);
+            try t.expectEqual(@as(u64, 102), c.scene.items.items[0].revision);
+            try t.expect(c.scene.waves.items[0].radius > 800);
+        } else {
+            try t.expect(d.wave == null);
+            try t.expectEqual(@as(f64, 0), c.next_wake_at);
+        }
+        _ = try c.finishFrame(false);
+    }
+}
+
+test "first terminal transition animates and settles after a delayed paint" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const t = std.testing;
-    const renderer = draw.gpu.Renderer.open(null, 2000, 1420, 2) catch |err| switch (err) {
-        error.NoMetalDevice => return error.SkipZigTest,
-        else => return err,
-    };
+    const renderer = try draw.gpu.Renderer.open(null, 2000, 1420, 2);
     defer renderer.close();
     var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, renderer);
     defer d.deinit();
     d.bind(null);
     d.system_reduce_motion = false;
     _ = try d.frame(2000, 1420, 2, 0, false);
-    // An on-screen window uses the copy pipeline on its first present.
-    _ = try renderer.shaders.get(.{ .program = .blit });
     d.warmupSettingsUi();
-    try t.expect(renderer.blur_warmup.thread != null);
-    for (0..5000) |_| {
-        if (renderer.blur_warmup.ready.load(.acquire)) break;
-        try t.io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.WarmupTimeout;
     _ = try d.frame(2000, 1420, 2, 1, false);
-    try t.expect(renderer.shaders.scroll_down_horiz_pipeline != null and renderer.shaders.scroll_blur_v_pipeline != null);
-    const pipelines = renderer.shaders.pipelines.count();
     try d.setSurface(.cli);
     // A delayed first paint must not consume the whole 200 ms transition.
     for ([_]f64{ 1.350, 1.414, 1.494, 1.574, 1.67, 1.9 }, 0..) |now, i| {
         _ = try d.frame(2000, 1420, 2, now, false);
-        try t.expectEqual(pipelines, renderer.shaders.pipelines.count());
         const stage = (try d.c.memory(wb.id("stage.trans"))).tween.?;
         if (i == 0) {
             try t.expect(stage.value == 0 and d.c.animationRate() > 0);
@@ -2336,6 +2494,33 @@ test "Windows runtime monitor samples real D3D11 GPU utilization, adapter name, 
     try t.expect(second.device_gpu_percent != null);
     try t.expect(second.device_gpu_percent.? >= 0 and second.device_gpu_percent.? <= 100.0);
     try t.expect(second.total_gpu_percent > 0 and second.total_gpu_percent <= 100.0);
+}
+
+test "a late startup cannot attach old snapshot and explorer tickets to a new selection" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    var early = EarlyStart{ .project = "p", .thread_id = "first", .snapshot = 123, .files = 456 };
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false, .dir = dir }, null);
+    defer d.deinit();
+    d.work.workspace_open = true;
+    d.pane.tab = .files;
+    try d.store.select("p", "second");
+    early.worker = try app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = dir }, null, null);
+    defer if (early.worker) |worker| worker.destroy();
+    d.starter = try std.Thread.spawn(app.worker_thread, struct {
+        fn finish(state: *EarlyStart) void {
+            state.done.store(true, .release);
+        }
+    }.finish, .{&early});
+    d.early_start = &early;
+    d.joinStarter();
+    try t.expect(d.worker != null and early.worker == null);
+    try t.expect(d.store.pending_snapshot == null and d.store.refresh_snapshot);
+    try t.expectEqual(0, d.files_refresh_ticket);
+    try t.expectEqualStrings("second", d.store.active_thread);
 }
 
 test "desktop restart waits for a new daemon and leaves other clients' replacement running" {
@@ -2615,6 +2800,24 @@ test "cold start with file explorer open loads, recovers from startup races, and
         try t.expect(d.pane.files.tree_visible.items.len >= 3);
         if (renderer) |r| try assertWorkspacePixels(r, &d, &now);
     }
+}
+
+test "bootstrap serialization bounds escaped output even when the latest tool entry alone exceeds the budget" {
+    const t = std.testing;
+    const limit = bootstrap_cache.max_snapshot_bytes;
+    const storage = try t.allocator.alloc(u8, limit);
+    defer t.allocator.free(storage);
+    var bounded = std.heap.FixedBufferAllocator.init(storage);
+    const bytes = try t.allocator.alloc(u8, limit / 4);
+    defer t.allocator.free(bytes);
+    @memset(bytes, 1); // Each byte encodes as six JSON bytes.
+    const encoded = (try Desktop.serializeBootstrapSnapshotAlloc(bounded.allocator(), .{
+        .Timeline = &.{.{ .Kind = "tool", .OutputTail = bytes }},
+    })) orelse return error.ExpectedCompactBootstrap;
+    const parsed = try app.protocol.parse(app.protocol.Snapshot, t.allocator, encoded);
+    defer parsed.deinit();
+    try t.expect(parsed.value.HasOlder);
+    try t.expectEqual(0, parsed.value.Timeline.?.len);
 }
 
 test "serializeBootstrapSnapshotAlloc trims oversized timelines to compact recent tail under max_snapshot_bytes" {

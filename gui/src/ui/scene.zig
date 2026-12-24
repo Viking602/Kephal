@@ -70,6 +70,12 @@ const Item = struct {
     sample_key: u64 = 0,
     region_slot: ?usize = null,
     uniform_blur: bool = false,
+    // Keep the boundary with the commands, including when replaying an
+    // island after the sidebar added a shadow in front of it.
+    island_part: enum { none, button, progress, sidebar_nav, thread_list, file_highlight, file_action, title_control } = .none,
+    // Zero denotes the list background. Running ink can change even
+    // when the row and all of its neighbours have stayed in place.
+    row_top: u16 = 0,
     sample_color: ?Vec4 = null,
     sample_change: ?Box = null,
     overlay_start: ?usize = null,
@@ -108,6 +114,11 @@ fn findPrevEffect(prev: []const CachedEffect, slot: usize) ?CachedEffect {
 pub const ScrollBlit = struct {
     pub const prefetch_px = 256;
 
+    fn bandHeight(view: Box) i32 {
+        if (comptime @hasDecl(R, "scrollBandHeight")) return @intCast(R.scrollBandHeight(@intCast(view.right - view.left)));
+        return prefetch_px;
+    }
+
     first: usize,
     end: usize,
     rect: Box,
@@ -121,7 +132,36 @@ pub const ScrollBlit = struct {
     live: bool = false,
     sidebar: bool = false,
     row_clip: usize = none,
+    // The composer covers the last few rows at the live tail. Reserve
+    // space for them without extending paint, hit testing or glass inputs.
+    max_bottom: i32 = 0,
+    // At the very top the list stops painting under the header. Preserve
+    // that clip and use the same physical row for the first line.
+    min_top: ?i32 = null,
     decoration_tick: ?f64 = null,
+    scroll_transition: bool = false,
+    activity_len: usize = 0,
+    navigation_len: usize = 0,
+    activity_shadow_len: usize = 0,
+    // Original scene indices, before replacing the list with ring quads.
+    foreground: ?struct { dock: usize, header: usize } = null,
+    header_stats: ?struct { first: usize, end: usize } = null,
+    workspace: ?struct { first: usize, end: usize } = null,
+
+    fn ringTop(sb: ScrollBlit, view: Box) i32 {
+        return @min(sb.min_top orelse view.top, view.top);
+    }
+
+    fn ringY(sb: ScrollBlit, view: Box) i32 {
+        return sb.scroll_y_px +| (view.top - sb.ringTop(view));
+    }
+
+    fn ringHeight(sb: ScrollBlit, r: *const R, view: Box) u32 {
+        const h: u32 = @intCast(view.bottom - view.top);
+        if (comptime !@hasDecl(R, "scrollRingHeight")) return h;
+        const extra: u32 = @intCast(@max(0, sb.max_bottom - view.bottom) + (view.top - sb.ringTop(view)));
+        return r.scrollRingHeight(@intCast(view.right - view.left), h, extra, sb.decoration_tick != null);
+    }
 };
 
 // Align bands to the content, so a scroll only shifts the index of an unchanged band.
@@ -137,7 +177,7 @@ const ScrollBands = struct {
 
     fn init(view: Box, y: i32, row_clip: usize) ScrollBands {
         const h = view.bottom - view.top;
-        const height = @max(if (row_clip == none) @as(i32, 32) else ScrollBlit.prefetch_px, @divFloor(h + count - 1, count));
+        const height = @max(if (row_clip == none) @as(i32, 32) else ScrollBlit.bandHeight(view), @divFloor(h + count - 1, count));
         const phase = @mod(y, height);
         return .{ .height = height, .phase = phase, .first = @divFloor(y, height), .len = @divFloor(h + phase + height - 1, height), .row_clip = row_clip };
     }
@@ -305,6 +345,9 @@ pub const Cache = struct {
 pub const Atlases = struct {
     mask: u64 = 0,
     color: u64 = 0,
+    // Borrowed from the text engine between prepare() and render() only.
+    coverage: []const u8 = &.{},
+    rgba: []const u8 = &.{},
     mask_size: [2]u32 = .{ 1, 1 },
     color_size: [2]u32 = .{ 1, 1 },
     // Append-only sheets retain their first handle as a content identity
@@ -373,9 +416,12 @@ pub const Scene = struct {
     // scrolling, even when a later glass layer needs a new sample every frame.
     scroll_base: ?usize = null,
     scroll_blit: ?ScrollBlit = null,
+    sidebar_activity: ?struct { first: usize, end: usize } = null,
     sample_change: ?Box = null,
     moving_column: ?struct { first: usize, right: i32 } = null,
     overlay_pose: ?OverlayPose = null,
+    overlay_rows: ?struct { first: usize, end: usize, viewport: Box } = null,
+
     // Running count of animating stream-reveal glyphs in this frame for adaptive tap/mosaic budgeting.
     stream_reveal_glyphs: u32 = 0,
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
@@ -612,6 +658,7 @@ pub const Scene = struct {
         try s.items.ensureUnusedCapacity(s.a, overlay.items.items.len);
         try s.stops.ensureUnusedCapacity(s.a, overlay.stops.items.len);
         try s.waves.ensureUnusedCapacity(s.a, overlay.waves.items.len);
+        if (overlay.overlay_rows) |rows| s.overlay_rows = .{ .first = item_base + rows.first, .end = item_base + rows.end, .viewport = rows.viewport };
         s.stops.appendSliceAssumeCapacity(overlay.stops.items);
         s.waves.appendSliceAssumeCapacity(overlay.waves.items);
         const full = Box.full(s.width, s.height);
@@ -1142,7 +1189,10 @@ pub const Scene = struct {
         return prefix[0..s.scroll_base.?];
     }
     fn canLayerOverlay(s: *const Scene, op: OverlayPose) ?Box {
-        if (op.start_item == 0 or op.end_item != s.items.items.len or s.moving_column != null) return null;
+        if (op.start_item == 0 or op.end_item != s.items.items.len) return null;
+        // A tagged topmost overlay prevents both scroll collapsing and column
+        // reordering. Animated sidebar pixels stay in the ordinary base damage.
+        if (s.moving_column != null and s.items.items[op.end_item - 1].overlay_start == null) return null;
         const full_box = Box.full(s.width, s.height);
         var bounds_box = std.mem.zeroes(Box);
         for (s.items.items[op.start_item..op.end_item], op.start_item..) |it, idx| {
@@ -1168,10 +1218,152 @@ pub const Scene = struct {
         c.last_compile_ticks = 0;
         c.last_submit_ticks = 0;
         var frame = s.*;
+        defer s.atlases.coverage = &.{};
+        defer s.atlases.rgba = &.{};
         defer if (frame.overlay_pose == null) {
             s.overlay_pose = null;
         };
-        return frame.renderCached(a, r, c, present);
+        if (comptime @hasDecl(R, "supports_ca_layers")) {
+            if (present and frame.overlay_pose != null) {
+                if (try frame.renderScrollOverlay(a, r, c)) |mode| return mode;
+            }
+        }
+        const mode = try frame.renderCached(a, r, c, present);
+        if (comptime @hasDecl(R, "supports_ca_layers")) {
+            if (present and r.closeScrollOverlay() and mode == .unchanged) return .hit;
+        }
+        return mode;
+    }
+
+    fn overlayPose(op: OverlayPose) R.LayerPose {
+        return .{
+            .tx = op.tx,
+            .ty = op.ty,
+            .sx = op.sx,
+            .sy = op.sy,
+            .pivot_x = op.pivot_x,
+            .pivot_y = op.pivot_y,
+            .opacity = op.opacity,
+        };
+    }
+
+    fn scrollAtlas(s: *const Scene) R.ScrollAtlas {
+        return .{
+            .handle = s.atlases.mask,
+            .coverage = s.atlases.coverage,
+            .w = s.atlases.mask_size[0],
+            .h = s.atlases.mask_size[1],
+            .color = .{
+                .handle = s.atlases.color,
+                .rgba = s.atlases.rgba,
+                .w = s.atlases.color_size[0],
+                .h = s.atlases.color_size[1],
+            },
+        };
+    }
+
+    // A popover can have a tooltip above it. Each samples the surfaces
+    // immediately underneath it, and each keeps its own animation.
+    const Floating = struct {
+        area: Box,
+        list: gpu.DrawList,
+        lens: R.LensSpec,
+        geom: u64,
+        rows: ?struct { area: Box, list: gpu.DrawList, key: u64 } = null,
+    };
+
+    fn compileFloating(s: *Scene, a: A, r: *R, first: usize, end: usize) !?Floating {
+        if (first == 0 or end <= first or end > s.items.items.len) return null;
+        const items = s.items.items[first..end];
+        for (items) |it| if (it.overlay_start != first) return null;
+        // Tooltips emit the same rounded cutout before the glass. Match
+        // the standard popover batch order without changing the caller.
+        const shadow_first = items.len >= 2 and items[0].classes == 8 and items[0].i.params[1] == 0 and
+            items[1].effect == 1 and std.meta.eql(items[0].i.uv, items[1].i.rect) and std.meta.eql(items[0].i.radii, items[1].i.radii);
+        if (shadow_first) std.mem.swap(Item, &items[0], &items[1]);
+        defer if (shadow_first) std.mem.swap(Item, &items[0], &items[1]);
+        if (items[0].effect != 1) return null;
+        var frame = s.*;
+        frame.items.items.len = end;
+        const region = frame.canLayerOverlay(.{ .start_item = first, .end_item = end, .start_clip = 0, .end_clip = 0 }) orelse return null;
+        if (region.pixels() > 1536 * 1024) return null;
+        const sigs = s.computeAtlasSigs();
+        var cut = items.len;
+        if (s.overlay_rows) |rows| {
+            if (rows.first > first and rows.first < end and rows.end == end and rows.viewport.pixels() <= 640 * 1024) {
+                cut = rows.first - first;
+                for (items[cut..]) |it| {
+                    const vis = it.area.intersect(s.clipBounds(it.clip));
+                    if (it.effect != 0 or (!vis.empty() and !std.meta.eql(vis, vis.intersect(rows.viewport)))) {
+                        cut = items.len;
+                        break;
+                    }
+                }
+            }
+        }
+        const geom = s.overlayLayerKeys(r, items[0..cut], region, sigs).geom;
+        var lens: ?R.LensSpec = null;
+        const list = try s.compileSubLayer(r, a, items[0..cut], region, &lens);
+        var out = Floating{ .area = region, .list = list, .geom = geom, .lens = lens orelse return null };
+        if (cut < items.len) {
+            const viewport = s.overlay_rows.?.viewport;
+            const h = R.panel_band_height;
+            const count: usize = @intCast(@divTrunc(region.bottom - region.top + h - 1, h));
+            if (count > 1 and count <= R.max_panel_bands) {
+                const keys = try a.alloc(u64, count);
+                @memset(keys, hash(0x70616e656c01, region));
+                for (items[0..cut]) |*it| {
+                    const visible = it.area.intersect(s.clipBounds(it.clip)).intersect(region);
+                    if (visible.empty()) continue;
+                    const k = s.keyWithSigs(r, it, sigs);
+                    const from: usize = @intCast(@divTrunc(visible.top - region.top, h));
+                    const to: usize = @intCast(@divTrunc(visible.bottom - region.top + h - 1, h));
+                    for (keys[from..to]) |*slot| slot.* = hash(slot.*, k);
+                }
+                out.lens.band_keys = keys;
+            }
+            out.rows = .{ .area = viewport, .list = try s.compileSubLayer(r, a, items[cut..], viewport, null), .key = s.clusterKeys(r, items[cut..], viewport, sigs).content };
+        }
+        return out;
+    }
+
+    fn renderScrollOverlay(s: *Scene, a: A, r: *R, c: *Cache) !?Mode {
+        const sb = s.scroll_blit orelse return null;
+        if (sb.sidebar or !sb.recompose_window or !r.shared_scroll or !r.retainsChatBase() or !r.canCompositeLayers()) return null;
+        const op = s.overlay_pose.?;
+        if (op.start_item == 0 or op.start_item < sb.end or op.end_item != s.items.items.len) return null;
+        const first = s.items.items[op.start_item - 1].overlay_start orelse op.start_item;
+        if (first < sb.end or first > op.start_item or first == 0 or s.items.items[first - 1].overlay_start != null) return null;
+        const nested = first != op.start_item;
+        const base = try s.compileFloating(a, r, first, if (nested) op.start_item else op.end_item) orelse return null;
+        const tip = if (nested) try s.compileFloating(a, r, op.start_item, op.end_item) orelse return null else null;
+        const atlas = s.scrollAtlas();
+        if (!R.supportsScrollOverlay(atlas, &base.list, &base.lens)) return null;
+        if (base.rows) |*rows| if (!R.supportsScrollOverlay(atlas, &rows.list, null)) return null;
+        if (tip) |*top| if (!R.supportsScrollOverlay(atlas, &top.list, &top.lens)) return null;
+
+        var below = s.*;
+        // Leave room for the four possible shadow slices. Save the
+        // borrowed slots rather than cloning the entire conversation.
+        var saved: [4]Item = undefined;
+        const borrowed = s.items.items[first..@min(first + saved.len, s.items.items.len)];
+        @memcpy(saved[0..borrowed.len], borrowed);
+        defer @memcpy(borrowed, saved[0..borrowed.len]);
+        below.items.items.len = first;
+        below.items.capacity = first + borrowed.len;
+        below.overlay_pose = null;
+        R.LayerTransaction.begin();
+        defer R.LayerTransaction.commit();
+        const mode = try below.renderCached(a, r, c, true);
+        const content = c.full orelse r.submission_id;
+        if (!try r.presentScrollOverlay(a, atlas, false, base.area, if (nested) .{} else overlayPose(op), base.geom, content, &base.list, &base.lens)) return null;
+        if (base.rows) |*rows| {
+            if (!try r.presentOverlayRows(atlas, rows.area, if (nested) .{} else overlayPose(op), rows.key, &rows.list)) return null;
+        } else r.closeOverlayRows();
+        if (tip) |*top| {
+            if (!try r.presentScrollOverlay(a, atlas, true, top.area, overlayPose(op), top.geom, content, &top.list, &top.lens)) return null;
+        } else r.closeScrollTooltip();
+        return if (mode == .unchanged) .hit else mode;
     }
 
     // Keep the chat and composer below the scrolling sidebar. Preserve overlap
@@ -1213,11 +1405,274 @@ pub const Scene = struct {
         s.moving_column = null;
     }
 
+    pub fn markNavigation(s: *Scene, first: usize) void {
+        for (s.items.items[first..]) |*it| it.island_part = .sidebar_nav;
+    }
+
+    const activity_ink = std.math.maxInt(u16);
+
+    pub fn markListRow(s: *Scene, first: usize, y: f32) void {
+        // Group by position in the list, independent of the viewport. Wrapping
+        // a very long list only starts a new band. Keys still check every item.
+        const top: u16 = @intFromFloat(@mod(@floor(y), 65534));
+        for (s.items.items[first..]) |*it| {
+            if (it.row_top != activity_ink) it.row_top = top + 1;
+        }
+    }
+
+    pub fn markThreadList(s: *Scene, first: usize, end: usize) void {
+        for (s.items.items[first..end]) |*it| it.island_part = .thread_list;
+    }
+
+    pub fn markFileOverlay(s: *Scene, first: usize, action: bool) void {
+        for (s.items.items[first..]) |*it| it.island_part = if (action) .file_action else .file_highlight;
+    }
+
+    pub fn markFileRefresh(s: *Scene, button: usize, progress: usize) void {
+        for (s.items.items[button..progress]) |*it| it.island_part = .button;
+        for (s.items.items[progress..]) |*it| it.island_part = .progress;
+    }
+
+    pub fn recordSidebarActivity(s: *Scene, first: usize) void {
+        if (first >= s.items.items.len) return;
+        for (s.items.items[first..]) |*it| it.row_top = activity_ink;
+        if (s.sidebar_activity) |*prev| {
+            prev.end = s.items.items.len;
+        } else {
+            s.sidebar_activity = .{ .first = first, .end = s.items.items.len };
+        }
+    }
+
+    // Keep sidebar controls and small thread lists independent of the
+    // scrolling chat. For tall lists fall back to the running row alone.
+    // Only disjoint items may change order.
+    // The frame borrows the scene's packet array. Move the small activity
+    // row to the foreground for this draw only, even on an error return.
+    const ActivityMove = struct {
+        first: usize = 0,
+        end: usize = 0,
+        row: []const Item = &.{},
+        nav: ?Group = null,
+        shadow: [4]struct { index: usize, value: Item } = undefined,
+        count: usize = 0,
+
+        fn restore(move: *const ActivityMove, items: []Item) void {
+            if (move.row.len == 0) return;
+            const n = move.count;
+            const past = move.first + move.row.len;
+            @memmove(items[past..move.end], items[move.first .. move.end - move.row.len]);
+            @memcpy(items[move.first..past], move.row);
+            if (move.nav) |nav| {
+                const n_nav = nav.end - nav.first;
+                @memmove(items[nav.end .. move.first + n_nav], items[nav.first..move.first]);
+                @memcpy(items[nav.first..nav.end], move.row[0..n_nav]);
+            }
+            for (move.shadow[0..n]) |pair| items[pair.index] = pair.value;
+            if (n != 0) @memmove(items[move.end .. items.len - n], items[move.end + n ..]);
+        }
+    };
+
+    const Group = struct { first: usize, end: usize };
+
+    fn sidebarInk(s: *const Scene, group: Group) ?Box {
+        var area = std.mem.zeroes(Box);
+        for (s.items.items[group.first..group.end]) |it| {
+            if (it.effect != 0 or it.overlay_start != null or it.flags & 6 != 0) return null;
+            const vis = it.area.intersect(s.clipBounds(it.clip));
+            if (!vis.empty()) area = if (area.empty()) vis else area.combine(vis);
+        }
+        const limit: i64 = if (s.items.items[group.first].island_part == .thread_list) 1600 * 1024 else 256 * 1024;
+        if (area.empty() or area.right > s.scroll_blit.?.rect.left or area.pixels() > limit) return null;
+        return area;
+    }
+    fn sidebarGroup(s: *const Scene, limit: usize, part: @FieldType(Item, "island_part")) ?Group {
+        const before = s.items.items[0..limit];
+        const first = for (before, 0..) |it, i| {
+            if (it.island_part == part) break i;
+        } else return null;
+        var end = first + 1;
+        while (end < limit and before[end].island_part == part) end += 1;
+        return .{ .first = first, .end = end };
+    }
+
+    fn liftSidebarActivity(s: *Scene, a: A, move: *ActivityMove) !void {
+        const sb = s.scroll_blit orelse return;
+        if (sb.sidebar or !sb.recompose_window or s.scroll_base != sb.first or sb.first >= sb.end or sb.end > s.items.items.len or
+            s.overlay_pose != null or s.items.items[s.items.items.len - 1].overlay_start != null) return;
+        const activity: ?Group = if (s.sidebar_activity) |r| .{ .first = r.first, .end = r.end } else null;
+        if (activity) |r| if (r.first >= r.end or r.end > sb.first) return;
+        if (s.sidebarGroup(sb.first, .thread_list)) |list| {
+            if (activity == null or (list.first <= activity.?.first and list.end >= activity.?.end)) {
+                try s.moveSidebarGroups(a, move, list, s.sidebarGroup(list.first, .sidebar_nav));
+                if (move.row.len != 0) return;
+            }
+        }
+        if (s.sidebarGroup(if (activity) |r| r.first else sb.first, .sidebar_nav)) |nav| {
+            if (activity) |row| {
+                try s.moveSidebarGroups(a, move, row, nav);
+            } else try s.moveSidebarGroups(a, move, nav, null);
+            if (move.row.len != 0) return;
+        }
+        if (activity) |row| try s.moveSidebarGroups(a, move, row, null);
+    }
+
+    fn moveSidebarGroups(s: *Scene, a: A, move: *ActivityMove, row: Group, nav: ?Group) !void {
+        const sb = &s.scroll_blit.?;
+        const items = s.items.items;
+        const ink = s.sidebarInk(row) orelse return;
+        const nav_ink = if (nav) |controls| s.sidebarInk(controls) orelse return else std.mem.zeroes(Box);
+        if (nav) |controls| for (items[controls.end..row.first]) |it| {
+            if (it.effect != 0 or it.overlay_start != null or !it.area.intersect(s.clipBounds(it.clip)).intersect(nav_ink).empty()) return;
+        };
+        // The main pane's soft shadow can extend a few pixels over the
+        // timer. Split at a stable pixel boundary and keep the narrow
+        // overlapping strip *above* the ink, in its own static layer.
+        const right_edge = @max(nav_ink.right, ink.right);
+        var edge = @min(sb.rect.left, (right_edge + 31) & ~@as(i32, 31));
+        // Alignment must not pull a disjoint opaque pane into the shadow
+        // strip. Clip it at the first non-shadow item in the padding.
+        for (items[row.end..sb.end]) |it| {
+            if (it.area.left >= edge or it.classes == 8) continue;
+            const vis = it.area.intersect(s.clipBounds(it.clip));
+            if (!vis.empty() and vis.left >= right_edge) edge = @min(edge, vis.left);
+        }
+        var strip = std.mem.zeroes(Box);
+        var crossing: [4]usize = undefined;
+        var n: usize = 0;
+        for (items[row.end..sb.end], row.end..) |it, idx| {
+            if (it.effect != 0 or it.overlay_start != null) return;
+            if (it.area.left >= edge) continue;
+            // Damage includes a pixel of padding on both sides. An
+            // axis-aligned divider starting at the list's bottom does
+            // not paint the last row. Only tighten ordinary solid fills.
+            var vis = it.area.intersect(s.clipBounds(it.clip));
+            if (it.classes == 2 and it.flags == 0 and it.i.params[0] == 0 and it.i.transform0[3] == 0 and
+                std.mem.allEqual(f32, &it.i.radii, 0)) vis = vis.intersect(bounds(it.i.rect, 0));
+            if (vis.empty() or (vis.intersect(ink).empty() and vis.intersect(nav_ink).empty() and vis.intersect(strip).empty())) continue;
+            if (idx >= sb.first or n == crossing.len or it.classes != 8 or it.i.params[1] != 0 or
+                vis.right <= edge or it.i.transform0[3] != 0) return;
+            var part = vis;
+            part.right = edge;
+            strip = if (strip.empty()) part else strip.combine(part);
+            if (strip.pixels() > 256 * 1024) return;
+            crossing[n] = idx;
+            n += 1;
+        }
+
+        var left: [4]Item = undefined;
+        var right: [4]Item = undefined;
+        if (n != 0) {
+            s.clips = try s.clips.clone(a);
+            s.a = a;
+            const saved_clip = s.active_clip;
+            defer s.active_clip = saved_clip;
+            for (crossing[0..n], 0..) |idx, i| {
+                left[i] = (try s.columnItem(items[idx], edge, false)).?;
+                right[i] = (try s.columnItem(items[idx], edge, true)).?;
+            }
+            if (sb.foreground) |*fg| {
+                fg.dock += n;
+                fg.header += n;
+            }
+            if (sb.header_stats) |*stats| {
+                stats.first += n;
+                stats.end += n;
+            }
+            if (sb.workspace) |*pane| {
+                pane.first += n;
+                pane.end += n;
+            }
+        }
+        const nav_len = if (nav) |g| g.end - g.first else 0;
+        const len = row.end - row.first + nav_len;
+        const start = row.first - nav_len;
+        if (s.items.unusedCapacitySlice().len < n) {
+            // The original backing belongs to the caller's allocator.
+            s.items = try std.ArrayList(Item).initCapacity(a, items.len + n);
+            s.items.appendSliceAssumeCapacity(items);
+        }
+        const copy = try a.alloc(Item, len);
+        if (nav) |g| @memcpy(copy[0..nav_len], items[g.first..g.end]);
+        @memcpy(copy[nav_len..], items[row.first..row.end]);
+        move.* = .{ .first = start, .end = sb.end, .row = copy, .count = n, .nav = nav };
+        const out = s.items.allocatedSlice()[0 .. items.len + n];
+        s.items.items = out;
+        if (n != 0) @memmove(out[sb.end + n ..], out[sb.end..items.len]);
+        for (crossing[0..n], 0..) |idx, i| {
+            move.shadow[i] = .{ .index = idx, .value = out[idx] };
+            out[idx] = left[i];
+        }
+        if (nav) |g| @memmove(out[g.first..start], out[g.end..row.first]);
+        @memmove(out[start .. sb.end - len], out[row.end..sb.end]);
+        @memcpy(out[sb.end - len .. sb.end], copy);
+        @memcpy(out[sb.end..][0..n], right[0..n]);
+        sb.activity_len = len;
+        sb.navigation_len = nav_len;
+        sb.activity_shadow_len = n;
+        sb.first -= sb.activity_len;
+        sb.end -= sb.activity_len;
+        s.scroll_base = sb.first;
+        s.cached_runs = .empty;
+        s.moving_column = null;
+    }
+
+    pub fn markOverlayRows(s: *Scene, first: usize, viewport: Rect) void {
+        if (first >= s.items.items.len) return;
+        const region = bounds(viewport, 0).intersect(Box.full(s.width, s.height));
+        if (!region.empty()) s.overlay_rows = .{ .first = first, .end = s.items.items.len, .viewport = region };
+    }
+
+    pub fn markTitleControl(s: *Scene, first: usize) void {
+        for (s.items.items[first..]) |*it| it.island_part = .title_control;
+    }
+
+    // Keep a title control independent through hover, focus and selection.
+    // Moving it must leave the order of opaque or sampled pixels intact.
+    fn liftTitleControl(s: *Scene, a: A, move: *ActivityMove) !void {
+        const sb = if (s.scroll_blit) |*v| v else return;
+        if (sb.sidebar or !sb.recompose_window or s.scroll_base != sb.first or sb.first >= sb.end or sb.end > s.items.items.len or
+            s.overlay_pose != null or s.items.items[s.items.items.len - 1].overlay_start != null) return;
+        const group = s.sidebarGroup(sb.first, .title_control) orelse return;
+        const items = s.items.items;
+        var area = std.mem.zeroes(Box);
+        for (items[group.first..group.end]) |it| {
+            if (it.effect != 0 or it.overlay_start != null or it.flags & 6 != 0) return;
+            const vis = it.area.intersect(s.clipBounds(it.clip));
+            if (!vis.empty()) area = if (area.empty()) vis else area.combine(vis);
+        }
+        if (area.empty() or area.pixels() > 64 * 1024) return;
+        const end = sb.end + sb.activity_len + sb.activity_shadow_len;
+        if (end > items.len) return;
+        for (items[group.end..end]) |it| {
+            if (it.effect != 0 or it.overlay_start != null) return;
+            // The soft top tail of an island may reach the titlebar. Keep
+            // the controls on top only beyond two standard deviations.
+            if (it.classes == 8 and it.i.params[0] == 1 and it.i.params[1] == 0 and
+                it.i.transform0[3] == 0 and number(area.bottom) <= it.i.rect[1] - 2 * it.i.params[2] and
+                bounds(it.i.uv, 0).intersect(area).empty()) continue;
+            if (!it.area.intersect(s.clipBounds(it.clip)).intersect(area).empty()) return;
+        }
+        const copy = try a.dupe(Item, items[group.first..group.end]);
+        move.* = .{ .first = group.first, .end = end, .row = copy };
+        @memmove(items[group.first .. end - copy.len], items[group.end..end]);
+        @memcpy(items[end - copy.len .. end], copy);
+        sb.first -= copy.len;
+        sb.end -= copy.len;
+        s.scroll_base = sb.first;
+        s.cached_runs = .empty;
+    }
+
     fn renderCached(s: *Scene, a: A, r: *R, c: *Cache, present: bool) !Mode {
+        var activity: ActivityMove = .{};
+        defer activity.restore(s.items.items);
+        var control_move: ActivityMove = .{};
+        defer control_move.restore(s.items.items);
         var ca_overlay_box: ?Box = null;
         if (comptime @hasDecl(R, "supports_ca_layers")) {
             if (present and r.canCompositeLayers()) {
                 try s.liftSidebar(a);
+                try s.liftSidebarActivity(a, &activity);
+                try s.liftTitleControl(a, &control_move);
                 if (s.overlay_pose) |op| {
                     ca_overlay_box = s.canLayerOverlay(op);
                 }
@@ -1256,6 +1711,7 @@ pub const Scene = struct {
             scroll_y_px: i32,
             clip_key: u64,
             layered_clip_ok: bool,
+            rounded_shell: usize,
         };
         var bands: ?ScrollBands = null;
         const collapse_blit: ?BlitPrep = blk: {
@@ -1319,16 +1775,22 @@ pub const Scene = struct {
             const prefetch = if (comptime @hasDecl(R, "scrollRingHeight")) blk2: {
                 if (sb.row_clip >= s.clips.items.len or !sb.recompose_window) break :blk2 false;
                 const h: u32 = @intCast(view.bottom - view.top);
-                if (h > ScrollBands.count * ScrollBlit.prefetch_px or r.scrollRingHeight(h) < h + 2 * ScrollBlit.prefetch_px) break :blk2 false;
+                const band: u32 = @intCast(ScrollBlit.bandHeight(view));
+                if (h > ScrollBands.count * band or sb.ringHeight(r, view) < h + 2 * band) break :blk2 false;
                 if (sb_clip != none and !isAncestorClip(s.clips.items, sb.row_clip, sb_clip)) break :blk2 false;
                 if (!std.meta.eql(view.intersect(s.clipBounds(sb.row_clip)), view) or !s.opaqueClipsUntil(sb.row_clip, sb_clip, view)) break :blk2 false;
                 for (s.items.items[sb.first..sb.end]) |it| if (!isAncestorClip(s.clips.items, it.clip, sb.row_clip)) break :blk2 false;
                 break :blk2 true;
             } else false;
             if (sb.live or prefetch) {
-                bands = ScrollBands.init(view, sb.scroll_y_px, if (prefetch) sb.row_clip else none);
+                bands = ScrollBands.init(view, if (prefetch) sb.ringY(view) else sb.scroll_y_px, if (prefetch) sb.row_clip else none);
                 for (s.items.items[sb.first..sb.end]) |it| bands.?.include(s, r, sigs, sb.scroll_y_px, view, it);
             }
+            const clear_edges = opaque_clip or s.layeredClipSafe(sb_clip, view, &coverage, s.items.items[sb.first..sb.end]);
+            const shell = if (comptime @hasDecl(R, "canShareScrollBase")) blk2: {
+                if (clear_edges or !trim_rows or !r.canShareScrollBase()) break :blk2 none;
+                break :blk2 s.roundedScrollShell(sb_clip, view);
+            } else none;
             const clip_key: u64 = if (sb_clip == none) 0 else s.clips.items[sb_clip].key;
             break :blk .{
                 .first = sb.first,
@@ -1341,7 +1803,8 @@ pub const Scene = struct {
                 .layer_key = if (bands) |*b| hash(layer_key, b.keys) else layer_key,
                 .scroll_y_px = sb.scroll_y_px,
                 .clip_key = clip_key,
-                .layered_clip_ok = opaque_clip or s.layeredClipSafe(sb_clip, view, &coverage),
+                .layered_clip_ok = clear_edges or shell != none,
+                .rounded_shell = shell,
             };
         };
         const stamp_cap = if (collapse_blit) |cb| s.items.items.len - (cb.end - cb.first) + cb.coverage.count else s.items.items.len;
@@ -1590,8 +2053,11 @@ pub const Scene = struct {
         const ca_overlay_active = ca_overlay_box != null and s.overlay_pose != null and split == s.overlay_pose.?.start_item;
         const anchored_overlay = overlay_underlay != null and split < s.items.items.len and
             s.items.items[split].overlay_start == split and s.items.items[split].effect == 1 and s.items.items[split].i.uv[2] > 0;
+        // While a tooltip is on top, its frozen prefix includes the panel
+        // underneath. On dismissal remove those pixels before lifting the
+        // panel back onto its own layer, even when the effect count drops.
         const repair_overlay = gpu.tracks_drawables and (anchored_overlay or ca_overlay_active) and
-            (effects == c.glass_count or effects == c.glass_count + 1);
+            effects <= c.glass_count + 1;
         const new_overlay = overlay_underlay != null and (c.overlay_underlay == null or effects > c.glass_count);
         const capture = regions != null and (!retained_base or c.prefix == null or (new_overlay and !repair_overlay) or !r.hasBackdropImage());
         const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match or scrolling);
@@ -1620,15 +2086,19 @@ pub const Scene = struct {
         const direct_scroll = scrolling and !repair and (samples_match or post_lenses);
         const direct_suffix = samples_match and !repair;
         const direct_partial = !capture and !frozen and !update_prefix and mode != .whole and sample_inputs.items.len == 0;
-        // A Metal drawable starts undefined. It needs a current background
+        // A new target needs a current background
         // everywhere and the complete foreground, including stationary widgets.
         const rebuild_drawable = gpu.tracks_drawables;
         const current_prefix = frozen and !repair and c.stale_prefix.items.len == 0;
         // A lifted sidebar can keep scrolling while the prefix repairs a changing composer.
         const complete_scroll = collapse_blit != null and collapse_blit.?.first == split and s.scroll_blit.?.recompose_window and
             (direct_scroll or (s.scroll_blit.?.sidebar and update_prefix and dynamic_effects == 0));
+        // Status ticks can reuse every glass sample. The complete foreground
+        // is replayable onto each drawable after its own damage is restored
+        // from a current (or fully repaired) prefix. No second canvas needed.
+        const retained_foreground = samples_match and (current_prefix or update_prefix);
         var direct = present and r.direct_window and (if (rebuild_drawable)
-            ((repair_overlay or keep_menu_base) and update_prefix) or (current_prefix and (repair_overlay or keep_menu_base or direct_overlay or complete_scroll))
+            retained_foreground or ((repair_overlay or keep_menu_base) and update_prefix) or (current_prefix and (repair_overlay or keep_menu_base or complete_scroll))
         else
             (frozen and (direct_overlay or direct_scroll or direct_suffix)) or direct_partial);
         var damage: std.ArrayList(Box) = .empty;
@@ -1748,7 +2218,7 @@ pub const Scene = struct {
                     if (!rebuild_drawable and pending > 2 * pixels) direct = false;
                 }
             }
-            // Metal tracks each drawable separately. Pending canvas repairs
+            // The direct path tracks tile damage separately. Pending canvas repairs
             // only belong to the next frame that actually uses that canvas.
             if (!direct or !rebuild_drawable) {
                 for (r.pending_surface[0..r.pending_count]) |area| try addArea(a, &damage, area);
@@ -1804,22 +2274,30 @@ pub const Scene = struct {
                 const ov_box = ca_overlay_box.?;
                 const ov_items = s.items.items[op.start_item..op.end_item];
                 const ov_keys = s.overlayLayerKeys(r, ov_items, ov_box, sigs);
-                const pose = R.LayerPose{
-                    .tx = op.tx,
-                    .ty = op.ty,
-                    .sx = op.sx,
-                    .sy = op.sy,
-                    .pivot_x = op.pivot_x,
-                    .pivot_y = op.pivot_y,
-                    .opacity = op.opacity,
-                };
+                const pose = overlayPose(op);
                 const need_ov = r.needsOverlayRender(ov_box, pose, ov_keys.geom, ov_keys.sample);
                 var base_patch_list: gpu.DrawList = undefined;
                 var base_patch: ?R.LayerSlice = null;
                 var base_sprite_list: gpu.DrawList = undefined;
                 var base_sprite: ?R.LayerSlice = null;
 
-                if (capture) {
+                // Between sparse overlay updates the root can hold the original
+                // pixels without a second full-window texture. Keep capture set
+                // for the normal fallback if the layer or lens cannot be reused.
+                const retained_root = capture and retained_base and !r.hasBackdropImage() and
+                    c.prefix_content != null and c.stale_prefix.items.len == 0 and
+                    r.hasPresentedBase(c.prefix_content.?);
+                const presented = retained_root and samples_match;
+                var replay: ?gpu.DrawList = null;
+                if (presented and c.prefix_content != prefix_content) {
+                    var delta: std.ArrayList(Box) = .empty;
+                    try changedAreas(a, &delta, c.captured_prefix.items, prefix_stamps);
+                    if (delta.items.len > 0) {
+                        if (r.cb == null) try r.begin();
+                        replay = try s.compile(r, a, s.items.items[0..split], true, null);
+                        repaired_needed = delta.items;
+                    }
+                } else if (capture and !presented) {
                     if (r.cb == null) try r.begin();
                     const pre = try s.compile(r, a, s.items.items[0..split], true, null);
                     try r.captureBackdrop(&pre);
@@ -1882,7 +2360,11 @@ pub const Scene = struct {
                     ov_list_ptr = &ov_list_val;
                 }
                 var base_dirty_for_layer = repaired_needed;
-                const base_already_on_screen = !capture and retained_base and !r.isScrollLayerActive() and (r.isOverlayLayerActive() or c.overlay_underlay == null);
+                // A taller process list changes its glass footprint without
+                // changing the root. Refill the lens, keeping the displayed
+                // IOSurface instead of allocating an identical swapchain.
+                const base_already_on_screen = (retained_root and (samples_match or c.prefix_content == prefix_content)) or
+                    (!capture and retained_base and !r.isScrollLayerActive() and (r.isOverlayLayerActive() or c.overlay_underlay == null));
                 if (base_already_on_screen and !r.isOverlayLayerActive() and c.overlay_underlay == null) {
                     var screen_diff: std.ArrayList(Box) = .empty;
                     try changedAreas(a, &screen_diff, c.previous.items, prefix_stamps);
@@ -1893,6 +2375,7 @@ pub const Scene = struct {
                     prefix_content orelse base,
                     base_already_on_screen,
                     base_dirty_for_layer,
+                    if (replay) |*list| list else null,
                     base_patch,
                     base_sprite,
                     ov_box,
@@ -1912,8 +2395,9 @@ pub const Scene = struct {
                 }
             }
 
-            // Fast path 3: Hardware multi-layer scroll (Base on root, ScrollRing IOSurface, fused 1-pass glass dock).
-            if (!layered_submitted and present and r.canCompositeLayers() and complete_scroll and collapse_blit.?.layered_clip_ok and s.overlay_pose == null and !capture and (frozen or update_prefix)) {
+            // Hardware scroll with a stationary base and independently sampled glass layers.
+            const capture_scroll = capture and r.canShareScrollBase() and s.scroll_blit != null and !s.scroll_blit.?.sidebar;
+            if (!layered_submitted and present and r.canCompositeLayers() and complete_scroll and collapse_blit.?.layered_clip_ok and s.overlay_pose == null and (capture_scroll or frozen or update_prefix)) {
                 if (update_prefix or repair) {
                     if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
                     repaired_needed = if (update_prefix) blk: {
@@ -1929,19 +2413,28 @@ pub const Scene = struct {
                     if (update_prefix) c.stale_prefix.clearRetainingCapacity();
                     prefix_repaired = true;
                 }
+                const blit = s.scroll_blit.?;
+                if (blit.recompose_window and !blit.sidebar and repaired_needed.len == 0 and !update_prefix and !capture) {
+                    r.beginScrollWrites(a, s.scrollAtlas());
+                }
+                defer r.endScrollWrites();
                 prepared_scroll = try s.prepareScrollBlit(a, r, c, split, item_shift, bands);
                 if (prepared_scroll) |ps| {
-                    if (try s.partitionScrollOverlay(r, a, ps.items[ps.after_scroll_start..], sigs)) |plan| {
+                    if (try s.partitionScrollOverlay(r, a, ps.after, sigs)) |plan| {
                         var chrome_lists: [R.max_chrome_layers]gpu.DrawList = undefined;
                         var chrome_slices: [R.max_chrome_layers]R.LayerSlice = undefined;
                         for (0..plan.chrome_count) |ci| {
                             const cl = plan.chrome[ci];
+                            if (cl.items.len == 0) {
+                                chrome_slices[ci] = .{};
+                                continue;
+                            }
                             var slice_spec = R.LayerSlice{
                                 .box = cl.box,
                                 .pose = .{ .tx = cl.tx, .ty = cl.ty },
                                 .content_key = cl.content_key,
                                 .geom_key = cl.geom_key,
-                                .z_pos = 15.0 + @as(f64, @floatFromInt(ci)),
+                                .z_pos = ScrollLayerPlan.z_order[ci],
                             };
                             if (r.needsChromeLayer(ci, cl.box, cl.geom_key)) {
                                 if (r.cb == null) try r.begin();
@@ -1997,12 +2490,50 @@ pub const Scene = struct {
                             }
                             dock_chrome_slice = spec;
                         }
+                        var header_list: gpu.DrawList = undefined;
+                        var header_spec: ?R.LensSpec = null;
+                        if (plan.header) |hdr| {
+                            const lit = &hdr.items[0];
+                            const flat = lit.effect == 0;
+                            if (flat) header_spec = .{ .box = hdr.box, .flat = true, .content_key = hdr.content_key };
+                            if (r.needsScrollHeader(hdr.box, hdr.content_key)) {
+                                if (r.cb == null) try r.begin();
+                                header_list = try s.compileSubLayer(r, a, hdr.items, hdr.box, if (flat) null else &header_spec);
+                                header_spec.?.list = &header_list;
+                                header_spec.?.underlay = plan.header_ink;
+                                header_spec.?.content_key = hdr.content_key;
+                            } else if (!flat) {
+                                header_spec = .{ .box = hdr.box, .content_key = hdr.content_key, .sample_slot = lit.region_slot.?, .sample_key = lit.sample_key };
+                            }
+                        }
+                        // The first frame and an invalidated prefix can both
+                        // go directly to the stationary layer. Do this only
+                        // after the foreground has passed partitioning.
+                        const whole = [_]Box{Box.full(s.width, s.height)};
+                        if (capture_scroll) {
+                            if (r.cb == null) try r.begin();
+                            const prefix = try s.compile(r, a, s.items.items[0..split], true, null);
+                            try r.captureBackdrop(&prefix);
+                            c.stale_prefix.clearRetainingCapacity();
+                            repaired_needed = &whole;
+                        }
                         const scroll_info = R.ScrollSurfaceInfo{
                             .view = ps.view,
                             .ring_y = ps.ring_y,
                             .ring_h = ps.ring_h,
                             .uniform = ps.uniform,
                             .dirty_pixels = ps.dirty_pixels,
+                            .shell = if (collapse_blit.?.rounded_shell != none) blk: {
+                                const clip = s.clips.items[collapse_blit.?.rounded_shell];
+                                break :blk .{ .box = bounds(clip.rect, 0), .radius = clip.radius };
+                            } else null,
+                            // A translucent repair would blend with the old
+                            // root, exposing stale pixels through the patch.
+                            .opaque_base = blk: {
+                                if (header_spec == null or repaired_needed.len == 0 or s.clear[3] != 1) break :blk false;
+                                for (s.items.items[0..split]) |*it| if (it.flags & 2 != 0) break :blk false;
+                                break :blk true;
+                            },
                         };
                         if (try r.submitLayeredScroll(
                             @backingInt(mode),
@@ -2013,16 +2544,21 @@ pub const Scene = struct {
                             shadow_slice,
                             lens_spec,
                             dock_chrome_slice,
+                            header_spec,
                             c.stale_prefix.items.len == 0,
                         )) {
                             layered_submitted = true;
                         }
                     }
                 }
+                if (!layered_submitted) try r.flushScrollStage();
             }
         }
 
         if (!layered_submitted) {
+            const native_tree = (comptime @hasDecl(R, "isNativeLayerTree")) and r.isNativeLayerTree();
+            const reset_prefix = (comptime @hasDecl(R, "needsPrefixReset")) and r.needsPrefixReset();
+            const full_prefix_repair = native_tree or reset_prefix;
             if (comptime @hasDecl(R, "isLayeredActive")) {
                 if (r.isLayeredActive()) {
                     damage.clearRetainingCapacity();
@@ -2030,7 +2566,11 @@ pub const Scene = struct {
                 }
             }
             if (r.cb == null) try r.begin();
-            if (capture) {
+            // A retained tree reconciles all prefix nodes on repair. Compile
+            // both lists before touching either tree so they change in one frame.
+            const sync_layers = native_tree and !prefix_repaired and (frozen or update_prefix) and
+                (update_prefix or repair or reset_prefix or c.stale_prefix.items.len > 0);
+            if (capture or sync_layers) {
                 const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
                 const pre = try s.compile(r, a, s.items.items[0..split], true, null);
                 const post = try s.compile(r, a, s.items.items[split..], true, null);
@@ -2039,11 +2579,15 @@ pub const Scene = struct {
                     c.last_compile_ticks +|= now - ct0;
                     break :blk now;
                 } else 0;
-                try r.submitFrame(2, &pre, &post, &.{}, present);
+                if (comptime @hasDecl(R, "submitLayerFrame")) {
+                    try r.submitLayerFrame(@backingInt(mode), &pre, &post, present);
+                } else {
+                    try r.submitFrame(2, &pre, &post, &.{}, present);
+                }
                 if (c.tick_fn) |tf| c.last_submit_ticks +|= tf() - st0;
                 c.stale_prefix.clearRetainingCapacity();
             } else if (frozen or update_prefix) {
-                if (!prefix_repaired and (update_prefix or repair or c.stale_prefix.items.len > 0)) {
+                if (!prefix_repaired and (update_prefix or repair or reset_prefix or c.stale_prefix.items.len > 0)) {
                     if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
                     const needed = if (update_prefix) blk: {
                         // A sample behind the list belongs to the saved image.
@@ -2057,22 +2601,25 @@ pub const Scene = struct {
                         for (inputs) |area| try addArea(c.allocator, &c.stale_prefix, area);
                         break :blk c.stale_prefix.items;
                     } else try takeStaleAreas(a, c, damage.items);
-                    if (needed.len > 0) {
+                    if (needed.len > 0 or (full_prefix_repair and (changed_capture or repair or reset_prefix))) {
                         const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
-                        const prefix = try s.compile(r, a, s.items.items[0..split], true, needed);
+                        const full_area = [_]Box{Box.full(s.width, s.height)};
+                        const repair_areas = if (full_prefix_repair) &full_area else needed;
+                        const prefix = try s.compile(r, a, s.items.items[0..split], true, if (full_prefix_repair) null else needed);
                         const st0: i64 = if (c.tick_fn) |tf| blk: {
                             const now = tf();
                             c.last_compile_ticks +|= now - ct0;
                             break :blk now;
                         } else 0;
-                        try r.repairBackdrop(&prefix, needed);
+                        try r.repairBackdrop(&prefix, repair_areas);
                         if (c.tick_fn) |tf| c.last_submit_ticks +|= tf() - st0;
                     }
-                    if (update_prefix) c.stale_prefix.clearRetainingCapacity();
+                    if (update_prefix or full_prefix_repair) c.stale_prefix.clearRetainingCapacity();
                 }
-                const post_items = if (prepared_scroll) |ps| ps.items else if (try s.prepareScrollBlit(a, r, c, split, item_shift, bands)) |ps| ps.items else s.items.items[split..];
+                if (!native_tree and prepared_scroll == null) prepared_scroll = try s.prepareScrollBlit(a, r, c, split, item_shift, bands);
+                const post_items = if (prepared_scroll) |*ps| try ps.flatten(a) else s.items.items[split..];
                 const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
-                const post = try s.compile(r, a, post_items, true, if (direct and rebuild_drawable) null else damage.items);
+                const post = try s.compile(r, a, post_items, true, if (full_prefix_repair or (direct and rebuild_drawable)) null else damage.items);
                 const st0: i64 = if (c.tick_fn) |tf| blk: {
                     const now = tf();
                     c.last_compile_ticks +|= now - ct0;
@@ -2083,7 +2630,7 @@ pub const Scene = struct {
             } else {
                 c.scroll_blit_valid = false;
                 const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
-                const list = try s.compile(r, a, s.items.items, true, if (mode == .whole) null else damage.items);
+                const list = try s.compile(r, a, s.items.items, true, if (native_tree or mode == .whole) null else damage.items);
                 const st0: i64 = if (c.tick_fn) |tf| blk: {
                     const now = tf();
                     c.last_compile_ticks +|= now - ct0;
@@ -2137,9 +2684,6 @@ pub const Scene = struct {
 
     fn stripScrollAncestorClips(local: *Scene, parent_clips: []const Clip, sb_clip: usize) void {
         if (sb_clip == none) return;
-        for (local.items.items) |*it| {
-            if (it.clip != none and isAncestorClip(parent_clips, sb_clip, it.clip)) it.clip = none;
-        }
         const full = Box.full(local.width, local.height);
         for (local.clips.items) |*clip| {
             if (clip.parent != none and isAncestorClip(parent_clips, sb_clip, clip.parent)) clip.parent = none;
@@ -2149,14 +2693,53 @@ pub const Scene = struct {
         }
     }
 
+    // A selected index is considerably smaller than an Item. Reuse the
+    // same selection buffer for both pieces of a wrapped scroll. Translate
+    // the borrowed item while compiling it, so the recorded scene and its
+    // original clips remain available to any later fallback.
+    const ScrollItems = struct {
+        indices: []const usize,
+        clips: []const Clip,
+        row_clip: usize,
+        dx: i32,
+        dy: i32,
+
+        fn at(src: ScrollItems, items: []const Item, idx: usize) Item {
+            var it = items[src.indices[idx]];
+            if (it.clip != none and isAncestorClip(src.clips, src.row_clip, it.clip)) it.clip = none;
+            if (src.dx != 0 or src.dy != 0) translateItem(&it, src.dx, src.dy);
+            return it;
+        }
+    };
+
+    fn compileScroll(local: *Scene, r: *R, a: A, rows: []const Item, source: ScrollItems, damage: ?[]const Box) !gpu.DrawList {
+        local.clips.clearRetainingCapacity();
+        try local.clips.appendSlice(a, source.clips);
+        stripScrollAncestorClips(local, source.clips, source.row_clip);
+        local.translateInt(source.dx, source.dy);
+        return local.compileInternal(r, a, rows, false, damage, null, source);
+    }
+
     const PreparedScroll = struct {
-        items: []const Item,
+        before: []const Item,
+        after: []const Item,
+        quads: []const Item,
         view: Box,
         ring_y: u32,
         ring_h: u32,
         uniform: bool,
         dirty_pixels: bool,
-        after_scroll_start: usize,
+
+        // Native layers consume the foreground directly. Only a flat draw
+        // list needs the ring quads inserted between the two borrowed spans.
+        fn flatten(ps: *const PreparedScroll, a: A) ![]const Item {
+            if (ps.before.len == 0 and ps.after.len == 0) return ps.quads;
+            const out = try a.alloc(Item, ps.before.len + ps.quads.len + ps.after.len);
+            @memcpy(out[0..ps.before.len], ps.before);
+            @memcpy(out[ps.before.len..][0..ps.quads.len], ps.quads);
+            @memcpy(out[ps.before.len + ps.quads.len ..], ps.after);
+            return out;
+        }
     };
 
     const LayerCluster = struct {
@@ -2188,6 +2771,18 @@ pub const Scene = struct {
         for (items) |*it| {
             const k = s.keyWithSigs(r, it, sigs);
             content = hash(content, k);
+            // Virtual rows often move intact. Compare the exact item and
+            // scissor that compileSubLayer would draw in layer coordinates.
+            // A rounded edge or a backdrop still depends on screen position.
+            if (it.row_top != 0 and it.effect == 0 and s.opaqueClips(it.clip, rect_box)) {
+                const sc = s.clipBounds(it.clip).intersect(rect_box);
+                var local = it.*;
+                translateItem(&local, -rect_box.left, -rect_box.top);
+                local.clip = none;
+                const relative = Box{ .left = sc.left - rect_box.left, .right = sc.right - rect_box.left, .top = sc.top - rect_box.top, .bottom = sc.bottom - rect_box.top };
+                geom = hash(hash(geom, s.keyWithSigs(r, &local, sigs)), relative);
+                continue;
+            }
             const simple_box = it.effect == 0 and it.flags == 0 and it.image == 0 and it.stops_len == 0 and
                 it.classes == 2 and it.i.params[0] == 0 and it.i.params[1] == 0 and it.i.params[2] == 0 and
                 it.i.transform0[3] == 0 and
@@ -2213,30 +2808,230 @@ pub const Scene = struct {
     }
 
     const ScrollLayerPlan = struct {
-        chrome: [3]LayerCluster = @splat(.{}),
+        const title_control = 14;
+        const file_start = 29;
+        const z_order = [_]f64{ 15, 16, 17, 27, 28, 13, 14, 27.5, 26.5, 27.25, 27.125, 12.5, 27.375, 27.625, 14.5 } ++ blk: {
+            var bands: [14]f64 = undefined;
+            for (&bands, 1..) |*z, i| z.* = 13 + @as(f64, @floatFromInt(i)) / 16;
+            break :blk bands;
+        } ++ blk: {
+            // File glyphs and icons keep their original order between
+            // the hover background and the copy button.
+            var bands: [14]f64 = undefined;
+            for (&bands, 1..) |*z, i| z.* = 27.5 + @as(f64, @floatFromInt(i)) / 128;
+            break :blk bands;
+        };
+        header_ink: ?*const gpu.Instance = null,
+        chrome: [z_order.len]LayerCluster = @splat(.{}),
         chrome_count: usize = 0,
         dock_shadow: ?LayerCluster = null,
         dock_lens: ?LayerCluster = null,
         dock_chrome: ?LayerCluster = null,
+        header: ?LayerCluster = null,
+
+        fn setChrome(plan: *ScrollLayerPlan, s: *const Scene, r: *R, sigs: AtlasSigs, ci: usize, items: []const Item, region: Box) void {
+            if (region.empty()) return;
+            const keys = s.clusterKeys(r, items, region, sigs);
+            plan.chrome[ci] = .{ .items = items, .box = region, .content_key = keys.content, .geom_key = keys.geom };
+            plan.chrome_count = @max(plan.chrome_count, ci + 1);
+        }
     };
+
+    // File tabs span the pane. The tree below them often occupies only a
+    // narrow column, or a single centered line. Look for a disjoint cut in
+    // paint order without allocating scratch space proportional to the tree.
+    const PaneSlices = struct { top: Box, lower: Box, cut: usize };
+    fn paneSlices(s: *const Scene, items: []const Item, full: Box, split: bool) PaneSlices {
+        var prefix: [128]Box = undefined;
+        var whole = std.mem.zeroes(Box);
+        for (items, 0..) |it, idx| {
+            const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full);
+            if (!vis.empty()) whole = if (whole.empty()) vis else combine(whole, vis);
+            if (idx < prefix.len) prefix[idx] = whole;
+        }
+        const min_saving = 128 * 1024;
+        const single = PaneSlices{ .top = whole, .lower = std.mem.zeroes(Box), .cut = items.len };
+        if (!split or whole.pixels() < min_saving) return single;
+        var best = single;
+        var cost = whole.pixels();
+        var suffix = std.mem.zeroes(Box);
+        var idx = items.len;
+        while (idx > 1) {
+            idx -= 1;
+            const it = items[idx];
+            const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full);
+            if (vis.empty()) continue;
+            suffix = if (suffix.empty()) vis else combine(suffix, vis);
+            if (idx > prefix.len) continue;
+            const top = prefix[idx - 1];
+            if (top.empty() or top.bottom > suffix.top) continue;
+            const total = top.pixels() + suffix.pixels();
+            if (total < cost and whole.pixels() - total >= min_saving) {
+                best = .{ .top = top, .lower = suffix, .cut = idx };
+                cost = total;
+            }
+        }
+        return best;
+    }
+
+    // A single hover fill and its copy control can span the full width
+    // of an otherwise narrow tree. Keep them on opposite sides of the
+    // static glyphs. Validate every crossing before moving any command.
+    fn splitFileHover(s: *const Scene, plan: *ScrollLayerPlan, r: *R, a: A, items: []const Item, full: Box, sigs: AtlasSigs) !?i64 {
+        const first = for (items, 0..) |it, idx| {
+            if (it.island_part == .file_highlight or it.island_part == .file_action) break idx;
+        } else return null;
+        var middle = first;
+        while (middle < items.len and items[middle].island_part == .file_highlight) middle += 1;
+        var button = middle;
+        while (button < items.len and items[button].island_part == .none) button += 1;
+        var last = button;
+        while (last < items.len and items[last].island_part == .file_action) last += 1;
+        for (items[last..]) |it| if (it.island_part != .none) return null;
+        const highlight = items[first..middle];
+        const action = items[button..last];
+        const bg = s.paneSlices(highlight, full, false).top;
+        const fg = s.paneSlices(action, full, false).top;
+        for (items[0..first]) |it| if (!it.area.intersect(s.clipBounds(it.clip)).intersect(bg).empty()) return null;
+        for (items[last..]) |it| if (!it.area.intersect(s.clipBounds(it.clip)).intersect(fg).empty()) return null;
+        const text = try a.alloc(Item, items.len - highlight.len - action.len);
+        @memcpy(text[0..first], items[0..first]);
+        const cut = first + button - middle;
+        @memcpy(text[first..cut], items[middle..button]);
+        @memcpy(text[cut..], items[last..]);
+        plan.setChrome(s, r, sigs, 12, highlight, bg);
+        const tree = s.partitionFileRows(plan, r, sigs, text, full);
+        plan.setChrome(s, r, sigs, 13, action, fg);
+        return bg.pixels() + tree + fg.pixels();
+    }
+
+    // The tree emits labels before color icons. Preserve both passes and
+    // never move a highlight or a clipping edge across a text command.
+    fn partitionFileRows(s: *const Scene, plan: *ScrollLayerPlan, r: *R, sigs: AtlasSigs, items: []const Item, full: Box) i64 {
+        return s.partitionRows(plan, r, sigs, items, full, .{ .first = 7, .next = ScrollLayerPlan.file_start, .limit = plan.chrome.len, .step = @max(192, (s.height + 5) / 6) });
+    }
+
+    const RowBands = struct {
+        first: usize,
+        next: usize,
+        limit: usize,
+        step: u32,
+    };
+
+    fn partitionRows(s: *const Scene, plan: *ScrollLayerPlan, r: *R, sigs: AtlasSigs, items: []const Item, full: Box, bands: RowBands) i64 {
+        var slot = bands.first;
+        const step = bands.step;
+        var index: usize = 0;
+        var pixels: i64 = 0;
+        while (index < items.len) {
+            const start = index;
+            const band = listBand(items[index].row_top, step);
+            index += 1;
+            // Keep the remaining items together if many independent
+            // indicators consume the intermediate slots.
+            if (slot + 1 == bands.limit) {
+                index = items.len;
+            } else {
+                while (index < items.len and listBand(items[index].row_top, step) == band) index += 1;
+            }
+            const group = items[start..index];
+            const region = s.paneSlices(group, full, false).top;
+            pixels += region.pixels();
+            plan.setChrome(s, r, sigs, slot, group, region);
+            slot = if (slot == bands.first) bands.next else slot + 1;
+        }
+        return pixels;
+    }
+
+    fn simpleLayerBox(s: *const Scene, it: *const Item) bool {
+        return it.effect == 0 and it.flags == 0 and it.image == 0 and it.stops_len == 0 and
+            it.classes == 2 and it.i.params[0] == 0 and it.i.params[1] == 0 and it.i.params[2] == 0 and
+            it.i.transform0[3] == 0 and s.rectInsideClips(it.clip, it.i.rect);
+    }
+
+    fn listBand(top: u16, step: u32) u32 {
+        return switch (top) {
+            0, activity_ink => top,
+            else => 1 + (top - 1) / step,
+        };
+    }
+
+    // Keep each row together. The selection pill is emitted before all
+    // rows, and the running indicator keeps its own small region.
+    fn partitionThreadList(s: *const Scene, plan: *ScrollLayerPlan, r: *R, sigs: AtlasSigs, items: []const Item, full: Box) void {
+        // VirtualList paints the thumb after the last row. Reserve the
+        // highest slot for it even when multiple timers consume all the
+        // intermediate slots. Otherwise a moving thumb near the top can
+        // stretch the last group of rows to the height of the entire list.
+        var end = items.len;
+        while (end > 0 and items[end - 1].row_top == 0) end -= 1;
+        if (end == 0) end = items.len;
+        const limit = ScrollLayerPlan.file_start - @as(usize, @intFromBool(end < items.len));
+        if (end < items.len) {
+            const rail = items[end..];
+            plan.setChrome(s, r, sigs, limit, rail, s.paneSlices(rail, full, false).top);
+        }
+        _ = s.partitionRows(plan, r, sigs, items[0..end], full, .{ .first = 5, .next = ScrollLayerPlan.title_control + 1, .limit = limit, .step = @max(160, (s.height + 9) / 10) });
+    }
 
     fn partitionScrollOverlay(s: *const Scene, r: *R, a: A, after: []const Item, sigs: AtlasSigs) !?ScrollLayerPlan {
         const full_box = Box.full(s.width, s.height);
+        var header_ink: ?*const gpu.Instance = null;
         var lens_idx: ?usize = null;
+        var header_idx: ?usize = null;
         var lens_box = std.mem.zeroes(Box);
         for (after, 0..) |it, idx| {
             if ((it.flags & 2) != 0 or it.effect == 3) return null;
             if (it.effect != 0) {
-                if (lens_idx != null or it.effect != 1 or it.i.transform0[3] != 0 or it.region_slot == null) return null;
+                if (header_idx != null or it.effect != 1 or it.i.transform0[3] != 0 or it.region_slot == null) return null;
                 const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full_box);
                 if (vis.empty() or vis.pixels() > 3_000_000) return null;
-                lens_idx = idx;
-                lens_box = vis;
+                if (lens_idx) |first| {
+                    // A live chat can reuse the same stack for the next
+                    // timer tick and the first and last frame of a gesture.
+                    const blit = s.scroll_blit.?;
+                    if (blit.decoration_tick == null and !blit.scroll_transition and !blit.live) return null;
+                    // Only the shared writer can include a simple, earlier
+                    // scrollbar in the padded header sample. A shadow, clip,
+                    // overlapping controls or dock content require replay.
+                    if (after[first].region_slot == it.region_slot) return null;
+                    const bk = backdrop(sampleRect(&it), s.clipBounds(it.clip), it.blur);
+                    const input = gpu.SampleRegion.compute(&bk, null).input;
+                    const can_underlay = r.scroll_writer != null or comptime @hasDecl(R, "supports_header_underlay");
+                    for (after[0..idx], 0..) |*prior, j| {
+                        if (prior.area.intersect(s.clipBounds(prior.clip)).intersect(input).empty()) continue;
+                        if (j >= first or header_ink != null or !can_underlay or !s.simpleLayerBox(prior) or prior.i.transform1[3] != 3) return null;
+                        header_ink = &prior.i;
+                    }
+                    header_idx = idx;
+                } else {
+                    lens_idx = idx;
+                    lens_box = vis;
+                }
             }
         }
         var plan = ScrollLayerPlan{};
-        const pre_end = lens_idx orelse after.len;
-        const pre = after[0..pre_end];
+        var dock_first: ?usize = if (lens_idx) |li| li + 1 else null;
+        var pre_end = lens_idx orelse after.len;
+        if (lens_idx == null and s.scroll_blit.?.foreground != null) {
+            const fg = s.scroll_blit.?.foreground.?;
+            if (after.len > s.items.items.len or s.scroll_blit.?.sidebar) return null;
+            const offset = s.items.items.len - after.len;
+            if (fg.dock < offset or fg.dock > fg.header or fg.header >= s.items.items.len) return null;
+            pre_end = fg.dock - offset;
+            dock_first = pre_end;
+            header_idx = fg.header - offset;
+        }
+        const activity_len = s.scroll_blit.?.activity_len;
+        const activity_end = activity_len + s.scroll_blit.?.activity_shadow_len;
+        if (activity_end > pre_end) return null;
+        // The title button precedes all scrolling controls. Giving it one
+        // of the three general slots can force the thumb into the same
+        // surface as the button, growing the surface as the reply grows.
+        var title_end = activity_end;
+        while (title_end < pre_end and after[title_end].island_part == .title_control) title_end += 1;
+        const title = after[activity_end..title_end];
+        const pre = after[title_end..pre_end];
         var shadow_items: std.ArrayList(Item) = .empty;
         var shadow_box = std.mem.zeroes(Box);
         var chrome_lists: [3]std.ArrayList(Item) = .{ .empty, .empty, .empty };
@@ -2307,10 +3102,7 @@ pub const Scene = struct {
             // CALayer pose so fractional vertical motion reuses the cached IOSurface with 0 GPU work.
             if (cl_items.len == 1) {
                 const it = cl_items[0];
-                const simple_box = it.effect == 0 and it.flags == 0 and it.image == 0 and it.stops_len == 0 and
-                    it.classes == 2 and it.i.params[0] == 0 and it.i.params[1] == 0 and it.i.params[2] == 0 and
-                    it.i.transform0[3] == 0 and s.rectInsideClips(it.clip, it.i.rect);
-                if (simple_box) {
+                if (s.simpleLayerBox(&it)) {
                     const ix: i32 = @intFromFloat(@floor(it.i.rect[0]));
                     const iy: i32 = @intFromFloat(@floor(it.i.rect[1]));
                     const fx = it.i.rect[0] - number(ix);
@@ -2354,6 +3146,11 @@ pub const Scene = struct {
             };
         }
         plan.chrome_count = chrome_n;
+        if (title.len != 0) {
+            const region = s.paneSlices(title, full_box, false).top;
+            if (region.pixels() > 64 * 1024 or !region.intersect(lens_box).empty()) return null;
+            plan.setChrome(s, r, sigs, ScrollLayerPlan.title_control, title, region);
+        }
 
         if (shadow_items.items.len > 0) {
             if (shadow_box.pixels() > 3_500_000) return null;
@@ -2367,7 +3164,9 @@ pub const Scene = struct {
             const sb = s.scroll_blit.?;
             const tick_key = if (sb.decoration_tick) |tick| hash(hash(material, sb.content_key), tick) else 0;
             plan.dock_lens = .{ .items = after[li .. li + 1], .box = lens_box, .content_key = lens_k, .geom_key = tick_key };
-            const post = after[li + 1 ..];
+        }
+        if (dock_first) |first| {
+            const post = after[first .. header_idx orelse after.len];
             if (post.len > 0) {
                 var dc_box = std.mem.zeroes(Box);
                 for (post) |it| {
@@ -2380,6 +3179,107 @@ pub const Scene = struct {
                     plan.dock_chrome = .{ .items = post, .box = dc_box, .content_key = keys.content, .geom_key = keys.geom };
                 }
             }
+        }
+        if (header_idx) |hi| {
+            // The file pane and its thumb are painted *after* the header.
+            // Including them in the changing glass surface turns a narrow
+            // strip into a window-sized texture. Preserve paint order with
+            // two independent, cached surfaces for the trailing content.
+            var end = after.len;
+            var boundary = after.len;
+            if (s.scroll_blit.?.workspace) |pane| {
+                // prepareScrollBlit only replaces items before this suffix.
+                // A reorder or overlapping range gets the ordinary fallback.
+                if (after.len > s.items.items.len or s.scroll_blit.?.sidebar) return null;
+                const offset = s.items.items.len - after.len;
+                if (pane.first <= offset + hi or pane.end <= pane.first or pane.end > s.items.items.len) return null;
+                end = pane.first - offset;
+                boundary = pane.end - offset;
+            }
+            var header_box = std.mem.zeroes(Box);
+            for (after[hi..end]) |it| {
+                const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full_box);
+                if (!vis.empty()) header_box = if (header_box.empty()) vis else combine(header_box, vis);
+            }
+            if (header_box.empty() or header_box.pixels() > 1_000_000) return null;
+            var items = after[hi..end];
+            // The running indicator and counters move independently of the
+            // header's glass. Lift them only if no later title, menu or
+            // decoration can cover their pixels at this window width.
+            if (s.scroll_blit.?.header_stats) |stats| lift: {
+                if (after.len > s.items.items.len) break :lift;
+                const offset = s.items.items.len - after.len;
+                if (stats.first <= offset + hi or stats.end <= stats.first or stats.end > offset + end) break :lift;
+                const first = stats.first - offset;
+                const last = stats.end - offset;
+                var stats_box = std.mem.zeroes(Box);
+                for (after[first..last]) |it| {
+                    const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full_box);
+                    if (!vis.empty()) stats_box = if (stats_box.empty()) vis else combine(stats_box, vis);
+                }
+                if (stats_box.empty() or stats_box.pixels() * 4 > header_box.pixels()) break :lift;
+                for (after[last..end]) |it| {
+                    if (!it.area.intersect(s.clipBounds(it.clip)).intersect(stats_box).empty()) break :lift;
+                }
+                const rest = try a.alloc(Item, items.len - (last - first));
+                @memcpy(rest[0 .. first - hi], after[hi..first]);
+                @memcpy(rest[first - hi ..], after[last..end]);
+                items = rest;
+                plan.setChrome(s, r, sigs, 8, after[first..last], stats_box);
+            }
+            const keys = s.clusterKeys(r, items, header_box, sigs);
+            const content = hash(keys.content, items[0].sample_key);
+            plan.header_ink = header_ink;
+            plan.header = .{ .items = items, .box = header_box, .content_key = if (header_ink) |ink| hash(content, ink.*) else content };
+            if (end < after.len) {
+                for ([_][]const Item{ after[end..boundary], after[boundary..] }, 3..) |tail, ci| {
+                    const limit = @min(@divTrunc(full_box.pixels(), 2), 4_000_000);
+                    if (ci == 3) {
+                        // Preserve the actual paint order. Filter and progress
+                        // antialiasing can overlap the first row by a pixel.
+                        // A geometric cut then spans the entire file pane.
+                        const button = for (tail, 0..) |it, n| {
+                            if (it.island_part == .button or it.island_part == .progress) break n;
+                        } else tail.len;
+                        if (button < tail.len) {
+                            var bar = button;
+                            while (bar < tail.len and tail[bar].island_part == .button) bar += 1;
+                            var tree = bar;
+                            while (tree < tail.len and tail[tree].island_part == .progress) tree += 1;
+                            var pixels: i64 = 0;
+                            for ([_][]const Item{ tail[0..button], tail[button..bar], tail[bar..tree], tail[tree..] }, [_]usize{ 3, 10, 9, 7 }) |group, slot| {
+                                if (slot == 7) {
+                                    pixels += try s.splitFileHover(&plan, r, a, group, full_box, sigs) orelse s.partitionFileRows(&plan, r, sigs, group, full_box);
+                                    continue;
+                                }
+                                const extent = s.paneSlices(group, full_box, false).top;
+                                pixels += extent.pixels();
+                                plan.setChrome(s, r, sigs, slot, group, extent);
+                            }
+                            if (pixels > limit) return null;
+                            continue;
+                        }
+                    }
+                    const parts = s.paneSlices(tail, full_box, ci == 3);
+                    if (parts.top.pixels() + parts.lower.pixels() > limit) return null;
+                    plan.setChrome(s, r, sigs, ci, tail[0..parts.cut], parts.top);
+                    if (s.partitionFileRows(&plan, r, sigs, tail[parts.cut..], full_box) + parts.top.pixels() > limit) return null;
+                }
+            }
+        }
+        const nav_len = s.scroll_blit.?.navigation_len;
+        if (nav_len > activity_len) return null;
+        for ([_][]const Item{ after[0..nav_len], after[nav_len..activity_len], after[activity_len..activity_end] }, [_]usize{ 11, 5, 6 }) |activity, ci| {
+            if (ci == 5 and activity.len != 0 and activity[0].island_part == .thread_list) {
+                s.partitionThreadList(&plan, r, sigs, activity, full_box);
+                continue;
+            }
+            var activity_box = std.mem.zeroes(Box);
+            for (activity) |it| {
+                const vis = it.area.intersect(s.clipBounds(it.clip)).intersect(full_box);
+                if (!vis.empty()) activity_box = if (activity_box.empty()) vis else activity_box.combine(vis);
+            }
+            plan.setChrome(s, r, sigs, ci, activity, activity_box);
         }
         return plan;
     }
@@ -2415,7 +3315,7 @@ pub const Scene = struct {
         }
         // If the topmost item in the tiny patch is a 2D affine-transformed sprite (e.g. rotating trigger chevron),
         // split it onto hardware-transformed chrome[1] (z=26) over a rotation-invariant static chrome[0] (z=25)
-        // so subsequent rotation frames require 0 Metal command buffers!
+        // so the compositor can rotate it without repainting the patch.
         if (patch_items.items.len > 0) {
             const last = patch_items.items[patch_items.items.len - 1];
             const is_affine_sprite = last.effect == 0 and last.flags == 0 and
@@ -2534,7 +3434,7 @@ pub const Scene = struct {
         try local.clips.appendSlice(a, s.clips.items);
         try local.items.appendSlice(a, sub_items);
         local.translateInt(-rect_box.left, -rect_box.top);
-        return local.compileInternal(r, a, local.items.items, true, null, screen_bk);
+        return local.compileInternal(r, a, local.items.items, true, null, screen_bk, null);
     }
 
     /// Maintain a single-texture ring-buffered offscreen scroll layer (`scroll_handles[0]`)
@@ -2594,14 +3494,23 @@ pub const Scene = struct {
         const layer_key = hash(hash(sb.content_key, uniform), layer_clear);
         const bw: u32 = @intCast(view.right - view.left);
         const bh: u32 = @intCast(view.bottom - view.top);
-        const ring_h: u32 = if (comptime @hasDecl(R, "scrollRingHeight")) r.scrollRingHeight(bh) else bh;
-        const same_cache = c.scroll_blit_valid and c.last_renderer == r and r.hasScrollLayer() and c.scroll_blit_key == layer_key and std.meta.eql(c.scroll_blit_rect, view) and c.scroll_blit_ring_h == ring_h;
-        const dy_px: i32 = if (same_cache) c.scroll_blit_y - sb.scroll_y_px else 0;
+        const ring_h = sb.ringHeight(r, view);
         const prefetch = bands != null and bands.?.row_clip != none;
+        // A prefetched band is always complete, even at the bottom edge.
+        // Growing the viewport only exposes additional bands. Their keys
+        // are checked below just like rows revealed by a change in offset.
+        var previous = c.scroll_blit_rect;
+        var cache_view = view;
+        const scroll_y = if (prefetch) sb.ringY(view) else sb.scroll_y_px;
+        if (prefetch) cache_view.top = sb.ringTop(view);
+        if (prefetch) previous.bottom = view.bottom;
+        const same_cache = c.scroll_blit_valid and c.last_renderer == r and r.hasScrollLayer() and c.scroll_blit_key == layer_key and std.meta.eql(previous, cache_view) and c.scroll_blit_ring_h == ring_h;
+        const dy_px: i32 = if (same_cache) c.scroll_blit_y -| scroll_y else 0;
         const paint = if (prefetch) bands.?.extent(view) else view;
         const row_clip = if (prefetch) bands.?.row_clip else sb_clip;
         const full_seed = !same_cache or @abs(dy_px) >= bh or (bands != null) != (c.scroll_bands != null) or
-            prefetch != (c.scroll_bands != null and c.scroll_bands.?.row_clip != none);
+            prefetch != (c.scroll_bands != null and c.scroll_bands.?.row_clip != none) or
+            (bands != null and c.scroll_bands != null and bands.?.height != c.scroll_bands.?.height);
         var strips: std.ArrayList(Box) = .empty;
         if (!full_seed) {
             const viewport = Box.full(bw, bh);
@@ -2615,22 +3524,24 @@ pub const Scene = struct {
 
         const ring_y: u32 = if (full_seed) @intCast(view.top - paint.top) else @intCast(@mod(@as(i64, c.scroll_blit_ring_y) - dy_px, @as(i64, ring_h)));
         var ref: R.ScrollLayerRef = undefined;
+        const rows = s.items.items[blit_first..blit_end];
+        var local = Scene.init(a, bw, ring_h, layer_clear);
+        local.atlases = s.atlases;
+        local.stops = s.stops;
         if (full_seed) {
             if (r.cb == null) try r.begin();
-            var local = Scene.init(a, bw, ring_h, layer_clear);
-            local.atlases = s.atlases;
-            local.stops = s.stops;
-            try local.clips.appendSlice(a, s.clips.items);
-            try local.items.ensureTotalCapacity(a, blit_end - blit_first);
-            for (s.items.items[blit_first..blit_end]) |it| {
-                if (!it.area.intersect(paint).empty()) local.items.appendAssumeCapacity(it);
+            const indices = try a.alloc(usize, rows.len);
+            var count: usize = 0;
+            for (rows, 0..) |*it, idx| {
+                if (it.area.intersect(paint).empty()) continue;
+                indices[count] = idx;
+                count += 1;
             }
-            stripScrollAncestorClips(&local, s.clips.items, row_clip);
-            local.translateInt(-view.left, -paint.top);
-            const full_list = try local.compile(r, a, local.items.items, false, null);
+            const full_list = try local.compileScroll(r, a, rows, .{ .indices = indices[0..count], .clips = s.clips.items, .row_clip = row_clip, .dx = -view.left, .dy = -paint.top }, null);
             ref = try r.updateScrollLayerRing(bw, ring_h, &full_list, &.{}, true);
         } else if (strips.items.len > 0) {
             if (r.cb == null) try r.begin();
+            const indices = try a.alloc(usize, rows.len);
 
             // All dirty strips on the same side of the ring wrap share a translation
             // and a render pass, even when they are far apart on screen.
@@ -2646,25 +3557,25 @@ pub const Scene = struct {
                     target.bottom += shift;
                     target = target.intersect(texture);
                     if (target.empty()) continue;
-                    areas[n] = target;
-                    n += 1;
+                    if (n < areas.len) {
+                        areas[n] = target;
+                        n += 1;
+                    } else {
+                        areas[n - 1] = combine(areas[n - 1], target);
+                    }
                 }
                 if (n == 0) continue;
-                var local = Scene.init(a, bw, ring_h, layer_clear);
-                local.atlases = s.atlases;
-                local.stops = s.stops;
-                try local.clips.appendSlice(a, s.clips.items);
-                for (s.items.items[blit_first..blit_end]) |it| {
+                var count: usize = 0;
+                for (rows, 0..) |*it, idx| {
                     const hit = it.area.intersect(paint);
                     if (hit.empty()) continue;
                     for (areas[0..n]) |area| {
                         if (hit.top + shift - view.top < area.bottom and hit.bottom + shift - view.top > area.top) break;
                     } else continue;
-                    try local.items.append(a, it);
+                    indices[count] = idx;
+                    count += 1;
                 }
-                stripScrollAncestorClips(&local, s.clips.items, row_clip);
-                local.translateInt(-view.left, shift - view.top);
-                const list = try local.compile(r, a, local.items.items, false, areas[0..n]);
+                const list = try local.compileScroll(r, a, rows, .{ .indices = indices[0..count], .clips = s.clips.items, .row_clip = row_clip, .dx = -view.left, .dy = shift - view.top }, areas[0..n]);
                 ref = try r.updateScrollLayerRing(bw, ring_h, &list, areas[0..n], false);
             }
         } else {
@@ -2673,18 +3584,15 @@ pub const Scene = struct {
         c.scroll_blit_valid = true;
         c.scroll_bands = bands;
         c.scroll_blit_key = layer_key;
-        c.scroll_blit_rect = view;
-        c.scroll_blit_y = sb.scroll_y_px;
+        c.scroll_blit_rect = cache_view;
+        c.scroll_blit_y = scroll_y;
         c.scroll_blit_ring_y = ring_y;
         c.scroll_blit_ring_h = ring_h;
 
         const top_h: u32 = @min(bh, ring_h - ring_y);
         const bot_h: u32 = bh - top_h;
         const quad_count: usize = if (bot_h == 0) 1 else 2;
-        const before_len = blit_first - split;
-        const after_len = s.items.items.len - blit_end;
-        const out = try a.alloc(Item, before_len + quad_count + after_len);
-        @memcpy(out[0..before_len], s.items.items[split..blit_first]);
+        const quads = try a.alloc(Item, quad_count);
 
         const v0 = number(ring_y) / number(ring_h);
         const v1 = number(ring_y + top_h) / number(ring_h);
@@ -2705,7 +3613,7 @@ pub const Scene = struct {
         q1.i.uv = .{ 0, v0, 1, v1 };
         q1.i.transform0[0] = 1;
         q1.i.transform1 = .{ 0, 1, 0, 3 };
-        out[before_len] = q1;
+        quads[0] = q1;
 
         if (bot_h > 0) {
             var q2 = q1;
@@ -2713,17 +3621,17 @@ pub const Scene = struct {
             q2.area = .{ .left = view.left, .top = y2, .right = view.right, .bottom = view.bottom };
             q2.i.rect = .{ number(view.left), number(y2), number(bw), number(bot_h) };
             q2.i.uv = .{ 0, 0, 1, number(bot_h) / number(ring_h) };
-            out[before_len + 1] = q2;
+            quads[1] = q2;
         }
-        @memcpy(out[before_len + quad_count ..], s.items.items[blit_end..]);
         return .{
-            .items = out,
+            .before = s.items.items[split..blit_first],
+            .after = s.items.items[blit_end..],
+            .quads = quads,
             .view = view,
             .ring_y = ring_y,
             .ring_h = ring_h,
             .uniform = uniform,
             .dirty_pixels = full_seed or strips.items.len > 0,
-            .after_scroll_start = before_len + quad_count,
         };
     }
 
@@ -2741,6 +3649,15 @@ pub const Scene = struct {
         defer arena.deinit();
         if (id >> 63 != 0) return error.ReservedCanvasId;
         return r.drawCanvas(id, &try s.compile(r, arena.allocator(), s.items.items, false, null));
+    }
+    /// The returned handle is consumed only by themeWave. A compositor can
+    /// keep the background primitives instead of creating a pixel canvas.
+    pub fn captureThemeBackdrop(s: *Scene, r: *R, id: u64) !u64 {
+        if (comptime !@hasDecl(R, "drawThemeBackdrop")) return s.captureCanvas(r, id);
+        s.materializeOverlayPose();
+        var arena = std.heap.ArenaAllocator.init(s.a);
+        defer arena.deinit();
+        return r.drawThemeBackdrop(id, &try s.compile(r, arena.allocator(), s.items.items, false, null));
     }
     fn clipBounds(s: *const Scene, idx: usize) Box {
         return if (idx == none) Box.full(s.width, s.height) else s.clips.items[idx].bounds;
@@ -2770,7 +3687,16 @@ pub const Scene = struct {
         const q = clip.rect;
         const x = @min(number(area.left) - q[0], q[0] + q[2] - number(area.right));
         const y = @min(number(area.top) - q[1], q[1] + q[3] - number(area.bottom));
-        return @min(x, y) >= 2 and @max(x, y) >= clip.radius + 2;
+        // The corner is circular. Its bounding square can overlap a
+        // perfectly interior child (for example the Files tab). Keep two
+        // pixels of margin from the actual arc before eliding its mask.
+        if (@min(x, y) < 2) return false;
+        if (@max(x, y) >= clip.radius + 2) return true;
+        // Expand in both axes, including a fractional translation into
+        // the diagonal corner of the antialiasing footprint.
+        const dx = @max(0, clip.radius + 2 - x);
+        const dy = @max(0, clip.radius + 2 - y);
+        return dx * dx + dy * dy <= clip.radius * clip.radius;
     }
     fn opaqueClipsUntil(s: *const Scene, first: usize, stop: usize, area: Box) bool {
         var idx = first;
@@ -2784,21 +3710,49 @@ pub const Scene = struct {
     fn opaqueClips(s: *const Scene, first: usize, area: Box) bool {
         return s.opaqueClipsUntil(first, none, area);
     }
-    fn layeredClipSafe(s: *const Scene, first: usize, view: Box, coverage: *const ScrollCoverage) bool {
+    fn insideRoundedShell(clip: Clip, region: Box) bool {
+        if (region.empty()) return true;
+        const q = clip.rect;
+        const x = @min(number(region.left) - q[0], q[0] + q[2] - number(region.right));
+        const y = @min(number(region.top) - q[1], q[1] + q[3] - number(region.bottom));
+        return @min(x, y) >= 0 and @max(x, y) >= clip.radius + 1;
+    }
+
+    // One stationary pane clip can be applied after scrolling. Preserve
+    // the original pane coordinates when the view ends above the composer.
+    // Multiple intersecting arcs or a fractional edge need the full path.
+    fn roundedScrollShell(s: *const Scene, first: usize, view: Box) usize {
+        var idx = first;
+        var shell: usize = none;
+        while (idx != none and idx < s.clips.items.len) {
+            const clip = s.clips.items[idx];
+            const current = idx;
+            idx = clip.parent;
+            if (clip.radius == 0 or opaqueClip(clip, view)) continue;
+            if (shell != none or !(clip.radius >= 1) or 2 * clip.radius > @min(clip.rect[2], clip.rect[3])) return none;
+            for (clip.rect) |v| if (@floor(v) != v) return none;
+            if (!std.meta.eql(view.intersect(bounds(clip.rect, 0)), view)) return none;
+            shell = current;
+        }
+        return shell;
+    }
+    fn layeredClipSafe(s: *const Scene, first: usize, view: Box, coverage: *const ScrollCoverage, rows: []const Item) bool {
         var idx = first;
         while (idx != none and idx < s.clips.items.len) {
             const clip = s.clips.items[idx];
             idx = clip.parent;
             if (clip.radius == 0) continue;
             if (clip.radius < 0) return false;
-            const q = clip.rect;
-            if (number(view.left) < q[0] or number(view.top) < q[1] or
-                number(view.right) > q[0] + q[2] or number(view.bottom) > q[1] + q[3]) return false;
+            // An integer viewport can extend a fraction of a pixel past
+            // the pane. Only ink in the transparent ring can cross a clip.
+            // Refine a coarse bounding box that combines distant rows.
             for (coverage.boxes[0..coverage.count]) |region| {
-                if (region.empty()) continue;
-                const x = @min(number(region.left) - q[0], q[0] + q[2] - number(region.right));
-                const y = @min(number(region.top) - q[1], q[1] + q[3] - number(region.bottom));
-                if (@min(x, y) < 0 or @max(x, y) < clip.radius + 1) return false;
+                if (insideRoundedShell(clip, region)) continue;
+                for (rows) |it| {
+                    const ink = it.area.intersect(view).intersect(s.clipBounds(it.clip));
+                    if (!insideRoundedShell(clip, ink)) return false;
+                }
+                break;
             }
         }
         return true;
@@ -2946,10 +3900,10 @@ pub const Scene = struct {
     }
 
     fn compile(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box) !gpu.DrawList {
-        return s.compileInternal(r, a, items, cached, damage, null);
+        return s.compileInternal(r, a, items, cached, damage, null, null);
     }
 
-    fn compileInternal(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box, screen_backdrop: ?ScreenBackdrop) !gpu.DrawList {
+    fn compileInternal(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box, screen_backdrop: ?ScreenBackdrop, scroll_items: ?ScrollItems) !gpu.DrawList {
         // A capture between frames can reuse a scratch canvas ID. Only reuse
         // its mask inside this compilation, while the recorded contents are known.
         for (s.clips.items) |*clip| clip.mask = 0;
@@ -2957,21 +3911,23 @@ pub const Scene = struct {
         var backs: std.ArrayList(gpu.Backdrop) = .empty;
         var stops: std.ArrayList(Stop) = .empty;
         var uniforms: std.ArrayList(WaveUniforms) = .empty;
-        const instances = try a.alloc(gpu.Instance, items.len);
+        const item_count = if (scroll_items) |src| src.indices.len else items.len;
+        const instances = try a.alloc(gpu.Instance, item_count);
         const full_box = Box.full(s.width, s.height);
         const enclosing = if (damage) |areas| Box.enclosing(areas, full_box) else full_box;
         // Exact reverse-order opaque occlusion culling: drop items completely
         // covered by a later large opaque fill (reset across backdrop effects so
         // glass/blur always sees its complete underlay).
-        const occluded = try a.alloc(bool, items.len);
+        const occluded = try a.alloc(bool, item_count);
         @memset(occluded, false);
-        if (items.len > 1) {
+        if (item_count > 1) {
             var occluders: [8]Box = undefined;
             var occ_count: usize = 0;
-            var rev = items.len;
+            var rev = item_count;
             while (rev > 0) {
                 rev -= 1;
-                const it = &items[rev];
+                const shifted = if (scroll_items) |src| src.at(items, rev) else undefined;
+                const it = if (scroll_items != null) &shifted else &items[rev];
                 if (it.effect != 0) {
                     occ_count = 0;
                     continue;
@@ -2995,8 +3951,9 @@ pub const Scene = struct {
         }
         var used: usize = 0;
         var prev_hollow = false;
-        for (items, 0..) |it, item_idx| {
+        for (0..item_count) |item_idx| {
             if (occluded[item_idx]) continue;
+            const it = if (scroll_items) |src| src.at(items, item_idx) else items[item_idx];
             if (damage) |areas| {
                 if (it.area.intersect(enclosing).empty()) continue;
                 for (areas) |area| {
@@ -3082,7 +4039,9 @@ pub const Scene = struct {
                 for (&i.uv, 0..) |*v, k| v.* /= number(dim[k % 2]);
             }
             if (it.effect != 0) {
-                try r.shaders.register(it.effect, if (it.effect == 3) 0 else @intCast(it.effect), if (it.effect == 3) gpu.theme_wave_shader else &.{});
+                if (comptime @hasDecl(gpu, "theme_wave_shader")) {
+                    try r.shaders.register(it.effect, if (it.effect == 3) 0 else @intCast(it.effect), if (it.effect == 3) gpu.theme_wave_shader else &.{});
+                }
                 if (it.effect == 3) {
                     b.flags |= 8;
                     b.uniform_offset = @intCast(uniforms.items.len * @sizeOf(WaveUniforms));
@@ -3541,6 +4500,249 @@ fn backdrop(q: Rect, clip: Box, blur: f32) gpu.Backdrop {
     return b;
 }
 
+test "scroll header can share the ring only with a disjoint padded input" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const r = try R.open(null, 640, 360, 1);
+    defer r.close();
+    var s = Scene.init(a, 640, 360, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    s.scroll_blit = .{ .first = 0, .end = 1, .rect = Box.full(640, 360), .scroll_y_px = 0, .content_key = 1, .decoration_tick = 0 };
+    var glass = theme.regularGlass(theme.palette(.spring_missive, false), 40, 1, .{ 0.3, 0.6, 0.7, 0.56 }, 0.52, @splat(0));
+    glass.blur = 8;
+    try s.backdropGlassLens(.{ 110, 270, 420, 60 }, 12, glass);
+    try s.box(.{ 120, 280, 20, 20 }, 2, .{ 1, 0, 0, 1 });
+    try s.backdropGlassLens(.{ 20, 10, 600, 40 }, 0, glass);
+    try s.box(.{ 28, 20, 20, 20 }, 2, .{ 0, 1, 0, 1 });
+    const items = s.items.items;
+    items[0].region_slot = 0;
+    items[2].region_slot = 1;
+    const sigs = s.computeAtlasSigs();
+    const plan = (try s.partitionScrollOverlay(r, arena.allocator(), items, sigs)).?;
+    try std.testing.expectEqual(1, plan.dock_chrome.?.items.len);
+    try std.testing.expectEqual(2, plan.header.?.items.len);
+    items[2].sample_key += 1;
+    const moved = (try s.partitionScrollOverlay(r, arena.allocator(), items, sigs)).?;
+    try std.testing.expect(plan.header.?.content_key != moved.header.?.content_key);
+    s.scroll_blit.?.decoration_tick = null;
+    try std.testing.expect(try s.partitionScrollOverlay(r, arena.allocator(), items, sigs) == null);
+    s.scroll_blit.?.scroll_transition = true;
+    try std.testing.expect(try s.partitionScrollOverlay(r, arena.allocator(), items, sigs) != null);
+    s.scroll_blit.?.scroll_transition = false;
+    s.scroll_blit.?.decoration_tick = 1;
+    items[1].area = .{ .left = 120, .right = 140, .top = 60, .bottom = 70 };
+    try std.testing.expect(items[1].area.intersect(items[2].area).empty());
+    try std.testing.expect(try s.partitionScrollOverlay(r, arena.allocator(), items, sigs) == null);
+
+    // A change above the docked workspace must not redraw its file rows.
+    items[1].area = .{ .left = 120, .right = 140, .top = 280, .bottom = 300 };
+    try s.box(.{ 520, 90, 80, 20 }, 2, .{ 1, 0, 0, 1 });
+    try s.box(.{ 505, 150, 4, 70 }, 1, .{ 0, 1, 0, 1 });
+    s.scroll_blit.?.workspace = .{ .first = 4, .end = 5 };
+    const layers = (try s.partitionScrollOverlay(r, arena.allocator(), s.items.items, sigs)).?;
+    try std.testing.expectEqual(2, layers.header.?.items.len);
+    try std.testing.expectEqual(1, layers.chrome[3].items.len);
+    try std.testing.expectEqual(1, layers.chrome[4].items.len);
+    s.items.items[2].sample_key += 1;
+    s.items.items[5].i.rect[1] += 10;
+    const scrolled = (try s.partitionScrollOverlay(r, arena.allocator(), s.items.items, sigs)).?;
+    try std.testing.expectEqual(layers.chrome[3].geom_key, scrolled.chrome[3].geom_key);
+    try std.testing.expect(layers.header.?.content_key != scrolled.header.?.content_key);
+    s.scroll_blit.?.workspace.?.end = 7;
+    try std.testing.expect(try s.partitionScrollOverlay(r, arena.allocator(), s.items.items, sigs) == null);
+}
+
+test "the shared header takes one unclipped thumb into account at the top of a conversation" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const r = try R.open(null, 640, 360, 1);
+    defer r.close();
+    var s = Scene.init(a, 640, 360, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    s.scroll_blit = .{ .first = 0, .end = 1, .rect = Box.full(640, 360), .scroll_y_px = 0, .content_key = 1, .decoration_tick = 0 };
+    var glass = theme.regularGlass(theme.palette(.spring_missive, false), 40, 1, .{ 0.3, 0.6, 0.7, 0.56 }, 0.52, @splat(0));
+    glass.blur = 8;
+    try s.box(.{ 610.25, 54.5, 4, 56 }, 2, .{ 0, 0, 0, 0.4 });
+    try s.backdropGlassLens(.{ 110, 270, 420, 60 }, 12, glass);
+    try s.backdropGlassLens(.{ 20, 10, 600, 40 }, 0, glass);
+    const items = s.items.items;
+    items[1].region_slot = 0;
+    items[2].region_slot = 1;
+    const sigs = s.computeAtlasSigs();
+    const scratch = arena.allocator();
+    if (comptime @hasDecl(R, "supports_header_underlay")) {
+        const direct_plan = (try s.partitionScrollOverlay(r, scratch, items, sigs)).?;
+        try t.expectEqual(&items[0].i, direct_plan.header_ink.?);
+    } else {
+        try t.expect(try s.partitionScrollOverlay(r, scratch, items, sigs) == null);
+    }
+    r.scroll_writer = .{ .scratch = scratch, .atlas = .{ .handle = 0, .w = 0, .h = 0, .coverage = &.{} }, .preserve_commands = false };
+    defer r.endScrollWrites();
+    const plan = (try s.partitionScrollOverlay(r, scratch, items, sigs)).?;
+    try t.expectEqual(&items[0].i, plan.header_ink.?);
+    try t.expectEqual(1, plan.chrome_count);
+    items[0].i.color[3] = 0.3;
+    const faded = (try s.partitionScrollOverlay(r, scratch, items, sigs)).?;
+    try t.expect(faded.header.?.content_key != plan.header.?.content_key);
+    items[0].classes = 8;
+    try t.expect(try s.partitionScrollOverlay(r, scratch, items, sigs) == null);
+}
+
+test "opaque chat keeps the composer, header and files separate without a blur pass" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try R.open(null, 640, 360, 1);
+    defer r.close();
+    var s = Scene.init(t.allocator, 640, 360, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    try s.box(.{ 44, 80, 360, 21 }, 2, @splat(1));
+    try s.box(.{ 420, 60, 4, 60 }, 2, @splat(1));
+    try s.box(.{ 40, 270, 360, 75 }, 15, @splat(1));
+    try s.box(.{ 16, 12, 412, 44 }, 0, @splat(1));
+    try s.box(.{ 440, 12, 186, 330 }, 12, @splat(1));
+    s.scroll_blit = .{
+        .first = 0,
+        .end = 1,
+        .rect = Box.full(430, 360),
+        .scroll_y_px = 10,
+        .content_key = 7,
+        .foreground = .{ .dock = 2, .header = 3 },
+        .workspace = .{ .first = 4, .end = 5 },
+    };
+    const sigs = s.computeAtlasSigs();
+    const after = s.items.items[1..];
+    const plan = (try s.partitionScrollOverlay(r, arena.allocator(), after, sigs)).?;
+    try t.expect(plan.dock_lens == null);
+    try t.expectEqual(1, plan.dock_chrome.?.items.len);
+    try t.expectEqual(1, plan.header.?.items.len);
+    try t.expectEqual(1, plan.chrome[0].items.len);
+    try t.expectEqual(1, plan.chrome[3].items.len);
+    s.scroll_blit.?.foreground.?.header = 6;
+    try t.expect(try s.partitionScrollOverlay(r, arena.allocator(), after, sigs) == null);
+}
+
+test "an animated counter preserves the header until a later control overlaps it" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try R.open(null, 640, 360, 1);
+    defer r.close();
+    var s = Scene.init(t.allocator, 640, 360, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    try s.box(.{ 44, 80, 360, 21 }, 2, @splat(1));
+    try s.box(.{ 40, 270, 360, 75 }, 15, @splat(1));
+    try s.box(.{ 16, 12, 412, 44 }, 0, @splat(1));
+    try s.box(.{ 340, 20, 72, 24 }, 8, @splat(1));
+    try s.box(.{ 32, 20, 92, 24 }, 2, @splat(1));
+    try s.box(.{ 440, 12, 186, 330 }, 12, @splat(1));
+    s.scroll_blit = .{
+        .first = 0,
+        .end = 1,
+        .rect = Box.full(430, 360),
+        .scroll_y_px = 10,
+        .content_key = 7,
+        .live = true,
+        .foreground = .{ .dock = 1, .header = 2 },
+        .header_stats = .{ .first = 3, .end = 4 },
+        .workspace = .{ .first = 5, .end = 6 },
+    };
+    const sigs = s.computeAtlasSigs();
+    const after = s.items.items[1..];
+    const before = (try s.partitionScrollOverlay(r, a, after, sigs)).?;
+    try t.expectEqual(2, before.header.?.items.len);
+    try t.expectEqual(1, before.chrome[8].items.len);
+    s.items.items[3].i.color[1] = 0.5;
+    const tick = (try s.partitionScrollOverlay(r, a, after, sigs)).?;
+    try t.expectEqual(before.header.?.content_key, tick.header.?.content_key);
+    try t.expectEqual(before.chrome[3].geom_key, tick.chrome[3].geom_key);
+    try t.expect(before.chrome[8].geom_key != tick.chrome[8].geom_key);
+    s.items.items[4].area = s.items.items[3].area;
+    const overlap = (try s.partitionScrollOverlay(r, a, after, sigs)).?;
+    try t.expectEqual(3, overlap.header.?.items.len);
+    try t.expectEqual(0, overlap.chrome[8].items.len);
+}
+
+test "wide file tabs and a narrow full-height tree fit the pane budget together" {
+    const t = std.testing;
+    const full = Box.full(5080, 2650);
+    var s = Scene.init(t.allocator, 5080, 2650, @splat(0));
+    defer s.deinit();
+    try s.box(.{ 3300, 32, 1740, 82 }, 0, @splat(1));
+    try s.box(.{ 3320, 122, 1700, 52 }, 8, @splat(1));
+    for (0..140) |idx| {
+        try s.box(.{ 3320, 185 + number(@as(u32, @intCast(idx))) * 17, 312, 16 }, 0, @splat(1));
+    }
+    const dense = s.paneSlices(s.items.items, full, false);
+    try t.expect(dense.top.pixels() > 4_000_000);
+    const parts = s.paneSlices(s.items.items, full, true);
+    try t.expectEqual(2, parts.cut);
+    try t.expect(parts.top.bottom <= parts.lower.top);
+    try t.expect(parts.top.pixels() + parts.lower.pixels() < 1_100_000);
+}
+
+test "sparse workspace ignores the empty gap and rejoins when a row crosses it" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    try t.expectEqual(R.max_chrome_layers, Scene.ScrollLayerPlan.z_order.len);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try R.open(null, 1600, 1050, 1);
+    defer r.close();
+    var s = Scene.init(t.allocator, 1600, 1050, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    try s.box(.{ 30, 65, 800, 16 }, 2, @splat(1));
+    try s.box(.{ 30, 900, 800, 100 }, 15, @splat(1));
+    try s.box(.{ 18, 10, 824, 40 }, 0, @splat(1));
+    try s.box(.{ 900, 10, 680, 50 }, 0, @splat(1));
+    try s.box(.{ 1120, 510, 240, 20 }, 2, @splat(1));
+    try s.box(.{ 1578, 72, 4, 90 }, 2, @splat(1));
+    s.scroll_blit = .{
+        .first = 0,
+        .end = 1,
+        .rect = Box.full(850, 1050),
+        .scroll_y_px = 10,
+        .content_key = 7,
+        .foreground = .{ .dock = 1, .header = 2 },
+        .workspace = .{ .first = 3, .end = 5 },
+    };
+    const sigs = s.computeAtlasSigs();
+    const split = (try s.partitionScrollOverlay(r, arena.allocator(), s.items.items[1..], sigs)).?;
+    try t.expectEqual(8, split.chrome_count);
+    for ([_]usize{ 3, 4, 7 }) |ci| try t.expectEqual(1, split.chrome[ci].items.len);
+    try t.expect(split.chrome[3].box.pixels() + split.chrome[7].box.pixels() < 45_000);
+    try s.box(.{ 920, 45, 180, 520 }, 1, @splat(1));
+    s.scroll_blit.?.workspace.?.end = s.items.items.len;
+    const joined = (try s.partitionScrollOverlay(r, arena.allocator(), s.items.items[1..], sigs)).?;
+    try t.expectEqual(4, joined.chrome[3].items.len);
+    try t.expectEqual(0, joined.chrome[7].items.len);
+}
+
+test "an empty fractional gutter can exceed the panel but visible corner ink cannot" {
+    const t = std.testing;
+    var s = Scene.init(t.allocator, 320, 200, @splat(0));
+    defer s.deinit();
+    try s.pushClip(.{ 10.25, 10, 299.5, 180 }, 22);
+    const view = s.clipBounds(s.active_clip);
+    // The union touches the upper left arc. Neither item itself does.
+    try s.box(.{ 47, 8, 100, 28 }, 1, @splat(1));
+    try s.box(.{ 14, 80, 120, 28 }, 1, @splat(1));
+    var coverage = ScrollCoverage{};
+    coverage.boxes[0] = view;
+    try t.expect(s.layeredClipSafe(s.active_clip, view, &coverage, s.items.items));
+    try s.box(.{ 10, 10, 13, 13 }, 1, @splat(1));
+    try t.expect(!s.layeredClipSafe(s.active_clip, view, &coverage, s.items.items));
+    try s.popClip();
+}
+
 test "disjoint animated damage retains each glass sample and matches a whole GPU render" {
     const a = std.testing.allocator;
     const r = try R.open(null, 320, 96, 1);
@@ -3619,7 +4821,7 @@ fn compareWholePixels(s: *Scene, r: *R, reference: *R, comptime lens: ?[4]usize)
     try std.testing.expectEqualSlices(u8, expected, pixels);
 }
 
-/// Metal and D3D11 can round a filtered glass sample one level apart
+/// Different renderers can round a filtered glass sample one level apart
 /// between cached and whole draws. Require exact alpha and exact pixels
 /// outside the lens, and limit rounding to 0.1% of all frame channels.
 pub fn expectGlassPixels(expected: []const u8, pixels: []const u8, stride: usize, lens: [4]usize) !void {
@@ -3908,6 +5110,45 @@ test "a moving menu blurs its underlay once, refreshing only when pixels behind 
         }
         // Include the menu's six-pixel travel envelope.
         try compareWholePixels(&s, r, reference, .{ 128, 36, 170, 239 });
+    }
+}
+
+test "removing a glass tooltip restores the workbench behind a shrinking process popover" {
+    if (!gpu.tracks_drawables) return;
+    const a = std.testing.allocator;
+    const r = try R.open(null, 640, 460, 1);
+    defer r.close();
+    const reference = try R.open(null, 640, 460, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    const p = theme.palette(.spring_missive, false);
+    const glass = theme.regularGlass(p, 320, 1, .{ 0.7, 0.75, 0.82, 0.2 }, 0.44, @splat(0));
+    for (0..4) |frame| {
+        var s = Scene.init(a, 640, 460, .{ 0.92, 0.91, 0.96, 1 });
+        defer s.deinit();
+        try s.box(.{ 80, 88, 430, 306 }, 5, .{ 0.2, 0.3, 0.4, 0.87 });
+        const base_len = s.items.items.len;
+        var panel = Scene.init(a, 640, 460, s.clear);
+        defer panel.deinit();
+        const rows: usize = if (frame < 3) 6 else 5;
+        try panel.menuGlass(.{ 140, 36, 436, 120 + 40 * number(rows) }, 16, glass, 6);
+        for (0..rows) |i| try panel.box(.{ 160, 162 + 40 * number(i), 300, 24 }, 4, .{ 0.1, 0.2, 0.3, 1 });
+        try s.appendScene(&panel);
+        if (frame == 1) {
+            var tip = Scene.init(a, 640, 460, s.clear);
+            defer tip.deinit();
+            try tip.backdropGlass(.{ 130, 242, 194, 28 }, 8, p, 1);
+            try s.appendScene(&tip);
+        }
+        _ = try s.render(r, &c, false);
+        if (frame >= 2) {
+            // The overlay layer reads this prefix directly. It must
+            // contain neither the tooltip nor the old panel and its rows.
+            try std.testing.expectEqual(base_len, c.captured_prefix.items.len);
+            try std.testing.expect(r.valid_backdrop);
+            try compareWholePixels(&s, r, reference, .{ 120, 30, 470, 394 });
+        }
     }
 }
 
@@ -4444,6 +5685,87 @@ test "prefetch ignores the outer rounded shell but keeps the row clip" {
     try std.testing.expect(keys[0] != 0 and keys[0] == keys[1] and keys[1] != keys[2]);
 }
 
+test "running sidebar ink and the crossing pane shadow keep independent scroll layers" {
+    if (!gpu.tracks_drawables) return;
+    const t = std.testing;
+    const a = t.allocator;
+    const r = try R.open(null, 320, 200, 1);
+    defer r.close();
+    for (0..7) |j| {
+        var s = Scene.init(a, 320, 200, .{ 0.1, 0.2, 0.5, 1 });
+        defer s.deinit();
+        try s.box(.{ 10, 10, 85, 180 }, 13, .{ 0.4, 0.2, 0.6, 1 });
+        const nav = s.items.items.len;
+        if (j >= 4) {
+            try s.box(.{ 20, 18, 70, 14 }, 3, @splat(1));
+            s.markNavigation(nav);
+            try s.box(.{ 18, if (j == 5) 20 else 39, 76, 2 }, 0, @splat(0.5));
+        }
+        const timer = s.items.items.len;
+        try s.box(.{ 60, 50, 30, 15 }, 4, .{ 1, 1, 1, 1 });
+        s.recordSidebarActivity(timer);
+        const pane: Rect = .{ 101, 10, 150, 180 };
+        if (j == 1) try s.box(.{ 80, 54, 40, 20 }, 1, .{ 1, 0, 0, 1 });
+        if (j != 2) try s.shadow(pane, 11, .{ 0.2, 0.1, 0.4, 0.6 }, 7, pane, false);
+        // The alignment padding on the strip crosses the main pane here.
+        if (j == 6) try s.box(.{ 94, 10, 156, 180 }, 0, @splat(1));
+        s.scroll_base = s.items.items.len;
+        try s.box(.{ 108, 60, 100, 40 }, 9, .{ 0.2, 0.6, 0.8, 1 });
+        const end = s.items.items.len;
+        try s.box(.{ 265, 15, 45, 170 }, 5, .{ 1, 1, 1, 1 });
+        s.scroll_blit = .{
+            .first = s.scroll_base.?,
+            .end = end,
+            .rect = .{ .left = 105, .top = 10, .right = 245, .bottom = 190 },
+            .scroll_y_px = 1,
+            .content_key = 23,
+            .live = true,
+            .recompose_window = true,
+            .workspace = .{ .first = end, .end = end + 1 },
+        };
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        // Test both spare capacity and a tightly sized caller-owned list.
+        try s.items.ensureUnusedCapacity(a, 1);
+        const original = try scratch.allocator().dupe(Item, s.items.items);
+        var frame = s;
+        if (j == 3 or j == 6) frame.items.capacity = frame.items.items.len;
+        var move: Scene.ActivityMove = .{};
+        try frame.liftSidebarActivity(scratch.allocator(), &move);
+        const blit = frame.scroll_blit.?;
+        try t.expectEqual(0, s.scroll_blit.?.activity_len);
+        try t.expectEqual(end, s.scroll_blit.?.workspace.?.first);
+        if (j == 1) {
+            // Solid overlap cannot be reordered.
+            try t.expectEqual(0, blit.activity_len);
+            try t.expectEqual(s.items.items.ptr, frame.items.items.ptr);
+            continue;
+        }
+        const strip: usize = @intFromBool(j != 2);
+        const moved_nav: usize = @intFromBool(j == 4 or j == 6);
+        try t.expectEqual(j != 3 and j != 6, frame.items.items.ptr == s.items.items.ptr);
+        try t.expectEqual(1 + moved_nav, blit.activity_len);
+        try t.expectEqual(moved_nav, blit.navigation_len);
+        try t.expectEqual(strip, blit.activity_shadow_len);
+        try t.expectEqual(end + strip, blit.workspace.?.first);
+        try t.expectEqual(end + strip + 1, blit.workspace.?.end);
+        try t.expectEqual(s.scroll_base.? - 1 - moved_nav, frame.scroll_base.?);
+        try t.expectEqual(original[timer].i.rect, frame.items.items[blit.end + moved_nav].i.rect);
+        if (moved_nav != 0) try t.expectEqual(original[nav].i.rect, frame.items.items[blit.end].i.rect);
+        const plan = (try frame.partitionScrollOverlay(r, scratch.allocator(), frame.items.items[blit.end..], frame.computeAtlasSigs())).?;
+        try t.expectEqual(if (moved_nav == 0) 6 + strip else 12, plan.chrome_count);
+        try t.expectEqual(moved_nav, plan.chrome[11].items.len);
+        try t.expectEqual(1, plan.chrome[5].items.len);
+        try t.expectEqual(strip, plan.chrome[6].items.len);
+        if (strip != 0) {
+            const right = frame.items.items[blit.first - @as(usize, if (j == 6) 2 else 1)];
+            try t.expectEqual(frame.clipBounds(right.clip).left, plan.chrome[6].box.right);
+        }
+        move.restore(frame.items.items);
+        try t.expectEqualDeep(original, s.items.items);
+    }
+}
+
 test "scrolling sidebar preserves crossing shadows and defers to a glass sample across the boundary" {
     if (!gpu.tracks_drawables) return;
     const a = std.testing.allocator;
@@ -4913,4 +6235,500 @@ test "large middle insertion resynchronizes damage across distant edits without 
         try std.testing.expect(box.intersect(middle).empty());
     }
     try std.testing.expect(damage.items.len >= 2);
+}
+
+test "showing the header at the scroll boundary changes the clip but preserves the line in the ring" {
+    const t = std.testing;
+    const original = Box{ .left = 10, .top = 122, .right = 330, .bottom = 480 };
+    var at_top = original;
+    at_top.top += 84;
+    var sb = ScrollBlit{ .first = 0, .end = 1, .rect = at_top, .scroll_y_px = 0, .content_key = 1, .min_top = 120, .max_bottom = 500 };
+    const top_y = sb.ringY(at_top);
+    const top = ScrollBands.init(at_top, top_y, 1);
+    const screen_y = at_top.top + 32;
+    const height = 900;
+    const origin = at_top.top - top.extent(at_top).top;
+    for ([_]i32{ 1, 72, 83, 85, 90, 40, 2 }) |delta| {
+        sb.scroll_y_px = delta;
+        const next_y = sb.ringY(original);
+        const moved = ScrollBands.init(original, next_y, 1);
+        const shift = next_y - top_y;
+        const ring_y = @mod(origin + shift, height);
+        try t.expectEqual(origin + screen_y - at_top.top, @mod(ring_y + screen_y - delta - original.top, height));
+        try t.expectEqual(sb.ringTop(at_top), sb.ringTop(original));
+        try t.expectEqual(@mod(top.phase + shift, top.height), moved.phase);
+    }
+    sb.min_top = null;
+    try t.expectEqual(sb.scroll_y_px, sb.ringY(at_top));
+}
+
+test "workspace progress can animate without repainting the navigation or file list" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try R.open(null, 1600, 1050, 1);
+    defer r.close();
+    var s = Scene.init(t.allocator, 1600, 1050, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    try s.box(.{ 30, 65, 800, 16 }, 2, @splat(1));
+    try s.box(.{ 30, 900, 800, 100 }, 15, @splat(1));
+    try s.box(.{ 18, 10, 824, 40 }, 0, @splat(1));
+    try s.box(.{ 900, 10, 680, 50 }, 0, @splat(1));
+    try s.box(.{ 1540, 10, 40, 42 }, 4, @splat(1));
+    try s.box(.{ 900, 63, 680, 2 }, 1, @splat(1));
+    try s.box(.{ 920, 63, 186, 2 }, 1, @splat(0.3));
+    s.markFileRefresh(4, 5);
+    try s.box(.{ 940, 64, 200, 860 }, 2, @splat(1));
+    s.scroll_blit = .{ .first = 0, .end = 1, .rect = Box.full(850, 1050), .scroll_y_px = 10, .content_key = 7, .foreground = .{ .dock = 1, .header = 2 }, .workspace = .{ .first = 3, .end = 8 } };
+    const a = arena.allocator();
+    const sigs = s.computeAtlasSigs();
+    const before = (try s.partitionScrollOverlay(r, a, s.items.items[1..], sigs)).?;
+    try t.expectEqual(2, before.chrome[9].items.len);
+    try t.expect(before.chrome[9].box.pixels() < 3000);
+    try t.expectEqual(1, before.chrome[10].items.len);
+    try t.expectEqual(1, before.chrome[7].items.len);
+    s.items.items[4].i.color[3] = 0.5;
+    s.items.items[6].i.color[3] = 0.5;
+    const changed = (try s.partitionScrollOverlay(r, a, s.items.items[1..], sigs)).?;
+    try t.expect(before.chrome[9].content_key != changed.chrome[9].content_key);
+    for ([_]usize{ 3, 7 }) |idx| try t.expectEqual(before.chrome[idx].geom_key, changed.chrome[idx].geom_key);
+    try t.expect(before.chrome[10].content_key != changed.chrome[10].content_key);
+    var data = (try s.captureIsland(t.allocator, 3, 0, 0, 0, none)).?;
+    defer data.deinit(t.allocator);
+    s.items.shrinkRetainingCapacity(3);
+    try s.replayIsland(t.allocator, &data);
+    const replay = (try s.partitionScrollOverlay(r, a, s.items.items[1..], sigs)).?;
+    for ([_]usize{ 3, 7, 9, 10 }) |idx| try t.expectEqual(changed.chrome[idx].content_key, replay.chrome[idx].content_key);
+}
+
+test "file highlight and copy control can move without replacing tree glyphs" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try R.open(null, 800, 600, 1);
+    defer r.close();
+    var s = Scene.init(t.allocator, 800, 600, @splat(1));
+    defer s.deinit();
+    const full = Box.full(800, 600);
+    try s.box(.{ 60, 20, 120, 20 }, 1, @splat(1));
+    try s.box(.{ 10, 50, 770, 38 }, 7, @splat(0.25));
+    s.markFileOverlay(1, false);
+    try s.box(.{ 60, 58, 139, 20 }, 1, @splat(1));
+    try s.box(.{ 720, 58, 20, 20 }, 2, @splat(1));
+    s.markFileOverlay(3, true);
+    try s.box(.{ 60, 102, 177, 20 }, 1, @splat(1));
+    const sigs = s.computeAtlasSigs();
+    var before: Scene.ScrollLayerPlan = .{};
+    const items = s.items.items;
+    _ = (try s.splitFileHover(&before, r, a, items, full, sigs)).?;
+    try t.expectEqual(3, before.chrome[7].items.len);
+    try t.expect(before.chrome[7].box.right < 300);
+    try t.expectEqual(1, before.chrome[12].items.len);
+    try t.expectEqual(1, before.chrome[13].items.len);
+    try t.expect(Scene.ScrollLayerPlan.z_order[12] < Scene.ScrollLayerPlan.z_order[7] and Scene.ScrollLayerPlan.z_order[7] < Scene.ScrollLayerPlan.z_order[13]);
+    items[1].i.color[3] = 0.5;
+    items[3].i.color[3] = 0.7;
+    var next: Scene.ScrollLayerPlan = .{};
+    _ = (try s.splitFileHover(&next, r, a, items, full, sigs)).?;
+    try t.expectEqual(before.chrome[7].content_key, next.chrome[7].content_key);
+    for ([_]usize{ 12, 13 }) |i| try t.expect(before.chrome[i].content_key != next.chrome[i].content_key);
+    const saved = items[0].area;
+    items[0].area = items[1].area;
+    try t.expect(try s.splitFileHover(&next, r, a, items, full, sigs) == null);
+    items[0].area = saved;
+    items[4].area = items[3].area;
+    try t.expect(try s.splitFileHover(&next, r, a, items, full, sigs) == null);
+}
+
+test "a large thread list reuses rows while the indicator, hover and scroll thumb change" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    const r = try R.open(null, 1300, 2300, 1);
+    defer r.close();
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    var s = Scene.init(t.allocator, 1300, 2300, .{ 0, 0, 0, 1 });
+    defer s.deinit();
+    // The selected row's background is painted before the virtual list.
+    try s.box(.{ 28, 580, 456, 72 }, 10, @splat(0.2));
+    var hot: usize = 0;
+    var timer: usize = 0;
+    for (0..27) |i| {
+        const y = 32 + @as(f32, @floatFromInt(i)) * 80;
+        const start = s.items.items.len;
+        if (i == 1) hot = start;
+        try s.box(.{ 24, y, 478, 74 }, 8, @splat(0.6));
+        try s.box(.{ 40, y + 22, 207, 23 }, 4, @splat(0.8));
+        if (i == 7 or i == 18) {
+            if (i == 7) timer = s.items.items.len;
+            try s.box(.{ 380, y + 20, 100, 27 }, 0, @splat(0.75));
+            s.recordSidebarActivity(s.items.items.len - 1);
+        }
+        s.markListRow(start, y);
+    }
+    const thumb = s.items.items.len;
+    try s.box(.{ 492, 937, 8, 129 }, 4, @splat(0.23));
+    const list_end = s.items.items.len;
+    s.markThreadList(0, list_end);
+    s.scroll_base = list_end;
+    try s.box(.{ 560, 200, 650, 1700 }, 1, @splat(1));
+    s.scroll_blit = .{ .first = list_end, .end = list_end + 1, .rect = .{ .left = 545, .top = 0, .right = 1275, .bottom = 2200 }, .scroll_y_px = 40, .content_key = 8, .live = true, .recompose_window = true };
+    const orig = try a.allocator().dupe(Item, s.items.items);
+    var frame = s;
+    var moved: Scene.ActivityMove = .{};
+    try frame.liftSidebarActivity(a.allocator(), &moved);
+    const sb = frame.scroll_blit.?;
+    try t.expectEqual(list_end, sb.activity_len);
+    const items = frame.items.items[sb.end..];
+    const sigs = frame.computeAtlasSigs();
+    const before = (try frame.partitionScrollOverlay(r, a.allocator(), items, sigs)).?;
+    items[hot].i.color[3] = 0.5;
+    items[timer].i.color[3] = 0.5;
+    items[thumb].i.color[3] = 0.18;
+    const after = (try frame.partitionScrollOverlay(r, a.allocator(), items, sigs)).?;
+    try t.expectEqual(1, after.chrome[Scene.ScrollLayerPlan.file_start - 1].items.len);
+    var changed: usize = 0;
+    var count: usize = 0;
+    var last_z: f64 = 12.5;
+    for (before.chrome, after.chrome, 0..) |b1, b2, idx| {
+        if (b1.items.len == 0) continue;
+        const z = Scene.ScrollLayerPlan.z_order[idx];
+        try t.expect(z > last_z and z < 14);
+        last_z = z;
+        count += b1.items.len;
+        if (b1.content_key != b2.content_key) {
+            try t.expect(b1.box.pixels() < 180000);
+            changed += 1;
+        }
+    }
+    try t.expectEqual(3, changed);
+    try t.expectEqual(list_end, count);
+    moved.restore(frame.items.items);
+    try t.expectEqualDeep(orig, s.items.items);
+}
+
+test "only a single integral stationary shell can clip the scrolling layers" {
+    const t = std.testing;
+    var s = Scene.init(t.allocator, 1920, 1200, @splat(0));
+    defer s.deinit();
+    try s.pushClip(.{ 570, 122, 1328, 1056 }, 26);
+    const shell = s.active_clip;
+    const view = Box{ .left = 570, .right = 1898, .top = 122, .bottom = 840 };
+    try t.expectEqual(shell, s.roundedScrollShell(s.active_clip, view));
+    try s.pushClip(.{ 570, 122, 1328, 718 }, 0);
+    try t.expectEqual(shell, s.roundedScrollShell(s.active_clip, view));
+    try s.pushClip(.{ 570, 122, 1328, 718 }, 10);
+    try t.expectEqual(none, s.roundedScrollShell(s.active_clip, view));
+    try s.popClip();
+    try s.popClip();
+    try s.popClip();
+    try s.pushClip(.{ 570, 122, 1328, 1056 }, 0.5);
+    try t.expectEqual(none, s.roundedScrollShell(s.active_clip, view));
+    try s.popClip();
+    try s.pushClip(.{ 570, 121.75, 1328, 1056 }, 26);
+    try t.expectEqual(none, s.roundedScrollShell(s.active_clip, view));
+    try s.popClip();
+}
+
+test "a fixed sidebar divider can touch the moving list but must not paint over it" {
+    const t = std.testing;
+    for ([_]f32{ 2108, 2107, 2107.75 }) |y| {
+        var scene = Scene.init(t.allocator, 3696, 2216, @splat(0));
+        defer scene.deinit();
+        try scene.pushClip(.{ 22, 586, 524, 1522 }, 0);
+        try scene.box(.{ 26, 2076, 516, 60 }, 7, @splat(1));
+        scene.markThreadList(0, 1);
+        try scene.popClip();
+        try scene.box(.{ 20, y, 528, 2 }, 0, @splat(0.15));
+        scene.scroll_base = scene.items.items.len;
+        try scene.box(.{ 601, 610, 220, 90 }, 0, @splat(1));
+        scene.scroll_blit = .{ .first = scene.scroll_base.?, .end = scene.items.items.len, .rect = .{ .left = 570, .right = 1900, .top = 122, .bottom = 2110 }, .content_key = 11, .scroll_y_px = 2, .live = true, .recompose_window = true };
+        var scratch = std.heap.ArenaAllocator.init(t.allocator);
+        defer scratch.deinit();
+        var frame = scene;
+        var move: Scene.ActivityMove = .{};
+        defer move.restore(frame.items.items);
+        try frame.liftSidebarActivity(scratch.allocator(), &move);
+        try t.expectEqual(@as(usize, @intFromBool(y == 2108)), frame.scroll_blit.?.activity_len);
+    }
+}
+
+test "borrowed scroll rows preserve clips, bounds and paint order on both sides of a wrap" {
+    const t = std.testing;
+    const r = try R.open(null, 448, 384, 1);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scene = Scene.init(t.allocator, 640, 512, @splat(0));
+    defer scene.deinit();
+    try scene.pushClip(.{ 30, 20, 560, 448 }, 0);
+    const clip = scene.active_clip;
+    try scene.box(.{ 137, 113, 6, 6 }, 1, @splat(1)); // occluded
+    try scene.box(.{ 106, 92, 281, 172 }, 0, @splat(1));
+    try scene.pushClip(.{ 50, 31, 420, 330 }, 0);
+    try scene.box(.{ 64, 45, 72, 40 }, 3, @splat(0.5)); // deliberately omitted
+    try scene.gradient(.{ 60, 59, 104, 60 }, 4, false, .{ 60, 75, 164, 75 }, &.{ .{ .at = 0, .color = .{ 1, 0, 0, 1 } }, .{ .at = 1, .color = .{ 0, 0, 1, 1 } } });
+    try scene.shadow(.{ 206, 125, 114, 88 }, 8, @splat(0.5), 7, .{ 210, 130, 106, 81 }, false);
+    try scene.popClip();
+    try scene.popClip();
+    const rows = scene.items.items;
+    const original = try a.dupe(Item, rows);
+    const selected = [_]usize{ 0, 1, 3, 4 };
+    var local = Scene.init(a, 448, 384, @splat(0));
+    local.stops = scene.stops;
+    for ([_]i32{ 23, -45, 0 }) |dy| {
+        const source = Scene.ScrollItems{ .indices = &selected, .clips = scene.clips.items, .row_clip = clip, .dx = -33, .dy = dy };
+        const borrowed = try local.compileScroll(r, a, rows, source, null);
+        var copy = Scene.init(a, 448, 384, @splat(0));
+        copy.stops = scene.stops;
+        try copy.clips.appendSlice(a, scene.clips.items);
+        for (selected) |idx| {
+            var it = rows[idx];
+            if (it.clip == clip) it.clip = none;
+            try copy.items.append(a, it);
+        }
+        Scene.stripScrollAncestorClips(&copy, scene.clips.items, clip);
+        copy.translateInt(-33, dy);
+        const expected = try copy.compile(r, a, copy.items.items, false, null);
+        try t.expectEqual(3, expected.instance_count);
+        try t.expectEqual(expected.instance_count, borrowed.instance_count);
+        try t.expectEqual(expected.batch_count, borrowed.batch_count);
+        try t.expectEqual(expected.stop_float_count, borrowed.stop_float_count);
+        const bytes = expected.instance_count * @sizeOf(gpu.Instance);
+        try t.expectEqualSlices(u8, expected.instances.?[0..bytes], borrowed.instances.?[0..bytes]);
+        try t.expectEqualSlices(f32, expected.stops.?[0..expected.stop_float_count], borrowed.stops.?[0..borrowed.stop_float_count]);
+        try t.expectEqualDeep(expected.batches.?[0..expected.batch_count], borrowed.batches.?[0..borrowed.batch_count]);
+        try t.expectEqualDeep(original, rows);
+    }
+}
+
+test "title controls cross only the outer shadow tail and restore the caller's packets" {
+    if (!gpu.tracks_drawables) return;
+    const t = std.testing;
+    const a = t.allocator;
+    const r = try R.open(null, 320, 200, 1);
+    defer r.close();
+    const ref = try R.open(null, 320, 200, 1);
+    defer ref.close();
+    for ([_]bool{ false, true }) |dark| for ([_]bool{ false, true }) |right| for (0..4) |k| {
+        var sc = Scene.init(a, 320, 200, if (dark) .{ 0.10, 0.12, 0.17, 1 } else .{ 0.91, 0.94, 0.98, 1 });
+        defer sc.deinit();
+        try sc.box(.{ 12, 34, 52, 52 }, 16, .{ 0.4, 0.6, 0.7, 1 });
+        const first = sc.items.items.len;
+        if (k != 0) try sc.border(.{ 226, 34, 52, 52 }, 16, .{ 0.3, 0.85, 0.64, if (k == 1) 0.18 else 0.08 }, .{ 0.3, 0.85, 0.64, 0.34 }, @splat(2), false);
+        try sc.box(.{ 237.5, 45.5, 29, 29 }, 6, .{ 0.39, 0.8, 0.64, 1 });
+        sc.markTitleControl(first);
+        const pane: Rect = .{ 20, 120, 290, 128 };
+        const lower: f32 = if (right) 132 else 128;
+        try sc.shadow(.{ 20, if (k == 2) 100 else lower, 290, 128 }, 28, if (dark) .{ 0, 0, 0, 0.48 } else .{ 0.3, 0.22, 0.45, 0.09 }, if (right) 22 else 18, pane, false);
+        if (k == 3) try sc.box(.{ 248, 38, 18, 18 }, 1, @splat(0.3));
+        try sc.box(pane, 28, .{ 0.2, 0.3, 0.4, 0.6 });
+        sc.scroll_base = sc.items.items.len;
+        try sc.box(.{ 50, 140, 160, 28 }, 4, @splat(0.6));
+        sc.scroll_blit = .{ .first = sc.scroll_base.?, .end = sc.items.items.len, .rect = .{ .left = 30, .right = 270, .top = 125, .bottom = 186 }, .content_key = 10, .scroll_y_px = 2, .live = true, .recompose_window = true };
+        const original = try a.dupe(Item, sc.items.items);
+        defer a.free(original);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        var moved: Scene.ActivityMove = .{};
+        var frame = sc;
+        try frame.liftTitleControl(scratch.allocator(), &moved);
+        try t.expectEqual(k < 2, moved.row.len > 0);
+        try r.begin();
+        try frame.renderWhole(r, false);
+        moved.restore(frame.items.items);
+        try t.expectEqualDeep(original, sc.items.items);
+        try compareWholePixels(&sc, r, ref, .{ 224, 32, 56, 56 });
+    };
+}
+
+test "a clipped popover list keeps its local keys and does not absorb an independent tooltip" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    const r = try R.open(null, 480, 360, 1);
+    defer r.close();
+    const p = theme.palette(.spring_missive, false);
+    const body: Rect = .{ 128, 44, 268, 278 };
+    const area: Rect = .{ 140, 136, 244, 162 };
+    var panel = Scene.init(a, 480, 360, @splat(0));
+    defer panel.deinit();
+    try panel.menuGlass(body, 14, theme.regularGlass(p, body[3], 1, .{ 0.95, 0.96, 0.98, 0.52 }, 0.65, @splat(0)), 6);
+    try panel.shadow(.{ 128, 52, 268, 278 }, 14, .{ 0, 0, 0, 0.13 }, 18, body, false);
+    try panel.box(.{ 140, 84, 108, 20 }, 3, @splat(0.3));
+    const first = panel.items.items.len;
+    try panel.pushClip(area, 0);
+    try panel.box(.{ 144, 118, 100, 36 }, 4, @splat(0.9));
+    try panel.box(.{ 144, 262, 100, 44 }, 4, @splat(0.2));
+    try panel.popClip();
+    panel.markOverlayRows(first, area);
+    var tip = Scene.init(a, 480, 360, @splat(0));
+    defer tip.deinit();
+    const q: Rect = .{ 152, 250, 136, 32 };
+    try tip.shadow(.{ 152, 252, 136, 32 }, 8, .{ 0, 0, 0, 0.1 }, 4, q, false);
+    try tip.backdropGlass(q, 8, p, 1);
+    var root = Scene.init(a, 480, 360, @splat(0));
+    defer root.deinit();
+    try root.box(.{ 0, 0, 480, 360 }, 0, @splat(1));
+    try root.appendScene(&panel);
+    const end = root.items.items.len;
+    try root.appendSceneWithPose(&tip, 0, 0, 1, 1, 0, 0, 1);
+    try t.expectEqual(1 + first, root.overlay_rows.?.first);
+    try t.expectEqual(end, root.overlay_rows.?.end);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const original = try scratch.dupe(Item, root.items.items);
+    const displayed = (try root.compileFloating(scratch, r, 1, end)).?;
+    const bubble = (try root.compileFloating(scratch, r, end, root.items.items.len)).?;
+    try t.expectEqualDeep(original, root.items.items);
+    try t.expect(bubble.rows == null and displayed.rows != null);
+    try t.expectEqual(bounds(area, 0), displayed.rows.?.area);
+    try t.expectEqual(@as(u32, 244), displayed.rows.?.list.width);
+    root.items.items[first + 1].i.color[0] = 0.25;
+    const changed = (try root.compileFloating(scratch, r, 1, end)).?;
+    try t.expectEqual(displayed.geom, changed.geom);
+    try t.expect(displayed.lens.band_keys.len >= 2);
+    try t.expectEqualSlices(u64, displayed.lens.band_keys, changed.lens.band_keys);
+    root.items.items[first].i.color[1] = 0.75;
+    const new_label = (try root.compileFloating(scratch, r, 1, end)).?;
+    try t.expect(!std.mem.eql(u64, displayed.lens.band_keys, new_label.lens.band_keys));
+    try t.expectEqual(displayed.lens.band_keys[displayed.lens.band_keys.len - 1], new_label.lens.band_keys[new_label.lens.band_keys.len - 1]);
+    try t.expect(displayed.rows.?.key != changed.rows.?.key);
+    root.overlay_rows.?.viewport.top += 20;
+    try t.expect((try root.compileFloating(scratch, r, 1, end)).?.rows == null);
+}
+
+test "title control never consumes a scrollbar or jump button slot as replies grow" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try R.open(null, 160, 100, 1);
+    defer r.close();
+    var initial: ?[4]u64 = null;
+    for ([_]f32{ 131, 378.5, 760, 1823, 2250.25 }) |y| {
+        var s = Scene.init(a, 5080, 2650, .{ 0, 0, 0, 1 });
+        s.scroll_blit = .{ .first = 0, .end = 1, .rect = Box.full(3300, 2580), .scroll_y_px = 0, .content_key = 1 };
+        try s.box(.{ 4776, 20, 52, 52 }, 12, @splat(0.5));
+        try s.box(.{ 4782, 26, 40, 40 }, 10, @splat(0.8));
+        s.markTitleControl(0);
+        try s.box(.{ 3368, y, 8, 68 }, 4, @splat(0.43));
+        try s.box(.{ 1420, 2160, 230, 47 }, 23, @splat(0.86));
+        try s.box(.{ 824, 1800, 296, 112 }, 20, @splat(0.77));
+        const plan = (try s.partitionScrollOverlay(r, a, s.items.items, s.computeAtlasSigs())).?;
+        const title = plan.chrome[Scene.ScrollLayerPlan.title_control];
+        try t.expectEqual(2, title.items.len);
+        try t.expect(title.box.pixels() < 3200);
+        try t.expect(plan.chrome[0].box.pixels() < 1024);
+        const keys = [4]u64{ title.geom_key, plan.chrome[0].geom_key, plan.chrome[1].geom_key, plan.chrome[2].geom_key };
+        if (initial) |earlier| try t.expectEqual(earlier, keys);
+        initial = keys;
+    }
+}
+
+test "file labels and icons move as bands and include the scissor in their key" {
+    if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
+    const t = std.testing;
+    const r = try R.open(null, 1200, 1500, 1);
+    defer r.close();
+    const full = Box.full(1200, 1500);
+    var s = Scene.init(t.allocator, 1200, 1500, @splat(0));
+    defer s.deinit();
+    try s.pushClip(.{ 200, 100, 650, 1300 }, 0);
+    for (0..2) |pass| {
+        for (0..13) |idx| {
+            const y = number(@as(u32, @intCast(idx))) * 76;
+            const first = s.items.items.len;
+            try s.box(.{ if (pass == 0) 260 else 225, y + 170, if (pass == 0) 450 else 24, 22 }, 2, @splat(0.5));
+            s.markListRow(first, y);
+        }
+    }
+    try s.popClip();
+    const sigs = s.computeAtlasSigs();
+    var first = Scene.ScrollLayerPlan{};
+    const all = s.items.items;
+    _ = s.partitionFileRows(&first, r, sigs, all, full);
+    for (all) |*it| Scene.translateItem(it, 0, -38);
+    var moved = Scene.ScrollLayerPlan{};
+    _ = s.partitionFileRows(&moved, r, sigs, all, full);
+    var count: usize = 0;
+    var layers: usize = 0;
+    var z: f64 = 27.375;
+    for (first.chrome, moved.chrome, 0..) |old, new, idx| {
+        if (old.items.len == 0) continue;
+        try t.expectEqual(old.geom_key, new.geom_key);
+        try t.expect(old.content_key != new.content_key);
+        try t.expectEqual(old.box.top - 38, new.box.top);
+        try t.expectEqual(all[count..].ptr, new.items.ptr);
+        const nz = Scene.ScrollLayerPlan.z_order[idx];
+        try t.expect(nz > z and nz < 27.625);
+        z = nz;
+        count += new.items.len;
+        layers += 1;
+    }
+    try t.expectEqual(all.len, count);
+    try t.expect(layers > 4);
+    s.updateClipRect(0, .{ 200, 140, 650, 1260 });
+    const first_group = moved.chrome[7];
+    const clipped = s.clusterKeys(r, first_group.items, first_group.box, sigs);
+    try t.expect(clipped.geom != first_group.geom_key);
+}
+
+test "changing modal glass transparency and switching tabs leaves zero stale previous-tab pixels" {
+    const t = std.testing;
+    const r = try R.open(null, 320, 240, 1);
+    defer r.close();
+    r.direct_window = true;
+    var cache = Cache{ .allocator = t.allocator };
+    defer cache.deinit();
+
+    const buildFrame = struct {
+        fn f(s: *Scene, glass_level: f32, tab_b: bool) !void {
+            s.reset(320, 240, .{ 0.94, 0.93, 0.90, 1 });
+            // Workbench background
+            try s.box(.{ 0, 0, 320, 240 }, 0, .{ 0.92, 0.91, 0.88, 1 });
+            try s.box(.{ 20, 20, 120, 80 }, 8, .{ 0.2, 0.6, 0.5, 1 });
+            // Settings modal glass sheet (changes tint when glass_level changes 60% -> 75%)
+            var pal = theme.palette(.spring_missive, false);
+            pal.glass_level = glass_level;
+            try s.backdropGlassLens(.{ 16, 16, 288, 208 }, 12, theme.settingsGlass(pal, 208, 1));
+            if (!tab_b) {
+                // Tab A (Appearance): bright red block in lower-right area
+                try s.box(.{ 160, 130, 100, 60 }, 4, .{ 0.95, 0.1, 0.1, 1 });
+            } else {
+                // Tab B (About): bright blue block in upper-right area ONLY (lower-right must be clean glass!)
+                try s.box(.{ 160, 40, 100, 50 }, 4, .{ 0.1, 0.2, 0.95, 1 });
+            }
+        }
+    }.f;
+
+    var s = Scene.init(t.allocator, 320, 240, .{ 0.94, 0.93, 0.90, 1 });
+    defer s.deinit();
+
+    // Frame 1: Tab A at 60% glass (mode 2 capture)
+    try buildFrame(&s, 0.60, false);
+    _ = try s.render(r, &cache, false);
+
+    // Frame 2: Drag glass slider to 75% on Tab A (triggers mode 1 full-scene partial)
+    try buildFrame(&s, 0.75, false);
+    _ = try s.render(r, &cache, false);
+
+    // Frame 3: Switch to Tab B (About) at 75% glass -> Tab A's red block at (200, 150) MUST be completely gone!
+    try buildFrame(&s, 0.75, true);
+    _ = try s.render(r, &cache, false);
+
+    var out: [320 * 240 * 4]u8 = undefined;
+    try r.readback(&out, 320 * 4);
+    // Pixel (200, 60) inside Tab B's blue card -> blue dominant
+    const blue_off = (60 * 320 + 200) * 4;
+    try t.expect(out[blue_off + 0] > 200 and out[blue_off + 2] < 60);
+    // Pixel (200, 150) where Tab A's red card USED to be -> MUST NOT be red!
+    const old_red_off = (150 * 320 + 200) * 4;
+    try t.expect(@abs(@as(i32, out[old_red_off + 2]) - @as(i32, out[old_red_off + 0])) < 30);
 }

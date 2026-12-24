@@ -43,6 +43,7 @@ pub const Style = struct {
     italic: bool = false,
     mono: bool = false,
     tnum: bool = false,
+    liga: bool = true,
     underline: bool = false,
     strike: bool = false,
     code: bool = false,
@@ -54,8 +55,8 @@ pub const Style = struct {
     fn capsule(s: Style) bool {
         return s.code or s.file != null;
     }
-    fn spec(s: Style, scale: f32) text.FontSpec {
-        return .{ .px = s.size * scale, .weight = s.weight, .italic = s.italic, .mono = s.mono, .tnum = s.tnum };
+    pub fn spec(s: Style, scale: f32) text.FontSpec {
+        return .{ .px = s.size * scale, .weight = s.weight, .italic = s.italic, .mono = s.mono, .tnum = s.tnum, .liga = s.liga };
     }
 };
 
@@ -65,6 +66,7 @@ pub const FrameShapes = struct {
     serial: ?u64 = null,
     refs: std.ArrayList(Shaped) = .empty,
     flow_refs: std.ArrayList(*CachedFlow) = .empty,
+    prose_refs: std.ArrayList(*ProseIndex) = .empty,
     streaming_refs: std.ArrayList(*StreamingFlow) = .empty,
     capture_arena: ?std.heap.ArenaAllocator = null,
     breaks: std.ArrayList(usize) = .empty,
@@ -77,6 +79,8 @@ pub const FrameShapes = struct {
         s.refs.clearRetainingCapacity();
         for (s.flow_refs.items) |cf| cf.release();
         s.flow_refs.clearRetainingCapacity();
+        for (s.prose_refs.items) |index| index.release();
+        s.prose_refs.clearRetainingCapacity();
         for (s.streaming_refs.items) |sf| sf.release();
         s.streaming_refs.clearRetainingCapacity();
         s.serial = serial;
@@ -90,6 +94,8 @@ pub const FrameShapes = struct {
         s.refs.deinit(a);
         for (s.flow_refs.items) |cf| cf.release();
         s.flow_refs.deinit(a);
+        for (s.prose_refs.items) |index| index.release();
+        s.prose_refs.deinit(a);
         for (s.streaming_refs.items) |sf| sf.release();
         s.streaming_refs.deinit(a);
     }
@@ -160,12 +166,13 @@ fn filePillBounds(fragments: []const Fragment, idx: usize, origin_x: f32, origin
     return .{ .first = lo, .end = hi, .box = b.rect(left, top, right - left, bottom - top) };
 }
 
-/// A long code block is one selectable object. Only the rows around the
+/// A long block is one selectable object. Only the rows around the
 /// viewport are shaped, with offsets relative to their slice of the source.
 pub const SelectionWindow = struct {
     source: []const u8,
     start: usize,
     bounds: b.R,
+    paragraph: ?*const ProseIndex = null,
 };
 
 pub const CachedFlow = struct {
@@ -267,6 +274,8 @@ pub const CachedFlow = struct {
         if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
         defer if (needs_clip) c.scene.popClip() catch unreachable;
         const text_context = c.contextClick(selection_id);
+        const paragraph = if (window) |w| w.paragraph else null;
+        const byte_base = if (paragraph != null) window.?.start else 0;
         for (visible_frags, vis.first..) |frag, gi| {
             const s = frag.run.style;
             if (s.file != null) {
@@ -295,14 +304,17 @@ pub const CachedFlow = struct {
             if (box.intersect(c.layer.clip).isEmpty()) continue;
             var hit: b.w.Interaction = .{};
             if (s.url) |url| {
-                const link_id = b.w.childId(s.control, frag.start - frag.run.control_start);
+                const link_id = b.w.childId(s.control, byte_base + frag.start - frag.run.control_start);
                 hit = try c.control(link_id, box.intersect(bounds), true);
                 if (c.contextClick(link_id) != null) try f.setContextLink(url);
                 if (hit.clicked) {
                     try f.emit(.{ .open_link = url });
                 }
             } else if (s.code and text_context != null and box.contains(text_context.?)) {
-                const code = self.bytes[frag.run.start..frag.run.end];
+                const code = if (paragraph) |index| blk: {
+                    const run = index.runs.items[index.runAt(byte_base + frag.start)];
+                    break :blk index.bytes[run.start..run.end];
+                } else self.bytes[frag.run.start..frag.run.end];
                 const ext = std.fs.path.extension(code);
                 if (std.mem.indexOfAny(u8, code, "/\\") != null or
                     std.ascii.startsWithIgnoreCase(code, "mailto:") or
@@ -324,7 +336,7 @@ pub const CachedFlow = struct {
             const fbase = frag.baseline + area.y;
             if (s.file) |path| {
                 // Draw the file icon once on the first line of the pill, never on wrapped continuation lines.
-                if (frag.start == frag.run.control_start) {
+                if (byte_base + frag.start == frag.run.control_start) {
                     try c.fileIcon(path, b.rect(box.x + 4, box.y + (box.h - 15) / 2, 15, 15));
                 }
             }
@@ -990,6 +1002,9 @@ const Geometry = struct {
         const callbacks = selection.Callbacks{ .ctx = g, .hit = hit, .rects = rects };
         if (window) |w| {
             g.byte_base = w.start;
+            // Indexed prose retains the immutable text until input routing
+            // finishes, even if the cache replaces the index in this frame.
+            if (w.paragraph) |index| return c.registerSelectableBorrowed(id, w.bounds, index.bytes, callbacks);
             // The source document may grow or be evicted before input routing.
             try c.registerSelectable(id, w.bounds, w.source, callbacks);
         } else {
@@ -1049,6 +1064,160 @@ const Geometry = struct {
     }
 };
 
+/// Same legal breaks and emergency splitting as Flow.paragraph for a
+/// printable, fixed-pitch ASCII line. A word may span several full rows.
+pub fn asciiCodeRows(line: []const u8, columns: usize) usize {
+    std.debug.assert(columns > 0);
+    var rows: usize = 1;
+    var at: usize = 0;
+    var next: usize = 0;
+    while (line.len - at > columns) {
+        var last = at;
+        while (next <= at + columns) {
+            if (next > at) last = next;
+            next = unicode.line.next(line, next).end;
+        }
+        at = if (last > at) last else at + columns;
+        rows += 1;
+    }
+    return rows;
+}
+
+/// A large settled paragraph can contain thousands of wrapped rows. Keep
+/// the break decisions and resolved bidi runs, without keeping a shaped
+/// line, hit geometry and a glyph array for every row in the paragraph.
+pub const ProseIndex = struct {
+    const Line = struct { start: u32, end: u32, y: f32 };
+    allocator: A,
+    refs: usize = 1,
+    touched: u64 = 0,
+    key: CacheKey,
+    bytes: []const u8 = &.{},
+    targets: []u8 = &.{},
+    runs: std.ArrayList(Run) = .empty,
+    lines: std.ArrayList(Line) = .empty,
+    height: f32 = 0,
+
+    pub fn retainForFrame(index: *ProseIndex, f: *b.Frame) !void {
+        const shapes = &f.s.timeline.shapes;
+        shapes.begin(f.c.serial);
+        try shapes.prose_refs.append(f.s.allocator, index);
+        index.refs += 1;
+    }
+
+    pub fn release(index: *ProseIndex) void {
+        index.refs -= 1;
+        if (index.refs != 0) return;
+        const a = index.allocator;
+        a.free(index.bytes);
+        a.free(index.targets);
+        index.runs.deinit(a);
+        index.lines.deinit(a);
+        a.destroy(index);
+    }
+
+    pub fn retainedBytes(index: *const ProseIndex) usize {
+        return @sizeOf(ProseIndex) + index.bytes.len + index.targets.len + index.runs.capacity * @sizeOf(Run) + index.lines.capacity * @sizeOf(Line);
+    }
+
+    pub fn build(flow: *Flow, key: CacheKey) !*ProseIndex {
+        const a = flow.f.s.allocator;
+        const index = try a.create(ProseIndex);
+        index.* = .{ .allocator = a, .key = key, .touched = flow.f.c.serial };
+        errdefer index.release();
+        // Parsed Markdown can be evicted independently of the line index.
+        // Own each link target once, before bidi splitting duplicates runs.
+        var target_len: usize = 0;
+        for (flow.runs.items) |r| {
+            if (r.style.url) |url| target_len += url.len;
+            if (r.style.file) |path| target_len += path.len;
+        }
+        index.targets = try a.alloc(u8, target_len);
+        var rest = index.targets;
+        for (flow.runs.items) |*r| {
+            inline for (.{ &r.style.url, &r.style.file }) |slot| {
+                if (slot.*) |src| {
+                    @memcpy(rest[0..src.len], src);
+                    slot.* = rest[0..src.len];
+                    rest = rest[src.len..];
+                }
+            }
+        }
+        index.bytes = try a.dupe(u8, flow.bytes.items);
+        flow.capture = false;
+        flow.index = index;
+        defer flow.index = null;
+        try flow.layout(false);
+        index.height = flow.height;
+        return index;
+    }
+
+    pub fn rowAt(index: *const ProseIndex, y: f32) usize {
+        var lo: usize = 0;
+        var hi = index.lines.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (index.lines.items[mid].y <= y) lo = mid + 1 else hi = mid;
+        }
+        return lo -| 1;
+    }
+
+    fn runAt(index: *const ProseIndex, offset: usize) usize {
+        var lo: usize = 0;
+        var hi = index.runs.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (index.runs.items[mid].end <= offset) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// Never split a wrapped file pill's background across two pages.
+    pub fn pageRange(index: *const ProseIndex, top: f32, bottom: f32) [2]usize {
+        const lines = index.lines.items;
+        var first = (index.rowAt(top) -| 1) / 16 * 16;
+        var end = @min(lines.len, (index.rowAt(bottom) + 17) / 16 * 16);
+        const left = index.runAt(lines[first].start);
+        if (left < index.runs.items.len) {
+            const r = index.runs.items[left];
+            if (r.style.file != null) while (first > 0 and lines[first].start > r.start) {
+                first -= 1;
+            };
+        }
+        const right = index.runAt(lines[end - 1].end);
+        if (right < index.runs.items.len) {
+            const r = index.runs.items[right];
+            if (r.style.file != null and r.start < lines[end - 1].end) while (end < lines.len and lines[end - 1].end < r.end) {
+                end += 1;
+            };
+        }
+        return .{ first, end };
+    }
+
+    /// Reuse the original paragraph's embedding levels even when the visible
+    /// slice starts mid-run. Only offsets within the page are local.
+    pub fn materialize(index: *const ProseIndex, flow: *Flow, first: usize, end: usize, prose: b.w.Color) !void {
+        const lines = index.lines.items[first..end];
+        const from = lines[0].start;
+        const to = lines[lines.len - 1].end;
+        try flow.bytes.appendSlice(flow.temp(), index.bytes[from..to]);
+        for (index.runs.items[index.runAt(from)..]) |r| {
+            if (r.start >= to) break;
+            var part = r;
+            part.start = r.start -| from;
+            part.end = @min(r.end, to) - from;
+            part.ink = if (part.style.code) flow.f.c.palette.inline_code_fg else if (part.style.file != null) flow.f.c.palette.text else if (part.style.url != null) flow.f.c.palette.info else prose;
+            try flow.runs.append(flow.temp(), part);
+        }
+        for (lines) |line| {
+            const at = line.start - from;
+            while (flow.first_run < flow.runs.items.len and flow.runs.items[flow.first_run].end <= at) flow.first_run += 1;
+            _ = try flow.width(at, line.end - from, true);
+        }
+        flow.alignFilePills(0);
+    }
+};
+
 pub const Flow = struct {
     f: *b.Frame,
     key: u64,
@@ -1063,6 +1232,10 @@ pub const Flow = struct {
     runs: std.ArrayList(Run) = .empty,
     fragments: std.ArrayList(Fragment) = .empty,
     rows: std.ArrayList(Row) = .empty,
+    index: ?*ProseIndex = null,
+    measure: ?text.Engine.ProseMeasure = null,
+    probes: ?*WidthProbes = null,
+
     reveal: ?*const stream.StreamReveal = null,
     stream_context: stream.Context = .prose,
     source_cursor: usize = 0,
@@ -1070,6 +1243,12 @@ pub const Flow = struct {
     first_run: usize = 0,
     height: f32 = 0,
     first_baseline: f32 = 0,
+
+    const WidthProbes = struct {
+        const Entry = struct { bytes: []const u8 = "", width: f32 = 0 };
+        window: text.Engine.ProseMeasure.Window = .{},
+        repeated: [128]Entry = @splat(.{}),
+    };
 
     pub fn init(f: *b.Frame, key: u64, r: b.R, line: f32, draw: bool) Flow {
         return .{ .f = f, .key = key, .selection_id = b.keyId(key, "text"), .area = r, .line = line, .draw = draw };
@@ -1125,6 +1304,16 @@ pub const Flow = struct {
             if (lo >= hi) continue;
             const s = r.style;
             const raw = buf[lo..hi];
+            if (!commit) if (flow.measure) |m| {
+                const probes = flow.probes.?;
+                const hit = &probes.repeated[std.hash.Wyhash.hash(0, raw) % probes.repeated.len];
+                if (!std.mem.eql(u8, hit.bytes, raw)) hit.* = .{
+                    .bytes = raw,
+                    .width = (try m.rangeWidth(&c.text, &probes.window, buf[0..r.end], lo, hi)) / c.scale,
+                };
+                x += hit.width;
+                continue;
+            };
             const expanded = if (std.mem.indexOfScalar(u8, raw, '\t') != null) try std.mem.replaceOwned(u8, flow.temp(), raw, "\t", "    ") else null;
             defer if (expanded) |bytes| flow.temp().free(bytes);
             var shaped = try c.text.shapeSingleLine(expanded orelse raw, s.spec(c.scale));
@@ -1180,17 +1369,56 @@ pub const Flow = struct {
         return x;
     }
 
-    // Exponential probing avoids shaping the whole remaining paragraph for each
-    // narrow line. Return the number of consecutive candidate ends that fit.
-    fn fitting(flow: *Flow, start: usize, ends: []const usize) !usize {
+    // Return the number of consecutive candidate ends that fit. The estimate
+    // only chooses the first probe. Actual shaped widths decide every break.
+    fn fitting(flow: *Flow, start: usize, ends: []const usize, spaced: bool, previous: usize) !usize {
         if (ends.len == 0) return 0;
-        if (ends.len <= 64 and try flow.width(start, ends[ends.len - 1], false) <= flow.area.w) return ends.len;
         var lo: usize = 0;
         var hi: usize = 1;
-        while (try flow.width(start, ends[hi - 1], false) <= flow.area.w) {
-            lo = hi;
-            if (hi == ends.len) return hi;
-            hi = @min(hi * 2, ends.len);
+        bracket: {
+            // Consecutive rows of a long paragraph usually hold a similar
+            // number of words (or graphemes for an unbroken token).
+            const guess = @min(previous, ends.len);
+            if (guess > 0 and ends[guess - 1] - start <= 2048) {
+                if (try flow.width(start, ends[guess - 1], false) <= flow.area.w) {
+                    if (guess == ends.len or try flow.width(start, ends[guess], false) > flow.area.w) return guess;
+                    lo = guess + 1;
+                    if (lo == ends.len) return lo;
+                    hi = lo + 1;
+                } else {
+                    if (guess == 1 or try flow.width(start, ends[guess - 2], false) <= flow.area.w) return guess - 1;
+                    hi = guess - 1;
+                    break :bracket;
+                }
+            }
+            if (lo == 0 and ends.len <= 64 and ends[ends.len - 1] - start <= 2048) {
+                const last = ends[ends.len - 1];
+                const total = try flow.width(start, last, false);
+                if (total <= flow.area.w) return ends.len;
+                if (spaced and ends.len > 1 and flow.area.w > 0) {
+                    // A short line of ASCII words often fits within one word
+                    // of its proportional byte count. Check both sides before
+                    // falling back to binary search over the remaining range.
+                    const target = b.num(last - start) * (flow.area.w / total);
+                    var probe: usize = 1;
+                    while (probe < ends.len - 1 and b.num(ends[probe] - start) <= target) probe += 1;
+                    if (try flow.width(start, ends[probe - 1], false) <= flow.area.w) {
+                        if (probe + 1 == ends.len or try flow.width(start, ends[probe], false) > flow.area.w) return probe;
+                        lo = probe + 1;
+                        hi = ends.len;
+                    } else {
+                        if (probe == 1 or try flow.width(start, ends[probe - 2], false) <= flow.area.w) return probe - 1;
+                        hi = probe - 1;
+                    }
+                    break :bracket;
+                }
+            }
+            // Bracket the end of the line with exponential probes.
+            while (try flow.width(start, ends[hi - 1], false) <= flow.area.w) {
+                lo = hi;
+                if (hi == ends.len) return hi;
+                hi = @min(hi * 2, ends.len);
+            }
         }
         while (hi > lo + 1) {
             const mid = lo + (hi - lo) / 2;
@@ -1199,24 +1427,45 @@ pub const Flow = struct {
         return lo;
     }
 
+    fn placeRow(flow: *Flow, start: usize, end: usize) !void {
+        if (flow.index) |index| {
+            try index.lines.append(flow.f.s.allocator, .{ .start = @intCast(start), .end = @intCast(end), .y = flow.height });
+            flow.height += flow.line;
+        } else if (!flow.draw and !flow.capture and flow.height > 0) {
+            flow.height += flow.line;
+        } else {
+            _ = try flow.width(start, end, true);
+        }
+    }
+
     fn paragraph(flow: *Flow, logical: []const Run, start: usize, end: usize) !void {
         flow.runs.clearRetainingCapacity();
         flow.first_run = 0;
         const a = flow.f.s.allocator;
         const scratch = &flow.f.s.timeline.shapes;
         const buf = flow.bytes.items[0..end];
-        try scratch.levels.resize(a, end - start);
+        const printable = for (buf[start..end]) |ch| {
+            if (ch < 32 or ch > 126) break false;
+        } else true;
+        const han = if (!printable and flow.index != null and end - start >= 2048 and logical.len == 1 and !logical[0].style.capsule())
+            text.Engine.hanMeasure(logical[0].style.spec(flow.f.c.scale), buf[start..end])
+        else
+            null;
+        const simple_ltr = printable or han != null;
+        if (!simple_ltr) {
+            try scratch.levels.resize(a, end - start);
+            _ = unicode.bidi.levels(buf[start..], null, scratch.levels.items);
+        }
         defer if (scratch.levels.capacity > 64 * 1024) scratch.levels.clearAndFree(a);
         const levels = scratch.levels.items;
-        _ = unicode.bidi.levels(buf[start..], null, levels);
         for (logical) |r| {
             if (r.start >= end) break;
             var from = @max(start, r.start);
             const limit = @min(end, r.end);
             while (from < limit) {
                 var part = r;
-                part.level = levels[from - start];
-                const different = std.mem.findNone(u8, levels[from - start .. limit - start], &.{part.level});
+                part.level = if (simple_ltr) 0 else levels[from - start];
+                const different = if (simple_ltr) null else std.mem.findNone(u8, levels[from - start .. limit - start], &.{part.level});
                 part.mixed = r.style.capsule() and different != null;
                 part.start = from;
                 part.end = if (part.mixed or different == null) limit else from + different.?;
@@ -1224,39 +1473,99 @@ pub const Flow = struct {
                 from = part.end;
             }
         }
-        if (start == end) {
-            _ = try flow.width(start, end, true);
-            return;
-        }
+        if (flow.index) |index| try index.runs.appendSlice(a, flow.runs.items);
+        if (start == end) return flow.placeRow(start, end);
         const legal = &scratch.breaks;
         const emergency = &scratch.clusters;
         legal.clearRetainingCapacity();
         emergency.clearRetainingCapacity();
         defer if (legal.capacity > 8192) legal.clearAndFree(a);
         defer if (emergency.capacity > 8192) emergency.clearAndFree(a);
-        var clusters = try unicode.graphemes(buf[start..]);
+        const words = printable and for (flow.runs.items) |item| {
+            if (item.style.capsule()) break false;
+        } else true;
         var at = start;
         var next = unicode.line.next(buf, at).end;
-        var ri = flow.first_run;
-        while (clusters.next()) |cluster| {
-            at += cluster.len;
-            while (next < at) next = unicode.line.next(buf, next).end;
-            while (flow.runs.items[ri].end < at) ri += 1;
-            const r = flow.runs.items[ri];
-            const object_edge = at == r.end and (r.style.capsule() or (ri + 1 < flow.runs.items.len and flow.runs.items[ri + 1].style.capsule()));
-            if ((at == next and (!r.style.capsule() or at == r.end)) or
-                (object_edge and (at == end or (!gluedToPrevious(buf[at..]) and !whitespaceAt(buf, at)))))
-                try legal.append(a, at);
-            if (at == end or !gluedToPrevious(buf[at..])) try emergency.append(a, at);
+        if (words) {
+            // Every printable ASCII byte is a complete grapheme. Only store
+            // legal breaks unless a token actually needs emergency wrapping.
+            while (next < end) : (next = unicode.line.next(buf, next).end) try legal.append(a, next);
+            try legal.append(a, end);
+        } else {
+            var clusters = try unicode.graphemes(buf[start..]);
+            var ri = flow.first_run;
+            while (clusters.next()) |cluster| {
+                at += cluster.len;
+                while (next < at) next = unicode.line.next(buf, next).end;
+                while (flow.runs.items[ri].end < at) ri += 1;
+                const r = flow.runs.items[ri];
+                const object_edge = at == r.end and (r.style.capsule() or (ri + 1 < flow.runs.items.len and flow.runs.items[ri + 1].style.capsule()));
+                if ((at == next and (!r.style.capsule() or at == r.end)) or
+                    (object_edge and (at == end or (!gluedToPrevious(buf[at..]) and !whitespaceAt(buf, at)))))
+                    try legal.append(a, at);
+                if (at == end or !gluedToPrevious(buf[at..])) try emergency.append(a, at);
+            }
+        }
+        const spaced = words and blk: {
+            for (legal.items[0 .. legal.items.len - 1]) |stop| if (buf[stop - 1] != ' ') break :blk false;
+            break :blk true;
+        };
+        if (flow.index != null and end - start >= 2048 and (words or (flow.runs.items.len == 1 and !flow.runs.items[0].style.capsule()))) {
+            const spec = flow.runs.items[0].style.spec(flow.f.c.scale);
+            const probe = if (!printable) (if (logical.len == 1) han else text.Engine.hanMeasure(spec, buf[start..end])) else for (flow.runs.items) |r| {
+                if (!std.meta.eql(r.style.spec(flow.f.c.scale), spec)) break null;
+            } else flow.f.c.text.asciiMeasure(spec);
+            if (probe) |measure| {
+                if (flow.probes == null) flow.probes = try flow.temp().create(WidthProbes);
+                flow.probes.?.* = .{};
+                flow.measure = measure;
+                if (flow.runs.items.len == 1) flow.measure.?.beginBatch(&flow.f.c.text, a, end - start);
+            }
+        }
+        defer {
+            if (flow.measure) |*m| m.endBatch(a);
+            flow.measure = null;
         }
         const para_first_frag = flow.fragments.items.len;
         at = start;
         var li: usize = 0;
         var ei: usize = 0;
+        var last_words: usize = 0;
+        var last_clusters: usize = 0;
         while (at < end) {
             while (flow.runs.items[flow.first_run].end <= at) flow.first_run += 1;
-            while (emergency.items[ei] <= at) ei += 1;
-            const fit = try flow.fitting(at, emergency.items[ei..]);
+            if (words) {
+                while (li < legal.items.len and legal.items[li] <= at) li += 1;
+                // Do not shape the entire remainder of an unbroken log or
+                // generated token again on every row. The emergency search
+                // still considers all legal stops up to its measured end.
+                const fits = if (li < legal.items.len and legal.items[li] - at > 2048)
+                    0
+                else
+                    try flow.fitting(at, legal.items[li..], spaced, last_words);
+                if (fits != 0) {
+                    if (flow.index != null) last_words = fits;
+                    li += fits;
+                    const stop = legal.items[li - 1];
+                    try flow.placeRow(at, stop);
+                    at = stop;
+                    continue;
+                }
+            }
+            const fit = if (words) blk: {
+                var count = @min(end - at, 256);
+                while (true) {
+                    try emergency.resize(a, count);
+                    for (emergency.items, at + 1..) |*offset, n| offset.* = n;
+                    const n = try flow.fitting(at, emergency.items, false, last_clusters);
+                    if (n < count or count == end - at) break :blk n;
+                    count = @min(end - at, count * 2);
+                }
+            } else blk: {
+                while (emergency.items[ei] <= at) ei += 1;
+                break :blk try flow.fitting(at, emergency.items[ei..], false, last_clusters);
+            };
+            if (flow.index != null) last_clusters = fit;
             const max_end = emergency.items[ei + (fit -| 1)];
             // Keep continuation rows of a wrapped file pill dedicated to that pill so
             // trailing prose begins cleanly below the unified pill rather than inside it.
@@ -1269,9 +1578,13 @@ pub const Flow = struct {
             while (li < legal.items.len and legal.items[li] <= line_cap) : (li += 1) {
                 if (legal.items[li] > at) stop = legal.items[li];
             }
-            _ = try flow.width(at, stop, true);
+            try flow.placeRow(at, stop);
             at = stop;
         }
+        flow.alignFilePills(para_first_frag);
+    }
+
+    fn alignFilePills(flow: *Flow, para_first_frag: usize) void {
         // Align multi-line wrapped file pills so every line shares one uniform pill box
         // and continuation lines stay left-aligned beneath the first line's text.
         const frags = flow.fragments.items[para_first_frag..];
@@ -1306,6 +1619,22 @@ pub const Flow = struct {
 
     pub fn layout(flow: *Flow, omit_terminal_line: bool) !void {
         try flow.layoutFrom(0, omit_terminal_line);
+    }
+
+    /// The table index only needs row heights. For a single, short LTR
+    /// span use the same shaped width (including pill padding) that decides
+    /// the final line break, without building break and cluster arrays.
+    pub fn measureCellHeight(flow: *Flow) !f32 {
+        const bytes = flow.bytes.items;
+        if (flow.runs.items.len == 1 and bytes.len <= 64) {
+            for (bytes) |byte| {
+                if (byte < 32 or byte > 126) break;
+            } else {
+                if (try flow.width(0, bytes.len, false) <= flow.area.w) return flow.line;
+            }
+        }
+        try flow.layout(false);
+        return flow.height;
     }
 
     fn layoutFrom(flow: *Flow, start_byte: usize, omit_terminal_line: bool) !void {
@@ -1776,4 +2105,116 @@ fn gluedToPrevious(bytes: []const u8) bool {
         '，', '。', '：', '；', '！', '？', '）', '》', '】', '、', '」', '』', '〉', '〕', '］', '｝', '．' => true,
         else => false,
     };
+}
+
+test "prose wraps at the last exactly measured word across widths and style changes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var frame = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    try c.beginFrame(1200, 640, 2, 1);
+    const Input = struct {
+        fn append(flow: *Flow, tail: []const u8) !void {
+            const p = flow.f.c.palette;
+            try flow.run("An illi WWW note with a sum", .{}, p.text);
+            try flow.run("mary and ", .{ .weight = .semibold, .size = 17 }, p.text_muted);
+            try flow.run("a link label", .{ .url = "https://example.org/", .underline = true }, p.info);
+            try flow.run(tail, .{ .italic = true }, p.text);
+        }
+    };
+    for ([_][]const u8{
+        " and many small words to test both sides of the estimated wrap.",
+        " (x+y) / a-b, foo.bar::baz! [42] 100% and 'quoted' terms.",
+        "，另一行：字重、标点和链接。",
+    }) |tail| {
+        for ([_]f32{ 26, 63.5, 92, 139, 263, 410, 560, 900 }) |width| {
+            const area = b.rect(0, 0, width, 0);
+            var flow = Flow.init(&frame, 1, area, 22, false);
+            const mark = flow.beginCapture();
+            defer flow.endCapture(mark);
+            try Input.append(&flow, tail);
+            try flow.layout(false);
+            // Derive reference breaks from the full text. The fast path only
+            // retains emergency candidates for its last oversized word.
+            const buf = flow.bytes.items;
+            var stops: std.ArrayList(usize) = .empty;
+            defer stops.deinit(a);
+            var forced: std.ArrayList(usize) = .empty;
+            defer forced.deinit(a);
+            var it = try unicode.graphemes(buf);
+            var offset: usize = 0;
+            var next = unicode.line.next(buf, 0).end;
+            while (it.next()) |cluster| {
+                offset += cluster.len;
+                while (next < offset) next = unicode.line.next(buf, next).end;
+                if (offset == next) try stops.append(a, offset);
+                if (!gluedToPrevious(buf[offset..])) try forced.append(a, offset);
+            }
+            flow.first_run = 0;
+            for (flow.rows.items, 0..) |row, i| {
+                var expected: usize = row.start;
+                for (stops.items) |end| {
+                    if (end > row.start and try flow.width(row.start, end, false) <= width) expected = end;
+                }
+                if (expected == row.start) {
+                    for (forced.items) |end| {
+                        if (end <= row.start) continue;
+                        if (expected == row.start or try flow.width(row.start, end, false) <= width) expected = end;
+                    }
+                }
+                const actual = if (i + 1 < flow.rows.items.len) flow.rows.items[i + 1].start else flow.bytes.items.len;
+                try t.expectEqual(expected, actual);
+            }
+            var measure = Flow.init(&frame, 2, area, 22, false);
+            try Input.append(&measure, tail);
+            try measure.layout(false);
+            try t.expectEqual(flow.height, measure.height);
+            try t.expectEqual(flow.first_baseline, measure.first_baseline);
+        }
+    }
+    _ = try c.finishFrame(false);
+}
+
+test "indexed paragraphs keep exact line boundaries across parallel windows and ligatures" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var frame = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(a);
+    for (0..1400) |i| {
+        try source.print(a, "AVATAR {d} coffee office, W.A., ff ffi (alpha), interpolation + 937.65 and a long overflow token: ", .{i});
+        if (i % 37 == 0) for (0..57) |_| try source.appendSlice(a, "WiffleAV");
+    }
+    try t.expect(source.items.len >= 128 * 1024);
+    for ([_]f32{ 223.5, 547 }, 0..) |width, step| {
+        try c.beginFrame(1280, 720, 2, b.num(step + 1));
+        const area = b.rect(0, 0, width, 0);
+        var full = Flow.init(&frame, 11, area, 20, false);
+        const mark = full.beginCapture();
+        defer full.endCapture(mark);
+        try full.run(source.items, .{}, c.palette.text);
+        try full.layout(false);
+        var cheap = Flow.init(&frame, 11, area, 20, false);
+        try cheap.run(source.items, .{}, c.palette.text);
+        const index = try ProseIndex.build(&cheap, std.mem.zeroes(CacheKey));
+        defer index.release();
+        try t.expectEqual(full.height, index.height);
+        try t.expectEqual(full.rows.items.len, index.lines.items.len);
+        for (full.rows.items, index.lines.items, 0..) |row, line, i| {
+            try t.expectEqual(row.start, line.start);
+            const end = if (i + 1 < full.rows.items.len) full.rows.items[i + 1].start else source.items.len;
+            try t.expectEqual(end, line.end);
+        }
+    }
 }

@@ -22,6 +22,7 @@ pub const State = struct {
     sampler: pm.Sampler = .{},
     snapshot: ?pm.Snapshot = null,
     last_sample_at: f64 = -100,
+    refresh_requested: bool = false,
     /// When true in unit tests, keeps the supplied `snapshot` instead of sampling host OS.
     freeze_snapshot: bool = false,
 
@@ -41,6 +42,7 @@ pub const State = struct {
         }
         self.sampler.reset();
         self.last_sample_at = -100;
+        self.refresh_requested = false;
         self.hovered_proc = null;
         self.hovered_anchor = .{};
     }
@@ -48,7 +50,7 @@ pub const State = struct {
     fn ensureList(self: *State, a: A) *b.core.virtual_list.VirtualList {
         if (self.list == null) {
             var l = b.core.virtual_list.VirtualList.init(a);
-            l.setEstimatedHeight(40);
+            l.setEstimatedHeight(proc_row_h);
             l.preserve_anchor = false;
             self.list = l;
         }
@@ -59,6 +61,12 @@ pub const State = struct {
         self.open = false;
         if (!self.freeze_snapshot) self.clear(a);
     }
+
+    fn nextSampleAt(self: *const State) f64 {
+        // Get a second CPU/GPU counter reading soon after opening.
+        const interval: f64 = if (self.snapshot != null and !self.snapshot.?.has_rate_delta) 0.25 else 1.2;
+        return self.last_sample_at + interval;
+    }
 };
 
 pub fn formatBytes(a: A, bytes: u64) ![]const u8 {
@@ -67,10 +75,10 @@ pub fn formatBytes(a: A, bytes: u64) ![]const u8 {
     const gib: f64 = 1024.0 * 1024.0 * 1024.0;
     const mib: f64 = 1024.0 * 1024.0;
     const kib: f64 = 1024.0;
-    if (f >= gib) return std.fmt.allocPrint(a, "{d:.2} GB", .{f / gib});
-    if (f >= 100.0 * mib) return std.fmt.allocPrint(a, "{d:.0} MB", .{f / mib});
-    if (f >= mib) return std.fmt.allocPrint(a, "{d:.1} MB", .{f / mib});
-    if (f >= kib) return std.fmt.allocPrint(a, "{d:.0} KB", .{f / kib});
+    if (f >= gib) return std.fmt.allocPrint(a, "{d:.2} GiB", .{f / gib});
+    if (f >= 100.0 * mib) return std.fmt.allocPrint(a, "{d:.0} MiB", .{f / mib});
+    if (f >= mib) return std.fmt.allocPrint(a, "{d:.1} MiB", .{f / mib});
+    if (f >= kib) return std.fmt.allocPrint(a, "{d:.0} KiB", .{f / kib});
     return std.fmt.allocPrint(a, "{d} B", .{bytes});
 }
 
@@ -82,10 +90,11 @@ fn formatPercent(a: A, pct: f32) ![]const u8 {
 fn refreshNow(f: *b.Frame) void {
     const mon = &f.s.monitor;
     if (mon.freeze_snapshot) return;
+    mon.refresh_requested = false;
+    mon.last_sample_at = f.c.now;
     const next = mon.sampler.sample(f.s.allocator, f.store.daemon_pid) catch return;
     if (mon.snapshot) |*old| old.deinit(f.s.allocator);
     mon.snapshot = next;
-    mon.last_sample_at = f.c.now;
 }
 
 fn roleColor(p: b.ui.theme.Palette, role: pm.Role) Color {
@@ -93,7 +102,7 @@ fn roleColor(p: b.ui.theme.Palette, role: pm.Role) Color {
         .gui => p.accent,
         .daemon => p.ok_text,
         .browser => p.accent2,
-        .agent => p.info,
+        .agent, .usage => p.info,
         .mcp => p.wait_accent,
         .shell => p.success,
         .launcher, .child => p.text_subtle,
@@ -106,6 +115,7 @@ fn roleLabel(f: *b.Frame, proc: pm.ProcessInfo) []const u8 {
         .gui => "Kephal 界面",
         .daemon => "Kephal 守护进程",
         .launcher => "Kephal 启动器",
+        .usage => "AGY 额度查询",
         .shell => "终端 Shell",
         else => proc.label,
     };
@@ -124,6 +134,7 @@ pub fn headerButton(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     s.monitor.anchor = r;
 
     const v = try c.control(button_id, r, true);
+    const first = c.scene.items.items.len;
     const active = s.monitor.open;
     const bg: Color = if (active)
         b.ui.theme.withAlpha(p.accent, if (p.dark) 0.18 else 0.12)
@@ -139,6 +150,7 @@ pub fn headerButton(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     const fg = if (active) p.accent else if (v.hovered) p.text else p.text_muted;
     try c.icon(.cpu, rect(r.x + (r.w - 14.5) / 2, r.y + (r.h - 14.5) / 2, 14.5, 14.5), fg);
 
+    if (b.ui.gpu.tracks_drawables) c.scene.markTitleControl(first);
     if (v.hovered and !active and !v.focused) {
         const elapsed = c.now - c.hover_since;
         if (elapsed >= 0.4) {
@@ -154,11 +166,8 @@ pub fn headerButton(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
         s.quota_open = false;
         s.chrome.branch_open = false;
         s.monitor.open = next_open;
-        if (next_open) {
-            refreshNow(f);
-        } else if (!s.monitor.freeze_snapshot) {
-            s.monitor.clear(s.allocator);
-        }
+        // Keep the final rows and panel height through the closing animation.
+        // popover() releases the sample when the transition unmounts.
         c.requestFrame();
     }
     edge.* = r.x - 6;
@@ -189,10 +198,37 @@ fn metricTile(c: *b.C, r: b.R, label: []const u8, value: []const u8, ink: Color)
     try c.labelStyled(rect(r.x + 6, label_y, r.w - 12, 13), label, .{ .px = 10.5, .weight = b.weight(500), .color = p.text_subtle, .align_x = .center });
 }
 
+const panel_w: f32 = 444;
 const gpu_col_w: f32 = 54;
 const mem_col_w: f32 = 74;
 const cpu_col_w: f32 = 54;
 const proc_row_h: f32 = 40;
+
+const Columns = struct {
+    cpu: f32,
+    memory: f32,
+    gpu: f32,
+
+    fn fromRight(right: f32) Columns {
+        const gpu = right - gpu_col_w;
+        const memory = gpu - mem_col_w - 6;
+        return .{ .cpu = memory - cpu_col_w - 6, .memory = memory, .gpu = gpu };
+    }
+};
+
+fn memoryValue(a: A, bytes: u64) ![]const u8 {
+    // The OS backends also return zero when the process counter is unavailable.
+    return if (bytes > 0) try formatBytes(a, bytes) else "—";
+}
+
+fn gpuValue(a: A, snap: pm.Snapshot) ![]const u8 {
+    if (snap.has_proc_gpu) return if (snap.has_rate_delta) try formatPercent(a, snap.total_gpu_percent) else "…";
+    return if (snap.device_gpu_percent) |dp| try formatPercent(a, dp) else "—";
+}
+
+fn hasDeviceLine(snap: pm.Snapshot) bool {
+    return snap.device_gpu_name.len > 0 or snap.device_gpu_percent != null;
+}
 
 fn paintProcessRow(c: *b.C, index: usize, row_r: b.R) !void {
     const f = b.Frame.get(c);
@@ -204,9 +240,7 @@ fn paintProcessRow(c: *b.C, index: usize, row_r: b.R) !void {
     const a = c.temp();
 
     const content_r = rect(row_r.x, row_r.y, @max(0, row_r.w - mon.col_scroll_pad), row_r.h);
-    const gpu_x = content_r.right() - gpu_col_w;
-    const mem_x = gpu_x - mem_col_w - 4;
-    const cpu_x = mem_x - cpu_col_w - 4;
+    const col = Columns.fromRight(content_r.right());
 
     const row_hit = try c.control(w.childId(b.id("monitor.row"), proc.pid), content_r, true);
     if (row_hit.hovered) {
@@ -218,7 +252,7 @@ fn paintProcessRow(c: *b.C, index: usize, row_r: b.R) !void {
     try c.box(rect(content_r.x + 4, content_r.y + 10.5, 6, 6), 3, roleColor(p, proc.role));
     // Primary title + secondary PID & command
     const title_x = content_r.x + 16;
-    const title_w = @max(40, cpu_x - title_x - 6);
+    const title_w = @max(40, col.cpu - title_x - 6);
     try c.labelWeight(rect(title_x, content_r.y + 4, title_w, 18), roleLabel(f, proc), 12, .medium, p.text, false);
     const sub = try std.fmt.allocPrint(a, "PID {d} · {s}", .{ proc.pid, proc.cmdline });
     try c.labelStyled(rect(title_x, content_r.y + 21, title_w, 15), sub, .{ .px = 10.5, .mono = true, .color = p.text_subtle });
@@ -235,19 +269,21 @@ fn paintProcessRow(c: *b.C, index: usize, row_r: b.R) !void {
         p.text
     else
         p.text_muted;
-    try c.labelStyled(rect(cpu_x, content_r.y, cpu_col_w, content_r.h), p_cpu, .{
+    try c.labelStyled(rect(col.cpu, content_r.y, cpu_col_w, content_r.h), p_cpu, .{
         .px = 11.5,
         .weight = .medium,
         .mono = true,
+        .tnum = true,
         .align_x = .right,
         .color = p_cpu_ink,
     });
 
-    const p_mem = try formatBytes(a, proc.memory_bytes);
-    try c.labelStyled(rect(mem_x, content_r.y, mem_col_w, content_r.h), p_mem, .{
+    const p_mem = try memoryValue(a, proc.memory_bytes);
+    try c.labelStyled(rect(col.memory, content_r.y, mem_col_w, content_r.h), p_mem, .{
         .px = 11.5,
         .weight = .medium,
         .mono = true,
+        .tnum = true,
         .align_x = .right,
         .color = p.text,
     });
@@ -262,10 +298,11 @@ fn paintProcessRow(c: *b.C, index: usize, row_r: b.R) !void {
         p.info
     else
         p.text_muted;
-    try c.labelStyled(rect(gpu_x, content_r.y, gpu_col_w, content_r.h), p_gpu, .{
+    try c.labelStyled(rect(col.gpu, content_r.y, gpu_col_w, content_r.h), p_gpu, .{
         .px = 11.5,
         .weight = .medium,
         .mono = true,
+        .tnum = true,
         .align_x = .right,
         .color = p_gpu_ink,
     });
@@ -288,23 +325,25 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
         .tooltip = s.tr("Refresh now", "立即刷新"),
         .icon_size = 12.5,
     })).clicked) {
-        refreshNow(f);
+        // Re-measure the panel and paint its rows from the same snapshot.
+        mon.refresh_requested = true;
         c.requestFrame();
     }
-    // Read snapshot AFTER handling refresh click so we never borrow a replaced snapshot.
     const snap = mon.snapshot orelse pm.Snapshot{};
     const proc_count = snap.processes.len;
     const count_lbl = if (s.language == .zh_CN)
         try std.fmt.allocPrint(a, "{d} 个进程", .{proc_count})
+    else if (proc_count == 1)
+        "1 process"
     else
         try std.fmt.allocPrint(a, "{d} processes", .{proc_count});
-    try c.labelStyled(rect(r.x + r.w * 0.48, r.y, @max(0, ref_r.x - (r.x + r.w * 0.48) - 6), 20), count_lbl, .{
+    try c.labelStyled(rect(r.x + 158, r.y, @max(0, ref_r.x - r.x - 164), 20), count_lbl, .{
         .px = 11,
+        .tnum = true,
         .color = p.text_subtle,
         .align_x = .right,
     });
 
-    // 2. Three hero summary tiles: CPU / Memory / GPU
     const tile_w = (r.w - 14) / 3;
     var tile = rect(r.x, r.y + 29, tile_w, 52);
     const cpu_val = if (snap.has_rate_delta) try formatPercent(a, snap.total_cpu_percent) else "…";
@@ -312,24 +351,16 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
     try metricTile(c, tile, s.tr("CPU usage", "CPU 占用"), cpu_val, cpu_ink);
 
     tile.x += tile_w + 7;
-    const mem_val = if (snap.total_memory_bytes > 0) try formatBytes(a, snap.total_memory_bytes) else "—";
-    try metricTile(c, tile, s.tr("Memory", "内存占用"), mem_val, p.text);
+    try metricTile(c, tile, s.tr("Memory", "内存占用"), try memoryValue(a, snap.total_memory_bytes), p.text);
 
     tile.x += tile_w + 7;
-    const gpu_val = if (snap.has_proc_gpu)
-        (if (snap.has_rate_delta) try formatPercent(a, snap.total_gpu_percent) else "…")
-    else if (snap.device_gpu_percent) |dp|
-        try formatPercent(a, dp)
-    else if (snap.self_gpu_mem_bytes > 0)
-        try formatBytes(a, snap.self_gpu_mem_bytes)
-    else
-        "—";
-    try metricTile(c, tile, s.tr("GPU usage", "GPU 占用"), gpu_val, p.info);
+    const gpu_label = if (!snap.has_proc_gpu and snap.device_gpu_percent != null) s.tr("Device GPU", "整卡占用") else s.tr("GPU usage", "GPU 占用");
+    try metricTile(c, tile, gpu_label, try gpuValue(a, snap), p.info);
 
     var y = tile.bottom() + 9;
 
     // 3. Compact GPU hardware summary line (when GPU info is available)
-    if (snap.device_gpu_name.len > 0 or snap.device_gpu_percent != null or snap.device_gpu_mem_bytes > 0 or snap.self_gpu_mem_bytes > 0) {
+    if (hasDeviceLine(snap)) {
         var info_buf: std.ArrayList(u8) = .empty;
         if (snap.device_gpu_name.len > 0) {
             try info_buf.appendSlice(a, snap.device_gpu_name);
@@ -339,15 +370,9 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
         if (snap.device_gpu_percent) |dp| {
             try info_buf.print(a, " · {s} {d:.0}%", .{ s.tr("Device", "整卡"), dp });
         }
-        if (snap.self_gpu_mem_bytes > 0) {
-            try info_buf.print(a, " · {s} {s}", .{ s.tr("GUI VRAM", "界面显存"), try formatBytes(a, snap.self_gpu_mem_bytes) });
-        } else if (snap.device_gpu_mem_bytes > 0) {
-            try info_buf.print(a, " · {s} {s}", .{ s.tr("VRAM", "显存"), try formatBytes(a, snap.device_gpu_mem_bytes) });
-        }
-        try c.labelStyled(rect(r.x, y, r.w, 16), info_buf.items, .{ .px = 10.5, .mono = true, .color = p.text_subtle });
+        try c.labelStyled(rect(r.x, y, r.w, 16), info_buf.items, .{ .px = 10.5, .mono = true, .tnum = true, .color = p.text_subtle });
         y += 21;
     }
-
     // 4. Divider + Table column header
     try c.box(rect(r.x, y, r.w, 1), 0, p.border_subtle);
     y += 7;
@@ -359,15 +384,13 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
     const scroll_pad: f32 = if (scrollable) 10 else 0;
     mon.col_scroll_pad = scroll_pad;
 
-    const gpu_x = r.right() - scroll_pad - gpu_col_w;
-    const mem_x = gpu_x - mem_col_w - 4;
-    const cpu_x = mem_x - cpu_col_w - 4;
-    const name_w = @max(60, cpu_x - r.x - 8);
+    const col = Columns.fromRight(r.right() - scroll_pad);
+    const name_w = @max(60, col.cpu - r.x - 8);
 
     try c.labelWeight(rect(r.x, y, name_w, 18), s.tr("Process", "进程"), 11, .medium, p.text_muted, false);
-    try c.labelStyled(rect(cpu_x, y, cpu_col_w, 18), "CPU", .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
-    try c.labelStyled(rect(mem_x, y, mem_col_w, 18), s.tr("MEM", "内存"), .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
-    try c.labelStyled(rect(gpu_x, y, gpu_col_w, 18), "GPU", .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
+    try c.labelStyled(rect(col.cpu, y, cpu_col_w, 18), "CPU", .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
+    try c.labelStyled(rect(col.memory, y, mem_col_w, 18), s.tr("MEM", "内存"), .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
+    try c.labelStyled(rect(col.gpu, y, gpu_col_w, 18), "GPU", .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
 
     // 5. Scrollable process rows (VirtualList owns wheel routing, smooth scrolling, and scrollbar drag)
     const scroll_id = b.id("monitor.list.scroll");
@@ -376,7 +399,9 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
         try c.label(rect(list_r.x, list_r.y + 8, list_r.w, 22), s.tr("No active Kephal processes found.", "未检测到活跃进程。"), 12, p.text_subtle, false);
     } else {
         const list = mon.ensureList(s.allocator);
+        const first = c.scene.items.items.len;
         try w.virtualListView(c, scroll_id, list_r, list, snap.processes.len, paintProcessRow);
+        if (b.ui.gpu.tracks_drawables and scrollable) c.scene.markOverlayRows(first, c.pixels(list_r));
         if (mon.hovered_proc) |idx| if (idx < snap.processes.len) {
             const hp = snap.processes[idx];
             const elapsed = c.now - c.hover_since;
@@ -398,52 +423,57 @@ pub fn popover(f: *b.Frame) !void {
         return;
     }
 
-    if (mon.open and !mon.freeze_snapshot) {
-        if (mon.snapshot == null) {
-            refreshNow(f);
-        } else {
-            const interval: f64 = if (mon.snapshot.?.has_rate_delta) 1.2 else 0.25;
-            const elapsed = f.c.now - mon.last_sample_at;
-            if (elapsed >= interval) {
-                refreshNow(f);
-            } else {
-                f.c.scheduleWake(interval - elapsed);
-            }
-        }
-    }
-
     if (mon.anchor.isEmpty()) {
-        mon.open = false;
+        mon.close(f.s.allocator);
         return;
     }
 
+    if (mon.open and (mon.refresh_requested or f.c.now >= mon.nextSampleAt())) refreshNow(f);
     const snap = mon.snapshot orelse pm.Snapshot{};
-    const has_gpu_line = snap.device_gpu_name.len > 0 or snap.device_gpu_percent != null or snap.device_gpu_mem_bytes > 0 or snap.self_gpu_mem_bytes > 0;
-    const list_h = std.math.clamp(b.num(@max(1, snap.processes.len)) * 40.0, 44.0, 248.0);
+    const has_gpu_line = hasDeviceLine(snap);
+    const list_h = std.math.clamp(b.num(@max(1, snap.processes.len)) * proc_row_h, 44.0, 248.0);
     const h: f32 = 26 + 29 + 52 + 9 + (if (has_gpu_line) @as(f32, 21) else 0) + 1 + 7 + 22 + list_h;
 
     _ = try w.popover(f.c, popover_id, mon.anchor, .{
-        .w = 436,
+        .w = panel_w,
         .h = h,
         .align_end = true,
         .radius = 16,
     }, &mon.open, paintPopoverContent);
 
-    if (!mon.open and !w.popoverMounted(f.c, popover_id) and !mon.freeze_snapshot) {
+    if (mon.open and !mon.freeze_snapshot) {
+        f.c.scheduleRefresh(mon.nextSampleAt() - f.c.now);
+    } else if (!mon.open and !w.popoverMounted(f.c, popover_id) and !mon.freeze_snapshot) {
         mon.clear(f.s.allocator);
     }
 }
 
-test "formatBytes formats B, KB, MB and GB cleanly" {
+test "formatBytes formats B, KiB, MiB and GiB cleanly" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try std.testing.expectEqualStrings("0 B", try formatBytes(a, 0));
     try std.testing.expectEqualStrings("512 B", try formatBytes(a, 512));
-    try std.testing.expectEqualStrings("64 KB", try formatBytes(a, 64 * 1024));
-    try std.testing.expectEqualStrings("42.5 MB", try formatBytes(a, 42 * 1024 * 1024 + 512 * 1024));
-    try std.testing.expectEqualStrings("142 MB", try formatBytes(a, 142 * 1024 * 1024));
-    try std.testing.expectEqualStrings("1.50 GB", try formatBytes(a, 1536 * 1024 * 1024));
+    try std.testing.expectEqualStrings("64 KiB", try formatBytes(a, 64 * 1024));
+    try std.testing.expectEqualStrings("42.5 MiB", try formatBytes(a, 42 * 1024 * 1024 + 512 * 1024));
+    try std.testing.expectEqualStrings("142 MiB", try formatBytes(a, 142 * 1024 * 1024));
+    try std.testing.expectEqualStrings("1.50 GiB", try formatBytes(a, 1536 * 1024 * 1024));
+}
+
+test "GPU allocations never turn into utilization or device-wide memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sample = pm.Snapshot{ .self_gpu_mem_bytes = 24 << 20, .device_gpu_mem_bytes = 256 << 20 };
+    try std.testing.expectEqualStrings("—", try gpuValue(a, sample));
+    try std.testing.expect(!hasDeviceLine(sample));
+    try std.testing.expectEqualStrings("—", try memoryValue(a, 0));
+    sample.device_gpu_percent = 12;
+    try std.testing.expectEqualStrings("12.0%", try gpuValue(a, sample));
+    sample.has_proc_gpu = true;
+    try std.testing.expectEqualStrings("…", try gpuValue(a, sample));
+    sample.has_rate_delta = true;
+    try std.testing.expectEqualStrings("0.0%", try gpuValue(a, sample));
 }
 
 test "runtime monitor samples on demand when opened and frees state on close with zero idle polling" {
@@ -483,6 +513,9 @@ test "runtime monitor samples on demand when opened and frees state on close wit
     try std.testing.expect(state.monitor.snapshot == null);
     const btn = try Host.region(tester.ctx, button_id);
     try std.testing.expect(!btn.isEmpty());
+    for (b.titlebarExclusions(&state)) |r| {
+        if (std.meta.eql(r, btn)) break;
+    } else return error.MissingTitlebarExclusion;
 
     // Click to open -> samples live OS processes immediately on demand.
     try tester.click(btn.x + btn.w / 2, btn.y + btn.h / 2);
@@ -491,8 +524,12 @@ test "runtime monitor samples on demand when opened and frees state on close wit
     try std.testing.expect(state.monitor.open);
     try std.testing.expect(state.monitor.snapshot != null);
     try std.testing.expect(state.monitor.snapshot.?.processes.len >= 1);
+    const sampled_at = state.monitor.last_sample_at;
+    try tester.advance(1300);
+    try std.testing.expect(state.monitor.last_sample_at > sampled_at);
+    try std.testing.expect(tester.ctx.next_wake_at > tester.ctx.now);
     const pop = try Host.region(tester.ctx, popover_id);
-    try std.testing.expectEqual(@as(f32, 436), pop.w);
+    try std.testing.expectEqual(panel_w, pop.w);
     const ref_btn = try Host.region(tester.ctx, b.id("monitor.refresh"));
     try tester.click(ref_btn.x + ref_btn.w / 2, ref_btn.y + ref_btn.h / 2);
     try tester.frame();
@@ -535,6 +572,7 @@ test "runtime monitor process list scrolls when wheel or trackpad events target 
             .cpu_time_ns = 0,
             .gpu_time_ns = 0,
             .cpu_percent = 1.5,
+            .gpu_mem_bytes = if (i == 0) 10 * 1024 * 1024 else 0,
             .gpu_percent = if (i == 0) 3.1 else 0,
             .has_gpu = i == 0,
         };
@@ -542,6 +580,7 @@ test "runtime monitor process list scrolls when wheel or trackpad events target 
     state.monitor.freeze_snapshot = true;
     state.monitor.snapshot = .{
         .processes = procs,
+        .self_gpu_mem_bytes = procs[0].gpu_mem_bytes,
         .total_memory_bytes = 160 * 1024 * 1024,
         .total_cpu_percent = 15.0,
         .has_rate_delta = true,

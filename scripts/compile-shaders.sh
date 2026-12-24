@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Compiles the project's GLSL shaders in gui/src/gpu/shaders/ into SPIR-V 1.3
-# Linux uses SPIR-V directly. Run compile-metal-shaders.sh after editing shared stages.
+# Linux uses SPIR-V directly. Windows uses the separately generated DXBC shaders.
 GLSLANG="${GLSLANG:-$(command -v glslang || command -v glslangValidator)}"
 DIR="$(cd "$(dirname "$0")/../gui/src/gpu/shaders" && pwd)"
 

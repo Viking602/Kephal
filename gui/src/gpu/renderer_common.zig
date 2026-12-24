@@ -34,7 +34,7 @@ pub fn disjoint(alloc: std.mem.Allocator, fragments: *std.ArrayList(Scissor), re
 
 /// Retain at most 8 MiB of off-frame masks, newest frames first. The current
 /// frame is never a victim of the byte limit. Vulkan uses one byte per pixel,
-/// D3D11 and Metal use four. Clip keys exclude caller-owned images and canvases.
+/// D3D11 and Core Animation use four. Clip keys exclude caller-owned images and canvases.
 pub fn maskAgeLimit(r: anytype, max_idle: u64, pixel_bytes: u64) u64 {
     var ages: [31]u64 = @splat(0);
     var iter = r.textures.valueIterator();

@@ -795,7 +795,13 @@ test "legacy cards require exact choices, not pasted questions, unrelated messag
         .{ .Kind = "steer", .Text = answer, .Attachments = &.{.{ .name = "notes.txt" }} },
         .{ .Kind = "input", .Text = answer },
     };
-    try indexReplies(&links, a, a, &entries);
+    try indexReplies(&links, a, a, &entries, null);
+    try std.testing.expectEqual(0, links.count());
+
+    const split = [_]b.p.Entry{ event, .{}, .{ .Kind = "input", .Text = answer } };
+    try indexReplies(&links, a, a, &split, null);
+    try std.testing.expectEqual(2, links.count());
+    try indexReplies(&links, a, a, &split, 1);
     try std.testing.expectEqual(0, links.count());
 }
 
@@ -808,12 +814,20 @@ pub fn choicesFor(a: A, event: b.p.Entry, reply: b.p.Entry) !?[]const []const u8
 /// may move even when a streaming update leaves this pair unchanged.
 pub const ReplyLinks = std.AutoHashMapUnmanaged(usize, usize);
 
-pub fn indexReplies(links: *ReplyLinks, a: A, tmp: A, entries: []const b.p.Entry) !void {
+pub fn indexReplies(links: *ReplyLinks, a: A, tmp: A, entries: []const b.p.Entry, gap: ?usize) !void {
     links.clearRetainingCapacity();
     var by_id: std.StringHashMapUnmanaged(usize) = .empty;
     var by_seq: std.AutoHashMapUnmanaged(i64, usize) = .empty;
     var previous: ?usize = null;
     for (entries, 0..) |e, i| {
+        // The intervening page may already contain a reply. Do not consume
+        // an input from the live tail on behalf of an older question.
+        if (gap == i) {
+            previous = null;
+            by_id.clearRetainingCapacity();
+            by_seq.clearRetainingCapacity();
+            continue;
+        }
         if (isAsyncUserInputEvent(e)) {
             if (e.ID.len != 0) try by_id.put(tmp, e.ID, i);
             if (e.Seq != 0) try by_seq.put(tmp, e.Seq, i);

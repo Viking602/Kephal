@@ -128,7 +128,24 @@ const Atlas = struct {
         const old = at.handle;
         var current = if (at.replace) 0 else old;
         for (at.dirty_rects[0..at.dirty_count]) |b| {
-            current = try r.uploadImage(current, at.width, at.height, if (at.bpp == 1) 0 else 2, b, at.pixels[@as(usize, b.y) * stride + b.x * at.bpp ..], stride);
+            const pixels = at.pixels[@as(usize, b.y) * stride + b.x * at.bpp ..];
+            const format: u32 = if (at.bpp == 1) 0 else 2;
+            if (comptime @hasDecl(R, "uploadGlyphAtlas")) {
+                // reserve() only adds immutable slots. Merged dirty rectangles
+                // may include older slots, whose pixel values stay identical.
+                current = try r.uploadGlyphAtlas(current, at.width, at.height, format, b, pixels, stride);
+                continue;
+            }
+            if (r.cb == null) {
+                if (@hasDecl(R, "tryUploadShared")) {
+                    if (try r.tryUploadShared(current, at.width, at.height, format, b, pixels, stride)) |handle| {
+                        current = handle;
+                        continue;
+                    }
+                }
+                try r.begin();
+            }
+            current = try r.uploadImage(current, at.width, at.height, format, b, pixels, stride);
         }
         if (at.replace and old != 0) try r.resources.drop(old);
         at.handle = current;
@@ -185,8 +202,10 @@ fn TextCache(comptime Entry: type, comptime sets: usize, comptime limit: usize) 
 }
 
 pub const Engine = struct {
-    const shape_budget = 1 << 20;
-    const layout_budget = 4 << 20;
+    const shape_budget = if (builtin.os.tag == .macos) 640 << 10 else 1 << 20;
+    // A streaming line changes its layout key on every append. Limit
+    // retained versions alongside the macOS shared scroll surfaces.
+    const layout_budget = if (builtin.os.tag == .macos) 640 << 10 else 4 << 20;
     const inline_budget = 2 << 20;
     a: A,
     lib: ft.FT_Library,
@@ -265,6 +284,263 @@ pub const Engine = struct {
     }
     pub fn fontKeys(e: *const Engine) [2]u16 {
         return .{ e.preferred_sans orelse e.fonts.sans, e.preferred_mono orelse e.fonts.mono };
+    }
+
+    /// A bounded advance table for measuring a long, single-style run.
+    /// No atlas entries or hit-test cells are needed for offscreen rows.
+    pub const ProseMeasure = struct {
+        ascii_key: ?Key,
+        spec: FontSpec,
+        batch: ?*Batch = null,
+
+        pub const Window = struct {
+            const capacity = 2048;
+            advances: [capacity + 1]i32 = undefined,
+            start: usize = 0,
+            end: usize = 0,
+            script: hb.hb_script_t = hb.HB_SCRIPT_COMMON,
+            fallback: bool = false,
+        };
+
+        // Long single-style paragraphs can use all cores for independent
+        // look-ahead windows. Only immutable font data is shared across tasks.
+        // The engine, its caches and the line-breaking cursor stay on the UI thread.
+        const Batch = struct {
+            const lanes = 8;
+            const stride = Window.capacity - 256;
+            windows: [lanes]Window = @splat(.{}),
+            buffers: [lanes]*hb.hb_buffer_t = undefined,
+            font: *hb.hb_font_t,
+            spec: FontSpec,
+            source: []const u8 = "",
+            base: usize = 0,
+
+            fn shapeWindow(ctx: ?*anyopaque, i: usize) callconv(.c) void {
+                const b: *Batch = @ptrCast(@alignCast(ctx.?));
+                const w = &b.windows[i];
+                w.start = b.base + i * stride;
+                w.end = @min(b.source.len, w.start + Window.capacity);
+                const bytes = b.source[w.start..w.end];
+                w.script = scriptOf(bytes);
+                w.fallback = true;
+                const buf = b.buffers[i];
+                hb.hb_buffer_clear_contents(buf);
+                hb.hb_buffer_add_utf8(buf, bytes.ptr, @intCast(bytes.len), 0, @intCast(bytes.len));
+                shapeBuffer(b.font, buf, hb.HB_DIRECTION_LTR, w.script, b.spec) catch return;
+                @memset(w.advances[0 .. bytes.len + 1], -1);
+                var advance: i64 = 0;
+                if (!record(buf, w, hb.hb_buffer_get_length(buf), &advance)) return;
+                w.advances[0] = 0;
+                w.advances[bytes.len] = @intCast(advance);
+                w.fallback = false;
+            }
+
+            fn find(b: *Batch, source: []const u8, start: usize, end: usize) ?*Window {
+                if (comptime !@hasDecl(R, "dispatchParallel")) return null;
+                if (start < b.base or start >= b.base + lanes * stride or b.source.ptr != source.ptr or b.source.len != source.len) {
+                    b.base = start;
+                    b.source = source;
+                    const count = @min(lanes, 1 + (source.len - start - 1) / stride);
+                    R.dispatchParallel(count, b, shapeWindow);
+                }
+                const w = &b.windows[(start - b.base) / stride];
+                return if (end <= w.end and !w.fallback) w else null;
+            }
+        };
+
+        pub fn beginBatch(m: *ProseMeasure, e: *Engine, a: A, len: usize) void {
+            if (comptime !@hasDecl(R, "dispatchParallel")) return;
+            if (len < 128 * 1024) return;
+            const key = m.ascii_key orelse return;
+            const original = e.faces.items[key.face].hb_font;
+            const b = a.create(Batch) catch return;
+            const font = hb.hb_font_create(hb.hb_font_get_face(original)) orelse {
+                a.destroy(b);
+                return;
+            };
+            hb.hb_ot_font_set_funcs(font);
+            var count: c_uint = 0;
+            const coords = hb.hb_font_get_var_coords_normalized(original, &count);
+            if (count != 0) hb.hb_font_set_var_coords_normalized(font, coords, count);
+            hb.hb_font_set_scale(font, @intCast(key.size_64), @intCast(key.size_64));
+            hb.hb_font_make_immutable(font);
+            b.* = .{ .font = font, .spec = m.spec };
+            for (&b.buffers, 0..) |*buf, i| {
+                buf.* = hb.hb_buffer_create() orelse {
+                    for (b.buffers[0..i]) |prev| hb.hb_buffer_destroy(prev);
+                    hb.hb_font_destroy(font);
+                    a.destroy(b);
+                    return;
+                };
+            }
+            m.batch = b;
+        }
+
+        pub fn endBatch(m: *ProseMeasure, a: A) void {
+            const b = m.batch orelse return;
+            for (b.buffers) |buf| hb.hb_buffer_destroy(buf);
+            hb.hb_font_destroy(b.font);
+            a.destroy(b);
+            m.batch = null;
+        }
+
+        fn scriptOf(bytes: []const u8) hb.hb_script_t {
+            for (bytes) |ch| {
+                std.debug.assert(ch >= 32 and ch <= 126);
+                if (std.ascii.isAlphabetic(ch)) return hb.HB_SCRIPT_LATIN;
+            }
+            return hb.HB_SCRIPT_COMMON;
+        }
+
+        /// Call with one window per immutable run. Only subtract advances at
+        /// cluster edges that HarfBuzz says are safe to break. A split inside
+        /// a ligature or kerned pair still shapes the exact candidate.
+        pub fn rangeWidth(m: ProseMeasure, e: *Engine, local: *Window, source: []const u8, start: usize, end: usize) !f32 {
+            if (start == end) return 0;
+            const bytes = source[start..end];
+            const w = if (m.batch) |batch| batch.find(source, start, end) orelse local else local;
+            if (w.fallback or bytes.len > Window.capacity) return m.width(e, bytes);
+            if (start < w.start or end > w.end) {
+                w.start = start;
+                w.end = @min(source.len, start + Window.capacity);
+                while (w.end < source.len and source[w.end] & 0xc0 == 0x80) w.end -= 1;
+                if (end > w.end) return m.width(e, bytes);
+                if (!try m.fill(e, w, source[w.start..w.end])) {
+                    w.fallback = true;
+                    return m.width(e, bytes);
+                }
+            }
+            const left = w.advances[start - w.start];
+            const right = w.advances[end - w.start];
+            if (left < 0 or right < 0) return m.isolatedWidth(e, bytes);
+            if (m.ascii_key != null) {
+                if (w.script != scriptOf(bytes)) return m.width(e, bytes);
+            } else {
+                // At a new line a neutral prefix can inherit a different
+                // script from the text following it.
+                if (weakScript(hb.hb_unicode_script(hb.hb_unicode_funcs_get_default(), scalar(bytes)))) return m.isolatedWidth(e, bytes);
+            }
+            return num(right - left) / 64;
+        }
+
+        fn isolatedWidth(m: ProseMeasure, e: *Engine, bytes: []const u8) !f32 {
+            if (m.ascii_key == null) {
+                var exact: Window = .{};
+                if (try m.fill(e, &exact, bytes)) return num(exact.advances[bytes.len]) / 64;
+            }
+            return m.width(e, bytes);
+        }
+
+        fn fill(m: ProseMeasure, e: *Engine, w: *Window, bytes: []const u8) !bool {
+            @memset(w.advances[0 .. bytes.len + 1], -1);
+            var advance: i64 = 0;
+            if (m.ascii_key) |key| {
+                w.script = scriptOf(bytes);
+                const count = try m.shape(e, key, bytes, 0, bytes.len, w.script);
+                if (!record(e.buffer, w, count, &advance)) return false;
+            } else {
+                var it = try unicode.graphemes(bytes);
+                try e.prepareRuns(&it, bytes, &.{.{ .end = bytes.len, .spec = m.spec }}, null, .ltr_width);
+                for (e.scratch_runs.items) |run| {
+                    const face = e.faces.items[run.key.face];
+                    // Native design units and small fixed-pitch faces have
+                    // separate advance rules in shapeSegment.
+                    if (run.level != 0 or face.native != null or (run.key.size_64 <= 18 * 64 and
+                        face.ptr.*.face_flags & ft.FT_FACE_FLAG_FIXED_WIDTH != 0)) return false;
+                    const stops = e.scratch_stops.items[run.first..run.end];
+                    const count = try m.shape(e, run.key, bytes, stops[0].from, stops[stops.len - 1].to, run.script);
+                    if (!record(e.buffer, w, count, &advance)) return false;
+                }
+            }
+            w.advances[0] = 0;
+            w.advances[bytes.len] = @intCast(advance);
+            return true;
+        }
+
+        fn record(buf: *hb.hb_buffer_t, w: *Window, count: c_uint, advance: *i64) bool {
+            const infos = hb.hb_buffer_get_glyph_infos(buf, null);
+            const pos = hb.hb_buffer_get_glyph_positions(buf, null);
+            for (infos[0..count], pos[0..count], 0..) |info, p, i| {
+                if ((i == 0 or infos[i - 1].cluster != info.cluster) and
+                    info.mask & hb.HB_GLYPH_FLAG_UNSAFE_TO_BREAK == 0)
+                    w.advances[info.cluster] = @intCast(advance.*);
+                advance.* += p.x_advance;
+                // Longer sums can round differently in f32.
+                if (p.x_advance < 0 or advance.* > 1 << 24) return false;
+            }
+            return true;
+        }
+
+        fn shape(m: ProseMeasure, e: *Engine, key: Key, bytes: []const u8, from: usize, end: usize, script: hb.hb_script_t) !c_uint {
+            if (bytes.len > std.math.maxInt(c_int)) return error.LineTooLong;
+            const font = e.faces.items[key.face].hb_font;
+            const scale: c_int = @intCast(key.size_64);
+            hb.hb_font_set_scale(font, scale, scale);
+            const buf = e.buffer;
+            hb.hb_buffer_clear_contents(buf);
+            hb.hb_buffer_add_utf8(buf, bytes.ptr, @intCast(bytes.len), @intCast(from), @intCast(end - from));
+            try shapeBuffer(font, buf, hb.HB_DIRECTION_LTR, script, m.spec);
+            return hb.hb_buffer_get_length(buf);
+        }
+
+        pub fn width(m: ProseMeasure, e: *Engine, bytes: []const u8) !f32 {
+            const key = m.ascii_key orelse {
+                var line = try e.shapeSingleLine(bytes, m.spec);
+                defer line.deinit();
+                return line.width;
+            };
+            const count = try m.shape(e, key, bytes, 0, bytes.len, scriptOf(bytes));
+            const pos = hb.hb_buffer_get_glyph_positions(e.buffer, null);
+            var advance: f32 = 0;
+            for (pos[0..count]) |p| advance += num(p.x_advance) / 64;
+            return advance;
+        }
+    };
+
+    /// Each supported scalar is a complete left-to-right grapheme. Preserve
+    /// the full text path for combining marks, emoji, tabs and other scripts.
+    pub fn hanMeasure(spec: FontSpec, bytes: []const u8) ?ProseMeasure {
+        var it = (std.unicode.Utf8View.init(bytes) catch return null).iterator();
+        while (it.nextCodepoint()) |cp| switch (cp) {
+            0x20...0x7e, 0x3400...0x4dbf, 0x4e00...0x9fff, 0x3000...0x3002, 0x3008...0x3011, 0xff01, 0xff08, 0xff09, 0xff0c, 0xff1a, 0xff1b, 0xff1f => {},
+            else => return null,
+        };
+        return .{ .ascii_key = null, .spec = spec };
+    }
+
+    pub fn asciiMeasure(e: *Engine, spec: FontSpec) ?ProseMeasure {
+        const first = e.choose(' ', spec);
+        const face = e.faces.items[first.face];
+        // Native design-unit positioning and hinted integer cells have
+        // separate advance rules in shapeSegment.
+        if (face.native != null or first.glyph == 0 or
+            face.ptr.*.face_flags & ft.FT_FACE_FLAG_FIXED_WIDTH != 0) return null;
+        for (33..127) |ch| {
+            const key = e.choose(@intCast(ch), spec);
+            if (key.face != first.face or key.glyph == 0) return null;
+        }
+        return .{ .ascii_key = first, .spec = spec };
+    }
+
+    /// A uniform ASCII cell is useful for height-only layout of code. Check
+    /// the selected font at the requested size, including common ligatures.
+    /// Fall back to regular shaping if any glyph switches face or advances.
+    pub fn asciiCellAdvance(e: *Engine, spec: FontSpec) !?f32 {
+        const sample = comptime blk: {
+            var chars: [95]u8 = undefined;
+            for (&chars, 32..) |*ch, i| ch.* = @intCast(i);
+            break :blk chars ++ " fi fl -> => <= == != === ===> ++ // AV";
+        };
+        var shaped_line = try e.shapeSingleLine(sample, spec);
+        defer shaped_line.deinit();
+        const cells = shaped_line.data.cells;
+        if (cells.len != sample.len) return null;
+        const first = cells[0].g;
+        if (first.advance <= 0 or e.faces.items[first.face_idx].ptr.*.face_flags & ft.FT_FACE_FLAG_FIXED_WIDTH == 0) return null;
+        for (cells) |cell| {
+            if (cell.g.face_idx != first.face_idx or cell.g.glyph_id == 0 or cell.g.advance != first.advance) return null;
+        }
+        return first.advance;
     }
 
     fn choose(e: *Engine, cp: u21, spec: FontSpec) Key {
@@ -418,12 +694,15 @@ pub const Engine = struct {
     }
     pub fn prepare(e: *Engine, r: *R, s: *scene.Scene) !void {
         if (e.mask.dirty_count != 0 or e.color.dirty_count != 0) {
-            if (r.cb == null) try r.begin();
-            errdefer r.abandon();
+            errdefer if (r.cb != null) r.abandon();
             try e.mask.flush(r);
             try e.color.flush(r);
         }
         s.atlases = .{ .mask = e.mask.handle, .color = e.color.handle, .mask_size = .{ e.mask.width, e.mask.height }, .color_size = .{ e.color.width, e.color.height }, .mask_identity = e.mask.identity, .color_identity = e.color.identity };
+        if (comptime @hasDecl(R, "supports_ca_layers")) {
+            s.atlases.coverage = e.mask.pixels;
+            s.atlases.rgba = e.color.pixels;
+        }
     }
     /// Allocate an immutable R8 mask beside the font glyphs. Pixel coordinates
     /// stay valid when the backing texture grows. prepare() uploads dirty shelves.
@@ -719,15 +998,49 @@ pub const Engine = struct {
             if (clean_styles.len > 0) clean_styles[clean_styles.len - 1].end = clean_buf.items.len;
             return e.shaped(clean_buf.items, clean_styles, null);
         };
+        try e.prepareRuns(&it, bytes, shape_styles, levels, .layout);
+        const scratch_levels = e.scratch_levels.items;
+        var metrics = ShapeMetrics{};
+        // Start with the paragraph font even if every glyph needs a
+        // fallback. A Chinese-only line and a mixed line share the baseline.
+        if (e.scratch_runs.items.len == 0 or builtin.os.tag == .windows)
+            try e.fontMetrics(&metrics, e.choose('M', shape_styles[0].spec));
+        for (e.scratch_runs.items) |run| try e.shapeSegment(&metrics, bytes, run);
+        metrics.line_height = @max(metrics.line_height, metrics.ascent + metrics.descent);
+        const data = try packShapeData(e.a, .{
+            .hash = h,
+            .used = e.shape_clock,
+            .prefs = prefs,
+            .context_levels = levels != null,
+            .metrics = metrics,
+            .text = bytes,
+            .styles = shape_styles,
+            .levels = scratch_levels,
+            .cells = e.scratch_cells.items,
+            .stops = e.scratch_stops.items,
+        });
+        // Bound retained shape memory while avoiding thrashing across long timelines.
+        if (data.backing.len <= 64 * 1024 and e.shapes.insert(replace, data)) {
+            return e.attachColors(data, false, has_color, color_runs);
+        }
+        return e.attachColors(data, true, has_color, color_runs);
+    }
+    // Wrapping and final painting must choose the same fallback face and
+    // inherit weak scripts (digits, spaces and punctuation) the same way.
+    fn prepareRuns(e: *Engine, it: *unicode.Graphemes, bytes: []const u8, shape_styles: []const ShapeStyle, levels: ?[]const u8, comptime purpose: enum { layout, ltr_width }) !void {
         e.scratch_levels.clearRetainingCapacity();
         e.scratch_stops.clearRetainingCapacity();
         e.scratch_cells.clearRetainingCapacity();
         e.scratch_runs.clearRetainingCapacity();
-        try e.scratch_levels.resize(e.a, bytes.len);
-        const scratch_levels = e.scratch_levels.items;
-        if (levels) |lev| @memcpy(scratch_levels, lev) else _ = unicode.bidi.levels(bytes, null, scratch_levels);
+        // hanMeasure has already excluded directional controls, emoji and
+        // right-to-left scripts. Its width probes never consume break flags.
+        if (purpose == .layout) {
+            try e.scratch_levels.resize(e.a, bytes.len);
+            const scratch_levels = e.scratch_levels.items;
+            if (levels) |lev| @memcpy(scratch_levels, lev) else _ = unicode.bidi.levels(bytes, null, scratch_levels);
+        }
         var style_idx: usize = 0;
-        var next_break = unicode.line.next(bytes, 0).end;
+        var next_break = if (purpose == .layout) unicode.line.next(bytes, 0).end else bytes.len;
         var at: usize = 0;
         while (it.next()) |cluster| {
             while (at >= shape_styles[style_idx].end) style_idx += 1;
@@ -740,7 +1053,7 @@ pub const Engine = struct {
             var key = e.choose(cp, style.spec);
             // VS16 and joined pictographs request emoji presentation even when
             // the UI font has a monochrome outline for the first scalar.
-            if (style.placeholder_advance == 0 and cluster.len > 1 and (std.mem.find(u8, cluster, "\u{fe0f}") != null or std.mem.find(u8, cluster, "\u{200d}") != null)) {
+            if (purpose == .layout and style.placeholder_advance == 0 and cluster.len > 1 and (std.mem.find(u8, cluster, "\u{fe0f}") != null or std.mem.find(u8, cluster, "\u{200d}") != null)) {
                 if (e.fonts.familyIndex("Segoe UI Emoji")) |emoji| {
                     if (ft.FT_Get_Char_Index(e.faces.items[emoji].ptr, cp) != 0) {
                         key.face = emoji;
@@ -750,7 +1063,7 @@ pub const Engine = struct {
                 }
             }
             var script = hb.hb_unicode_script(hb.hb_unicode_funcs_get_default(), cp);
-            const level = scratch_levels[at];
+            const level: u8 = if (purpose == .layout) e.scratch_levels.items[at] else 0;
             const prev = e.scratch_runs.getLastOrNull();
             if (weakScript(script) and prev != null and prev.?.style.placeholder_advance == 0) script = prev.?.script;
             if (prev == null or prev.?.style.placeholder_advance != 0 or style.placeholder_advance != 0 or
@@ -780,31 +1093,8 @@ pub const Engine = struct {
             at = end;
         }
         reorder(e.scratch_runs.items);
-        var metrics = ShapeMetrics{};
-        // Start with the paragraph font even if every glyph needs a
-        // fallback. A Chinese-only line and a mixed line share the baseline.
-        if (e.scratch_runs.items.len == 0 or builtin.os.tag == .windows)
-            try e.fontMetrics(&metrics, e.choose('M', shape_styles[0].spec));
-        for (e.scratch_runs.items) |run| try e.shapeSegment(&metrics, bytes, run);
-        metrics.line_height = @max(metrics.line_height, metrics.ascent + metrics.descent);
-        const data = try packShapeData(e.a, .{
-            .hash = h,
-            .used = e.shape_clock,
-            .prefs = prefs,
-            .context_levels = levels != null,
-            .metrics = metrics,
-            .text = bytes,
-            .styles = shape_styles,
-            .levels = scratch_levels,
-            .cells = e.scratch_cells.items,
-            .stops = e.scratch_stops.items,
-        });
-        // Bound retained shape memory while avoiding thrashing across long timelines.
-        if (data.backing.len <= 64 * 1024 and e.shapes.insert(replace, data)) {
-            return e.attachColors(data, false, has_color, color_runs);
-        }
-        return e.attachColors(data, true, has_color, color_runs);
     }
+
     const ShapeMetrics = struct {
         width: f32 = 0,
         ascent: f32 = 0,
@@ -827,6 +1117,17 @@ pub const Engine = struct {
         d.descent = @max(d.descent, -num(m.descender) * scale / 64);
         d.line_height = @max(d.line_height, num(m.height) * scale / 64);
     }
+    fn shapeBuffer(font: *hb.hb_font_t, buf: *hb.hb_buffer_t, dir: hb.hb_direction_t, script: hb.hb_script_t, spec: FontSpec) !void {
+        hb.hb_buffer_set_direction(buf, dir);
+        hb.hb_buffer_set_script(buf, script);
+        hb.hb_buffer_guess_segment_properties(buf);
+        const features = [_]hb.hb_feature_t{
+            .{ .tag = 0x746e756d, .value = @intFromBool(spec.tnum), .start = 0, .end = std.math.maxInt(c_uint) },
+            .{ .tag = 0x6c696761, .value = @intFromBool(spec.liga), .start = 0, .end = std.math.maxInt(c_uint) },
+        };
+        if (hb.hb_shape_full(font, buf, &features, features.len, null) == 0 or hb.hb_buffer_allocation_successful(buf) == 0) return error.ShapeFailed;
+    }
+
     fn shapeSegment(e: *Engine, d: *ShapeMetrics, text_bytes: []const u8, r: Run) !void {
         if (r.style.placeholder_advance > 0) {
             try e.fontMetrics(d, e.choose('M', r.style.spec));
@@ -892,14 +1193,7 @@ pub const Engine = struct {
         }
         const rtl = r.level & 1 != 0;
         const dir: hb.hb_direction_t = if (rtl) hb.HB_DIRECTION_RTL else hb.HB_DIRECTION_LTR;
-        hb.hb_buffer_set_direction(buf, dir);
-        hb.hb_buffer_set_script(buf, r.script);
-        hb.hb_buffer_guess_segment_properties(buf);
-        const features = [_]hb.hb_feature_t{
-            .{ .tag = 0x746e756d, .value = @intFromBool(r.style.spec.tnum), .start = 0, .end = std.math.maxInt(c_uint) },
-            .{ .tag = 0x6c696761, .value = @intFromBool(r.style.spec.liga), .start = 0, .end = std.math.maxInt(c_uint) },
-        };
-        if (hb.hb_shape_full(font, buf, &features, features.len, null) == 0 or hb.hb_buffer_allocation_successful(buf) == 0) return error.ShapeFailed;
+        try shapeBuffer(font, buf, dir, r.script, r.style.spec);
         var count: c_uint = 0;
         const infos = hb.hb_buffer_get_glyph_infos(buf, &count);
         const pos = hb.hb_buffer_get_glyph_positions(buf, &count);
@@ -1970,6 +2264,84 @@ test "Windows natural metrics keep fractional code advances and primary line met
     const native = try e.nativeGlyph(cjk) orelse return error.MissingDirectWriteMask;
     try t.expect(native.rect[2] > 0 and native.rect[3] > 0);
     try t.expectEqual(maskHash(&e, native), maskHash(&e, try e.glyph('构', text)));
+}
+
+test "ASCII width probes match shaped metrics including kerning and ligatures" {
+    const t = std.testing;
+    var e = try Engine.init(t.allocator);
+    defer e.deinit();
+    for ([_]FontSpec{
+        .{ .px = 29.5 },
+        .{ .px = 13, .tnum = true, .liga = false, .weight = .semibold },
+        .{ .px = 21.125, .italic = true },
+    }) |spec| {
+        const probe = e.asciiMeasure(spec) orelse continue;
+        for ([_][]const u8{ "AVATAR V.W. ", "office flash fi ffi fl", "1234 5678 !? + 0 == 42", " (A.42) \"Example\" " }) |bytes| {
+            const width = try probe.width(&e, bytes);
+            var line = try e.shapeSingleLine(bytes, spec);
+            defer line.deinit();
+            try t.expectEqual(line.width, width);
+            var window = Engine.ProseMeasure.Window{};
+            for (0..bytes.len) |from| {
+                for (from + 1..bytes.len + 1) |to| {
+                    var part = try e.shapeSingleLine(bytes[from..to], spec);
+                    defer part.deinit();
+                    try t.expectEqual(part.width, try probe.rangeWidth(&e, &window, bytes, from, to));
+                }
+            }
+        }
+        const sample = "Testing fi 0.AV! ";
+        var large: [4096]u8 = undefined;
+        for (&large, 0..) |*ch, i| ch.* = sample[i % sample.len];
+        var window = Engine.ProseMeasure.Window{};
+        for ([_]usize{ 0, 1840, 2027, 2180, 32 }) |from| {
+            var line = try e.shapeSingleLine(large[from..][0..113], spec);
+            defer line.deinit();
+            try t.expectEqual(line.width, try probe.rangeWidth(&e, &window, &large, from, from + 113));
+        }
+    }
+    if (builtin.os.tag == .macos) try t.expect(e.asciiMeasure(.{ .px = 30 }) != null);
+}
+
+test "mixed Han advance windows match independent shaping at every legal byte boundary" {
+    const t = std.testing;
+    var e = try Engine.init(t.allocator);
+    defer e.deinit();
+    for ([_][]const u8{ "a\t字", "e\u{301}", "阿拉伯文العربية", "试试🌿", "字\u{fe0f}" }) |other| {
+        try t.expect(Engine.hanMeasure(.{ .px = 16 }, other) == null);
+    }
+    const sample = "第29行：测试 AV fi。（ABC）「字体」A.中文、标点1！";
+    var repeated: [sample.len * 48]u8 = undefined;
+    for (0..48) |i| @memcpy(repeated[i * sample.len ..][0..sample.len], sample);
+    const long: []const u8 = &repeated;
+    for ([_]FontSpec{ .{ .px = 29.5 }, .{ .px = 13, .weight = .semibold }, .{ .px = 21, .italic = true } }) |spec| {
+        const probe = Engine.hanMeasure(spec, long).?;
+        var window = Engine.ProseMeasure.Window{};
+        for ([_]usize{ 0, 1980, 2320, 52 }) |base| {
+            for (base..base + sample.len) |from| {
+                if (long[from] & 0xc0 == 0x80) continue;
+                for (from + 1..from + sample.len) |end| {
+                    if (long[end] & 0xc0 == 0x80) continue;
+                    var line = try e.shapeSingleLine(long[from..end], spec);
+                    defer line.deinit();
+                    try t.expectEqual(line.width, try probe.rangeWidth(&e, &window, long, from, end));
+                }
+            }
+        }
+        if (builtin.os.tag == .macos and spec.px == 29.5) try t.expect(!window.fallback);
+    }
+}
+
+test "macOS first pictograph uses one color face across text weights" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var e = try Engine.init(std.testing.allocator);
+    defer e.deinit();
+    const first = try e.glyph('🌿', .{ .px = 30 });
+    const next = try e.glyph('🍂', .{ .px = 30, .weight = .bold });
+    try std.testing.expect(first.is_color and next.is_color);
+    try std.testing.expect(first.glyph_id != 0 and next.glyph_id != 0);
+    try std.testing.expectEqual(first.face_idx, next.face_idx);
+    try std.testing.expectEqual(Family.emoji, e.faces.items[first.face_idx].family);
 }
 
 test "explicit Segoe and YaHei preferences resolve real Windows weight siblings" {

@@ -1892,8 +1892,9 @@ fn tooltipDelayed(c: *b.C, anchor: b.R, text: []const u8, delay: f64) !void {
 pub fn drawTnumLabel(c: *b.C, r: b.R, text: []const u8, px: f32, weight: b.ui.text.FontWeight, mono: bool, color: b.ui.theme.Color) !void {
     if (text.len == 0 or r.isEmpty()) return;
     const q = c.pixels(r);
-    var lines = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight, .mono = mono, .tnum = true }, q[2], .none, true);
-    defer lines.deinit();
+    var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), text, .{ .px = px * c.scale, .weight = weight, .mono = mono, .tnum = true }, q[2], .none, true);
+    defer lines_ref.deinit();
+    const lines = lines_ref.get();
     try lines.emitGlyphs(c.scene, q[0], q[1] + (q[3] - lines.line_height) / 2, color);
 }
 

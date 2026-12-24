@@ -473,7 +473,15 @@ pub const Catalog = struct {
                 if (ft.FT_Get_Char_Index(c.faces.items[idx].ptr, cp) != 0) return idx;
             }
         }
-        // Fast-path 3: for CJK weight siblings in an already-mapped PingFang.ttc collection,
+        // The first CoreText fallback for a pictograph can stall a scroll
+        // frame. Open the system color face on demand, and leave unsupported
+        // code points to the normal fallback chain.
+        if (macos and role == .emoji) {
+            if (c.stock(.emoji, false)) |idx| {
+                if (ft.FT_Get_Char_Index(c.faces.items[idx].ptr, cp) != 0) return idx;
+            }
+        }
+        // For CJK weight siblings in an already-mapped PingFang.ttc collection,
         // open the matching weight directly from ps_indices without another CoreText XPC call.
         if (role == .cjk or role == .cjk_bold) {
             if (c.pingFangSibling(cp, w, italic, role)) |idx| {
@@ -482,7 +490,7 @@ pub const Catalog = struct {
                 return idx;
             }
         }
-        // Fast-path 4: for punctuation/symbols, check any already-opened non-emoji face at
+        // For punctuation/symbols, check any already-opened non-emoji face at
         // matching weight (e.g. CJK punctuation or box/arrow symbols covered by PingFang/SFNS).
         if (role == .symbol) {
             for (c.faces.items, 0..) |f, i| {
