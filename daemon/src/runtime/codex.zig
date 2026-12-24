@@ -51,6 +51,39 @@ pub const Notification = struct {
     method: []const u8,
     params: ?std.json.ObjectMap,
     turn_id: []const u8,
+
+    /// The app-server exposes willRetry separately, but the count is only
+    /// available in the message ("Reconnecting... 1/5"). Never forward raw
+    /// provider diagnostics or assume a fixed retry budget.
+    pub fn retry(self: Notification) ?shared.protocol.RunRetry {
+        if (!std.mem.eql(u8, self.method, "error")) return null;
+        const params = self.params orelse return null;
+        const flag = params.get("willRetry") orelse return null;
+        if (flag != .bool or !flag.bool) return null;
+        const msg = std.mem.trim(u8, getStr(getObj(params, "error"), "message"), " \t\r\n");
+        const start = std.mem.lastIndexOfScalar(u8, msg, ' ') orelse return .{};
+        const counts = std.mem.trim(u8, msg[start + 1 ..], "()");
+        const slash = std.mem.indexOfScalar(u8, counts, '/') orelse return .{};
+        const attempt = std.fmt.parseInt(u32, counts[0..slash], 10) catch return .{};
+        const limit = std.fmt.parseInt(u32, counts[slash + 1 ..], 10) catch return .{};
+        if (attempt == 0 or attempt > limit) return .{};
+        return .{ .Attempt = attempt, .Limit = limit };
+    }
+
+    /// A steer acknowledgement, usage report, or previously dispatched
+    /// background command finishing says nothing about the model connection.
+    pub fn resumesResponse(self: Notification) bool {
+        const method = self.method;
+        if (std.mem.eql(u8, method, "turn/completed") or std.mem.eql(u8, method, "turn/plan/updated")) return true;
+        if (std.mem.eql(u8, method, "item/started") or std.mem.eql(u8, method, "item/completed")) {
+            const kind = getStr(getObj(self.params, "item"), "type");
+            if (std.mem.eql(u8, kind, "agentMessage") or std.mem.eql(u8, kind, "reasoning") or std.mem.eql(u8, kind, "plan")) return true;
+            return std.mem.eql(u8, method, "item/started") and kind.len > 0 and
+                !std.mem.eql(u8, kind, "userMessage") and !std.mem.eql(u8, kind, "subAgentActivity");
+        }
+        return std.mem.eql(u8, method, "item/agentMessage/delta") or
+            std.mem.startsWith(u8, method, "item/reasoning/") or std.mem.eql(u8, method, "item/plan/delta");
+    }
 };
 
 fn agentPhase(item: ?std.json.ObjectMap) ?shared.protocol.AssistantPhase {

@@ -545,6 +545,13 @@ pub const QuestionReply = struct {
     Choices: []const String = &.{},
 };
 
+/// Present only while the runtime reports a retry. Zero means the runtime
+/// did not provide a usable attempt count.
+pub const RunRetry = struct {
+    Attempt: u32 = 0,
+    Limit: u32 = 0,
+};
+
 pub const Run = struct {
     ID: String = "",
     ThreadID: String = "",
@@ -555,6 +562,7 @@ pub const Run = struct {
     Input: String = "",
     AskReply: ?QuestionReply = null,
     Error: String = "",
+    Retry: ?RunRetry = null,
     Ordinal: i64 = 0,
     Epoch: i64 = 0,
     CreatedAt: String = "",
@@ -691,6 +699,9 @@ pub const ThreadParams = struct {
 };
 
 pub const HistoryParams = struct {
+    /// On IPC v2 request one seekable KARC image of the full prefix before Before.
+    /// Absent on normal history requests, including legacy and drawer clients.
+    Whole: ?bool = null,
     ThreadID: String = "",
     Before: i64 = 0,
     MinSeq: i64 = 0,
@@ -702,6 +713,8 @@ pub const HistoryParams = struct {
 pub const History = struct {
     Entries: ?[]const Entry = null,
     HasOlder: bool = false,
+    /// Adjusted exclusive end of a byte-bounded jump. Defaults to the request.
+    Before: ?i64 = null,
 };
 
 // ── Golden Fixture Types (Sandbox, Computer, Updater) ────────────────────────

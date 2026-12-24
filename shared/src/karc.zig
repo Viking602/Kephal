@@ -1,0 +1,100 @@
+//! Seekable `.karc` Zstd session archive format (bit-for-bit compatible with Go `store/archive.go`).
+//! Header (32B): "KARC" | version(u16=1) | flags(u16) | frame_count(u32) | reserved(u32) | index_offset(u64) | index_len(u32) | index_crc32(u32)
+//! Frames: raw or Zstd-compressed JSON-lines blocks (~256 KiB target per frame) + trailing JSON frame index.
+const std = @import("std");
+const builtin = @import("builtin");
+const zstd = @import("zstd.zig");
+const Allocator = std.mem.Allocator;
+
+pub const magic: [4]u8 = .{ 'K', 'A', 'R', 'C' };
+pub const version: u16 = 1;
+pub const header_size: usize = 32;
+pub const codec_raw: u8 = 0;
+pub const codec_zstd: u8 = 1;
+pub const target_frame_raw: usize = 256 << 10;
+
+// macOS ships an accelerated IEEE CRC-32 in libz. Keep the same checksum
+// on every host and for buffers that do not fit the zlib uInt interface.
+pub fn archiveCrc(bytes: []const u8) u32 {
+    if (builtin.os.tag == .macos and bytes.len <= std.math.maxInt(c_uint)) {
+        const z = struct {
+            extern "c" fn crc32(seed: c_ulong, data: [*]const u8, len: c_uint) c_ulong;
+        };
+        return @truncate(z.crc32(0, bytes.ptr, @intCast(bytes.len)));
+    }
+    return std.hash.Crc32.hash(bytes);
+}
+
+pub const FrameIndexEntry = struct {
+    offset: u64,
+    comp_len: u32,
+    raw_len: u32,
+    codec: u8,
+    min_seq: i64,
+    max_seq: i64,
+    count: u32,
+    crc32: u32,
+};
+
+/// The budget is for eager IPC transfers only. Disk archives may be larger.
+pub const max_history_bytes = 18 << 20;
+pub const max_history_raw = 512 << 20;
+pub const max_history_frame = 4 << 20;
+/// Limit the *decoded* live tail and each historical viewport independently.
+/// A single larger row must still be reachable and is never truncated.
+pub const window_bytes = 2 << 20;
+
+/// Read just the top-level sequence. Text, nested tool arguments and JSON
+/// escaped into output fields must never participate in the index.
+pub fn entrySeq(a: Allocator, line: []const u8) !i64 {
+    var scanner = std.json.Scanner.initCompleteInput(a, line);
+    defer scanner.deinit();
+    if (try scanner.next() != .object_begin) return error.InvalidHistoryEntry;
+    while (try scanner.peekNextTokenType() != .object_end) {
+        const key = try scanner.next();
+        if (key != .string) return error.InvalidHistoryEntry;
+        if (std.mem.eql(u8, key.string, "Seq")) {
+            const value = try scanner.next();
+            if (value != .number) return error.InvalidHistoryEntry;
+            return std.fmt.parseInt(i64, value.number, 10);
+        }
+        try scanner.skipValue();
+    }
+    return error.InvalidHistoryEntry;
+}
+
+pub fn parseIndex(a: Allocator, karc_bytes: []const u8) !std.json.Parsed([]const FrameIndexEntry) {
+    if (karc_bytes.len < header_size or !std.mem.eql(u8, karc_bytes[0..4], &magic)) return error.InvalidKarc;
+    const ver = std.mem.readInt(u16, karc_bytes[4..6], .little);
+    if (ver != version) return error.UnsupportedKarcVersion;
+    const idx_off = std.math.cast(usize, std.mem.readInt(u64, karc_bytes[16..24], .little)) orelse return error.CorruptKarc;
+    const idx_len: usize = std.mem.readInt(u32, karc_bytes[24..28], .little);
+    const idx_crc = std.mem.readInt(u32, karc_bytes[28..32], .little);
+    if (idx_off > karc_bytes.len or idx_len > karc_bytes.len - idx_off) return error.CorruptKarc;
+    const idx_slice = karc_bytes[idx_off..][0..idx_len];
+    if (archiveCrc(idx_slice) != idx_crc) return error.CorruptKarc;
+
+    const parsed = try std.json.parseFromSlice([]const FrameIndexEntry, a, idx_slice, .{ .ignore_unknown_fields = true });
+    errdefer parsed.deinit();
+    if (parsed.value.len != std.mem.readInt(u32, karc_bytes[8..12], .little)) return error.CorruptKarc;
+    for (parsed.value) |fe| {
+        if (fe.offset < header_size or fe.offset > idx_off or fe.comp_len > idx_off - fe.offset) return error.CorruptKarc;
+        if (fe.codec != codec_raw and fe.codec != codec_zstd) return error.CorruptKarc;
+    }
+    return parsed;
+}
+
+/// Decode one indexed block. Check the length before allocating any output.
+pub fn readFrame(a: Allocator, bytes: []const u8, fe: FrameIndexEntry, limit: usize) ![]u8 {
+    const offset = std.math.cast(usize, fe.offset) orelse return error.CorruptKarc;
+    if (offset > bytes.len or fe.comp_len > bytes.len - offset or fe.raw_len > limit) return error.CorruptKarc;
+    const payload = bytes[offset..][0..fe.comp_len];
+    const raw = switch (fe.codec) {
+        codec_raw => if (payload.len == fe.raw_len) try a.dupe(u8, payload) else return error.CorruptKarc,
+        codec_zstd => try zstd.decompressAlloc(a, payload, fe.raw_len),
+        else => return error.CorruptKarc,
+    };
+    errdefer a.free(raw);
+    if (raw.len != fe.raw_len or archiveCrc(raw) != fe.crc32) return error.CorruptKarc;
+    return raw;
+}

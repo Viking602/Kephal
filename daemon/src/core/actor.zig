@@ -2316,6 +2316,25 @@ pub const Daemon = struct {
         if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
+        // A complete history can span hundreds of MiB of JSON. Use this
+        // connection's RPC thread and a private WAL snapshot. Never hold the
+        // actor lock while reading or compressing a disk-backed conversation.
+        if (is_v2 and std.mem.eql(u8, method, "history") and params_json.len != 0 and
+            !std.mem.eql(u8, params_json, "null"))
+        {
+            const params = try shared.protocol.parse(shared.protocol.HistoryParams, a, params_json);
+            defer params.deinit();
+            const h = params.value;
+            if (h.Whole orelse false) {
+                if (h.Before <= 0 or h.ThreadID.len == 0) return error.InvalidParams;
+                if (std.mem.eql(u8, self.data_dir, ":memory:")) {
+                    self.actor_mu.lockUncancelable(io);
+                    defer self.actor_mu.unlock(io);
+                    return .{ .codec = .raw_bytes, .body = try self.store.exportHistory(h.ThreadID, h.Before) };
+                }
+                return .{ .codec = .raw_bytes, .body = try Store.readHistory(a, self.data_dir, h.ThreadID, h.Before) };
+            }
+        }
         if (std.mem.eql(u8, method, "cli.pty.input")) {
             const P = struct { block_id: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
@@ -3072,6 +3091,7 @@ pub const Daemon = struct {
             var before_seq: i64 = 0;
             var min_seq: i64 = 0;
             var limit: i64 = 240;
+            var compact = false;
             var parsed_opt: ?std.json.Parsed(shared.protocol.HistoryParams) = null;
             defer if (parsed_opt) |p| p.deinit();
             if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) {
@@ -3080,16 +3100,20 @@ pub const Daemon = struct {
                     thread_id = p.value.ThreadID;
                     before_seq = p.value.Before;
                     min_seq = p.value.MinSeq;
+                    compact = p.value.Compact and before_seq > 0;
                     if (p.value.Limit > 0) limit = p.value.Limit;
                 }
             }
             // When jumping to a specific unloaded navigator turn (`MinSeq > 0`), expand
             // the page ceiling up to 1000 rows so the jump usually settles in one RPC.
             const eff_limit: i64 = if (min_seq > 0 and before_seq > min_seq)
-                @min(@as(i64, 1000), @max(limit, before_seq - min_seq + 32))
+                @min(@as(i64, 1000), @max(limit, before_seq - min_seq +| 32))
             else
                 limit;
-            const page = try self.store.queryThreadTimelinePageAlloc(thread_id, 0, before_seq, eff_limit);
+            const page = if (compact)
+                try self.store.compactHistory(thread_id, before_seq, min_seq, limit)
+            else
+                try self.store.queryThreadTimelinePageAlloc(thread_id, 0, before_seq, eff_limit);
             defer a.free(page.entries_json);
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
@@ -3097,6 +3121,7 @@ pub const Daemon = struct {
             try rb.beginObject(a);
             try rb.fieldRaw(a, &f, "Entries", page.entries_json);
             try rb.fieldBool(a, &f, "HasOlder", page.has_older);
+            if (compact and page.before > 0 and page.before != before_seq) try rb.fieldInt(a, &f, "Before", page.before);
             try rb.endObject(a);
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
         }
