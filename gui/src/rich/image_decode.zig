@@ -406,6 +406,8 @@ const MacImageIO = struct {
     extern "c" fn CGImageSourceCreateThumbnailAtIndex(Ref, usize, ?Ref) ?Ref;
     extern "c" fn CFRelease(*const anyopaque) void;
     extern "c" fn CGImageSourceCreateWithData(*const anyopaque, ?*const anyopaque) ?*const anyopaque;
+    extern "c" fn CFURLCreateFromFileSystemRepresentation(?Ref, [*]const u8, isize, u8) ?Ref;
+    extern "c" fn CGImageSourceCreateWithURL(Ref, ?Ref) ?Ref;
     extern "c" fn CGImageSourceCreateImageAtIndex(*const anyopaque, usize, ?*const anyopaque) ?*const anyopaque;
     extern "c" fn CGImageGetWidth(*const anyopaque) usize;
     extern "c" fn CGImageGetHeight(*const anyopaque) usize;
@@ -449,6 +451,36 @@ fn decodeImageIO(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedIm
     defer MacImageIO.CFRelease(data);
     const src = MacImageIO.CGImageSourceCreateWithData(data, null) orelse return error.UnsupportedImage;
     defer MacImageIO.CFRelease(src);
+    return drawImageIO(a, src, preview);
+}
+
+// Keep the checked descriptor open through the synchronous draw. Opening
+// the path a second time could select a different file after a rename.
+// ImageIO can page in its compressed input directly from the descriptor.
+pub fn decodeJpegFilePreview(a: Allocator, io: std.Io, file: std.Io.File, length: usize, max_width: u32, max_height: u32, original: *[2]u32) !DecodedImage {
+    if (builtin.os.tag != .macos) return error.UnsupportedImage;
+    if (length < 2 or max_width == 0 or max_height == 0) return error.InvalidImage;
+    var buffer: [32768]u8 = undefined;
+    var file_reader = file.reader(io, &buffer);
+    var window: [4096]u8 = undefined;
+    var limited = file_reader.interface.limited(.limited(length), &window);
+    if (!isJpeg(limited.interface.peek(2) catch return error.InvalidImage)) return error.UnsupportedImage;
+    validateJpegReader(&limited.interface) catch return error.InvalidImage;
+    // The caller bounds the size and accepts only local regular files.
+    if ((try file.stat(io)).size != length) return error.InvalidImage;
+    var path: [40]u8 = undefined;
+    const name = try std.fmt.bufPrint(&path, "/dev/fd/{d}", .{file.handle});
+    const url = MacImageIO.CFURLCreateFromFileSystemRepresentation(null, name.ptr, @intCast(name.len), 0) orelse return error.UnsupportedImage;
+    defer MacImageIO.CFRelease(url);
+    const src = MacImageIO.CGImageSourceCreateWithURL(url, null) orelse return error.UnsupportedImage;
+    defer MacImageIO.CFRelease(src);
+    var preview = Preview{ .width = max_width, .height = max_height };
+    const result = try drawImageIO(a, src, &preview);
+    original.* = preview.original;
+    return result;
+}
+
+fn drawImageIO(a: Allocator, src: MacImageIO.Ref, preview: ?*Preview) !DecodedImage {
     const thumb = if (preview) |p| try MacImageIO.thumbnail(src, p) else null;
     const cg_img = thumb orelse MacImageIO.CGImageSourceCreateImageAtIndex(src, 0, null) orelse return error.InvalidImage;
     defer MacImageIO.CGImageRelease(cg_img);
@@ -590,16 +622,21 @@ fn decodeWicSize(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedIm
 // segment lengths and stuffed scan bytes so an EOI inside EXIF cannot complete the image.
 fn validateJpegStream(bytes: []const u8) !void {
     if (!isJpeg(bytes)) return error.InvalidImage;
-    var pos: usize = 2;
+    var source = std.Io.Reader.fixed(bytes);
+    validateJpegReader(&source) catch return error.InvalidImage;
+}
+
+// Check the same scan boundaries and end marker for files and byte slices.
+fn validateJpegReader(source: *std.Io.Reader) !void {
+    if (try source.takeInt(u16, .big) != 0xffd8) return error.InvalidImage;
     var in_scan = false;
     var saw_scan = false;
-    while (pos < bytes.len) {
-        if (in_scan) pos += std.mem.indexOfScalar(u8, bytes[pos..], 0xff) orelse return error.InvalidImage;
-        if (bytes[pos] != 0xff) return error.InvalidImage;
-        while (pos < bytes.len and bytes[pos] == 0xff) pos += 1;
-        if (pos == bytes.len) return error.InvalidImage;
-        const marker = bytes[pos];
-        pos += 1;
+    while (true) {
+        if (in_scan) {
+            _ = try source.discardDelimiterInclusive(0xff);
+        } else if (try source.takeByte() != 0xff) return error.InvalidImage;
+        var marker = try source.takeByte();
+        while (marker == 0xff) marker = try source.takeByte();
         switch (marker) {
             0xd9 => return if (saw_scan) {} else error.InvalidImage,
             0xd8 => return error.InvalidImage,
@@ -607,14 +644,12 @@ fn validateJpegStream(bytes: []const u8) !void {
             0x01 => continue,
             else => {},
         }
-        if (bytes.len - pos < 2) return error.InvalidImage;
-        const length = std.mem.readInt(u16, bytes[pos..][0..2], .big);
-        if (length < 2 or length > bytes.len - pos) return error.InvalidImage;
-        pos += length;
+        const length = try source.takeInt(u16, .big);
+        if (length < 2) return error.InvalidImage;
+        try source.discardAll(length - 2);
         in_scan = marker == 0xda or (in_scan and marker == 0xdc);
         saw_scan = saw_scan or in_scan;
     }
-    return error.InvalidImage;
 }
 
 // ── Shared Endian & Pixel Helpers ───────────────────────────────────────────
@@ -654,6 +689,109 @@ const adam7 = [_]Pass{
     .{ .x = 0, .y = 1, .dx = 1, .dy = 2 },
 };
 
+/// Feed a local PNG directly to the row filter. The source only needs a
+/// small input buffer. Neither the original file nor the inflated canvas
+/// is retained while scrolling through large screenshots.
+pub fn decodePngPreview(a: Allocator, source: *std.Io.Reader, length: usize, max_width: u32, max_height: u32, original: *[2]u32) !DecodedImage {
+    if (length < png_sig.len or max_width == 0 or max_height == 0 or source.buffer.len == 0) return error.InvalidImage;
+    var magic: [png_sig.len]u8 = undefined;
+    source.readSliceAll(&magic) catch return error.InvalidImage;
+    if (!std.mem.eql(u8, &magic, png_sig)) return error.UnsupportedImage;
+    var scratch: [8192]u8 = undefined;
+    var stream = PngStream{
+        .input = source,
+        .left = length - png_sig.len,
+        .reader = .{ .vtable = &.{ .stream = PngStream.read }, .buffer = &scratch, .seek = 0, .end = 0 },
+    };
+    try stream.nextData();
+    const p = stream.png;
+    if (p.interlace != 0) return error.UnsupportedImage;
+    const size = fitSize(p.width, p.height, max_width, max_height);
+    var img = try p.decodeRows(a, size[0], size[1], &stream.reader);
+    errdefer img.deinit(a);
+    if (!stream.done or stream.png.compressed_len < 6) return error.InvalidImage;
+    original.* = .{ p.width, p.height };
+    return img;
+}
+
+// Present consecutive IDAT payloads as a single stream to zlib. Validate
+// each chunk before advancing, including empty IDATs and trailing metadata.
+// Palette and transparency outlive refills of the source reader.
+const PngStream = struct {
+    input: *std.Io.Reader,
+    reader: std.Io.Reader,
+    png: Png = .{},
+    left: usize,
+    remaining: usize = 0,
+    crc: std.hash.Crc32 = undefined,
+    palette: [768]u8 = undefined,
+    alpha: [256]u8 = undefined,
+    done: bool = false,
+
+    fn check(s: *PngStream) !void {
+        var sum: [4]u8 = undefined;
+        s.input.readSliceAll(&sum) catch return error.InvalidImage;
+        if (s.crc.final() != be32(&sum)) return error.InvalidImage;
+    }
+
+    fn nextData(s: *PngStream) !void {
+        while (s.left >= 12) {
+            var header: [8]u8 = undefined;
+            s.input.readSliceAll(&header) catch return error.InvalidImage;
+            const n: usize = be32(&header);
+            if (n > s.left - 12) return error.InvalidImage;
+            s.left -= n + 12;
+            const kind = header[4..8];
+            s.crc = std.hash.Crc32.init();
+            s.crc.update(kind);
+            var ihdr: [13]u8 = undefined;
+            const storage: []u8 = if (std.mem.eql(u8, kind, "IHDR")) &ihdr else if (std.mem.eql(u8, kind, "PLTE")) &s.palette else if (std.mem.eql(u8, kind, "tRNS")) &s.alpha else &.{};
+            if (storage.len != 0) {
+                if (n > storage.len) return error.InvalidImage;
+                s.input.readSliceAll(storage[0..n]) catch return error.InvalidImage;
+                s.crc.update(storage[0..n]);
+            }
+            const payload = storage[0..@min(n, storage.len)];
+            const action = try s.png.consume(kind, n, payload, s.png.width == 0, s.left == 0);
+            if (action == .data) {
+                s.remaining = n;
+                return;
+            }
+            var skip = n - payload.len;
+            while (skip > 0) {
+                const bytes = s.input.peekGreedy(1) catch return error.InvalidImage;
+                const m = @min(bytes.len, skip);
+                s.crc.update(bytes[0..m]);
+                s.input.toss(m);
+                skip -= m;
+            }
+            try s.check();
+            if (action == .end) {
+                if (s.input.takeByte()) |_| return error.InvalidImage else |err| if (err != error.EndOfStream) return error.InvalidImage;
+                s.done = true;
+                return;
+            }
+        }
+        return error.InvalidImage;
+    }
+
+    fn read(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const s: *PngStream = @fieldParentPtr("reader", r);
+        if (s.done) return error.EndOfStream;
+        while (s.remaining == 0) {
+            s.check() catch return error.ReadFailed;
+            s.nextData() catch return error.ReadFailed;
+            if (s.done) return error.EndOfStream;
+        }
+        const bytes = s.input.peekGreedy(1) catch return error.ReadFailed;
+        const n = try w.write(limit.sliceConst(bytes[0..@min(bytes.len, s.remaining)]));
+        s.crc.update(bytes[0..n]);
+        s.input.toss(n);
+        s.remaining -= n;
+        return n;
+    }
+};
+
 const Png = struct {
     width: u32 = 0,
     height: u32 = 0,
@@ -666,11 +804,70 @@ const Png = struct {
     idat: []const u8 = &.{},
     compressed_len: usize = 0,
 
+    phase: enum { before, data, tail } = .before,
+
+    // Both the byte slice and file readers check chunk CRCs. Only
+    // these bounded metadata chunks require their payload in memory.
+    const Chunk = enum { metadata, data, end };
+    fn consume(p: *Png, kind: *const [4]u8, n: usize, data: []const u8, first: bool, last: bool) !Chunk {
+        if (std.mem.eql(u8, kind, "IHDR")) {
+            if (!first or n != 13) return error.InvalidImage;
+            p.width = be32(data);
+            p.height = be32(data[4..]);
+            _ = try pixelBytes(p.width, p.height);
+            p.depth = data[8];
+            p.color = data[9];
+            p.interlace = data[12];
+            if (data[10] != 0 or data[11] != 0 or p.interlace > 1) return error.InvalidImage;
+            p.channels = switch (p.color) {
+                0, 3 => 1,
+                2 => 3,
+                4 => 2,
+                6 => 4,
+                else => return error.InvalidImage,
+            };
+            const valid_depth = switch (p.depth) {
+                1, 2, 4 => p.color == 0 or p.color == 3,
+                8 => true,
+                16 => p.color != 3,
+                else => false,
+            };
+            if (!valid_depth) return error.InvalidImage;
+            return .metadata;
+        }
+        if (p.width == 0) return error.InvalidImage;
+        if (std.mem.eql(u8, kind, "IDAT")) {
+            if (p.phase == .tail or (p.color == 3 and p.palette.len == 0)) return error.InvalidImage;
+            p.phase = .data;
+            p.compressed_len += n;
+            return .data;
+        }
+        if (p.phase == .data) p.phase = .tail;
+        if (std.mem.eql(u8, kind, "PLTE")) {
+            if (p.phase == .tail or p.palette.len != 0 or p.transparency.len != 0 or n == 0 or n > 768 or n % 3 != 0 or p.color == 0 or p.color == 4) return error.InvalidImage;
+            if (p.color == 3 and n / 3 > @as(usize, 1) << @intCast(p.depth)) return error.InvalidImage;
+            p.palette = data;
+        } else if (std.mem.eql(u8, kind, "tRNS")) {
+            if (p.phase == .tail or p.transparency.len != 0) return error.InvalidImage;
+            const valid = switch (p.color) {
+                0 => n == 2,
+                2 => n == 6,
+                3 => n > 0 and n <= p.palette.len / 3,
+                else => false,
+            };
+            if (!valid) return error.InvalidImage;
+            p.transparency = data;
+        } else if (std.mem.eql(u8, kind, "IEND")) {
+            if (n != 0 or p.compressed_len == 0 or !last) return error.InvalidImage;
+            return .end;
+        } else if (kind[0] & 32 == 0) return error.UnsupportedImage;
+        return .metadata;
+    }
+
     fn parse(bytes: []const u8) !Png {
         var p: Png = .{};
         var pos: usize = png_sig.len;
         var first_data: ?usize = null;
-        var data_ended = false;
         while (bytes.len - pos >= 12) {
             const start = pos;
             const n: usize = be32(bytes[pos..]);
@@ -679,58 +876,14 @@ const Png = struct {
             const data = bytes[pos + 8 ..][0..n];
             pos += n + 12;
             if (std.hash.Crc32.hash(bytes[start + 4 .. pos - 4]) != be32(bytes[pos - 4 ..])) return error.InvalidImage;
-            if (std.mem.eql(u8, kind, "IHDR")) {
-                if (start != 8 or n != 13) return error.InvalidImage;
-                p.width = be32(data);
-                p.height = be32(data[4..]);
-                _ = try pixelBytes(p.width, p.height);
-                p.depth = data[8];
-                p.color = data[9];
-                p.interlace = data[12];
-                if (data[10] != 0 or data[11] != 0 or p.interlace > 1) return error.InvalidImage;
-                p.channels = switch (p.color) {
-                    0, 3 => 1,
-                    2 => 3,
-                    4 => 2,
-                    6 => 4,
-                    else => return error.InvalidImage,
-                };
-                const valid_depth = switch (p.depth) {
-                    1, 2, 4 => p.color == 0 or p.color == 3,
-                    8 => true,
-                    16 => p.color != 3,
-                    else => false,
-                };
-                if (!valid_depth) return error.InvalidImage;
-                continue;
+            switch (try p.consume(kind, n, data, start == 8, pos == bytes.len)) {
+                .data => {
+                    if (first_data == null) first_data = start;
+                    p.idat = bytes[first_data.?..pos];
+                },
+                .end => return p,
+                .metadata => {},
             }
-            if (p.width == 0) return error.InvalidImage;
-            if (std.mem.eql(u8, kind, "IDAT")) {
-                if (data_ended or (p.color == 3 and p.palette.len == 0)) return error.InvalidImage;
-                if (first_data == null) first_data = start;
-                p.idat = bytes[first_data.?..pos];
-                p.compressed_len += n;
-                continue;
-            }
-            if (first_data != null) data_ended = true;
-            if (std.mem.eql(u8, kind, "PLTE")) {
-                if (data_ended or p.palette.len != 0 or p.transparency.len != 0 or n == 0 or n > 768 or n % 3 != 0 or p.color == 0 or p.color == 4) return error.InvalidImage;
-                if (p.color == 3 and n / 3 > @as(usize, 1) << @intCast(p.depth)) return error.InvalidImage;
-                p.palette = data;
-            } else if (std.mem.eql(u8, kind, "tRNS")) {
-                if (data_ended or p.transparency.len != 0) return error.InvalidImage;
-                const valid = switch (p.color) {
-                    0 => n == 2,
-                    2 => n == 6,
-                    3 => n > 0 and n <= p.palette.len / 3,
-                    else => false,
-                };
-                if (!valid) return error.InvalidImage;
-                p.transparency = data;
-            } else if (std.mem.eql(u8, kind, "IEND")) {
-                if (n != 0 or p.compressed_len == 0 or pos != bytes.len) return error.InvalidImage;
-                return p;
-            } else if (kind[0] & 32 == 0) return error.UnsupportedImage;
         }
         return error.InvalidImage;
     }
@@ -739,28 +892,44 @@ const Png = struct {
         return p.decodeSize(a, p.width, p.height);
     }
 
-    fn decodeSize(p: Png, a: Allocator, width: u32, height: u32) !DecodedImage {
-        // IDAT boundaries are independent of zlib blocks. Single-chunk images
-        // can borrow the payload directly.
-        const multi = p.idat.len != p.compressed_len + 12;
-        const joined = if (multi) try a.alloc(u8, p.compressed_len) else null;
-        defer if (joined) |buf| a.free(buf);
-        if (joined) |buf| {
-            var chunks = p.idat;
-            var offset: usize = 0;
-            while (chunks.len > 0) {
-                const n: usize = be32(chunks);
-                @memcpy(buf[offset..][0..n], chunks[8..][0..n]);
-                offset += n;
-                chunks = chunks[n + 12 ..];
+    // parse() has already checked every length, CRC and IDAT boundary. Feed
+    // just the payloads to zlib, even if a header spans several empty chunks.
+    const IdatStream = struct {
+        reader: std.Io.Reader,
+        chunks: []const u8,
+        payload: []const u8 = &.{},
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *IdatStream = @fieldParentPtr("reader", r);
+            while (self.payload.len == 0) {
+                if (self.chunks.len == 0) return error.EndOfStream;
+                const n: usize = be32(self.chunks);
+                self.payload = self.chunks[8..][0..n];
+                self.chunks = self.chunks[n + 12 ..];
             }
+            const written = try w.write(limit.sliceConst(self.payload));
+            self.payload = self.payload[written..];
+            return written;
         }
-        const compressed = joined orelse p.idat[8..][0..p.compressed_len];
-        if (compressed.len < 6 or compressed[1] & 0x20 != 0 or std.mem.readInt(u16, compressed[0..2], .big) % 31 != 0) return error.InvalidImage;
-        var input = std.Io.Reader.fixed(compressed);
+    };
+
+    fn decodeSize(p: Png, a: Allocator, width: u32, height: u32) !DecodedImage {
+        var scratch: [8192]u8 = undefined;
+        var chunks: IdatStream = .{
+            .reader = .{ .vtable = &.{ .stream = IdatStream.stream }, .buffer = &scratch, .seek = 0, .end = 0 },
+            .chunks = p.idat,
+        };
+        if (p.idat.len == p.compressed_len + 12) chunks.reader = std.Io.Reader.fixed(p.idat[8..][0..p.compressed_len]);
+        if (p.compressed_len < 6) return error.InvalidImage;
+        return p.decodeRows(a, width, height, &chunks.reader);
+    }
+
+    fn decodeRows(p: Png, a: Allocator, width: u32, height: u32, input: *std.Io.Reader) !DecodedImage {
+        const header = input.peekArray(2) catch return error.InvalidImage;
+        if (header[1] & 0x20 != 0 or std.mem.readInt(u16, header, .big) % 31 != 0) return error.InvalidImage;
         const window = try a.alloc(u8, std.compress.flate.max_window_len);
         defer a.free(window);
-        var z = std.compress.flate.Decompress.init(&input, .zlib, window);
+        var z = std.compress.flate.Decompress.init(input, .zlib, window);
         var adler: std.hash.Adler32 = .{};
         var img = try newImage(a, width, height);
         errdefer img.deinit(a);
@@ -800,7 +969,8 @@ const Png = struct {
             }
         }
         if (z.reader.takeByte()) |_| return error.InvalidImage else |err| if (err != error.EndOfStream) return error.InvalidImage;
-        if (z.state != .end or input.seek != compressed.len or z.container_metadata.zlib.adler != adler.adler) return error.InvalidImage;
+        if (z.state != .end or z.container_metadata.zlib.adler != adler.adler) return error.InvalidImage;
+        if (input.takeByte()) |_| return error.InvalidImage else |err| if (err != error.EndOfStream) return error.InvalidImage;
         return img;
     }
 

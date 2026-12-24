@@ -280,7 +280,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/kephal/macos-deps-${{ matrix.arch }}
-          key: macos-deps-metal-png1.6.59-ft2.14.1-hb15.2.0-${{ matrix.arch }}-v2
+          key: macos-deps-ca-png1.6.59-ft2.14.1-hb15.2.0-${{ matrix.arch }}-v2
 
       - name: Build macOS text dependencies (${{ matrix.arch }})
         env:

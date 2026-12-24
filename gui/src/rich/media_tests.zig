@@ -237,6 +237,7 @@ const PngSpec = struct {
     palette: []const u8 = &.{},
     transparency: []const u8 = &.{},
     corrupt_adler: bool = false,
+    trailing_data: bool = false,
 };
 fn makePng(storage: []u8, spec: PngSpec, rows: []const u8) ![]const u8 {
     var out = std.Io.Writer.fixed(storage);
@@ -258,8 +259,11 @@ fn makePng(storage: []u8, spec: PngSpec, rows: []const u8) ![]const u8 {
     try z.writeInt(u16, ~n, .little);
     try z.writeAll(rows);
     try z.writeInt(u32, std.hash.Adler32.hash(rows) ^ @intFromBool(spec.corrupt_adler), .big);
-    try chunk(&out, "IDAT", z.buffered()[0..4]);
+    try chunk(&out, "IDAT", z.buffered()[0..1]);
+    try chunk(&out, "IDAT", &.{});
+    try chunk(&out, "IDAT", z.buffered()[1..4]);
     try chunk(&out, "IDAT", z.buffered()[4..]);
+    if (spec.trailing_data) try chunk(&out, "IDAT", &.{0});
     try chunk(&out, "IEND", &.{});
     return out.buffered();
 }
@@ -483,6 +487,8 @@ test "portable decoders reject CRC, Adler, row filter, oversized and truncated i
     var png = try makePng(&buf, .{}, &rgba_rows);
     buf[29] ^= 1;
     try t.expectError(error.InvalidImage, image.decode(a, png));
+    png = try makePng(&buf, .{ .trailing_data = true }, &rgba_rows);
+    try t.expectError(error.InvalidImage, image.decodePortable(a, png));
     png = try makePng(&buf, .{ .corrupt_adler = true }, &rgba_rows);
     try t.expectError(error.InvalidImage, image.decodePortable(a, png));
     var rows = rgba_rows;
@@ -527,6 +533,10 @@ test "streaming PNG previews match full decode and area scaling for fractional r
         defer preview.deinit(a);
         try t.expectEqual([2]u32{ 11, 9 }, original);
         try expectImage(preview, full.width, full.height, full.pixels);
+        var stream = std.Io.Reader.fixed(png);
+        var from_file = try image.decodePngPreview(a, &stream, png.len, max[0], max[1], &original);
+        defer from_file.deinit(a);
+        try expectImage(from_file, full.width, full.height, full.pixels);
     }
     try t.expectError(error.InvalidImage, image.decodeToFit(a, png, 0, 1, null));
     const bad = try makePng(&storage, .{ .corrupt_adler = true }, &rgba_rows);
@@ -597,4 +607,81 @@ test "portable PNG inflates long back-references across the DEFLATE history wind
     defer img.deinit(a);
     try t.expectEqual(@as(u32, width), img.width);
     for (0..width * 2) |i| try t.expectEqualSlices(u8, &.{ 64, 0, 128, 128 }, img.pixels[i * 4 ..][0..4]);
+}
+
+fn streamPngPreview(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var input = std.Io.Reader.fixed(bytes);
+    var original: [2]u32 = undefined;
+    var img = try image.decodePngPreview(allocator, &input, bytes.len, 1, 1, &original);
+    defer img.deinit(allocator);
+}
+
+test "file PNG previews validate split chunks, trailing metadata, CRCs and truncation" {
+    var storage: [4096]u8 = undefined;
+    const png = try makePng(&storage, .{}, &rgba_rows);
+    try t.checkAllAllocationFailures(a, streamPngPreview, .{png});
+    for (0..png.len) |n| {
+        try t.expectError(error.InvalidImage, streamPngPreview(a, png[0..n]));
+        var truncated = std.Io.Reader.fixed(png[0..n]);
+        var original: [2]u32 = undefined;
+        try t.expectError(error.InvalidImage, image.decodePngPreview(a, &truncated, png.len, 1, 1, &original));
+    }
+    for ([_]usize{ 32, 45, 57, 72, png.len - 13, png.len - 1 }) |idx| {
+        storage[idx] ^= 1;
+        try t.expectError(error.InvalidImage, streamPngPreview(a, png));
+        storage[idx] ^= 1;
+    }
+    var extra: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&extra);
+    try writer.writeAll(png[0 .. png.len - 12]);
+    try chunk(&writer, "tEXt", "after the payload");
+    try chunk(&writer, "IEND", &.{});
+    const with_text = writer.buffered();
+    try streamPngPreview(a, with_text);
+    var cut = std.Io.Reader.fixed(with_text);
+    var original: [2]u32 = undefined;
+    try t.expectError(error.InvalidImage, image.decodePngPreview(a, &cut, with_text.len - 1, 1, 1, &original));
+    extra[with_text.len - 13] ^= 1;
+    try t.expectError(error.InvalidImage, streamPngPreview(a, with_text));
+    writer.end -= 12;
+    extra[writer.end - 1] ^= 1;
+    try chunk(&writer, "IDAT", &.{});
+    try chunk(&writer, "IEND", &.{});
+    try t.expectError(error.InvalidImage, streamPngPreview(a, writer.buffered()));
+    for ([_]PngSpec{ .{ .trailing_data = true }, .{ .corrupt_adler = true } }) |spec| {
+        const bad = try makePng(&storage, spec, &rgba_rows);
+        try t.expectError(error.InvalidImage, streamPngPreview(a, bad));
+    }
+    const indexed = try makePng(&storage, .{ .color = 3, .palette = &.{ 255, 0, 0, 0, 0, 255 }, .transparency = &.{ 128, 255 } }, &.{ 0, 0, 1, 0, 1, 0 });
+    var src = std.Io.Reader.fixed(indexed);
+    var got = try image.decodePngPreview(a, &src, indexed.len, 4, 4, &original);
+    defer got.deinit(a);
+    try t.expectEqual([2]u32{ 2, 2 }, original);
+    try expectImage(got, 2, 2, &.{ 128, 0, 0, 128, 0, 0, 255, 255, 0, 0, 255, 255, 128, 0, 0, 128 });
+}
+
+test "local JPEG preview reads a checked descriptor and validates EOI across a buffer boundary" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: [4096]u8 = undefined;
+    const jpeg = try makeJpegSize(&storage, 1027, 523);
+    // A 32 KiB APP1 segment puts the scan near a different input page.
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    try bytes.appendSlice(a, &.{ 0xff, 0xd8, 0xff, 0xe1, 0x80, 0 });
+    try bytes.appendNTimes(a, 0, 32766);
+    try bytes.appendSlice(a, jpeg[2..]);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input.jpg", .data = bytes.items });
+    const file = try tmp.dir.openFile(t.io, "input.jpg", .{});
+    defer file.close(t.io);
+    var original: [2]u32 = undefined;
+    var preview = try image.decodeJpegFilePreview(a, t.io, file, bytes.items.len, 71, 64, &original);
+    defer preview.deinit(a);
+    try t.expectEqual([2]u32{ 1027, 523 }, original);
+    var memory = try image.decodeToFit(a, bytes.items, 71, 64, null);
+    defer memory.deinit(a);
+    try t.expectEqualSlices(u8, memory.pixels, preview.pixels);
+    try t.expectError(error.InvalidImage, image.decodeJpegFilePreview(a, t.io, file, bytes.items.len - 1, 71, 64, &original));
+    try t.expectError(error.InvalidImage, image.decodeJpegFilePreview(a, t.io, file, bytes.items.len + 1, 71, 64, &original));
 }

@@ -1,6 +1,7 @@
 //! Local test peer for a GUI launched with the directory printed by
-//! scripts/gui-memory.py fixture live. Uses the normal transport and frame
-//! encoder. No daemon, user profile, runtime or network service is needed.
+//! scripts/gui-memory.py fixture live, live-files, live-reply, live-images or live-mixed.
+//! Uses the normal transport and frame encoder. No daemon, user profile,
+//! runtime or network service is needed.
 const std = @import("std");
 const shared = @import("shared");
 const Conn = shared.transport.Conn;
@@ -16,9 +17,10 @@ fn same(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
-fn auxiliary(method: []const u8) []const u8 {
+fn auxiliary(method: []const u8, files: []const u8) []const u8 {
     if (same(method, "ping")) return pong;
-    if (same(method, "files") or same(method, "changes") or same(method, "thread.markers")) return "[]";
+    if (same(method, "files")) return files;
+    if (same(method, "changes") or same(method, "thread.markers")) return "[]";
     return "{}";
 }
 
@@ -45,11 +47,28 @@ fn toolRow(a: Allocator, batch: u32) ![]const u8 {
     }}, .{});
 }
 
+fn replyRow(a: Allocator, text: []const u8, batch: u32) ![]const u8 {
+    var end: usize = @intCast(@as(u64, text.len) * batch / updates);
+    while (end < text.len and text[end] & 0xc0 == 0x80) end += 1;
+    return std.json.Stringify.valueAlloc(a, .{.{
+        .ID = "update",
+        .Seq = 4,
+        .Kind = "assistant",
+        .RunID = "run",
+        .Runtime = "codex",
+        .Status = "running",
+        .Text = text[0..end],
+    }}, .{});
+}
+
 const Replay = struct {
     io: std.Io,
     dir: []const u8,
     timeline: []const u8,
+    files: []const u8,
+    reply: ?[]const u8,
     projects: []const u8,
+    runs: []const u8,
     progress: []const u8,
     clients: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
@@ -78,12 +97,12 @@ const Replay = struct {
         try enc.begin(a, seq, 0);
         if (!delta) {
             try enc.addSegment(a, .{ .domain = .projects, .rev = 1, .bytes = self.projects });
-            try enc.addSegment(a, .{ .domain = .threads, .rev = 1, .bytes =
-                \\[{"ID":"t","ProjectID":"p","Runtime":"codex","Title":"Live tool memory test"}]
+            try enc.addSegment(a, .{ .domain = .threads, .rev = 1, .bytes = if (self.reply != null)
+                \\[{"ID":"t","ProjectID":"p","Runtime":"codex","Title":"模拟回复 · Local streaming replay"}]
+            else
+                \\[{"ID":"t","ProjectID":"p","Runtime":"codex","Title":"模拟回放 · Local tool replay"}]
             });
-            try enc.addSegment(a, .{ .domain = .runs, .rev = 1, .bytes =
-                \\[{"ID":"run","ThreadID":"t","ProjectID":"p","Runtime":"codex","State":"running","StartedAt":"2026-12-15T12:00:00Z","Epoch":1}]
-            });
+            try enc.addSegment(a, .{ .domain = .runs, .rev = 1, .bytes = self.runs });
             try enc.addSegment(a, .{ .domain = .approvals, .rev = 1, .bytes = "[]" });
             try enc.addSegment(a, .{ .domain = .tasks, .rev = 1, .bytes = "[]" });
         }
@@ -91,7 +110,12 @@ const Replay = struct {
             .domain = .timeline,
             .flags = .{ .delta = delta },
             .rev = seq,
-            .bytes = if (delta) try toolRow(a, seq - first_seq) else self.timeline,
+            .bytes = if (!delta)
+                self.timeline
+            else if (self.reply) |text|
+                try replyRow(a, text, seq - first_seq)
+            else
+                try toolRow(a, seq - first_seq),
         });
         return enc.finish();
     }
@@ -105,7 +129,7 @@ const Replay = struct {
             const bytes = conn.readV1BodyWithPrefix(heap, &sniff.first4) catch return;
             const req = shared.protocol.parse(shared.protocol.V1Request, heap, bytes) catch return;
             defer req.deinit();
-            const res: shared.protocol.V1Response = .{ .request_id = req.value.request_id, .result = .{ .bytes = auxiliary(req.value.method) } };
+            const res: shared.protocol.V1Response = .{ .request_id = req.value.request_id, .result = .{ .bytes = auxiliary(req.value.method, self.files) } };
             const json = std.json.Stringify.valueAlloc(heap, res, .{}) catch return;
             defer heap.free(json);
             conn.writeV1Frame(heap, json) catch return;
@@ -126,7 +150,7 @@ const Replay = struct {
             else if (same(req.method, "events"))
                 self.poll(a) catch return
             else
-                auxiliary(req.method);
+                auxiliary(req.method, self.files);
             conn.writeV2Frame(heap, .{
                 .kind = .res_ok,
                 .codec = if (snap) .raw_segments else .json,
@@ -142,7 +166,7 @@ const Replay = struct {
                         std.debug.print("Cannot write replay progress ({s})\n", .{@errorName(err)});
                         return;
                     };
-                    if (count % 1024 == 0) std.debug.print("Sent {d}/{d} tool updates\n", .{ count, updates });
+                    if (count % 1024 == 0) std.debug.print("Sent {d}/{d} {s} updates\n", .{ count, updates, if (self.reply == null) "tool" else "reply" });
                 }
             }
         }
@@ -177,13 +201,32 @@ pub fn main(init: std.process.Init) !void {
         !std.mem.startsWith(u8, std.fs.path.basename(args[1]), "kephal-memory-")) return error.ExpectedLiveFixtureDirectory;
     const dir = args[1];
     const path = try std.fs.path.join(a, &.{ dir, "memory-replay.json" });
+    const files = try std.fs.path.join(a, &.{ dir, "memory-files.json" });
+    const reply = try std.fs.path.join(a, &.{ dir, "memory-reply.txt" });
     const progress = try std.fs.path.join(a, &.{ dir, "memory-progress.txt" });
     var replay: Replay = .{
         .io = init.io,
         .dir = dir,
         .progress = progress,
         .timeline = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(4 << 20)),
-        .projects = try std.json.Stringify.valueAlloc(a, .{.{ .ID = "p", .Name = "Memory lab", .Path = dir }}, .{}),
+        .reply = std.Io.Dir.cwd().readFileAlloc(init.io, reply, a, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        },
+        .files = std.Io.Dir.cwd().readFileAlloc(init.io, files, a, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => "[]",
+            else => return err,
+        },
+        .runs = try std.json.Stringify.valueAlloc(a, .{.{
+            .ID = "run",
+            .ThreadID = "t",
+            .ProjectID = "p",
+            .Runtime = "codex",
+            .State = "running",
+            .StartedAt = try shared.time.rfc3339Alloc(a, std.Io.Clock.real.now(init.io).toSeconds()),
+            .Epoch = 1,
+        }}, .{}),
+        .projects = try std.json.Stringify.valueAlloc(a, .{.{ .ID = "p", .Name = "模拟测试 · Memory lab", .Path = dir }}, .{}),
     };
     var listener = try shared.transport.Listener.bind(heap, dir);
     defer listener.close();

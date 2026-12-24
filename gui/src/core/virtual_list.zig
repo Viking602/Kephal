@@ -141,14 +141,31 @@ pub const VirtualList = struct {
     /// O(log N). A zero measurement collapses the row. Stale indices and
     /// invalid measurements are ignored. Anchor preservation is configurable.
     pub fn updateItemHeight(self: *VirtualList, index: usize, height: f64) void {
+        self.applyRowMeasurement(index, height, 0);
+    }
+
+    /// A row can itself span many screens. Its caller knows how much new
+    /// content appeared above the reading position inside that row. Apply
+    /// this correction to both the visible position and the wheel target.
+    pub fn updateHeightAtAnchor(self: *VirtualList, index: usize, height: f64, growth_above: f64) void {
+        if (index >= self.itemCount()) return;
+        const growth = @max(0, height - self.rowHeight(index));
+        self.applyRowMeasurement(index, height, std.math.clamp(growth_above, 0, growth));
+    }
+
+    /// A virtualized row can shrink above the viewport and grow below it
+    /// in the same pass, even with no net change to its total height.
+    /// Apply the caller's signed shift exactly once for that pass.
+    pub fn applyRowMeasurement(self: *VirtualList, index: usize, height: f64, shift_above: f64) void {
         if (index >= self.itemCount() or !std.math.isFinite(height) or height < 0) return;
         const difference = height - self.rowHeight(index);
         self.rows.items[index].measured = height;
-        if (difference == 0) return;
+        if (difference == 0 and shift_above == 0) return;
         const above = self.rowOffset(index + 1) <= self.scroll_y;
         var i = index + 1;
         while (i <= self.itemCount()) : (i += lowBit(i)) self.rows.items[i - 1].sum += difference;
-        self.adjustAfterMutation(if (above) difference else 0);
+        const inside = shift_above != 0 and std.math.isFinite(shift_above) and self.grab_fraction == null and self.rowOffset(index) < self.scroll_y;
+        self.adjustAfterMutation(if (above) difference else if (inside) shift_above else 0);
     }
 
     fn adjustAfterMutation(self: *VirtualList, anchor_shift: f64) void {
@@ -505,6 +522,53 @@ test "height mutation preserves a partially visible anchor and pending wheel tar
     list.preserve_anchor = false;
     list.updateItemHeight(1, 0);
     try std.testing.expectEqual(@as(f64, 131.75), list.scroll_y);
+}
+
+test "growth inside a tall row preserves the reading point and wheel destination once" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(100);
+    try list.setItemCount(6);
+    list.setViewportHeight(160);
+    list.updateItemHeight(1, 800);
+    list.scrollTo(432);
+    list.onScroll(.wheel, -70, 0);
+    const target = list.target_y;
+    list.updateHeightAtAnchor(1, 1056, 240);
+    try std.testing.expectEqual(672, list.scroll_y);
+    try std.testing.expectEqual(target + 240, list.target_y);
+    list.updateHeightAtAnchor(1, 1056, 240);
+    list.updateHeightAtAnchor(3, 112, 12);
+    try std.testing.expectEqual(672, list.scroll_y);
+    list.updateHeightAtAnchor(0, 123, 23);
+    try std.testing.expectEqual(695, list.scroll_y);
+    list.preserve_anchor = false;
+    list.updateHeightAtAnchor(1, 1066, 10);
+    try std.testing.expectEqual(695, list.scroll_y);
+    list.setStickToBottom(true);
+    list.updateHeightAtAnchor(1, 1200, 80);
+    try std.testing.expectEqual(list.maxScroll(), list.scroll_y);
+}
+
+test "opposing block reflows keep the reading point inside a tall row" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(100);
+    try list.setItemCount(5);
+    list.setViewportHeight(160);
+    list.updateItemHeight(1, 800);
+    list.scrollTo(450);
+    list.onScroll(.wheel, -60, 0);
+    const target = list.target_y;
+    list.applyRowMeasurement(1, 800, -50);
+    try std.testing.expectEqual(400, list.scroll_y);
+    try std.testing.expectEqual(target - 50, list.target_y);
+    list.applyRowMeasurement(1, 780, 30);
+    try std.testing.expectEqual(430, list.scroll_y);
+    try std.testing.expectEqual(target - 20, list.target_y);
+    list.grab_fraction = 0.5;
+    list.applyRowMeasurement(1, 810, 21);
+    try std.testing.expectEqual(430, list.scroll_y);
 }
 
 test "sticky bottom streams, disengages on one upward pixel, and re-engages near bottom" {

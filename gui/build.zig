@@ -176,7 +176,7 @@ pub fn build(b: *std.Build) void {
     // ── GPU renderer module ─────────────────────────────────────────────────
     const gpu_mod = b.createModule(.{
         .root_source_file = b.path(switch (os_tag) {
-            .macos => "src/gpu/metal_renderer.zig",
+            .macos => "src/gpu/ca_tiled_renderer.zig",
             .windows => "src/gpu/d3d11_renderer.zig",
             .linux => "src/gpu/vk_renderer.zig",
             else => @panic("Kephal GUI requires Linux, macOS or Windows"),
@@ -189,11 +189,13 @@ pub fn build(b: *std.Build) void {
     if (os_tag == .macos) {
         addMacOsSdk(b, gpu_mod, macos_sdk);
         gpu_mod.linkSystemLibrary("objc", .{});
+        gpu_mod.linkSystemLibrary("compression", .{});
         gpu_mod.linkFramework("CoreFoundation", .{});
+        gpu_mod.linkFramework("CoreGraphics", .{});
         gpu_mod.linkFramework("Foundation", .{});
         gpu_mod.linkFramework("IOSurface", .{});
-        gpu_mod.linkFramework("Metal", .{});
         gpu_mod.linkFramework("QuartzCore", .{});
+        gpu_mod.linkFramework("Accelerate", .{});
     } else if (os_tag == .linux) {
         gpu_mod.addImport("vulkan", zui.import_table.get("vulkan").?);
         gpu_mod.linkSystemLibrary("freetype", .{});
@@ -209,6 +211,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     if (os_tag == .macos) addMacOsSdk(b, app_mod, macos_sdk);
+    const scroll_options = b.addOptions();
+    const scroll_steps = b.option(u32, "memory-scroll", "Replay N precise scroll events in a macOS live-memory fixture") orelse 0;
+    if (scroll_steps != 0 and os_tag != .macos) @panic("The window replay uses the macOS uptime clock");
+    scroll_options.addOption(u32, "steps", scroll_steps);
+    app_mod.addOptions("scroll_options", scroll_options);
 
     var core_mod: *std.Build.Module = undefined;
     var rich_mod: *std.Build.Module = undefined;
@@ -239,6 +246,9 @@ pub fn build(b: *std.Build) void {
     }
     const shared = b.dependency("shared", .{ .target = target, .optimize = view_opt });
     app_ipc_mod.addImport("shared", shared.module("shared"));
+    const tp = b.dependency("third_party", .{ .target = target, .optimize = .ReleaseFast });
+    app_ipc_mod.linkLibrary(tp.artifact("kephal_zstd"));
+    if (os_tag == .macos) app_ipc_mod.linkSystemLibrary("z", .{});
 
     // ── Platform abstraction layer (strict OS boundary) ─────────────────────
     const platform = b.addModule("platform", .{
@@ -269,7 +279,7 @@ pub fn build(b: *std.Build) void {
         addMacOsSdk(b, platform, macos_sdk);
         platform.addCSourceFile(.{
             .file = b.path("src/platform/macos.m"),
-            .flags = &.{"-fobjc-arc"},
+            .flags = if (scroll_steps != 0) &.{ "-fobjc-arc", "-DKEPHAL_MEMORY_SCROLL=1" } else &.{"-fobjc-arc"},
         });
         // Opt-in: this test opens a real AppKit window and needs a GUI session.
         const window_test = b.createModule(.{ .target = target, .optimize = view_opt, .link_libc = true });
@@ -279,7 +289,7 @@ pub fn build(b: *std.Build) void {
             .flags = &.{"-fobjc-arc"},
         });
         for ([_][]const u8{
-            "Cocoa", "QuartzCore", "Metal", "Foundation", "CoreGraphics", "CoreText", "CoreFoundation", "UserNotifications", "IOKit",
+            "Cocoa", "QuartzCore", "Foundation", "CoreGraphics", "CoreText", "CoreFoundation", "UserNotifications", "IOKit", "IOSurface",
         }) |fw| {
             platform.linkFramework(fw, .{});
             window_test.linkFramework(fw, .{});

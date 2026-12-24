@@ -561,18 +561,14 @@ pub fn resolveDriverBinaryAlloc(a: Allocator, override: []const u8) !?[]u8 {
 
 // ── Subprocess Probing (--version, status, macOS permissions) ────────────────
 
-fn runShortCmdAlloc(a: Allocator, env_map: *const std.process.Environ.Map, timeout_ms: i64, argv: []const []const u8) !struct { ok: bool, out: []u8 } {
-    const io = @import("../workspace/workspace.zig").sharedProcIo();
-
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
-    const run = std.process.run(a, io, .{
+fn runShortCmdAlloc(a: Allocator, env_map: *const std.process.Environ.Map, timeout_ms: i64, argv: []const []const u8, cancel: command_process.Cancel) !struct { ok: bool, out: []u8 } {
+    const run = command_process.run(a, .{
         .argv = argv,
         .environ_map = env_map,
-        .stdout_limit = .limited(256 << 10),
-        .stderr_limit = .limited(256 << 10),
-        .timeout = timeout.toDeadline(io),
-        .create_no_window = true,
-    }) catch |err| {
+        .timeout_ms = timeout_ms,
+        .cancel = cancel,
+    }, null) catch |err| {
+        if (err == error.Canceled) return err;
         return .{ .ok = false, .out = try a.dupe(u8, @errorName(err)) };
     };
     defer a.free(run.stdout);
@@ -704,7 +700,8 @@ fn interpretMacPermissions(a: Allocator, raw: []const u8) PermissionState {
     return st;
 }
 
-fn probeStatusInArena(a: Allocator, override_path: []const u8, env: *const discover.Env) !DriverStatus {
+fn probeStatusInArena(a: Allocator, override_path: []const u8, env: *const discover.Env, cancel: command_process.Cancel) !DriverStatus {
+    if (command_process.canceled(cancel)) return error.Canceled;
     var st = DriverStatus{
         .permission_state = defaultPermissionState(),
     };
@@ -715,7 +712,7 @@ fn probeStatusInArena(a: Allocator, override_path: []const u8, env: *const disco
     st.binary_path = bin;
 
     // 1. Version (`cua-driver --version`, 3s timeout)
-    const ver_run = try runShortCmdAlloc(a, &env.map, 3_000, &.{ bin, "--version" });
+    const ver_run = try runShortCmdAlloc(a, &env.map, 3_000, &.{ bin, "--version" }, cancel);
     if (ver_run.ok) {
         st.version = parseDriverVersion(ver_run.out);
     } else if (ver_run.out.len > 0) {
@@ -728,14 +725,14 @@ fn probeStatusInArena(a: Allocator, override_path: []const u8, env: *const disco
     }
 
     // 2. Daemon status (`cua-driver status`, 3s timeout)
-    const st_run = try runShortCmdAlloc(a, &env.map, 3_000, &.{ bin, "status" });
+    const st_run = try runShortCmdAlloc(a, &env.map, 3_000, &.{ bin, "status" }, cancel);
     const ds = parseDaemonStatusText(st_run.out);
     st.daemon_running = ds.running;
     st.daemon_pid = ds.pid;
 
     // 3. macOS permission probe
     if (is_macos) {
-        const perm_run = try runShortCmdAlloc(a, &env.map, 10_000, &.{ bin, "permissions", "status", "--json" });
+        const perm_run = try runShortCmdAlloc(a, &env.map, 10_000, &.{ bin, "permissions", "status", "--json" }, cancel);
         if (perm_run.out.len > 0 and std.mem.indexOfScalar(u8, perm_run.out, '{') != null) {
             st.permission_state = interpretMacPermissions(a, perm_run.out);
         }
@@ -785,7 +782,8 @@ fn readCachedUpdateInfo(a: Allocator, current_version: []const u8) !struct { inf
     };
 }
 
-fn checkUpdateInArena(a: Allocator, current_version: []const u8, force: bool, allow_network: bool) !UpdateInfo {
+fn checkUpdateInArena(a: Allocator, current_version: []const u8, force: bool, allow_network: bool, cancel: command_process.Cancel) !UpdateInfo {
+    if (command_process.canceled(cancel)) return error.Canceled;
     const cached = try readCachedUpdateInfo(a, current_version);
     if (!force and (cached.fresh or !allow_network)) return cached.info;
     if (!allow_network) return cached.info;
@@ -797,9 +795,11 @@ fn checkUpdateInArena(a: Allocator, current_version: []const u8, force: bool, al
     const resp = http.fetch(a, .{
         .method = "GET",
         .url = cua_published_version_url,
+        .cancel = cancel,
         .timeout_ms = 10_000,
         .max_body_bytes = 4096,
     }) catch |err| {
+        if (err == error.Canceled or command_process.canceled(cancel)) return error.Canceled;
         info.err_msg = try std.fmt.allocPrint(a, "Failed to check latest cua-driver version: {s}", .{@errorName(err)});
         return info;
     };
@@ -819,16 +819,19 @@ fn checkUpdateInArena(a: Allocator, current_version: []const u8, force: bool, al
         const asset_url = try std.fmt.allocPrint(a, "{s}/cua-driver-rs-v{s}/{s}", .{ cua_release_base_url, latest, asset_name });
         info.asset_name = asset_name;
         info.asset_url = asset_url;
-        if (http.fetch(a, .{ .method = "HEAD", .url = asset_url, .timeout_ms = 8_000, .max_body_bytes = 1024 })) |hresp| {
+        if (http.fetch(a, .{ .method = "HEAD", .url = asset_url, .timeout_ms = 8_000, .max_body_bytes = 1024, .cancel = cancel })) |hresp| {
             // Only 404/410 indicate the release asset has not been published yet;
             // transient 5xx / 429 / 403 / 405 responses from proxies or CDNs must
             // not hide a legitimately newer published version.
             if (hresp.status == 404 or hresp.status == 410) {
                 info.err_msg = try std.fmt.allocPrint(a, "Release asset {s} not yet available (HTTP {d})", .{ asset_name, hresp.status });
             }
-        } else |_| {}
+        } else |err| {
+            if (err == error.Canceled) return err;
+        }
     }
 
+    if (command_process.canceled(cancel)) return error.Canceled;
     if (info.err_msg.len == 0) {
         info.update_available = version.isNewerVersion(current_version, latest);
     }
@@ -1367,7 +1370,7 @@ fn runInstaller(args: *const WorkerArgs, detail: *FixedStr) !void {
         }
         return error.DriverNotFound;
     };
-    const result = try runShortCmdAlloc(a, &env.map, 5000, &.{ bin, "--version" });
+    const result = try runShortCmdAlloc(a, &env.map, 5000, &.{ bin, "--version" }, null);
     if (!result.ok) {
         if (!is_windows and !is_macos and std.mem.eql(u8, result.out, "FileNotFound") and isFileRegular(bin)) {
             logFmt(a, args, "Error: failed to execute '{s} --version' (FileNotFound). On NixOS/non-FHS Linux this usually means the binary's dynamic loader is missing (e.g. enable programs.nix-ld).", .{bin});
@@ -1619,20 +1622,12 @@ fn appendJobJson(rb: *shared.json_raw.RawBuilder, out_alloc: Allocator) !void {
 
 /// Returns full `ComputerState` JSON (probing local driver & daemon + cached update info).
 pub fn stateJsonAlloc(out_alloc: Allocator, cfg: ComputerUseConfig) ![]u8 {
-    var arena = std.heap.ArenaAllocator.init(out_alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var env = try discover.Env.initProcess(a);
-    defer env.deinit();
-
-    const drv = try probeStatusInArena(a, cfg.driver_path, &env);
-    const upd = (try readCachedUpdateInfo(a, drv.version)).info;
-    return serializeStateJsonAlloc(out_alloc, cfg, drv, upd);
+    return probeStateJsonAlloc(out_alloc, cfg, null, null);
 }
 
-/// Checks GitHub for latest `cua-driver` release (10-min cache unless `force`), then returns full `ComputerState` JSON.
-pub fn checkUpdateStateJsonAlloc(out_alloc: Allocator, cfg: ComputerUseConfig, force: bool) ![]u8 {
+/// A status query (null) never accesses the network. Background and forced
+/// update checks share the same shutdown signal with the local driver probes.
+pub fn probeStateJsonAlloc(out_alloc: Allocator, cfg: ComputerUseConfig, check_update: ?bool, cancel: command_process.Cancel) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(out_alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1640,9 +1635,11 @@ pub fn checkUpdateStateJsonAlloc(out_alloc: Allocator, cfg: ComputerUseConfig, f
     var env = try discover.Env.initProcess(a);
     defer env.deinit();
 
-    const drv = try probeStatusInArena(a, cfg.driver_path, &env);
-    const allow_net = force or !cfg.disable_auto_check;
-    const upd = try checkUpdateInArena(a, drv.version, force, allow_net);
+    const drv = try probeStatusInArena(a, cfg.driver_path, &env, cancel);
+    const upd = if (check_update) |force|
+        try checkUpdateInArena(a, drv.version, force, force or !cfg.disable_auto_check, cancel)
+    else
+        (try readCachedUpdateInfo(a, drv.version)).info;
     return serializeStateJsonAlloc(out_alloc, cfg, drv, upd);
 }
 
@@ -1661,7 +1658,7 @@ pub fn openPermissionsSettings(a: Allocator, cfg: ComputerUseConfig) void {
     if (discover.Env.initProcess(aa)) |env_val| {
         var env = env_val;
         defer env.deinit();
-        if (probeStatusInArena(aa, cfg.driver_path, &env)) |drv| {
+        if (probeStatusInArena(aa, cfg.driver_path, &env, null)) |drv| {
             const ax_ok = std.mem.eql(u8, drv.permission_state.accessibility, "granted");
             const sr_state = if (drv.permission_state.screen_recording_capturable.len > 0 and !std.mem.eql(u8, drv.permission_state.screen_recording_capturable, "unknown"))
                 drv.permission_state.screen_recording_capturable
@@ -1729,6 +1726,30 @@ test "CUA listToolsResponseJsonAlloc returns compact index with workflow and ful
     const ftools = fp.value.object.get("tools").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), ftools.len);
     try std.testing.expect(ftools[0].object.get("inputSchema") != null);
+}
+
+test "shutdown cancels read-only driver probes and release checks" {
+    const t = std.testing;
+    const a = t.allocator;
+    var stop = std.atomic.Value(bool).init(true);
+    try t.expectError(error.Canceled, probeStateJsonAlloc(a, .{}, null, &stop));
+    try t.expectError(error.Canceled, probeStateJsonAlloc(a, .{}, true, &stop));
+    try t.expectError(error.Canceled, checkUpdateInArena(a, "1.0.0", false, false, &stop));
+    if (is_windows) return;
+    var env = discover.Env.initEmpty(a);
+    defer env.deinit();
+    stop.store(false, .release);
+    const cancel = struct {
+        fn afterStart(flag: *std.atomic.Value(bool)) void {
+            std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(80), .awake) catch {};
+            flag.store(true, .release);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, cancel.afterStart, .{&stop});
+    defer thread.join();
+    const start = std.Io.Clock.awake.now(t.io);
+    try t.expectError(error.Canceled, runShortCmdAlloc(a, &env.map, 5_000, &.{ "/bin/sh", "-c", "exec /bin/sleep 4" }, &stop));
+    try t.expect(start.durationTo(std.Io.Clock.awake.now(t.io)).toMilliseconds() < 2_000);
 }
 
 test "CUA version and daemon status parsers handle real cua-driver outputs" {
@@ -1982,7 +2003,7 @@ test "CUA rewriteUnixInstallerScriptAlloc rewrites hardcoded /bin/bash safely fo
             defer a.free(real_bash);
             const exec_rw = try rewriteUnixInstallerScriptAlloc(a, "#!/bin/bash\nexec /bin/bash -c 'printf ok'\n", real_bash);
             defer a.free(exec_rw.content);
-            const res = try runShortCmdAlloc(a, &env.map, 5000, &.{ real_bash, "-c", exec_rw.content, "cua-driver-install" });
+            const res = try runShortCmdAlloc(a, &env.map, 5000, &.{ real_bash, "-c", exec_rw.content, "cua-driver-install" }, null);
             defer a.free(res.out);
             try t.expect(res.ok);
             try t.expectEqualStrings("ok", res.out);

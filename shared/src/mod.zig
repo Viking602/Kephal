@@ -1,4 +1,6 @@
 pub const frame = @import("frame.zig");
+pub const karc = @import("karc.zig");
+pub const zstd = @import("zstd.zig");
 pub const HttpClient = @import("http_client.zig");
 pub const json_raw = @import("json_raw.zig");
 pub const model_name = @import("model_name.zig");

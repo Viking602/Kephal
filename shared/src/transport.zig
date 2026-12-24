@@ -153,9 +153,17 @@ pub const Conn = struct {
     }
 
     pub fn writeV2Frame(self: *Conn, a: Allocator, header: frame.Header, body: []const u8) !void {
+        if (body.len > frame.max_frame) return error.InvalidFrameSize;
         var h = header;
         h.body_len = @intCast(body.len);
         const enc_hdr = h.encode();
+        // A frame writer owns the connection for this entire call. Keep one
+        // write for small replies. Large, already contiguous payloads can be
+        // sent directly without growing a second persistent output buffer.
+        if (body.len > high_water_buf) {
+            try self.writeAll(&enc_hdr);
+            return self.writeAll(body);
+        }
         const dst = try prepareBuf(&self.write_buf, a, frame.header_size + body.len);
         @memcpy(dst[0..frame.header_size], &enc_hdr);
         if (body.len > 0) @memcpy(dst[frame.header_size..], body);

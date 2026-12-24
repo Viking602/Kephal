@@ -730,7 +730,12 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
     try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, 0.18));
     try c.box(dot, 3.5, ink);
     var edge = bar.right() - 14;
+    const stats_first = c.scene.items.items.len;
     edge = try telemetry.paintSessionPill(f, bar, edge);
+    if (c.scene.scroll_blit) |*scroll| {
+        if (scroll.live and !scroll.sidebar and stats_first < c.scene.items.items.len)
+            scroll.header_stats = .{ .first = stats_first, .end = c.scene.items.items.len };
+    }
     if (s.changes.files > 0 and bar.w > 230) {
         const labels = [_][]const u8{
             try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
@@ -1226,6 +1231,9 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             const rest_dock = composer.restBounds(&f, pane);
             const dock = composer.animatedBounds(&f, pane, rest_dock);
             s.compose.dock_rect = dock;
+            const live = f.store;
+            if (!s.bot_active) f.store = try live.historyView(&conversation);
+            defer f.store = live;
             const anchor = try chat.prepare(&f);
             const plan = try chat.activePlan(&f);
             const top_guard: f32 = if (plan != null) 42 else 14;
@@ -1239,10 +1247,18 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
             c.endLap(.chat, chat_t0);
             const comp_t0 = c.beginLap();
+            const dock_first = c.scene.items.items.len;
             try composer.paint(&f, dock);
             c.endLap(.composer, comp_t0);
             if (!chat_header_rect.isEmpty()) {
+                const header_first = c.scene.items.items.len;
                 try header(&f, chat_header_rect, if (f.thread.Archived) 0 else s.timeline.list.scroll_y, !f.thread.Archived);
+                // Reduce Transparency removes the glass effects that
+                // normally delimit these two independently updated areas.
+                if (c.scene.scroll_blit) |*scroll| {
+                    if (!scroll.sidebar and dock_first >= scroll.end and header_first < c.scene.items.items.len)
+                        scroll.foreground = .{ .dock = dock_first, .header = header_first };
+                }
             }
             if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
             if (!s.bot_active) {

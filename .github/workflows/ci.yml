@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       run_macos_memory_benchmark:
-        description: 'Run the macOS Metal + AppKit memory benchmark comparison against main'
+        description: 'Compare macOS AppKit and Core Animation memory use against main'
         required: false
         type: boolean
         default: false
@@ -226,18 +226,13 @@ jobs:
           BASE_SHA="$(git rev-parse origin/main)"
           previous="$(mktemp -d "$RUNNER_TEMP/kephal-memory.XXXXXXXX")"
           git archive "$BASE_SHA" -- gui shared assets third_party | tar -x -C "$previous"
-          # Both revisions use the same workload, build flags and runner.
-          cp gui/build.zig "$previous/gui/"
-          cp gui/src/memory_bench.zig "$previous/gui/src/"
+          # Each revision must select and link its own renderer. Both use the
+          # same 8192-update workload, build flags and runner.
           echo "Base $BASE_SHA"
           (cd "$previous/gui" && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
           echo "Head $GITHUB_SHA"
-          (cd gui && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}") 2>&1 | tee "$previous/stream.log"
+          (cd gui && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
 
-          if grep -q 'CPU only' "$previous/stream.log"; then
-            echo 'No Metal device available for the desktop comparison'
-            exit 0
-          fi
           # The original SVG filter aborts during icon warm-up in ReleaseSafe
           # (empty blur crops and AArch64 vector-add hoisting in divColor).
           # Share only those svg.zig fixes with that baseline, keeping the rest
@@ -325,12 +320,29 @@ jobs:
               try std.testing.expectEqual(12, entry.value.AskReply.?.QuestionSeq);
               try std.testing.expectEqualStrings("macOS", entry.value.AskReply.?.Choices[0]);
 
+              const history = try protocol.parse(protocol.HistoryParams, a, @embedFile("history"));
+              defer history.deinit();
+              try std.testing.expect(history.value.Whole == true and history.value.Before == 65297);
+              try std.testing.expectEqualStrings("long-thread", history.value.ThreadID);
+              const compact = try protocol.parse(protocol.History, a, @embedFile("history_compact"));
+              defer compact.deinit();
+              try std.testing.expect(compact.value.HasOlder and compact.value.Before == 502);
+              try std.testing.expectEqual(501, compact.value.Entries.?[0].Seq);
+
               const timeline = try protocol.parse(protocol.ThreadTimeline, a, @embedFile("assistant_phases"));
               defer timeline.deinit();
               const rows = timeline.value.Entries.?;
               try std.testing.expect(rows[0].Phase == .commentary);
               try std.testing.expect(rows[1].Phase == .final_answer);
               try std.testing.expect(rows[2].Phase == null);
+
+              const retry = try protocol.parse(protocol.Snapshot, a, @embedFile("run_retry"));
+              defer retry.deinit();
+              const runs = retry.value.Runs.?;
+              try std.testing.expectEqual(1, runs[0].Retry.?.Attempt);
+              try std.testing.expectEqual(5, runs[0].Retry.?.Limit);
+              try std.testing.expectEqual(0, runs[1].Retry.?.Limit);
+              try std.testing.expect(runs[2].Retry == null);
 
               const ci = try protocol.parse(protocol.ConnectInfo, a, @embedFile("connect_info"));
               defer ci.deinit();
@@ -384,7 +396,7 @@ jobs:
           ZIGTEST
           zig test \
             --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
-            --dep bot_state --dep bot_requests --dep ask_reply --dep assistant_phases \
+            --dep bot_state --dep bot_requests --dep ask_reply --dep assistant_phases --dep run_retry --dep history --dep history_compact \
             -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
             -Mshared=shared/src/mod.zig \
@@ -395,6 +407,9 @@ jobs:
             -Mbot_state=protocol/rpc-fixtures/bot_state.json \
             -Mask_reply=protocol/rpc-fixtures/ask_reply.json \
             -Massistant_phases=protocol/rpc-fixtures/assistant_phases.json \
+            -Mhistory=protocol/rpc-fixtures/history.json \
+            -Mhistory_compact=protocol/rpc-fixtures/history_compact.json \
+            -Mrun_retry=protocol/rpc-fixtures/run_retry.json \
             -Mbot_requests=protocol/rpc-fixtures/bot_requests.json
 
   nix-linux-check:

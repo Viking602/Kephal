@@ -231,6 +231,7 @@ const LiveSink = struct {
     epoch: u64 = 0,
     turn_start_ms: i64 = 0,
     watchdog: ?*turn_watchdog.TurnStallWatchdog = null,
+    retry: ?shared.protocol.RunRetry = null,
     outcome: ExecutionOutcome = .{},
     assistant_seq: i64 = 0,
     assistant_phase: ?shared.protocol.AssistantPhase = null,
@@ -385,6 +386,37 @@ const LiveSink = struct {
             }
         }
         wd.syncOpenTools(summary);
+    }
+
+    /// Update the running snapshot only on transitions. Retrying does not
+    /// create a chat item, end an open message, or replay any work.
+    fn setRetry(self: *LiveSink, next: ?shared.protocol.RunRetry) !void {
+        if (std.meta.eql(self.retry, next)) return;
+        const d = self.daemon;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        if (!d.isCurrentWriterLocked(self.thread_id, self.run_id, self.epoch)) return;
+
+        const raw = (try d.store.getRunJsonAlloc(self.run_id)) orelse return;
+        defer d.allocator.free(raw);
+        var run = try std.json.parseFromSlice(std.json.Value, self.a, raw, .{});
+        defer run.deinit();
+        if (run.value != .object or !std.mem.eql(u8, jsonObjStr(run.value.object, "State"), "running")) return;
+        if (next) |info| {
+            const a = run.arena.allocator();
+            var fields: std.json.ObjectMap = .empty;
+            try fields.put(a, "Attempt", .{ .integer = info.Attempt });
+            try fields.put(a, "Limit", .{ .integer = info.Limit });
+            try run.value.object.put(a, "Retry", .{ .object = fields });
+        } else _ = run.value.object.swapRemove("Retry");
+        const updated = try std.json.Stringify.valueAlloc(self.a, run.value, .{});
+        defer self.a.free(updated);
+        try d.store.updateRunJson(self.run_id, "running", updated);
+        self.retry = next;
+        const seq = try d.store.emitEvent("RunUpdated", self.runtime_id, self.thread_id, self.run_id, @intCast(self.epoch), null);
+        d.event_cv.broadcast(io);
+        d.broadcastDelta(seq, .{ .runs = true }, self.thread_id, .run_upsert, updated);
     }
 
     fn emitDiagnosticWarning(self: *LiveSink, msg: []const u8) void {
@@ -2342,17 +2374,20 @@ fn runCodexLive(
                         st.daemon.updateCodexTurnId(st.spec.run_id, note.turn_id);
                     }
 
-                    // Capture fatal non-retrying `error` notification message in case stream ends without `turn/completed`.
+                    // Only notifications for this writer's thread and turn pass
+                    // the tracker above. Recoverable errors leave the turn live.
                     if (std.mem.eql(u8, note.method, "error")) {
+                        const retry = note.retry();
+                        st.sink.setRetry(retry) catch {};
+                        if (retry != null) return;
                         if (note.params) |params| {
-                            const will_retry = if (params.get("willRetry")) |wr| (wr == .bool and wr.bool) else false;
-                            if (!will_retry) {
-                                if (extractJsonErrorAlloc(st.a, params)) |emsg| {
-                                    if (st.sink.outcome.error_message.len > 0) st.a.free(st.sink.outcome.error_message);
-                                    st.sink.outcome.error_message = emsg;
-                                }
+                            if (extractJsonErrorAlloc(st.a, params)) |emsg| {
+                                if (st.sink.outcome.error_message.len > 0) st.a.free(st.sink.outcome.error_message);
+                                st.sink.outcome.error_message = emsg;
                             }
                         }
+                    } else if (st.sink.retry != null and note.resumesResponse()) {
+                        st.sink.setRetry(null) catch {};
                     }
 
                     const turn_sink: core.TurnSink = .{ .ctx = st.sink, .emit_fn = LiveSink.onEvent };
@@ -3624,6 +3659,19 @@ fn opencodeHttpReq(
     basic: []const u8,
     body: ?[]const u8,
 ) !shared.HttpClient.Response {
+    return opencodeHttpReqTimeout(a, client, port, method, path, basic, body, 30_000);
+}
+
+fn opencodeHttpReqTimeout(
+    a: Allocator,
+    client: *shared.HttpClient,
+    port: u16,
+    method: std.http.Method,
+    path: []const u8,
+    basic: []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+) !shared.HttpClient.Response {
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ port, path });
     defer a.free(url);
     const auth = try std.fmt.allocPrint(a, "Basic {s}", .{basic});
@@ -3638,9 +3686,72 @@ fn opencodeHttpReq(
         .headers = if (body == null) headers[0..1] else &headers,
         .body = body orelse "",
         .max_body_bytes = 4 << 20,
-        .timeout_ms = 30_000,
+        .timeout_ms = timeout_ms,
     });
 }
+
+/// Borrowed by the actor while this turn owns the authenticated serve instance.
+pub const OpenCodeControl = struct {
+    client: *shared.HttpClient,
+    port: u16,
+    basic: []const u8,
+    session_id: []const u8,
+    prompt_path: []const u8,
+    steer_mu: std.Io.Mutex = .init,
+
+    pub fn steer(self: *OpenCodeControl, a: Allocator, queued_id: ?[]const u8, text: []const u8) !bool {
+        // A retried promotion names the same inbox item. resume=false keeps
+        // a late request from starting a second execution on an idle server.
+        const uuid = core.newUuidV4();
+        const id = try std.mem.concat(a, u8, &.{ opencode.steer_prefix, queued_id orelse &uuid });
+        defer a.free(id);
+        const body = try std.json.Stringify.valueAlloc(a, .{ .id = id, .text = text, .delivery = "steer", .@"resume" = false }, .{});
+        defer a.free(body);
+        // OpenCode 2 treats `id` as an idempotency key on `/prompt`, so one
+        // retry on a transient loopback reset/EOF cannot duplicate the message.
+        var attempt: u8 = 0;
+        const resp = while (true) : (attempt += 1) {
+            break opencodeHttpReqTimeout(a, self.client, self.port, .POST, self.prompt_path, self.basic, body, 5_000) catch |err| {
+                const retryable = switch (err) {
+                    error.ConnectionResetByPeer, error.HttpConnectionClosing, error.WriteFailed, error.EndOfStream, error.BrokenPipe => true,
+                    else => false,
+                };
+                if (attempt == 0 and retryable) continue;
+                std.log.warn("opencode steer failed on session {s} ({s})", .{ self.session_id, @errorName(err) });
+                return err;
+            };
+        };
+        defer a.free(resp.body);
+        if (resp.status != 200) {
+            std.log.warn("opencode steer rejected on session {s} (HTTP {d})", .{ self.session_id, resp.status });
+            return false;
+        }
+        const ok = opencode.acceptedSteer(a, resp.body, self.session_id, id, text) catch |err| {
+            std.log.warn("opencode steer ack parse failed on session {s} ({s})", .{ self.session_id, @errorName(err) });
+            return err;
+        };
+        if (!ok) {
+            std.log.warn("opencode steer ack mismatch on session {s}", .{self.session_id});
+        }
+        return ok;
+    }
+
+    fn waitForSteer(self: *OpenCodeControl) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.steer_mu.lockUncancelable(io);
+        self.steer_mu.unlock(io);
+    }
+
+    fn interrupt(ptr: *anyopaque) bool {
+        const c: *OpenCodeControl = @ptrCast(@alignCast(ptr));
+        var path_buf: [256]u8 = undefined;
+        const p = std.fmt.bufPrint(&path_buf, "/api/session/{s}/interrupt", .{c.session_id}) catch return false;
+        if (opencodeHttpReq(std.heap.page_allocator, c.client, c.port, .POST, p, c.basic, "{}")) |resp| {
+            std.heap.page_allocator.free(resp.body);
+            return resp.status >= 200 and resp.status < 300;
+        } else |_| return false;
+    }
+};
 
 fn selectOpenCodeModel(a: Allocator, client: *shared.HttpClient, port: u16, basic: []const u8, id: []const u8, route: ?providers.OpenCodeRoute, model: []const u8, effort: []const u8) !void {
     const body = if (route) |r|
@@ -3685,7 +3796,10 @@ fn openCodeDataLine(events: *std.Io.Reader, line: *std.Io.Writer.Allocating) !?[
 /// Drive a live OpenCode turn natively over `opencode serve` (HTTP/1.1 + SSE app-server).
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
-    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 2 });
+    // Loopback `opencode serve` sends `Keep-Alive: timeout=5`, while later POSTs
+    // (steer, permission reply, interrupt) arrive seconds or minutes later. Never
+    // pool idle HTTP/1.1 sockets on 127.0.0.1 so a closed peer socket cannot fail a POST.
+    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 0 });
     defer oc_http.deinit();
 
     const settings_snap = try daemon.snapshotSettingsJsonAlloc();
@@ -3896,24 +4010,25 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         }
     }
 
-    const OcInterruptCtx = struct {
-        client: *shared.HttpClient,
-        port: u16,
-        basic: []const u8,
-        session_id: []const u8,
-        fn call(ptr: *anyopaque) bool {
-            const c: *@This() = @ptrCast(@alignCast(ptr));
-            var path_buf: [256]u8 = undefined;
-            const p = std.fmt.bufPrint(&path_buf, "/api/session/{s}/interrupt", .{c.session_id}) catch return false;
-            if (opencodeHttpReq(std.heap.page_allocator, c.client, c.port, .POST, p, c.basic, "{}")) |resp| {
-                std.heap.page_allocator.free(resp.body);
-                return resp.status >= 200 and resp.status < 300;
-            } else |_| return false;
-        }
+    var control = OpenCodeControl{
+        .client = &oc_http,
+        .port = srv_port,
+        .basic = basic,
+        .session_id = session_id,
+        .prompt_path = prompt_path,
     };
-    var oc_int_ctx: OcInterruptCtx = .{ .client = &oc_http, .port = srv_port, .basic = basic, .session_id = session_id };
-    if (sink.watchdog) |wd| wd.setExtraInterrupt(&oc_int_ctx, OcInterruptCtx.call);
+    if (sink.watchdog) |wd| wd.setExtraInterrupt(&control, OpenCodeControl.interrupt);
     defer if (sink.watchdog) |wd| wd.setExtraInterrupt(null, null);
+    var succeeded = false;
+    daemon.registerOpenCodeControl(spec.run_id, spec.thread_id, spec.epoch, &control);
+    defer {
+        daemon.unregisterCodexControl(spec.run_id);
+        control.waitForSteer();
+        if (succeeded) {
+            LiveSink.onEvent(sink, .{ .kind = .completed });
+            keep_warm = !sink.isWatchdogSettled();
+        }
+    }
 
     var part_lens: std.StringHashMapUnmanaged(usize) = .empty;
     defer {
@@ -3944,9 +4059,15 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         const props = ocObject(parsed.value.object, "data") orelse continue;
         if (!std.mem.eql(u8, jsonObjStr(props, "sessionID"), session_id)) continue;
         const eq = std.mem.eql;
+        if (eq(u8, ev_type, "session.inbox.delivered") and std.mem.startsWith(u8, jsonObjStr(props, "inboxID"), opencode.steer_prefix)) {
+            // The previous model call can still stream after the POST. Split
+            // only once OpenCode actually delivers the new user message.
+            control.waitForSteer();
+            sink.pending_steer_split.store(true, .release);
+            continue;
+        }
         if (eq(u8, ev_type, "session.execution.succeeded")) {
-            LiveSink.onEvent(sink, .{ .kind = .completed });
-            keep_warm = !sink.isWatchdogSettled();
+            succeeded = true;
             return;
         }
         if (eq(u8, ev_type, "session.execution.failed") or eq(u8, ev_type, "session.execution.interrupted")) {
@@ -4141,7 +4262,7 @@ pub fn runOpenCodeEphemeral(
     sink: core.TurnSink,
 ) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
-    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 2 });
+    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 0 });
     defer oc_http.deinit();
 
     var env = try buildChildEnv(a);
@@ -6591,6 +6712,71 @@ test "codex turn with a custom chat provider reaches the upstream through the da
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "response.completed") != null);
     try std.testing.expectEqualStrings("Bearer sk-upstream", upstream.auth_buf[0..upstream.auth_len]);
     try std.testing.expect(!upstream.saw_proxy_token);
+}
+
+test "Codex retries update only the owning running snapshot and preserve the timeline" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-retry-test");
+    defer d.deinit();
+    try d.store.upsertProject("p", "/repo", "{\"ID\":\"p\",\"Path\":\"/repo\"}");
+    const thread = "{\"ID\":\"t\",\"ProjectID\":\"p\",\"Runtime\":\"codex\"}";
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "", thread, thread);
+    const raw =
+        \\{"ID":"r","ThreadID":"t","State":"running","Runtime":"codex","Input":"original","WriterID":"w"}
+    ;
+    try d.store.upsertRun("r", "t", "running", 1, raw, raw);
+    var sink: LiveSink = .{ .a = a, .daemon = d, .thread_id = "t", .run_id = "r", .runtime_id = "codex" };
+    defer sink.deinit();
+    var tracker: reg.codex.TurnUsage = .{ .thread_id = "native" };
+    tracker.started("turn");
+    const notice = struct {
+        fn parse(arena: Allocator, usage: *reg.codex.TurnUsage, json: []const u8) !?reg.codex.Notification {
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+            return usage.notification(parsed.object);
+        }
+    }.parse;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const err =
+        \\{"method":"error","params":{"willRetry":true,"error":{"message":"Reconnecting... 2/3","additionalDetails":"private"},"threadId":"native","turnId":"turn"}}
+    ;
+    const note = (try notice(ar, &tracker, err)).?;
+    try sink.setRetry(note.retry());
+    const seq = try d.store.maxEventSeq();
+    try sink.setRetry(note.retry());
+    try t.expectEqual(seq, try d.store.maxEventSeq());
+    const snapshot = try d.store.buildSnapshotV1JsonAlloc("t", 0, 0);
+    defer a.free(snapshot);
+    const parsed = try shared.protocol.parse(shared.protocol.Snapshot, a, snapshot);
+    defer parsed.deinit();
+    const retry = parsed.value.Runs.?[0].Retry.?;
+    try t.expectEqual(2, retry.Attempt);
+    try t.expectEqual(3, retry.Limit);
+    try t.expect(std.mem.indexOf(u8, snapshot, "private") == null);
+    try t.expect((try notice(ar, &tracker, "{\"method\":\"error\",\"params\":{\"willRetry\":true,\"turnId\":\"old\"}}")) == null);
+    try t.expect((try notice(ar, &tracker, "{\"method\":\"error\",\"params\":{\"willRetry\":true,\"threadId\":\"child\"}}")) == null);
+    const unknown = (try notice(ar, &tracker, "{\"method\":\"error\",\"params\":{\"willRetry\":true,\"error\":{\"message\":\"Retrying 6/5\"}}}")).?;
+    try t.expectEqual(0, unknown.retry().?.Limit);
+    const fatal = (try notice(ar, &tracker, "{\"method\":\"error\",\"params\":{\"willRetry\":false}}")).?;
+    try t.expect(fatal.retry() == null);
+    try t.expect(!(try notice(ar, &tracker, "{\"method\":\"thread/tokenUsage/updated\"}")).?.resumesResponse());
+    try t.expect(!(try notice(ar, &tracker, "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"userMessage\"}}}")).?.resumesResponse());
+    try t.expect((try notice(ar, &tracker, "{\"method\":\"item/agentMessage/delta\"}")).?.resumesResponse());
+    try sink.setRetry(null);
+    const restored = (try d.store.getRunJsonAlloc("r")).?;
+    defer a.free(restored);
+    try t.expect(std.mem.indexOf(u8, restored, "Retry") == null);
+    try t.expect(std.mem.indexOf(u8, restored, "original") != null);
+    try t.expectEqual(1, d.store.nextTimelineSeq("t"));
+    sink.epoch = 9; // No current lease for this stale writer.
+    try sink.setRetry(note.retry());
+    try t.expectEqual(seq + 1, try d.store.maxEventSeq());
+    sink.epoch = 0;
+    try d.store.updateRunJson("r", "cancelling", "{\"ID\":\"r\",\"State\":\"cancelling\"}");
+    try sink.setRetry(note.retry());
+    try t.expectEqual(seq + 1, try d.store.maxEventSeq());
 }
 
 test "LiveSink reports Codex turn output over turn time, not the shorter visible spans" {

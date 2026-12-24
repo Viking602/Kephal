@@ -17,12 +17,34 @@ pub const Range = struct {
     }
 };
 
+// Every inline span has two text references, including the optional link.
+// Store byte offsets compactly. Parser math and array indices stay usize.
+// A single source (IPC frames are limited to 256 MiB) or generated buffer
+// that cannot be represented must fail before any offset can wrap.
+const ByteRange = struct {
+    start: u32 = 0,
+    end: u32 = 0,
+
+    fn init(start: usize, end: usize) ByteRange {
+        return .{ .start = @intCast(start), .end = @intCast(end) };
+    }
+    fn checked(start: usize, end: usize) Allocator.Error!ByteRange {
+        if (end > std.math.maxInt(u32)) return error.OutOfMemory;
+        return init(start, end);
+    }
+    pub fn len(r: ByteRange) usize {
+        return r.end - r.start;
+    }
+    pub fn slice(r: ByteRange, items: []const u8) []const u8 {
+        return items[r.start..r.end];
+    }
+};
 pub const Text = struct {
-    range: Range = .{},
+    range: ByteRange = .{},
     buffer: enum { source, joined, rendered } = .source,
 
     fn sub(t: Text, a: usize, z: usize) Text {
-        return .{ .range = range(t.range.start + a, t.range.start + z), .buffer = t.buffer };
+        return .{ .range = ByteRange.init(t.range.start + a, t.range.start + z), .buffer = t.buffer };
     }
 };
 pub const BlockKind = enum { heading, paragraph, code_block, blockquote, alert, list_item, table, thematic_break, frontmatter };
@@ -84,6 +106,7 @@ pub const Document = struct {
 
     allocator: Allocator,
     bytes: List(u8) = .empty,
+    source_hash: std.hash.Wyhash = std.hash.Wyhash.init(0x0b10c451),
     block_list: List(Block) = .empty,
     span_list: List(InlineSpan) = .empty,
     cell_list: List(TableCell) = .empty,
@@ -102,12 +125,14 @@ pub const Document = struct {
     pub fn init(allocator: Allocator) Document {
         return .{ .allocator = allocator };
     }
+    const document_lists = .{ "bytes", "block_list", "span_list", "cell_list", "alignment_list", "field_list", "joined", "rendered", "definitions", "known" };
+
     /// Owned buffer capacities for cache eviction, including parser scratch.
     /// Hash-table estimates include one metadata byte per slot, excluding
     /// allocator bookkeeping and alignment padding.
     pub fn retainedBytes(d: *const Document) usize {
         var total: usize = 0;
-        inline for (.{ "bytes", "block_list", "span_list", "cell_list", "alignment_list", "field_list", "joined", "rendered", "definitions", "known" }) |name| {
+        inline for (document_lists) |name| {
             const list = @field(d, name);
             total += list.capacity * @sizeOf(@TypeOf(list.items[0]));
         }
@@ -120,7 +145,7 @@ pub const Document = struct {
         return total;
     }
     pub fn deinit(d: *Document) void {
-        inline for (.{ "bytes", "block_list", "span_list", "cell_list", "alignment_list", "field_list", "joined", "rendered", "definitions", "known", "lookup" }) |name|
+        inline for (document_lists ++ .{"lookup"}) |name|
             @field(d, name).deinit(d.allocator);
         d.scratch.deinit(d.allocator);
         d.* = undefined;
@@ -129,6 +154,15 @@ pub const Document = struct {
     pub fn releaseScratch(d: *Document) void {
         d.scratch.deinit(d.allocator);
         d.scratch = .{};
+        // A settled response shares a byte budget with the live reply.
+        // Return unused pages without copying the document or invalidating
+        // any published slices. A later append can still grow the arrays.
+        inline for (document_lists) |name| {
+            const list = &@field(d, name);
+            const spare = list.capacity - list.items.len;
+            if (list.items.len > 0 and spare * @sizeOf(@TypeOf(list.items[0])) >= 64 << 10 and
+                d.allocator.resize(list.allocatedSlice(), list.items.len)) list.capacity = list.items.len;
+        }
     }
     pub fn text(d: *const Document, ref: Text) []const u8 {
         return ref.range.slice(switch (ref.buffer) {
@@ -158,12 +192,29 @@ pub const Document = struct {
         d.fields = d.field_list.items;
     }
 
+    /// Stable across reparses and chunk boundaries. The layout cache can
+    /// outlive the document without keeping its source or allocation alive.
+    pub fn sourceSignature(d: *const Document) u64 {
+        var hash = d.source_hash;
+        return hash.final();
+    }
+
     /// Append an independently sized chunk, including a partial UTF-8 sequence.
     /// Finished blocks retain their indices. If parsing runs out of memory
     /// after accepting the bytes, the valid prefix is published; feed("") retries.
     pub fn feed(d: *Document, chunk: []const u8) Allocator.Error!void {
+        if (d.bytes.items.len > std.math.maxInt(u32) or chunk.len > std.math.maxInt(u32) - d.bytes.items.len) return error.OutOfMemory;
+        const previous = d.source.len;
+        // Opening a large existing reply is a single bulk load. Avoid
+        // reserving another half of it as spare capacity. Subsequent live
+        // chunks retain the normal amortized growth of ArrayList.
+        if (d.bytes.capacity == 0 and chunk.len >= 64 * 1024)
+            try d.bytes.ensureTotalCapacityPrecise(d.allocator, chunk.len);
         try d.bytes.appendSlice(d.allocator, chunk);
         d.source = d.bytes.items;
+        // parseOwned starts with bytes already present and feeds an empty
+        // chunk. OOM retries must not count accepted bytes a second time.
+        if (d.source.len > previous) d.source_hash.update(d.source[previous..]);
         defer d.publish();
         try d.updateBlocks();
         if (try d.updateDefinitions()) {
@@ -384,7 +435,7 @@ pub const Document = struct {
             at = ln.next;
         }
         d.joined.shrinkRetainingCapacity(used);
-        b.raw_code = .{ .range = range(start, used), .buffer = .joined };
+        b.raw_code = .{ .range = try ByteRange.checked(start, used), .buffer = .joined };
         return b;
     }
 
@@ -414,7 +465,7 @@ pub const Document = struct {
             b.source.end = ln.next;
             at = ln.next;
         }
-        b.spans = try d.inlines(.{ .buffer = .joined, .range = range(start, d.joined.items.len) }, false);
+        b.spans = try d.inlines(.{ .buffer = .joined, .range = try ByteRange.checked(start, d.joined.items.len) }, false);
         return b;
     }
 
@@ -459,7 +510,7 @@ pub const Document = struct {
             try d.joined.appendSlice(d.allocator, trimStart(d.source, ln.body()).slice(d.source));
             b.source.end = ln.next;
         }
-        b.spans = try d.inlines(if (multi) .{ .buffer = .joined, .range = range(start, d.joined.items.len) } else sourceText(body), false);
+        b.spans = try d.inlines(if (multi) .{ .buffer = .joined, .range = try ByteRange.checked(start, d.joined.items.len) } else sourceText(body), false);
         return b;
     }
 
@@ -546,7 +597,7 @@ fn range(start: usize, end: usize) Range {
     return .{ .start = start, .end = end };
 }
 fn sourceText(r: Range) Text {
-    return .{ .range = r };
+    return .{ .range = ByteRange.init(r.start, r.end) };
 }
 const Definition = struct { label: Range, url: Range, next: ?usize = null };
 const DefinitionLine = struct { def: Definition, end: usize };
@@ -962,8 +1013,8 @@ const Scratch = struct {
                 op.opens.emphasis += 1;
                 current.closes.emphasis += 1;
             }
-            op.span.text.range.end -= use;
-            current.span.text.range.start += use;
+            op.span.text.range.end -= @intCast(use);
+            current.span.text.range.start += @intCast(use);
             remaining -= use;
             if (op.span.text.range.len() == 0) sc.pop();
         }
@@ -1063,13 +1114,13 @@ fn renderedCode(d: *Document, input: Text, table_cell: bool) Allocator.Error!Tex
     const out = d.rendered.items[begin..];
     const trim = out.len >= 2 and out[0] == ' ' and out[out.len - 1] == ' ' and run(out, 0, ' ') != out.len;
     const pad: usize = @intFromBool(trim);
-    return .{ .buffer = .rendered, .range = range(begin + pad, d.rendered.items.len - pad) };
+    return .{ .buffer = .rendered, .range = try ByteRange.checked(begin + pad, d.rendered.items.len - pad) };
 }
 fn prefixed(d: *Document, prefix: []const u8, body: []const u8) Allocator.Error!Text {
     const begin = d.rendered.items.len;
     try d.rendered.appendSlice(d.allocator, prefix);
     try d.rendered.appendSlice(d.allocator, body);
-    return .{ .buffer = .rendered, .range = range(begin, d.rendered.items.len) };
+    return .{ .buffer = .rendered, .range = try ByteRange.checked(begin, d.rendered.items.len) };
 }
 const Entity = struct { scalar: u21, len: usize };
 fn entityAt(s: []const u8) ?Entity {
@@ -1096,7 +1147,7 @@ fn appendScalar(d: *Document, scalar: u21) Allocator.Error!Text {
     const len = std.unicode.utf8Encode(scalar, &bytes) catch unreachable;
     const begin = d.rendered.items.len;
     try d.rendered.appendSlice(d.allocator, bytes[0..len]);
-    return .{ .buffer = .rendered, .range = range(begin, d.rendered.items.len) };
+    return .{ .buffer = .rendered, .range = try ByteRange.checked(begin, d.rendered.items.len) };
 }
 fn unescapeDestination(d: *Document, raw: Text) Allocator.Error!Text {
     const s = d.text(raw);
@@ -1116,7 +1167,7 @@ fn unescapeDestination(d: *Document, raw: Text) Allocator.Error!Text {
         try d.rendered.append(d.allocator, s[i]);
         i += 1;
     }
-    return .{ .buffer = .rendered, .range = range(begin, d.rendered.items.len) };
+    return .{ .buffer = .rendered, .range = try ByteRange.checked(begin, d.rendered.items.len) };
 }
 fn bareUrl(s: []const u8, i: usize) ?usize {
     if (i > 0 and !std.ascii.isWhitespace(s[i - 1]) and std.mem.findScalar(u8, "([*~_", s[i - 1]) == null) return null;
@@ -1641,12 +1692,38 @@ test "bytewise streaming equals whole input across UTF-8, CRLF and reclassified 
     var d = Document.init(std.testing.allocator);
     defer d.deinit();
     for (sample, 0..) |_, i| try d.feed(sample[i..][0..1]);
+    try std.testing.expectEqual(expected.sourceSignature(), d.sourceSignature());
     try std.testing.expectEqualSlices(Block, expected.blocks, d.blocks);
     try std.testing.expectEqualSlices(InlineSpan, expected.spans, d.spans);
     try std.testing.expectEqualSlices(TableCell, expected.table_cells, d.table_cells);
     try std.testing.expectEqualSlices(Alignment, expected.alignments, d.alignments);
     try std.testing.expectEqualSlices(Field, expected.fields, d.fields);
     try std.testing.expectEqualStrings(expected.joined.items, d.joined.items);
+}
+
+test "a bulk Markdown load has exact source capacity and survives reloading and resuming" {
+    const t = std.testing;
+    const source = try t.allocator.alloc(u8, 64 * 1024 + 3);
+    defer t.allocator.free(source);
+    @memset(source, 'a');
+    var doc = try parse(t.allocator, source);
+    defer doc.deinit();
+    try t.expectEqual(source.len, doc.bytes.capacity);
+    var owned = try parseOwned(t.allocator, try t.allocator.dupe(u8, source));
+    defer owned.deinit();
+    try owned.feed("");
+    try t.expectEqual(doc.sourceSignature(), owned.sourceSignature());
+    source[source.len / 3] = 'b';
+    var edited = try parse(t.allocator, source);
+    defer edited.deinit();
+    try t.expectEqual(edited.blocks.len, doc.blocks.len);
+    try t.expect(edited.sourceSignature() != doc.sourceSignature());
+    const sig = doc.sourceSignature();
+    try doc.feed(" next");
+    try owned.feed(" n");
+    try owned.feed("ext");
+    try t.expect(doc.sourceSignature() != sig);
+    try t.expectEqual(owned.sourceSignature(), doc.sourceSignature());
 }
 
 test "GFM literal autolinks and angle autolinks keep balanced punctuation" {
@@ -1769,6 +1846,42 @@ fn parseOwnedCase(a: Allocator) !void {
 
 test "preprocessed Markdown transfers its source once and unwinds all failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, parseOwnedCase, .{});
+}
+
+test "inline text ranges reject unrepresentable offsets without truncating" {
+    const t = std.testing;
+    try t.expect(@sizeOf(InlineSpan) <= 32);
+    const limit = std.math.maxInt(u32);
+    const last = try ByteRange.checked(limit - 32, limit);
+    try t.expectEqual(32, last.len());
+    if (@bitSizeOf(usize) > 32) try t.expectError(error.OutOfMemory, ByteRange.checked(limit, limit + 1));
+}
+
+test "a settled document can return spare pages in place and resume streaming" {
+    const t = std.testing;
+    const text = "## Heading\n\nText **bold** [ref][a]\n\n";
+    const tail = "[a]: https://example.test\n\n末尾\n";
+    var d = Document.init(std.heap.page_allocator);
+    defer d.deinit();
+    inline for (.{ "bytes", "block_list", "span_list" }) |name| {
+        const list = &@field(d, name);
+        try list.ensureTotalCapacityPrecise(d.allocator, (128 << 10) / @sizeOf(@TypeOf(list.items[0])));
+    }
+    try d.feed(text);
+    const source = d.source;
+    const blocks = d.blocks;
+    const spans = d.spans;
+    const before = d.retainedBytes();
+    d.releaseScratch();
+    try t.expect(d.retainedBytes() + 3 * 64 * 1024 < before);
+    try t.expect(source.ptr == d.bytes.items.ptr and blocks.ptr == d.block_list.items.ptr and spans.ptr == d.span_list.items.ptr);
+    try t.expectEqualStrings(text, source);
+    try d.feed(tail);
+    var full = try parse(t.allocator, text ++ tail);
+    defer full.deinit();
+    try t.expectEqual(full.sourceSignature(), d.sourceSignature());
+    try t.expectEqualSlices(Block, full.blocks, d.blocks);
+    try t.expectEqualSlices(InlineSpan, full.spans, d.spans);
 }
 
 test "all parser allocation failures release partial document and scratch buffers" {

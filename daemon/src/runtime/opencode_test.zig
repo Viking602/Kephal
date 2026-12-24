@@ -483,7 +483,6 @@ fn waitPidGone(a: std.mem.Allocator, pid: std.posix.pid_t) bool {
     return false;
 }
 
-
 test "OpenCode title generation runs a read-only turn and refuses tool permissions" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -559,13 +558,21 @@ test "OpenCode title generation runs a read-only turn and refuses tool permissio
     const pid_txt = try readLogAlloc(a, log_dir, "pid");
     defer a.free(pid_txt);
     const pid = try std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, pid_txt, " \n"), 10);
-    const probe_sig: std.c.SIG = @enumFromInt(0);
+    const probe_sig: std.c.SIG = @fromBackingInt(@intCast(0));
     var i: usize = 0;
     while (i < 100 and std.c.kill(pid, probe_sig) == 0) : (i += 1) sleepMs(50);
     try std.testing.expect(std.c.kill(pid, probe_sig) != 0);
 }
 
 test "OpenCode live turn injects OPENCODE_CONFIG_CONTENT and selects shared custom model pool provider" {
+    try runOpenCodeFixture(.pool);
+}
+
+test "OpenCode live steering accepts drafts and queued promotions on the original session" {
+    try runOpenCodeFixture(.steer);
+}
+
+fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -641,12 +648,13 @@ test "OpenCode live turn injects OPENCODE_CONFIG_CONTENT and selects shared cust
     const pt = try shared.protocol.parse(shared.protocol.Thread, a, t_body);
     defer pt.deinit();
 
-    const send_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"hello from pool\"}}", .{pt.value.ID});
+    const send_p = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = pt.value.ID, .Text = if (scenario == .steer) "PROMPT_STEER" else "hello from pool" }, .{});
     defer a.free(send_p);
     const run_body = try rpc(a, d, "run.send", send_p);
     defer a.free(run_body);
     const run_rec = try shared.protocol.parse(shared.protocol.Run, a, run_body);
     defer run_rec.deinit();
+    if (scenario == .steer) return exerciseSteering(a, d, log_dir, pt.value.ID, run_rec.value.ID);
     try waitRunState(a, d, run_rec.value.ID, "completed");
 
     const cfg_txt = try readLogAlloc(a, log_dir, "config_content.json");
@@ -661,4 +669,87 @@ test "OpenCode live turn injects OPENCODE_CONFIG_CONTENT and selects shared cust
     try std.testing.expect(std.mem.indexOf(u8, req_log, "\"providerID\":\"kephal-opencode-go\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, req_log, "\"id\":\"subq-savant-1.4-free\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, req_log, "\"variant\":\"high\"") != null);
+}
+
+fn exerciseSteering(a: std.mem.Allocator, d: *Daemon, log_dir: []const u8, tid: []const u8, active_id: []const u8) !void {
+    errdefer d.cancelActiveRun(active_id);
+    for (0..400) |_| {
+        if (d.canSteerRun(active_id)) break;
+        sleepMs(25);
+    } else return error.SteerControlMissing;
+
+    // A client bypassing the composer must not send only the text and lose the rest.
+    const unsupported = try std.json.Stringify.valueAlloc(a, .{
+        .ThreadID = tid,
+        .RunID = active_id,
+        .Text = "with skill",
+        .Skills = &.{.{ .name = "review" }},
+    }, .{});
+    defer a.free(unsupported);
+    try std.testing.expectError(error.Conflict, d.dispatchRpc("run.steer", "", unsupported, false));
+
+    // A transient loopback close/EOF on a steer POST must transparently retry with the same idempotent ID.
+    const drop_once = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = tid, .RunID = active_id, .Text = "drop once" }, .{});
+    defer a.free(drop_once);
+    const recovered = try rpc(a, d, "run.steer", drop_once);
+    defer a.free(recovered);
+    const recovered_run = try shared.protocol.parse(shared.protocol.Run, a, recovered);
+    defer recovered_run.deinit();
+    try std.testing.expectEqualStrings(active_id, recovered_run.value.ID);
+
+    const direct = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = tid, .RunID = active_id, .Text = "direct guidance" }, .{});
+    defer a.free(direct);
+    const response = try rpc(a, d, "run.steer", direct);
+    defer a.free(response);
+    const same = try shared.protocol.parse(shared.protocol.Run, a, response);
+    defer same.deinit();
+    try std.testing.expectEqualStrings(active_id, same.value.ID);
+
+    const send = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = tid, .Text = "queued guidance" }, .{});
+    defer a.free(send);
+    const queued = try rpc(a, d, "run.send", send);
+    defer a.free(queued);
+    const item = try shared.protocol.parse(shared.protocol.Run, a, queued);
+    defer item.deinit();
+    try std.testing.expectEqualStrings("queued", item.value.State);
+
+    const stale = try std.json.Stringify.valueAlloc(a, .{ .RunID = item.value.ID, .Mode = "steer", .ActiveRunID = "stale" }, .{});
+    defer a.free(stale);
+    try std.testing.expectError(error.Conflict, d.dispatchRpc("run.promote", "", stale, false));
+    const promote = try std.json.Stringify.valueAlloc(a, .{ .RunID = item.value.ID, .Mode = "steer", .ActiveRunID = active_id }, .{});
+    defer a.free(promote);
+    // A 409 must leave the original run queued. A manual retry uses the same inbox ID.
+    try std.testing.expectError(error.Conflict, d.dispatchRpc("run.promote", "", promote, false));
+    try waitRunState(a, d, item.value.ID, "queued");
+    const accepted = try rpc(a, d, "run.promote", promote);
+    defer a.free(accepted);
+    try std.testing.expect(std.mem.indexOf(u8, accepted, "\"Mode\":\"steer\"") != null);
+    try waitRunState(a, d, item.value.ID, "cancelled");
+    try waitRunState(a, d, active_id, "completed");
+    try std.testing.expect(!d.canSteerRun(active_id));
+    try std.testing.expectError(error.Conflict, d.dispatchRpc("run.steer", "", direct, false));
+
+    const log = try readLogAlloc(a, log_dir, "requests.jsonl");
+    defer a.free(log);
+    const dropped = try readLogAlloc(a, log_dir, "dropped");
+    defer a.free(dropped);
+    try std.testing.expect(dropped.len > 0);
+    try std.testing.expectEqual(2, countOf(log, dropped));
+    const rejected = try readLogAlloc(a, log_dir, "rejected");
+    defer a.free(rejected);
+    try std.testing.expect(rejected.len > 0);
+    try std.testing.expectEqual(2, countOf(log, rejected));
+    try std.testing.expectEqual(1, countOf(log, "\"POST\",\"/api/session\""));
+    try std.testing.expectEqual(6, countOf(log, "\"POST\",\"/api/session/ses_fake1/prompt\""));
+    const timeline = blk: {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        break :blk try d.store.queryThreadTimelineRaw(tid, 0, 200);
+    };
+    defer a.free(timeline);
+    try std.testing.expectEqual(3, countOf(timeline, "\"Kind\":\"steer\""));
+    try std.testing.expectEqual(1, countOf(timeline, "followed drop once"));
+    try std.testing.expectEqual(1, countOf(timeline, "followed direct guidance"));
+    try std.testing.expectEqual(1, countOf(timeline, "followed queued guidance"));
 }

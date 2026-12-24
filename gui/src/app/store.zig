@@ -1,6 +1,7 @@
 const std = @import("std");
 const ipc = @import("ipc_client.zig");
 const worker = @import("worker.zig");
+const HistoryCache = @import("history.zig").Cache;
 const p = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 const Parsed = std.json.Parsed;
@@ -47,7 +48,7 @@ pub fn isOlderBuild(running: []const u8, current: []const u8) bool {
 
 // Entries contain strings, slices, nullable values and nested records. Retained
 // rows need new ownership when replacing the previous snapshot's parse arena.
-fn copyRow(a: Allocator, value: anytype) Allocator.Error!@TypeOf(value) {
+pub fn copyRow(a: Allocator, value: anytype) Allocator.Error!@TypeOf(value) {
     const T = @TypeOf(value);
     return switch (@typeInfo(T)) {
         .pointer => |ptr| blk: {
@@ -195,7 +196,12 @@ pub const AppStore = struct {
     has_older: bool = false,
     loading_older: bool = false,
     oldest_seq: i64 = 0,
-    pending_history: ?u64 = null,
+    // Only the selected chat sees the prefix. Snapshots and event cursors
+    // always operate on the live tail.
+    history_cache: ?*HistoryCache = null,
+    pending_whole: ?u64 = null,
+    history_failed: bool = false,
+    history_requested: bool = false,
     timeline_rows: std.ArrayList(p.Entry) = .empty,
     // Both navigation bars need this on every animation frame. Update it
     // alongside the owned rows, including replacements and older pages.
@@ -306,6 +312,7 @@ pub const AppStore = struct {
     }
     pub fn deinit(self: *AppStore) void {
         self.discardLastLive();
+        self.resetHistoryCache();
         inline for (.{ "snapshot", "settings", "cli_capabilities", "storage", "usage", "daemon" }) |f|
             if (@field(self, f)) |parsed| parsed.deinit();
         self.clearV2Domains();
@@ -320,6 +327,69 @@ pub const AppStore = struct {
         self.edit_arena.deinit();
         self.nav_markers_arena.deinit();
     }
+    fn resetHistoryCache(self: *AppStore) void {
+        if (self.history_cache != null or self.history_failed) self.mark(.{ .chat = true });
+        if (self.history_cache) |cache| cache.release();
+        self.history_cache = null;
+        self.history_requested = false;
+        self.history_failed = false;
+        self.pending_whole = null;
+        self.loading_older = false;
+    }
+
+    fn startHistory(self: *AppStore, queue: *ipc.AsyncWorker) void {
+        if (!self.connected or self.history_requested or self.snapshot == null or
+            self.bootstrap_hydrated or self.timeline_pending or !self.has_older or
+            self.oldest_seq <= 0 or self.active_thread.len == 0) return;
+        self.history_requested = true;
+        self.history_failed = false;
+        self.pending_whole = queue.loadHistory(self.active_thread, self.oldest_seq) catch {
+            self.history_failed = true;
+            self.mark(.{ .chat = true });
+            return;
+        };
+        self.loading_older = true;
+    }
+
+    /// Navigation waits for the same complete result as initial selection.
+    /// Only an explicit retry can restart a failed read.
+    pub fn requestHistory(self: *AppStore, queue: *ipc.AsyncWorker) void {
+        if (self.history_failed and self.connected) {
+            self.history_requested = false;
+            self.mark(.{ .chat = true });
+        }
+        self.startHistory(queue);
+    }
+
+    fn updateTimelineFloor(self: *AppStore, has_older: bool) void {
+        const previous = self.oldest_seq;
+        self.has_older = has_older;
+        self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
+        if (!has_older or previous != self.oldest_seq) self.resetHistoryCache();
+    }
+
+    fn invalidateEditedHistory(self: *AppStore, rows: []const p.Entry, is_delta: bool) void {
+        // The live delta index deliberately excludes older rows. A rare
+        // status/edit event below the floor must also refresh the prefix.
+        if (!is_delta or (!self.history_requested and self.history_cache == null)) return;
+        for (rows) |row| {
+            if (row.Seq <= 0 or row.Seq >= self.oldest_seq) continue;
+            self.resetHistoryCache();
+            self.mark(.{ .chat = true });
+            return;
+        }
+    }
+
+    /// The view borrows the live tail for this frame. The prefix is already
+    /// decoded in chronological order and never becomes part of a snapshot.
+    pub fn historyView(self: *const AppStore, view: *AppStore) !*const AppStore {
+        const cache = self.history_cache orelse return self;
+        view.* = self.*;
+        view.timeline = try cache.withLive(self.timeline);
+        view.has_older = false;
+        return view;
+    }
+
     fn clearNavMarkers(self: *AppStore) void {
         _ = self.nav_markers_arena.reset(.{ .retain_with_limit = 64 * 1024 });
         self.nav_markers = &.{};
@@ -502,8 +572,7 @@ pub const AppStore = struct {
             self.has_older = false;
         }
         self.clearNavMarkers();
-        self.loading_older = false;
-        self.pending_history = null;
+        self.resetHistoryCache();
         self.oldest_seq = if (self.timeline.len == 0) 0 else self.timeline[0].Seq;
         self.timeline_cutoff = 0;
         self.bootstrap_hydrated = false;
@@ -745,6 +814,7 @@ pub const AppStore = struct {
             return;
         }
         const fresh_timeline: []const p.Entry = next.value.Timeline orelse &.{};
+        self.invalidateEditedHistory(fresh_timeline, next.value.TimelineDelta);
         const run_count = self.activeRunCount(next.value.Runs orelse &.{});
         const plan = self.analyzeTimeline(fresh_timeline, next.value.TimelineDelta, next.value.HasOlder);
 
@@ -820,8 +890,7 @@ pub const AppStore = struct {
         self.timeline_cutoff = self.snapshot.?.value.CutoffSeq;
         if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
         self.timeline = self.timeline_rows.items;
-        self.has_older = plan.next_has_older;
-        self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
+        self.updateTimelineFloor(plan.next_has_older);
         if (self.last_live) |saved| {
             if (self.liveEpoch(saved.active_thread, saved.run_id) != saved.epoch) self.discardLastLive();
         }
@@ -843,6 +912,7 @@ pub const AppStore = struct {
 
         const has_timeline_seg = delta.timeline != null;
         const fresh_timeline: []const p.Entry = if (delta.timeline) |tl| (tl.value orelse &.{}) else &.{};
+        self.invalidateEditedHistory(fresh_timeline, delta.timeline_delta);
         const plan: TimelinePlan = if (has_timeline_seg)
             self.analyzeTimeline(fresh_timeline, delta.timeline_delta, delta.has_older)
         else
@@ -966,8 +1036,7 @@ pub const AppStore = struct {
         self.timeline_cutoff = delta.cutoff_seq;
         if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
         self.timeline = self.timeline_rows.items;
-        self.has_older = plan.next_has_older;
-        self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
+        self.updateTimelineFloor(plan.next_has_older);
         if (self.last_live) |saved| {
             if (self.liveEpoch(saved.active_thread, saved.run_id) != saved.epoch) self.discardLastLive();
         }
@@ -985,6 +1054,7 @@ pub const AppStore = struct {
         self.event_cursor = ev.seq;
         if (gap) {
             self.timeline_cutoff = 0;
+            self.resetHistoryCache();
             self.known_revs = @splat(0);
             self.refresh_snapshot = true;
             self.mark(.{ .sidebar = true, .chat = true, .workspace = true });
@@ -1028,9 +1098,13 @@ pub const AppStore = struct {
             self.refresh_catalog = true;
         } else {
             self.event_cursor = 0;
-            self.pending_history = null;
-            self.pending_nav_markers = null;
+            // The live snapshot stays visible during a restart. Retain its
+            // matching prefix too, invalidate outstanding tickets and check
+            // the contents again after the successor's first snapshot.
+            self.pending_whole = null;
+            self.history_requested = false;
             self.loading_older = false;
+            self.pending_nav_markers = null;
         }
         self.mark(.{ .sidebar = true, .chat = true, .settings = true });
     }
@@ -1061,6 +1135,7 @@ pub const AppStore = struct {
     }
 
     fn superseded(self: *const AppStore, item: *const worker.Completion) bool {
+        if (item.whole_before > 0) return self.pending_whole != item.ticket or self.oldest_seq != item.whole_before;
         return (same(item.method, "snapshot") and self.pending_snapshot != item.ticket) or
             (same(item.method, "thread.markers") and self.pending_nav_markers != item.ticket);
     }
@@ -1073,12 +1148,29 @@ pub const AppStore = struct {
     fn consumeCurrent(self: *AppStore, item: *const worker.Completion, decoded_opt: ?*worker.Decoded) !void {
         if (self.pending_snapshot == item.ticket) self.pending_snapshot = null;
         if (self.pending_nav_markers == item.ticket) self.pending_nav_markers = null;
-        if (same(item.method, "history")) {
-            if (self.pending_history != item.ticket) return;
-            self.pending_history = null;
+        if (item.whole_before > 0) {
+            self.pending_whole = null;
             self.loading_older = false;
+            const cache = item.outcome.history_loaded catch {
+                self.resetHistoryCache();
+                self.history_requested = true;
+                self.history_failed = true;
+                self.mark(.{ .chat = true });
+                return;
+            };
+            if (!self.has_older or cache.before != self.oldest_seq) return;
+            if (self.history_cache) |old| {
+                if (old.sameContents(cache)) return;
+                old.release();
+            }
+            self.history_cache = cache.retain();
+            self.mark(.{ .chat = true });
+            return;
         }
+        // A history RPC for a drawer is consumed by its own desktop callback.
+        if (same(item.method, "history")) return;
         switch (item.outcome) {
+            .history_loaded => unreachable,
             .pending => unreachable,
             .connection => |err| {
                 self.setOnline(err == null);
@@ -1102,6 +1194,7 @@ pub const AppStore = struct {
                     // A restarted/recreated daemon database can emit sequences lower than
                     // our cursor; reset cursors and force a full snapshot resync.
                     if (max_seq > 0 and max_seq < self.event_cursor) {
+                        self.resetHistoryCache();
                         self.event_cursor = 0;
                         self.timeline_cutoff = 0;
                         self.known_revs = @splat(0);
@@ -1130,50 +1223,26 @@ pub const AppStore = struct {
                     return;
                 }
                 if (same(item.method, "run.send")) return self.acceptSentRun(result.response.value.result.bytes);
-                if (same(item.method, "snapshot") or same(item.method, "history")) {
+                if (same(item.method, "snapshot")) {
                     const scope = try p.parse(p.HistoryParams, self.allocator, item.params_json);
                     defer scope.deinit();
                     if (!same(self.active_thread, scope.value.ThreadID)) return;
-                    if (same(item.method, "snapshot")) {
-                        if (decoded_opt != null and decoded_opt.?.* == .snapshot_v2) {
-                            const taken = decoded_opt.?.snapshot_v2;
+                    if (decoded_opt != null and decoded_opt.?.* == .snapshot_v2) {
+                        const taken = decoded_opt.?.snapshot_v2;
+                        decoded_opt.?.* = .none;
+                        try self.applySnapshotV2(taken, scope.value.ThreadID);
+                    } else if (result.codec == .raw_segments) {
+                        const decoded_v2 = try worker.decodeRawSegments(self.allocator, result.response.value.result.bytes);
+                        try self.applySnapshotV2(decoded_v2, scope.value.ThreadID);
+                    } else {
+                        const parsed = if (decoded_opt != null and decoded_opt.?.* == .snapshot) blk: {
+                            const taken = decoded_opt.?.snapshot;
                             decoded_opt.?.* = .none;
-                            try self.applySnapshotV2(taken, scope.value.ThreadID);
-                        } else if (result.codec == .raw_segments) {
-                            const decoded_v2 = try worker.decodeRawSegments(self.allocator, result.response.value.result.bytes);
-                            try self.applySnapshotV2(decoded_v2, scope.value.ThreadID);
-                        } else {
-                            const parsed = if (decoded_opt != null and decoded_opt.?.* == .snapshot) blk: {
-                                const taken = decoded_opt.?.snapshot;
-                                decoded_opt.?.* = .none;
-                                break :blk taken;
-                            } else try result.decode(p.Snapshot, self.allocator);
-                            try self.applySnapshot(parsed, scope.value.ThreadID);
-                        }
-                        if (!was_online and self.event_cursor <= self.timeline_cutoff) self.refresh_snapshot = false;
-                    } else if (self.snapshot) |*snap| {
-                        if (scope.value.Before != self.oldest_seq or !self.has_older) return;
-                        // parse_options owns all strings. Decode directly into the
-                        // timeline's arena instead of deep-copying every page twice.
-                        const history = try std.json.parseFromSliceLeaky(p.History, self.timeline_arena.allocator(), result.response.value.result.bytes, p.parse_options);
-                        const entries = history.Entries orelse &.{};
-                        const count = for (entries, 0..) |row, i| {
-                            if (row.Seq >= scope.value.Before) break i;
-                        } else entries.len;
-                        if (count > 0) {
-                            try self.promoteEdit();
-                            try self.timeline_index.ensureTotalCapacity(self.allocator, @intCast(self.timeline_rows.items.len + count));
-                            try self.timeline_rows.insertSlice(self.allocator, 0, entries[0..count]);
-                            for (entries[0..count]) |entry| self.timeline_agent_count += entry.agentCount();
-                            self.rebuildTimelineIndex() catch unreachable;
-                        }
-                        self.timeline = self.timeline_rows.items;
-                        snap.value.Timeline = self.timeline;
-                        self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
-                        self.has_older = history.HasOlder and self.oldest_seq < scope.value.Before;
-                        snap.value.HasOlder = self.has_older;
-                        self.mark(.{ .chat = true });
+                            break :blk taken;
+                        } else try result.decode(p.Snapshot, self.allocator);
+                        try self.applySnapshot(parsed, scope.value.ThreadID);
                     }
+                    if (!was_online and self.event_cursor <= self.timeline_cutoff) self.refresh_snapshot = false;
                 } else inline for (.{
                     .{ "ping", "daemon", p.ConnectInfo, "connect_info" },
                     .{ "settings.get", "settings", p.SettingsState, "settings" },
@@ -1244,6 +1313,7 @@ pub const AppStore = struct {
             self.pending_nav_markers = try queue.submitSelection(.@"thread.markers", body);
             self.refresh_nav_markers = false;
         }
+        if (self.timeline_cutoff > 0 or self.pending_snapshot == null) self.startHistory(queue);
     }
 
     /// The callback can inspect every completion, including daemon error details.
@@ -1668,6 +1738,30 @@ test "a late delta from before A to B to A cannot complete the new selection" {
     try std.testing.expect(store.pending_snapshot == 22 and store.timeline_pending);
     try std.testing.expectEqual(0, store.timeline.len);
     try std.testing.expectEqual(0, store.timeline_cutoff);
+}
+
+test "a failed history read does not restart on the next frame or replace a new selection" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try AppStore.init(a, "test");
+    defer store.deinit();
+    try store.select("p", "t");
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":2,"HasOlder":true,"Timeline":[{"ID":"live","Seq":65536,"Kind":"assistant","Text":"a"}]}
+    ), "t");
+    store.pending_whole = 42;
+    store.history_requested = true;
+    store.loading_older = true;
+    var result = worker.Completion{ .allocator = a, .ticket = 41, .whole_before = 65536, .method = "history", .outcome = .{ .history_loaded = error.InvalidHistoryOrder } };
+    try store.consumeCompletion(&result);
+    try t.expect(store.loading_older and !store.history_failed);
+    result.ticket = 42;
+    try store.consumeCompletion(&result);
+    try t.expect(store.history_failed and store.history_requested and !store.loading_older);
+    try t.expectEqualStrings("a", store.timeline[0].Text);
+    try store.select("p", "other");
+    try store.consumeCompletion(&result);
+    try t.expect(!store.history_failed and store.history_cache == null);
 }
 
 test "the first empty timeline completes a thread switch even when global runs are identical" {

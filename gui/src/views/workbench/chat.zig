@@ -12,7 +12,7 @@ const agents = @import("subagent_card.zig");
 const rect = b.rect;
 const w = b.w;
 const Document = struct { doc: md.Document, touched: u64 = 0, revision: ?u64 = null };
-const SizeChange = struct { index: usize, height: f32 };
+const SizeChange = struct { index: usize, height: f32, anchor: f32 = 0 };
 // Grow only the live prose, leaving the status and any queued rows at their
 // measured positions. Retargeting the same spring keeps consecutive wraps smooth.
 const ReplyWrap = struct {
@@ -588,6 +588,7 @@ pub const State = struct {
     active_turn_start: usize = 0,
     running_task: ?usize = null,
     latest_tool: ?usize = null,
+    response_wait: ResponseWait = .{},
     run_key: ?u64 = null,
     live_turn_key: ?u64 = null,
     layout_sig: u64 = 0,
@@ -600,6 +601,7 @@ pub const State = struct {
     docs: std.AutoHashMapUnmanaged(u64, Document) = .empty,
     doc_bytes: usize = 0,
     tool_cache: std.AutoHashMapUnmanaged(u64, CachedToolMeta) = .empty,
+    history_before: i64 = 0,
     agent_reports: agents.Reports = .{},
     child_tools: std.AutoHashMapUnmanaged(u64, ToolMotion) = .empty,
     expanded: Set = .empty,
@@ -765,7 +767,40 @@ pub const State = struct {
             if (s.reasoning_sources.fetchRemove(victim)) |source| a.free(source.value.bytes);
         }
     }
+    // Invalidation or replacement of the selected prefix must also prune
+    // cached controls and heights belonging to the previous history.
+    fn pruneHistoryCaches(s: *State, f: *b.Frame) !void {
+        const before = if (f.store.history_cache) |cache| cache.before else 0;
+        if (s.history_before == before) return;
+        if (s.history_before != 0) {
+            const tmp = f.c.temp();
+            var keep: Set = .empty;
+            for (f.store.timeline) |e| {
+                const key = entryKey(f.store.active_thread, e);
+                try keep.put(tmp, key, {});
+                if (isFoldableWorkRow(e)) try keep.put(tmp, toolStepKey(f, e), {});
+            }
+            for (s.segments.items) |seg| try keep.put(tmp, seg.key, {});
+            var stale: std.ArrayList(u64) = .empty;
+            inline for (.{ &s.known_entries, &s.row_heights, &s.superseded_steps, &s.tool_cache }) |cache| {
+                stale.clearRetainingCapacity();
+                var keys = cache.keyIterator();
+                while (keys.next()) |key| {
+                    if (!keep.contains(key.*)) try stale.append(tmp, key.*);
+                }
+                for (stale.items) |key| {
+                    if (comptime @TypeOf(cache) == @TypeOf(&s.tool_cache)) {
+                        var tm = cache.fetchRemove(key).?.value;
+                        f.s.allocator.free(tm.storage);
+                        tm.motion.deinit(f.s.allocator);
+                    } else _ = cache.remove(key);
+                }
+            }
+        }
+        s.history_before = before;
+    }
     fn clearToolCache(s: *State, a: std.mem.Allocator) void {
+        s.history_before = 0;
         var tools_it = s.tool_cache.valueIterator();
         while (tools_it.next()) |tm| {
             a.free(tm.storage);
@@ -1196,8 +1231,9 @@ fn botUserBubble(f: *b.Frame, key: u64, area: b.R, cap: f32, entry: b.p.Entry, c
     if (!draw) {
         var text_h: f32 = font * imessage_line_ratio;
         if (bytes.len > 0) {
-            var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = font * c.scale }, available * c.scale, .word, false);
-            defer lay.deinit();
+            var lay_ref = try c.text.layoutLinesReadOnly(c.temp(), bytes, .{ .px = font * c.scale }, available * c.scale, .word, false);
+            defer lay_ref.deinit();
+            const lay = lay_ref.get();
             text_h = @max(1, b.num(lay.lines.items.len)) * (font * imessage_line_ratio);
         }
         return text_h + 2 * imessage_pady;
@@ -2035,6 +2071,7 @@ fn segments(f: *b.Frame) !usize {
         } else s.live_agents.add(runtime, if (b.contains(task.State, "fail")) .failed else .completed);
     };
     s.latest_tool = null;
+    s.response_wait = ResponseWait.init(f.run);
     s.markdown.streaming_key = null;
     var turn_start: ?usize = null;
     var first_active: ?usize = null;
@@ -2095,7 +2132,10 @@ fn segments(f: *b.Frame) !usize {
             group_run = run_id;
             group_live = active;
         }
-        if (active) s.latest = i;
+        if (active) {
+            s.latest = i;
+            s.response_wait.observe(e);
+        }
         _ = scratch.reset(.retain_capacity);
         const tool_meta = if (isFoldableWorkRow(e)) try cachedToolMeta(f, scratch.allocator(), e, active) else null;
         const parsed_plan = if (b.same(e.Kind, "plan") or (tool_meta != null and tool_meta.?.is_plan_update))
@@ -2133,8 +2173,7 @@ fn segments(f: *b.Frame) !usize {
                     if (tm.agent_status == .running) s.latest_subagent = i;
                 }
             }
-            // A completed call still belongs to the execution phase until reasoning or a reply arrives.
-            if (active) s.latest_tool = i;
+            if (active and ResponseWait.open(e)) s.latest_tool = i;
         } else if (kind == .reasoning) {
             g.notes += 1;
             g.duration_us += elapsed(e.StartedAt, e.EndedAt);
@@ -2196,6 +2235,7 @@ fn segments(f: *b.Frame) !usize {
         if (older) s.history_arrivals.clearRetainingCapacity();
         const animate = motionAllowed(f);
         for (s.segments.items) |seg| {
+            if (f.store.history_cache != null and seg.start < entries.len and entries[seg.start].Seq < f.store.oldest_seq) continue;
             if (!s.known_entries.contains(seg.key)) {
                 try s.known_entries.put(f.s.allocator, seg.key, {});
                 if (!animate or (seg.parent_turn != 0 and s.turn_folds.contains(seg.parent_turn))) continue;
@@ -2208,6 +2248,7 @@ fn segments(f: *b.Frame) !usize {
         }
     }
     for (raw.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
+    try s.pruneHistoryCaches(f);
     return prepended;
 }
 
@@ -2332,14 +2373,15 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
             try stream.paintWaitFigure(c, rect(r.x + 10, box_y + 6, 18, 18), motionAllowed(f));
             height += box_h;
         } else {
-            var layout = try c.text.layoutLines(c.temp(), display, spec, @max(1, (r.w - 22) * c.scale), .word, false);
-            defer layout.deinit();
+            var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), display, spec, @max(1, (r.w - 22) * c.scale), .word, false);
+            defer layout_ref.deinit();
+            const layout = layout_ref.get();
             const box_h = 16 + layout.metrics.height / c.scale;
             try c.border(rect(r.x, box_y, r.w, box_h), 10, out_bg, out_border, 1);
             const first_glyph = c.scene.items.items.len;
             try layout.emitGlyphs(c.scene, (r.x + 11) * c.scale, (box_y + 8) * c.scale, c.palette.text);
             if (reveal) |track| {
-                try stream.applyLayoutReveal(c, &layout, first_glyph, track, f.s.stream_config.resolveEffect(.code), spec, 12.5);
+                try stream.applyLayoutReveal(c, layout, first_glyph, track, f.s.stream_config.resolveEffect(.code), spec, 12.5);
             }
             height += box_h;
         }
@@ -2372,7 +2414,78 @@ fn paintStop(f: *b.Frame, r: b.R, hit: w.Interaction) !void {
     try c.labelWeight(rect(cap.right() + 4, r.y, r.right() - cap.right() - 10, r.h), f.s.tr("Interrupt", "中断"), 11.5, .medium, ink, false);
 }
 
-const Activity = struct { phase: b.ui.kubai_motion.Phase, verb: []const u8, detail: []const u8 = "" };
+const Activity = struct {
+    phase: b.ui.kubai_motion.Phase,
+    verb: []const u8,
+    detail: []const u8 = "",
+    wait_seconds: ?i64 = null,
+};
+
+/// Rebuilt from this turn's rows, including parallel tools that finish out
+/// of order. A steer acknowledges input without advancing model progress.
+const ResponseWait = struct {
+    since: ?i64 = null,
+    busy: bool = false,
+    after_tool: bool = false,
+
+    fn init(run: ?b.p.Run) ResponseWait {
+        var wait: ResponseWait = .{};
+        if (run) |r| wait.advance(b.fallback(r.StartedAt, r.CreatedAt));
+        return wait;
+    }
+
+    fn open(e: b.p.Entry) bool {
+        if (e.EndedAt.len != 0) return false;
+        return switch (Status.from(e, true)) {
+            .running, .waiting, .paused => true,
+            else => false,
+        };
+    }
+
+    fn advance(self: *ResponseWait, raw: []const u8) void {
+        const at = @divFloor(timestamp(raw) orelse return, 1_000_000);
+        self.since = @max(self.since orelse at, at);
+    }
+
+    fn observe(self: *ResponseWait, e: b.p.Entry) void {
+        if (b.same(e.Kind, "steer")) return;
+        if (inputEntry(e)) {
+            self.advance(e.StartedAt);
+            return;
+        }
+        const tool = isFoldableWorkRow(e);
+        if (tool or b.same(e.Kind, "assistant") or b.same(e.Kind, "reasoning")) {
+            self.after_tool = tool;
+            if (open(e)) self.busy = true;
+            self.advance(e.EndedAt);
+        } else if (b.same(e.Kind, "plan")) self.advance(e.EndedAt);
+    }
+
+    fn activity(self: ResponseWait, f: *b.Frame) !?Activity {
+        const run = f.run orelse return null;
+        if (b.same(run.State, "cancelling")) return .{ .phase = .interrupted, .verb = f.s.tr("Stopping", "正在中断") };
+        if (!b.same(run.State, "running")) return null;
+        if (run.Retry) |retry| {
+            const label = if (retry.Attempt > 0 and retry.Attempt <= retry.Limit)
+                try std.fmt.allocPrint(f.c.temp(), "{s} ({d}/{d})", .{ f.s.tr("Reconnecting", "正在重连"), retry.Attempt, retry.Limit })
+            else
+                f.s.tr("Retrying", "正在重试");
+            return .{ .phase = .confirm, .verb = label };
+        }
+        if (self.busy) return null;
+        const seconds = if (self.since) |since| @max(0, f.s.now_unix - since) else 0;
+        // Let short thinking steps keep their normal label. A completed tool
+        // stops claiming execution immediately, even before the timer appears.
+        if (self.since != null and f.s.now_unix > 0 and !f.c.scheduler.modal_occludes_workbench)
+            f.c.scheduleRefresh(1);
+        if (!self.after_tool and seconds < 10) return null;
+        return .{
+            .phase = .thinking,
+            .verb = f.s.tr("Waiting for model response", "等待模型响应"),
+            .wait_seconds = if (seconds >= 10) seconds else null,
+        };
+    }
+};
 
 fn replying(f: *b.Frame) Activity {
     return .{ .phase = .streaming, .verb = f.s.tr("Replying", "正在回复") };
@@ -2406,6 +2519,7 @@ fn tailActivity(f: *b.Frame) !Activity {
             try std.fmt.allocPrint(f.c.temp(), "等待 {d} 个子智能体", .{s.live_agents.running});
         return .{ .phase = .tool_wait, .verb = verb, .detail = detail };
     }
+    if (try s.response_wait.activity(f)) |activity| return activity;
     if (s.latest_tool != null) return .{ .phase = .tool_shell, .verb = f.s.tr("Executing", "执行中") };
     if (s.latest) |i| {
         const e = f.store.timeline[i];
@@ -2434,6 +2548,12 @@ fn meta(f: *b.Frame, x: *f32, head: b.R, label: []const u8, ink: w.Color) !void 
     const width = @min(room - 12, 2 + try b.tnumWidth(c, label, 11.5, .medium));
     try traceLabel(c, rect(x.*, head.y, width, head.h), label, 11.5, ink);
     x.* += width + 2;
+}
+
+fn waitTime(f: *b.Frame, x: *f32, head: b.R, item: Activity) !void {
+    const seconds = item.wait_seconds orelse return;
+    const label = try std.fmt.allocPrint(f.c.temp(), "{d}{s}", .{ seconds, f.s.tr("s", " 秒") });
+    try meta(f, x, head, label, f.c.palette.text_muted);
 }
 
 // Return the space left for the disclosure or activity beside this chip.
@@ -2521,6 +2641,8 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
     const in_r = if (progress < 1) rect(r.x, r.y + 4.0 * (1 - progress), r.w, r.h) else r;
     if (shimmer and moving) {
         try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), in_r, text, size, weight, color, c.palette.run_accent, true);
+    } else if (shimmer) {
+        try b.composer.drawTnumLabel(c, in_r, text, size, weight, false, color);
     } else try c.labelWeight(in_r, text, size, weight, color, false);
 }
 
@@ -2633,6 +2755,7 @@ fn paintStatusLabel(f: *b.Frame, key: u64, area: b.R, item: Activity, waiting: b
     const lead = rect(area.x + label_offset, area.y, width, area.h);
     try traceText(f, key, lead, item.verb, 12.5, weight, if (waiting) c.palette.wait_accent else c.palette.text_muted, !waiting, true);
     var x = lead.right();
+    try waitTime(f, &x, area, item);
     try avatarStrip(f, &x, area, item, !waiting);
     try traceDetail(f, key, x, area, item, 12, !waiting);
 }
@@ -2762,8 +2885,9 @@ fn nowLine(f: *b.Frame, r: b.R) !f32 {
 
 fn traceLabel(c: *b.C, r: b.R, bytes: []const u8, size: f32, ink: w.Color) !void {
     if (r.isEmpty()) return;
-    var layout = try c.text.layoutLines(c.temp(), bytes, .{ .px = size * c.scale, .tnum = true, .weight = .medium }, r.w * c.scale, .none, true);
-    defer layout.deinit();
+    var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), bytes, .{ .px = size * c.scale, .tnum = true, .weight = .medium }, r.w * c.scale, .none, true);
+    defer layout_ref.deinit();
+    const layout = layout_ref.get();
     try layout.emitGlyphs(c.scene, r.x * c.scale, (r.y + r.h / 2) * c.scale - layout.line_height / 2, ink);
 }
 
@@ -3005,6 +3129,7 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     if (active) try traceText(f, b.keyId(b.id("trace.now.label"), f.run.?.ID), lead, label, 12.5, weight, if (moving) c.palette.text_muted else c.palette.wait_accent, moving, true) else try b.composer.drawTnumLabel(c, lead, label, 12.5, weight, false, c.palette.text_muted);
     var x = lead.right();
     if (active) {
+        try waitTime(f, &x, bar, item);
         try avatarStrip(f, &x, bar, item, moving);
         try meta(f, &x, bar, count, c.palette.text_muted);
         if (g.edits > 0) try meta(f, &x, bar, try countLabel(f, .edits, g.edits), c.palette.text_muted);
@@ -3503,6 +3628,26 @@ fn isSideWorkKind(kind: []const u8) bool {
     return b.same(kind, "reasoning") or b.same(kind, "tool") or b.same(kind, "subagent") or b.same(kind, "trace");
 }
 
+fn sideActivity(f: *b.Frame, conv: SideConversation) !?Activity {
+    var wait = ResponseWait.init(f.run);
+    // Native child steps may omit run IDs. The last prompt starts their turn.
+    var start = conv.entries.len;
+    while (start > 0) {
+        start -= 1;
+        const e = conv.entries[start];
+        if (inputEntry(e) and !b.same(e.Kind, "steer")) break;
+    }
+    for (conv.entries[start..]) |e| {
+        if (conv.child_run) |run| {
+            if (e.RunID.len > 0 and !b.same(e.RunID, run.ID)) continue;
+        }
+        if (!hiddenEntry(e)) wait.observe(e);
+    }
+    if (try wait.activity(f)) |status| return status;
+    if (wait.busy) return null;
+    return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中") };
+}
+
 fn sideEntryKey(base: u64, e: b.p.Entry, idx: usize) u64 {
     if (e.ID.len > 0) return b.keyId(base, e.ID);
     if (e.Seq > 0) return w.childId(base, @intCast(e.Seq));
@@ -3515,8 +3660,9 @@ fn paintSideCallout(f: *b.Frame, r: b.R, text: []const u8, is_error: bool) !f32 
     const bg = if (is_error) p.danger_surface else p.surface;
     const bd = if (is_error) b.ui.theme.withAlpha(p.danger, 0.35) else p.border_subtle;
     const ink = if (is_error) p.danger else p.text_muted;
-    var lay = try c.text.layoutLines(c.temp(), text, .{ .px = 12.5 * c.scale }, @max(40, r.w - 42) * c.scale, .word, false);
-    defer lay.deinit();
+    var lay_ref = try c.text.layoutLinesReadOnly(c.temp(), text, .{ .px = 12.5 * c.scale }, @max(40, r.w - 42) * c.scale, .word, false);
+    defer lay_ref.deinit();
+    const lay = lay_ref.get();
     const h = @max(@as(f32, 34), 16 + b.num(lay.lines.items.len) * lay.line_height / c.scale);
     const box_r = rect(r.x, r.y, r.w, h);
     if (!box_r.intersect(c.layer.clip).isEmpty()) {
@@ -3541,10 +3687,10 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
     const rt = b.fallback(conv.runtime, f.thread.Runtime);
     const entries = conv.entries;
     var ask_replies: ask_card.ReplyLinks = .empty;
-    try ask_card.indexReplies(&ask_replies, c.temp(), c.temp(), entries);
+    try ask_card.indexReplies(&ask_replies, c.temp(), c.temp(), entries, null);
     var height: f32 = 4;
 
-    if (entries.len == 0) {
+    if (entries.len == 0 and (f.run == null or f.run.?.Retry == null)) {
         const hint = if (conv.running) f.s.tr("Waiting for subagent output…", "等待子智能体输出…") else f.s.tr("No messages yet", "暂无对话内容");
         if (conv.running and f.s.stream_config.wait_figure) {
             try stream.paintWaitFigure(c, rect(r.x + 2, r.y + height + 3, 18, 18), motionAllowed(f));
@@ -3783,17 +3929,10 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
 
     // Live activity strip while running (matches main chat's active pulse strip).
     if (conv.running) {
-        const last = entries[entries.len - 1];
-        const waiting_next = inputEntry(last) or last.EndedAt.len > 0;
-        if (waiting_next) {
+        if (try sideActivity(f, conv)) |item| {
             const act_r = rect(r.x, r.y + height, r.w, 26);
             if (!act_r.intersect(c.layer.clip).isEmpty()) {
-                const icon_r = rect(act_r.x + 2, act_r.y + 3, 20, 20);
-                const moving = motionAllowed(f);
-                try b.live_shimmer.paintActivity(f, icon_r, 13, .brain, moving);
-                const verb = if (isFoldableWorkRow(last)) f.s.tr("Executing", "执行中") else f.s.tr("Thinking", "思考中");
-                const vw = @min(@max(0, act_r.w - 32), 2 + try b.tnumWidth(c, verb, 12.5, .medium));
-                try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "side.live"), rect(act_r.x + 28, act_r.y, vw, act_r.h), verb, 12.5, .medium, c.palette.text_muted, c.palette.run_accent, moving);
+                try paintStatusLabel(f, b.keyId(key, "side.live"), act_r, item, item.phase == .confirm);
             }
             height += 28;
         }
@@ -3807,7 +3946,7 @@ fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final
     const s = &f.s.timeline;
     const pacer = try paced(f, .{ .key = key, .start = 0, .end = 0, .live = live }, text);
     const doc = try document(f, key, text[0..pacer.shown]);
-    const reveal = revealFor(f, pacer, r.y < c.layer.clip.bottom());
+    const reveal = revealFor(f, pacer.pacer, r.y < c.layer.clip.bottom());
     const height = try render.paintProse(f, key, doc, r, true, &s.markdown, f.s.chat_font_size, c.palette.text, .{ .reveal = reveal });
     if (!final or live) return height;
     const id = w.childId(key, b.id("message.copy"));
@@ -3969,6 +4108,56 @@ const ChatTestView = struct {
         return false;
     }
 };
+
+test "one tool-heavy turn crossing the snapshot boundary has no history buttons or split header" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Seq":5000,"ID":"live","Kind":"tool","RunID":"run","Title":"shell","Text":"pwd","Status":"completed"},
+        \\{"Seq":5001,"ID":"msg","Kind":"assistant","RunID":"run","Text":"Done"}]}
+    ), "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 740, 560, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expect(!s.history_slot and !earlierAction(&f));
+    const Source = struct {
+        pub fn read(_: @This(), before: i64) !std.json.Parsed(b.p.History) {
+            try std.testing.expectEqual(5000, before);
+            return b.p.parse(b.p.History, std.testing.allocator,
+                \\{"Entries":[{"Seq":1,"ID":"question","RunID":"run","Kind":"input","Text":"one prompt"},
+                \\{"Seq":2,"ID":"old","Kind":"tool","RunID":"run","Title":"shell","Text":"ls","Status":"completed"}]}
+            );
+        }
+    };
+    const Cache = @typeInfo(@TypeOf(store.history_cache.?)).pointer.child;
+    store.history_cache = try Cache.collect(a, 5000, Source{}, .{});
+    store.dirty_chat += 1;
+    var view: b.Store = undefined;
+    f.store = try store.historyView(&view);
+    try t.advance(33);
+    try std.testing.expect(!s.history_slot and !earlierAction(&f));
+    try std.testing.expectEqual(4, f.store.timeline.len);
+    var turns: usize = 0;
+    for (s.segments.items) |g| if (g.kind == .turn) {
+        turns += 1;
+        try std.testing.expectEqual(2, g.calls);
+    };
+    try std.testing.expectEqual(1, turns);
+    s.list.setStickToBottom(true);
+    try t.advance(33);
+    try std.testing.expectEqual(4, (try store.historyView(&view)).timeline.len);
+    try std.testing.expectEqual(2, store.timeline.len);
+}
 
 test "a submitted choice replaces just its question and never adds a user bubble" {
     const a = std.testing.allocator;
@@ -4200,6 +4389,41 @@ test "an inline choice keeps only explicit answer parts outside the completed tu
     try std.testing.expectEqual(9, s.usage.get(7).?);
 }
 
+test "scrolling across settled history does not retain per-message reveal tracks" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 860, 480, false);
+    defer tester.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var frame = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    try tester.ctx.beginFrame(860, 480, 1, 1.0);
+    const s = &work.timeline;
+    try s.segments.append(a, .{ .key = 999, .start = 9, .end = 10 });
+    const src = "原始消息 **done**";
+    for (1..401) |key| {
+        const p = try paced(&frame, .{ .key = key, .start = 0, .end = 1 }, src);
+        try t.expectEqual(src.len, p.shown);
+        try t.expect(!p.active(0));
+        try t.expect(revealFor(&frame, p.pacer, true) == null);
+    }
+    try t.expectEqual(0, s.streams.count());
+    var g = Segment{ .key = 3, .start = 0, .end = 1, .live = true };
+    const live = try paced(&frame, g, src);
+    try t.expect(live.pacer != null and s.streams.count() == 1);
+    _ = try tester.ctx.finishFrame(false);
+    try tester.ctx.beginFrame(860, 480, 1, 1.02);
+    g.live = false;
+    const finished = try paced(&frame, g, src ++ "!");
+    try t.expectEqual(src.len + 1, finished.shown);
+    try t.expect(!finished.active(0));
+    try t.expect((try paced(&frame, s.segments.getLast(), src)).pacer != null);
+    try t.expectEqual(2, s.streams.count());
+    _ = try tester.ctx.finishFrame(false);
+}
+
 test "tool refresh owns provider labels and document eviction keeps the current frame" {
     const t = std.testing;
     const a = t.allocator;
@@ -4242,7 +4466,95 @@ test "tool refresh owns provider labels and document eviction keeps the current 
     try t.expectEqual(0, work.timeline.docs.count());
 }
 
-test "tool bursts keep one execution label and animate each new call once" {
+test "model wait uses the last completion across a steer and retry follows the selected run" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    work.now_unix = @divFloor(timestamp("2026-12-22T10:26:02Z").?, 1_000_000);
+    const tester = try b.ui.tester.Tester.init(a, 652, 560, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(ChatTestView.draw, &f);
+    const start =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"},{"ID":"b","ProjectID":"p"}],
+        \\"Runs":[{"ThreadID":"a","ID":"r","State":"running","StartedAt":"2026-12-22T10:17:41Z"}],
+        \\"Timeline":[{"Seq":1,"ID":"q","Kind":"input","RunID":"r","Text":"Start"},
+        \\{"Seq":2,"ID":"a1","Kind":"tool","RunID":"r","Title":"Shell","Status":"completed","EndedAt":"2026-12-22T10:24:02Z"},
+        \\{"Seq":3,"ID":"a2","Kind":"tool","RunID":"r","Title":"Read","Status":"completed","EndedAt":"2026-12-22T10:23:59Z"},
+        \\{"Seq":4,"ID":"u","Kind":"steer","RunID":"r","Status":"acknowledged","Text":"Keep going","StartedAt":"2026-12-22T10:25:48Z"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start), "a");
+    try tester.frame();
+    const waiting = try tailActivity(&f);
+    try t.expectEqualStrings("等待模型响应", waiting.verb);
+    try t.expectEqual(120, waiting.wait_seconds.?);
+    try t.expect(ChatTestView.visible(tester, b.id("trace.stop")));
+    try t.expect(tester.ctx.next_wake_at > tester.ctx.now);
+    work.now_unix += 1;
+    try tester.advance(1000);
+    try t.expectEqual(121, (try tailActivity(&f)).wait_seconds.?);
+
+    var child_rows = [_]b.p.Entry{
+        .{ .RunID = "old", .Kind = "tool", .Status = "running" },
+        .{ .RunID = "r", .Kind = "tool", .Status = "inProgress" },
+        .{ .RunID = "r", .Kind = "tool", .Status = "completed", .EndedAt = "2026-12-22T10:25:54Z" },
+        .{ .RunID = "r", .Kind = "usage", .EndedAt = "2026-12-22T10:26:01Z" },
+    };
+    const side = SideConversation{ .entries = &child_rows, .child_run = f.run, .runtime = "codex", .running = true };
+    try t.expect(try sideActivity(&f, side) == null);
+    child_rows[1].Status = "completed";
+    child_rows[1].EndedAt = "2026-12-22T10:25:51Z";
+    const short_wait = (try sideActivity(&f, side)).?;
+    try t.expectEqualStrings("等待模型响应", short_wait.verb);
+    try t.expect(short_wait.wait_seconds == null);
+    work.now_unix += 1;
+    try t.expectEqual(10, (try sideActivity(&f, side)).?.wait_seconds.?);
+
+    try store.applySnapshotV2(.{ .runs = try b.p.parse(?[]const b.p.Run, a,
+        \\[{"ThreadID":"a","ID":"r","State":"running","Retry":{"Attempt":1,"Limit":5}}]
+    ) }, "a");
+    try tester.advance(16);
+    try t.expectEqualStrings("正在重连 (1/5)", (try tailActivity(&f)).verb);
+    try t.expect(ChatTestView.visible(tester, b.id("trace.stop")));
+    try store.applySnapshotV2(.{ .runs = try b.p.parse(?[]const b.p.Run, a,
+        \\[{"ThreadID":"a","ID":"r","State":"running","Retry":{}}]
+    ) }, "a");
+    try tester.advance(16);
+    try t.expectEqualStrings("正在重试", (try tailActivity(&f)).verb);
+    work.language = .en;
+    try store.applySnapshotV2(.{
+        .runs = try b.p.parse(?[]const b.p.Run, a,
+            \\[{"ThreadID":"a","ID":"r","State":"running"},{"ThreadID":"b","ID":"other","State":"running","Retry":{"Attempt":2,"Limit":3}}]
+        ),
+        .timeline_delta = true,
+        .timeline = try b.p.parse(?[]const b.p.Entry, a,
+            \\[{"Seq":5,"ID":"reply","Kind":"assistant","RunID":"r","Status":"inProgress","Text":"Resumed."}]
+        ),
+    }, "a");
+    try tester.advance(16);
+    try t.expectEqualStrings("Replying", (try tailActivity(&f)).verb);
+    try store.select("p", "b");
+    try tester.advance(16);
+    try t.expect(!work.timeline.show_now);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"b","ProjectID":"p"}],"Runs":[{"ThreadID":"b","ID":"other","State":"cancelling","Retry":{"Attempt":2,"Limit":3}}]}
+    ), "b");
+    try tester.advance(16);
+    try t.expectEqualStrings("Stopping", (try tailActivity(&f)).verb);
+    try store.applySnapshotV2(.{ .runs = try b.p.parse(?[]const b.p.Run, a, "[]") }, "b");
+    try tester.advance(16);
+    try t.expect(f.run == null and !work.timeline.show_now);
+    try t.expect(!ChatTestView.visible(tester, b.id("trace.stop")));
+}
+
+test "tool bursts show execution only for active calls and animate each new call once" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "test");
     defer store.deinit();
@@ -4270,7 +4582,7 @@ test "tool bursts keep one execution label and animate each new call once" {
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, first ++ "]}"), "a");
     try t.frame();
     try std.testing.expectEqual(0, arrivals.count());
-    try std.testing.expectEqualStrings("执行中", (try tailActivity(&f)).verb);
+    try std.testing.expectEqualStrings("等待模型响应", (try tailActivity(&f)).verb);
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, batch ++ "]}"), "a");
     try t.advance(16);
     const activity = try tailActivity(&f);
@@ -4643,14 +4955,28 @@ fn motionAllowed(f: *b.Frame) bool {
     return true;
 }
 
-fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
+const PacedText = struct {
+    shown: usize,
+    pacer: ?*stream.StreamPacer = null,
+
+    fn active(text: PacedText, now: f64) bool {
+        return if (text.pacer) |p| p.active(now) else false;
+    }
+};
+
+fn paced(f: *b.Frame, g: Segment, src: []const u8) !PacedText {
     const s = &f.s.timeline;
+    const is_superseded = !g.live and s.segments.items.len > 0 and g.key != s.segments.items[s.segments.items.len - 1].key;
+    // Historical messages always snap to their full length. Scrolling past
+    // one must not allocate a reveal track or exclude it from layout caching.
+    // A previously live track still needs the normal final step.
+    if (is_superseded and !s.streams.contains(g.key)) return .{ .shown = src.len };
     const slot = try s.streams.getOrPut(f.s.allocator, g.key);
     const p = slot.value_ptr;
     if (!slot.found_existing) p.* = .{};
     // Guard against double-stepping within the same frame (pre-measurement + row paint),
     // which would otherwise advance p.shown a second time when p.carry >= 1.
-    if (slot.found_existing and f.c.serial != 0 and p.stepped_serial == f.c.serial) return p;
+    if (slot.found_existing and f.c.serial != 0 and p.stepped_serial == f.c.serial) return .{ .shown = p.shown, .pacer = p };
     if (s.docs.getPtr(g.key)) |cached| {
         if (cached.revision != f.store.dirty_chat and p.shown > 0 and !std.mem.startsWith(u8, src, cached.doc.source)) {
             const common = @min(src.len, cached.doc.source.len, p.shown);
@@ -4663,7 +4989,6 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
             p.carry = 0;
         }
     }
-    const is_superseded = !g.live and s.segments.items.len > 0 and g.key != s.segments.items[s.segments.items.len - 1].key;
     const arrived = if (s.arrival_times.get(g.key)) |at| f.c.now - at < 1.5 else false;
     // An entry already present when a thread first mounts (or hydrated from the cold-start
     // bootstrap cache before live reconciliation) must show its received text immediately
@@ -4675,10 +5000,11 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     const now = @max(p.last_at orelse 0, b.live_shimmer.indicatorTime(f, f.c.now));
     p.stepWithConfig(now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded or seed_existing, f.s.stream_config, ctx, true);
     p.stepped_serial = f.c.serial;
-    return p;
+    return .{ .shown = p.shown, .pacer = p };
 }
 
-fn revealFor(f: *b.Frame, p: *stream.StreamPacer, visible: bool) ?*const stream.StreamReveal {
+fn revealFor(f: *b.Frame, tracker: ?*stream.StreamPacer, visible: bool) ?*const stream.StreamReveal {
+    const p = tracker orelse return null;
     const c = f.c;
     if (p.active(c.now) and visible) {
         if (!c.paused()) c.animateAmbient();
@@ -4792,8 +5118,9 @@ const ReasoningProse = struct {
 fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction, open: bool, progress: f32, child: ?b.p.Entry) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
-    const label = if (g.live) f.s.tr("Thinking…", "思考中") else if (g.duration_us >= 1000000) try timeLabel(f, @divTrunc(g.duration_us, 1000000), "Thought for", "思考了") else f.s.tr("Thought", "已思考");
-    const caption = if (g.notes > 1) try std.fmt.allocPrint(c.temp(), "{s} · {d} {s}", .{ label, g.notes, f.s.tr("notes", "段") }) else label;
+    const status = if (g.live and child == null) try s.response_wait.activity(f) else null;
+    const label = if (status) |item| item.verb else if (g.live) f.s.tr("Thinking…", "思考中") else if (g.duration_us >= 1000000) try timeLabel(f, @divTrunc(g.duration_us, 1000000), "Thought for", "思考了") else f.s.tr("Thought", "已思考");
+    const caption = if (g.notes > 1 and status == null) try std.fmt.allocPrint(c.temp(), "{s} · {d} {s}", .{ label, g.notes, f.s.tr("notes", "段") }) else label;
     if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(head, 6, b.ui.theme.withAlpha(c.palette.text, 0.035));
     const settle_key = b.keyId(g.key, "reason.settle");
     const target: f32 = if (g.live) 0 else 1;
@@ -4815,9 +5142,11 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, b.live_shimmer.indicatorTime(f, c.workbench_time), cols, 1.0, thinking_moving);
     const width = @min(@max(0, head.w - 46), try b.tnumWidth(c, caption, 12, b.weight(540)));
     try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
-    const chevron = rect(r.x + width + 34, r.y + 6.25, 11.5, 11.5);
+    var end = r.x + width + 28;
+    if (status) |item| try waitTime(f, &end, rect(head.x, head.y, head.w - 18, head.h), item);
+    const chevron = rect(end + 6, r.y + 6.25, 11.5, 11.5);
     try b.live_shimmer.paintChevron(c, chevron, progress);
-    if (!open or progress < 0.85) {
+    if (status == null and (!open or progress < 0.85)) {
         const title = try reasoningPreview(f, child orelse f.store.timeline[if (g.live) g.end - 1 else g.start]);
         const opacity = std.math.clamp((1 - progress) * 1.45, 0, 1);
         const preview_shift = progress * 4;
@@ -4829,7 +5158,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     const doc = try document(f, g.key, src[0..p.shown]);
     const body_gap = 2 * progress;
     var prose = ReasoningProse.init(f, g, doc, r.w);
-    prose.opts.reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
+    prose.opts.reveal = revealFor(f, p.pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
     prose.body.x = r.x + 28.75;
     prose.body.y = head.bottom() + body_gap;
     const body = prose.body;
@@ -5153,22 +5482,45 @@ fn queuedBubbleColors(p: b.ui.theme.Palette) struct { fill: w.Color, border: w.C
     return .{ .fill = b.ui.theme.withAlpha(p.surface, 0.45), .border = p.border_strong };
 }
 
-fn queuePromotionFor(f: *const b.Frame, run: b.p.Run) b.p.PromoteRunParams {
-    var out: b.p.PromoteRunParams = .{ .RunID = run.ID, .Mode = "front" };
-    const active = f.run orelse return out;
-    if (!b.same(active.State, "running") or f.thread.TaskID.len > 0) return out;
-    if (active.Kind.len > 0 and !b.same(active.Kind, "agent")) return out;
-    const rt = b.fallback(active.Runtime, b.fallback(f.thread_model.runtime, f.thread.Runtime));
-    if (!b.composer.supportsSteerRuntime(rt)) return out;
+fn queuedSteerBlock(rt: []const u8, run: b.p.Run) ?b.composer.SteerBlock {
     const has_del = if (run.Delegations) |dl| dl.len > 0 else false;
     const has_sk = if (run.Skills) |sk| sk.len > 0 else false;
     const has_att = if (run.Attachments) |at| at.len > 0 else false;
-    if ((has_del or has_sk) and !b.same(rt, "codex")) return out;
-    if (has_att and !(b.same(rt, "codex") or b.same(rt, "pi") or b.same(rt, "agy"))) return out;
-    if (!has_del and !has_sk and !has_att and std.mem.trim(u8, run.Input, " \t\r\n").len == 0) return out;
+    if (!has_del and !has_sk and !has_att and std.mem.trim(u8, run.Input, " \t\r\n").len == 0) return .empty;
+    return b.composer.steerBlock(rt, has_att, has_del or has_sk);
+}
+
+fn queuePromotionFor(f: *const b.Frame, run: b.p.Run) b.p.PromoteRunParams {
+    var out: b.p.PromoteRunParams = .{ .RunID = run.ID, .Mode = "front" };
+    const active = f.run orelse return out;
+    const rt = b.composer.activeRunRuntime(f);
+    if (f.thread.TaskID.len > 0 or !b.composer.canSteer(active, rt) or queuedSteerBlock(rt, run) != null) return out;
     out.Mode = "steer";
     out.ActiveRunID = active.ID;
     return out;
+}
+
+test "queue promotion targets the active agent and preserves Claude image steering" {
+    var f = b.Frame{ .c = undefined, .s = undefined, .store = undefined, .snap = undefined, .thread = .{ .Runtime = "codex" } };
+    f.run = .{ .ID = "active", .Kind = "agent", .State = "running", .Runtime = "Claude Code" };
+    var queued = b.p.Run{ .ID = "queued", .Input = "see screenshot", .Attachments = &.{.{ .name = "a.png", .mimeType = "image/png" }} };
+    const promotion = queuePromotionFor(&f, queued);
+    try std.testing.expectEqualStrings("steer", promotion.Mode);
+    try std.testing.expectEqualStrings("active", promotion.ActiveRunID);
+    try std.testing.expectEqualStrings("queued", promotion.RunID);
+    queued.Input = "";
+    try std.testing.expectEqualStrings("steer", queuePromotionFor(&f, queued).Mode);
+    f.run.?.Runtime = "opencode";
+    try std.testing.expectEqualStrings("front", queuePromotionFor(&f, queued).Mode);
+    queued.Attachments = null;
+    queued.Input = "change direction";
+    try std.testing.expectEqualStrings("steer", queuePromotionFor(&f, queued).Mode);
+    queued.Skills = &.{.{ .name = "review" }};
+    try std.testing.expectEqualStrings("front", queuePromotionFor(&f, queued).Mode);
+    f.run.?.Runtime = "codex";
+    try std.testing.expectEqualStrings("steer", queuePromotionFor(&f, queued).Mode);
+    f.run.?.State = "cancelling";
+    try std.testing.expectEqualStrings("front", queuePromotionFor(&f, queued).Mode);
 }
 
 fn queueRowCount(s: *const State) usize {
@@ -5833,7 +6185,8 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
 
     // ↑ 立即发送 / Send now (promotes to real-time steer when active turn supports steering)
     const promotion = queuePromotionFor(f, run);
-    const send_lbl = f.s.tr("Send now", "立即发送");
+    const steering = b.same(promotion.Mode, "steer");
+    const send_lbl = if (steering) f.s.tr("Send now", "立即发送") else f.s.tr("Move to front", "移入队首");
     const send_tw = try b.textWidth(c, send_lbl, 12, .medium);
     const send_w = 6 + 12 + 4 + send_tw + 6;
     const send_r = rect(rx - send_w, bar_y, send_w, bar_h);
@@ -5846,14 +6199,16 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     try c.labelWeight(rect(send_r.x + 22, send_r.y, send_tw + 2, bar_h), send_lbl, 12, .medium, send_ink, false);
     if (send_hit.hovered) {
         const hover_age = c.now - c.hover_since;
-        const tip = if (b.same(promotion.Mode, "steer"))
-            f.s.tr("Inject as steering message into active turn", "作为引导消息立即注入当前回合")
+        const tip = if (steering)
+            b.composer.steerHint(f, false)
+        else if (queuedSteerBlock(b.composer.activeRunRuntime(f), run)) |reason|
+            reason.hint(f.s)
         else
-            f.s.tr("Move to front of queue", "移至队列最前");
+            f.s.tr("Steering is unavailable for this turn. Move to front of queue", "当前回合无法插话，可移至队列最前");
         if (hover_age >= 0.4) try w.tooltip(c, send_r, tip) else c.scheduleWake(0.4 - hover_age);
     }
     if (send_hit.clicked) {
-        recordLaunch(f, bubble, run.Input);
+        if (steering) recordLaunch(f, bubble, run.Input);
         try f.emit(.{ .promote_queued_run = promotion });
     }
     rx = send_r.x - 10;
@@ -5989,8 +6344,9 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_h
     var bottom = y + 26;
     if (!interrupted) {
         if (msg.len != 0) {
-            var layout = try c.text.layoutLines(c.temp(), msg, .{ .px = 12.0 * c.scale, .mono = true }, @max(1, right - left) * c.scale, .word, false);
-            defer layout.deinit();
+            var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), msg, .{ .px = 12.0 * c.scale, .mono = true }, @max(1, right - left) * c.scale, .word, false);
+            defer layout_ref.deinit();
+            const layout = layout_ref.get();
             try layout.emitGlyphs(c.scene, left * c.scale, bottom * c.scale, p.fail_accent);
             bottom += layout.metrics.height / c.scale + 4;
         }
@@ -6024,8 +6380,9 @@ fn choiceRow(f: *b.Frame, r: b.R, choices: []const []const u8, draw: bool) !f32 
     var y = r.y + 4;
     for (choices, 0..) |choice, i| {
         const content = if (choices.len == 1) choice else try std.fmt.allocPrint(c.temp(), "{d}. {s}", .{ i + 1, choice });
-        var layout = try c.text.layoutLines(c.temp(), content, .{ .px = px * c.scale, .weight = .medium, .tnum = true }, @max(1, r.w - offset) * c.scale, .word, false);
-        defer layout.deinit();
+        var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), content, .{ .px = px * c.scale, .weight = .medium, .tnum = true }, @max(1, r.w - offset) * c.scale, .word, false);
+        defer layout_ref.deinit();
+        const layout = layout_ref.get();
         const line_h = @max(19, layout.line_height / c.scale);
         if (draw) {
             if (i == 0) {
@@ -6075,8 +6432,9 @@ fn paintDiagnosticBanner(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const is_err = std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.Title, " "), "error");
     const accent = if (is_err) p.fail_accent else p.wait_accent;
     const title = if (is_err) f.s.tr("Error", "错误") else f.s.tr("Warning", "警告");
-    var layout = try c.text.layoutLines(c.temp(), e.Text, .{ .px = 12.5 * c.scale }, @max(1, r.w - 44) * c.scale, .word, false);
-    defer layout.deinit();
+    var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), e.Text, .{ .px = 12.5 * c.scale }, @max(1, r.w - 44) * c.scale, .word, false);
+    defer layout_ref.deinit();
+    const layout = layout_ref.get();
     const h = @max(36, layout.metrics.height / c.scale + 28);
     const card = rect(r.x, r.y, r.w, h);
     try c.border(card, 9, b.ui.theme.withAlpha(accent, 0.08), b.ui.theme.withAlpha(accent, 0.24), 1);
@@ -6232,6 +6590,12 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     return 14;
 }
 
+// Ordinary history arrives as one complete list. A read failure offers
+// a single retry. Bot history still uses its separate paginated API.
+fn earlierAction(f: *b.Frame) bool {
+    return f.store.has_older and (f.s.bot_active or f.store.history_failed);
+}
+
 fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const f = b.Frame.get(c);
     const was_instant = c.instant_transition;
@@ -6242,11 +6606,14 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     s.rows_painted += 1;
     const width = b.columnWidth(row_rect);
     const top_pad = if (index == 0) s.top_pad else 0;
-    const r = rect(row_rect.x + (row_rect.w - width) / 2, row_rect.y + s.paint_offset + top_pad, width, row_rect.h - top_pad);
+    var anchor: f32 = 0;
+    var r = rect(row_rect.x + (row_rect.w - width) / 2, row_rect.y + s.paint_offset + top_pad, width, row_rect.h - top_pad);
     if (s.history_slot and index == 0) {
-        if (!f.store.has_older) return;
+        if (!earlierAction(f)) return;
         const loading = f.store.loading_older;
-        const text = if (loading) f.s.tr("Loading…", "正在加载…") else f.s.tr("Load earlier messages", "加载更早消息");
+        const text = if (!f.s.bot_active)
+            f.s.tr("Retry loading history", "重试加载历史消息")
+        else if (loading) f.s.tr("Loading…", "正在加载…") else f.s.tr("Load earlier messages", "加载更早消息");
         const tw = try b.textWidth(c, text, 12.5, .medium);
         const width_pill = 24 + 12.5 + 6 + tw;
         const pill = rect(r.x + (r.w - width_pill) / 2, r.y + 5, width_pill, 28);
@@ -6266,6 +6633,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             try c.icon(.history, icon_r, ink);
         try c.labelWeight(rect(icon_r.right() + 6, pill.y, tw + 2, pill.h), text, 12.5, .medium, ink, false);
         if (hit.clicked) {
+            if (!f.s.bot_active) return f.emit(.{ .load_history_to_seq = 0 });
             // The desktop observes upward list input, including retries at the top.
             s.list.scrollTo(0);
             s.list.following_bottom = false;
@@ -6397,7 +6765,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 h = 28;
             }
             const body = rect(r.x, r.y + h, r.w, 0);
-            const reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
+            const reveal = if (pstream) |pacer| revealFor(f, pacer.pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
             const awaiting_prose = pstream != null and pstream.?.shown == 0 and segment.live and f.s.stream_config.wait_figure;
             const has_usage = !revealing and s.markdown.streaming_key != key and s.usage.contains(segment.start);
             const finish = ReplyFinish.sample(f, segment, revealing, has_usage);
@@ -6414,19 +6782,25 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 defer c.layer.clip = clip;
                 try c.scene.pushClip(c.pixels(c.layer.clip), 0);
                 defer c.scene.popClip() catch unreachable;
-                _ = try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
+                _ = try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal, .windowed = true });
                 h += visible;
             } else if (wrap_clip) |visible| {
                 // Keep newly-wrapped streaming lines whole instead of hard-slicing glyphs and inline-code pills.
                 // When no live status sits immediately below, allow the 26 DIP breathing margin above the composer;
                 // when a live status is present, softly fade overflowing lines cleanly above its text baseline.
                 const prose_first = c.scene.items.items.len;
-                _ = try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
+                _ = try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal, .windowed = true });
                 const pad: f32 = if (has_live_footer) 5.0 else 26.0;
                 try fadeStreamingTail(c.scene, prose_first, (body.y + visible + pad) * c.scale, c.scale, has_live_footer);
                 h += visible;
             } else {
-                h += try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
+                // Resolving paragraph wraps or an image above the viewport
+                // must not shift the text under the pointer.
+                const preserve = !folding_turn and
+                    s.list.preserve_anchor and !s.list.following_bottom and s.list.grab_fraction == null and
+                    body.y < c.layer.clip.y - 48 and r.bottom() > c.layer.clip.y + 48;
+                h += try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal, .windowed = true, .anchor = if (preserve) &anchor else null });
+                r.y -= anchor;
             }
             if (has_live_footer) {
                 // Only prose arrives. Never transform the status or move its
@@ -6566,9 +6940,9 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     } else {
         h = content_h + top_pad;
     }
-    if (@abs(row_rect.h - h) > 0.1) {
-        s.paint_offset += h - row_rect.h;
-        try s.measurements.append(f.s.allocator, .{ .index = index, .height = h });
+    if (@abs(row_rect.h - h) > 0.1 or anchor != 0) {
+        s.paint_offset += h - row_rect.h - anchor;
+        try s.measurements.append(f.s.allocator, .{ .index = index, .height = h, .anchor = anchor });
     }
 }
 
@@ -7023,6 +7397,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.navigator.hovered = null;
         s.navigator.dragging = false;
         s.navigator.markers.clearRetainingCapacity();
+        s.navigator.loaded.clearRetainingCapacity();
         inline for (.{ "changes_expanded", "diff_files_expanded", "plan_expanded", "live_collapsed", "hooks_expanded" }) |name| @field(s, name).clearRetainingCapacity();
         s.dock_expanded = false;
         s.expanded.clearRetainingCapacity();
@@ -7044,7 +7419,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.queue_drag.reset();
         s.queue_drag.pending_dirty = null;
     }
-    if (!s.history_slot and f.store.has_older) {
+    if (!s.history_slot and earlierAction(f)) {
         try s.prependRows(1);
         s.history_slot = true;
     }
@@ -7098,7 +7473,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         const entries = f.store.timeline;
         const streaming_tail = s.revision != null and s.revision == f.store.tail_delta_from and entries.len > 0 and
             tools.oneOf(entries[entries.len - 1].Kind, &.{ "assistant", "reasoning", "tool" });
-        if (!streaming_tail) try ask_card.indexReplies(&s.ask_replies, f.s.allocator, f.c.temp(), entries);
+        if (!streaming_tail) try ask_card.indexReplies(&s.ask_replies, f.s.allocator, f.c.temp(), entries, null);
         var ei = f.store.timeline.len;
         while (ei > 0) {
             ei -= 1;
@@ -7296,7 +7671,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
             // Breathing room above the floating composer, inside the scroll range.
             s.list.updateItemHeight(idx, 20);
         } else if (s.history_slot and idx == 0) {
-            s.list.updateItemHeight(0, top_pad + @as(f32, if (f.store.has_older) 44 else 0));
+            s.list.updateItemHeight(0, top_pad + @as(f32, if (earlierAction(f)) 44 else 0));
         } else if (slot_changed) {
             if (s.row_heights.get(k)) |known| {
                 s.list.updateItemHeight(idx, known + row_top);
@@ -7379,6 +7754,10 @@ fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) 
     return top + media_h + gap + text_h + bottom;
 }
 
+fn measureReply(f: *b.Frame, key: u64, doc: *const md.Document, area: b.R) !f32 {
+    return render.paintProse(f, key, doc, area, false, &f.s.timeline.markdown, f.s.chat_font_size, f.c.palette.text, .{ .windowed = true });
+}
+
 fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: usize) !?f32 {
     const s = &f.s.timeline;
     const c = f.c;
@@ -7419,7 +7798,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
         const doc = try document(f, g.key, b.fallback(entry.Text, entry.Title));
         const area = rect(0, 0, width, 0);
         var h: f32 = if (!g.omit_avatar) 28 else 0;
-        h += try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
+        h += try measureReply(f, g.key, doc, area);
         h += try receiptHeight(f, g, area, false);
         if (entry.Attachments) |files| {
             h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
@@ -7427,6 +7806,67 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
         return snapHeight(c.scale, h + gap);
     }
     return null;
+}
+
+// A visible stream advances on every paint. If it scrolls out of view for
+// 1.5 s, the pacer would otherwise jump straight to the received length and
+// force the returning frame to lay out the entire backlog. Use existing
+// frames to extend only an already mounted reply. Leave the row height and
+// the reader's scroll anchor alone until the normal visible pass.
+fn advanceHiddenReply(f: *b.Frame, width: f32, tail: Segment) !void {
+    const s = &f.s.timeline;
+    if (tail.kind != .entry or !tail.live or tail.key != s.markdown.streaming_key or
+        tail.start >= f.store.timeline.len or !s.streams.contains(tail.key)) return;
+    const entry = f.store.timeline[tail.start];
+    if (!b.same(entry.Kind, "assistant")) return;
+    const cached = s.docs.getPtr(tail.key) orelse return;
+    const prev = cached.doc.source.len;
+    const shown = (try paced(f, tail, entry.Text)).shown;
+    // A replacement, a cold document or a large discontinuity belongs to
+    // the visible pass. Avoid speculative reflow of an entire document.
+    if (prev == 0 or shown <= prev or shown - prev > 4096 or
+        !std.mem.startsWith(u8, entry.Text, cached.doc.source)) return;
+    const doc = try document(f, tail.key, entry.Text[0..shown]);
+    _ = try measureReply(f, tail.key, doc, rect(0, 0, width, 0));
+}
+
+test "a hidden growing reply extends layout once per frame without painting or changing the scroll anchor" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    const group = "First.\n\nSecond.\n\nThird.\n\nFourth.\n\n";
+    const prefix = group ++ group ++ group;
+    const text = prefix ++ "追加一段。\n\nMore text.";
+    const entries = [_]b.p.Entry{.{ .Kind = "assistant", .Text = text }};
+    store.timeline = &entries;
+    var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    const s = &work.timeline;
+    const g = Segment{ .key = 982, .start = 0, .end = 1, .live = true };
+    s.markdown.streaming_key = g.key;
+    try c.beginFrame(800, 600, 1, 1);
+    try advanceHiddenReply(&f, 480, g);
+    try t.expectEqual(0, s.docs.count());
+    const doc = try document(&f, g.key, prefix);
+    _ = try measureReply(&f, g.key, doc, rect(0, 0, 480, 0));
+    const settled = s.markdown.doc_layouts.get(g.key).?.settled_blocks;
+    try s.streams.put(a, g.key, .{ .shown = prefix.len, .last_at = 0 });
+    store.dirty_chat += 1;
+    const before = c.needsFrame();
+    try advanceHiddenReply(&f, 480, g);
+    try t.expect(s.markdown.doc_layouts.get(g.key).?.settled_blocks > settled);
+    try t.expectEqual(c.serial, s.streams.get(g.key).?.stepped_serial);
+    const shown = s.streams.get(g.key).?.shown;
+    try t.expectEqual(shown, (try paced(&f, g, text)).shown);
+    try t.expectEqual(before, c.needsFrame());
+    try t.expectEqual(0, c.scene.items.items.len);
+    try t.expectEqual(0, s.row_heights.count());
+    try t.expect(s.reply_wrap == null and s.reply_intro == null);
+    _ = try c.finishFrame(false);
 }
 
 /// Pre-measure actively folding steps and unmeasured history rows around the viewport
@@ -7471,6 +7911,9 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
     //    so upward scrolling hits exact cached heights before rows enter the screen.
     s.list.setViewportHeight(viewport_h);
     const vis = s.list.visibleRange(viewport_h, 0);
+    if (!f.s.bot_active and !s.list.following_bottom and vis.last <= total - 1 + hist_off) {
+        try advanceHiddenReply(f, width, s.segments.items[total - 1]);
+    }
     var budget: usize = 24;
 
     const measureIdx = struct {
@@ -7665,7 +8108,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
                     const area = rect(0, 0, width, 0);
                     const awaiting_prose = pacer.shown == 0 and g.live and f.s.stream_config.wait_figure;
-                    const prose = if (awaiting_prose) stream.waitFigureSide(f.s.chat_font_size) + 4 else try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
+                    const prose = if (awaiting_prose) stream.waitFigureSide(f.s.chat_font_size) + 4 else try measureReply(f, g.key, doc, area);
                     var extra: f32 = if (!g.omit_avatar) 28 else 0;
                     const footer: f32 = if (g.activity_footer) activity_height else if (!g.live and !revealing) try receiptHeight(f, g, area, false) else 0;
                     if (entry.Attachments) |files| {
@@ -7782,7 +8225,24 @@ fn measureHistoryRow(s: *State, index: usize, height: f64, scale: f32) void {
     const outside = s.painted_scroll_y == y and delta != 0 and @round(pixels) == pixels and
         s.list.rowOffset(index + 1) + chat_overscan < y;
     s.list.updateItemHeight(index, height);
-    if (outside and s.list.scroll_y == y + delta) s.scroll_cache_origin += delta;
+    if (outside and s.list.scroll_y == y + delta) {
+        // Several height estimates can be resolved in the same frame. Move
+        // both references with the anchor so the next measurement still
+        // sees the same viewport. Wheel input moves only the list itself.
+        s.scroll_cache_origin += delta;
+        s.painted_scroll_y = s.list.scroll_y;
+    }
+}
+
+fn measurePaintedRow(s: *State, change: SizeChange) void {
+    const before = s.list.scroll_y;
+    s.list.applyRowMeasurement(change.index, change.height, change.anchor);
+    if (change.anchor != 0 and !s.list.following_bottom) {
+        // This frame already includes the adjusted origin. The next wheel
+        // event should move the ring by the user's input alone.
+        s.scroll_cache_origin += s.list.scroll_y - before;
+        s.painted_scroll_y = s.list.scroll_y;
+    }
 }
 
 test "only whole pixel measurements above the painted rows preserve the scroll cache" {
@@ -7807,6 +8267,28 @@ test "only whole pixel measurements above the painted rows preserve the scroll c
     s.painted_scroll_y = s.list.scroll_y;
     measureHistoryRow(&s, 11, 46, 2); // Visible row
     try std.testing.expectEqual(58.5, s.scroll_cache_origin);
+}
+
+test "consecutive history measurements keep the same painted rows until real input moves them" {
+    if (@import("builtin").os.tag != .macos) return;
+    const a = std.testing.allocator;
+    var s = try State.init(a);
+    defer s.deinit(a);
+    s.list.setStickToBottom(false);
+    s.list.setViewportHeight(210);
+    try s.list.setItemCount(60);
+    s.list.scrollTo(450);
+    s.painted_scroll_y = s.list.scroll_y;
+    measureHistoryRow(&s, 3, 102.5, 2);
+    measureHistoryRow(&s, 2, 25, 2);
+    measureHistoryRow(&s, 1, 98, 2);
+    try std.testing.expectEqual(450, s.list.scroll_y - s.scroll_cache_origin);
+    try std.testing.expectEqual(s.painted_scroll_y.?, s.list.scroll_y);
+    const origin = s.scroll_cache_origin;
+    s.list.scrollTo(s.list.scroll_y - 19);
+    measureHistoryRow(&s, 0, 84, 2);
+    try std.testing.expectEqual(origin, s.scroll_cache_origin);
+    try std.testing.expect(s.painted_scroll_y.? != s.list.scroll_y);
 }
 
 pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, history_anchor: ?Anchor) !void {
@@ -7938,22 +8420,39 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             }
             break :blk false;
         };
+        // The last fade frame can simply hide the thumb. Keep presenting
+        // the mounted column across timer ticks without requesting a frame.
+        const mounted = if (comptime @hasDecl(b.ui.gpu.Renderer, "hasChatLayers"))
+            if (c.renderer) |renderer| renderer.hasChatLayers() else false
+        else
+            false;
+        // A completed, scrollable conversation may be the first surface
+        // shown after launch. Mount it once, without adding any wakeups.
+        const retained = if (comptime @hasDecl(b.ui.gpu.Renderer, "canShareScrollBase"))
+            if (c.renderer) |renderer| renderer.canShareScrollBase() and s.list.maxScroll() > 0.5 else false
+        else
+            false;
+        const scroll_tail = b.ui.gpu.tracks_drawables and (s.list.scrollbar_alpha > 0 or mounted or retained);
         const streaming_auto_follow = s.list.following_bottom and
             (f.run != null or s.reply_wrap != null or s.live_row_painted) and
             (scroll_changed or s.list.scroll_y > 0.5);
         const live_scroll = (f.run != null or arrivals or s.reply_wrap != null or s.live_row_painted) and
             (actively_scrolling or incoming_scroll or !s.list.following_bottom or streaming_auto_follow);
+        const track_bands = live_scroll or retained;
         // Keep the stationary chrome (FireFly plaid, radial washes, sidebar, header) frozen
         // behind the chat list across all disclosures, folds, inspections, hovers, and scrolls.
         // Auto-follow can advance the chat while the user's gesture still belongs to the sidebar.
-        const side_scroll = if (c.scene.scroll_blit) |blit| blit.sidebar and s.list.following_bottom else false;
+        const sidebar = if (c.scene.scroll_blit) |blit| blit.sidebar else false;
+        const side_scroll = sidebar and s.list.following_bottom;
+        // The retained chat already has independent layers for the thread
+        // list. Let the sidebar keep its blit if the chat cannot be mounted.
+        const keep_chat = sidebar and retained;
         if (c.scene.scroll_blit == null or actively_scrolling or (scroll_changed and !side_scroll)) {
             if (rows_end > list_first_item or s.history_moving or p.glass_level <= 0.005 or scroll_changed or actively_scrolling)
                 c.scene.scroll_base = list_first_item;
         }
-        if ((scroll_changed or actively_scrolling or streaming_auto_follow) and
-            !side_scroll and
-            c.scene.scroll_base == list_first_item and
+        if ((scroll_changed or actively_scrolling or streaming_auto_follow or scroll_tail) and
+            (keep_chat or (!side_scroll and c.scene.scroll_base == list_first_item)) and
             rows_end > list_first_item and
             !c.scroll_edge_fade and
             !s.queue_drag.active and
@@ -7995,7 +8494,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 h.update(std.mem.asBytes(&s.layout_sig));
                 // Live scroll checks the painted pixels by band. An offscreen delta can
                 // change all three values without changing any visible rows.
-                if (!live_scroll) {
+                if (!track_bands) {
                     h.update(std.mem.asBytes(&s.revision));
                     const item_count = s.list.itemCount();
                     const total_h = s.list.totalHeight() - s.scroll_cache_origin;
@@ -8007,21 +8506,33 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 h.update(std.mem.asBytes(&p.preset));
                 h.update(std.mem.asBytes(&p.glass_level));
                 h.update(std.mem.asBytes(&s.content_version));
-                h.update(std.mem.asBytes(&row_hovered));
-                h.update(std.mem.asBytes(&row_pressed));
-                h.update(std.mem.asBytes(&row_focused));
+                // The live ring hashes the actual ink of each band. When
+                // row hover returns after a gesture, only its controls
+                // change. Keep the other bands, including the live timer.
+                if (!track_bands or !b.ui.gpu.tracks_drawables) {
+                    h.update(std.mem.asBytes(&row_hovered));
+                    h.update(std.mem.asBytes(&row_pressed));
+                    h.update(std.mem.asBytes(&row_focused));
+                }
                 const sel_active = c.selection.state.dragging or c.selection.state.hasSelection();
                 h.update(std.mem.asBytes(&sel_active));
                 const exp_n = s.expanded.count() +% s.step_choice.count() *% 17 +% s.live_collapsed.count() *% 23 +% s.inspected.count() *% 31 +% s.plan_expanded.count() *% 131 +% s.changes_expanded.count() *% 257 +% s.hooks_expanded.count() *% 521 +% s.diff_files_expanded.count() *% 1031;
                 h.update(std.mem.asBytes(&exp_n));
                 const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+                c.scene.scroll_base = list_first_item;
                 c.scene.scroll_blit = .{
                     .first = list_first_item,
                     .end = rows_end,
                     .rect = scrollColumn(c.scene, list_first_item, rows_end, sb_box, paint_rect, c.scale),
                     .clip = c.scene.active_clip,
                     .recompose_window = true,
-                    .live = live_scroll,
+                    .live = track_bands,
+                    .min_top = if (track_bands and archived_h == 0 and top_inset > 0 and b.ui.gpu.tracks_drawables)
+                        @intFromFloat(@max(0, @floor((pane.y - top_inset) * c.scale)))
+                    else
+                        null,
+                    .max_bottom = if (track_bands) @intFromFloat(@ceil((pane.y + pane.h) * c.scale)) else 0,
+                    .scroll_transition = scroll_changed or scroll_tail,
                     .row_clip = row_clip,
                     .decoration_tick = if (actively_scrolling and b.ui.gpu.tracks_drawables) b.live_shimmer.indicatorTime(f, c.workbench_time) else null,
                     .scroll_y_px = @intFromFloat(@round((s.list.scroll_y - s.scroll_cache_origin) * scale_f64)),
@@ -8029,7 +8540,6 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 };
             }
         }
-        if (c.scene.scroll_blit == null) s.scroll_cache_origin = 0;
         s.painted_scroll_y = s.list.scroll_y;
         // Thread switch reveal: 260ms easeOutCubic, opacity 0->1 + Y:+14->0.
         if (s.reveal_start) |start| {
@@ -8047,7 +8557,8 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         }
         if (!f.s.bot_active) try b.chat_navigator.paint(f, r);
     }
-    for (s.measurements.items) |m| s.list.updateItemHeight(m.index, m.height);
+    for (s.measurements.items) |m| measurePaintedRow(s, m);
+    if (c.scene.scroll_blit == null) s.scroll_cache_origin = 0;
     if (s.measurements.items.len > 0 and !c.scheduler.isPaused(.workbench)) c.requestFrame();
     const remaining = s.list.maxScroll() - s.list.scroll_y;
     if (!s.list.following_bottom and remaining > 40 and r.h >= 38) {
@@ -8065,7 +8576,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         try c.icon(.chevron_down, rect(pill.x + 11, pill.y + 8.5, 13, 13), p.accent);
         try c.labelStyled(rect(pill.x + 28, pill.y, @max(0, pill.w - 36), pill.h), lbl, .{ .px = 12, .weight = .medium, .color = p.text, .ellipsis = false });
         if (hit.clicked) {
-            if (c.scheduler.reduce_motion) s.list.setStickToBottom(true) else s.list.onScroll(.wheel, s.list.maxScroll(), c.dt);
+            if (c.scheduler.reduce_motion or remaining <= 40) s.list.setStickToBottom(true) else s.list.onScroll(.wheel, s.list.maxScroll(), c.dt);
             c.requestFrame();
         }
     }

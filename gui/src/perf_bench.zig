@@ -1,4 +1,4 @@
-//! Automated Before-vs-After CPU, IPC, and live-GPU performance benchmark suite for Kephal.
+//! Automated Before-vs-After CPU, IPC, and renderer performance benchmark suite for Kephal.
 //! Run with:
 //!   (cd gui && zig build perf-bench -Doptimize=ReleaseFast ...)
 const std = @import("std");
@@ -396,7 +396,7 @@ fn benchLargeDiff(a: std.mem.Allocator, io: std.Io) !void {
     );
 }
 
-// ── [6] Stationary Island Retained Display List (32 rows, live D3D11 GPU) ──
+// ── [6] Stationary Island Retained Display List (32 rows, offscreen renderer) ──
 fn paintStationarySidebarMock(c: *ui.widgets.UiContext, bounds: Rect) !void {
     try c.scene.pushClip(c.pixels(bounds), 13 * c.scale);
     defer c.scene.popClip() catch {};
@@ -414,7 +414,7 @@ fn paintStationarySidebarMock(c: *ui.widgets.UiContext, bounds: Rect) !void {
 }
 
 fn benchStationaryIsland(a: std.mem.Allocator, io: std.Io) !void {
-    const renderer = gpu.Renderer.open(null, 1280, 720, 1) catch null;
+    const renderer: ?*gpu.Renderer = gpu.Renderer.open(null, 1280, 720, 1) catch |err| if (@import("builtin").os.tag == .macos) return err else null;
     defer if (renderer) |r| r.close();
 
     const c = try ui.widgets.UiContext.init(a, renderer);
@@ -465,10 +465,10 @@ fn benchStationaryIsland(a: std.mem.Allocator, io: std.Io) !void {
     const unc = computeStats(&uncached_ns);
     const cac = computeStats(&cached_ns);
     std.debug.print(
-        "[6] Stationary 32-Row Sidebar Island (live D3D11={s}, hits={d}/120)\n" ++
+        "[6] Stationary 32-Row Sidebar Island (renderer={s}, hits={d}/120)\n" ++
             "    Before (Immediate Mode rebuild):  p50={d:.1} us  p95={d:.1} us\n" ++
             "    After  (Island Retained Replay):  p50={d:.1} us  p95={d:.1} us  -> {d:.2}x faster\n",
-        .{ if (renderer != null) "yes" else "no", hits, unc.p50_us, unc.p95_us, cac.p50_us, cac.p95_us, ratio(unc.p50_us, cac.p50_us) },
+        .{ if (renderer) |r| std.mem.sliceTo(&r.stats.adapter_name, 0) else "none", hits, unc.p50_us, unc.p95_us, cac.p50_us, cac.p95_us, ratio(unc.p50_us, cac.p50_us) },
     );
 }
 
@@ -476,7 +476,7 @@ fn benchStationaryIsland(a: std.mem.Allocator, io: std.Io) !void {
 fn benchTextEngine(a: std.mem.Allocator, io: std.Io) !void {
     const c = try ui.widgets.UiContext.init(a, null);
     defer c.deinit();
-    const paragraph = "Kephal combines native Metal/D3D11/Vulkan GPU rendering with color-decoupled HarfBuzz shaping, zero-copy cached layout borrows, and persistent binary IPC v2 streams for zero-jank AI engineering workflows.";
+    const paragraph = "Kephal combines native Core Animation/D3D11/Vulkan rendering with color-decoupled HarfBuzz shaping, zero-copy cached layout borrows, and persistent binary IPC v2 streams for zero-jank AI engineering workflows.";
     const spec_base = ui.text.FontSpec{ .px = 14, .weight = .regular };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -901,7 +901,7 @@ fn benchIpcV1VsV2(a: std.mem.Allocator, io: std.Io) !void {
     v2.disconnect();
 }
 
-// ── [10] Heavy Streaming Text: StreamPacer + Full Workbench (Live D3D11 GPU) + Giant Paragraph ──
+// ── [10] Heavy Streaming Text: StreamPacer + Full Workbench (offscreen renderer) + Giant Paragraph ──
 fn buildHeavyStreamingMarkdown(a: std.mem.Allocator) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -953,8 +953,8 @@ fn benchHeavyStreamingText(a: std.mem.Allocator, io: std.Io) !void {
         );
     }
 
-    // [10b] Full Workbench Live-GPU Heavy Streaming (Chat + Sidebar Spinner + L2 Composer Glass)
-    const renderer = gpu.Renderer.open(null, 1280, 800, 1) catch null;
+    // [10b] Full Workbench Offscreen Heavy Streaming (Chat + Sidebar Spinner + L2 Composer Glass)
+    const renderer: ?*gpu.Renderer = gpu.Renderer.open(null, 1280, 800, 1) catch |err| if (@import("builtin").os.tag == .macos) return err else null;
     defer if (renderer) |r| r.close();
 
     for ([_]struct { name: []const u8, effect: ui.stream_text.Effect }{
@@ -1061,16 +1061,16 @@ fn benchHeavyStreamingText(a: std.mem.Allocator, io: std.Io) !void {
         const gs = computeStats(&gpu_ns);
         const n_f: f64 = @floatFromInt(sample_count);
         std.debug.print(
-            "[10b] Full Workbench Heavy Streaming ({s}, {d:.1} KiB, {d} tail frames, D3D11={s})\n" ++
+            "[10b] Full Workbench Heavy Streaming ({s}, {d:.1} KiB, {d} tail frames, renderer={s})\n" ++
                 "      CPU total:  p50={d:.2} ms  p95={d:.2} ms  max={d:.2} ms  (flow hits={d:.1}/miss={d:.1})\n" ++
                 "      Phases p50: sidebar={d:.2}ms  chat={d:.2}ms  diff={d:.2}ms  compile={d:.2}ms  submit={d:.2}ms\n" ++
-                "      GPU stats:  p50={d:.1} us  p95={d:.1} us  max={d:.1} us  | instances avg={d:.0} max={d} | draws={d:.1} | blur_passes={d:.2}/f\n" ++
+                "      Render time p50={d:.1} us  p95={d:.1} us  max={d:.1} us  | instances avg={d:.0} max={d} | draws={d:.1} | blur_passes={d:.2}/f\n" ++
                 "      Scene:      items avg={d:.0} max={d} | scroll_blit={d}/{d} frames\n",
             .{
                 case.name,
                 @as(f64, @floatFromInt(full_md.len)) / 1024.0,
                 sample_count,
-                if (renderer != null) "yes" else "no",
+                if (renderer) |r| std.mem.sliceTo(&r.stats.adapter_name, 0) else "none",
                 cs.p50_us / 1000.0,
                 cs.p95_us / 1000.0,
                 cs.max_us / 1000.0,

@@ -3,7 +3,7 @@
 `protocol/` defines the shared IPC wire contract and golden RPC fixtures verified across the pure-Zig workspace:
 
 - **Pure-Zig Daemon (`daemon/`)**: persistent background daemon, SQLite WAL store, agent runtimes (Codex `app-server`, Claude Code `stream-json`, AGY ACP, OpenCode `opencode serve`, Pi RPC, DimAgent `dim-app-server`), MCP bridges, DAG workflow engine, Git/GitHub, PTY host, and browser sidecar coordinator (`daemon/src/core/`, `shared/src/`).
-- **Pure-Zig Desktop GUI (`gui/`)**: native GPU-accelerated frontend (Direct3D 11 on Windows, Metal on macOS, Vulkan 1.3 on Linux Wayland; `gui/src/app/protocol.zig`, `gui/src/app/ipc_client.zig`).
+- **Pure-Zig Desktop GUI (`gui/`)**: native GPU-accelerated frontend (Direct3D 11 on Windows, AppKit + Core Animation on macOS, Vulkan 1.3 on Linux Wayland; `gui/src/app/protocol.zig`, `gui/src/app/ipc_client.zig`).
 - **Pure-Zig Browser Engine (`browser-engine/`)**: out-of-process Chromium Embedded Framework (CEF 158) headless/SHM frame producer (`shared/src/`, `gui/src/rich/browser_shm.zig`).
 
 ## Transport
@@ -12,6 +12,14 @@
 - **Windows**: Named Pipe (`\\.\pipe\kephal-...`, DACL restricted to the current user SID).
 - **macOS**: Unix domain socket (`/tmp/kephal-<uid>/<sha256[:28]>.sock`), peer PID verified via `LOCAL_PEERPID`.
 - **Linux**: Unix domain socket (`/tmp/kephal-<uid>/<sha256[:28]>.sock`), peer PID verified via `SO_PEERCRED`.
+
+## Selected conversation history
+
+The initial snapshot supplies the most recent entries. When `HasOlder` is set, the desktop requests the [complete earlier history](rpc-fixtures/history.json) in the background. The IPC v2 request uses `history` with `Whole: true`, a nonempty `ThreadID` and a positive, exclusive `Before` equal to the first live sequence. The history describes one consistent read transaction. A successful response uses `raw_bytes` and contains a KARC v1 image. Its ordered index records the sequence range, row count, offsets, lengths, codec and CRC-32 of each JSON-lines block. A background worker validates and decodes all blocks before publishing one chronological prefix for the selected conversation. The desktop releases the wire image after decoding and retains the index for reconnect checks.
+
+The full transfer is bounded to 18 MiB encoded, 512 MiB of JSON lines and 4 MiB per uncompressed block. These limits apply only to the optional transfer. When it exceeds a limit, fails validation or encounters an older daemon, the desktop can still read a bounded range with the ordinary `history` request. IPC v1 and requests without `Whole` retain the JSON response with `Entries` and `HasOlder`. Live updates continue to use the snapshot cursor.
+
+The initial live snapshot selects the latest 240 rows subject to a 2 MiB row data budget. A single oversized entry remains readable in full. When the whole transfer cannot be used, the desktop worker requests successive ranges with `Compact: true` and a positive exclusive `Before`. Each response must move the cursor backwards. The worker publishes the assembled history only after reaching the beginning. Scrolling and jumping use that same complete list. Other clients can still request a specific range. If the byte limit would exclude a requested `MinSeq`, the daemon moves the exclusive end closer to that entry and returns the adjusted [`Before` cursor](rpc-fixtures/history_compact.json). Its absence means the requested end was unchanged.
 
 ## Golden Fixtures (`protocol/rpc-fixtures/`)
 
@@ -22,6 +30,8 @@ An [assistant timeline entry](rpc-fixtures/assistant_phases.json) can carry an o
 For older Codex history without phase metadata, the GUI shows the last assistant item because the daemon already groups streamed text by `agentMessage` ID. Other untagged runtimes can split one reply across adjacent entries, so the GUI keeps the last consecutive group. Expanding the turn shows the original messages in order.
 
 Answers to non-blocking questions can include [`AskReply`](rpc-fixtures/ask_reply.json) in `run.steer` and `run.send`. The runtime receives the original `Text`. The daemon retains the optional metadata on the queued run and timeline entry so the client can display the answer at the corresponding question. `QuestionID` identifies the question within its thread. `QuestionSeq` is the fallback for entries without an ID. `Choices` contains one display string per question in order, with secret answers masked.
+
+A running [Run](rpc-fixtures/run_retry.json) can include `Retry` while the runtime reconnects. Positive `Attempt` and `Limit` values give the current attempt and maximum. Missing or zero counts mean the runtime supplied no usable counter. The daemon publishes the change through `RunUpdated` and removes `Retry` when model output resumes. Clients ignore this field outside the running state.
 
 ## Bots
 

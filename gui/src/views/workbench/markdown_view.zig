@@ -14,6 +14,7 @@ const alpha = b.ui.theme.withAlpha;
 const DocScanMeta = struct {
     src_len: usize = 0,
     head_hash: u64 = 0,
+    source_sig: u64 = 0,
     has_details: bool = false,
     has_pictures: bool = false,
     has_directives: bool = false,
@@ -25,23 +26,57 @@ const DocBlockLayoutConfig = struct {
     line_h_q: i32,
     scale_q: u16,
     font_sig: u32,
-    theme_sig: u64,
     trim_trailing_gap: bool,
+    windowed: bool,
 };
 
 const DocBlockLayout = struct {
     cfg: DocBlockLayoutConfig,
+    dark: bool,
+    code_header_h: f32,
     doc_sig: u64 = 0,
     settled_blocks: usize = 0,
     settled_src_end: usize = 0,
     settled_prefix_sig: u64 = 0,
     settled_last_kind: md.BlockKind = .paragraph,
     offsets: std.ArrayList(f32) = .empty,
+    // Only large replies allocate this. A true bit marks a provisional
+    // height in the middle of the document, never a cached glyph layout.
+    estimated: std.ArrayList(bool) = .empty,
     has_dynamic: bool = false,
     touched: u64 = 0,
 
     fn deinit(self: *DocBlockLayout, a: std.mem.Allocator) void {
         self.offsets.deinit(a);
+        self.estimated.deinit(a);
+    }
+
+    // Only call after validating the settled block range. The offset index
+    // stores no ink. Visible flows still use themeSignature to refresh colors.
+    fn reuseGeometry(self: *DocBlockLayout, c: *const b.C, doc: *const md.Document) bool {
+        // Dark mode can select a different picture or Mermaid bitmap.
+        if (self.has_dynamic and self.dark != c.palette.dark) return false;
+        self.dark = c.palette.dark;
+        const header_h = codeHeaderHeight(lightSpring(c));
+        if (self.code_header_h != header_h) {
+            // Only ordinary fences change their header height in light FireFly.
+            // Adjust downstream offsets once, without shaping intervening prose.
+            var shift: f32 = 0;
+            for (doc.blocks[0..self.settled_blocks], 1..) |block, i| {
+                if (block.kind == .code_block and !block.is_mermaid) shift += header_h - self.code_header_h;
+                if (shift != 0) self.offsets.items[i] += shift;
+            }
+            self.code_header_h = header_h;
+        }
+        return true;
+    }
+
+    // The windowed index already holds provisional heights. A thumbnail
+    // becoming ready is handled by paintKnownBlocks near the viewport, just
+    // like a resolved wrap. Rebuilding here would discard prior corrections
+    // and remeasure the entire reply every time its live tail grows.
+    fn reusableForMeasure(self: *const DocBlockLayout) bool {
+        return !self.has_dynamic or self.estimated.items.len != 0;
     }
 
     fn matchesPrefix(self: *const DocBlockLayout, cfg: DocBlockLayoutConfig, doc: *const md.Document, max_settled: usize) bool {
@@ -56,22 +91,10 @@ const DocBlockLayout = struct {
 };
 
 fn docLayoutSig(doc: *const md.Document) u64 {
-    const src = doc.source;
-    var h = std.hash.Wyhash.init(0x0b10c451);
-    const blocks_ptr: usize = @intFromPtr(doc.blocks.ptr);
-    h.update(std.mem.asBytes(&blocks_ptr));
-    h.update(std.mem.asBytes(&src.len));
-    h.update(std.mem.asBytes(&doc.blocks.len));
-    h.update(std.mem.asBytes(&doc.spans.len));
-    if (src.len <= 96) {
-        h.update(src);
-    } else {
-        h.update(src[0..32]);
-        const mid = (src.len / 2) - 16;
-        h.update(src[mid..][0..32]);
-        h.update(src[src.len - 32 ..]);
-    }
-    return h.final();
+    // The document cache is byte-bounded. Scrolling offscreen may evict a
+    // long reply while its much smaller block-height index is still useful.
+    const lengths = [_]usize{ doc.blocks.len, doc.spans.len };
+    return std.hash.Wyhash.hash(doc.sourceSignature(), std.mem.asBytes(&lengths));
 }
 
 const CachedCodeLine = struct {
@@ -157,6 +180,8 @@ pub const MarkdownState = struct {
     code_tokens: std.AutoHashMapUnmanaged(u64, *StreamingCodeState) = .empty,
     code_indexes: std.AutoHashMapUnmanaged(u64, CodeIndex) = .empty,
     table_indexes: std.AutoHashMapUnmanaged(u64, TableIndex) = .empty,
+    prose_indexes: std.AutoHashMapUnmanaged(u64, *inline_flow.ProseIndex) = .empty,
+    prose_bytes: usize = 0,
     prose_streams: std.AutoHashMapUnmanaged(u64, *inline_flow.StreamingProseCache) = .empty,
     streaming_key: ?u64 = null,
     wake_at: ?*const fn (*b.C, f64) void = null,
@@ -169,6 +194,10 @@ pub const MarkdownState = struct {
         self.flow_cache.clearRetainingCapacity();
         self.flow_order = .{};
         self.flow_bytes = 0;
+        var indexes = self.prose_indexes.valueIterator();
+        while (indexes.next()) |index| index.*.release();
+        self.prose_indexes.clearRetainingCapacity();
+        self.prose_bytes = 0;
     }
     fn clearDocLayouts(self: *MarkdownState, allocator: std.mem.Allocator) void {
         var it = self.doc_layouts.valueIterator();
@@ -190,6 +219,19 @@ pub const MarkdownState = struct {
         var it = self.table_indexes.valueIterator();
         while (it.next()) |index| index.rows.deinit(allocator);
         self.table_indexes.clearRetainingCapacity();
+    }
+    fn removeProseIndex(self: *MarkdownState, key: u64) void {
+        const entry = self.prose_indexes.fetchRemove(key) orelse return;
+        self.prose_bytes -= entry.value.retainedBytes();
+        entry.value.release();
+    }
+    fn oldestProseIndex(self: *MarkdownState) ?u64 {
+        var it = self.prose_indexes.iterator();
+        var oldest = it.next() orelse return null;
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.touched < oldest.value_ptr.*.touched) oldest = entry;
+        }
+        return oldest.key_ptr.*;
     }
     fn clearProseStreams(self: *MarkdownState) void {
         var it = self.prose_streams.valueIterator();
@@ -215,6 +257,10 @@ pub const MarkdownState = struct {
             if (current_serial -| flow.touched <= max_age and self.flow_bytes <= flow_budget) break;
             self.evictFlow(flow);
         }
+        while (self.oldestProseIndex()) |key| {
+            if (current_serial -| self.prose_indexes.get(key).?.touched <= max_age) break;
+            self.removeProseIndex(key);
+        }
     }
     pub fn clearFragments(self: *MarkdownState, allocator: std.mem.Allocator) void {
         var it = self.fragments.valueIterator();
@@ -239,6 +285,7 @@ pub const MarkdownState = struct {
         self.code_tokens.deinit(allocator);
         self.code_indexes.deinit(allocator);
         self.table_indexes.deinit(allocator);
+        self.prose_indexes.deinit(allocator);
         self.prose_streams.deinit(allocator);
         self.source_blocks.deinit(allocator);
         self.details_open.deinit(allocator);
@@ -246,15 +293,18 @@ pub const MarkdownState = struct {
         self.* = .{};
     }
 
-    fn docScan(self: *MarkdownState, allocator: std.mem.Allocator, key: u64, src: []const u8) DocScanMeta {
+    fn docScan(self: *MarkdownState, allocator: std.mem.Allocator, key: u64, doc: *const md.Document) DocScanMeta {
+        const src = doc.source;
+        const sig = doc.sourceSignature();
         const head_len = @min(src.len, 32);
         const head_hash = std.hash.Wyhash.hash(0x2d0c5ca4, src[0..head_len]);
         if (self.doc_scans.getPtr(key)) |meta| {
-            if (meta.src_len == src.len and meta.head_hash == head_hash) return meta.*;
+            if (meta.src_len == src.len and meta.source_sig == sig) return meta.*;
             if (src.len > meta.src_len and meta.src_len >= 32 and meta.head_hash == head_hash) {
                 const tail_start = meta.src_len -| 16;
                 const flags = scanSliceFlags(src[tail_start..]);
                 meta.src_len = src.len;
+                meta.source_sig = sig;
                 meta.has_details = meta.has_details or flags.details;
                 meta.has_pictures = meta.has_pictures or flags.pictures;
                 meta.has_directives = meta.has_directives or flags.directives;
@@ -265,6 +315,7 @@ pub const MarkdownState = struct {
         const next = DocScanMeta{
             .src_len = src.len,
             .head_hash = head_hash,
+            .source_sig = sig,
             .has_details = flags.details,
             .has_pictures = flags.pictures,
             .has_directives = flags.directives,
@@ -360,6 +411,10 @@ fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_i
 const rect = b.rect;
 const Ink = b.w.Color;
 pub const ProseOptions = struct {
+    anchor: ?*f32 = null,
+    // The chat list can compensate when a newly visible block changes size.
+    // Other consumers (bubbles, disclosures, previews) require exact bounds.
+    windowed: bool = false,
     reveal: ?*const @import("stream_pacer.zig").StreamReveal = null,
     streaming: bool = false,
     context: @import("stream_pacer.zig").Context = .prose,
@@ -757,6 +812,10 @@ fn emitCoalescedTokens(flow: *Flow, c: *b.C, line: []const u8, tokens: []const s
     try flow.run(line[seg_start..seg_end], style, seg_ink);
 }
 
+// Some fixed-pitch faces turn "fi" into a single cell. Keep the same
+// one-column-per-character contract for measurement, streaming and drawing.
+const fence_style = Style{ .mono = true, .tnum = true, .size = 12.5, .liga = false };
+
 fn populateCodeFlow(
     flow: *Flow,
     f: *b.Frame,
@@ -764,7 +823,7 @@ fn populateCodeFlow(
     lang: []const u8,
 ) !void {
     const c = f.c;
-    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    const style = fence_style;
     if (std.ascii.eqlIgnoreCase(lang, "mermaid")) {
         var lines = std.mem.splitScalar(u8, src, '\n');
         while (lines.next()) |raw| {
@@ -781,7 +840,7 @@ fn populateCodeFlow(
 
 fn populateCodeLines(flow: *Flow, src: []const u8, lang_id: syntax.Language, ls: *syntax.LineState) !void {
     const c = flow.f.c;
-    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    const style = fence_style;
     const a = flow.scratch orelse c.temp();
     var lines = std.mem.splitScalar(u8, src, '\n');
     var scratch_toks: std.ArrayList(syntax.Token) = .empty;
@@ -822,7 +881,7 @@ fn prepareStreamingCode(
     if (std.ascii.eqlIgnoreCase(lang, "mermaid")) return null;
     const last_nl = std.mem.lastIndexOfScalar(u8, src, '\n') orelse return null;
     const c = f.c;
-    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    const style = fence_style;
     const lang_id = syntax.normalizeLanguage(lang);
     const settled_end = last_nl + 1;
     const cache_id = b.keyId(key, "code.stream");
@@ -933,7 +992,7 @@ fn promoteStreamingCodeToCached(
         entry.prefix_hash != prefixSignature(src[0..entry.settled_bytes]))
         return null;
 
-    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    const style = fence_style;
     f.s.timeline.shapes.begin(c.serial);
     if (entry.settled_bytes < settled_end) {
         var scratch_toks: std.ArrayList(syntax.Token) = .empty;
@@ -1032,20 +1091,67 @@ const CodeIndex = struct {
         return lo;
     }
 
+    const Columns = struct { fit: usize = 0, wrap: usize = 0 };
+
+    fn asciiColumns(c: *b.C, width: f32) !Columns {
+        const advance = try c.text.asciiCellAdvance(fence_style.spec(c.scale)) orelse return .{};
+        const cells = @max(0, width * c.scale / advance);
+        const full: usize = @intFromFloat(cells);
+        // At a fractional display scale, summing per-run advances can move
+        // a boundary by a fraction of a device pixel. Defer close calls.
+        return .{ .fit = full -| 2, .wrap = if (@abs(cells - @round(cells)) > 0.002) full else 0 };
+    }
+
+    fn asciiHeight(bytes: []const u8, lang: syntax.Language, lexer: *syntax.LineState, columns: Columns) ?f32 {
+        if (columns.fit == 0 and columns.wrap == 0) return null;
+        var state = lexer.*;
+        var height: f32 = 0;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw| {
+            if (raw.len == 0 and lines.index == null) break;
+            const line = if (lines.index != null and std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+            var cells = line.len;
+            for (line) |byte| switch (byte) {
+                '\t' => cells += 3,
+                32...126 => {},
+                else => return null,
+            };
+            if (cells <= columns.fit) {
+                height += 19;
+            } else {
+                if (columns.wrap == 0 or cells != line.len) return null;
+                height += 19 * b.num(inline_flow.asciiCodeRows(line, columns.wrap));
+            }
+            syntax.advanceLineState(lang, line, &state);
+        }
+        // If a later line required full layout, the fallback must restart
+        // with the original lexer, including any open comment or string.
+        lexer.* = state;
+        return height;
+    }
+
     fn update(index: *CodeIndex, f: *b.Frame, key: u64, width: f32, src: []const u8, lang: syntax.Language) !void {
-        const layout = makeStreamingLayoutKey(f.c, width, 19, f.c.palette.text);
+        var layout = makeStreamingLayoutKey(f.c, width, 19, f.c.palette.text);
+        // Page offsets and lexer state are independent of syntax colors.
+        layout.theme_sig = 0;
         const hash = std.hash.Wyhash.hash;
         const append = index.layout != null and std.meta.eql(index.layout.?, layout) and
             index.lang == lang and src.len >= index.len and hash(0, src[0..index.len]) == index.digest;
         if (append and src.len == index.len) return;
+        const columns = try asciiColumns(f.c, width);
         // New bytes may extend the last line or complete a CRLF. Replay that
         // page only, even on unclosed fences with a continuously growing tail.
-        var page = if (append) index.pages.pop().? else Page{};
+        var page = if (append and index.pages.items.len != 0) index.pages.pop().? else Page{};
         if (!append) index.pages.clearRetainingCapacity();
         errdefer index.layout = null;
         while (page.start < src.len) {
             try index.pages.append(f.s.allocator, page);
             const end = pageEnd(src, page.start);
+            if (asciiHeight(src[page.start..end], lang, &page.lexer, columns)) |height| {
+                page.y += height;
+                page.start = end;
+                continue;
+            }
             var flow = Flow.init(f, key, rect(0, 0, width, 0), 19, false);
             const mark = flow.beginCapture();
             defer flow.endCapture(mark);
@@ -1195,7 +1301,10 @@ const TableIndex = struct {
     // An appended chunk can complete the last row, including a partial cell.
     fn measure(index: *TableIndex, f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, cell_w: f32, prose: Ink, opts: ProseOptions, references: u64) !void {
         const src = block.source.slice(doc.source);
-        const ck = makeFlowCacheKey(f.c, cell_w, table_line, references, prose);
+        var ck = makeFlowCacheKey(f.c, cell_w, table_line, references, prose);
+        // Cell geometry has no ink. The visible cells retain their own
+        // theme-aware keys, including syntax and link colors.
+        ck.theme_sig = 0;
         const hash = std.hash.Wyhash.hash;
         const append = index.layout != null and std.meta.eql(index.layout.?, ck) and
             block.row_count >= index.rows.items.len and src.len >= index.source_len and
@@ -1217,8 +1326,7 @@ const TableIndex = struct {
                 flow.capture = false;
                 flow.alignment = aligns[cell.column];
                 try spans(&flow, doc, cell.spans, 13, if (cell.header) .semibold else .regular, prose, opts);
-                try flow.layout(false);
-                height = @max(height, flow.height + 10);
+                height = @max(height, try flow.measureCellHeight() + 10);
             }
             row.* = .{ .y = y, .height = height };
             y += height;
@@ -1480,12 +1588,20 @@ fn lookupMermaidBitmap(f: *b.Frame, hash: u64, dark: bool) ?[]const u8 {
     return null;
 }
 
+fn lightSpring(c: *const b.C) bool {
+    return !c.palette.dark and c.palette.preset == .spring_missive;
+}
+
+fn codeHeaderHeight(light_spring: bool) f32 {
+    return if (light_spring) 30 else 33;
+}
+
 fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool, state: ?*MarkdownState, opts: ProseOptions) !f32 {
     const c = f.c;
     const lang = doc.text(block.language);
     const src = doc.text(block.raw_code);
-    const light_spring = !block.is_mermaid and !c.palette.dark and c.palette.preset == .spring_missive;
-    const header_h: f32 = if (light_spring) 30 else 33;
+    const light_spring = !block.is_mermaid and lightSpring(c);
+    const header_h = codeHeaderHeight(light_spring);
     const body = area.inset(.{ .left = 12, .right = 12, .top = header_h + 7 });
     const diagram_id = b.w.childId(key, b.id("diagram"));
     const source_id = b.w.childId(key, b.id("source"));
@@ -2032,7 +2148,7 @@ fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*Mark
     const a = f.c.temp();
     var src = doc.source;
     const scan: DocScanMeta = if (state) |ms|
-        ms.docScan(f.s.allocator, key, src)
+        ms.docScan(f.s.allocator, key, doc)
     else blk: {
         const fl = scanSliceFlags(src);
         break :blk .{ .src_len = src.len, .has_details = fl.details, .has_pictures = fl.pictures, .has_directives = fl.directives };
@@ -2307,6 +2423,14 @@ fn imageFooter(f: *b.Frame, img: InlineImage) !bool {
     return file.clicked;
 }
 
+// Resolve asynchronous textures after line breaking. A wide gallery
+// often wraps to several rows. Do not pin a whole extra row of images
+// based on the previous row's y or the maximum standalone image height.
+fn nearPreview(img: InlineImage, clip: b.R) bool {
+    const bottom = if (img.known_size) @max(img.box.bottom(), if (img.footer.h > 0) img.footer.bottom() else img.box.bottom()) else img.box.y + 320 + 27;
+    return img.box.y < clip.bottom() + 64 and bottom > clip.y - 64;
+}
+
 fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
     const c = f.c;
     var x = area.x;
@@ -2319,8 +2443,8 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
         // Measurement visits the entire document. Do not enqueue or pin every
         // full-size screenshot just to calculate off-screen block heights.
         const original = if (f.s.images) |*cache| blk: {
-            if (draw and y < c.layer.clip.bottom() + 64 and y + 320 + 27 + 64 > c.layer.clip.y) {
-                img.texture = try cache.getScoped(c, img.path, .inline_view, img.project_root_len);
+            if (draw and (!cache.compact_local or c.window == null) and y < c.layer.clip.bottom() + 64 and y + 320 + 27 + 64 > c.layer.clip.y) {
+                img.texture = try cache.getScoped(c, img.path, if (images.len > 1) .inline_group else .inline_view, img.project_root_len);
             }
             break :blk cache.originalSize(img.path);
         } else null;
@@ -2342,7 +2466,13 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
         line_h = @max(line_h, dims.h + (if (footer) @as(f32, 27) else 0));
     }
     alignImages(images[row_start..], line_h);
-    if (draw) for (images) |img| {
+    if (draw) for (images) |placed| {
+        var img = placed;
+        if (f.s.images) |*cache| {
+            if (cache.compact_local and c.window != null and nearPreview(img, c.layer.clip)) {
+                img.texture = try cache.getScoped(c, img.path, if (images.len > 1) .inline_group else .inline_view, img.project_root_len);
+            }
+        }
         const gallery_index = gallery.items.len;
         if (img.known_size and img.link.len == 0) {
             try gallery.append(c.temp(), .{ .path = img.path, .title = img.alt, .tile = img.box, .key = img.key, .size = 0, .radius = img.radius });
@@ -2387,7 +2517,8 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
         if (hit.clicked and img.link.len > 0) try f.emit(.{ .open_link = img.link });
     };
     if (clicked) |idx| try b.image_lightbox.openAttachmentGallery(f, gallery.items, idx);
-    return y - area.y + line_h + 4;
+    const height = y - area.y + line_h + 4;
+    return if (b.ui.gpu.tracks_drawables and c.scale > 0) @ceil(height * c.scale) / c.scale else height;
 }
 
 fn alignImages(images: []InlineImage, height: f32) void {
@@ -2514,7 +2645,7 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
     opts.streaming = (state != null and state.?.streaming_key == key) or
         if (f.s.timeline.streams.getPtr(key)) |pacer| pacer.revision != null or pacer.pacing else false;
     // Handle collapsible <details>/<summary> GFM blocks cleanly before normal block rendering.
-    const may_have_details = if (state) |ms| ms.docScan(f.s.allocator, key, raw.source).has_details else true;
+    const may_have_details = if (state) |ms| ms.docScan(f.s.allocator, key, raw).has_details else true;
     if (may_have_details) {
         if (try splitDetailsSegments(f.c.temp(), raw.source)) |segs| {
             const c = f.c;
@@ -2524,6 +2655,8 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
                 const last_seg = si + 1 == segs.len;
                 const skey = b.w.childId(b.keyId(key, "details.seg"), si);
                 var sub_opts = opts;
+                sub_opts.anchor = null;
+                sub_opts.windowed = false;
                 sub_opts.trim_trailing_gap = opts.trim_trailing_gap and last_seg;
                 if (seg.body.len != 0) sub_opts.offset += @intFromPtr(seg.body.ptr) - @intFromPtr(raw.source.ptr);
                 if (!seg.is_details) {
@@ -2575,6 +2708,78 @@ const BlockPaintResult = struct {
     height: f32,
     has_dynamic: bool = false,
 };
+
+fn paintIndexedParagraph(
+    f: *b.Frame,
+    ms: *MarkdownState,
+    key: u64,
+    ck: inline_flow.CacheKey,
+    doc: *const md.Document,
+    block: md.Block,
+    area: b.R,
+    size: f32,
+    prose: Ink,
+    opts: ProseOptions,
+    draw: bool,
+) !f32 {
+    const c = f.c;
+    const a = f.s.allocator;
+    const line = size * opts.line_height;
+    var geometry = ck;
+    geometry.theme_sig = 0;
+    const index = blk: {
+        if (ms.prose_indexes.get(key)) |cached| {
+            if (std.meta.eql(cached.key, geometry)) break :blk cached;
+        }
+        var flow = Flow.init(f, key, rect(0, 0, area.w, 0), line, false);
+        const mark = flow.beginCapture();
+        defer flow.endCapture(mark);
+        try spans(&flow, doc, block.spans, size, .regular, prose, opts);
+        const next = try inline_flow.ProseIndex.build(&flow, geometry);
+        errdefer next.release();
+        const bytes = next.retainedBytes();
+        ms.removeProseIndex(key);
+        while (ms.prose_bytes + bytes > 4 << 20 or ms.prose_indexes.count() >= 16) {
+            ms.removeProseIndex(ms.oldestProseIndex() orelse break);
+        }
+        try ms.prose_indexes.put(a, key, next);
+        ms.prose_bytes += bytes;
+        break :blk next;
+    };
+    index.touched = c.serial;
+    if (!draw or index.bytes.len == 0 or index.lines.items.len == 0 or area.w <= 0) return index.height;
+    const bounds = rect(area.x, area.y, area.w, index.height);
+    const selection_id = b.keyId(key, "text");
+    const clip = c.layer.clip;
+    if (bounds.intersect(clip).isEmpty()) {
+        if (selectionActive(c)) {
+            try index.retainForFrame(f);
+            try c.selection.registerBorrowed(c.a, c.temp(), selection_id, bounds, index.bytes, .{});
+        }
+        return index.height;
+    }
+    // Quantize the window so small wheel deltas reuse exactly the same page.
+    const first, const end = index.pageRange(clip.y - area.y, clip.bottom() - area.y);
+    const page_id = b.keyId(key, "prose.window");
+    var page_key = ck;
+    page_key.content_hash = std.hash.Wyhash.hash(ck.content_hash, std.mem.asBytes(&[2]usize{ first, end }));
+    const page = lookupCachedFlow(c, ms, page_id, page_key, c.serial) orelse blk: {
+        var flow = Flow.init(f, key, rect(0, 0, area.w, 0), line, false);
+        const mark = flow.beginCapture();
+        defer flow.endCapture(mark);
+        try index.materialize(&flow, first, end, prose);
+        break :blk (try storeCachedFlow(ms, a, page_id, &flow, page_key, c.serial)).?;
+    };
+    const row = index.lines.items[first];
+    try index.retainForFrame(f);
+    _ = try page.paintWindow(f, selection_id, rect(area.x, area.y + row.y, area.w, page.height), .{
+        .bounds = bounds,
+        .source = index.bytes,
+        .start = row.start,
+        .paragraph = index,
+    });
+    return index.height;
+}
 
 fn paintSingleBlock(
     f: *b.Frame,
@@ -2646,7 +2851,7 @@ fn paintSingleBlock(
                 // breaks and link labels) avoids retaining every shaped glyph while
                 // dragging. Near the pointer we keep the usual exact hit geometry.
                 if (known_height) |h| {
-                    if (images.gallery.items.len == 0 and selectionActive(c) and
+                    if (draw and images.gallery.items.len == 0 and selectionActive(c) and
                         (r.y + y_start + h < c.layer.clip.y - 48 or flow_area.y > c.layer.clip.bottom() + 48))
                     {
                         const text_h = @max(0, h - (y - y_start) - (if (trim_last) 0 else trail));
@@ -2667,12 +2872,18 @@ fn paintSingleBlock(
                     bh.update(std.mem.asBytes(&size));
                     const src_end = @min(doc.source.len, block.source.end);
                     const src_start = @min(src_end, block.source.start);
-                    bh.update(doc.source[src_start..src_end]);
+                    if (src_start == 0 and src_end == doc.source.len and src_end >= 32 * 1024) {
+                        const sig = doc.sourceSignature();
+                        bh.update(std.mem.asBytes(&sig));
+                    } else bh.update(doc.source[src_start..src_end]);
                     const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
                     // Materialized fragments borrow file paths and URLs from the
                     // stream until storeCachedFlow copies them into its own buffer.
                     const stream = ms.prose_streams.fetchRemove(block_key);
                     defer if (stream) |entry| entry.value.destroy();
+                    if (opts.windowed and block.kind == .paragraph and src_end - src_start >= 32 * 1024) {
+                        break :text_block try paintIndexedParagraph(f, ms, block_key, ck, doc, block, flow_area, size, prose, opts, draw);
+                    }
                     const cached = if (lookupCachedFlow(c, state, block_key, ck, c.serial)) |hit| hit else blk: {
                         var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
                         const mark = flow.beginCapture();
@@ -2680,7 +2891,7 @@ fn paintSingleBlock(
                         // Large settled documents keep per-block offsets. A
                         // height pass only needs line breaks and metrics. Build
                         // selectable geometry when a block enters the viewport.
-                        if (stream == null and !opts.streaming and opts.reveal == null and
+                        if (known_height == null and stream == null and !opts.streaming and opts.reveal == null and
                             doc.blocks.len >= 16 and doc.source.len > 32 * 1024 and
                             (!draw or (!selectionActive(c) and flow_area.y > c.layer.clip.bottom() + 48)))
                         {
@@ -2742,16 +2953,16 @@ fn paintSingleBlock(
     return .{ .height = y - y_start, .has_dynamic = has_dynamic };
 }
 
-fn makeDocBlockLayoutConfig(c: *const b.C, area_w: f32, base: f32, line_h: f32, prose: Ink, trim_trailing_gap: bool) DocBlockLayoutConfig {
+fn makeDocBlockLayoutConfig(c: *const b.C, area_w: f32, base: f32, opts: ProseOptions) DocBlockLayoutConfig {
     const sans, const mono = c.text.fontKeys();
     return .{
         .width_q = @intFromFloat(@round(@max(0, area_w) * 4)),
         .base_q = @intFromFloat(@round(@max(0, base) * 4)),
-        .line_h_q = @intFromFloat(@round(@max(0, line_h) * 16)),
+        .line_h_q = @intFromFloat(@round(@max(0, opts.line_height) * 16)),
         .scale_q = @intFromFloat(std.math.clamp(@round(c.scale * 16), 1, 65535)),
         .font_sig = (@as(u32, sans) << 16) | mono,
-        .theme_sig = themeSignature(c, prose),
-        .trim_trailing_gap = trim_trailing_gap,
+        .trim_trailing_gap = opts.trim_trailing_gap,
+        .windowed = opts.windowed,
     };
 }
 
@@ -2779,13 +2990,107 @@ fn commitSettledPrefixMeta(entry: *DocBlockLayout, doc: *const md.Document, sett
     }
 }
 
+// A single timeline row can contain tens of thousands of paragraphs. Index
+// its middle without creating a text layout per paragraph. This approximation
+// chooses a scroll position only. No glyphs or hit boxes use these widths.
+fn estimateBlockHeight(doc: *const md.Document, block: md.Block, width: f32, base: f32, line_height: f32, header: f32) ?f32 {
+    const gap = base * 0.55;
+    switch (block.kind) {
+        .paragraph, .list_item, .blockquote => {
+            const list = block.kind == .list_item;
+            const indent = if (list) @min(b.num(block.indent_depth) * 18, width * 0.4) + 18 else if (block.kind == .blockquote) @as(f32, 15) else 0;
+            const available = @max(base, width - indent);
+            var lines: f32 = 0;
+            var advance: f32 = 0;
+            for (block.spans.slice(doc.spans)) |span| {
+                switch (span.kind) {
+                    .image => return null,
+                    .hard_break => {
+                        lines += @max(1, @ceil(advance / available));
+                        advance = 0;
+                    },
+                    .soft_break => advance += base * 0.3,
+                    else => {
+                        const text = doc.text(span.text);
+                        // Approximate half an em for Latin and one for a
+                        // three-byte CJK scalar. Include inline code padding.
+                        var ascii: usize = 0;
+                        for (text) |byte| ascii += @intFromBool(byte < 128);
+                        const em = b.num(ascii) * 0.48 + b.num(text.len - ascii) / 3;
+                        advance += if (span.kind == .code) em * base * 1.15 + 10 else em * base;
+                    },
+                }
+            }
+            lines += @max(1, @ceil(advance / available));
+            return lines * (base * line_height) + (if (list) base * 0.35 else gap);
+        },
+        .table => return b.num(block.row_count) * 32 + gap,
+        .code_block => {
+            if (block.is_mermaid) return null;
+            const src = doc.text(block.raw_code);
+            const lines = std.mem.countScalar(u8, src, '\n') + @as(usize, @intFromBool(!std.mem.endsWith(u8, src, "\n")));
+            return header + 15 + b.num(@max(1, lines)) * 19 + gap;
+        },
+        else => return null,
+    }
+}
+
+// Resolve an overscanned window before drawing its first glyph. Accumulate
+// corrections so a jump into a new part of a reply shifts the suffix once,
+// even when every paragraph in that window wraps differently than estimated.
+fn resolveBlockWindow(
+    f: *b.Frame,
+    key: u64,
+    doc: *const md.Document,
+    area: b.R,
+    state: ?*MarkdownState,
+    base: f32,
+    prose: Ink,
+    opts: ProseOptions,
+    cached: *DocBlockLayout,
+    count: usize,
+) !f32 {
+    const offsets = cached.offsets.items[0 .. count + 1];
+    const estimated = cached.estimated.items;
+    if (estimated.len == 0) return 0;
+    const clip = f.c.layer.clip;
+    const top = clip.y - area.y;
+    const bottom = clip.bottom() - area.y;
+    const margin = 192;
+    if (bottom + margin <= 0 or top - margin >= offsets[count]) return 0;
+    var index = firstVisibleBlock(offsets, top - margin);
+    var delta: f32 = 0;
+    var above: f32 = 0;
+    defer if (delta != 0) {
+        for (offsets[index + 1 ..]) |*off| off.* += delta;
+    };
+    while (index < @min(estimated.len, count) and offsets[index] - above < bottom + margin) : (index += 1) {
+        const old_end = offsets[index + 1];
+        if (estimated[index]) {
+            const old = old_end + delta - offsets[index];
+            const exact = try paintSingleBlock(f, key, doc, doc.blocks[index], index, area, offsets[index], false, state, base, prose, opts, old);
+            estimated[index] = false;
+            if (exact.has_dynamic) cached.has_dynamic = true;
+            const diff = exact.height - old;
+            if (@abs(diff) > 0.25) {
+                delta += diff;
+                if (old_end <= top and opts.anchor != null) above += diff;
+            }
+        }
+        offsets[index + 1] = old_end + delta;
+    }
+    const shift = @round(above * f.c.scale) / f.c.scale;
+    if (opts.anchor) |anchor| anchor.* += shift;
+    return shift;
+}
+
 // Settled documents and the settled prefix of a live reply use the same
 // viewport and selection rules. Only the live tail needs fresh measurement.
 fn paintKnownBlocks(
     f: *b.Frame,
     key: u64,
     doc: *const md.Document,
-    r: b.R,
+    area: b.R,
     state: ?*MarkdownState,
     base: f32,
     prose: Ink,
@@ -2793,15 +3098,38 @@ fn paintKnownBlocks(
     cached: *DocBlockLayout,
     count: usize,
 ) !void {
+    var r = area;
+    r.y -= try resolveBlockWindow(f, key, doc, area, state, base, prose, opts, cached, count);
     const top = f.c.layer.clip.y - r.y - 48;
-    const bottom = f.c.layer.clip.bottom() - r.y + 48;
+    const bottom = f.c.layer.clip.bottom() + 48;
     const selecting = selectionActive(f.c);
     const offsets = cached.offsets.items[0 .. count + 1];
-    if (!selecting and (bottom <= 0 or top >= offsets[count])) return;
+    if (!selecting and (bottom <= r.y or top >= offsets[count])) return;
     var idx = if (selecting) 0 else firstVisibleBlock(offsets, top);
+    // Only remeasure image blocks near the leading edge. A completed
+    // decode may have replaced a short placeholder since the previous
+    // frame. Move the origin before painting any glyphs in this reply.
+    if (cached.has_dynamic and !selecting) if (opts.anchor) |shift| {
+        var probe = idx;
+        while (probe < count and r.y + offsets[probe] < f.c.layer.clip.y + 48) : (probe += 1) {
+            const block = doc.blocks[probe];
+            if (block.kind != .paragraph and block.kind != .list_item and block.kind != .blockquote) continue;
+            for (block.spans.slice(doc.spans)) |span| {
+                if (span.url != null) break;
+            } else continue;
+            const old = offsets[probe + 1] - offsets[probe];
+            const fresh = try paintSingleBlock(f, key, doc, block, probe, r, offsets[probe], false, state, base, prose, opts, old);
+            if (!fresh.has_dynamic or fresh.height <= old + 0.25) continue;
+            const diff = fresh.height - old;
+            for (offsets[probe + 1 ..]) |*off| off.* += diff;
+            const delta = @round(diff * f.c.scale) / f.c.scale;
+            r.y -= delta;
+            shift.* += delta;
+        }
+    };
     while (idx < count) : (idx += 1) {
         const start_y = offsets[idx];
-        if (!selecting and start_y >= bottom) break;
+        if (!selecting and r.y + start_y >= bottom) break;
         const expected_h = offsets[idx + 1] - start_y;
         const res = try paintSingleBlock(f, key, doc, doc.blocks[idx], idx, r, start_y, true, state, base, prose, opts, expected_h);
         if (res.has_dynamic) cached.has_dynamic = true;
@@ -2829,7 +3157,7 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
         const use_settled = !opts.streaming and opts.reveal == null and doc.blocks.len >= settled_threshold;
         const use_streaming = opts.streaming and doc.blocks.len >= stream_threshold;
         if (use_settled or use_streaming) {
-            const cfg = makeDocBlockLayoutConfig(c, r.w, base, opts.line_height, prose, opts.trim_trailing_gap);
+            const cfg = makeDocBlockLayoutConfig(c, r.w, base, opts);
             const cur_doc_sig = if (use_settled) docLayoutSig(doc) else 0;
             // While streaming, keep the last 2 blocks unfrozen so growing tails,
             // setext-heading lookahead, and trailing-gap trimming stay 100% live.
@@ -2847,9 +3175,9 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 // Streaming -> settled incremental promotion: preserve all already-settled
                 // prefix offsets and only measure the remaining tail blocks (typically 1..2)
                 // instead of re-scanning the entire document from block 0 on turn completion.
-                if (use_settled and !cached.has_dynamic and
+                if (use_settled and cached.reusableForMeasure() and
                     cached.settled_blocks < doc.blocks.len and
-                    cached.matchesPrefix(cfg, doc, doc.blocks.len))
+                    cached.matchesPrefix(cfg, doc, doc.blocks.len) and cached.reuseGeometry(c, doc))
                 {
                     cached.touched = c.serial;
                     const valid_settled = cached.settled_blocks;
@@ -2871,10 +3199,10 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 if (use_settled and std.meta.eql(cached.cfg, cfg) and
                     cached.settled_blocks == doc.blocks.len and
                     cached.doc_sig == cur_doc_sig and
-                    cached.offsets.items.len == doc.blocks.len + 1)
+                    cached.offsets.items.len == doc.blocks.len + 1 and cached.reuseGeometry(c, doc))
                 {
                     cached.touched = c.serial;
-                    if (!draw and !cached.has_dynamic) {
+                    if (!draw and cached.reusableForMeasure()) {
                         return cached.offsets.items[doc.blocks.len];
                     }
                     if (draw) {
@@ -2884,10 +3212,10 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 }
 
                 // Fast path B: incremental settled-prefix reuse during streaming!
-                if (use_streaming and cached.matchesPrefix(cfg, doc, safe_settled)) {
+                if (use_streaming and cached.matchesPrefix(cfg, doc, safe_settled) and cached.reuseGeometry(c, doc)) {
                     cached.touched = c.serial;
                     const valid_settled = cached.settled_blocks;
-                    if (!draw and !cached.has_dynamic) {
+                    if (!draw and cached.reusableForMeasure()) {
                         // O(1) jump over all settled prefix blocks; measure only the 1..2 live tail blocks.
                         cached.offsets.shrinkRetainingCapacity(valid_settled + 1);
                         var y = cached.offsets.items[valid_settled];
@@ -2931,25 +3259,53 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 ms.clearDocLayouts(f.s.allocator);
             }
             const slot = try ms.doc_layouts.getOrPut(f.s.allocator, key);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = .{ .cfg = cfg };
-            }
             const entry = slot.value_ptr;
-            entry.cfg = cfg;
-            entry.doc_sig = cur_doc_sig;
-            entry.has_dynamic = false;
-            entry.touched = c.serial;
+            entry.* = .{
+                .cfg = cfg,
+                .dark = c.palette.dark,
+                .code_header_h = codeHeaderHeight(lightSpring(c)),
+                .offsets = if (slot.found_existing) entry.offsets else .empty,
+                .estimated = if (slot.found_existing) entry.estimated else .empty,
+                .doc_sig = cur_doc_sig,
+                .touched = c.serial,
+            };
             entry.offsets.clearRetainingCapacity();
+            entry.estimated.clearRetainingCapacity();
             try entry.offsets.ensureTotalCapacity(f.s.allocator, safe_settled + 1);
             entry.offsets.appendAssumeCapacity(0);
+            // Keep both ends exact so mounting a reply at the top, following
+            // the tail and the first wheel gesture need no size corrections.
+            const windowed = opts.windowed and safe_settled >= 512 and doc.source.len > 32 * 1024;
+            const edge = if (windowed) @as(usize, @intFromFloat(std.math.clamp(@ceil(c.layer.clip.h / 16) + 8, 32, 160))) else 0;
+            if (windowed) {
+                try entry.estimated.resize(f.s.allocator, safe_settled);
+                @memset(entry.estimated.items, false);
+            }
             var y: f32 = 0;
-            for (doc.blocks, 0..) |block, i| {
-                const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw, state, base, prose, opts, null);
+            const indexed = if (windowed) safe_settled else doc.blocks.len;
+            for (doc.blocks[0..indexed], 0..) |block, i| {
+                if (windowed and i >= edge and i < safe_settled - edge) {
+                    if (estimateBlockHeight(doc, block, r.w, base, opts.line_height, entry.code_header_h)) |height| {
+                        entry.estimated.items[i] = true;
+                        y += height;
+                        entry.offsets.appendAssumeCapacity(y);
+                        continue;
+                    }
+                }
+                const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw and !windowed, state, base, prose, opts, null);
                 y += res.height;
                 if (res.has_dynamic) entry.has_dynamic = true;
                 if (i < safe_settled) entry.offsets.appendAssumeCapacity(y);
             }
             commitSettledPrefixMeta(entry, doc, safe_settled);
+            if (windowed and draw) {
+                try paintKnownBlocks(f, key, doc, r, state, base, prose, opts, entry, safe_settled);
+                y = entry.offsets.items[safe_settled];
+            }
+            for (doc.blocks[indexed..], indexed..) |block, i| {
+                const res = try paintSingleBlock(f, key, doc, block, i, r, y, draw, state, base, prose, opts, null);
+                y += res.height;
+            }
             return y;
         }
     }
@@ -3051,6 +3407,74 @@ test "growing code reuses lines past the cold threshold and releases them at 32 
     }
 }
 
+test "code page shortcuts preserve CRLF, blank lines, tabs and lexer state through fallback" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "/* start\r\n\tfirst\n\n");
+    for (0..31) |i| try src.print(a, "line {d}\r\n", .{i});
+    for (0..36) |i| try src.print(a, "line {d} with long files, flags, ffi, a.b/c(x), += 5; and a single_token_which_can_be_longer_than_one_full_row_X0123456789\r\n", .{i});
+    try src.appendSlice(a, "*/\nint result = add(1, 2);\n// 保留中文换行\n");
+    var index = CodeIndex{};
+    defer index.pages.deinit(a);
+    const lang = syntax.normalizeLanguage("c");
+    var state = syntax.LineState{};
+    try t.expectEqual(57, CodeIndex.asciiHeight("/*\r\n\tfirst\n\n", lang, &state, .{ .fit = 12 }).?);
+    try t.expect(state.carry == .block_comment);
+    try t.expect(CodeIndex.asciiHeight("*/\n\t123456789\n", lang, &state, .{ .fit = 12 }) == null);
+    try t.expect(state.carry == .block_comment);
+    try t.expect(CodeIndex.asciiHeight("*/\n中文", lang, &state, .{ .fit = 30 }) == null);
+    try t.expect(state.carry == .block_comment);
+    for (0..4) |step| {
+        const width: f32 = if (step == 3) 75 else 410;
+        if (step == 1) try src.appendSlice(a, "int more = 1;");
+        if (step == 2) try src.appendSlice(a, "\r\n");
+        try c.beginFrame(900, 640, if (step < 2) 1 else 2, 1 + b.num(step));
+        try index.update(&f, 81, width, src.items, lang);
+        try t.expect(index.pages.items[1].lexer.carry == .block_comment);
+        var exact = Flow.init(&f, 81, rect(0, 0, width, 0), 19, false);
+        try populateCodeFlow(&exact, &f, src.items, "c");
+        try exact.layout(true);
+        try t.expectEqual(exact.height, index.height);
+        _ = try c.finishFrame(false);
+    }
+}
+
+test "table cell shortcut keeps exact heights near wrap boundaries and for styled text" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    try c.beginFrame(900, 640, 2, 1);
+    for ([_][]const u8{ "8 ms", "test_case_001", "过长的单元格 321", "12\t34", "abc\ndef", "repeat words to wrap" }) |label| {
+        for ([_]f32{ 0, 24, 42, 96, 220 }) |width| {
+            for ([_]Style{ .{ .size = 13 }, .{ .size = 13, .weight = .semibold }, .{ .code = true, .mono = true, .size = 12.5 } }) |style| {
+                const area = rect(0, 0, width, 0);
+                var quick = Flow.init(&f, 56, area, table_line, false);
+                var exact = Flow.init(&f, 57, area, table_line, false);
+                try quick.run(label, style, c.palette.text);
+                try exact.run(label, style, c.palette.text);
+                try exact.layout(false);
+                try t.expectEqual(exact.height, try quick.measureCellHeight());
+            }
+        }
+    }
+    _ = try c.finishFrame(false);
+}
+
 test "paged code preserves wrapping, tokenizer state, selection offsets and live append" {
     const t = std.testing;
     const a = t.allocator;
@@ -3098,6 +3522,79 @@ test "paged code preserves wrapping, tokenizer state, selection offsets and live
         c.selection.clear();
         _ = try c.finishFrame(false);
     }
+}
+
+test "long paragraph reuses visible rows and preserves wrapping, hit offsets and cross-page copy" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var ms: MarkdownState = .{};
+    defer ms.deinit(a);
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    for (0..240) |i| {
+        try src.print(a, "Rows {d} use **wide W** and narrow i, `spans` and words across the line. 中文、العربية，试一次跨行选择。 [Ref](https://example.test/ref) [long](./a-very-long-file-name-for-a-wrapped-file-reference.zig)  \n", .{i});
+    }
+    var frame = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    const opts = ProseOptions{ .windowed = true, .trim_trailing_gap = true };
+    const block_key = b.w.childId(778, 0);
+    const selection_id = b.keyId(block_key, "text");
+    for (0..3) |step| {
+        if (step == 2) src.items[0] = 'X';
+        var doc = try md.parse(a, src.items);
+        defer doc.deinit();
+        try t.expectEqual(1, doc.blocks.len);
+        try c.beginFrame(600, 420, 1, 1 + b.num(step));
+        const width: f32 = if (step == 0) 312 else 535;
+        var full = Flow.init(&frame, block_key, rect(0, 0, width, 0), 15 * opts.line_height, false);
+        try spans(&full, &doc, doc.blocks[0].spans, 15, .regular, c.palette.text, opts);
+        try full.layout(false);
+        const area = rect(10, -full.height * 0.5, width, 0);
+        const measured = try paintProse(&frame, 778, &doc, area, false, &ms, 15, c.palette.text, opts);
+        try t.expectEqual(full.height, measured);
+        const painted = try paintProse(&frame, 778, &doc, area, true, &ms, 15, c.palette.text, opts);
+        try t.expectEqual(measured, painted);
+        const index = ms.prose_indexes.get(block_key).?;
+        try t.expectEqualStrings(full.bytes.items, index.bytes);
+        const page = ms.flow_cache.get(b.keyId(block_key, "prose.window")).?;
+        try t.expect(page.rows.len < 70 and page.rows.len < index.lines.items.len / 2);
+        var linked = false;
+        var file = false;
+        for (page.fragments) |frag| {
+            if (frag.run.style.file) |path| {
+                try t.expectEqualStrings("./a-very-long-file-name-for-a-wrapped-file-reference.zig", path);
+                file = true;
+            } else if (frag.run.style.url) |url| {
+                try t.expectEqualStrings("https://example.test/ref", url);
+                linked = true;
+            }
+        }
+        try t.expect(linked and file);
+        const blk = &c.selection.state.blocks.items[c.selection.indices.get(selection_id).?];
+        try t.expectEqual(index.bytes.ptr, blk.text.ptr);
+        if (step == 2) {
+            ms.trimStaleFlows(c.serial + 2, 1);
+            try t.expectEqual(0, ms.prose_bytes);
+            try t.expectEqual(0, ms.prose_indexes.count());
+        }
+        const hit = blk.callbacks.hit.?(blk.callbacks.ctx, blk, .{ 11, 100 });
+        const line = index.lines.items[index.rowAt(100 - area.y)];
+        try t.expect(hit >= line.start and hit <= line.end);
+        try t.expect(c.selection.selectBlockRange(selection_id, selection_id));
+        const copy = (try c.selectedText(a)).?;
+        defer a.free(copy);
+        try t.expectEqualStrings(full.bytes.items, copy);
+        c.selection.clear();
+        _ = try c.finishFrame(false);
+    }
+    ms.clearFragments(a);
+    try t.expectEqual(0, ms.prose_bytes);
+    try t.expectEqual(0, ms.prose_indexes.count());
 }
 
 test "MarkdownState flow_cache hits across vertical scroll and preserves selection and height parity" {
@@ -3215,6 +3712,143 @@ test "streaming code block incrementally caches completed lines and cleans up on
     try std.testing.expectEqual(stream_h_before_close, fixture.last_h);
 }
 
+test "decoding an image above visible prose anchors that prose on the first paint only" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        state: MarkdownState = .{},
+        y: f32 = 0,
+        shift: f32 = 0,
+        height: f32 = 0,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var f = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            self.shift = 0;
+            self.height = try paintProse(&f, 991, &self.doc, rect(12, self.y, 560, 0), true, &self.state, 15, c.palette.text, .{ .anchor = &self.shift });
+        }
+    };
+    const url = "https://example.org/photo.png";
+    const lines = "One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.\n\nSix.\n\n";
+    const text = lines ++ lines ++ "![test](" ++ url ++ ")\n\n" ++ lines ++ lines;
+    var x = Test{ .work = try b.WorkbenchState.init(a), .store = try b.Store.init(a, "test"), .doc = try md.parse(a, text) };
+    defer x.work.deinit();
+    defer x.store.deinit();
+    defer x.doc.deinit();
+    defer x.state.deinit(a);
+    x.work.images = b.image_lightbox.ImageCache.init(a, t.io);
+    defer x.work.images.?.entries.deinit(a);
+    const tester = try b.ui.tester.Tester.init(a, 620, 320, false);
+    defer tester.deinit();
+    tester.setView(Test.draw, &x);
+    try tester.frame();
+    const first = x.height;
+    const offsets = x.state.doc_layouts.get(991).?.offsets.items;
+    const below = offsets[13];
+    x.y = -offsets[12] - 20;
+    try x.work.images.?.entries.put(a, url, .{ .original = .{ 960, 480 } });
+    try tester.frame();
+    try t.expect(x.shift > 200);
+    try t.expectApproxEqAbs(below + x.shift, offsets[13], 0.1);
+    try t.expectApproxEqAbs(first + x.shift, x.height, 0.1);
+    x.y -= x.shift;
+    try tester.frame();
+    try t.expectEqual(0, x.shift);
+}
+
+test "a same-size edit beyond the first line refreshes Markdown image and details detection" {
+    const a = std.testing.allocator;
+    var ms = MarkdownState{};
+    defer ms.deinit(a);
+    const first = "The opening paragraph stays exactly as it was.\n\n";
+    var old = try md.parse(a, first ++ "ordinary");
+    defer old.deinit();
+    var new = try md.parse(a, first ++ "<picture");
+    defer new.deinit();
+    var last = try md.parse(a, first ++ "<details");
+    defer last.deinit();
+    try std.testing.expect(!ms.docScan(a, 3, &old).has_pictures);
+    try std.testing.expect(ms.docScan(a, 3, &new).has_pictures);
+    const flags = ms.docScan(a, 3, &last);
+    try std.testing.expect(!flags.has_pictures and flags.has_details);
+}
+
+test "a long reply opens with exact ends and preserves the reading point while resolving its middle" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    for (0..768) |i| try src.print(a, "Record {d} **wraps** in the viewport. 这是长会话第 {d} 段，检查正文换行。\n\n", .{ i, i });
+    var doc = try md.parse(a, src.items);
+    defer doc.deinit();
+    var ms = MarkdownState{};
+    defer ms.deinit(a);
+    const opts = ProseOptions{ .windowed = true };
+    const key = 0x9eec;
+    var area = rect(12, 0, 420, 0);
+    try c.beginFrame(620, 400, 1, 1);
+    const h = try paintProse(&f, key, &doc, area, false, &ms, 15, c.palette.text, opts);
+    const entry = ms.doc_layouts.getPtr(key).?;
+    const offsets = entry.offsets.items;
+    const flags = entry.estimated.items;
+    try t.expectEqual(768, flags.len);
+    try t.expect(!flags[0] and !flags[flags.len - 1]);
+    try t.expect(std.mem.countScalar(bool, flags, true) > 600);
+    area.y = 400 - h;
+    try t.expectEqual(h, try paintProse(&f, key, &doc, area, true, &ms, 15, c.palette.text, opts));
+    try t.expect(c.selection.state.blocks.items.len > 0);
+    _ = try c.finishFrame(false);
+
+    // Deliberately overestimate the preceding paragraph. Its replacement
+    // must be applied to the origin before registering text or hit regions.
+    const pivot = 390;
+    for (offsets[pivot..]) |*off| off.* += 120;
+    area.y = -offsets[pivot] - 3;
+    const prior = offsets[pivot] + area.y;
+    var shift: f32 = 0;
+    const anchored = ProseOptions{ .windowed = true, .anchor = &shift };
+    try c.beginFrame(620, 400, 1, 2);
+    const resolved_h = try paintProse(&f, key, &doc, area, true, &ms, 15, c.palette.text, anchored);
+    try t.expect(shift < 0);
+    area.y -= shift;
+    try t.expectApproxEqAbs(prior, offsets[pivot] + area.y, 0.51);
+    try t.expect(!flags[pivot - 1] and !flags[pivot] and flags[200] and flags[600]);
+    for (offsets[1..], 0..) |end, i| {
+        try t.expect(end > offsets[i]);
+        if (area.y + end < 0 or area.y + offsets[i] > 400) continue;
+        try t.expect(!flags[i]);
+        const exact = try paintSingleBlock(&f, key, &doc, doc.blocks[i], i, area, offsets[i], false, null, 15, c.palette.text, .{}, null);
+        try t.expectApproxEqAbs(exact.height, end - offsets[i], 0.25);
+    }
+    _ = try c.finishFrame(false);
+    try c.beginFrame(620, 400, 1, 3);
+    shift = 0;
+    try t.expectEqual(resolved_h, try paintProse(&f, key, &doc, area, true, &ms, 15, c.palette.text, anchored));
+    try t.expectEqual(0, shift);
+    // A thumbnail elsewhere in the same long reply must not reset the
+    // resolved middle and move the viewport during the next measure pass.
+    entry.has_dynamic = true;
+    try t.expectEqual(resolved_h, try paintProse(&f, key, &doc, area, false, &ms, 15, c.palette.text, opts));
+    try t.expect(!flags[pivot]);
+    // A width change discards resolved wraps. An exact consumer sharing
+    // this key must also reject provisional geometry.
+    area.w = 300;
+    _ = try paintProse(&f, key, &doc, area, false, &ms, 15, c.palette.text, opts);
+    try t.expect(entry.estimated.items[pivot]);
+    _ = try paintProse(&f, key, &doc, area, false, &ms, 15, c.palette.text, .{});
+    try t.expectEqual(0, entry.estimated.items.len);
+    _ = try c.finishFrame(false);
+}
+
 test "long Markdown document skips off-screen blocks via O(log B) prefix-sum cache" {
     const a = std.testing.allocator;
     var md_src: std.ArrayList(u8) = .empty;
@@ -3270,10 +3904,62 @@ test "long Markdown document skips off-screen blocks via O(log B) prefix-sum cac
     try std.testing.expect(work.flow_hits > 0 and work.flow_hits < 45);
     try std.testing.expectEqual(@as(u32, 0), work.flow_misses);
 
+    // Simulate an evicted reply re-entering the viewport. Keep the old
+    // allocation alive until the new one exists so the pointers differ.
+    const reloaded = try md.parse(a, md_src.items);
+    fixture.doc.deinit();
+    fixture.doc = reloaded;
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(full_h, fixture.last_h);
+    const again = t.ctx.profiler.snapshot(8333).last_work;
+    try std.testing.expect(again.flow_hits > 0 and again.flow_hits < 45);
+    try std.testing.expectEqual(@as(u32, 0), again.flow_misses);
+
     // Measure-only pass returns the exact height in O(1) without touching flow_cache.
     var frame = b.Frame{ .c = t.ctx, .s = &fixture.work, .store = &fixture.store, .snap = .{} };
     const measured_h = try paintWithState(&frame, 888, &fixture.doc, rect(12, 0, 560, 0), false, &fixture.md_state);
     try std.testing.expectEqual(full_h, measured_h);
+}
+
+test "theme changes repaint visible Markdown and adjust offscreen code headers without reshaping the whole reply" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    c.profiler.setEnabled(true);
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var ms = MarkdownState{};
+    defer ms.deinit(a);
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(a);
+    for (0..2) |_| {
+        for (0..48) |_| try source.appendSlice(a, "One paragraph with **bold** and `code`.\n\n");
+        try source.appendSlice(a, "```zig\nconst n = 1;\n```\n\n");
+    }
+    var doc = try md.parse(a, source.items);
+    defer doc.deinit();
+    var frame = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    const key = 1234;
+    const area = rect(0, 0, 480, 0);
+    var regular_height: f32 = 0;
+    for ([_]bool{ true, false, true }, 0..) |dark, step| {
+        c.palette = b.ui.theme.palette(.spring_missive, dark);
+        try c.beginFrame(500, 180, 1, 1 + b.num(step));
+        const height = try paintWithState(&frame, key, &doc, area, false, &ms);
+        if (step == 0) regular_height = height;
+        try t.expectEqual(if (dark) regular_height else regular_height - 6, height);
+        try t.expectEqual(height, try paintWithState(&frame, key, &doc, area, true, &ms));
+        const first = ms.flow_cache.get(b.w.childId(key, 0)).?;
+        try t.expectEqual(c.palette.text, first.fragments[0].run.ink);
+        try t.expectEqual(c.palette.inline_code_fg, first.fragments[first.fragments.len - 2].run.ink);
+        _ = try c.finishFrame(false);
+        const stats = c.profiler.snapshot(8333).last_work;
+        if (step != 0) try t.expect(stats.flow_misses > 0 and stats.flow_misses < 16);
+    }
 }
 
 test "wrapped file link pill renders as one unified pill with one icon and one control in both live and cached flows" {
@@ -3591,4 +4277,19 @@ test "streaming code block promotes directly to CachedFlow on close without re-l
     const uncached_h = try paintProse(&verify_frame, 0x888888, &fixture.doc, rect(12, 0, 560, 0), false, null, 15, t.ctx.palette.text, .{});
     try std.testing.expectEqual(uncached_h, fixture.last_measure_h);
     try std.testing.expectEqual(uncached_h, fixture.last_paint_h);
+}
+
+test "prefetch only nearby aligned gallery rows and keep room for unknown dimensions" {
+    const clip = rect(0, 400, 800, 480);
+    var img = InlineImage{ .path = "tile.png", .url = "", .alt = "", .local = true, .key = 7, .box = rect(0, 140, 180, 100) };
+    try std.testing.expect(nearPreview(img, clip));
+    img.known_size = true;
+    try std.testing.expect(!nearPreview(img, clip));
+    img.box.y = 220;
+    img.footer = rect(0, 323, 180, 24);
+    try std.testing.expect(nearPreview(img, clip));
+    img.box.y = 930;
+    try std.testing.expect(nearPreview(img, clip));
+    img.box.y = 945;
+    try std.testing.expect(!nearPreview(img, clip));
 }

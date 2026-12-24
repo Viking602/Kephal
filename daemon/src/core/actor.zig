@@ -47,6 +47,8 @@ pub const ThreadLease = struct {
     has_live_worker: bool = false,
     cancelling: bool = false,
     bot_dispatch: bool = false,
+    /// Borrowed from run.promote only while awaiting an OpenCode acknowledgement.
+    promoting_id: []const u8 = "",
 
     pub fn deinit(self: *ThreadLease, a: Allocator) void {
         a.free(self.run_id);
@@ -58,24 +60,25 @@ pub const ThreadLease = struct {
     }
 };
 
-pub const SteerKind = enum { codex, agy, claude, pi, dim };
-
-/// Placeholder stdin for DimAgent controls; the .dim paths never use it.
-var dim_no_stdin: std.Io.File = undefined;
+const SteerTarget = union(enum) {
+    codex: *std.Io.File,
+    agy: *std.Io.File,
+    claude: *std.Io.File,
+    pi: *std.Io.File,
+    dim: *dim_steer.Inbox,
+    opencode: *executor.OpenCodeControl,
+};
 
 pub const LiveControl = struct {
-    kind: SteerKind = .codex,
+    target: SteerTarget,
     thread_id: []u8,
     epoch: u64,
     io: std.Io,
-    stdin_f: *std.Io.File,
     codex_thread_id: []u8 = &.{},
     codex_turn_id: []u8 = &.{},
     next_rpc_id: i64 = 100,
     agy_in_flight: ?*std.atomic.Value(i32) = null,
     steer_split: ?*std.atomic.Value(bool) = null,
-    /// DimAgent: the turn's steering inbox (the turn owns the RPC connection).
-    dim_inbox: ?*dim_steer.Inbox = null,
 
     pub fn deinit(self: *LiveControl, a: Allocator) void {
         a.free(self.thread_id);
@@ -547,9 +550,7 @@ pub const Daemon = struct {
         if (ctrl.steer_split) |flag| {
             if (flag.load(.acquire)) return true;
         }
-        if (ctrl.dim_inbox) |box| {
-            if (box.hasPending()) return true;
-        }
+        if (ctrl.target == .dim and ctrl.target.dim.hasPending()) return true;
         return false;
     }
 
@@ -596,7 +597,7 @@ pub const Daemon = struct {
         codex_thread_id: []const u8,
         steer_split: ?*std.atomic.Value(bool),
     ) void {
-        self.registerLiveControl(.codex, run_id, thread_id, epoch, io, stdin_f, codex_thread_id, null, steer_split);
+        self.registerLiveControl(.{ .codex = stdin_f }, run_id, thread_id, epoch, io, codex_thread_id, null, steer_split);
     }
 
     pub fn registerAgyControl(
@@ -610,7 +611,7 @@ pub const Daemon = struct {
         in_flight: ?*std.atomic.Value(i32),
         steer_split: ?*std.atomic.Value(bool),
     ) void {
-        self.registerLiveControl(.agy, run_id, thread_id, epoch, io, stdin_f, session_id, in_flight, steer_split);
+        self.registerLiveControl(.{ .agy = stdin_f }, run_id, thread_id, epoch, io, session_id, in_flight, steer_split);
     }
 
     pub fn registerClaudeControl(
@@ -623,7 +624,7 @@ pub const Daemon = struct {
         in_flight: ?*std.atomic.Value(i32),
         steer_split: ?*std.atomic.Value(bool),
     ) void {
-        self.registerLiveControl(.claude, run_id, thread_id, epoch, io, stdin_f, "", in_flight, steer_split);
+        self.registerLiveControl(.{ .claude = stdin_f }, run_id, thread_id, epoch, io, "", in_flight, steer_split);
     }
 
     /// Atomically consume one `result` event for a live Claude run under `pid_mu`.
@@ -655,26 +656,25 @@ pub const Daemon = struct {
         stdin_f: *std.Io.File,
         steer_split: ?*std.atomic.Value(bool),
     ) void {
-        self.registerLiveControl(.pi, run_id, thread_id, epoch, io, stdin_f, "", null, steer_split);
+        self.registerLiveControl(.{ .pi = stdin_f }, run_id, thread_id, epoch, io, "", null, steer_split);
     }
 
     /// DimAgent: steering goes to the turn's inbox, not to a child stdin.
     pub fn registerDimControl(self: *Daemon, run_id: []const u8, thread_id: []const u8, epoch: u64, inbox: *dim_steer.Inbox, steer_split: ?*std.atomic.Value(bool)) void {
-        const g_io = std.Io.Threaded.global_single_threaded.io();
-        self.registerLiveControl(.dim, run_id, thread_id, epoch, g_io, &dim_no_stdin, "", null, steer_split);
-        self.pid_mu.lockUncancelable(g_io);
-        defer self.pid_mu.unlock(g_io);
-        if (self.active_controls.getPtr(run_id)) |ctrl| ctrl.dim_inbox = inbox;
+        self.registerLiveControl(.{ .dim = inbox }, run_id, thread_id, epoch, std.Io.Threaded.global_single_threaded.io(), "", null, steer_split);
+    }
+
+    pub fn registerOpenCodeControl(self: *Daemon, run_id: []const u8, thread_id: []const u8, epoch: u64, control: *executor.OpenCodeControl) void {
+        self.registerLiveControl(.{ .opencode = control }, run_id, thread_id, epoch, std.Io.Threaded.global_single_threaded.io(), "", null, null);
     }
 
     fn registerLiveControl(
         self: *Daemon,
-        kind: SteerKind,
+        target: SteerTarget,
         run_id: []const u8,
         thread_id: []const u8,
         epoch: u64,
         io: std.Io,
-        stdin_f: *std.Io.File,
         session_id: []const u8,
         agy_in_flight: ?*std.atomic.Value(i32),
         steer_split: ?*std.atomic.Value(bool),
@@ -698,11 +698,10 @@ pub const Daemon = struct {
             return;
         }) else @as([]u8, &.{});
         self.active_controls.put(self.allocator, k, .{
-            .kind = kind,
+            .target = target,
             .thread_id = tid,
             .epoch = epoch,
             .io = io,
-            .stdin_f = stdin_f,
             .codex_thread_id = sid,
             .agy_in_flight = agy_in_flight,
             .steer_split = steer_split,
@@ -741,25 +740,64 @@ pub const Daemon = struct {
         defer self.pid_mu.unlock(g_io);
         if (self.cancelled_runs.contains(run_id)) return false;
         const ctrl = self.active_controls.getPtr(run_id) orelse return false;
-        return switch (ctrl.kind) {
+        return switch (ctrl.target) {
             .codex => ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0,
             .agy => ctrl.codex_thread_id.len > 0,
-            .claude, .pi, .dim => true,
+            .claude, .pi, .dim, .opencode => true,
         };
     }
 
-    fn deliverSteerLocked(self: *Daemon, thread_id: []const u8, run_id: []const u8, steer_id: []const u8, text: []const u8, attachments: []const rt_core.OwnedAttachment) !void {
+    /// Pin the turn before dropping either daemon lock. Teardown removes the
+    /// control first, then waits for this one request before recycling the server.
+    fn pinOpenCodeControl(self: *Daemon, lease: ThreadLease) !?*executor.OpenCodeControl {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(io);
+        defer self.pid_mu.unlock(io);
+        if (self.cancelled_runs.contains(lease.run_id)) return error.Conflict;
+        const ctrl = self.active_controls.get(lease.run_id) orelse return error.Conflict;
+        if (ctrl.target != .opencode) return null;
+        if (ctrl.epoch != lease.epoch or !ctrl.target.opencode.steer_mu.tryLock()) return error.Conflict;
+        return ctrl.target.opencode;
+    }
+
+    const SteerEntry = struct { id: []u8, seq: i64 };
+
+    fn deliverSteerLocked(self: *Daemon, thread_id: []const u8, lease: ThreadLease, queued_id: ?[]const u8, text: []const u8, attachments: []const rt_core.OwnedAttachment, structured: bool) !SteerEntry {
+        const io = std.Io.Threaded.global_single_threaded.io();
         const prompt = try session_context.expandLocked(self.allocator, &self.store, thread_id, text, 0);
         defer if (prompt) |owned| self.allocator.free(owned);
-        if (!self.tryDeliverSteer(run_id, steer_id, prompt orelse text, attachments)) return error.Conflict;
+        const control = try self.pinOpenCodeControl(lease);
+        if (control) |oc| {
+            defer oc.steer_mu.unlock(io);
+            if (attachments.len != 0 or structured or std.mem.trim(u8, text, " \t\r\n").len == 0) return error.Conflict;
+            self.thread_leases.getPtr(thread_id).?.promoting_id = queued_id orelse "";
+            self.actor_mu.unlock(io);
+            const accepted = oc.steer(self.allocator, queued_id, prompt orelse text) catch false;
+            self.actor_mu.lockUncancelable(io);
+            const current = self.thread_leases.getPtr(thread_id) orelse return error.Conflict;
+            if (current.epoch != lease.epoch or current.run_id.ptr != lease.run_id.ptr) return error.Conflict;
+            current.promoting_id = "";
+            if (!accepted) return error.Conflict;
+        }
+
+        // Streaming entries may have advanced the sequence during the HTTP request.
+        const seq = self.store.nextTimelineSeq(thread_id);
+        const id = try std.fmt.allocPrint(self.allocator, "{s}-{s}-{d}", .{ lease.run_id, if (queued_id != null) "psteer" else "steer", seq });
+        errdefer self.allocator.free(id);
+        if (control == null and !self.tryDeliverSteer(lease.run_id, id, prompt orelse text, attachments)) return error.Conflict;
+        return .{ .id = id, .seq = seq };
+    }
+
+    fn isPromotingLocked(self: *Daemon, thread_id: []const u8, run_id: []const u8) bool {
+        const lease = self.thread_leases.get(thread_id) orelse return false;
+        return std.mem.eql(u8, lease.promoting_id, run_id);
     }
 
     pub fn tryDeliverCodexSteer(self: *Daemon, run_id: []const u8, steer_id: []const u8, text: []const u8, attachments: []const rt_core.OwnedAttachment) bool {
         return self.tryDeliverSteer(run_id, steer_id, text, attachments);
     }
 
-    /// Inject a native mid-turn steering message over the single live writer's stdin
-    /// (Codex `turn/steer`, AGY ACP `session/prompt`, or Pi RPC `steer`).
+    /// Inject over a live stdin or Dim inbox. HTTP controls use deliverSteerLocked.
     /// Returns true ONLY if the message was written to the active single writer; never spawns a second process.
     pub fn tryDeliverSteer(self: *Daemon, run_id: []const u8, steer_id: []const u8, text: []const u8, attachments: []const rt_core.OwnedAttachment) bool {
         const g_io = std.Io.Threaded.global_single_threaded.io();
@@ -768,8 +806,8 @@ pub const Daemon = struct {
         if (self.cancelled_runs.contains(run_id)) return false;
         const ctrl = self.active_controls.getPtr(run_id) orelse return false;
 
-        switch (ctrl.kind) {
-            .codex => {
+        switch (ctrl.target) {
+            .codex => |stdin_f| {
                 if (ctrl.codex_thread_id.len == 0 or ctrl.codex_turn_id.len == 0) return false;
                 const rpc_id = ctrl.next_rpc_id;
                 ctrl.next_rpc_id += 1;
@@ -791,11 +829,12 @@ pub const Daemon = struct {
                 rb.endObject(self.allocator) catch return false;
                 rb.endObject(self.allocator) catch return false;
                 if (ctrl.steer_split) |flag| flag.store(true, .release);
-                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch return false;
+                executor.writeJsonLine(ctrl.io, stdin_f, rb.bytes()) catch return false;
                 return true;
             },
-            .dim => {
-                const box = ctrl.dim_inbox orelse return false;
+            // HTTP delivery needs a turn pin and runs outside the actor lock.
+            .opencode => return false,
+            .dim => |box| {
                 const base_text = if (std.mem.trim(u8, text, " \t\r\n").len == 0 and attachments.len > 0) "Please inspect the attachments." else text;
                 const full = rt_core.appendAttachmentPathsAlloc(self.allocator, base_text, attachments) catch return false;
                 defer self.allocator.free(full);
@@ -803,7 +842,7 @@ pub const Daemon = struct {
                 if (ctrl.steer_split) |flag| flag.store(true, .release);
                 return true;
             },
-            .agy => {
+            .agy => |stdin_f| {
                 if (ctrl.codex_thread_id.len == 0) return false;
                 const base_text = if (std.mem.trim(u8, text, " \t\r\n").len == 0 and attachments.len > 0)
                     "Please inspect the attachments."
@@ -832,13 +871,13 @@ pub const Daemon = struct {
                 rb.endObject(self.allocator) catch return false;
                 if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchAdd(1, .acq_rel);
                 if (ctrl.steer_split) |flag| flag.store(true, .release);
-                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch {
+                executor.writeJsonLine(ctrl.io, stdin_f, rb.bytes()) catch {
                     if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchSub(1, .acq_rel);
                     return false;
                 };
                 return true;
             },
-            .claude => {
+            .claude => |stdin_f| {
                 const rpc_id = ctrl.next_rpc_id;
                 ctrl.next_rpc_id += 1;
                 const user_line = executor.buildClaudeUserMessageAlloc(self.allocator, ctrl.io, text, attachments) catch return false;
@@ -853,13 +892,13 @@ pub const Daemon = struct {
                 defer self.allocator.free(payload);
                 if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchAdd(1, .acq_rel);
                 if (ctrl.steer_split) |flag| flag.store(true, .release);
-                executor.writeRaw(ctrl.io, ctrl.stdin_f, payload) catch {
+                executor.writeRaw(ctrl.io, stdin_f, payload) catch {
                     if (ctrl.agy_in_flight) |cnt| _ = cnt.fetchSub(1, .acq_rel);
                     return false;
                 };
                 return true;
             },
-            .pi => {
+            .pi => |stdin_f| {
                 var img_inputs: std.ArrayList(pi_rt.PiImageInput) = .empty;
                 defer {
                     for (img_inputs.items) |im| self.allocator.free(im.base64_data);
@@ -892,7 +931,7 @@ pub const Daemon = struct {
                 const cmd = pi_rt.PiAdapter.buildSteerCommandWithImagesAlloc(self.allocator, req_id, msg_text, img_inputs.items) catch return false;
                 defer self.allocator.free(cmd);
                 if (ctrl.steer_split) |flag| flag.store(true, .release);
-                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, cmd) catch return false;
+                executor.writeJsonLine(ctrl.io, stdin_f, cmd) catch return false;
                 return true;
             },
         }
@@ -900,8 +939,8 @@ pub const Daemon = struct {
 
     fn sendControlInterruptLocked(self: *Daemon, run_id: []const u8) bool {
         const ctrl = self.active_controls.getPtr(run_id) orelse return false;
-        switch (ctrl.kind) {
-            .codex => if (ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0) {
+        switch (ctrl.target) {
+            .codex => |stdin_f| if (ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0) {
                 const rpc_id = ctrl.next_rpc_id;
                 ctrl.next_rpc_id += 1;
                 var rb: shared.json_raw.RawBuilder = .{};
@@ -918,11 +957,11 @@ pub const Daemon = struct {
                     rb.fieldString(self.allocator, &pf, "turnId", ctrl.codex_turn_id) catch {};
                     rb.endObject(self.allocator) catch {};
                     rb.endObject(self.allocator) catch {};
-                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch return false;
+                    executor.writeJsonLine(ctrl.io, stdin_f, rb.bytes()) catch return false;
                     return true;
                 } else |_| {}
             },
-            .agy => if (ctrl.codex_thread_id.len > 0) {
+            .agy => |stdin_f| if (ctrl.codex_thread_id.len > 0) {
                 var rb: shared.json_raw.RawBuilder = .{};
                 defer rb.deinit(self.allocator);
                 var f = true;
@@ -935,11 +974,11 @@ pub const Daemon = struct {
                     rb.fieldString(self.allocator, &pf, "sessionId", ctrl.codex_thread_id) catch {};
                     rb.endObject(self.allocator) catch {};
                     rb.endObject(self.allocator) catch {};
-                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch return false;
+                    executor.writeJsonLine(ctrl.io, stdin_f, rb.bytes()) catch return false;
                     return true;
                 } else |_| {}
             },
-            .claude => {
+            .claude => |stdin_f| {
                 const rpc_id = ctrl.next_rpc_id;
                 ctrl.next_rpc_id += 1;
                 var int_buf: [160]u8 = undefined;
@@ -948,17 +987,19 @@ pub const Daemon = struct {
                     "{{\"type\":\"control_request\",\"request_id\":\"cancel-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}",
                     .{rpc_id},
                 )) |int_line| {
-                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, int_line) catch return false;
+                    executor.writeJsonLine(ctrl.io, stdin_f, int_line) catch return false;
                     return true;
                 } else |_| {}
             },
-            .pi => {
-                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"clear_queue\"}") catch {};
-                executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"abort\"}") catch return false;
+            .pi => |stdin_f| {
+                executor.writeJsonLine(ctrl.io, stdin_f, "{\"type\":\"clear_queue\"}") catch {};
+                executor.writeJsonLine(ctrl.io, stdin_f, "{\"type\":\"abort\"}") catch return false;
                 return true;
             },
             // The Dim turn loop polls the cancel / watchdog flag and stops the session itself.
             .dim => return true,
+            // The watchdog uses the turn's HTTP interrupt. User cancellation stops its process.
+            .opencode => return false,
         }
         return false;
     }
@@ -1955,6 +1996,19 @@ pub const Daemon = struct {
         }
     }
 
+    /// Wait for the next maintenance interval without waking idle workers to
+    /// poll a flag. Each owner signals its own event before joining the thread.
+    pub fn waitBackgroundInterval(self: *const Daemon, stop_event: *std.Io.Event, ms: i64) bool {
+        if (self.stopping.load(.acquire)) return false;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        stop_event.waitTimeout(io, .{
+            .duration = .{ .raw = .fromMilliseconds(@max(0, ms)), .clock = .awake },
+        }) catch |err| {
+            return err == error.Timeout and !stop_event.isSet() and !self.stopping.load(.acquire);
+        };
+        return false;
+    }
+
     /// Silently refreshes runtime & custom-provider quotas in daemon RAM without
     /// holding `actor_mu` across network/CLI I/O, then broadcasts `QuotaUpdated`
     /// so connected GUI windows sync cached quotas without auto-fetching on click.
@@ -2262,6 +2316,25 @@ pub const Daemon = struct {
         if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
+        // A complete history can span hundreds of MiB of JSON. Use this
+        // connection's RPC thread and a private WAL snapshot. Never hold the
+        // actor lock while reading or compressing a disk-backed conversation.
+        if (is_v2 and std.mem.eql(u8, method, "history") and params_json.len != 0 and
+            !std.mem.eql(u8, params_json, "null"))
+        {
+            const params = try shared.protocol.parse(shared.protocol.HistoryParams, a, params_json);
+            defer params.deinit();
+            const h = params.value;
+            if (h.Whole orelse false) {
+                if (h.Before <= 0 or h.ThreadID.len == 0) return error.InvalidParams;
+                if (std.mem.eql(u8, self.data_dir, ":memory:")) {
+                    self.actor_mu.lockUncancelable(io);
+                    defer self.actor_mu.unlock(io);
+                    return .{ .codec = .raw_bytes, .body = try self.store.exportHistory(h.ThreadID, h.Before) };
+                }
+                return .{ .codec = .raw_bytes, .body = try Store.readHistory(a, self.data_dir, h.ThreadID, h.Before) };
+            }
+        }
         if (std.mem.eql(u8, method, "cli.pty.input")) {
             const P = struct { block_id: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
@@ -2576,7 +2649,7 @@ pub const Daemon = struct {
             defer a.free(settings_snap);
             const ex = try cua.extractConfigAlloc(a, settings_snap);
             defer ex.deinit(a);
-            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
+            return .{ .codec = .json, .body = try cua.probeStateJsonAlloc(a, ex.cfg, null, &self.stopping) };
         }
         if (std.mem.eql(u8, method, "computer.check_update")) {
             const settings_snap = try self.snapshotSettingsJsonAlloc();
@@ -2597,7 +2670,7 @@ pub const Daemon = struct {
             } else {
                 force = true;
             }
-            return .{ .codec = .json, .body = try cua.checkUpdateStateJsonAlloc(a, ex.cfg, force) };
+            return .{ .codec = .json, .body = try cua.probeStateJsonAlloc(a, ex.cfg, force, &self.stopping) };
         }
         if (std.mem.eql(u8, method, "computer.grant_permissions")) {
             const settings_snap = try self.snapshotSettingsJsonAlloc();
@@ -3018,6 +3091,7 @@ pub const Daemon = struct {
             var before_seq: i64 = 0;
             var min_seq: i64 = 0;
             var limit: i64 = 240;
+            var compact = false;
             var parsed_opt: ?std.json.Parsed(shared.protocol.HistoryParams) = null;
             defer if (parsed_opt) |p| p.deinit();
             if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) {
@@ -3026,16 +3100,20 @@ pub const Daemon = struct {
                     thread_id = p.value.ThreadID;
                     before_seq = p.value.Before;
                     min_seq = p.value.MinSeq;
+                    compact = p.value.Compact and before_seq > 0;
                     if (p.value.Limit > 0) limit = p.value.Limit;
                 }
             }
             // When jumping to a specific unloaded navigator turn (`MinSeq > 0`), expand
             // the page ceiling up to 1000 rows so the jump usually settles in one RPC.
             const eff_limit: i64 = if (min_seq > 0 and before_seq > min_seq)
-                @min(@as(i64, 1000), @max(limit, before_seq - min_seq + 32))
+                @min(@as(i64, 1000), @max(limit, before_seq - min_seq +| 32))
             else
                 limit;
-            const page = try self.store.queryThreadTimelinePageAlloc(thread_id, 0, before_seq, eff_limit);
+            const page = if (compact)
+                try self.store.compactHistory(thread_id, before_seq, min_seq, limit)
+            else
+                try self.store.queryThreadTimelinePageAlloc(thread_id, 0, before_seq, eff_limit);
             defer a.free(page.entries_json);
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
@@ -3043,6 +3121,7 @@ pub const Daemon = struct {
             try rb.beginObject(a);
             try rb.fieldRaw(a, &f, "Entries", page.entries_json);
             try rb.fieldBool(a, &f, "HasOlder", page.has_older);
+            if (compact and page.before > 0 and page.before != before_seq) try rb.fieldInt(a, &f, "Before", page.before);
             try rb.endObject(a);
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
         }
@@ -3600,6 +3679,8 @@ pub const Daemon = struct {
                 Text: []const u8 = "",
                 AskReply: ?shared.protocol.QuestionReply = null,
                 Attachments: ?[]const shared.protocol.Attachment = null,
+                Skills: ?[]const shared.protocol.SkillInvocation = null,
+                Delegations: ?[]const shared.protocol.AgentMention = null,
             };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
@@ -3634,12 +3715,12 @@ pub const Daemon = struct {
             if (target_run_id.len > 0 and !std.mem.eql(u8, target_run_id, lease.run_id)) return error.Conflict;
             target_run_id = lease.run_id;
 
-            const user_seq = self.store.nextTimelineSeq(target_thread);
-            var eid_buf: [64]u8 = undefined;
-            const steer_eid = std.fmt.bufPrint(&eid_buf, "{s}-steer-{d}", .{ target_run_id, user_seq }) catch "steer";
-
-            // Deliver over the SINGLE live writer's stdin (Codex / AGY / Pi); reject with Conflict if not steerable.
-            try self.deliverSteerLocked(target_thread, target_run_id, steer_eid, p.value.Text, norm_atts);
+            const skills = if (p.value.Skills) |items| items.len > 0 else false;
+            const delegations = if (p.value.Delegations) |items| items.len > 0 else false;
+            const sent = try self.deliverSteerLocked(target_thread, lease, null, p.value.Text, norm_atts, skills or delegations);
+            defer a.free(sent.id);
+            const user_seq = sent.seq;
+            const steer_eid = sent.id;
 
             const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
             defer a.free(iso_now);
@@ -3762,6 +3843,7 @@ pub const Daemon = struct {
 
                     // Queued run -> cancel immediately without touching active writer!
                     if (std.mem.eql(u8, cur_state, "queued")) {
+                        if (self.isPromotingLocked(tid, p.value.RunID)) return error.Conflict;
                         try parsed.value.object.put(arena, "State", .{ .string = "cancelled" });
                         const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
                         try self.store.updateRunJson(p.value.RunID, "cancelled", updated);
@@ -3827,6 +3909,7 @@ pub const Daemon = struct {
             if (!std.mem.eql(u8, cur_state, "queued")) return error.Conflict;
             if (parsed.value.object.contains("BotID")) return error.Conflict;
             const tid = jsonGetStr(parsed.value.object, "ThreadID");
+            if (self.isPromotingLocked(tid, p.value.RunID)) return error.Conflict;
             const arena = parsed.arena.allocator();
 
             const has_skills = if (parsed.value.object.get("Skills")) |v| (v == .array and v.array.items.len > 0) else false;
@@ -3881,6 +3964,7 @@ pub const Daemon = struct {
             const cur_state = jsonGetStr(parsed.value.object, "State");
             if (!std.mem.eql(u8, cur_state, "queued")) return error.Conflict;
             const tid = jsonGetStr(parsed.value.object, "ThreadID");
+            if (self.isPromotingLocked(tid, p.value.RunID)) return error.Conflict;
             const q_text = jsonGetStr(parsed.value.object, "Input");
             const mode: []const u8 = if (p.value.Mode.len > 0) p.value.Mode else blk: {
                 if (parsed.value.object.contains("BotID")) break :blk "front";
@@ -3897,10 +3981,12 @@ pub const Daemon = struct {
                 if (p.value.ActiveRunID.len > 0 and !std.mem.eql(u8, p.value.ActiveRunID, lease.run_id)) return error.Conflict;
                 const q_atts = try parseAttachmentsFromJsonValueAlloc(a, parsed.value.object.get("Attachments"));
                 defer freeOwnedAttachments(a, q_atts);
-                const user_seq = self.store.nextTimelineSeq(tid);
-                var eid_buf: [64]u8 = undefined;
-                const steer_eid = std.fmt.bufPrint(&eid_buf, "{s}-psteer-{d}", .{ lease.run_id, user_seq }) catch "psteer";
-                try self.deliverSteerLocked(tid, lease.run_id, steer_eid, q_text, q_atts);
+                const skills = if (parsed.value.object.get("Skills")) |v| v == .array and v.array.items.len > 0 else false;
+                const delegations = if (parsed.value.object.get("Delegations")) |v| v == .array and v.array.items.len > 0 else false;
+                const sent = try self.deliverSteerLocked(tid, lease, p.value.RunID, q_text, q_atts, skills or delegations);
+                defer a.free(sent.id);
+                const user_seq = sent.seq;
+                const steer_eid = sent.id;
 
                 const arena = parsed.arena.allocator();
                 try parsed.value.object.put(arena, "State", .{ .string = "cancelled" });
@@ -5857,7 +5943,7 @@ test "Issue #16: thread.delete removes every row of a stopped thread and refuses
     try std.testing.expectError(error.NotFound, d.dispatchRpc("thread.delete", "", del_gone, false));
 }
 
-test "AGY & Pi live steering, run.promote default steer, and run.edit image attachments" {
+test "AGY, Pi and Claude live steering, queued image promotion and run.edit attachments" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", ":memory:");
@@ -5985,10 +6071,37 @@ test "AGY & Pi live steering, run.promote default steer, and run.edit image atta
     try std.testing.expect(std.mem.indexOf(u8, claude_written, "\"type\":\"image\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, claude_written, "pivot to zig") != null);
 
+    // #78: a pasted PNG survives queueing and promotion on the same writer.
+    const queued_p = try std.json.Stringify.valueAlloc(a, .{
+        .ThreadID = pt.value.ID,
+        .Text = "queued screenshot",
+        .Attachments = &.{.{ .name = "a.png", .path = img_path, .mimeType = "image/png", .sizeBytes = 12 }},
+    }, .{});
+    defer a.free(queued_p);
+    const queued = try d.dispatchRpc("run.send", "", queued_p, false);
+    defer queued.deinit(a);
+    const qr = try shared.protocol.parse(shared.protocol.Run, a, queued.body);
+    defer qr.deinit();
+    try std.testing.expectEqualStrings("queued", qr.value.State);
+    const promote = try std.json.Stringify.valueAlloc(a, .{ .RunID = qr.value.ID, .Mode = "steer", .ActiveRunID = pr1.value.ID }, .{});
+    defer a.free(promote);
+    const promoted = try d.dispatchRpc("run.promote", "", promote, false);
+    defer promoted.deinit(a);
+    try std.testing.expectError(error.Conflict, d.dispatchRpc("run.promote", "", promote, false));
+    const both = try tmp.dir.readFileAlloc(io, "claude_stdin.jsonl", a, .limited(64 * 1024));
+    defer a.free(both);
+    const second = both[claude_written.len..];
+    try std.testing.expectEqual(1, std.mem.count(u8, second, "\"type\":\"user\""));
+    try std.testing.expect(std.mem.indexOf(u8, second, "queued screenshot") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"media_type\":\"image/png\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "iVBORw0KGgpmYWtl") != null);
+    try std.testing.expectEqual(@as(i32, 3), claude_in_flight.load(.acquire));
+
     // First result belongs to the interrupted initial turn -> stays alive (returns true).
     try std.testing.expect(d.consumeClaudeResult(pr1.value.ID));
     try std.testing.expect(d.canSteerRun(pr1.value.ID));
-    // Second result finishes the steered turn -> returns false and unregisters control atomically.
+    try std.testing.expect(d.consumeClaudeResult(pr1.value.ID));
+    // Only the result for the last steer unregisters the control.
     try std.testing.expect(!d.consumeClaudeResult(pr1.value.ID));
     try std.testing.expect(!d.canSteerRun(pr1.value.ID));
 }

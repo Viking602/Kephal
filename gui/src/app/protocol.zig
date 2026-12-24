@@ -209,6 +209,7 @@ pub const Run = struct {
     Detail: String = "",
     ArtifactID: String = "",
     State: String = "",
+    Retry: ?wire.RunRetry = null,
     Epoch: i64 = 0,
     CreatedAt: String = "",
     StartedAt: String = "",
@@ -1000,18 +1001,12 @@ pub const EditRunParams = struct {
     Attachments: ?[]const Attachment = null,
 };
 
-pub const HistoryParams = struct {
-    ThreadID: String = "",
-    Before: i64 = 0,
-    MinSeq: i64 = 0,
-    Limit: i64 = 0,
-    MaxTurns: i64 = 0,
-    Compact: bool = false,
-};
+pub const HistoryParams = wire.HistoryParams;
 
 pub const History = struct {
     Entries: ?[]const Entry = null,
     HasOlder: bool = false,
+    Before: ?i64 = null,
 };
 
 pub const ApprovalParams = struct {

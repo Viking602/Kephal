@@ -56,7 +56,9 @@ fn logGuiError(io: std.Io, dir: []const u8, where: []const u8, err: anyerror) vo
     writer.interface.flush() catch {};
 }
 
+const replay_scroll = !builtin.is_test and @import("scroll_options").steps != 0;
 const Host = struct {
+    replay: if (replay_scroll) @import("memory_scroll.zig").Replay else void = undefined,
     window: Window = undefined,
     desktop: ?*root.Desktop = null,
     input_serial: u64 = 0,
@@ -77,6 +79,7 @@ const Host = struct {
     needs_unfocused_paint: bool = false,
     last_insets_left: f32 = -1,
     profile_frames: u32 = 0,
+    profiled_history: bool = false,
     fn earlyWake(ptr: ?*anyopaque) void {
         const host: *Host = @ptrCast(@alignCast(ptr orelse return));
         if (host.wake_ready.load(.acquire)) host.window.postWake();
@@ -107,10 +110,7 @@ const Host = struct {
             return;
         }
         if (d.quit or h.window.isMinimized() or !h.window.drawable()) return;
-        if (builtin.os.tag == .macos and d.c.renderer.?.waitingForGpu()) return;
-        // During display hot-unplug / screen switch / backing-scale transition,
-        // defer GPU rendering to the main loop so surface invalidation cleanly
-        // rebuilds the swapchain after AppKit finishes display reconfiguration.
+        // Rebuild the surface on the main loop after display reconfiguration.
         if (h.window.hasSurfaceInvalidated()) {
             d.c.requestFrame();
             h.window.postWake();
@@ -144,6 +144,12 @@ const Host = struct {
     fn event(ptr: *anyopaque, input: kit.platform.Event) void {
         const host: *Host = @ptrCast(@alignCast(ptr));
         const d = host.desktop orelse return;
+        if (builtin.os.tag == .macos and input == .scroll and !input.scroll.ended) {
+            const scroll = input.scroll;
+            // NSEventPhaseMayBegin carries no movement. Keep hover, focus,
+            // animation state and the frame scheduler untouched.
+            if (scroll.dx == 0 and scroll.dy == 0) return;
+        }
         const ev: kit.platform.Event = if (builtin.os.tag == .macos and input == .key_down and
             input.key_down.code == 'W' and input.key_down.super and !input.key_down.ctrl and
             !input.key_down.alt and !input.key_down.shift and !d.browserOwnsKeyboard())
@@ -172,6 +178,7 @@ const Host = struct {
     }
     fn frame(h: *Host) !kit.scene.Mode {
         if (h.in_frame) return .unchanged;
+        if (replay_scroll) if (h.replay.next(h.desktop.?, kit.platform.now())) |ev| event(h, ev);
         h.in_frame = true;
         defer h.in_frame = false;
         const d = h.desktop.?;
@@ -205,6 +212,17 @@ const Host = struct {
             }
         }
         const mode = try d.frame(size.w, size.h, scale, now, true);
+        if (replay_scroll) try h.replay.after(d, kit.platform.now());
+        if (builtin.os.tag == .macos) renderer.recycleFrameSurfaces();
+        if (profile_enabled and !h.profiled_history) {
+            if (d.store.history_cache) |cache| {
+                h.profiled_history = true;
+                const ms = @as(f64, @floatFromInt(kit.platform.now() - profile_t0)) * 1000.0 / @as(f64, @floatFromInt(h.window.frequency));
+                std.debug.print("[startup +{d:6.1}ms] history complete rows={d} live={d} transport={s}\n", .{
+                    ms, cache.count + d.store.timeline.len, d.store.timeline.len, if (cache.index != null) "whole" else "compact",
+                });
+            }
+        }
         if (profile_enabled and h.profile_frames < 5) {
             h.profile_frames += 1;
             const elapsed_ms = @as(f64, @floatFromInt(kit.platform.now() - profile_t0)) * 1000.0 / @as(f64, @floatFromInt(h.window.frequency));
@@ -225,7 +243,7 @@ const Host = struct {
 
     fn frameRateRange(h: *const Host, d: *const root.Desktop) motion.FrameRateRange {
         const cap = @min(h.window.refreshRate(), kit.platform.max_frame_hz);
-        if (d.c.renderer.?.present_deferred or d.wave != null or d.wave_origin != null) {
+        if (d.c.renderer.?.present_deferred or d.needsWaveFrame()) {
             return motion.FrameRateRange.interactive(cap);
         }
         var range = d.c.animationRateRange().clamp(cap);
@@ -337,11 +355,10 @@ const Host = struct {
             if (!h.bounds_dirty) h.window.cancelWake();
             return .idle;
         }
-        var consumed_idle_trim_timer = false;
-        if (timer_fired and loop.trim.take(kit.platform.now())) {
-            d.reclaimIdle();
-            if (d.c.next_wake_at == 0) consumed_idle_trim_timer = true;
-        }
+        // The trim and data refresh share a timer. A data deadline always
+        // wins if it was scheduled since the last idle frame.
+        const consumed_idle_trim_timer = timer_fired and loop.trim.take(kit.platform.now()) and d.c.next_wake_at == 0;
+        if (consumed_idle_trim_timer) d.reclaimIdle();
         const became_visible = !loop.was_visible or surface_invalidated;
         if (became_visible) {
             if (d.c.renderer) |r| {
@@ -369,12 +386,6 @@ const Host = struct {
         }
         loop.input = h.input_serial;
         loop.was_visible = true;
-        // Keep pumping AppKit and IPC without consuming input in a frame that cannot draw.
-        if (builtin.os.tag == .macos and d.c.renderer.?.waitingForGpu()) {
-            h.window.scheduleWakeAfterMs(100);
-            loop.was_idle = true;
-            return .idle;
-        }
         // Waking from 0-FPS idle on user input, timer wake, visibility restore, or incoming
         // daemon/terminal data should process & paint on this turn instead of sleeping a full
         // vsync period first. Likewise, if the previous frame was a no-op (.unchanged, e.g. a
@@ -467,6 +478,8 @@ const Host = struct {
         // Present Frame 1 immediately on loop entry instead of waiting one refresh period.
         var due = true;
         while (!d.quit) {
+            const pool = if (builtin.os.tag == .macos) Window.DispatchPool.init();
+            defer if (builtin.os.tag == .macos) pool.deinit();
             const range = h.dispatchRange(&loop, due) catch |err| blk: {
                 logGuiError(d.io, d.config.dir, "run.dispatch", err);
                 d.notice(@errorName(err));
@@ -510,7 +523,7 @@ const Host = struct {
         d.flush() catch |err| logGuiError(d.io, d.config.dir, "exit.flush", err);
         d.flushBootstrapCache();
         if (builtin.os.tag == .linux and d.config.persist) if (d.c.renderer) |r| r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
-        if (!h.smoke_mode and d.worker != null and !d.daemon_shutdown_requested) d.shutdownDaemonIfIdle();
+        if (!h.smoke_mode and (d.worker != null or d.early_start != null) and !d.daemon_shutdown_requested) d.shutdownDaemonIfIdle();
     }
     fn sampleFrame(h: *Host) !kit.scene.Mode {
         const mode = try h.frame();
@@ -527,6 +540,10 @@ const Host = struct {
         }
         return mode;
     }
+    // Core Animation reports app-side drawing and commit time. The
+    // compositor runs separately and does not publish GPU timestamps here.
+    const render_timing = if (builtin.os.tag == .macos) "CA draw + commit" else "GPU";
+
     fn measure(h: *Host, label: []const u8, must_hit: bool) !void {
         const d = h.desktop.?;
         var mode = try h.sampleFrame();
@@ -539,7 +556,7 @@ const Host = struct {
         }
         const r = d.c.renderer.?;
         const ns = r.gpuTime(true);
-        std.debug.print("desktop {s} | {s} | {d}x{d} | {s} | GPU {d} ns | blur_passes {d}\n", .{ label, std.mem.sliceTo(&r.stats.adapter_name, 0), d.size.w, d.size.h, @tagName(mode), ns, r.stats.blur_passes });
+        std.debug.print("desktop {s} | {s} | {d}x{d} | {s} | " ++ render_timing ++ " {d} ns | blur_passes {d}\n", .{ label, std.mem.sliceTo(&r.stats.adapter_name, 0), d.size.w, d.size.h, @tagName(mode), ns, r.stats.blur_passes });
         if (ns == 0 or (must_hit and (mode != .hit or r.stats.blur_passes != 0))) return error.SmokeTelemetryMismatch;
     }
     fn awaitAnimation(h: *Host) !void {
@@ -589,7 +606,7 @@ const Host = struct {
             const mean_ns = 1e9 / fps;
             const max_ns = @as(f64, @floatFromInt(s.max_ticks)) * 1e9 / freq;
             const gpu_ms_per_second = @as(f64, @floatFromInt(s.total_gpu)) / elapsed / 1e6;
-            std.debug.print("desktop {s} | target {d} Hz | {d} frames | {d:.3} FPS | mean {d:.0} ns/frame | max {d:.0} ns/frame | GPU mean {d} ns/frame | GPU max {d} ns/frame | {d:.4} ms GPU per second | busiest rolling second {d} ns GPU | blur passes {d}\n", .{
+            std.debug.print("desktop {s} | target {d} Hz | {d} frames | {d:.3} FPS | mean {d:.0} ns/frame | max {d:.0} ns/frame | " ++ render_timing ++ " mean {d} ns/frame | " ++ render_timing ++ " max {d} ns/frame | {d:.4} ms " ++ render_timing ++ " per second | busiest rolling second {d} ns " ++ render_timing ++ " | blur passes {d}\n", .{
                 label,                  h.window.refreshRate(), s.frames,          fps,                 mean_ns,  max_ns,
                 s.total_gpu / s.frames, s.max_gpu,              gpu_ms_per_second, s.meter.peak_second, s.passes,
             });
@@ -662,7 +679,7 @@ const Host = struct {
             if (d.c.renderer.?.queue_submissions != submissions) return error.IdleGpuWork;
             const cpu_ms = @as(f64, @floatFromInt((try kit.platform.threadCpuNs()) - cpu_start)) / 1e6;
             const wall_ms = @as(f64, @floatFromInt(kit.platform.now() - wall_start)) * 1000 / @as(f64, @floatFromInt(h.window.frequency));
-            std.debug.print("desktop {s} | {d:.1} ms | 0.0 FPS | UI thread CPU {d:.3} ms | GPU submissions 0\n", .{ label, wall_ms, cpu_ms });
+            std.debug.print("desktop {s} | {d:.1} ms | 0.0 FPS | UI thread CPU {d:.3} ms | " ++ render_timing ++ " submissions 0\n", .{ label, wall_ms, cpu_ms });
             return;
         }
         return error.NoQuietInterval;
@@ -777,10 +794,21 @@ const EarlyTickets = struct {
     files: ?u64 = null,
 };
 
+// Ask for every domain using the same segmented snapshot as a thread
+// switch. V2 returns the recent page without scanning the entire archive for
+// navigation markers. AppStore requests those separately on connection. A V1
+// daemon can still return its usual JSON snapshot.
+fn submitInitialSnapshot(w: *app.worker.AsyncWorker, thread_id: []const u8) !u64 {
+    const params = app.protocol.ThreadParams{ .ThreadID = thread_id, .KnownRevs = @splat(0) };
+    const body = try std.json.Stringify.valueAlloc(w.allocator, params, .{ .emit_null_optional_fields = false });
+    defer w.allocator.free(body);
+    return w.submitSelection(.snapshot, body);
+}
+
 /// Queues the bootstrap RPCs before the window opens. Terminal mode shows no
 /// provider state, so it sends no probe before its first prompt (design decision f).
-fn submitEarly(w: *app.worker.AsyncWorker, surface: root.wb.Surface, snap_body: []const u8, files_body: ?[]const u8) EarlyTickets {
-    const ticket = w.submit("snapshot", "", snap_body, 10000) catch null;
+fn submitEarly(w: *app.worker.AsyncWorker, surface: root.wb.Surface, thread_id: []const u8, files_body: ?[]const u8) EarlyTickets {
+    const ticket = submitInitialSnapshot(w, thread_id) catch null;
     _ = w.submit("ping", "", "null", 3000) catch {};
     _ = w.submit("settings.get", "", "null", 5000) catch {};
     const files_ticket = if (surface.chrome().workspace_pane)
@@ -789,6 +817,37 @@ fn submitEarly(w: *app.worker.AsyncWorker, surface: root.wb.Surface, snap_body: 
         null;
     if (surface != .terminal) _ = w.submit("probe", "", "{\"CachedOnly\":true}", 20000) catch {};
     return .{ .snapshot = ticket, .files = files_ticket };
+}
+
+fn startEarly(
+    early: *root.EarlyStart,
+    host: *Host,
+    heap: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    exe: []const u8,
+    surface: root.wb.Surface,
+    files_body: ?[]const u8,
+) void {
+    defer {
+        early.done.store(true, .release);
+        Host.earlyWake(host);
+    }
+    var fingerprint: [96]u8 = undefined;
+    const build = root.daemonBuildId(io, exe, &fingerprint);
+    // Connecting before a cold daemon has bound its socket sends the first
+    // page into the reconnect backoff. Keep this wait off the window thread.
+    app.daemon.ensureDaemonWithBuild(heap, exe, dir, build) catch |err| {
+        early.err = err;
+    };
+    const w = app.worker.AsyncWorker.create(heap, .{ .io = io, .data_dir = dir }, 0, Host.earlyWake, host) catch |err| {
+        early.err = err;
+        return;
+    };
+    early.worker = w;
+    const tickets = submitEarly(w, surface, early.thread_id, files_body);
+    early.snapshot = tickets.snapshot;
+    early.files = tickets.files;
 }
 
 fn initialWindowFromPrefs(saved: app.prefs.Prefs, system_dark: bool) kit.platform.InitialWindow {
@@ -821,6 +880,7 @@ pub fn main(init: std.process.Init) !void {
     profile_enabled = init.environ_map.get("KEPHAL_PROFILE_STARTUP") != null;
     profile_t0 = kit.platform.now();
     const a = init.arena.allocator();
+    const heap = kit.platform.desktop_allocator;
     const args = try init.minimal.args.toSlice(a);
     const opts = Opts.parse(args[1..]) catch |err| {
         std.debug.print("kephal-gui: {s}\n" ++ Opts.usage, .{@errorName(err)});
@@ -833,6 +893,10 @@ pub fn main(init: std.process.Init) !void {
     const daemon_name = if (dev_channel) "kephal-dev" ++ exe_suffix else "kephal" ++ exe_suffix;
     const exe = opts.exe orelse try std.fs.path.join(a, &.{ std.fs.path.dirname(self_exe) orelse ".", daemon_name });
     var host: Host = .{ .smoke_mode = opts.smoke };
+    if (replay_scroll) {
+        if (opts.dir == null or opts.offline or opts.smoke) return error.ExpectedLiveMemoryFixture;
+        host.replay = try .init(a, init.io, dir);
+    }
     if (opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_SECONDS")) |raw| {
         const seconds = std.math.clamp(try std.fmt.parseInt(u32, raw, 10), 1, 120);
         host.sample_seconds = seconds;
@@ -847,42 +911,37 @@ pub fn main(init: std.process.Init) !void {
     // 2) We immediately overlap daemon IPC (snapshot/settings/probe) with AppKit/OS
     //    window creation (~150ms) so live data is ALREADY in RAM before Frame 1.
     var initial_win: kit.platform.InitialWindow = .{};
-    var saved_thread: []const u8 = "";
     var saved_prefs: ?std.json.Parsed(app.prefs.Prefs) = null;
     defer if (saved_prefs) |sp| sp.deinit();
     if (opts.smoke) {
         initial_win.width = 1440;
         initial_win.height = 900;
-    } else if (app.prefs.load(std.heap.c_allocator, init.io, dir)) |saved| {
+    } else if (app.prefs.load(heap, init.io, dir)) |saved| {
         saved_prefs = saved;
-        saved_thread = saved.value.Thread;
         initial_win = initialWindowFromPrefs(saved.value, kit.platform.systemPrefersDark());
     } else |err| {
         logGuiError(init.io, dir, "startup.prefs_load", err);
     }
 
-    var early_worker: ?*app.worker.AsyncWorker = null;
-    var early_tickets: EarlyTickets = .{};
-    errdefer if (early_worker) |w| w.destroy();
+    var early: root.EarlyStart = undefined;
+    var starter: ?std.Thread = null;
+    defer if (starter) |t| {
+        t.join();
+        if (early.worker) |w| w.destroy();
+    };
     if (!opts.smoke and !opts.offline) {
-        if (app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = init.io, .data_dir = dir }, 0, Host.earlyWake, &host)) |w| {
-            early_worker = w;
-            // Pre-enqueue the home-screen bootstrap RPCs right now so they complete
-            // in parallel while the OS creates the window and GPU resources.
-            const snap_body = std.json.Stringify.valueAlloc(a, app.protocol.ThreadParams{ .ThreadID = saved_thread }, .{ .emit_null_optional_fields = false }) catch "{\"ThreadID\":\"\"}";
-            const launch = root.startSurface(opts.surface, if (saved_prefs) |sp| sp.value else .{});
-            const files_body: ?[]const u8 = if (saved_prefs) |sp| blk: {
-                const pv = sp.value;
-                if (launch.chrome().workspace_pane and pv.ShowWorkspace and pv.WorkspacePage == 0 and (pv.Project.len > 0 or pv.Thread.len > 0)) {
-                    break :blk std.json.Stringify.valueAlloc(a, app.protocol.FileParams{
-                        .ProjectID = pv.Project,
-                        .ThreadID = pv.Thread,
-                    }, .{ .emit_null_optional_fields = false }) catch null;
-                }
-                break :blk null;
-            } else null;
-            early_tickets = submitEarly(w, launch, snap_body, files_body);
-        } else |_| {}
+        const pv = if (saved_prefs) |sp| sp.value else app.prefs.Prefs{};
+        const launch = root.startSurface(opts.surface, pv);
+        const files_body = if (launch.chrome().workspace_pane and pv.ShowWorkspace and pv.WorkspacePage == 0 and (pv.Project.len > 0 or pv.Thread.len > 0))
+            std.json.Stringify.valueAlloc(a, app.protocol.FileParams{
+                .ProjectID = pv.Project,
+                .ThreadID = pv.Thread,
+            }, .{ .emit_null_optional_fields = false }) catch null
+        else
+            null;
+        // Preferences transfer to Desktop and can change before startup ends.
+        early = .{ .project = try a.dupe(u8, pv.Project), .thread_id = try a.dupe(u8, pv.Thread) };
+        starter = std.Thread.spawn(app.worker_thread, startEarly, .{ &early, &host, heap, init.io, dir, exe, launch, files_body }) catch null;
     }
 
     initial_win.defer_show = builtin.os.tag == .windows and !opts.smoke;
@@ -923,7 +982,7 @@ pub fn main(init: std.process.Init) !void {
     };
     const prefs = saved_prefs;
     saved_prefs = null;
-    var d = root.Desktop.initWithPrefs(std.heap.c_allocator, init.io, desktopConfig(opts, dir, exe), renderer, prefs) catch |err| {
+    var d = root.Desktop.initWithPrefs(heap, init.io, desktopConfig(opts, dir, exe), renderer, prefs) catch |err| {
         logGuiError(init.io, dir, "startup.desktop_init", err);
         return err;
     };
@@ -939,12 +998,10 @@ pub fn main(init: std.process.Init) !void {
     defer host.desktop = null;
     if (opts.smoke) return host.smoke();
     if (!opts.offline) {
-        if (early_worker) |w| {
-            early_worker = null;
-            d.attachEarlyWorker(w, early_tickets.snapshot, early_tickets.files) catch |err| {
-                logGuiError(init.io, dir, "startup.attach_worker", err);
-                d.notice(@errorName(err));
-            };
+        if (starter) |t| {
+            d.starter = t;
+            d.early_start = &early;
+            starter = null;
         } else {
             d.connect() catch |err| {
                 logGuiError(init.io, dir, "startup.connect", err);
@@ -1031,6 +1088,33 @@ test "kephal-gui --mode wins over the saved surface for this window and is never
     }
 }
 
+test "cold daemon starts before the selection worker and hands off a live snapshot" {
+    const t = std.testing;
+    const exe = std.mem.span(std.c.getenv("KEPHAL_TEST_DAEMON_EXE") orelse return error.SkipZigTest);
+    if (exe.len == 0) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    defer _ = app.daemon.shutdownIfIdle(t.allocator, t.io, dir);
+    var host = Host{};
+    var early = root.EarlyStart{ .project = "", .thread_id = "" };
+    var d = try root.Desktop.init(t.allocator, t.io, .{ .dir = dir, .daemon_exe = exe, .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.starter = try std.Thread.spawn(app.worker_thread, startEarly, .{ &early, &host, t.allocator, t.io, dir, exe, root.wb.Surface.terminal, null });
+    d.early_start = &early;
+    const deadline = std.Io.Clock.awake.now(t.io).toMilliseconds() + 15_000;
+    while (d.starter != null or !d.store.connected or d.store.snapshot == null) {
+        if (std.Io.Clock.awake.now(t.io).toMilliseconds() >= deadline) return error.DaemonStartTimeout;
+        try d.drain();
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try t.expect(d.worker != null and d.early_start == null and early.worker == null);
+    try t.expect(early.err == null and early.snapshot != null and early.files == null);
+    try t.expect(d.store.daemon == null or !d.store.outdated_version);
+}
+
 test "the early worker sends no probe before a terminal window opens" {
     const t = std.testing;
     for ([_]root.wb.Surface{ .desktop, .cli, .terminal }) |surface| {
@@ -1040,7 +1124,7 @@ test "the early worker sends no probe before a terminal window opens" {
         defer t.allocator.free(path);
         const w = try app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
         defer w.destroy();
-        _ = submitEarly(w, surface, "{}", null);
+        _ = submitEarly(w, surface, "", null);
         w.flushPending();
         var methods: usize = 0;
         var probes: usize = 0;
@@ -1060,16 +1144,26 @@ test "the early worker sends no probe before a terminal window opens" {
         defer t.allocator.free(path);
         const w = try app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
         defer w.destroy();
-        const tickets = submitEarly(w, .desktop, "{}", "{\"ProjectID\":\"p1\",\"ThreadID\":\"t1\"}");
+        const tickets = submitEarly(w, .desktop, "t1", "{\"ProjectID\":\"p1\",\"ThreadID\":\"t1\"}");
         try t.expect(tickets.snapshot != null);
         try t.expect(tickets.files != null);
         w.flushPending();
         var files_reqs: usize = 0;
+        var snapshots: usize = 0;
         while (w.take()) |req| {
             defer req.deinit();
             if (std.mem.eql(u8, req.method, "files")) files_reqs += 1;
+            if (std.mem.eql(u8, req.method, "snapshot")) {
+                snapshots += 1;
+                try t.expect(req.selection_read);
+                const parsed = try app.protocol.parse(app.protocol.ThreadParams, t.allocator, req.params_json);
+                defer parsed.deinit();
+                try t.expectEqualStrings("t1", parsed.value.ThreadID);
+                try t.expectEqual([_]u64{ 0, 0, 0, 0, 0, 0 }, parsed.value.KnownRevs.?);
+            }
         }
         try t.expectEqual(@as(usize, 1), files_reqs);
+        try t.expectEqual(@as(usize, 1), snapshots);
     }
 }
 
@@ -1080,13 +1174,13 @@ test "terminal.first_output mark latches after the first call" {
     try std.testing.expect(first_terminal_output.load(.monotonic));
     markFirstTerminalOutput();
 }
-test "native theme wave shader and uniform buffer interface" {
-    if (builtin.os.tag == .macos)
-        try std.testing.expect(std.mem.indexOf(u8, kit.gpu.theme_wave_shader, "fragment main0_out") != null)
-    else if (builtin.os.tag == .windows)
-        try std.testing.expectEqualStrings("DXBC", kit.gpu.theme_wave_shader[0..4])
-    else
-        try std.testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, kit.gpu.theme_wave_shader[0..4], .little));
+test "native theme wave and uniform buffer interface" {
+    switch (builtin.os.tag) {
+        .macos => try std.testing.expect(kit.gpu.Renderer.theme_wave_seconds > 0),
+        .windows => try std.testing.expectEqualStrings("DXBC", kit.gpu.theme_wave_shader[0..4]),
+        .linux => try std.testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, kit.gpu.theme_wave_shader[0..4], .little)),
+        else => unreachable,
+    }
     try std.testing.expectEqual(@as(usize, 272), @sizeOf(kit.scene.WaveUniforms));
     _ = root;
 }

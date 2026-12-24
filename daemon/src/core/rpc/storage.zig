@@ -59,7 +59,7 @@ fn maintain(ctx: *const rpc.Ctx) ![]u8 {
 ///   compacts/vacuums it (with a 10-minute cooldown so it never thrashes).
 pub const Background = struct {
     d: *Daemon,
-    stop_flag: std.atomic.Value(bool) = .init(false),
+    stop_event: std.Io.Event = .unset,
     thread: ?std.Thread = null,
     initial_delay_ms: i64 = 30_000,
     poll_interval_ms: i64 = 15_000,
@@ -77,21 +77,9 @@ pub const Background = struct {
     }
 
     pub fn stop(self: *Background, a: Allocator) void {
-        self.stop_flag.store(true, .release);
+        self.stop_event.set(io());
         if (self.thread) |t| t.join();
         a.destroy(self);
-    }
-
-    /// Sleeps in short steps so that stop() returns fast. False when stopping.
-    fn wait(self: *Background, ms: i64) bool {
-        var left = ms;
-        while (left > 0) {
-            if (self.stop_flag.load(.acquire) or self.d.stopping.load(.acquire)) return false;
-            const step = @min(left, 250);
-            io().sleep(.fromMilliseconds(step), .awake) catch {};
-            left -= step;
-        }
-        return !self.stop_flag.load(.acquire) and !self.d.stopping.load(.acquire);
     }
 
     fn loop(self: *Background) void {
@@ -102,7 +90,7 @@ pub const Background = struct {
         var last_compact_check: i64 = 0;
         var last_auto_compact: i64 = 0;
 
-        if (!self.wait(@min(self.initial_delay_ms, self.poll_interval_ms))) return;
+        if (!self.d.waitBackgroundInterval(&self.stop_event, @min(self.initial_delay_ms, self.poll_interval_ms))) return;
         while (true) {
             const now = nowMs();
             if (!self.d.isMaintenanceIdle()) {
@@ -128,7 +116,7 @@ pub const Background = struct {
                     }
                 }
             }
-            if (!self.wait(self.poll_interval_ms)) return;
+            if (!self.d.waitBackgroundInterval(&self.stop_event, self.poll_interval_ms)) return;
         }
     }
 

@@ -11,6 +11,7 @@ pub const Role = enum {
     launcher,
     browser,
     agent,
+    usage,
     mcp,
     shell,
     child,
@@ -45,6 +46,8 @@ pub const Snapshot = struct {
     total_memory_bytes: u64 = 0,
     total_gpu_percent: f32 = 0,
     has_proc_gpu: bool = false,
+    // Independent counters. A process footprint may already include storage
+    // backing graphics resources, especially on a unified-memory device.
     self_gpu_mem_bytes: u64 = 0,
     device_gpu_name: []u8 = &.{},
     device_gpu_percent: ?f32 = null,
@@ -121,6 +124,9 @@ pub const Sampler = struct {
 
         for (snap.processes) |*proc| {
             total_mem +|= proc.memory_bytes;
+            if (proc.role == .gui) {
+                snap.self_gpu_mem_bytes = proc.gpu_mem_bytes;
+            }
             if (proc.has_gpu) any_proc_gpu = true;
             if (can_delta) {
                 if (self.prev_procs.get(proc.pid)) |prev| {
@@ -184,7 +190,7 @@ fn roleRank(role: Role) u8 {
         .gui => 0,
         .daemon => 1,
         .browser => 2,
-        .agent => 3,
+        .agent, .usage => 3,
         .mcp => 4,
         .shell => 5,
         .child => 6,
@@ -232,10 +238,72 @@ fn hasWord(haystack: []const u8, word: []const u8) bool {
     return false;
 }
 
+// Walk the process snapshot once in parent order, independent of enumeration
+// order. A selected node is queued exactly once, including overlapping roots.
+fn selectDescendants(a: Allocator, nodes: anytype) !void {
+    var heads: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    defer heads.deinit(a);
+    const sibling = try a.alloc(usize, nodes.len);
+    defer a.free(sibling);
+    const queue = try a.alloc(u32, nodes.len);
+    defer a.free(queue);
+    var count: usize = 0;
+    for (nodes, 0..) |node, idx| {
+        if (node.selected and node.pid > 1) {
+            queue[count] = node.pid;
+            count += 1;
+        } else if (node.pid > 1 and node.ppid > 1) {
+            const entry = try heads.getOrPut(a, node.ppid);
+            sibling[idx] = if (entry.found_existing) entry.value_ptr.* else nodes.len;
+            entry.value_ptr.* = idx;
+        }
+    }
+    var next: usize = 0;
+    while (next < count) : (next += 1) {
+        var idx = heads.get(queue[next]) orelse continue;
+        while (idx < nodes.len) : (idx = sibling[idx]) {
+            if (nodes[idx].selected) continue;
+            nodes[idx].selected = true;
+            queue[count] = nodes[idx].pid;
+            count += 1;
+        }
+    }
+}
+
+test "process tree includes deep descendants, siblings and overlapping roots only once" {
+    const Node = struct { pid: u32, ppid: u32, selected: bool = false };
+    var nodes: [140]Node = undefined;
+    for (nodes[0..136], 0..) |*n, i| {
+        const pid: u32 = @intCast(200 - i);
+        n.* = .{ .pid = pid, .ppid = pid - 1, .selected = pid == 65 or pid == 70 };
+    }
+    nodes[136] = .{ .pid = 233, .ppid = 100 };
+    nodes[137] = .{ .pid = 64, .ppid = 1 };
+    nodes[138] = .{ .pid = 61, .ppid = 62 };
+    nodes[139] = .{ .pid = 62, .ppid = 61 };
+    try selectDescendants(std.testing.allocator, &nodes);
+    for (nodes, 0..) |node, i| try std.testing.expectEqual(i < 137, node.selected);
+}
+
+fn isLauncherName(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "kephal") or std.ascii.eqlIgnoreCase(name, "kephal-dev") or std.ascii.eqlIgnoreCase(name, "kephal.exe");
+}
+
 pub fn classifyProcess(pid: u32, gui_pid: u32, daemon_pid: ?u32, comm: []const u8, cmdline: []const u8) Classification {
     if (pid == gui_pid and gui_pid != 0) return .{ .role = .gui, .label = "Kephal GUI" };
     if (daemon_pid) |dpid| {
         if (pid == dpid and dpid != 0) return .{ .role = .daemon, .label = "Kephal Daemon" };
+    }
+    // During fork/exec the name and argv can come from different executables.
+    // Both Unix collectors strip the path from argv[0].
+    var args = std.mem.tokenizeAny(u8, cmdline, " \t");
+    const exe = args.next() orelse comm;
+    if (isLauncherName(comm) and !isLauncherName(exe)) return .{ .role = .child, .label = exe };
+    if (std.ascii.eqlIgnoreCase(comm, "agy") or std.ascii.eqlIgnoreCase(comm, "agy.exe")) {
+        const command = args.next() orelse "";
+        if (std.mem.eql(u8, command, "usage")) return .{ .role = .usage, .label = "AGY Usage" };
+        if (std.mem.eql(u8, command, "acp")) return .{ .role = .agent, .label = "AGY ACP" };
+        return .{ .role = .agent, .label = "AGY Agent" };
     }
     if (containsIgnoreCase(cmdline, "browser-mcp")) return .{ .role = .mcp, .label = "MCP · Browser" };
     if (containsIgnoreCase(cmdline, "computer-mcp")) return .{ .role = .mcp, .label = "MCP · Computer" };
@@ -256,13 +324,13 @@ pub fn classifyProcess(pid: u32, gui_pid: u32, daemon_pid: ?u32, comm: []const u
         return .{ .role = .agent, .label = "Pi Agent" };
     }
     if (std.ascii.eqlIgnoreCase(comm, "dim") or hasWord(cmdline, "dim")) return .{ .role = .agent, .label = "Dim Agent" };
-    if (std.ascii.eqlIgnoreCase(comm, "agy") or containsIgnoreCase(cmdline, "antigravity")) return .{ .role = .agent, .label = "AGY Agent" };
+    if (containsIgnoreCase(cmdline, "antigravity")) return .{ .role = .agent, .label = "AGY Agent" };
 
     for ([_][]const u8{ "zsh", "bash", "fish", "sh", "nu", "pwsh", "powershell", "powershell.exe", "pwsh.exe", "cmd.exe" }) |sh| {
         if (std.ascii.eqlIgnoreCase(comm, sh)) return .{ .role = .shell, .label = "Terminal Shell" };
     }
 
-    if (std.ascii.eqlIgnoreCase(comm, "kephal") or std.ascii.eqlIgnoreCase(comm, "kephal-dev") or std.ascii.eqlIgnoreCase(comm, "kephal.exe")) {
+    if (isLauncherName(comm)) {
         return .{ .role = .launcher, .label = "Kephal Launcher" };
     }
     return .{ .role = .child, .label = if (comm.len > 0) comm else "Process" };
@@ -290,7 +358,6 @@ const MacGpuDeviceInfo = extern struct {
     name: [96]u8,
     utilization_pct: i32,
     in_use_mem_bytes: u64,
-    self_metal_bytes: u64,
 };
 
 extern "c" fn kephal_macos_sample_processes(
@@ -302,9 +369,19 @@ extern "c" fn kephal_macos_sample_processes(
 ) usize;
 
 fn collectMacos(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
-    var raw: [128]MacProcSample = undefined;
-    var gpu: MacGpuDeviceInfo = std.mem.zeroes(MacGpuDeviceInfo);
-    const n = kephal_macos_sample_processes(gui_pid, daemon_pid orelse 0, &raw, raw.len, &gpu);
+    var local: [32]MacProcSample = undefined;
+    var raw: []MacProcSample = &local;
+    defer if (raw.ptr != &local) a.free(raw);
+    var gpu: MacGpuDeviceInfo = undefined;
+    // A full buffer may have truncated a sibling list or the BFS itself.
+    const n = while (true) {
+        const count = kephal_macos_sample_processes(gui_pid, daemon_pid orelse 0, raw.ptr, raw.len, &gpu);
+        if (count == std.math.maxInt(usize)) return error.OutOfMemory;
+        if (count < raw.len) break count;
+        const larger = try a.alloc(MacProcSample, try std.math.mul(usize, raw.len, 2));
+        if (raw.ptr != &local) a.free(raw);
+        raw = larger;
+    };
 
     var list = try a.alloc(ProcessInfo, n);
     var built: usize = 0;
@@ -313,10 +390,16 @@ fn collectMacos(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         a.free(list);
     }
 
+    const gui_parent = for (raw[0..n]) |item| {
+        if (item.pid == gui_pid) break item.ppid;
+    } else 0;
     for (raw[0..n]) |item| {
         const comm = cSlice(&item.comm);
         const cmd = cSlice(&item.cmdline);
-        const cls = classifyProcess(item.pid, gui_pid, daemon_pid, comm, cmd);
+        var cls = classifyProcess(item.pid, gui_pid, daemon_pid, comm, cmd);
+        // Only the GUI's actual parent can be the app wrapper. A newly
+        // forked helper may still report both the parent's name and argv.
+        if (cls.role == .launcher and item.pid != gui_parent) cls = .{ .role = .child, .label = comm };
         const name_dup = try a.dupe(u8, if (comm.len > 0) comm else cls.label);
         errdefer a.free(name_dup);
         const label_dup = try a.dupe(u8, cls.label);
@@ -334,7 +417,6 @@ fn collectMacos(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
             .memory_bytes = item.memory_bytes,
             .cpu_time_ns = item.cpu_time_ns,
             .gpu_time_ns = item.gpu_time_ns,
-            .gpu_mem_bytes = if (item.pid == gui_pid) gpu.self_metal_bytes else 0,
             .has_gpu = item.has_gpu != 0,
         };
         built += 1;
@@ -343,7 +425,6 @@ fn collectMacos(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     const gpu_name = cSlice(&gpu.name);
     const name_copy: []u8 = if (gpu_name.len > 0) try a.dupe(u8, gpu_name) else &.{};
     return .{
-        .self_gpu_mem_bytes = gpu.self_metal_bytes,
         .device_gpu_name = name_copy,
         .device_gpu_percent = if (gpu.utilization_pct >= 0) @floatFromInt(gpu.utilization_pct) else null,
         .device_gpu_mem_bytes = gpu.in_use_mem_bytes,
@@ -438,20 +519,7 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
             }
         }
     }
-    for (0..8) |_| {
-        var changed = false;
-        for (nodes.items) |*n| {
-            if (n.selected or n.ppid <= 1) continue;
-            for (nodes.items) |parent| {
-                if (parent.selected and parent.pid == n.ppid) {
-                    n.selected = true;
-                    changed = true;
-                    break;
-                }
-            }
-        }
-        if (!changed) break;
-    }
+    try selectDescendants(a, nodes.items);
 
     const page_size: u64 = blk: {
         const v = std.c.sysconf(@backingInt(std.c._SC.PAGESIZE));
@@ -990,27 +1058,23 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *De
         try nodes.append(a, n);
     }
 
-    for (0..8) |_| {
-        var changed = false;
-        for (nodes.items) |*n| {
-            if (n.selected or n.ppid == 0) continue;
-            for (nodes.items) |parent| {
-                if (parent.selected and parent.pid == n.ppid) {
-                    n.selected = true;
-                    changed = true;
-                    break;
-                }
-            }
+    const gui_ppid = for (nodes.items) |node| {
+        if (node.pid == gui_pid) break node.ppid;
+    } else 0;
+    if (gui_ppid > 1) {
+        for (nodes.items) |*node| {
+            if (node.pid != gui_ppid) continue;
+            if (isLauncherName(node.name[0..node.name_len])) node.selected = true;
+            break;
         }
-        if (!changed) break;
     }
+    try selectDescendants(a, nodes.items);
 
     const gpu_api = loadWinGpuApi();
     var adapters: [16]WinGpuAdapter = undefined;
     const adapter_count = enumWindowsAdapters(a, gpu_api, &adapters);
     var primary_idx: ?usize = null;
     var primary_self_vram: u64 = 0;
-    var self_gpu_mem: u64 = 0;
 
     var out: std.ArrayList(ProcessInfo) = .empty;
     errdefer {
@@ -1066,7 +1130,6 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *De
                 }
             }
         }
-        if (n.pid == gui_pid) self_gpu_mem = gpu_mem;
 
         try out.append(a, .{
             .pid = n.pid,
@@ -1108,7 +1171,6 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *De
     }
 
     return .{
-        .self_gpu_mem_bytes = self_gpu_mem,
         .device_gpu_name = gpu_name,
         .device_gpu_mem_bytes = dev_vram,
         .processes = try out.toOwnedSlice(a),
@@ -1143,6 +1205,12 @@ test "classifyProcess identifies Kephal GUI, Daemon, agents, MCP servers, browse
     try std.testing.expectEqualStrings("Browser GPU", gpu_h.label);
     const sh = classifyProcess(306, 100, 200, "zsh", "zsh -l");
     try std.testing.expectEqual(Role.shell, sh.role);
+    try std.testing.expectEqual(Role.launcher, classifyProcess(99, 100, 200, "kephal", "kephal").role);
+    const git = classifyProcess(72411, 71967, 72038, "kephal", "git for-each-ref --format=...");
+    try std.testing.expectEqual(Role.child, git.role);
+    try std.testing.expectEqualStrings("git", git.label);
+    try std.testing.expectEqual(Role.usage, classifyProcess(307, 100, 200, "agy", "agy usage --json").role);
+    try std.testing.expectEqualStrings("AGY ACP", classifyProcess(308, 100, 200, "agy", "agy acp").label);
 }
 
 test "Sampler collects live self process memory and computes CPU delta without leaking" {
@@ -1156,15 +1224,19 @@ test "Sampler collects live self process memory and computes CPU delta without l
     try std.testing.expect(first.processes.len >= 1);
     const self_pid = currentPid();
     var found_self = false;
-    for (first.processes) |proc| {
+    var total: u64 = 0;
+    for (first.processes, 0..) |proc, index| {
+        for (first.processes[0..index]) |other| try std.testing.expect(other.pid != proc.pid);
+        total +|= proc.memory_bytes;
         if (proc.pid == self_pid) {
             found_self = true;
             try std.testing.expectEqual(Role.gui, proc.role);
             try std.testing.expect(proc.memory_bytes > 0);
+            try std.testing.expectEqual(proc.gpu_mem_bytes, first.self_gpu_mem_bytes);
         }
     }
     try std.testing.expect(found_self);
-    try std.testing.expect(first.total_memory_bytes > 0);
+    try std.testing.expectEqual(total, first.total_memory_bytes);
     if (builtin.os.tag == .macos) {
         try std.testing.expect(first.device_gpu_name.len > 0);
     }

@@ -2841,10 +2841,10 @@ pub fn probeRuntimeStatusAlloc(
     cancel: command.Cancel,
 ) !StatusProbeResult {
     if (std.mem.eql(u8, runtime_id, "opencode")) {
+        if (!allow_cli or cli_path.len == 0) return .{};
         var env = try buildRuntimeEnvAlloc(a, base_env, settings, runtime_id, &.{});
         defer env.deinit();
-        try @import("opencode.zig").applyProfileEnv(a, std.Io.Threaded.global_single_threaded.io(), data_dir, &env);
-        if (!allow_cli or cli_path.len == 0) return .{};
+        _ = try @import("opencode.zig").applyProbeEnv(a, std.Io.Threaded.global_single_threaded.io(), data_dir, &env);
         return .{ .account = try openCodeAccountAlloc(a, cli_path, &env, @max(timeout_ms, 5000), cancel) };
     }
     if (std.mem.eql(u8, runtime_id, "codex")) {

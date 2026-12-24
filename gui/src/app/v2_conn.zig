@@ -336,6 +336,20 @@ pub const PersistentConn = struct {
             var hdr_bytes: [shared.frame.header_size]u8 = undefined;
             try self.readExact(&hdr_bytes, deadline);
             const hdr = try shared.frame.Header.decode(&hdr_bytes);
+            // For a full conversation (or another large reply), receive into
+            // the result's own arena. The worker can transfer this allocation
+            // to the view cache without doubling the peak or retaining a
+            // large scratch buffer on the connection.
+            if (hdr.stream_id == stream_id and hdr.kind == .res_ok and
+                (hdr.codec == .raw_bytes or hdr.body_len > max_retained_buf))
+            {
+                var result = try framing.fromV2(a, hdr.codec, false, "", self.peer_pid);
+                errdefer result.deinit();
+                const body = try result.response.arena.allocator().alloc(u8, hdr.body_len);
+                if (body.len > 0) try self.readExact(body, deadline);
+                result.response.value.result.bytes = body;
+                return result;
+            }
             self.read_buf.clearRetainingCapacity();
             try self.read_buf.resize(self.allocator, hdr.body_len);
             if (hdr.body_len > 0) {

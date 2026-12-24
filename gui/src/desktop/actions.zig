@@ -97,7 +97,7 @@ fn restart(d: *D) !void {
 fn appearance(d: *D, preset: ?root.ui.theme.Preset, dark: ?bool, origin: ?wb.Point) void {
     if (preset) |v| d.prefs.value.Theme = v.id();
     if (dark) |v| d.prefs.value.Appearance = if (v) "dark" else "light";
-    if (origin == null) d.wave = null;
+    if (origin == null) d.clearWave();
     d.wave_origin = origin;
     d.changed();
 }
@@ -105,7 +105,7 @@ pub fn setAppearance(d: *D, mode: root.app.prefs.AppearanceMode) void {
     d.prefs.value.Appearance = @tagName(mode);
     d.refreshSystemAppearance();
     d.wave_origin = null;
-    d.wave = null;
+    d.clearWave();
     d.changed();
 }
 

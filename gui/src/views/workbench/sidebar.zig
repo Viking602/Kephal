@@ -912,6 +912,8 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
     const f = b.Frame.get(c);
     const s = &f.s.side;
     try paintThreadGlideIfNeeded(f);
+    const first = c.scene.items.items.len;
+    defer if (b.ui.gpu.tracks_drawables) c.scene.markListRow(first, @floatCast(s.list.rowOffset(index) * c.scale));
     const entry = s.rows.items[index];
     const full_h = naturalRowHeight(entry.kind);
     const folding_row = entry.project_key != 0 and
@@ -1129,6 +1131,10 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             const badge = (s.wait_phases.get(key) orelse WaitPhase.none).badge(f.s);
             const waiting = badge.len != 0;
             const running = !waiting and b.isAnimatingRun(f, run);
+            // Keep the selected pill in the stationary sidebar. The spinner,
+            // title and timer share a row (a wider timer can elide the title).
+            const first_ink = c.scene.items.items.len;
+            defer if (b.ui.gpu.tracks_drawables and running) c.scene.recordSidebarActivity(first_ink);
             if (rail) {
                 const mark = rect(tile.x + (tile.w - 24) / 2, tile.y + (tile.h - 24) / 2, 24, 24);
                 if (waiting) try c.box(mark.inset(.all(8.75)), 3.25, c.palette.wait_accent) else if (running) try paintMiniArcSpinner(f, mark.x + 12, mark.y + 12, 6.0) else if (runtime.len > 0) try c.agentTile(runtime, mark, false) else try c.icon(.message_square, mark.inset(.all(3)), c.palette.icon_muted);
@@ -1798,6 +1804,10 @@ fn threadList(f: *b.Frame, r: b.R) !void {
                 .out_paint_rect = &paint_rect,
             });
         }
+        // The thumb is painted after the virtual rows. Include it in the
+        // floating list when the chat owns the scroll surface. The list's
+        // own blit still stops at rows_end.
+        if (b.ui.gpu.tracks_drawables and rows_end > list_first) c.scene.markThreadList(list_first, c.scene.items.items.len);
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
         const scrolling = s.list.isActivelyScrolling();
         const pill_y_active = if ((try c.memory(b.id("sidebar.sel.y"))).spring) |sp| sp.active else false;
@@ -1816,7 +1826,7 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             const total_h = s.list.totalHeight();
             const active_t = hash(f.store.active_thread);
             const active_p = hash(f.store.active_project);
-            // The filter stamp includes the clock. Metal checks visible labels by band.
+            // The filter stamp includes the clock. The scroll cache checks visible labels by band.
             if (!b.ui.gpu.tracks_drawables) {
                 kh.update(std.mem.asBytes(&s.revision));
                 kh.update(std.mem.asBytes(&s.activity_revision));
@@ -2483,6 +2493,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const width = area.w;
     var y = area.y + 10;
 
+    const nav_first = c.scene.items.items.len;
     // Right controls: Back / Forward history (when history > 1) + Sidebar collapse toggle (.panel_left_close 32×32 r=8.5)
     var right_edge = area.right() - 10;
     const toggle = rect(right_edge - 32, y + 1, 32, 32);
@@ -2548,6 +2559,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     if (chrome.studio_nav) y = try modeNav(f, area, y);
     if (f.s.surface == .desktop) y = try companionSection(f, area, y);
     if (!term) y = try paintScopeAndFilterBar(f, area, y);
+    if (b.ui.gpu.tracks_drawables and chrome.studio_nav) c.scene.markNavigation(nav_first);
     if (f.s.surface.usesSessions()) {
         const hdr = rect(area.x + 10, y, area.w - 20, 28);
         const counts = countCliSessions(f.s.cli_tabs);

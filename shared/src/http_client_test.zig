@@ -792,3 +792,52 @@ test "Windows QUIC cancels idle UDP reads with and without a deadline and reuses
         try t.expectEqualStrings("next", try udp.receive(t.io, &bytes, 2 * std.time.ns_per_s));
     }
 }
+
+test "Keep-Alive timeout and max headers cap idle connection lifetime before POST" {
+    var server = try listen();
+    defer server.deinit(t.io);
+    const path = try url(&server);
+    defer a.free(path);
+
+    // timeout=1 and max=1 must never pool the socket (too short / last request on socket).
+    {
+        var client = Client.init(a, t.io, .{ .max_idle = 2, .idle_ms = 30_000 });
+        defer client.deinit();
+        for ([_]Str{
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=1\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60, max=1\r\n\r\nok",
+        }) |reply| {
+            var peer = try t.io.concurrent(serve, .{ &server, &.{reply} });
+            defer peer.cancel(t.io) catch {};
+            const r = try client.fetch(a, .{ .url = path, .method = .POST, .body = "{}", .timeout_ms = 2000 });
+            defer r.deinit(a);
+            try peer.await(t.io);
+            try t.expectEqual(0, client.stats().idle);
+        }
+        try t.expectEqual(2, client.stats().opened);
+        try t.expectEqual(0, client.stats().reused);
+    }
+
+    // timeout=2 caps the pooled socket to 1s (< client idle_ms=30s) so a POST after 1.1s dials fresh.
+    {
+        var client = Client.init(a, t.io, .{ .max_idle = 2, .idle_ms = 30_000 });
+        defer client.deinit();
+        const ka2 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=2\r\n\r\nok";
+        var peer1 = try t.io.concurrent(serve, .{ &server, &.{ka2} });
+        defer peer1.cancel(t.io) catch {};
+        const r1 = try client.fetch(a, .{ .url = path, .method = .POST, .body = "{}", .timeout_ms = 2000 });
+        defer r1.deinit(a);
+        try peer1.await(t.io);
+        try t.expectEqual(1, client.stats().idle);
+
+        try t.io.sleep(.fromMilliseconds(1100), .awake);
+        var peer2 = try t.io.concurrent(serve, .{ &server, &.{ka2} });
+        defer peer2.cancel(t.io) catch {};
+        const r2 = try client.fetch(a, .{ .url = path, .method = .POST, .body = "{}", .timeout_ms = 2000 });
+        defer r2.deinit(a);
+        try peer2.await(t.io);
+        try t.expectEqual(2, client.stats().opened);
+        try t.expectEqual(0, client.stats().reused);
+        try t.expectEqual(1, client.stats().idle_expired);
+    }
+}

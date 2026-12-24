@@ -35,7 +35,7 @@
 - **纯 Zig 内嵌浏览器与桌面自动化** — 集成**纯 Zig 实现的 CEF 158** 独立进程浏览器引擎（`browser-engine/`），在运行时加载 CEF C API（`dlopen` / `LoadLibraryExW`）并通过零拷贝共享内存传帧；支持基于 Chrome 的 Web 断言与截图取证，以及带密码框 / 安全输入拦截保护的渐进式 **Computer Use (CUA)**。
 - **内置 MCP、自定义模型供应商与生命周期 Hook** — 提供绑定活跃回合权限的三大内置 MCP 服务（`kephal`、`kephal_browser`、`kephal_computer`）；支持自定义 OpenAI Responses、OpenAI Chat Completions、Anthropic Messages、Google Gemini、OpenCode Go（本机已安装 OpenCode 时自动合并归类）与 **Magpie** 本地网关供应商，内置统一模型显示名解析与本地回环协议桥接；默认在 Codex、DimAgent、Pi 与 OpenCode 间共享 Codex OAuth（其余 OAuth 严格隔离）；支持生命周期 Hook（`hook-shim`，详见 [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)）、Skills、宿主 MCP 探测与 Pi 扩展市场兼容。
 - **端到端加密远程中继（E2EE Relay）** — 通过二维码或 SPAKE2 配对（`kephal relay`），无需暴露本地端口即可从远端设备加密连接并调用本机 daemon。
-- **Atelier 悬浮岛屿原生界面与系统通知** — 基于项目自研的纯 Zig GPU 渲染器（`gui/src/gpu/`、`gui/src/ui/` — Windows 原生 **Direct3D 11 + DXGI `Present1`**，macOS 使用 **Metal**，Linux Wayland 使用 **Vulkan 1.3**）打造，具备光学校准的 Liquid Glass 玻璃材质、7 套主题（**FireFly**、**Nebula Glass**、**Graphite**、**Velvet Eclipse**、**Glacier Violet**、**Wonder Horizon**、**Aurora Slate**）、明暗模式切换、中英双语界面、Kubai 分层动态图标、**ProMotion 120 Hz VRR** 丝滑滚动与零拷贝 `scroll_blit`、带流畅入场/选中/提交动画的底部 `ask_user` 与审批卡片、系统原生桌面通知（Windows 原生 WinRT Toast + AUMID 注册、macOS UserNotifications、Linux freedesktop），以及严格的**静息 0 FPS** GPU 性能控制。
+- **Atelier 悬浮岛屿原生界面与系统通知** — 基于项目自研的 Zig 渲染后端（`gui/src/gpu/`、`gui/src/ui/` — Windows 原生 **Direct3D 11 + DXGI `Present1`**，macOS 使用 **AppKit + Core Animation**，Linux Wayland 使用 **Vulkan 1.3**）打造，具备光学校准的 Liquid Glass 玻璃材质、7 套主题（**FireFly**、**Nebula Glass**、**Graphite**、**Velvet Eclipse**、**Glacier Violet**、**Wonder Horizon**、**Aurora Slate**）、明暗模式切换、中英双语界面、Kubai 分层动态图标、**ProMotion 120 Hz VRR** 丝滑滚动与零拷贝 `scroll_blit`、带流畅入场/选中/提交动画的底部 `ask_user` 与审批卡片、系统原生桌面通知（Windows 原生 WinRT Toast + AUMID 注册、macOS UserNotifications、Linux freedesktop），以及严格的**静息 0 FPS** GPU 性能控制。
 - **本地优先 SQLite 存储与自动压缩** — 采用 SQLite WAL 与六域分段缓存，支持真实 `VACUUM` 与空闲自动压缩，以及可随机定位的 `.karc` 会话归档格式。
 
 ## 支持的 Agent 运行时
@@ -269,8 +269,8 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 │   ├── net/                 # HTTP、SSE、WebSocket 业务适配与代理检测
 │   ├── mcp/                 # MCP stdio 与本地 IPC 之间的桥（`mcp`、`browser-mcp`、`computer-mcp`）
 │   └── updater/             # GitHub 发布检查、SHA-256 校验与原子自替换
-├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Windows 为 Direct3D 11，macOS 为 Metal，Linux 为 Vulkan 1.3）
-│   ├── gpu/                 # Direct3D 11、Metal 与 Vulkan 1.3 渲染器、着色器、滚动缓存与 GPU 资源管理
+├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Windows 为 Direct3D 11，macOS 为 AppKit + Core Animation，Linux 为 Vulkan 1.3）
+│   ├── gpu/                 # Direct3D 11、Core Animation 与 Vulkan 1.3 渲染器、着色器、滚动缓存与 GPU 资源管理
 │   ├── ui/                  # Atelier Liquid Glass 控件、主题、Kubai 动态图标、文本排版与场景编译
 │   ├── views/               # workbench、workspace、studio（看板与 DAG 画布）与设置页
 │   ├── core/                # 布局引擎、几何、动效弹簧与虚拟列表
