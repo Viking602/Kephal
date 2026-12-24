@@ -3624,6 +3624,19 @@ fn opencodeHttpReq(
     basic: []const u8,
     body: ?[]const u8,
 ) !shared.HttpClient.Response {
+    return opencodeHttpReqTimeout(a, client, port, method, path, basic, body, 30_000);
+}
+
+fn opencodeHttpReqTimeout(
+    a: Allocator,
+    client: *shared.HttpClient,
+    port: u16,
+    method: std.http.Method,
+    path: []const u8,
+    basic: []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+) !shared.HttpClient.Response {
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ port, path });
     defer a.free(url);
     const auth = try std.fmt.allocPrint(a, "Basic {s}", .{basic});
@@ -3638,9 +3651,72 @@ fn opencodeHttpReq(
         .headers = if (body == null) headers[0..1] else &headers,
         .body = body orelse "",
         .max_body_bytes = 4 << 20,
-        .timeout_ms = 30_000,
+        .timeout_ms = timeout_ms,
     });
 }
+
+/// Borrowed by the actor while this turn owns the authenticated serve instance.
+pub const OpenCodeControl = struct {
+    client: *shared.HttpClient,
+    port: u16,
+    basic: []const u8,
+    session_id: []const u8,
+    prompt_path: []const u8,
+    steer_mu: std.Io.Mutex = .init,
+
+    pub fn steer(self: *OpenCodeControl, a: Allocator, queued_id: ?[]const u8, text: []const u8) !bool {
+        // A retried promotion names the same inbox item. resume=false keeps
+        // a late request from starting a second execution on an idle server.
+        const uuid = core.newUuidV4();
+        const id = try std.mem.concat(a, u8, &.{ opencode.steer_prefix, queued_id orelse &uuid });
+        defer a.free(id);
+        const body = try std.json.Stringify.valueAlloc(a, .{ .id = id, .text = text, .delivery = "steer", .@"resume" = false }, .{});
+        defer a.free(body);
+        // OpenCode 2 treats `id` as an idempotency key on `/prompt`, so one
+        // retry on a transient loopback reset/EOF cannot duplicate the message.
+        var attempt: u8 = 0;
+        const resp = while (true) : (attempt += 1) {
+            break opencodeHttpReqTimeout(a, self.client, self.port, .POST, self.prompt_path, self.basic, body, 5_000) catch |err| {
+                const retryable = switch (err) {
+                    error.ConnectionResetByPeer, error.HttpConnectionClosing, error.WriteFailed, error.EndOfStream, error.BrokenPipe => true,
+                    else => false,
+                };
+                if (attempt == 0 and retryable) continue;
+                std.log.warn("opencode steer failed on session {s} ({s})", .{ self.session_id, @errorName(err) });
+                return err;
+            };
+        };
+        defer a.free(resp.body);
+        if (resp.status != 200) {
+            std.log.warn("opencode steer rejected on session {s} (HTTP {d})", .{ self.session_id, resp.status });
+            return false;
+        }
+        const ok = opencode.acceptedSteer(a, resp.body, self.session_id, id, text) catch |err| {
+            std.log.warn("opencode steer ack parse failed on session {s} ({s})", .{ self.session_id, @errorName(err) });
+            return err;
+        };
+        if (!ok) {
+            std.log.warn("opencode steer ack mismatch on session {s}", .{self.session_id});
+        }
+        return ok;
+    }
+
+    fn waitForSteer(self: *OpenCodeControl) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.steer_mu.lockUncancelable(io);
+        self.steer_mu.unlock(io);
+    }
+
+    fn interrupt(ptr: *anyopaque) bool {
+        const c: *OpenCodeControl = @ptrCast(@alignCast(ptr));
+        var path_buf: [256]u8 = undefined;
+        const p = std.fmt.bufPrint(&path_buf, "/api/session/{s}/interrupt", .{c.session_id}) catch return false;
+        if (opencodeHttpReq(std.heap.page_allocator, c.client, c.port, .POST, p, c.basic, "{}")) |resp| {
+            std.heap.page_allocator.free(resp.body);
+            return resp.status >= 200 and resp.status < 300;
+        } else |_| return false;
+    }
+};
 
 fn selectOpenCodeModel(a: Allocator, client: *shared.HttpClient, port: u16, basic: []const u8, id: []const u8, route: ?providers.OpenCodeRoute, model: []const u8, effort: []const u8) !void {
     const body = if (route) |r|
@@ -3685,7 +3761,10 @@ fn openCodeDataLine(events: *std.Io.Reader, line: *std.Io.Writer.Allocating) !?[
 /// Drive a live OpenCode turn natively over `opencode serve` (HTTP/1.1 + SSE app-server).
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
-    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 2 });
+    // Loopback `opencode serve` sends `Keep-Alive: timeout=5`, while later POSTs
+    // (steer, permission reply, interrupt) arrive seconds or minutes later. Never
+    // pool idle HTTP/1.1 sockets on 127.0.0.1 so a closed peer socket cannot fail a POST.
+    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 0 });
     defer oc_http.deinit();
 
     const settings_snap = try daemon.snapshotSettingsJsonAlloc();
@@ -3896,24 +3975,25 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         }
     }
 
-    const OcInterruptCtx = struct {
-        client: *shared.HttpClient,
-        port: u16,
-        basic: []const u8,
-        session_id: []const u8,
-        fn call(ptr: *anyopaque) bool {
-            const c: *@This() = @ptrCast(@alignCast(ptr));
-            var path_buf: [256]u8 = undefined;
-            const p = std.fmt.bufPrint(&path_buf, "/api/session/{s}/interrupt", .{c.session_id}) catch return false;
-            if (opencodeHttpReq(std.heap.page_allocator, c.client, c.port, .POST, p, c.basic, "{}")) |resp| {
-                std.heap.page_allocator.free(resp.body);
-                return resp.status >= 200 and resp.status < 300;
-            } else |_| return false;
-        }
+    var control = OpenCodeControl{
+        .client = &oc_http,
+        .port = srv_port,
+        .basic = basic,
+        .session_id = session_id,
+        .prompt_path = prompt_path,
     };
-    var oc_int_ctx: OcInterruptCtx = .{ .client = &oc_http, .port = srv_port, .basic = basic, .session_id = session_id };
-    if (sink.watchdog) |wd| wd.setExtraInterrupt(&oc_int_ctx, OcInterruptCtx.call);
+    if (sink.watchdog) |wd| wd.setExtraInterrupt(&control, OpenCodeControl.interrupt);
     defer if (sink.watchdog) |wd| wd.setExtraInterrupt(null, null);
+    var succeeded = false;
+    daemon.registerOpenCodeControl(spec.run_id, spec.thread_id, spec.epoch, &control);
+    defer {
+        daemon.unregisterCodexControl(spec.run_id);
+        control.waitForSteer();
+        if (succeeded) {
+            LiveSink.onEvent(sink, .{ .kind = .completed });
+            keep_warm = !sink.isWatchdogSettled();
+        }
+    }
 
     var part_lens: std.StringHashMapUnmanaged(usize) = .empty;
     defer {
@@ -3944,9 +4024,15 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         const props = ocObject(parsed.value.object, "data") orelse continue;
         if (!std.mem.eql(u8, jsonObjStr(props, "sessionID"), session_id)) continue;
         const eq = std.mem.eql;
+        if (eq(u8, ev_type, "session.inbox.delivered") and std.mem.startsWith(u8, jsonObjStr(props, "inboxID"), opencode.steer_prefix)) {
+            // The previous model call can still stream after the POST. Split
+            // only once OpenCode actually delivers the new user message.
+            control.waitForSteer();
+            sink.pending_steer_split.store(true, .release);
+            continue;
+        }
         if (eq(u8, ev_type, "session.execution.succeeded")) {
-            LiveSink.onEvent(sink, .{ .kind = .completed });
-            keep_warm = !sink.isWatchdogSettled();
+            succeeded = true;
             return;
         }
         if (eq(u8, ev_type, "session.execution.failed") or eq(u8, ev_type, "session.execution.interrupted")) {
@@ -4141,7 +4227,7 @@ pub fn runOpenCodeEphemeral(
     sink: core.TurnSink,
 ) !void {
     const io = @import("../workspace/workspace.zig").sharedProcIo();
-    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 2 });
+    var oc_http = shared.HttpClient.init(std.heap.smp_allocator, io, .{ .max_idle = 0 });
     defer oc_http.deinit();
 
     var env = try buildChildEnv(a);

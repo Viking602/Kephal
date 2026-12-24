@@ -5153,22 +5153,45 @@ fn queuedBubbleColors(p: b.ui.theme.Palette) struct { fill: w.Color, border: w.C
     return .{ .fill = b.ui.theme.withAlpha(p.surface, 0.45), .border = p.border_strong };
 }
 
-fn queuePromotionFor(f: *const b.Frame, run: b.p.Run) b.p.PromoteRunParams {
-    var out: b.p.PromoteRunParams = .{ .RunID = run.ID, .Mode = "front" };
-    const active = f.run orelse return out;
-    if (!b.same(active.State, "running") or f.thread.TaskID.len > 0) return out;
-    if (active.Kind.len > 0 and !b.same(active.Kind, "agent")) return out;
-    const rt = b.fallback(active.Runtime, b.fallback(f.thread_model.runtime, f.thread.Runtime));
-    if (!b.composer.supportsSteerRuntime(rt)) return out;
+fn queuedSteerBlock(rt: []const u8, run: b.p.Run) ?b.composer.SteerBlock {
     const has_del = if (run.Delegations) |dl| dl.len > 0 else false;
     const has_sk = if (run.Skills) |sk| sk.len > 0 else false;
     const has_att = if (run.Attachments) |at| at.len > 0 else false;
-    if ((has_del or has_sk) and !b.same(rt, "codex")) return out;
-    if (has_att and !(b.same(rt, "codex") or b.same(rt, "pi") or b.same(rt, "agy"))) return out;
-    if (!has_del and !has_sk and !has_att and std.mem.trim(u8, run.Input, " \t\r\n").len == 0) return out;
+    if (!has_del and !has_sk and !has_att and std.mem.trim(u8, run.Input, " \t\r\n").len == 0) return .empty;
+    return b.composer.steerBlock(rt, has_att, has_del or has_sk);
+}
+
+fn queuePromotionFor(f: *const b.Frame, run: b.p.Run) b.p.PromoteRunParams {
+    var out: b.p.PromoteRunParams = .{ .RunID = run.ID, .Mode = "front" };
+    const active = f.run orelse return out;
+    const rt = b.composer.activeRunRuntime(f);
+    if (f.thread.TaskID.len > 0 or !b.composer.canSteer(active, rt) or queuedSteerBlock(rt, run) != null) return out;
     out.Mode = "steer";
     out.ActiveRunID = active.ID;
     return out;
+}
+
+test "queue promotion targets the active agent and preserves Claude image steering" {
+    var f = b.Frame{ .c = undefined, .s = undefined, .store = undefined, .snap = undefined, .thread = .{ .Runtime = "codex" } };
+    f.run = .{ .ID = "active", .Kind = "agent", .State = "running", .Runtime = "Claude Code" };
+    var queued = b.p.Run{ .ID = "queued", .Input = "see screenshot", .Attachments = &.{.{ .name = "a.png", .mimeType = "image/png" }} };
+    const promotion = queuePromotionFor(&f, queued);
+    try std.testing.expectEqualStrings("steer", promotion.Mode);
+    try std.testing.expectEqualStrings("active", promotion.ActiveRunID);
+    try std.testing.expectEqualStrings("queued", promotion.RunID);
+    queued.Input = "";
+    try std.testing.expectEqualStrings("steer", queuePromotionFor(&f, queued).Mode);
+    f.run.?.Runtime = "opencode";
+    try std.testing.expectEqualStrings("front", queuePromotionFor(&f, queued).Mode);
+    queued.Attachments = null;
+    queued.Input = "change direction";
+    try std.testing.expectEqualStrings("steer", queuePromotionFor(&f, queued).Mode);
+    queued.Skills = &.{.{ .name = "review" }};
+    try std.testing.expectEqualStrings("front", queuePromotionFor(&f, queued).Mode);
+    f.run.?.Runtime = "codex";
+    try std.testing.expectEqualStrings("steer", queuePromotionFor(&f, queued).Mode);
+    f.run.?.State = "cancelling";
+    try std.testing.expectEqualStrings("front", queuePromotionFor(&f, queued).Mode);
 }
 
 fn queueRowCount(s: *const State) usize {
@@ -5833,7 +5856,8 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
 
     // ↑ 立即发送 / Send now (promotes to real-time steer when active turn supports steering)
     const promotion = queuePromotionFor(f, run);
-    const send_lbl = f.s.tr("Send now", "立即发送");
+    const steering = b.same(promotion.Mode, "steer");
+    const send_lbl = if (steering) f.s.tr("Send now", "立即发送") else f.s.tr("Move to front", "移入队首");
     const send_tw = try b.textWidth(c, send_lbl, 12, .medium);
     const send_w = 6 + 12 + 4 + send_tw + 6;
     const send_r = rect(rx - send_w, bar_y, send_w, bar_h);
@@ -5846,14 +5870,16 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     try c.labelWeight(rect(send_r.x + 22, send_r.y, send_tw + 2, bar_h), send_lbl, 12, .medium, send_ink, false);
     if (send_hit.hovered) {
         const hover_age = c.now - c.hover_since;
-        const tip = if (b.same(promotion.Mode, "steer"))
-            f.s.tr("Inject as steering message into active turn", "作为引导消息立即注入当前回合")
+        const tip = if (steering)
+            b.composer.steerHint(f, false)
+        else if (queuedSteerBlock(b.composer.activeRunRuntime(f), run)) |reason|
+            reason.hint(f.s)
         else
-            f.s.tr("Move to front of queue", "移至队列最前");
+            f.s.tr("Steering is unavailable for this turn. Move to front of queue", "当前回合无法插话，可移至队列最前");
         if (hover_age >= 0.4) try w.tooltip(c, send_r, tip) else c.scheduleWake(0.4 - hover_age);
     }
     if (send_hit.clicked) {
-        recordLaunch(f, bubble, run.Input);
+        if (steering) recordLaunch(f, bubble, run.Input);
         try f.emit(.{ .promote_queued_run = promotion });
     }
     rx = send_r.x - 10;

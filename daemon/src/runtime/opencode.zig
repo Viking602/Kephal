@@ -6,6 +6,43 @@ const Allocator = std.mem.Allocator;
 
 pub const runtime_id = "opencode";
 
+pub const steer_prefix = "msg_kephal_";
+
+/// An HTTP success alone doesn't establish which session or delivery mode
+/// accepted the message. Never consume a queued run on an ambiguous response.
+pub fn acceptedSteer(a: Allocator, body: []const u8, session_id: []const u8, id: []const u8, text: []const u8) !bool {
+    const Ack = struct {
+        data: struct {
+            id: []const u8,
+            sessionID: []const u8,
+            type: []const u8,
+            delivery: []const u8,
+            payload: struct { text: []const u8 },
+        },
+    };
+    const ack = try std.json.parseFromSlice(Ack, a, body, .{ .ignore_unknown_fields = true });
+    defer ack.deinit();
+    const item = ack.value.data;
+    return std.mem.eql(u8, item.id, id) and std.mem.eql(u8, item.sessionID, session_id) and
+        std.mem.eql(u8, item.type, "user") and std.mem.eql(u8, item.delivery, "steer") and
+        std.mem.eql(u8, item.payload.text, text);
+}
+
+test "OpenCode steer requires a matching live inbox acknowledgement" {
+    const a = std.testing.allocator;
+    const reply =
+        \\{"data":{"id":"msg_7","sessionID":"ses_2","time":{"created":100},"type":"user","delivery":"steer","payload":{"text":"next"}}}
+    ;
+    try std.testing.expect(try acceptedSteer(a, reply, "ses_2", "msg_7", "next"));
+    try std.testing.expect(!try acceptedSteer(a, reply, "ses_1", "msg_7", "next"));
+    try std.testing.expect(!try acceptedSteer(a, reply, "ses_2", "msg_8", "next"));
+    try std.testing.expect(!try acceptedSteer(a, reply, "ses_2", "msg_7", "edited"));
+    const queued =
+        \\{"data":{"id":"msg_7","sessionID":"ses_2","type":"user","delivery":"queue","payload":{"text":"next"}}}
+    ;
+    try std.testing.expect(!try acceptedSteer(a, queued, "ses_2", "msg_7", "next"));
+}
+
 /// Pending permission requests of live OpenCode turns. A turn runs on its own thread
 /// with its own adapter, so `approval.decide` reaches the turn through this one gate.
 pub var approvals: core.ApprovalGate = .{};

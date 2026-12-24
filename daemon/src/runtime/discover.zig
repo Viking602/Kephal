@@ -58,7 +58,7 @@ pub const runtime_specs = [_]RuntimeSpec{
         .id = "claude",
         .name = "Claude Code",
         .candidates = &.{"claude"},
-        .capabilities = "{\"approval\":{\"State\":\"unsupported\",\"Reason\":\"Supports supervised plan, auto-accept edits, auto, and full-access modes.\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"\"},\"interrupt\":{\"State\":\"host_managed\",\"Reason\":\"Stops the managed process and waits for exit.\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"\"},\"steer\":{\"State\":\"unsupported\",\"Reason\":\"\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"\"}}",
+        .capabilities = "{\"approval\":{\"State\":\"unsupported\",\"Reason\":\"Supports supervised plan, auto-accept edits, auto, and full-access modes.\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"\"},\"interrupt\":{\"State\":\"host_managed\",\"Reason\":\"Stops the managed process and waits for exit.\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"Claude Code stream-json interrupt and user message\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"\"}}",
         .diagnostic = "CLI detected. Supports supervised plan, auto-accept edits, auto, and full-access modes.",
     },
     .{
@@ -86,7 +86,7 @@ pub const runtime_specs = [_]RuntimeSpec{
         .env_override = "KEPHAL_OPENCODE",
         .models_argv = &.{ "models", "--standalone" },
         .profile_env = opencode.applyProfileEnv,
-        .capabilities = "{\"approval\":{\"State\":\"supported\",\"Reason\":\"permission.asked\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"full-access answers permission requests automatically\"},\"interrupt\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 session interrupt\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 session ID\"},\"steer\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 serve SSE\"}}",
+        .capabilities = "{\"approval\":{\"State\":\"supported\",\"Reason\":\"permission.asked\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"full-access answers permission requests automatically\"},\"interrupt\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 session interrupt\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 session ID\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 session inbox steering before the next model call\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 serve SSE\"}}",
     },
 };
 

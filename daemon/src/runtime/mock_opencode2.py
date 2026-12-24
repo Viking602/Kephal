@@ -53,8 +53,28 @@ class Handler(BaseHTTPRequestHandler):
                     if os.getenv("OC_TEST_ONESHOT"):
                         self.server.shutdown()
                     return
+        result = {"id": sid}
         if self.path.endswith("/prompt"):
-            if "PROMPT_HANG" in body["text"]:
+            if "delivery" in body:
+                if (self.path != f"/api/session/{sid}/prompt" or body["delivery"] != "steer"
+                        or body.get("resume") is not False or not body.get("id", "").startswith("msg_kephal_")):
+                    return self.send_error(400)
+                if body["text"] == "drop once" and not (log / "dropped").exists():
+                    (log / "dropped").write_text(body["id"])
+                    self.close_connection = True
+                    return
+                if body["text"] == "queued guidance" and not (log / "rejected").exists():
+                    (log / "rejected").write_text(body["id"])
+                    return self.send_error(409)
+                result = {"type": "user", "sessionID": sid, "id": body["id"],
+                          "delivery": "steer", "payload": {"text": body["text"]}}
+                emit("session.inbox.delivered", inboxID=body["id"])
+                emit("session.text.delta", assistantMessageID=body["id"], delta="followed " + body["text"])
+                if body["text"] == "queued guidance":
+                    emit("session.execution.succeeded")
+            elif "PROMPT_STEER" in body["text"]:
+                emit("session.text.delta", delta="before steering")
+            elif "PROMPT_HANG" in body["text"]:
                 child = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 (log / "grandchild.pid").write_text(str(child.pid))
             elif "PROMPT_ONE" in body["text"]:
@@ -70,9 +90,10 @@ class Handler(BaseHTTPRequestHandler):
             emit("session.tool.success", id="call_1", content=[])
             emit("session.text.delta", ordinal=1, delta="after tool " + ("allowed" if body["decision"] == "once" else "refused"))
             emit("session.execution.succeeded")
-        data = json.dumps({"data": {"id": sid}}).encode()
+        data = json.dumps({"data": result}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Keep-Alive", "timeout=5")
         self.end_headers()
         self.wfile.write(data)
 

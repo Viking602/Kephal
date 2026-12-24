@@ -646,10 +646,9 @@ pub fn supportsSteerRuntime(rt: []const u8) bool {
 
 pub fn activeRunRuntime(f: *const b.Frame) []const u8 {
     if (f.run) |run| {
-        const rt = b.p.canonicalRuntimeId(run.Runtime);
-        if (rt.len > 0) return rt;
+        if (run.Runtime.len > 0) return b.p.canonicalRuntimeId(run.Runtime);
     }
-    return f.thread_model.runtime;
+    return b.p.canonicalRuntimeId(b.fallback(f.thread_model.runtime, f.thread.Runtime));
 }
 
 pub fn canSteer(active: ?b.p.Run, runtime: []const u8) bool {
@@ -981,10 +980,42 @@ fn hasStructuredDraft(d: *const Draft) bool {
     return d.files.items.len > 0 or d.skills.items.len > 0 or d.delegations.items.len > 0;
 }
 
-fn canSteerDraft(d: *const Draft, runtime: []const u8) bool {
-    if (d.delegations.items.len > 0 or d.skills.items.len > 0) return b.same(runtime, "codex");
-    if (d.files.items.len > 0) return b.same(runtime, "codex") or b.same(runtime, "claude") or b.same(runtime, "pi") or b.same(runtime, "agy");
-    return true;
+pub const SteerBlock = enum {
+    empty,
+    structured,
+    attachments,
+
+    pub fn hint(self: SteerBlock, s: *const b.WorkbenchState) []const u8 {
+        return switch (self) {
+            .empty => s.tr("Empty messages cannot be used for steering", "空消息无法插话"),
+            .structured => s.tr("This agent can only queue messages with skills or delegations", "当前代理仅支持排队发送带技能或委派的消息"),
+            .attachments => s.tr("This agent can only queue messages with attachments", "当前代理仅支持排队发送带附件的消息"),
+        };
+    }
+};
+
+/// Drafts and queued messages must use the same runtime capabilities.
+pub fn steerBlock(runtime: []const u8, attachments: bool, structured: bool) ?SteerBlock {
+    if (structured and !b.same(runtime, "codex")) return .structured;
+    if (attachments and !(b.same(runtime, "codex") or b.same(runtime, "claude") or b.same(runtime, "pi") or b.same(runtime, "agy"))) return .attachments;
+    return null;
+}
+
+fn draftSteerBlock(d: *const Draft, runtime: []const u8) ?SteerBlock {
+    return steerBlock(runtime, d.files.items.len > 0, d.delegations.items.len > 0 or d.skills.items.len > 0);
+}
+
+pub fn steerHint(f: *const b.Frame, shortcut: bool) []const u8 {
+    if (b.same(activeRunRuntime(f), "opencode")) {
+        return if (shortcut)
+            f.s.tr("OpenCode reads this before its next model call · Alt+Enter", "OpenCode 会在下次调用模型前读取这条消息 · Alt+Enter")
+        else
+            f.s.tr("OpenCode reads this before its next model call", "OpenCode 会在下次调用模型前读取这条消息");
+    }
+    return if (shortcut)
+        f.s.tr("Send guidance to the active turn · Alt+Enter", "向当前回合发送引导消息 · Alt+Enter")
+    else
+        f.s.tr("Send guidance to the active turn", "向当前回合发送引导消息");
 }
 
 fn submitMode(f: *b.Frame, force_steer: bool) !void {
@@ -1005,7 +1036,7 @@ fn submitMode(f: *b.Frame, force_steer: bool) !void {
     if (raw_src.len == 0 and !hasStructuredDraft(d) and !has_ann) return;
     const steer = f.run != null and force_steer;
     const run_rt = activeRunRuntime(f);
-    if (steer and (!f.store.connected or !canSteer(f.run, run_rt) or !canSteerDraft(d, run_rt))) return;
+    if (steer and (!f.store.connected or !canSteer(f.run, run_rt) or draftSteerBlock(d, run_rt) != null)) return;
     const a = f.c.temp();
     const formatted = if (has_ann) try b.chat_annotations.formatForPrompt(a, f.s.timeline.annotations.items.items, raw_src) else try a.dupe(u8, raw_src);
     if (steer and formatted.len > 32 * 1024) return;
@@ -2322,8 +2353,9 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         try c.icon(.arrow_up, rect(send_r.x + 7.5, send_r.y + 7.5, 15, 15), if (ready) b.ui.theme.hex(0xffffff) else p.text_subtle);
         if (send_hit.focused and c.focus_visible) try c.border(send_r, 15, @splat(0), p.focus, 1.5);
         if (send_hit.hovered and ready) {
-            const tip = if (canSteer(f.run, activeRunRuntime(f)))
-                f.s.tr("Enter: Queue message · Alt+Enter: Steer", "Enter 排队发送 · Alt+Enter 立即插话")
+            const rt = activeRunRuntime(f);
+            const tip = if (canSteer(f.run, rt))
+                if (draftSteerBlock(d, rt)) |reason| reason.hint(f.s) else f.s.tr("Enter: Queue message · Alt+Enter: Steer", "Enter 排队发送 · Alt+Enter 插话")
             else if (f.run != null)
                 f.s.tr("Queue message (Enter)", "排队发送 (Enter)")
             else
@@ -2353,11 +2385,11 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     }
 
     const run_rt = activeRunRuntime(f);
-    if (canSteer(f.run, run_rt) and ready) {
+    if (canSteer(f.run, run_rt) and ready and draftSteerBlock(d, run_rt) == null) {
         const steer_lbl = f.s.tr("Steer", "引导");
         const steer_w = 40 + try b.textWidth(c, steer_lbl, 12, b.weight(540));
         const steer_r = rect(right_x - steer_w, toolbar_y, steer_w, 30);
-        const disabled = !f.store.connected or !canSteerDraft(d, run_rt) or d.editor.text().len > 32 * 1024;
+        const disabled = !f.store.connected or d.editor.text().len > 32 * 1024;
         const sh = try c.control(b.id("composer.steer"), steer_r, !disabled);
         const theme = b.ui.theme;
         const white = theme.hex(0xffffff);
@@ -2379,7 +2411,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         try c.icon(.corner_down_right, rect(steer_r.x + 11, steer_r.y + 8.75, 12.5, 12.5), if (sh.hovered and !disabled) p.accent else p.icon_muted);
         try c.labelWeight(rect(steer_r.x + 29, steer_r.y, steer_w - 40, 30), steer_lbl, 12, b.weight(540), if (sh.hovered) p.text else theme.mix(p.text, p.text_muted, 0.20), false);
         if (disabled) c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, 0.45);
-        if (sh.hovered) try tooltipDelayed(c, steer_r, f.s.tr("Inject as steering message into active turn · Alt+Enter", "转为引导消息立即注入当前回合 · Alt+Enter"), 0.35);
+        if (sh.hovered) try tooltipDelayed(c, steer_r, steerHint(f, true), 0.35);
         if (sh.clicked) try submitMode(f, true);
         right_x = steer_r.x - 6;
     }

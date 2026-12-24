@@ -973,6 +973,7 @@ pub const Connection = struct {
     storage_kind: StorageKind,
     node: std.DoublyLinkedList.Node = .{},
     idle_since: Io.Timestamp = undefined,
+    idle_ms: u32 = std.math.maxInt(u32),
     route: Route,
     host_buffer: [Host.max_len]u8 = undefined,
     stream: Io.net.Stream,
@@ -1176,9 +1177,12 @@ fn take(self: *Client, route: Route) ?*Connection {
     defer while (garbage.popFirst()) |node| Connection.fromNode(node).close(self);
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    while (self.idle.first) |node| {
+    var scan = self.idle.first;
+    while (scan) |node| {
+        scan = node.next;
         const c = Connection.fromNode(node);
-        if (c.idle_since.durationTo(now).toMilliseconds() < self.options.idle_ms) break;
+        const limit = @min(self.options.idle_ms, c.idle_ms);
+        if (c.idle_since.durationTo(now).toMilliseconds() < limit) continue;
         self.idle.remove(node);
         self.counts.idle -= 1;
         self.counts.idle_expired +%= 1;
@@ -1197,7 +1201,7 @@ fn take(self: *Client, route: Route) ?*Connection {
 }
 
 fn recycle(self: *Client, c: *Connection) void {
-    if (self.options.max_idle == 0 or self.options.idle_ms == 0) return c.close(self);
+    if (self.options.max_idle == 0 or self.options.idle_ms == 0 or c.idle_ms == 0) return c.close(self);
     self.mutex.lockUncancelable(self.io);
     const evicted = if (self.counts.idle == self.options.max_idle) self.idle.popFirst() else null;
     c.idle_since = Io.Clock.awake.now(self.io);
@@ -1285,7 +1289,7 @@ pub fn connect(self: *Client, route: Route, proxy: ?std.Uri, protocol: Protocol)
             try w.writeAll("\r\n");
             try w.flush();
             var r = c.reader();
-            const head = try receiveHead(&r, null);
+            const head = try receiveHead(&r, null, null);
             if (head.status != .ok) return error.ProxyConnectFailed;
         }
     }
@@ -1343,7 +1347,7 @@ fn send(c: *Connection, a: Allocator, uri: std.Uri, proxy: ?std.Uri, req: Reques
     try c.flush();
 }
 
-fn receiveHead(r: *std.http.Reader, reused: ?*const Connection) !Head {
+fn receiveHead(r: *std.http.Reader, reused: ?*const Connection, idle_ms_out: ?*u32) !Head {
     // The standard parser expects decimal status digits. Check them before
     // parsing, and never pool ambiguous or upgraded responses.
     for (0..8) |index| {
@@ -1371,6 +1375,7 @@ fn receiveHead(r: *std.http.Reader, reused: ?*const Connection) !Head {
             r.state = .ready;
             continue;
         }
+        var server_idle_ms: u32 = std.math.maxInt(u32);
         var it = head.iterateHeaders();
         while (it.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "connection")) {
@@ -1378,8 +1383,34 @@ fn receiveHead(r: *std.http.Reader, reused: ?*const Connection) !Head {
                 while (tokens.next()) |t| if (std.ascii.eqlIgnoreCase(t, "close")) {
                     head.keep_alive = false;
                 };
+            } else if (std.ascii.eqlIgnoreCase(h.name, "keep-alive")) {
+                var params = std.mem.tokenizeAny(u8, h.value, " \t,");
+                while (params.next()) |param| {
+                    const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
+                    const key = std.mem.trim(u8, param[0..eq], " \t");
+                    const val = std.mem.trim(u8, param[eq + 1 ..], " \t\"");
+                    if (std.ascii.eqlIgnoreCase(key, "timeout")) {
+                        const secs = std.fmt.parseUnsigned(u32, val, 10) catch continue;
+                        if (secs <= 1) {
+                            head.keep_alive = false;
+                            server_idle_ms = 0;
+                        } else {
+                            // Keep a 1-second margin below the peer's close timer so a
+                            // non-idempotent POST never lands on an already-closed socket.
+                            const safe_s = @min(secs - 1, std.math.maxInt(u32) / 1000);
+                            server_idle_ms = @min(server_idle_ms, safe_s * 1000);
+                        }
+                    } else if (std.ascii.eqlIgnoreCase(key, "max")) {
+                        const max_req = std.fmt.parseUnsigned(u32, val, 10) catch continue;
+                        if (max_req <= 1) {
+                            head.keep_alive = false;
+                            server_idle_ms = 0;
+                        }
+                    }
+                }
             }
         }
+        if (idle_ms_out) |out| out.* = server_idle_ms;
         return head;
     }
     return error.InvalidResponse;
@@ -1586,7 +1617,7 @@ fn requestHead(self: *Client, c: *Connection, reader: *std.http.Reader, a: Alloc
         }
         return cause;
     };
-    const head = receiveHead(reader, if (retry) c else null) catch |err| {
+    const head = receiveHead(reader, if (retry) c else null, &c.idle_ms) catch |err| {
         const cause = c.ioError(err);
         if (retry and (cause == error.HttpConnectionClosing or cause == error.ConnectionResetByPeer)) {
             self.mutex.lockUncancelable(self.io);
