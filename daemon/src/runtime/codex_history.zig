@@ -148,10 +148,16 @@ fn project(a: A, body: Str, agent_path: Str, id: Str, limit: usize, truncated: b
 
 fn read(a: A, io: std.Io, file: std.Io.File, parent: Str, params: wire.HistoryParams) !wire.History {
     const size = try file.length(io);
-    var reader = file.reader(io, try a.alloc(u8, 1024 * 1024));
+    var reader = file.reader(io, try a.alloc(u8, 64 * 1024));
     const r = &reader.interface;
-    const first = try r.takeDelimiter('\n') orelse return .{};
-    const header = std.json.parseFromSliceLeaky(Header, a, first, shared.protocol.parse_options) catch return .{};
+    // Base instructions can make session_meta much larger than the I/O buffer.
+    // Bound its allocation separately and stream past inherited records below.
+    var first = std.Io.Writer.Allocating.init(a);
+    defer first.deinit();
+    _ = try r.streamDelimiterLimit(&first.writer, '\n', .limited(max_bytes));
+    if (r.bufferedLen() == 0) return .{};
+    r.toss(1);
+    const header = std.json.parseFromSliceLeaky(Header, a, first.written(), shared.protocol.parse_options) catch return .{};
     const meta = header.payload;
     const spawn = meta.source.subagent.thread_spawn;
     if (!same(header.type, "session_meta") or !same(meta.id, params.ThreadID) or
@@ -184,4 +190,41 @@ pub fn history(a: A, io: std.Io, data_dir: Str, parent: Str, params: wire.Histor
         error.EndOfStream, error.StreamTooLong => return .{},
         else => return err,
     };
+}
+
+test "native Codex child history reads a large header and skips long inherited records" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const padding = try a.alloc(u8, 1024 * 1024 + 1);
+    @memset(padding, 'a');
+    const id = "01a2a610-1234-7000-8000-000000000001";
+    const header = try std.json.Stringify.valueAlloc(a, .{
+        .type = "session_meta",
+        .payload = .{
+            .id = id,
+            .base_instructions = @as(Str, padding),
+            .forked_from_id = "parent",
+            .subagent_history_start_ordinal = 1,
+            .source = .{ .subagent = .{ .thread_spawn = .{ .parent_thread_id = "parent" } } },
+        },
+    }, .{});
+    var file = try tmp.dir.createFile(t.io, "child.jsonl", .{ .read = true });
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, header);
+    try file.writeStreamingAll(t.io, "\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"");
+    try file.writeStreamingAll(t.io, padding);
+    try file.writeStreamingAll(t.io, "\"}}\n");
+    try file.writeStreamingAll(t.io,
+        \\{"type":"response_item","payload":{"type":"message","role":"assistant","content":"child reply"}}
+    );
+    const page = try read(a, t.io, file, "parent", .{ .ThreadID = id });
+    const entries = page.Entries orelse return error.MissingChildHistory;
+    try t.expectEqual(1, entries.len);
+    try t.expectEqualStrings("child reply", entries[0].Text);
+    try t.expectEqualStrings(id, entries[0].ThreadID);
+    try t.expectEqual(try file.length(t.io), page.CodexBytes.?);
 }
