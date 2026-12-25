@@ -220,14 +220,24 @@ fn resolveWorkspaceDiskPath(a: std.mem.Allocator, root_dir: Str, folders: []cons
     return std.fs.path.resolveAlloc(a, &.{ root_dir, path });
 }
 
-fn fileUrlFromPath(a: std.mem.Allocator, path: Str) !Str {
-    const norm = try a.dupe(u8, path);
-    for (norm) |*ch| if (ch.* == '\\') {
-        ch.* = '/';
+const fileUrlFromPath = root.workspace.browser_view.fileUrlFromPath;
+
+const LocalLink = struct { absolute: Str, relative: ?Str = null };
+
+fn resolveLocalLink(a: std.mem.Allocator, root_dir: Str, folders: []const p.WorkspaceFolder, url: Str) !LocalLink {
+    const rel = wb.markdown_view.workspaceFileWithFolders(a, root_dir, folders, url) catch |err| switch (err) {
+        error.FileOutsideWorkspace, error.NoActiveProject => return .{ .absolute = try wb.markdown_view.clickedFile(a, root_dir, url) },
+        else => return err,
     };
-    const drive = norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':';
-    const escaped = std.fmt.alt(std.Uri.Component{ .raw = norm }, .formatPath);
-    return std.fmt.allocPrint(a, "file://{s}{f}", .{ if (drive) "/" else "", escaped });
+    return .{ .absolute = try resolveWorkspaceDiskPath(a, root_dir, folders, rel), .relative = rel };
+}
+
+fn localWebUrl(a: std.mem.Allocator, root_dir: Str, folders: []const p.WorkspaceFolder, path: Str) !Str {
+    const link = try resolveLocalLink(a, root_dir, folders, path);
+    const url = try fileUrlFromPath(a, link.absolute);
+    // Only the path went through the file resolver. Keep the URL suffix verbatim.
+    const suffix = std.mem.findAny(u8, path, "?#") orelse return url;
+    return std.mem.concat(a, u8, &.{ url, path[suffix..] });
 }
 
 test "local preview URLs preserve literal path characters after a single decode" {
@@ -236,6 +246,18 @@ test "local preview URLs preserve literal path characters after a single decode"
     const a = arena.allocator();
     try std.testing.expectEqualStrings("file:///tmp/%252e%252e/a%20%23b.svg", try fileUrlFromPath(a, "/tmp/%2e%2e/a #b.svg"));
     try std.testing.expectEqualStrings("file:///C:/repo/a%20b.html", try fileUrlFromPath(a, "C:\\repo\\a b.html"));
+}
+
+test "HTML chat links preserve the query and fragment of a local report" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = if (@import("builtin").os.tag == .windows) "C:/repo" else "/repo";
+    const relative = "report%20%231/index.html?path=a%2Fb#settings";
+    const expected = try std.mem.concat(a, u8, &.{ try fileUrlFromPath(a, dir), "/", relative });
+    try std.testing.expectEqualStrings(expected, try localWebUrl(a, dir, &.{}, relative));
+    try std.testing.expectEqualStrings(expected, try localWebUrl(a, "", &.{}, expected));
+    try std.testing.expectError(error.FileOutsideWorkspace, localWebUrl(a, dir, &.{}, "file://server/share/index.html"));
 }
 
 fn showFiles(d: *D) !void {
@@ -320,7 +342,42 @@ fn preferSystemViewer(path: Str) bool {
     return false;
 }
 
-fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
+const ChatLinkMode = enum { normal, external, reveal };
+const ChatFileTarget = union(enum) {
+    workspace: Str,
+    reveal: Str,
+    external: Str,
+    preview: struct { path: Str, permissions: std.Io.File.Permissions },
+};
+
+fn chatFileTarget(io: std.Io, link: LocalLink, mode: ChatLinkMode) !ChatFileTarget {
+    const path = link.absolute;
+    const ext = std.fs.path.extension(path);
+    const bundle = std.ascii.eqlIgnoreCase(ext, ".app");
+    const image = std.ascii.eqlIgnoreCase(ext, ".dmg");
+    // A normal chat click should neither launch an application nor mount an
+    // image. Keep both out of the text editor, including inside the worktree.
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+        if (err == error.IsDir) return .{ .reveal = path };
+        // The daemon owns workspace reads, including paths only it can resolve.
+        if (mode == .normal and !bundle and !image) {
+            if (link.relative) |rel| return .{ .workspace = rel };
+        }
+        return err;
+    };
+    if (mode == .reveal) return .{ .reveal = path };
+    if (stat.kind == .directory) {
+        if (mode == .external and (bundle or link.relative != null)) return .{ .external = path };
+        return .{ .reveal = path };
+    }
+    if (stat.kind != .file) return error.InvalidFilePath;
+    if (mode == .external) return .{ .external = path };
+    if (image) return .{ .reveal = path };
+    if (link.relative) |rel| return .{ .workspace = rel };
+    return .{ .preview = .{ .path = path, .permissions = stat.permissions } };
+}
+
+fn openChatLink(d: *D, url: Str, mode: ChatLinkMode) !void {
     const lines = wb.markdown_view.fileLocation(url) orelse {
         if (mode == .reveal) return error.InvalidFilePath;
         if (mode == .normal) return data.openWebLink(d, url);
@@ -329,21 +386,14 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
     const temp = d.c.temp();
     const root_dir = workspaceRoot(d) catch "";
     const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
-    if (root_dir.len != 0) {
-        if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, url)) |path| {
-            if (mode == .reveal) return workspaceAction(d, .{ .reveal_file = path });
-            if (mode == .external) return workspaceAction(d, .{ .open_external_file = path });
-            return openWorkspaceCitation(d, lines, path);
-        } else |err| switch (err) {
-            error.FileOutsideWorkspace => {},
-            else => return err,
-        }
-    }
-    const path = try wb.markdown_view.clickedFile(temp, root_dir, url);
-    const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
-    if (mode == .reveal or stat.kind == .directory) return platform.revealPath(d.a, path);
-    if (stat.kind != .file) return error.InvalidFilePath;
-    if (mode == .external) return platform.openPath(d.a, path);
+    const link = try resolveLocalLink(temp, root_dir, folders, url);
+    const file = switch (try chatFileTarget(d.io, link, mode)) {
+        .workspace => |rel| return openWorkspaceCitation(d, lines, rel),
+        .reveal => |full| return platform.revealPath(d.a, full),
+        .external => |full| return platform.openPath(d.a, full),
+        .preview => |file| file,
+    };
+    const path = file.path;
     if (wb.markdown_view.isLocalImagePath(path)) {
         d.work.lightbox.openImage(path, std.fs.path.basename(path));
         d.c.requestFrame();
@@ -351,7 +401,7 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
     }
     // Only hand passive document/media formats to an associated application
     // on a normal click. Scripts and unknown formats use the read-only pane.
-    if (preferSystemViewer(path) and !(std.Io.File.Permissions.has_executable_bit and stat.permissions.toMode() & 0o111 != 0)) {
+    if (preferSystemViewer(path) and !(std.Io.File.Permissions.has_executable_bit and file.permissions.toMode() & 0o111 != 0)) {
         const real = try std.Io.Dir.cwd().realPathFileAlloc(d.io, path, temp);
         if (preferSystemViewer(real)) {
             if (platform.openPath(d.a, real)) |_| return else |_| {}
@@ -363,6 +413,45 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
         preview.revealLines(lines.first, lines.last);
     }
     try showFiles(d);
+}
+
+test "chat reveals app bundles and disk images without editing or executing them" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "repo/bin/Kephal.app/Contents");
+    try tmp.dir.createDirPath(t.io, "repo/dist");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/dist/Kephal-ea11332-darwin-arm64.dmg", .data = "\x00\xff" });
+    try tmp.dir.createDirPath(t.io, "builds");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "builds/测试 #1.DMG", .data = "" });
+    const repo = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
+    const builds = try tmp.dir.realPathFileAlloc(t.io, "builds", a);
+    const folders = [_]p.WorkspaceFolder{.{ .Alias = "packages", .Path = builds }};
+    const Case = struct { url: Str, path: Str };
+    for ([_]Case{
+        .{ .url = "./bin/Kephal.app", .path = "repo/bin/Kephal.app" },
+        .{ .url = "./dist/Kephal-ea11332-darwin-arm64.dmg", .path = "repo/dist/Kephal-ea11332-darwin-arm64.dmg" },
+        .{ .url = "packages/测试%20%231.DMG?download#latest", .path = "builds/测试 #1.DMG" },
+    }) |case| {
+        const full = try tmp.dir.realPathFileAlloc(t.io, case.path, a);
+        const url = try fileUrlFromPath(a, full);
+        for ([_]LocalLink{
+            try resolveLocalLink(a, repo, &folders, case.url),
+            try resolveLocalLink(a, repo, &folders, url),
+            try resolveLocalLink(a, "", &.{}, url),
+        }) |link| {
+            try t.expectEqualStrings(full, (try chatFileTarget(t.io, link, .normal)).reveal);
+            try t.expectEqualStrings(full, (try chatFileTarget(t.io, link, .reveal)).reveal);
+            try t.expectEqualStrings(full, (try chatFileTarget(t.io, link, .external)).external);
+        }
+    }
+    const dir = try resolveLocalLink(a, repo, &.{}, "./dist/");
+    try t.expectEqualStrings(dir.absolute, (try chatFileTarget(t.io, dir, .normal)).reveal);
+    const missing = try resolveLocalLink(a, repo, &.{}, "./dist/missing.dmg");
+    try t.expectError(error.FileNotFound, chatFileTarget(t.io, missing, .normal));
 }
 
 test "clicked image links resolve from the worktree but passive loads remain confined" {
@@ -931,13 +1020,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             else blk: {
                 const root_dir = workspaceRoot(d) catch "";
                 const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
-                const full = if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, path)) |rel|
-                    try resolveWorkspaceDiskPath(temp, root_dir, folders, rel)
-                else |err| switch (err) {
-                    error.FileOutsideWorkspace, error.NoActiveProject => try wb.markdown_view.clickedFile(temp, root_dir, path),
-                    else => return err,
-                };
-                break :blk try fileUrlFromPath(temp, full);
+                break :blk try localWebUrl(temp, root_dir, folders, path);
             };
             d.pane.launcher_open = false;
             d.pane.tab = .browser;

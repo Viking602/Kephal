@@ -184,6 +184,33 @@ fn removeDataDir(a: Allocator, dir: []u8) void {
 
 const status_t1 = "{\"thread_id\":\"t1\"}";
 
+test "desktop file links reach the engine on open and navigate without granting file navigation to tools" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const dir = try tmpDataDir(a);
+    defer removeDataDir(a, dir);
+    var h = try Harness.init(a, dir);
+    var fe: ?*FakeEngine = null;
+    defer {
+        h.deinit();
+        if (fe) |f| f.stop();
+    }
+    fe = try FakeEngine.start(a, &h.subs.browser);
+    const first = "file:///tmp/report%20%231/index.html#settings";
+    const second = "file:///C:/reports/output.txt";
+    try h.expectCall("browser.open", "{\"thread_id\":\"t1\",\"url\":\"" ++ first ++ "\"}", &.{ "\"tab_id\":1", first });
+    try fe.?.expectLine(&.{ "\"type\":\"open_tab\"", first });
+    try h.expectCall("browser.navigate", "{\"tab_id\":1,\"url\":\"" ++ second ++ "\"}", &.{second});
+    try fe.?.expectLine(&.{ "\"type\":\"navigate\"", second });
+    try std.testing.expectError(error.UrlBlockedByPolicy, h.call("browser.navigate", "{\"tab_id\":1,\"url\":\"file://server/share\"}"));
+    for ([_][]const u8{ "browser_open", "browser_navigate" }) |name| {
+        const params = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = "t1", .name = name, .args = .{ .url = first, .tab_id = 1 } }, .{});
+        defer a.free(params);
+        try h.expectCall("browser.call_tool", params, &.{ "\"ok\":false", "URL_BLOCKED" });
+    }
+    try h.expectCall("browser.status", status_t1, &.{second});
+}
+
 test "browser GUI tab commands reach the engine and the replies reach the caller" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

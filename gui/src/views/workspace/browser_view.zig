@@ -85,13 +85,29 @@ fn displayUrl(url: []const u8) []const u8 {
     return if (isNewTabUrl(url)) "" else url;
 }
 
+fn drivePath(path: []const u8) bool {
+    return path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '/' or path[2] == '\\');
+}
+
+/// Both chat links and the address bar pass decoded absolute paths here.
+/// Existing file URLs in the address bar are already escaped.
+pub fn fileUrlFromPath(a: A, path: []const u8) ![]const u8 {
+    const drive = drivePath(path);
+    const normalized = try a.dupe(u8, path);
+    defer a.free(normalized);
+    if (drive) std.mem.replaceScalar(u8, normalized, '\\', '/');
+    const escaped = std.fmt.alt(std.Uri.Component{ .raw = normalized }, .formatPath);
+    return std.fmt.allocPrint(a, "file://{s}{f}", .{ if (drive) "/" else "", escaped });
+}
+
 // Only interpret text typed into the two address fields. Links and RPCs keep
 // their original scheme and still pass through the browser's navigation policy.
 fn addressTarget(a: A, input: []const u8) ![]const u8 {
     const raw = std.mem.trim(u8, input, " \t\r\n");
     if (raw.len == 0) return "";
     if (isNewTabUrl(raw)) return "about:blank";
-    for ([_][]const u8{ "https://", "http://", "kephal-preview://" }) |prefix| {
+    if ((raw[0] == '/' and !std.mem.startsWith(u8, raw, "//")) or drivePath(raw)) return fileUrlFromPath(a, raw);
+    for ([_][]const u8{ "https://", "http://", "kephal-preview://", "file://" }) |prefix| {
         if (std.ascii.startsWithIgnoreCase(raw, prefix))
             return std.fmt.allocPrint(a, "{s}{s}", .{ prefix, raw[prefix.len..] });
     }
@@ -103,7 +119,7 @@ fn addressTarget(a: A, input: []const u8) ![]const u8 {
     const ipv6 = host_port[0] == '[' and std.mem.indexOfScalar(u8, host_port, ']') != null;
     const domain = std.mem.indexOfScalar(u8, host, '.') != null;
     if (!ipv6 and host.len < host_port.len) {
-        // Leave explicit schemes (including file:, data: and javascript:) alone.
+        // Leave other explicit schemes alone for the navigation policy.
         if (!local and !domain) return raw;
         _ = std.fmt.parseInt(u16, host_port[host.len + 1 ..], 10) catch return raw;
     }
@@ -128,6 +144,11 @@ test "browser address bar and new tab resolve hostnames, local servers and queri
         .{ "about:blank", "about:blank" },
         .{ "javascript:alert(1)", "javascript:alert(1)" },
         .{ "file:///tmp/test", "file:///tmp/test" },
+        .{ "FILE:///tmp/report%20%231.html#section", "file:///tmp/report%20%231.html#section" },
+        .{ "/tmp/100% #1.html", "file:///tmp/100%25%20%231.html" },
+        .{ "C:\\reports\\index 1.html", "file:///C:/reports/index%201.html" },
+        .{ "D:/notes.txt", "file:///D:/notes.txt" },
+        .{ "//server/share", "//server/share" },
         .{ "data:text/html,abc", "data:text/html,abc" },
     }) |pair| try std.testing.expectEqualStrings(pair[1], try addressTarget(a, pair[0]));
 }

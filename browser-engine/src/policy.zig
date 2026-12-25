@@ -1,14 +1,14 @@
 //! Sidecar-side URL navigation policy matching Kephal's browser security gate.
-//! Only http, https, about:blank, and kephal-preview are allowed;
-//! raw file://, javascript:, data:, and credentialed URLs are unconditionally refused.
+//! A desktop navigation can open a local document. Web pages and browser
+//! automation cannot initiate a transition into the local filesystem.
 const std = @import("std");
+pub const isLocalFileUrl = @import("shared").origin.isLocalFileUrl;
 
-pub fn isNavigationAllowed(raw: []const u8) bool {
+pub fn isNavigationAllowed(raw: []const u8, allow_local: bool) bool {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "about:blank")) return true;
 
-    // Reject file: anywhere as a scheme or nested scheme prefix.
-    if (std.ascii.startsWithIgnoreCase(trimmed, "file:")) return false;
+    if (std.ascii.startsWithIgnoreCase(trimmed, "file:")) return allow_local and isLocalFileUrl(trimmed);
     if (std.ascii.findIgnoreCase(trimmed, ":file:") != null) return false;
 
     const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return false;
@@ -38,19 +38,23 @@ pub fn isNavigationAllowed(raw: []const u8) bool {
 pub const sitePermissionOrigin = @import("shared").origin.httpOrigin;
 
 test "URL navigation policy enforces allowed schemes and blocks unsafe URLs" {
-    try std.testing.expect(isNavigationAllowed(""));
-    try std.testing.expect(isNavigationAllowed("about:blank"));
-    try std.testing.expect(isNavigationAllowed("ABOUT:BLANK"));
-    try std.testing.expect(isNavigationAllowed("https://example.com/path?q=1"));
-    try std.testing.expect(isNavigationAllowed("http://127.0.0.1:8080/test"));
-    try std.testing.expect(isNavigationAllowed("kephal-preview://local/app"));
+    for ([_]bool{ false, true }) |allow_local| {
+        try std.testing.expect(isNavigationAllowed("", allow_local));
+        try std.testing.expect(isNavigationAllowed("about:blank", allow_local));
+        try std.testing.expect(isNavigationAllowed("ABOUT:BLANK", allow_local));
+        try std.testing.expect(isNavigationAllowed("https://example.com/path?q=1", allow_local));
+        try std.testing.expect(isNavigationAllowed("http://127.0.0.1:8080/test", allow_local));
+        try std.testing.expect(isNavigationAllowed("kephal-preview://local/app", allow_local));
+        try std.testing.expectEqual(allow_local, isNavigationAllowed("file:///tmp/report%20%231/index.html#top", allow_local));
+        try std.testing.expectEqual(allow_local, isNavigationAllowed("file:///C:/work/notes.txt", allow_local));
 
-    try std.testing.expect(!isNavigationAllowed("file:///etc/passwd"));
-    try std.testing.expect(!isNavigationAllowed("view-source:file:///etc/passwd"));
-    try std.testing.expect(!isNavigationAllowed("javascript:alert(1)"));
-    try std.testing.expect(!isNavigationAllowed("data:text/html,<h1>hi</h1>"));
-    try std.testing.expect(!isNavigationAllowed("https://user:pass@example.com"));
-    try std.testing.expect(!isNavigationAllowed("https:///missing-host"));
+        try std.testing.expect(!isNavigationAllowed("file://server/share", allow_local));
+        try std.testing.expect(!isNavigationAllowed("view-source:file:///etc/passwd", allow_local));
+        try std.testing.expect(!isNavigationAllowed("javascript:alert(1)", allow_local));
+        try std.testing.expect(!isNavigationAllowed("data:text/html,<h1>hi</h1>", allow_local));
+        try std.testing.expect(!isNavigationAllowed("https://user:pass@example.com", allow_local));
+        try std.testing.expect(!isNavigationAllowed("https:///missing-host", allow_local));
+    }
 
     try std.testing.expectEqualStrings("https://example.com:8443", sitePermissionOrigin("https://example.com:8443/foo?a=1"));
     try std.testing.expectEqualStrings("", sitePermissionOrigin("https://u@example.com/"));

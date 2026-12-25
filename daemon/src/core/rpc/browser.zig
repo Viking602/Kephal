@@ -451,6 +451,12 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
     const bm = &ctx.subs.browser;
     const thread_id = p.value.ThreadID;
 
+    // Only the desktop can initiate a local file navigation. Browser tools
+    // retain their existing web URL scope, even on a user-opened tab.
+    if ((std.mem.eql(u8, name, "browser_open") or std.mem.eql(u8, name, "browser_navigate")) and
+        shared.origin.isLocalFileUrl(args.url))
+        return failAlloc(a, name, "URL_BLOCKED", "Browser tools cannot open local files.");
+
     if (std.mem.eql(u8, name, "browser_status")) {
         const st = try bm.stateJsonAlloc();
         defer bm.allocator.free(st);
