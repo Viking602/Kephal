@@ -81,12 +81,15 @@ pub fn resolve(ctx: *const rpc.Ctx, ar: Allocator, project_id: []const u8, threa
         err_detail.set("No GitHub repository (owner/repo) found for this project.");
         return error.GitHubRepoNotDetected;
     }
-    r.bin = (try gh.resolveBinAlloc(ar)) orelse blk: {
-        if (!need.bin) break :blk "";
-        err_detail.set(not_installed_detail);
-        return error.GhNotInstalled;
-    };
+    r.bin = try resolveGhAlloc(ar, need.bin);
     return r;
+}
+
+fn resolveGhAlloc(a: Allocator, required: bool) ![]const u8 {
+    if (try gh.resolveBinAlloc(a)) |bin| return bin;
+    if (!required) return "";
+    err_detail.set(not_installed_detail);
+    return error.GhNotInstalled;
 }
 
 /// Returns the board slug of the project. Saves override as the new slug when it differs.
@@ -153,7 +156,6 @@ fn ok(ctx: *const rpc.Ctx, message: []const u8) ![]u8 {
 }
 
 // ── Pull requests ────────────────────────────────────────────────────────────
-
 
 const reply_mutation =
     \\mutation($threadId: ID!, $body: String!) {
@@ -323,7 +325,6 @@ fn prCheckLog(ctx: *const rpc.Ctx) anyerror![]u8 {
 }
 
 // ── Issues ───────────────────────────────────────────────────────────────────
-
 
 fn issueComment(ctx: *const rpc.Ctx) anyerror![]u8 {
     const P = struct { ThreadID: []const u8 = "", ProjectID: []const u8 = "", Repo: []const u8 = "", Number: i64 = 0, Body: []const u8 = "" };
@@ -504,5 +505,8 @@ fn detail(ctx: *const rpc.Ctx, kind: github.Kind) ![]u8 {
     defer if (resolved) |dir| ctx.a.free(dir);
     const cwd = resolved orelse p.value.Path;
     if (cwd.len == 0) return error.WorkspaceNotFound;
-    return github.detailJsonAlloc(ctx.a, cwd, kind, p.value.Number);
+    // Desktop launchers may omit gh's install directory from PATH.
+    const bin = try resolveGhAlloc(ctx.a, true);
+    defer ctx.a.free(bin);
+    return github.detailJsonAlloc(ctx.a, bin, cwd, kind, p.value.Number);
 }
