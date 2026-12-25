@@ -590,7 +590,6 @@ pub const State = struct {
     active_turn_start: usize = 0,
     running_task: ?usize = null,
     latest_tool: ?usize = null,
-    response_wait: ResponseWait = .{},
     run_key: ?u64 = null,
     live_turn_key: ?u64 = null,
     layout_sig: u64 = 0,
@@ -2081,7 +2080,6 @@ fn segments(f: *b.Frame) !usize {
         } else s.live_agents.add(runtime, if (b.contains(task.State, "fail")) .failed else .completed);
     };
     s.latest_tool = null;
-    s.response_wait = ResponseWait.init(f.run);
     s.markdown.streaming_key = null;
     var turn_start: ?usize = null;
     var first_active: ?usize = null;
@@ -2142,10 +2140,7 @@ fn segments(f: *b.Frame) !usize {
             group_run = run_id;
             group_live = active;
         }
-        if (active) {
-            s.latest = i;
-            s.response_wait.observe(e);
-        }
+        if (active) s.latest = i;
         _ = scratch.reset(.retain_capacity);
         const tool_meta = if (isFoldableWorkRow(e)) try cachedToolMeta(f, scratch.allocator(), e, active) else null;
         const parsed_plan = if (b.same(e.Kind, "plan") or (tool_meta != null and tool_meta.?.is_plan_update))
@@ -2183,7 +2178,8 @@ fn segments(f: *b.Frame) !usize {
                     if (tm.agent_status == .running) s.latest_subagent = i;
                 }
             }
-            if (active and ResponseWait.open(e)) s.latest_tool = i;
+            // Keep the execution label between calls until the model starts a new step.
+            if (active) s.latest_tool = i;
         } else if (kind == .reasoning) {
             g.notes += 1;
             g.duration_us += elapsed(e.StartedAt, e.EndedAt);
@@ -2428,74 +2424,23 @@ const Activity = struct {
     phase: b.ui.kubai_motion.Phase,
     verb: []const u8,
     detail: []const u8 = "",
-    wait_seconds: ?i64 = null,
 };
 
-/// Rebuilt from this turn's rows, including parallel tools that finish out
-/// of order. A steer acknowledges input without advancing model progress.
-const ResponseWait = struct {
-    since: ?i64 = null,
-    busy: bool = false,
-    after_tool: bool = false,
+fn runTransition(f: *b.Frame) !?Activity {
+    const run = f.run orelse return null;
+    if (b.same(run.State, "cancelling")) return .{ .phase = .interrupted, .verb = f.s.tr("Stopping", "正在中断") };
+    if (!b.same(run.State, "running")) return null;
+    const retry = run.Retry orelse return null;
+    const label = if (retry.Attempt > 0 and retry.Attempt <= retry.Limit)
+        try std.fmt.allocPrint(f.c.temp(), "{s} ({d}/{d})", .{ f.s.tr("Reconnecting", "正在重连"), retry.Attempt, retry.Limit })
+    else
+        f.s.tr("Retrying", "正在重试");
+    return .{ .phase = .confirm, .verb = label };
+}
 
-    fn init(run: ?b.p.Run) ResponseWait {
-        var wait: ResponseWait = .{};
-        if (run) |r| wait.advance(b.fallback(r.StartedAt, r.CreatedAt));
-        return wait;
-    }
-
-    fn open(e: b.p.Entry) bool {
-        if (e.EndedAt.len != 0) return false;
-        return switch (Status.from(e, true)) {
-            .running, .waiting, .paused => true,
-            else => false,
-        };
-    }
-
-    fn advance(self: *ResponseWait, raw: []const u8) void {
-        const at = @divFloor(timestamp(raw) orelse return, 1_000_000);
-        self.since = @max(self.since orelse at, at);
-    }
-
-    fn observe(self: *ResponseWait, e: b.p.Entry) void {
-        if (b.same(e.Kind, "steer")) return;
-        if (inputEntry(e)) {
-            self.advance(e.StartedAt);
-            return;
-        }
-        const tool = isFoldableWorkRow(e);
-        if (tool or b.same(e.Kind, "assistant") or b.same(e.Kind, "reasoning")) {
-            self.after_tool = tool;
-            if (open(e)) self.busy = true;
-            self.advance(e.EndedAt);
-        } else if (b.same(e.Kind, "plan")) self.advance(e.EndedAt);
-    }
-
-    fn activity(self: ResponseWait, f: *b.Frame) !?Activity {
-        const run = f.run orelse return null;
-        if (b.same(run.State, "cancelling")) return .{ .phase = .interrupted, .verb = f.s.tr("Stopping", "正在中断") };
-        if (!b.same(run.State, "running")) return null;
-        if (run.Retry) |retry| {
-            const label = if (retry.Attempt > 0 and retry.Attempt <= retry.Limit)
-                try std.fmt.allocPrint(f.c.temp(), "{s} ({d}/{d})", .{ f.s.tr("Reconnecting", "正在重连"), retry.Attempt, retry.Limit })
-            else
-                f.s.tr("Retrying", "正在重试");
-            return .{ .phase = .confirm, .verb = label };
-        }
-        if (self.busy) return null;
-        const seconds = if (self.since) |since| @max(0, f.s.now_unix - since) else 0;
-        // Let short thinking steps keep their normal label. A completed tool
-        // stops claiming execution immediately, even before the timer appears.
-        if (self.since != null and f.s.now_unix > 0 and !f.c.scheduler.modal_occludes_workbench)
-            f.c.scheduleRefresh(1);
-        if (!self.after_tool and seconds < 10) return null;
-        return .{
-            .phase = .thinking,
-            .verb = f.s.tr("Waiting for model response", "等待模型响应"),
-            .wait_seconds = if (seconds >= 10) seconds else null,
-        };
-    }
-};
+fn executing(f: *b.Frame) Activity {
+    return .{ .phase = .tool_shell, .verb = f.s.tr("Executing", "执行中") };
+}
 
 fn replying(f: *b.Frame) Activity {
     return .{ .phase = .streaming, .verb = f.s.tr("Replying", "正在回复") };
@@ -2529,8 +2474,8 @@ fn tailActivity(f: *b.Frame) !Activity {
             try std.fmt.allocPrint(f.c.temp(), "等待 {d} 个子智能体", .{s.live_agents.running});
         return .{ .phase = .tool_wait, .verb = verb, .detail = detail };
     }
-    if (try s.response_wait.activity(f)) |activity| return activity;
-    if (s.latest_tool != null) return .{ .phase = .tool_shell, .verb = f.s.tr("Executing", "执行中") };
+    if (try runTransition(f)) |activity| return activity;
+    if (s.latest_tool != null) return executing(f);
     if (s.latest) |i| {
         const e = f.store.timeline[i];
         if (b.same(e.Kind, "assistant") and e.Phase == .commentary) return .{ .phase = .thinking, .verb = f.s.tr("Working", "处理中") };
@@ -2558,12 +2503,6 @@ fn meta(f: *b.Frame, x: *f32, head: b.R, label: []const u8, ink: w.Color) !void 
     const width = @min(room - 12, 2 + try b.tnumWidth(c, label, 11.5, .medium));
     try traceLabel(c, rect(x.*, head.y, width, head.h), label, 11.5, ink);
     x.* += width + 2;
-}
-
-fn waitTime(f: *b.Frame, x: *f32, head: b.R, item: Activity) !void {
-    const seconds = item.wait_seconds orelse return;
-    const label = try std.fmt.allocPrint(f.c.temp(), "{d}{s}", .{ seconds, f.s.tr("s", " 秒") });
-    try meta(f, x, head, label, f.c.palette.text_muted);
 }
 
 // Return the space left for the disclosure or activity beside this chip.
@@ -2765,7 +2704,6 @@ fn paintStatusLabel(f: *b.Frame, key: u64, area: b.R, item: Activity, waiting: b
     const lead = rect(area.x + label_offset, area.y, width, area.h);
     try traceText(f, key, lead, item.verb, 12.5, weight, if (waiting) c.palette.wait_accent else c.palette.text_muted, !waiting, true);
     var x = lead.right();
-    try waitTime(f, &x, area, item);
     try avatarStrip(f, &x, area, item, !waiting);
     try traceDetail(f, key, x, area, item, 12, !waiting);
 }
@@ -3139,7 +3077,6 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     if (active) try traceText(f, b.keyId(b.id("trace.now.label"), f.run.?.ID), lead, label, 12.5, weight, if (moving) c.palette.text_muted else c.palette.wait_accent, moving, true) else try b.composer.drawTnumLabel(c, lead, label, 12.5, weight, false, c.palette.text_muted);
     var x = lead.right();
     if (active) {
-        try waitTime(f, &x, bar, item);
         try avatarStrip(f, &x, bar, item, moving);
         try meta(f, &x, bar, count, c.palette.text_muted);
         if (g.edits > 0) try meta(f, &x, bar, try countLabel(f, .edits, g.edits), c.palette.text_muted);
@@ -3703,7 +3640,7 @@ fn isSideWorkKind(kind: []const u8) bool {
 }
 
 fn sideActivity(f: *b.Frame, conv: SideConversation) !?Activity {
-    var wait = ResponseWait.init(f.run);
+    if (try runTransition(f)) |status| return status;
     // Native child steps may omit run IDs. The last prompt starts their turn.
     var start = conv.entries.len;
     while (start > 0) {
@@ -3711,14 +3648,22 @@ fn sideActivity(f: *b.Frame, conv: SideConversation) !?Activity {
         const e = conv.entries[start];
         if (inputEntry(e) and !b.same(e.Kind, "steer")) break;
     }
+    var after_tool = false;
     for (conv.entries[start..]) |e| {
         if (conv.child_run) |run| {
             if (e.RunID.len > 0 and !b.same(e.RunID, run.ID)) continue;
         }
-        if (!hiddenEntry(e)) wait.observe(e);
+        if (hiddenEntry(e)) continue;
+        const tool = isFoldableWorkRow(e);
+        if (!tool and !b.same(e.Kind, "assistant") and !b.same(e.Kind, "reasoning")) continue;
+        // An open row already shows its own activity, including parallel calls.
+        if (e.EndedAt.len == 0) switch (Status.from(e, true)) {
+            .running, .waiting, .paused => return null,
+            else => {},
+        };
+        after_tool = tool;
     }
-    if (try wait.activity(f)) |status| return status;
-    if (wait.busy) return null;
+    if (after_tool) return executing(f);
     return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中") };
 }
 
@@ -4594,7 +4539,7 @@ test "tool refresh owns provider labels and document eviction keeps the current 
     try t.expectEqual(0, work.timeline.docs.count());
 }
 
-test "model wait uses the last completion across a steer and retry follows the selected run" {
+test "execution stays visible after tools and a steer while retry follows the selected run" {
     const t = std.testing;
     const a = t.allocator;
     var store = try b.Store.init(a, "test");
@@ -4620,14 +4565,13 @@ test "model wait uses the last completion across a steer and retry follows the s
     ;
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start), "a");
     try tester.frame();
-    const waiting = try tailActivity(&f);
-    try t.expectEqualStrings("等待模型响应", waiting.verb);
-    try t.expectEqual(120, waiting.wait_seconds.?);
+    const activity = try tailActivity(&f);
+    try t.expectEqualStrings("执行中", activity.verb);
+    try t.expectEqual(.tool_shell, activity.phase);
     try t.expect(ChatTestView.visible(tester, b.id("trace.stop")));
-    try t.expect(tester.ctx.next_wake_at > tester.ctx.now);
-    work.now_unix += 1;
-    try tester.advance(1000);
-    try t.expectEqual(121, (try tailActivity(&f)).wait_seconds.?);
+    work.now_unix += 120;
+    try tester.advance(120_000);
+    try t.expectEqualStrings("执行中", (try tailActivity(&f)).verb);
 
     var child_rows = [_]b.p.Entry{
         .{ .RunID = "old", .Kind = "tool", .Status = "running" },
@@ -4639,11 +4583,11 @@ test "model wait uses the last completion across a steer and retry follows the s
     try t.expect(try sideActivity(&f, side) == null);
     child_rows[1].Status = "completed";
     child_rows[1].EndedAt = "2026-12-22T10:25:51Z";
-    const short_wait = (try sideActivity(&f, side)).?;
-    try t.expectEqualStrings("等待模型响应", short_wait.verb);
-    try t.expect(short_wait.wait_seconds == null);
-    work.now_unix += 1;
-    try t.expectEqual(10, (try sideActivity(&f, side)).?.wait_seconds.?);
+    try t.expectEqualStrings("执行中", (try sideActivity(&f, side)).?.verb);
+    work.language = .en;
+    try t.expectEqualStrings("Executing", (try sideActivity(&f, side)).?.verb);
+    try t.expectEqualStrings("Executing", (try tailActivity(&f)).verb);
+    work.language = .zh_CN;
 
     try store.applySnapshotV2(.{ .runs = try b.p.parse(?[]const b.p.Run, a,
         \\[{"ThreadID":"a","ID":"r","State":"running","Retry":{"Attempt":1,"Limit":5}}]
@@ -4682,7 +4626,7 @@ test "model wait uses the last completion across a steer and retry follows the s
     try t.expect(!ChatTestView.visible(tester, b.id("trace.stop")));
 }
 
-test "tool bursts show execution only for active calls and animate each new call once" {
+test "tool bursts keep the execution label and animate each new call once" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "test");
     defer store.deinit();
@@ -4710,7 +4654,7 @@ test "tool bursts show execution only for active calls and animate each new call
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, first ++ "]}"), "a");
     try t.frame();
     try std.testing.expectEqual(0, arrivals.count());
-    try std.testing.expectEqualStrings("等待模型响应", (try tailActivity(&f)).verb);
+    try std.testing.expectEqualStrings("执行中", (try tailActivity(&f)).verb);
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, batch ++ "]}"), "a");
     try t.advance(16);
     const activity = try tailActivity(&f);
@@ -5246,7 +5190,7 @@ const ReasoningProse = struct {
 fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction, open: bool, progress: f32, child: ?b.p.Entry) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
-    const status = if (g.live and child == null) try s.response_wait.activity(f) else null;
+    const status = if (g.live and child == null) try runTransition(f) else null;
     const label = if (status) |item| item.verb else if (g.live) f.s.tr("Thinking…", "思考中") else if (g.duration_us >= 1000000) try timeLabel(f, @divTrunc(g.duration_us, 1000000), "Thought for", "思考了") else f.s.tr("Thought", "已思考");
     const caption = if (g.notes > 1 and status == null) try std.fmt.allocPrint(c.temp(), "{s} · {d} {s}", .{ label, g.notes, f.s.tr("notes", "段") }) else label;
     if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(head, 6, b.ui.theme.withAlpha(c.palette.text, 0.035));
@@ -5270,8 +5214,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, b.live_shimmer.indicatorTime(f, c.workbench_time), cols, 1.0, thinking_moving);
     const width = @min(@max(0, head.w - 46), try b.tnumWidth(c, caption, 12, b.weight(540)));
     try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
-    var end = r.x + width + 28;
-    if (status) |item| try waitTime(f, &end, rect(head.x, head.y, head.w - 18, head.h), item);
+    const end = r.x + width + 28;
     const chevron = rect(end + 6, r.y + 6.25, 11.5, 11.5);
     try b.live_shimmer.paintChevron(c, chevron, progress);
     if (status == null and (!open or progress < 0.85)) {
