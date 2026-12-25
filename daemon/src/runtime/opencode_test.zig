@@ -5,19 +5,28 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const actor = @import("../core/actor.zig");
 const router = @import("../core/router.zig");
+const discover = @import("discover.zig");
 const Daemon = actor.Daemon;
-// Initialize the process launcher before setting fixture variables. Its borrowed
-// environ slice must not include entries that disappear at fixture teardown.
-const fixtureIo = @import("../workspace/workspace.zig").sharedProcIo;
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // Turn PROMPT_ONE: reasoning, text, tool call, permission request, tool result, text.
 // Turn PROMPT_TWO: one text segment. Turn PROMPT_HANG: starts a grandchild that holds no
 // pipe of the fake and writes its pid to grandchild.pid, then gives no answer, so only
 // cancel ends it.
 const fake_opencode = @embedFile("mock_opencode2.py");
+
+// Run real CLI discovery before attaching any workers. Keep overrides in the
+// probe's own map so the shared process launcher never borrows a mutated environ.
+fn probeFixture(d: *Daemon, exe: []const u8, legacy_data: ?[]const u8) !void {
+    const a = d.allocator;
+    var env = try discover.Env.initProcess(a);
+    defer env.deinit();
+    env.probe_network = false;
+    try env.map.put("KEPHAL_OPENCODE", exe);
+    if (legacy_data) |path| try env.map.put("XDG_DATA_HOME", path);
+    const catalog = try discover.probeAllWithEnvJsonAlloc(a, &env, d.data_dir, d.probe_json, d.settings_json, "opencode", 20_000);
+    a.free(d.probe_json);
+    d.probe_json = catalog;
+}
 
 fn rpc(a: std.mem.Allocator, d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
     const res = try d.dispatchRpc(method, "", params, false);
@@ -109,7 +118,7 @@ fn pendingApprovalIdAlloc(a: std.mem.Allocator, d: *Daemon, run_id: []const u8) 
 test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP servers, resume, cancel" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const io = fixtureIo();
+    const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -133,22 +142,10 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     defer a.free(exe);
     _ = std.c.chmod(exe.ptr, 0o755);
 
-    const log_z = try a.dupeSentinel(u8, log_dir, 0);
-    defer a.free(log_z);
-    const real_z = try a.dupeSentinel(u8, real_data, 0);
-    defer a.free(real_z);
-    _ = setenv("KEPHAL_OPENCODE", exe.ptr, 1);
-    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
-    _ = setenv("XDG_DATA_HOME", real_z.ptr, 1);
-    defer {
-        _ = unsetenv("KEPHAL_OPENCODE");
-        _ = unsetenv("OC_TEST_LOG");
-        _ = unsetenv("XDG_DATA_HOME");
-    }
-
     const self_exe = "/opt/kephal/kephal";
     const d = try Daemon.init(a, data_dir, "0.2.0-zig", "release:1:1", self_exe);
     defer d.deinit();
+    try probeFixture(d, exe, real_data);
     const subs = try router.Subsystems.init(a, "0.2.0-zig", data_dir, self_exe, &d.store);
     defer subs.deinit();
     subs.attach(d);
@@ -160,9 +157,9 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
         if (i == 400) std.debug.print("runs still active: {d} {d}\n", .{ d.active_runs.load(.acquire), d.active_dag_runs.load(.acquire) });
     }
 
-    // 1. runtime.probe finds the executable through KEPHAL_OPENCODE and reports its version.
+    // 1. The probe RPC returns the CLI discovered through the isolated KEPHAL_OPENCODE.
     {
-        const body = try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}");
+        const body = try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"CachedOnly\":true}");
         defer a.free(body);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
@@ -500,7 +497,7 @@ fn waitPidGone(a: std.mem.Allocator, pid: std.posix.pid_t) bool {
 test "OpenCode title generation runs a read-only turn and refuses tool permissions" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const io = fixtureIo();
+    const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -517,23 +514,15 @@ test "OpenCode title generation runs a read-only turn and refuses tool permissio
     const exe = try std.fs.path.joinZ(a, &.{ root, "opencode" });
     defer a.free(exe);
     _ = std.c.chmod(exe.ptr, 0o755);
-    const log_z = try a.dupeSentinel(u8, log_dir, 0);
-    defer a.free(log_z);
-    _ = setenv("KEPHAL_OPENCODE", exe.ptr, 1);
-    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
-    defer {
-        _ = unsetenv("KEPHAL_OPENCODE");
-        _ = unsetenv("OC_TEST_LOG");
-    }
 
     const self_exe = "/opt/kephal/kephal";
     const d = try Daemon.init(a, data_dir, "0.2.0-zig", "release:1:1", self_exe);
     defer d.deinit();
+    try probeFixture(d, exe, null);
     const subs = try router.Subsystems.init(a, "0.2.0-zig", data_dir, self_exe, &d.store);
     defer subs.deinit();
     subs.attach(d);
 
-    a.free(try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}"));
     const proj_p = try std.fmt.allocPrint(a, "{{\"Path\":\"{s}\",\"Name\":\"OC\"}}", .{proj_dir});
     defer a.free(proj_p);
     const proj_body = try rpc(a, d, "project.open", proj_p);
@@ -589,7 +578,7 @@ test "OpenCode live steering accepts drafts and queued promotions on the origina
 fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const io = fixtureIo();
+    const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -615,23 +604,14 @@ fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
         ,
     });
 
-    const exe = try std.fs.path.join(a, &.{ root, "opencode2" });
+    const exe = try std.fs.path.joinZ(a, &.{ root, "opencode2" });
     defer a.free(exe);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe, .data = @embedFile("mock_opencode2.py") });
-    const exe_z = try a.dupeSentinel(u8, exe, 0);
-    defer a.free(exe_z);
-    _ = std.c.chmod(exe_z.ptr, 0o755);
-    const log_z = try a.dupeSentinel(u8, log_dir, 0);
-    defer a.free(log_z);
-    _ = setenv("KEPHAL_OPENCODE", exe_z.ptr, 1);
-    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
-    defer {
-        _ = unsetenv("KEPHAL_OPENCODE");
-        _ = unsetenv("OC_TEST_LOG");
-    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe, .data = fake_opencode });
+    _ = std.c.chmod(exe.ptr, 0o755);
 
     const d = try Daemon.init(a, data_dir, "0.2.0", "release:1:1", "/opt/kephal/kephal");
     defer d.deinit();
+    try probeFixture(d, exe, null);
     const subs = try router.Subsystems.init(a, "0.2.0", data_dir, "/opt/kephal/kephal", &d.store);
     defer subs.deinit();
     subs.attach(d);
@@ -647,7 +627,6 @@ fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
     try std.testing.expect(std.mem.indexOf(u8, snap, "\"provider_agents_opencode_migrated\":true") != null);
 
     // 2. Sending a turn with the shared model pool entry injects OPENCODE_CONFIG_CONTENT and selects kephal-opencode-go.
-    a.free(try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}"));
     const proj_p = try std.fmt.allocPrint(a, "{{\"Path\":\"{s}\",\"Name\":\"OCPool\"}}", .{proj_dir});
     defer a.free(proj_p);
     const proj_body = try rpc(a, d, "project.open", proj_p);
