@@ -255,22 +255,37 @@ fn containsAny(low: []const u8, kws: []const []const u8) bool {
 pub fn inferReasoning(low: []const u8) bool {
     if (low.len == 0) return false;
     return containsAny(low, &.{
-        "gpt-5",         "gpt-6",           "o1",             "o3",         "o4",              "codex",           "reasoner",
-        "deepseek-r1",   "deepseek-v4",     "r1-",            "thinking",   "qwq",             "qwen3",           "qwen-3",
-        "qwen4",         "qwen-4",          "claude-3-7",     "claude-3.7", "claude-sonnet-4", "claude-opus-4",   "claude-haiku-4",
-        "claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "gemini-2.5", "gemini-3",        "gemini-4",        "grok-3-mini",
-        "grok-4",        "glm-4.7",         "glm-5",          "kimi-k2",    "kimi-k3",         "kimi-for-coding", "minimax-m2",
-        "minimax-m1",    "minimax-m3",      "minimax-m4",     "mimo-v2",
+        "gpt-5",          "gpt-6",         "o1",              "o3",             "o4",         "codex",           "reasoner",
+        "deepseek-r1",    "deepseek-v4",   "deepseek-flash",  "r1-",            "thinking",   "qwq",             "qwen3",
+        "qwen-3",         "qwen4",         "qwen-4",          "claude-3-7",     "claude-3.7", "claude-sonnet-4", "claude-opus-4",
+        "claude-haiku-4", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "gemini-2.5", "gemini-3",        "gemini-4",
+        "grok-3-mini",    "grok-4",        "glm-4.7",         "glm-5",          "kimi-k2",    "kimi-k3",         "kimi-for-coding",
+        "minimax-m2",     "minimax-m1",    "minimax-m3",      "minimax-m4",     "mimo-v2",
     });
 }
 
 pub fn inferVision(low: []const u8) bool {
     if (low.len == 0) return false;
     return containsAny(low, &.{
-        "gpt-4o", "gpt-4.1",  "gpt-5",   "gpt-6",         "o3",                "o4",  "codex", "claude-", "sonnet",  "opus",
-        "haiku",  "gemini-",  "grok-4",  "grok-2-vision", "vision",            "-vl", "vl-",   "pixtral", "llama-4", "llama4",
-        "glm-4v", "glm-4.5v", "kimi-vl", "qvq",           "doubao-1-5-vision",
+        "gpt-4o", "gpt-4.1",  "gpt-5",   "gpt-6",         "o3",                "o4",             "codex", "claude-", "sonnet",  "opus",
+        "haiku",  "gemini-",  "grok-4",  "grok-2-vision", "vision",            "-vl",            "vl-",   "pixtral", "llama-4", "llama4",
+        "glm-4v", "glm-4.5v", "kimi-vl", "qvq",           "doubao-1-5-vision", "deepseek-flash",
     });
+}
+
+const deepseek_efforts = [_][]const u8{ "low", "high", "max" };
+const openai_efforts = [_][]const u8{ "low", "medium", "high", "xhigh" };
+const anthropic_efforts = [_][]const u8{ "low", "medium", "high", "max" };
+const generic_efforts = [_][]const u8{ "low", "medium", "high" };
+
+/// Reasoning levels for providers whose /models catalog omits effort metadata.
+/// Known families keep their documented vocabulary; other reasoning-capable
+/// models get the common OpenAI-compatible low/medium/high set.
+pub fn inferEfforts(low: []const u8) []const []const u8 {
+    if (containsAny(low, &.{"deepseek"})) return &deepseek_efforts;
+    if (containsAny(low, &.{ "gpt-5", "gpt-6", "codex", "o1", "o3", "o4" })) return &openai_efforts;
+    if (containsAny(low, &.{"claude"})) return &anthropic_efforts;
+    return &generic_efforts;
 }
 
 pub fn inferMaxOutput(low: []const u8) i64 {
@@ -400,7 +415,9 @@ pub const Collector = struct {
         const low = try std.ascii.allocLowerString(self.ar, id);
         if (self.seen.contains(low)) return;
         try self.seen.put(self.ar, low, {});
-        const efforts = try normalizeEfforts(self.ar, d.efforts);
+        var efforts = try normalizeEfforts(self.ar, d.efforts);
+        const reasoning = (d.reasoning orelse inferReasoning(low)) or efforts.len > 0;
+        if (efforts.len == 0 and reasoning) efforts = try normalizeEfforts(self.ar, inferEfforts(low));
         const name = std.mem.trim(u8, d.name, " \t\r\n");
         const display_name = try shared.model_name.resolveDisplayName(self.ar, name, id);
         var e: Entry = .{
@@ -411,7 +428,7 @@ pub const Collector = struct {
             .efforts = if (efforts.len > 0) efforts else null,
             .service_tiers = if (d.service_tiers.len > 0) d.service_tiers else null,
             .default_service_tier = d.default_service_tier,
-            .reasoning = (d.reasoning orelse inferReasoning(low)) or efforts.len > 0,
+            .reasoning = reasoning,
             .input_images = d.vision orelse inferVision(low),
             .tool_calling = d.tools,
             .owned_by = std.mem.trim(u8, d.owned_by, " \t\r\n"),
@@ -453,6 +470,53 @@ fn strList(ar: Allocator, o: ?std.json.ObjectMap, key: []const u8) ![]const []co
     for (v.array.items) |it| if (it == .string) {
         const t = std.mem.trim(u8, it.string, " \t\r\n");
         if (t.len > 0) try out.append(ar, t);
+    };
+    return out.toOwnedSlice(ar);
+}
+
+/// Reads effort level names from strings, arrays, or metadata objects such as
+/// DeepSeek's {"effort":{"supported_levels":[...],"default_level":...}}.
+fn appendEffortValues(ar: Allocator, out: *std.ArrayList([]const u8), v: std.json.Value) !void {
+    switch (v) {
+        .string => |s| {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            if (t.len > 0) try out.append(ar, t);
+        },
+        .array => |arr| for (arr.items) |it| try appendEffortValues(ar, out, it),
+        .object => |o| {
+            for ([_][]const u8{ "supported_levels", "levels", "efforts", "effort", "supported", "allowed_levels", "values" }) |k| {
+                if (o.get(k)) |inner| try appendEffortValues(ar, out, inner);
+            }
+        },
+        else => {},
+    }
+}
+
+fn parseEfforts(ar: Allocator, m: std.json.ObjectMap, caps: ?std.json.ObjectMap) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{
+        "reasoning_levels",
+        "supported_reasoning_levels",
+        "supported_reasoning_efforts",
+        "supported_efforts",
+        "reasoning_efforts",
+        "efforts",
+        "thinking_levels",
+        "supported_thinking_levels",
+        "effort",
+    }) |key| {
+        if (m.get(key)) |v| {
+            try appendEffortValues(ar, &out, v);
+            if (out.items.len > 0) break;
+        }
+    }
+    if (out.items.len == 0) if (caps) |c| {
+        for ([_][]const u8{ "reasoning", "effort", "thinking" }) |key| {
+            if (c.get(key)) |v| {
+                try appendEffortValues(ar, &out, v);
+                if (out.items.len > 0) break;
+            }
+        }
     };
     return out.toOwnedSlice(ar);
 }
@@ -530,19 +594,8 @@ fn parseDataModel(ar: Allocator, c: *Collector, api: Api, m: std.json.ObjectMap)
     if (max_tok <= 0) max_tok = int(limit, "output");
     if (max_tok <= 0) max_tok = int(top, "max_completion_tokens");
 
-    var raw_efforts = try strList(ar, m, "reasoning_levels");
-    if (raw_efforts.len == 0) if (m.get("supported_reasoning_levels")) |lv| if (lv == .array) {
-        var tmp: std.ArrayList([]const u8) = .empty;
-        for (lv.array.items) |it| if (it == .object) {
-            const e = str(it.object, "effort");
-            if (e.len > 0) try tmp.append(ar, e);
-        };
-        raw_efforts = try tmp.toOwnedSlice(ar);
-    };
+    const raw_efforts = try parseEfforts(ar, m, caps);
     const reason_cap = try capability(ar, caps, "reasoning");
-    if (raw_efforts.len == 0) if (reason_cap) |rc| {
-        raw_efforts = rc.efforts;
-    };
     const efforts = try normalizeEfforts(ar, raw_efforts);
     const params = try strList(ar, m, "supported_parameters");
 
@@ -560,10 +613,13 @@ fn parseDataModel(ar: Allocator, c: *Collector, api: Api, m: std.json.ObjectMap)
     var vision: ?bool = null;
     const modal_in = try strList(ar, obj(m.get("modalities")), "input");
     const arch_in = try strList(ar, obj(m.get("architecture")), "input_modalities");
+    const top_in = try strList(ar, m, "input_modalities");
     if (modal_in.len > 0) {
         vision = hasImage(modal_in);
     } else if (arch_in.len > 0) {
         vision = hasImage(arch_in);
+    } else if (top_in.len > 0) {
+        vision = hasImage(top_in);
     } else if (boolOpt(m, "supports_vision")) |v| {
         vision = v;
     } else if (try capSupported(ar, caps, "vision")) |v| {
@@ -1098,4 +1154,64 @@ test "model parsing infers capabilities and filters utility models" {
     try std.testing.expectEqual(@as(usize, 1), jev_c.all.items.len);
     try std.testing.expectEqualStrings("jev-1.16.0", jev_c.all.items[0].id);
     try std.testing.expectEqual(@as(i64, 262_144), jev_c.all.items[0].context_window);
+}
+
+test "catalog reads DeepSeek effort metadata and fills levels for generic reasoning APIs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var c: Collector = .{ .ar = ar };
+    try parsePage(ar, &c, .openai_completions,
+        \\{"object":"list","data":[
+        \\ {"id":"deepseek-flash","object":"model","owned_by":"deepseek","name":"DeepSeek-V4.1-Flash","context_window":1048576,"max_output_tokens":393216,"input_modalities":["text","image"],"output_modalities":["text"],"effort":{"supported_levels":["low","high","max"],"default_level":"high"}},
+        \\ {"id":"deepseek-v4-pro","object":"model","owned_by":"deepseek","name":"DeepSeek-V4-Pro","context_window":1048576,"max_output_tokens":393216,"input_modalities":["text"],"effort":{"supported_levels":["low","high","max"],"default_level":"high"}},
+        \\ {"id":"deepseek-chat","object":"model","owned_by":"deepseek"},
+        \\ {"id":"mystery-reasoner","owned_by":"relay"},
+        \\ {"id":"vendor/gpt-5.4","owned_by":"relay"},
+        \\ {"id":"vendor/claude-sonnet-5","owned_by":"relay"},
+        \\ {"id":"vendor/llama-3.3-70b","owned_by":"relay"},
+        \\ {"id":"gateway-thinking","reasoning":true,"supported_efforts":["medium","high"]}
+        \\]}
+    );
+    const find = struct {
+        fn byId(list: []const Entry, id: []const u8) ?Entry {
+            for (list) |e| if (std.mem.eql(u8, e.id, id)) return e;
+            return null;
+        }
+    }.byId;
+    const flash = find(c.filtered.items, "deepseek-flash").?;
+    try std.testing.expect(flash.reasoning and flash.input_images);
+    try std.testing.expectEqual(@as(i64, 1_048_576), flash.context_window);
+    try std.testing.expectEqual(@as(i64, 393_216), flash.max_tokens);
+    try std.testing.expectEqual(@as(usize, 3), flash.efforts.?.len);
+    try std.testing.expectEqualStrings("low", flash.efforts.?[0]);
+    try std.testing.expectEqualStrings("high", flash.efforts.?[1]);
+    try std.testing.expectEqualStrings("max", flash.efforts.?[2]);
+
+    const pro = find(c.filtered.items, "deepseek-v4-pro").?;
+    try std.testing.expect(pro.reasoning and !pro.input_images);
+    try std.testing.expectEqualStrings("max", pro.efforts.?[2]);
+
+    const chat = find(c.filtered.items, "deepseek-chat").?;
+    try std.testing.expect(!chat.reasoning and chat.efforts == null);
+
+    // A reasoning-capable model without advertised levels still receives the
+    // common generic set instead of losing the thinking-depth selector.
+    const generic = find(c.filtered.items, "mystery-reasoner").?;
+    try std.testing.expect(generic.reasoning);
+    try std.testing.expectEqual(@as(usize, 3), generic.efforts.?.len);
+    try std.testing.expectEqualStrings("low", generic.efforts.?[0]);
+    try std.testing.expectEqualStrings("medium", generic.efforts.?[1]);
+    try std.testing.expectEqualStrings("high", generic.efforts.?[2]);
+
+    const gpt = find(c.filtered.items, "vendor/gpt-5.4").?;
+    try std.testing.expectEqualStrings("xhigh", gpt.efforts.?[3]);
+    const claude = find(c.filtered.items, "vendor/claude-sonnet-5").?;
+    try std.testing.expectEqualStrings("max", claude.efforts.?[3]);
+    const llama = find(c.filtered.items, "vendor/llama-3.3-70b").?;
+    try std.testing.expect(!llama.reasoning and llama.efforts == null);
+    const explicit = find(c.filtered.items, "gateway-thinking").?;
+    try std.testing.expectEqual(@as(usize, 2), explicit.efforts.?.len);
+    try std.testing.expectEqualStrings("medium", explicit.efforts.?[0]);
+    try std.testing.expectEqualStrings("high", explicit.efforts.?[1]);
 }

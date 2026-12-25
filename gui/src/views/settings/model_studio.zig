@@ -55,7 +55,7 @@ const provider_presets = [_]PresetSpec{
     } },
     .{ .id = "deepseek", .name = "DeepSeek", .category = .cloud, .api = "multi", .base_url = "https://api.deepseek.com/v1", .models = &.{
         .{ .id = "deepseek-chat", .name = "DeepSeek V3", .enabled = true, .reasoning = false, .context_window = 128_000, .max_tokens = 8192 },
-        .{ .id = "deepseek-reasoner", .name = "DeepSeek R1", .enabled = true, .reasoning = true, .context_window = 128_000, .max_tokens = 16384 },
+        .{ .id = "deepseek-reasoner", .name = "DeepSeek R1", .enabled = true, .reasoning = true, .efforts = &.{ "low", "high", "max" }, .context_window = 128_000, .max_tokens = 16384 },
     } },
     .{ .id = "google", .name = "Google Gemini", .category = .cloud, .api = "google-generative-ai", .base_url = "https://generativelanguage.googleapis.com/v1beta", .models = &.{
         .{ .id = "gemini-2.5-pro", .name = "Gemini 2.5 Pro", .enabled = true, .reasoning = true, .context_window = 1_000_000, .max_tokens = 65536, .input_images = true },

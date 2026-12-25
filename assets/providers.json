@@ -281,6 +281,7 @@
         "name": "DeepSeek R1",
         "enabled": true,
         "reasoning": true,
+        "efforts": ["low", "high", "max"],
         "context_window": 128000,
         "max_tokens": 16384
       }
