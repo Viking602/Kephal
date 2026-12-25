@@ -2,7 +2,18 @@
 //! A desktop navigation can open a local document. Web pages and browser
 //! automation cannot initiate a transition into the local filesystem.
 const std = @import("std");
+const cef = @import("cef_types.zig");
 pub const isLocalFileUrl = @import("shared").origin.isLocalFileUrl;
+
+/// CEF marks the actual CreateBrowser/LoadURL request and history traversal.
+/// A concurrent page navigation or a same-document back action cannot transfer
+/// those qualifiers to a later request. Host commands are checked separately.
+pub fn isBrowseAllowed(url: []const u8, current: []const u8, transition: c_uint, redirect: bool) bool {
+    const direct_or_history = transition & (cef.tt_direct_load_flag | cef.tt_forward_back_flag) != 0;
+    const allow_local = !redirect and transition & cef.tt_is_redirect_mask == 0 and
+        (direct_or_history or isLocalFileUrl(current));
+    return isNavigationAllowed(url, allow_local);
+}
 
 pub fn isNavigationAllowed(raw: []const u8, allow_local: bool) bool {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -36,6 +47,23 @@ pub fn isNavigationAllowed(raw: []const u8, allow_local: bool) bool {
 
 /// Extract canonical `scheme://host[:port]` origin for http/https without credentials.
 pub const sitePermissionOrigin = @import("shared").origin.httpOrigin;
+
+test "local navigation depends on the individual CEF request" {
+    const expect = std.testing.expect;
+    const web = "https://example.org";
+    const report = "file:///tmp/report.html";
+    const direct = cef.tt_direct_load_flag | 1;
+    try expect(!isBrowseAllowed(report, web, 0, false));
+    try expect(isBrowseAllowed(report, web, direct, false));
+    try expect(isBrowseAllowed(report, web, cef.tt_forward_back_flag, false));
+    try expect(!isBrowseAllowed(report, web, 0, false));
+    try expect(!isBrowseAllowed(report, web, direct, true));
+    try expect(!isBrowseAllowed(report, web, direct | 0x40000000, false));
+    try expect(!isBrowseAllowed(report, report, 0x80000000, false));
+    try expect(!isBrowseAllowed("file://remote/share", web, direct, false));
+    try expect(isBrowseAllowed("file:///tmp/next.html", report, 0, false));
+    try expect(isBrowseAllowed(web, report, 0, true));
+}
 
 test "URL navigation policy enforces allowed schemes and blocks unsafe URLs" {
     for ([_]bool{ false, true }) |allow_local| {

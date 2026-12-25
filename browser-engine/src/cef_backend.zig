@@ -299,9 +299,6 @@ pub const CefTab = struct {
     popup: ?PendingPopupInfo = null,
 
     snap: OwnedTabSnap,
-    // LoadURL and history traversal also go through OnBeforeBrowse. Only the
-    // next main-frame request can use this desktop navigation.
-    pending_local_navigation: bool = false,
     favicon_source: ?u64 = null,
     ring: shm.TabRing,
 
@@ -401,7 +398,6 @@ pub const CefTab = struct {
         defer t.release(fr);
         if (fr.load_url) |load_fn| {
             var u = lib.toCefString(url);
-            self.pending_local_navigation = policy.isLocalFileUrl(url);
             load_fn(fr, &u);
             lib.clearCefString(&u);
         }
@@ -409,19 +405,13 @@ pub const CefTab = struct {
 
     fn goBack(self: *CefTab) void {
         if (self.browser) |br| {
-            if (br.go_back) |f| {
-                self.pending_local_navigation = self.snap.can_go_back;
-                f(br);
-            }
+            if (br.go_back) |f| f(br);
         }
     }
 
     fn goForward(self: *CefTab) void {
         if (self.browser) |br| {
-            if (br.go_forward) |f| {
-                self.pending_local_navigation = self.snap.can_go_forward;
-                f(br);
-            }
+            if (br.go_forward) |f| f(br);
         }
     }
 
@@ -2111,9 +2101,8 @@ fn cbOnBeforeBrowse(self: *t.RequestHandler, _: ?*t.Browser, frame: ?*t.Frame, r
     const get_url = req.get_url orelse return 0;
     const u = lib.fromUserfreeAlloc(tab.a, get_url(req));
     defer tab.a.free(u);
-    const allow_local = is_redirect == 0 and (tab.pending_local_navigation or policy.isLocalFileUrl(tab.snap.url));
-    tab.pending_local_navigation = false;
-    if (policy.isNavigationAllowed(u, allow_local)) return 0;
+    const transition = if (req.get_transition_type) |get| get(req) else 0;
+    if (policy.isBrowseAllowed(u, tab.snap.url, transition, is_redirect != 0)) return 0;
     rw.backend.emitRefused(tab.tab_id, "blocked_scheme");
     return 1;
 }
