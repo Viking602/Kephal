@@ -1012,6 +1012,7 @@ pub const EditRunParams = struct {
 pub const HistoryParams = wire.HistoryParams;
 
 pub const History = struct {
+    CodexBytes: ?u64 = null,
     Entries: ?[]const Entry = null,
     HasOlder: bool = false,
     HasNewer: ?bool = null,

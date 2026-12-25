@@ -3689,6 +3689,7 @@ fn agentIdentity(tm: *const CachedToolMeta) agents.Identity {
 
 pub const SideConversation = struct {
     entries: []const b.p.Entry,
+    empty_hint: []const u8 = "",
     runtime: []const u8,
     running: bool,
     started_at: []const u8 = "",
@@ -3764,7 +3765,7 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
     var height: f32 = 4;
 
     if (entries.len == 0 and (f.run == null or f.run.?.Retry == null)) {
-        const hint = if (conv.running) f.s.tr("Waiting for subagent output…", "等待子智能体输出…") else f.s.tr("No messages yet", "暂无对话内容");
+        const hint = if (conv.empty_hint.len > 0) conv.empty_hint else if (conv.running) f.s.tr("Waiting for subagent output…", "等待子智能体输出…") else f.s.tr("No messages yet", "暂无对话内容");
         if (conv.running and f.s.stream_config.wait_figure) {
             try stream.paintWaitFigure(c, rect(r.x + 2, r.y + height + 3, 18, 18), motionAllowed(f));
             try c.label(rect(r.x + 26, r.y + height, @max(0, r.w - 26), 24), hint, 12.5, c.palette.text_subtle, false);

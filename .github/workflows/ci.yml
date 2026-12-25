@@ -324,6 +324,10 @@ jobs:
               defer history.deinit();
               try std.testing.expect(history.value.Whole == true and history.value.Summaries == true and history.value.Before == 65297);
               try std.testing.expectEqualStrings("long-thread", history.value.ThreadID);
+              const child = try protocol.parse(protocol.HistoryParams, a, @embedFile("history_codex_child"));
+              defer child.deinit();
+              try std.testing.expectEqualStrings("parent-run", child.value.CodexParentRunID.?);
+              try std.testing.expectEqual(4096, child.value.CodexKnownBytes.?);
               const compact = try protocol.parse(protocol.History, a, @embedFile("history_compact"));
               defer compact.deinit();
               try std.testing.expect(compact.value.HasOlder and compact.value.Before == 502);
@@ -405,7 +409,7 @@ jobs:
           zig test \
             --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
             --dep bot_state --dep bot_requests --dep ask_reply --dep assistant_phases --dep run_retry --dep history --dep history_compact \
-            --dep history_forward --dep history_summary \
+            --dep history_forward --dep history_summary --dep history_codex_child \
             -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
             -Mshared=shared/src/mod.zig \
@@ -417,6 +421,7 @@ jobs:
             -Mask_reply=protocol/rpc-fixtures/ask_reply.json \
             -Massistant_phases=protocol/rpc-fixtures/assistant_phases.json \
             -Mhistory=protocol/rpc-fixtures/history.json \
+            -Mhistory_codex_child=protocol/rpc-fixtures/history_codex_child.json \
             -Mhistory_compact=protocol/rpc-fixtures/history_compact.json \
             -Mhistory_forward=protocol/rpc-fixtures/history_forward.json \
             -Mhistory_summary=protocol/rpc-fixtures/history_summary.json \

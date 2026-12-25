@@ -27,6 +27,8 @@ The optional `Summaries` flag on snapshots, compact ranges and whole transfers p
 
 Other range clients can still supply `MinSeq` to center a backward range on a target. A smaller [exclusive end](rpc-fixtures/history_compact.json) may be returned to include the target. An absent `Before` means the requested end was used. A [forward request](rpc-fixtures/history_forward.json) reads the open interval between `AfterSeq` and `Before`. `HasNewer` indicates whether more entries exist in the interval.
 
+The side panel can issue a read-only [native Codex child request](rpc-fixtures/history_codex_child.json) with the child provider ID in `ThreadID` and the parent Kephal run in `CodexParentRunID`. The daemon checks the parent binding against the isolated Codex profile and skips inherited history. It returns up to 240 recent messages and tool calls from the final 8 MiB of child records. While the selected child is active, the desktop echoes `CodexBytes` as `CodexKnownBytes`. An unchanged file returns the same byte count without `Entries`. When no matching local record is available, the panel can still display inline information from the parent.
+
 ## Golden Fixtures (`protocol/rpc-fixtures/`)
 
 Golden JSON payloads in `protocol/rpc-fixtures/` serve as contract tests verified by `shared`, `daemon`, and `gui` unit suites so daemon serialization and GUI deserialization structs never drift out of sync.

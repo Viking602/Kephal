@@ -702,6 +702,10 @@ pub const ThreadParams = struct {
 };
 
 pub const HistoryParams = struct {
+    /// Native Codex child ID in ThreadID. The daemon resolves the parent
+    /// session from this Kephal run, never from a caller-supplied file path.
+    CodexParentRunID: ?String = null,
+    CodexKnownBytes: ?u64 = null,
     /// On IPC v2 request one seekable KARC image of the full prefix before Before.
     /// Selected conversations opt in. Drawer clients can still read a range.
     Whole: ?bool = null,
@@ -719,6 +723,8 @@ pub const HistoryParams = struct {
 };
 
 pub const History = struct {
+    /// Unchanged native history omits Entries and echoes the previous size.
+    CodexBytes: ?u64 = null,
     Entries: ?[]const Entry = null,
     HasOlder: bool = false,
     HasNewer: ?bool = null,

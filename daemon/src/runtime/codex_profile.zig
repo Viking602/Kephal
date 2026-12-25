@@ -424,7 +424,7 @@ fn cleanupProfileAuthWhenHostMissingLocked(io: std.Io, dir: Dir, profile: Profil
     try clearSyncMarker(io, dir);
 }
 
-fn openProfileDir(io: std.Io, data_dir: []const u8, profile: Profile, create: bool) !Dir {
+pub fn openProfileDir(io: std.Io, data_dir: []const u8, profile: Profile, create: bool) !Dir {
     const perms: Dir.Permissions = if (is_windows) .default_dir else .fromMode(0o700);
     // Never follow legacy links from a profile back into the native state store.
     var dir = try Dir.cwd().openDir(io, data_dir, .{});

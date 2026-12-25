@@ -209,7 +209,10 @@ pub const Models = struct {
     commit_diffs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     subagent_timeline_thread: []u8 = &.{},
     subagent_timeline_dirty: bool = false,
-    subagent_timeline_in_flight: bool = false,
+    subagent_ticket: ?u64 = null,
+    subagent_native_run: []u8 = &.{},
+    subagent_bytes: ?u64 = null,
+    subagent_refresh_at: f64 = 0,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         if (m.surface) |s| s.close();
         m.project_tabs.deinit(a);
@@ -224,6 +227,7 @@ pub const Models = struct {
         if (m.fetch_id) |id| a.free(id);
         if (m.commit_hash) |h| a.free(h);
         if (m.subagent_timeline_thread.len > 0) a.free(m.subagent_timeline_thread);
+        if (m.subagent_native_run.len > 0) a.free(m.subagent_native_run);
         for (&m.arenas) |*v| if (v.*) |*arena| arena.deinit();
         m.clearDiffs(a);
         m.clearCommitDiffs(a);
@@ -933,8 +937,13 @@ fn clearSubagentTimeline(d: *D) void {
         d.a.free(m.subagent_timeline_thread);
         m.subagent_timeline_thread = &.{};
     }
+    if (m.subagent_native_run.len > 0) d.a.free(m.subagent_native_run);
+    m.subagent_native_run = &.{};
     m.subagent_timeline_dirty = false;
-    m.subagent_timeline_in_flight = false;
+    m.subagent_ticket = null;
+    m.subagent_bytes = null;
+    m.subagent_refresh_at = 0;
+    d.work.subagent_drawer.child_unavailable = false;
     d.work.subagent_drawer.child_thread_id = "";
     d.work.subagent_drawer.child_entries = &.{};
     const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
@@ -953,33 +962,53 @@ pub fn syncSubagentTimeline(d: *D) !void {
         }
         return;
     }
-    if (!same(wanted, m.subagent_timeline_thread)) {
+    const drawer = &d.work.subagent_drawer;
+    const native = drawer.wantedNativeRun();
+    if (!same(wanted, m.subagent_timeline_thread) or !same(native, m.subagent_native_run)) {
+        clearSubagentTimeline(d);
         const copy = try d.a.dupe(u8, wanted);
-        if (m.subagent_timeline_thread.len > 0) d.a.free(m.subagent_timeline_thread);
+        errdefer d.a.free(copy);
+        m.subagent_native_run = try d.a.dupe(u8, native);
         m.subagent_timeline_thread = copy;
-        d.work.subagent_drawer.child_thread_id = "";
-        d.work.subagent_drawer.child_entries = &.{};
-        const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
-        if (dest.*) |*old| {
-            old.deinit();
-            dest.* = null;
-        }
         m.subagent_timeline_dirty = true;
-        m.subagent_timeline_in_flight = false;
     }
-    if (m.subagent_timeline_dirty and !m.subagent_timeline_in_flight and d.worker != null and d.store.connected) {
-        m.subagent_timeline_dirty = false;
-        m.subagent_timeline_in_flight = true;
-        d.rpc("history", p.HistoryParams{
+    if (d.worker == null or !d.store.connected) return;
+    // Native children do not generate Kephal timeline events. Refresh only the
+    // selected live child, with one last read when the parent reports completion.
+    if (native.len > 0) {
+        if (drawer.native_running) {
+            if (m.subagent_refresh_at <= d.c.now) {
+                m.subagent_timeline_dirty = true;
+                m.subagent_refresh_at = d.c.now + 1;
+            }
+            d.c.scheduleRefresh(m.subagent_refresh_at - d.c.now);
+        } else if (m.subagent_refresh_at != 0) {
+            m.subagent_timeline_dirty = true;
+            m.subagent_refresh_at = 0;
+        }
+    }
+    if (m.subagent_timeline_dirty and m.subagent_ticket == null) {
+        m.subagent_ticket = try d.submit("history", p.HistoryParams{
             .ThreadID = m.subagent_timeline_thread,
-            .Before = 0,
+            .CodexParentRunID = if (native.len > 0) native else null,
+            .CodexKnownBytes = m.subagent_bytes,
             .Limit = 240,
-        }) catch |err| {
-            m.subagent_timeline_in_flight = false;
-            return err;
-        };
+        });
+        m.subagent_timeline_dirty = false;
     }
 }
+
+fn childHistoryFailed(d: *D, ticket: u64) void {
+    const m = &d.catalog;
+    if (m.subagent_ticket != ticket) return;
+    m.subagent_ticket = null;
+    const drawer = &d.work.subagent_drawer;
+    if (m.subagent_native_run.len == 0 or drawer.child_entries.len > 0) return;
+    drawer.child_thread_id = m.subagent_timeline_thread;
+    drawer.child_unavailable = true;
+    d.c.requestFrame();
+}
+
 pub fn stopTerminal(d: *D) void {
     d.terminal_ready = false;
     d.catalog.pending_terminal = false;
@@ -2431,13 +2460,7 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "computer.list_tools") or same(method, "computer.install.status") or same(method, "thread.markers")) return;
-        if (same(method, "history")) {
-            const hp: p.HistoryParams = parse(p.HistoryParams, d.c.temp(), node.params_json) catch .{};
-            if (m.subagent_timeline_thread.len > 0 and same(hp.ThreadID, m.subagent_timeline_thread)) {
-                m.subagent_timeline_in_flight = false;
-                return;
-            }
-        }
+        if (same(method, "history")) return childHistoryFailed(d, node.ticket);
         if (same(method, "files")) {
             const matches_refresh = d.files_refresh_ticket != 0 and node.ticket == d.files_refresh_ticket;
             if (matches_refresh) {
@@ -2537,13 +2560,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
             return;
         }
-        if (same(method, "history")) {
-            const hp: p.HistoryParams = parse(p.HistoryParams, d.c.temp(), node.params_json) catch .{};
-            if (m.subagent_timeline_thread.len > 0 and same(hp.ThreadID, m.subagent_timeline_thread)) {
-                m.subagent_timeline_in_flight = false;
-                return;
-            }
-        }
+        if (same(method, "history")) return childHistoryFailed(d, node.ticket);
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
@@ -2723,19 +2740,24 @@ fn consume(d: *D, node: *const Item) !void {
         return d.select(t.ProjectID, t.ID);
     }
     if (same(method, "history")) {
-        const params: p.HistoryParams = parse(p.HistoryParams, a, node.params_json) catch .{};
-        if (m.subagent_timeline_thread.len > 0 and same(params.ThreadID, m.subagent_timeline_thread) and !same(params.ThreadID, d.store.active_thread)) {
-            m.subagent_timeline_in_flight = false;
-            const hist = try parse(p.History, a, bytes);
-            d.work.subagent_drawer.child_thread_id = try a.dupe(u8, params.ThreadID);
-            d.work.subagent_drawer.child_entries = hist.Entries orelse &.{};
-            d.c.requestFrame();
-            const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
-            if (dest.*) |*old| old.deinit();
-            dest.* = arena;
-            arena = .init(d.a);
-            return;
+        // The same child can be reselected while an earlier response is pending.
+        if (m.subagent_ticket != node.ticket or same(m.subagent_timeline_thread, d.store.active_thread)) return;
+        const hist = parse(p.History, a, bytes) catch return childHistoryFailed(d, node.ticket);
+        m.subagent_ticket = null;
+        const drawer = &d.work.subagent_drawer;
+        if (m.subagent_native_run.len > 0) {
+            if (hist.Entries == null and hist.CodexBytes != null and hist.CodexBytes == m.subagent_bytes) return;
+            if (hist.Entries == null and drawer.child_entries.len > 0) return;
+            m.subagent_bytes = hist.CodexBytes;
+            drawer.child_unavailable = hist.CodexBytes == null and !drawer.native_running;
         }
+        drawer.child_thread_id = m.subagent_timeline_thread;
+        drawer.child_entries = hist.Entries orelse &.{};
+        d.c.requestFrame();
+        const dest = &m.arenas[@backingInt(Slot.subagent_timeline)];
+        if (dest.*) |*old| old.deinit();
+        dest.* = arena;
+        arena = .init(d.a);
         return;
     }
     if (same(method, "thread.markers") or same(method, "thread.generate_title")) return;
@@ -4223,6 +4245,40 @@ test "matchesCurrentTerminalReply rejects stale tab/session replies and ticket-g
     try t.expectEqual(@as(?u64, 42), pending);
     clearCliStatusPending(&pending, 42);
     try t.expectEqual(@as(?u64, null), pending);
+}
+
+test "native child history keeps unchanged rows and ignores obsolete replies" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    const drawer = &d.work.subagent_drawer;
+    d.catalog.subagent_native_run = try d.a.dupe(u8, "run");
+    d.catalog.subagent_timeline_thread = try d.a.dupe(u8, "child");
+    d.catalog.subagent_ticket = 42;
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"c","result":{"CodexBytes":460,"Entries":[{"Kind":"assistant","Text":"hello"}]}}
+    , "c");
+    defer reply.deinit();
+    var job = Item{ .allocator = t.allocator, .ticket = 41, .method = "history", .outcome = .{ .rpc = reply } };
+    try consume(&d, &job);
+    try t.expect(drawer.child_entries.len == 0 and d.catalog.subagent_ticket == 42);
+    job.ticket = 42;
+    try consume(&d, &job);
+    try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
+    const same_size = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"c","result":{"CodexBytes":460}}
+    , "c");
+    defer same_size.deinit();
+    d.catalog.subagent_ticket = 43;
+    job.ticket = 43;
+    job.outcome = .{ .rpc = same_size };
+    try consume(&d, &job);
+    try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
+    clearSubagentTimeline(&d);
+    job.outcome = .{ .rpc = reply };
+    try consume(&d, &job);
+    try t.expect(drawer.child_thread_id.len == 0 and drawer.child_entries.len == 0);
 }
 
 test "project switch isolates workspace visibility and dock while sibling sessions share them" {
