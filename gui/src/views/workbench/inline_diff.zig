@@ -794,6 +794,47 @@ pub const Summary = struct {
 pub fn paintTurnChangesCard(f: *b.Frame, key: u64, r: b.R, files: []const FileChange, expanded: *bool, expanded_files: *Toggles) !f32 {
     return paintTurnSummary(f, key, r, files, .{}, expanded, expanded_files);
 }
+fn measureTreeHeight(c: *b.C, nodes: []*Node, toggles: *const Toggles) f32 {
+    var h: f32 = 0;
+    for (nodes) |n| {
+        h += if (n.file == null) @as(f32, 31) else 29;
+        const open = toggles.contains(n.id);
+        if (n.file) |file| {
+            if (open and file.diff.len > 0) h += diffHeight(file.diff, preview_limit);
+        } else {
+            const progress: f32 = if (c.state.get(b.keyId(n.id, "reveal"))) |mem|
+                if (mem.tween) |tw| std.math.clamp(@as(f32, @floatCast(tw.value)), 0, 1) else if (open) 1 else 0
+            else if (open) 1 else 0;
+            if (progress > 0) {
+                h += progress * measureTreeHeight(c, n.children.items, toggles);
+            }
+        }
+    }
+    return h;
+}
+
+pub fn measureTurnSummary(f: *b.Frame, key: u64, r: b.R, files: []const FileChange, summary: Summary, expanded_files: *const Toggles) !f32 {
+    const file_count = files.len + summary.truncated;
+    if (file_count == 0) return 0;
+    const c = f.c;
+    const tree = try buildChangeTree(c.temp(), files, b.fallback(f.thread.Worktree, f.project.Path));
+    var dirs: std.ArrayList(u64) = .empty;
+    try directoryKeys(c.temp(), key, tree.children.items, &dirs);
+    const has_dirs = dirs.items.len > 0;
+    const open_label = f.s.tr("Open diff", "打开差异");
+    const view_w = 28 + try b.textWidth(c, open_label, 12, .medium);
+    const label = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ file_count, f.s.tr(if (file_count == 1) "changed file" else "changed files", "个已更改的文件") });
+    var title = try c.text.shapeSingleLine(label, .{ .px = 12.5 * c.scale, .weight = b.weight(580), .tnum = true });
+    defer title.deinit();
+    var badges = try Badges.init(c, summary.added orelse tree.added, summary.removed orelse tree.removed, 12, b.weight(580));
+    defer badges.deinit();
+    const head_w = r.w - 20;
+    const left_w = title.width / c.scale + 8 + badges.width;
+    const wrap = left_w + view_w + @as(f32, if (has_dirs) 38 else 8) > head_w;
+    const body_offset: f32 = 7 + @as(f32, if (wrap) 26 else 0) + 24 + 6;
+    return body_offset + measureTreeHeight(c, tree.children.items, expanded_files) + 6;
+}
+
 pub fn paintTurnSummary(f: *b.Frame, key: u64, r: b.R, files: []const FileChange, summary: Summary, expanded: *bool, expanded_files: *Toggles) !f32 {
     const file_count = files.len + summary.truncated;
     if (file_count == 0) return 0;

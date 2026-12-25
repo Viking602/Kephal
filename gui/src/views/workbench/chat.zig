@@ -648,6 +648,12 @@ pub const State = struct {
     paint_offset: f32 = 0,
     painted_scroll_y: ?f64 = null,
     scroll_cache_origin: f64 = 0,
+    paint_window_ctx: struct {
+        top_pad: f32 = 0,
+        paint_above: f32 = 0,
+        paint_below: f32 = 0,
+        total: usize = 0,
+    } = .{},
     live_row_painted: bool = false,
     suppress_row_hover: bool = false,
     measurements: std.ArrayList(SizeChange) = .empty,
@@ -2251,7 +2257,7 @@ fn segments(f: *b.Frame) !usize {
                 try s.known_entries.put(f.s.allocator, seg.key, {});
                 if (!animate or (seg.parent_turn != 0 and s.turn_folds.contains(seg.parent_turn))) continue;
                 if (older and seg.start < seg.end and entries[seg.end - 1].Seq < oldest.?) {
-                    try s.history_arrivals.put(f.s.allocator, seg.key, null);
+                    if (!f.s.bot_active) try s.history_arrivals.put(f.s.allocator, seg.key, null);
                 } else if (oldest == null or seg.start >= entries.len or entries[seg.start].Seq >= oldest.?) {
                     try s.arrival_times.put(f.s.allocator, seg.key, f.c.now);
                 }
@@ -7725,10 +7731,760 @@ fn snapHeight(scale: f32, h: f32) f32 {
     return @ceil(h * sc) / sc;
 }
 
+fn layoutSig(width: f32, font_size: f32, scale: f32) u64 {
+    var sig_h = std.hash.Wyhash.init(0x701e5a1e);
+    const wq: i32 = @intFromFloat(@round(width * 4));
+    const fq: i32 = @intFromFloat(@round(font_size * 4));
+    const sq: i32 = @intFromFloat(@round(scale * 16));
+    sig_h.update(std.mem.asBytes(&[3]i32{ wq, fq, sq }));
+    return sig_h.final();
+}
+
+const InlineWidthEst = struct {
+    width: f32 = 0,
+    has_spaces: bool = false,
+    images: usize = 0,
+};
+
+fn charWidthFactor(ch: u8) f32 {
+    return switch (ch) {
+        ' ', '\t' => 0.28,
+        'i', 'l', 'I', 'j', 't', 'f', 'r', '1', '.', ',', ':', ';', '!', '|', '\'', '"', '(', ')', '[', ']' => 0.33,
+        'W', 'M', 'm', 'w', '@', '%', '#', 'G', 'O', 'Q', 'D', 'H', 'N', 'U' => 0.72,
+        'A', 'B', 'C', 'E', 'F', 'J', 'K', 'L', 'P', 'R', 'S', 'T', 'V', 'X', 'Y', 'Z' => 0.64,
+        else => 0.52,
+    };
+}
+
+fn estimatePlainAdvance(text: []const u8, font_px: f32, mono: bool) InlineWidthEst {
+    var out: InlineWidthEst = .{};
+    var i: usize = 0;
+    while (i < text.len) {
+        const b0 = text[i];
+        if (b0 < 0x80) {
+            if (b0 == ' ' or b0 == '\t') out.has_spaces = true;
+            if (mono) {
+                out.width += font_px * (if (b0 == '\t') @as(f32, 2.40) else 0.60);
+            } else {
+                out.width += font_px * charWidthFactor(b0);
+            }
+            i += 1;
+        } else if (b0 < 0xE0) {
+            out.width += font_px * (if (mono) @as(f32, 0.60) else 0.56);
+            i += if (i + 2 <= text.len) 2 else 1;
+        } else if (b0 < 0xF0) {
+            out.width += font_px * 1.00;
+            i += if (i + 3 <= text.len) 3 else 1;
+        } else {
+            out.width += font_px * 1.05;
+            i += if (i + 4 <= text.len) 4 else 1;
+        }
+    }
+    return out;
+}
+
+fn findMarkdownLinkEnd(text: []const u8, open_bracket: usize) ?struct { label_end: usize, close_paren: usize } {
+    var i = open_bracket + 1;
+    var depth: usize = 1;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            i += 1;
+            continue;
+        }
+        if (text[i] == '[') {
+            depth += 1;
+        } else if (text[i] == ']') {
+            depth -= 1;
+            if (depth == 0) break;
+        }
+    }
+    if (depth != 0 or i + 1 >= text.len or text[i + 1] != '(') return null;
+    const label_end = i;
+    var p = i + 2;
+    var pdepth: usize = 1;
+    while (p < text.len) : (p += 1) {
+        if (text[p] == '\\' and p + 1 < text.len) {
+            p += 1;
+            continue;
+        }
+        if (text[p] == '(') {
+            pdepth += 1;
+        } else if (text[p] == ')') {
+            pdepth -= 1;
+            if (pdepth == 0) return .{ .label_end = label_end, .close_paren = p };
+        }
+    }
+    return null;
+}
+
+/// Zero-allocation Markdown inline advance estimator. Strips link URLs, emphasis
+/// markers and counts inline code pills and inline images so link-heavy replies
+/// (e.g. file:// links) do not overestimate width by 5-10x.
+fn estimateMarkdownInlineAdvance(text: []const u8, font_px: f32) InlineWidthEst {
+    var out: InlineWidthEst = .{};
+    var i: usize = 0;
+    while (i < text.len) {
+        const b0 = text[i];
+        if (b0 == '\\' and i + 1 < text.len and text[i + 1] < 0x80) {
+            out.width += font_px * charWidthFactor(text[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (b0 == '`') {
+            var ticks: usize = 1;
+            while (i + ticks < text.len and text[i + ticks] == '`' and ticks < 4) ticks += 1;
+            const content_start = i + ticks;
+            if (std.mem.indexOf(u8, text[content_start..], text[i .. i + ticks])) |rel| {
+                const code = estimatePlainAdvance(text[content_start .. content_start + rel], @min(font_px, 12.5), true);
+                out.width += code.width + 10.0;
+                if (code.has_spaces) out.has_spaces = true;
+                i = content_start + rel + ticks;
+                continue;
+            }
+        }
+        if (b0 == '!' and i + 1 < text.len and text[i + 1] == '[') {
+            if (findMarkdownLinkEnd(text, i + 1)) |link| {
+                out.images += 1;
+                i = link.close_paren + 1;
+                continue;
+            }
+        }
+        if (b0 == '[') {
+            if (findMarkdownLinkEnd(text, i)) |link| {
+                const label = estimatePlainAdvance(text[i + 1 .. link.label_end], font_px, false);
+                out.width += label.width;
+                if (label.has_spaces) out.has_spaces = true;
+                i = link.close_paren + 1;
+                continue;
+            }
+        }
+        if ((b0 == '*' or b0 == '_' or b0 == '~') and i + 1 < text.len and text[i + 1] == b0) {
+            i += 2;
+            continue;
+        }
+        if (b0 == '*' and ((i == 0 or text[i - 1] == ' ') != (i + 1 >= text.len or text[i + 1] == ' '))) {
+            i += 1;
+            continue;
+        }
+        if (b0 < 0x80) {
+            if (b0 == ' ' or b0 == '\t') out.has_spaces = true;
+            out.width += font_px * charWidthFactor(b0);
+            i += 1;
+        } else if (b0 < 0xE0) {
+            out.width += font_px * 0.56;
+            i += if (i + 2 <= text.len) 2 else 1;
+        } else if (b0 < 0xF0) {
+            out.width += font_px * 1.00;
+            i += if (i + 3 <= text.len) 3 else 1;
+        } else {
+            out.width += font_px * 1.05;
+            i += if (i + 4 <= text.len) 4 else 1;
+        }
+    }
+    return out;
+}
+
+fn wrappedLineCount(advance: f32, max_w: f32, has_spaces: bool, mono: bool) f32 {
+    if (advance <= 0) return 0;
+    const avail = @max(1, max_w);
+    if (advance <= avail) return 1;
+    const slack: f32 = if (mono) 0.96 else if (has_spaces) 0.91 else 0.96;
+    return @ceil(advance / @max(1, avail * slack));
+}
+
+fn estimateWrappedLines(text: []const u8, max_w: f32, font_px: f32, mono: bool) f32 {
+    if (text.len == 0) return 0;
+    const sample_cap: usize = 32 * 1024;
+    if (text.len > sample_cap * 2) {
+        const head_end = std.mem.lastIndexOfScalar(u8, text[0..sample_cap], '\n') orelse sample_cap;
+        const tail_base = text.len - sample_cap / 2;
+        const tail_start = if (std.mem.indexOfScalarPos(u8, text, tail_base, '\n')) |nl| nl + 1 else tail_base;
+        const head_l = estimateWrappedLines(text[0..head_end], max_w, font_px, mono);
+        const tail_l = estimateWrappedLines(text[tail_start..], max_w, font_px, mono);
+        const sampled = @max(@as(usize, 1), head_end + (text.len - tail_start));
+        return (head_l + tail_l) * (@as(f32, @floatFromInt(text.len)) / @as(f32, @floatFromInt(sampled)));
+    }
+    var total_lines: f32 = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) {
+            total_lines += 1;
+        } else {
+            const m = estimatePlainAdvance(line, font_px, mono);
+            total_lines += @max(1, wrappedLineCount(m.width, max_w, m.has_spaces, mono));
+        }
+    }
+    return total_lines;
+}
+
+fn isThematicBreakLine(trimmed: []const u8) bool {
+    if (trimmed.len < 3) return false;
+    const marker = trimmed[0];
+    if (marker != '-' and marker != '*' and marker != '_') return false;
+    var count: usize = 0;
+    for (trimmed) |ch| {
+        if (ch == marker) {
+            count += 1;
+        } else if (ch != ' ' and ch != '\t') {
+            return false;
+        }
+    }
+    return count >= 3;
+}
+
+fn isTableSeparatorLine(trimmed: []const u8) bool {
+    var dashes: usize = 0;
+    var pipes: usize = 0;
+    for (trimmed) |ch| {
+        switch (ch) {
+            '-' => dashes += 1,
+            '|' => pipes += 1,
+            ':', ' ', '\t' => {},
+            else => return false,
+        }
+    }
+    return dashes >= 2 and pipes >= 1;
+}
+
+fn countTableColumns(trimmed: []const u8) usize {
+    var s = trimmed;
+    if (s.len > 0 and s[0] == '|') s = s[1..];
+    if (s.len > 0 and s[s.len - 1] == '|') s = s[0 .. s.len - 1];
+    if (s.len == 0) return 0;
+    return std.mem.countScalar(u8, s, '|') + 1;
+}
+
+fn parseListPrefix(line: []const u8) ?struct { indent_depth: usize, ordered: bool, rest: []const u8 } {
+    var spaces: usize = 0;
+    while (spaces < line.len and (line[spaces] == ' ' or line[spaces] == '\t')) : (spaces += 1) {}
+    const rem = line[spaces..];
+    if (rem.len >= 2 and (rem[0] == '-' or rem[0] == '*' or rem[0] == '+') and (rem[1] == ' ' or rem[1] == '\t')) {
+        var rest = std.mem.trimStart(u8, rem[2..], " \t");
+        if (rest.len >= 4 and rest[0] == '[' and rest[2] == ']' and rest[3] == ' ') rest = rest[4..];
+        return .{ .indent_depth = spaces / 2, .ordered = false, .rest = rest };
+    }
+    var digits: usize = 0;
+    while (digits < rem.len and digits < 6 and std.ascii.isDigit(rem[digits])) : (digits += 1) {}
+    if (digits > 0 and digits + 1 < rem.len and (rem[digits] == '.' or rem[digits] == ')') and (rem[digits + 1] == ' ' or rem[digits + 1] == '\t')) {
+        return .{ .indent_depth = spaces / 2, .ordered = true, .rest = std.mem.trimStart(u8, rem[digits + 2 ..], " \t") };
+    }
+    return null;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn estimateMarkdownHeightScan(src: []const u8, width: f32, base: f32, line_height_ratio: f32, trim_trailing_gap: bool, light_spring: bool) f32 {
+    if (src.len == 0 or width <= 0) return 0;
+    const gap = base * 0.55;
+    const code_header_h: f32 = if (light_spring) 30 else 33;
+    const code_body_w = @max(1, width - 24);
+    const code_line_h: f32 = 19;
+    const table_line_h: f32 = 13 * 1.64;
+    const heading_scales = [_]f32{ 1.35, 1.22, 1.11, 1.05, 1.0, 1.0 };
+    const heading_tops = [_]f32{ 0.95, 0.85, 0.72, 0.62, 0.55, 0.55 };
+    const heading_trails = [_]f32{ 0.45, 0.40, 0.34, 0.30, 0.28, 0.28 };
+    const img_est_h = @min(@as(f32, 220), @max(@as(f32, 120), width * 0.36));
+
+    var y: f32 = 0;
+    var last_trail: f32 = 0;
+    var blocks: usize = 0;
+
+    var in_fence = false;
+    var fence_char: u8 = 0;
+    var fence_len: usize = 0;
+    var fence_mermaid = false;
+    var fence_lines: f32 = 0;
+
+    var in_details_hidden = false;
+
+    var in_para = false;
+    var para_advance: f32 = 0;
+    var para_lines: f32 = 0;
+    var para_spaces = false;
+    var para_images: usize = 0;
+
+    var in_table = false;
+    var table_cols: usize = 0;
+
+    var in_quote = false;
+    var quote_is_alert = false;
+    var quote_advance: f32 = 0;
+    var quote_lines: f32 = 0;
+    var quote_spaces = false;
+
+    const flushPara = struct {
+        fn run(y_p: *f32, trail_p: *f32, blocks_p: *usize, active: *bool, adv: *f32, lines: *f32, spaces: *bool, imgs: *usize, col_w: f32, b_px: f32, lh: f32, g: f32, img_h: f32) void {
+            if (!active.*) return;
+            if (adv.* > 0) lines.* += @max(1, wrappedLineCount(adv.*, col_w, spaces.*, false));
+            if (lines.* > 0) y_p.* += lines.* * (b_px * lh);
+            if (imgs.* > 0) y_p.* += b.num(imgs.*) * img_h;
+            y_p.* += g;
+            trail_p.* = g;
+            blocks_p.* += 1;
+            active.* = false;
+            adv.* = 0;
+            lines.* = 0;
+            spaces.* = false;
+            imgs.* = 0;
+        }
+    }.run;
+
+    const flushQuote = struct {
+        fn run(y_p: *f32, trail_p: *f32, blocks_p: *usize, active: *bool, is_alert: *bool, adv: *f32, lines: *f32, spaces: *bool, col_w: f32, b_px: f32, lh: f32, g: f32) void {
+            if (!active.*) return;
+            const indent: f32 = if (is_alert.*) 31 else 15;
+            const avail = @max(b_px, col_w - indent);
+            if (adv.* > 0) lines.* += @max(1, wrappedLineCount(adv.*, avail, spaces.*, false));
+            const body_h = lines.* * (b_px * lh);
+            if (is_alert.*) {
+                y_p.* += (if (body_h <= 0) @as(f32, 37) else 35 + body_h + 10) + g;
+            } else {
+                y_p.* += @max(b_px * lh, body_h) + g;
+            }
+            trail_p.* = g;
+            blocks_p.* += 1;
+            active.* = false;
+            is_alert.* = false;
+            adv.* = 0;
+            lines.* = 0;
+            spaces.* = false;
+        }
+    }.run;
+
+    const flushTable = struct {
+        fn run(y_p: *f32, trail_p: *f32, blocks_p: *usize, active: *bool, cols: *usize, g: f32) void {
+            if (!active.*) return;
+            y_p.* += g;
+            trail_p.* = g;
+            blocks_p.* += 1;
+            active.* = false;
+            cols.* = 0;
+        }
+    }.run;
+
+    var lines_it = std.mem.splitScalar(u8, src, '\n');
+    while (lines_it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const trimmed = std.mem.trim(u8, line, " \t");
+
+        if (in_details_hidden) {
+            if (containsAsciiIgnoreCase(line, "</details>")) in_details_hidden = false;
+            continue;
+        }
+
+        if (in_fence) {
+            var lead: usize = 0;
+            while (lead < line.len and lead < 4 and line[lead] == ' ') : (lead += 1) {}
+            var count: usize = 0;
+            while (lead + count < line.len and line[lead + count] == fence_char) : (count += 1) {}
+            const after = std.mem.trim(u8, line[lead + count ..], " \t");
+            if (count >= fence_len and after.len == 0) {
+                const body_h: f32 = if (fence_mermaid)
+                    std.math.clamp(code_body_w * 0.52, 180, 380)
+                else
+                    @max(1, fence_lines) * code_line_h;
+                y += code_header_h + 15 + body_h + gap;
+                last_trail = gap;
+                blocks += 1;
+                in_fence = false;
+                fence_lines = 0;
+                fence_mermaid = false;
+            } else if (!fence_mermaid) {
+                if (line.len == 0) {
+                    fence_lines += 1;
+                } else {
+                    const m = estimatePlainAdvance(line, 12.5, true);
+                    fence_lines += @max(1, wrappedLineCount(m.width, code_body_w, false, true));
+                }
+            }
+            continue;
+        }
+
+        // Collapsible <details> block (default closed unless `open` attribute is present).
+        if (trimmed.len >= 8 and std.ascii.startsWithIgnoreCase(trimmed, "<details")) {
+            flushPara(&y, &last_trail, &blocks, &in_para, &para_advance, &para_lines, &para_spaces, &para_images, width, base, line_height_ratio, gap, img_est_h);
+            flushQuote(&y, &last_trail, &blocks, &in_quote, &quote_is_alert, &quote_advance, &quote_lines, &quote_spaces, width, base, line_height_ratio, gap);
+            flushTable(&y, &last_trail, &blocks, &in_table, &table_cols, gap);
+            const tag_end = std.mem.indexOfScalar(u8, trimmed, '>') orelse trimmed.len;
+            const is_open = containsAsciiIgnoreCase(trimmed[0..tag_end], "open");
+            y += 30 + gap;
+            last_trail = gap;
+            blocks += 1;
+            if (!is_open and !containsAsciiIgnoreCase(trimmed, "</details>")) {
+                in_details_hidden = true;
+            }
+            continue;
+        }
+        if (trimmed.len >= 9 and (std.ascii.startsWithIgnoreCase(trimmed, "<summary") or std.ascii.startsWithIgnoreCase(trimmed, "</summary") or std.ascii.startsWithIgnoreCase(trimmed, "</details"))) {
+            continue;
+        }
+
+        // Opening code fence (0..3 leading spaces + >=3 backticks or tildes).
+        {
+            var lead: usize = 0;
+            while (lead < line.len and lead < 4 and line[lead] == ' ') : (lead += 1) {}
+            if (lead < 4 and lead + 3 <= line.len and (line[lead] == '`' or line[lead] == '~')) {
+                const fc = line[lead];
+                var fl: usize = 0;
+                while (lead + fl < line.len and line[lead + fl] == fc) : (fl += 1) {}
+                const info = std.mem.trim(u8, line[lead + fl ..], " \t");
+                if (fl >= 3 and (fc == '~' or std.mem.indexOfScalar(u8, info, '`') == null)) {
+                    flushPara(&y, &last_trail, &blocks, &in_para, &para_advance, &para_lines, &para_spaces, &para_images, width, base, line_height_ratio, gap, img_est_h);
+                    flushQuote(&y, &last_trail, &blocks, &in_quote, &quote_is_alert, &quote_advance, &quote_lines, &quote_spaces, width, base, line_height_ratio, gap);
+                    flushTable(&y, &last_trail, &blocks, &in_table, &table_cols, gap);
+                    in_fence = true;
+                    fence_char = fc;
+                    fence_len = fl;
+                    fence_mermaid = std.ascii.startsWithIgnoreCase(info, "mermaid");
+                    fence_lines = 0;
+                    continue;
+                }
+            }
+        }
+
+        if (trimmed.len == 0) {
+            flushPara(&y, &last_trail, &blocks, &in_para, &para_advance, &para_lines, &para_spaces, &para_images, width, base, line_height_ratio, gap, img_est_h);
+            flushQuote(&y, &last_trail, &blocks, &in_quote, &quote_is_alert, &quote_advance, &quote_lines, &quote_spaces, width, base, line_height_ratio, gap);
+            flushTable(&y, &last_trail, &blocks, &in_table, &table_cols, gap);
+            continue;
+        }
+
+        if (!in_para and isThematicBreakLine(trimmed)) {
+            flushQuote(&y, &last_trail, &blocks, &in_quote, &quote_is_alert, &quote_advance, &quote_lines, &quote_spaces, width, base, line_height_ratio, gap);
+            flushTable(&y, &last_trail, &blocks, &in_table, &table_cols, gap);
+            y += 16;
+            last_trail = 0;
+            blocks += 1;
+            continue;
+        }
+
+        // ATX Heading: 1..6 '#' followed by space or EOL.
+        if (trimmed[0] == '#') {
+            var hashes: usize = 0;
+            while (hashes < trimmed.len and hashes < 7 and trimmed[hashes] == '#') : (hashes += 1) {}
+            if (hashes >= 1 and hashes <= 6 and (hashes == trimmed.len or trimmed[hashes] == ' ' or trimmed[hashes] == '\t')) {
+                flushPara(&y, &last_trail, &blocks, &in_para, &para_advance, &para_lines, &para_spaces, &para_images, width, base, line_height_ratio, gap, img_est_h);
+                flushQuote(&y, &last_trail, &blocks, &in_quote, &quote_is_alert, &quote_advance, &quote_lines, &quote_spaces, width, base, line_height_ratio, gap);
+                flushTable(&y, &last_trail, &blocks, &in_table, &table_cols, gap);
+                const level = hashes - 1;
+                const size = base * heading_scales[level];
+                if (blocks > 0) y += base * heading_tops[level];
+                const body = std.mem.trim(u8, trimmed[hashes..], " \t#");
+                const m = estimateMarkdownInlineAdvance(body, size);
+                const h_lines = @max(1, wrappedLineCount(m.width, width, m.has_spaces, false));
+                const trail = base * heading_trails[level];
+                y += h_lines * (size * line_height_ratio) + trail;
+                last_trail = trail;
+                blocks += 1;
+                continue;
+            }
+        }
+
+        // Blockquote or GitHub alert callout.
+        if (trimmed[0] == '>') {
+            flushPara(&y, &last_trail, &blocks, &in_para, &para_advance, &para_lines, &para_spaces, &para_images, width, base, line_height_ratio, gap, img_est_h);
+            flushTable(&y, &last_trail, &blocks, &in_table, &table_cols, gap);
+            const qbody = std.mem.trimStart(u8, trimmed[1..], " \t");
+            if (!in_quote) {
+                in_quote = true;
+                if (std.ascii.startsWithIgnoreCase(qbody, "[!NOTE]") or
+                    std.ascii.startsWithIgnoreCase(qbody, "[!TIP]") or
+                    std.ascii.startsWithIgnoreCase(qbody, "[!IMPORTANT]") or
+                    std.ascii.startsWithIgnoreCase(qbody, "[!WARNING]") or
+                    std.ascii.startsWithIgnoreCase(qbody, "[!CAUTION]"))
+                {
+                    quote_is_alert = true;
+                    continue;
+                }
+            }
+            if (qbody.len == 0) {
+                const indent: f32 = if (quote_is_alert) 31 else 15;
+                if (quote_advance > 0) {
+                    quote_lines += @max(1, wrappedLineCount(quote_advance, @max(base, width - indent), quote_spaces, false));
+                    quote_advance = 0;
+                    quote_spaces = false;
+                }
+            } else {
+                const m = estimateMarkdownInlineAdvance(qbody, base);
+                if (quote_advance > 0) quote_advance += base * 0.3;
+                quote_advance += m.width;
+                if (m.has_spaces) quote_spaces = true;
+            }
+            continue;
+        }
+        flushQuote(&y, &last_trail, &blocks, &in_quote, &quote_is_alert, &quote_advance, &quote_lines, &quote_spaces, width, base, line_height_ratio, gap);
+
+        // Pipe table row.
+        const looks_like_table = (in_table and std.mem.indexOfScalar(u8, trimmed, '|') != null) or
+            (trimmed[0] == '|' and std.mem.countScalar(u8, trimmed, '|') >= 2) or
+            isTableSeparatorLine(trimmed);
+        if (looks_like_table) {
+            if (isTableSeparatorLine(trimmed)) {
+                if (!in_table) {
+                    // Separator after a header line that was buffered in `para` without leading '|'.
+                    in_table = true;
+                    table_cols = @max(1, countTableColumns(trimmed));
+                }
+                continue;
+            }
+            if (!in_table) {
+                flushPara(&y, &last_trail, &blocks, &in_para, &para_advance, &para_lines, &para_spaces, &para_images, width, base, line_height_ratio, gap, img_est_h);
+                in_table = true;
+                table_cols = @max(1, countTableColumns(trimmed));
+            }
+            const cols = @max(@as(usize, 1), table_cols);
+            const cell_w = @max(16, width / b.num(cols) - 16);
+            var slice = trimmed;
+            if (slice.len > 0 and slice[0] == '|') slice = slice[1..];
+            if (slice.len > 0 and slice[slice.len - 1] == '|') slice = slice[0 .. slice.len - 1];
+            var max_cell_lines: f32 = 1;
+            var cells = std.mem.splitScalar(u8, slice, '|');
+            while (cells.next()) |cell_raw| {
+                const cell = std.mem.trim(u8, cell_raw, " \t");
+                if (cell.len == 0) continue;
+                const m = estimateMarkdownInlineAdvance(cell, 13);
+                max_cell_lines = @max(max_cell_lines, wrappedLineCount(m.width, cell_w, m.has_spaces, false));
+            }
+            y += @max(32, max_cell_lines * table_line_h + 10);
+            continue;
+        }
+        flushTable(&y, &last_trail, &blocks, &in_table, &table_cols, gap);
+
+        // List item (- / * / + / 1.).
+        if (parseListPrefix(line)) |li| {
+            flushPara(&y, &last_trail, &blocks, &in_para, &para_advance, &para_lines, &para_spaces, &para_images, width, base, line_height_ratio, gap, img_est_h);
+            const depth = @min(b.num(li.indent_depth) * 18, width * 0.4);
+            const gutter: f32 = if (li.ordered) 22 else 16;
+            const avail = @max(base, width - depth - gutter);
+            const m = estimateMarkdownInlineAdvance(li.rest, base);
+            const item_lines = if (m.width > 0 or m.images == 0) @max(1, wrappedLineCount(m.width, avail, m.has_spaces, false)) else 0;
+            const trail = base * 0.35;
+            y += item_lines * (base * line_height_ratio) + b.num(m.images) * img_est_h + trail;
+            last_trail = trail;
+            blocks += 1;
+            continue;
+        }
+
+        // Paragraph line (joins consecutive soft-wrapped lines).
+        const hard_break = std.mem.endsWith(u8, line, "  ") or std.mem.endsWith(u8, line, "\\");
+        const m = estimateMarkdownInlineAdvance(trimmed, base);
+        in_para = true;
+        if (para_advance > 0) para_advance += base * 0.3;
+        para_advance += m.width;
+        if (m.has_spaces) para_spaces = true;
+        para_images += m.images;
+        if (hard_break) {
+            para_lines += @max(1, wrappedLineCount(para_advance, width, para_spaces, false));
+            para_advance = 0;
+            para_spaces = false;
+        }
+    }
+
+    if (in_fence) {
+        const body_h: f32 = if (fence_mermaid)
+            std.math.clamp(code_body_w * 0.52, 180, 380)
+        else
+            @max(1, fence_lines) * code_line_h;
+        y += code_header_h + 15 + body_h + gap;
+        last_trail = gap;
+    }
+    flushPara(&y, &last_trail, &blocks, &in_para, &para_advance, &para_lines, &para_spaces, &para_images, width, base, line_height_ratio, gap, img_est_h);
+    flushQuote(&y, &last_trail, &blocks, &in_quote, &quote_is_alert, &quote_advance, &quote_lines, &quote_spaces, width, base, line_height_ratio, gap);
+    flushTable(&y, &last_trail, &blocks, &in_table, &table_cols, gap);
+
+    if (trim_trailing_gap and last_trail > 0) y = @max(0, y - last_trail);
+    return y;
+}
+
+fn estimateMarkdownHeight(src: []const u8, width: f32, base: f32, line_height_ratio: f32, trim_trailing_gap: bool, light_spring: bool) f32 {
+    if (src.len == 0 or width <= 0) return 0;
+    const cap: usize = 64 * 1024;
+    if (src.len > cap) {
+        const head_end = std.mem.lastIndexOfScalar(u8, src[0 .. 32 * 1024], '\n') orelse (32 * 1024);
+        const tail_base = src.len - 16 * 1024;
+        const tail_start = if (std.mem.indexOfScalarPos(u8, src, tail_base, '\n')) |nl| nl + 1 else tail_base;
+        const head_h = estimateMarkdownHeightScan(src[0..head_end], width, base, line_height_ratio, false, light_spring);
+        const tail_h = estimateMarkdownHeightScan(src[tail_start..], width, base, line_height_ratio, trim_trailing_gap, light_spring);
+        const sampled = @max(@as(usize, 1), head_end + (src.len - tail_start));
+        return (head_h + tail_h) * (@as(f32, @floatFromInt(src.len)) / @as(f32, @floatFromInt(sampled)));
+    }
+    return estimateMarkdownHeightScan(src, width, base, line_height_ratio, trim_trailing_gap, light_spring);
+}
+
+fn estimateAttachmentGridHeight(files: []const b.p.Attachment, max_w: f32) f32 {
+    if (files.len == 0) return 0;
+    const media = b.image_lightbox;
+    var count: usize = 0;
+    for (files) |file| {
+        if (media.isImage(file)) count += 1;
+    }
+    var flow = media.AttachmentLayout{ .area = rect(0, 0, max_w, 0) };
+    for (files) |file| {
+        var tw: f32 = 200;
+        var th: f32 = 52;
+        if (media.isImage(file)) {
+            if (count == 1) {
+                tw = 312;
+                th = 212;
+            } else {
+                tw = if (count >= 4) 104 else 120;
+                th = tw;
+            }
+        }
+        _ = flow.place(tw, th);
+    }
+    return flow.heightUsed();
+}
+
+fn countSubstrCapped(haystack: []const u8, needle: []const u8, cap: usize) usize {
+    if (needle.len == 0 or haystack.len < needle.len) return 0;
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (count < cap) {
+        const hit = std.mem.indexOfPos(u8, haystack, pos, needle) orelse break;
+        count += 1;
+        pos = hit + needle.len;
+    }
+    return count;
+}
+
+/// Fast zero-allocation content-aware height estimate for any unmeasured chat
+/// segment. Keeps VirtualList total height and scrollbar geometry accurate from
+/// Frame 1 (and immediately after resize or history arrival) without shaping or
+/// allocating ASTs for offscreen rows.
+fn estimateSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: usize) f32 {
+    const s = &f.s.timeline;
+    const g = s.segments.items[seg_idx];
+    const gap = semanticGap(f, s, seg_idx, total);
+    if (g.kind == .turn) return 32 + gap;
+    if (g.start >= f.store.timeline.len) return 44;
+    const entry = f.store.timeline[g.start];
+    const font = f.s.chat_font_size;
+    const light_spring = !f.c.palette.dark and f.c.palette.preset == .spring_missive;
+
+    if (f.s.bot_active) {
+        const cap = @min(width * 0.74, 620);
+        const max_w = @max(imessageMinBubbleWidth(font), @min(cap, width - 2 * imessage_tail_inset));
+        if (inputEntry(entry)) {
+            if (b.same(entry.Status, "scheduled") or b.same(entry.Status, "triggered")) return 36 + gap;
+            const spacer: f32 = if (botHasTimestampBreak(f.store.timeline, g.start)) 32 else 0;
+            const bytes = tools.trim(entry.Text);
+            const lines = @max(@as(f32, 1), estimateWrappedLines(bytes, @max(1, max_w - 2 * imessage_padx), font, false));
+            return spacer + lines * (font * imessage_line_ratio) + 2 * imessage_pady + gap;
+        }
+        const failed = b.same(entry.Kind, "error");
+        const text = if (failed) botError(f, entry.Text) else b.fallback(entry.Text, entry.Title);
+        const body_w = @max(1, max_w - 2 * imessage_padx);
+        const md_h = estimateMarkdownHeight(text, body_w, font, imessage_line_ratio, true, light_spring);
+        return 2 * imessage_pady + @max(font * imessage_line_ratio, md_h) + gap;
+    }
+
+    if (inputEntry(entry)) {
+        if (entry.AskReply) |info| {
+            if (info.Choices.len > 0) {
+                const px = @max(12.5, font - 1);
+                const line_h = @max(19, px * 1.45);
+                return 4 + b.num(info.Choices.len) * (line_h + 4) + gap;
+            }
+        }
+        const bytes = tools.trim(entry.Text);
+        const files: []const b.p.Attachment = entry.Attachments orelse &.{};
+        const media = files.len > 0;
+        const only = media and bytes.len == 0;
+        const padx: f32 = if (only) 6 else if (media) 7 else 15;
+        const top: f32 = if (only) 6 else if (media) 7 else 10;
+        const bottom: f32 = if (only) 6 else 10;
+        const inner: f32 = if (media and !only) 6 else 0;
+        const available = @max(1, @min(580, width) - 2 * padx);
+        const text_h: f32 = if (bytes.len > 0)
+            @max(@as(f32, 1), estimateWrappedLines(bytes, @max(1, available - 2 * inner), font, false)) * (font * 1.56)
+        else
+            0;
+        const media_h: f32 = if (media) estimateAttachmentGridHeight(files, available) else 0;
+        const inner_gap: f32 = if (media and !only) 8 else 0;
+        return top + media_h + inner_gap + text_h + bottom + gap;
+    }
+
+    var h: f32 = 0;
+    if (g.kind == .tools) {
+        h = toolHeight(f, g);
+    } else if (g.kind == .reasoning) {
+        const open = stepOpen(f, g);
+        const progress = s.turnFoldProgress(g.key, open);
+        h = 24;
+        if (progress > 0.001) {
+            var prose_h: f32 = 0;
+            for (f.store.timeline[g.start..g.end]) |re| {
+                prose_h += estimateMarkdownHeight(re.Text, @max(1, width - 16), 12.5, 1.56, true, light_spring);
+            }
+            h = 24 + 2 * progress + s.reasoningHeight(g.key, prose_h, progress);
+        }
+    } else if (g.kind == .plan) {
+        if (s.plan_expanded.contains(g.key)) {
+            const step_n = @max(@as(usize, 1), countSubstrCapped(entry.Text, "\"status\"", 32));
+            h = 38 + 18 + b.num(step_n) * 36;
+        } else {
+            h = 38;
+        }
+    } else if (b.same(entry.Kind, "changes")) {
+        const files_n = @max(@as(usize, 1), countSubstrCapped(b.fallback(entry.Text, entry.OutputTail), "\"path\"", 24));
+        h = 37 + b.num(files_n) * 29 + 6;
+    } else if (b.same(entry.Kind, "diagnostic")) {
+        const lines = @max(@as(f32, 1), estimateWrappedLines(entry.Text, @max(1, width - 44), 12.5, false));
+        h = @max(36, lines * (12.5 * 1.45) + 28);
+    } else if (ask_card.isAsyncUserInputEvent(entry)) {
+        if (s.ask_replies.contains(g.start)) {
+            const px = @max(12.5, font - 1);
+            const line_h = @max(19, px * 1.45);
+            h = 4 + line_h + 4;
+        } else {
+            h = 28;
+        }
+    } else if (b.same(entry.Kind, "hook")) {
+        var detail_h: f32 = 0;
+        const detail = b.fallback(entry.OutputTail, b.fallback(entry.OutputHead, entry.Text));
+        if (s.hooks_expanded.contains(g.key) and detail.len > 0) {
+            detail_h = @max(@as(f32, 1), estimateWrappedLines(detail, @max(1, width - 32), 11.5, true)) * (11.5 * 1.45) + 16;
+        }
+        h = 30 + detail_h;
+    } else if (b.same(entry.Kind, "result") and (b.contains(entry.Status, "fail") or b.contains(entry.Status, "err") or b.contains(entry.Status, "interrupt") or b.contains(entry.Status, "cancel"))) {
+        const interrupted = b.contains(entry.Status, "interrupt") or b.contains(entry.Status, "cancel");
+        const detail = tools.trim(entry.Text);
+        h = 30;
+        if (!interrupted and detail.len > 0) {
+            h += @max(@as(f32, 1), estimateWrappedLines(detail, @max(1, width - 20), 12.0, true)) * (12.0 * 1.45) + 4;
+        }
+    } else {
+        const text = b.fallback(entry.Text, entry.Title);
+        h = if (!g.omit_avatar) @as(f32, 28) else 0;
+        h += estimateMarkdownHeight(text, width, font, 1.64, false, light_spring);
+        if (g.activity_footer) {
+            h += activity_height;
+        } else if (s.usage.contains(g.start)) {
+            h += 24;
+        } else if (!betweenSteps(s, g)) {
+            h += 6;
+        }
+    }
+
+    if (entry.Attachments) |files| {
+        h += estimateAttachmentGridHeight(files, width);
+    }
+    return h + gap;
+}
+
 /// Keep VirtualList heights aligned with each row's semantic key when segments
 /// or status rows are inserted/removed above queued messages, preventing
 /// 1-frame height-slot mismatches and vertical flicker.
-fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, async_end: usize, recovery_end: usize, now_end: usize, queue_end: usize, tail: usize) !void {
+fn syncRowHeights(f: *b.Frame, width: f32, force_estimate: bool, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, async_end: usize, recovery_end: usize, now_end: usize, queue_end: usize, tail: usize) !void {
     const s = &f.s.timeline;
     const sc = f.c.scale;
     const old_top_pad = s.top_pad;
@@ -7739,7 +8495,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
     // Only a segment rebuild can reorder the message prefix. On animation and
     // scroll frames still check row zero (padding/pager) and all status/queue
     // rows, which can change independently of the timeline revision.
-    const stable_end = if (!s.segment_keys_dirty and @min(old_len, s.list.itemCount()) >= status_start) status_start else 0;
+    const stable_end = if (!force_estimate and !s.segment_keys_dirty and @min(old_len, s.list.itemCount()) >= status_start) status_start else 0;
     try s.list.setItemCount(tail + 1);
     try s.row_keys.ensureTotalCapacity(f.s.allocator, tail + 1);
     var idx: usize = 0;
@@ -7753,12 +8509,12 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
             s.list.updateItemHeight(idx, 20);
         } else if (s.history_slot and idx == 0) {
             s.list.updateItemHeight(0, top_pad + @as(f32, if (showHistoryRetry(f)) 44 else 0));
-        } else if (slot_changed) {
+        } else if (slot_changed or force_estimate) {
             if (s.row_heights.get(k)) |known| {
                 s.list.updateItemHeight(idx, known + row_top);
             } else {
-                const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
-                    activity_height + semanticGap(f, s, i, total)
+                const est: f32 = if (i < total)
+                    estimateSegmentContentHeight(f, width, i, total)
                 else if (s.show_now and i >= recovery_end and i < now_end)
                     nowRowHeight(f) + 14
                 else
@@ -7782,12 +8538,14 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
 // A steer or question can separate two groups controlled by the same header.
 // Show complete rows above it, one clipped row at the edge, and zero height below.
 // Measurements stay at natural height, including those outside the viewport.
-fn layoutTurnFolds(s: *State, scale: f32, viewport: f32) void {
+fn layoutTurnFolds(f: *b.Frame, width: f32, scale: f32, viewport: f32) void {
+    const s = &f.s.timeline;
     if (s.turn_folds.count() == 0) return;
     const slot: usize = @intFromBool(s.history_slot);
     const segments_list = s.segments.items;
+    const total = segments_list.len;
     var i: usize = 0;
-    while (i < segments_list.len) {
+    while (i < total) {
         const parent = segments_list[i].parent_turn;
         if (parent == 0 or !s.turn_folds.contains(parent)) {
             i += 1;
@@ -7795,16 +8553,16 @@ fn layoutTurnFolds(s: *State, scale: f32, viewport: f32) void {
         }
         const first = i;
         var full: f32 = 0;
-        while (i < segments_list.len and segments_list[i].parent_turn == parent) : (i += 1) {
-            full += s.row_heights.get(segments_list[i].key) orelse 44;
+        while (i < total and segments_list[i].parent_turn == parent) : (i += 1) {
+            full += s.row_heights.get(segments_list[i].key) orelse snapHeight(scale, estimateSegmentContentHeight(f, width, i, total));
         }
         const p = s.turnFoldProgress(parent, true);
         // Bound the initial travel by one screen even for a very long run.
         // Accelerate through the off-screen remainder without an end snap.
         const screens = @max(1, full / @max(1, viewport));
         var remaining = snapHeight(scale, full * p / (1 + (screens - 1) * (1 - p)));
-        for (segments_list[first..i], first + slot..) |child, idx| {
-            const natural = s.row_heights.get(child.key) orelse 44;
+        for (segments_list[first..i], first.., first + slot..) |child, seg_idx, idx| {
+            const natural = s.row_heights.get(child.key) orelse snapHeight(scale, estimateSegmentContentHeight(f, width, seg_idx, total));
             const shown = if (p >= 1) natural else @min(natural, remaining);
             s.list.updateItemHeight(idx, shown);
             remaining -= shown;
@@ -7812,8 +8570,10 @@ fn layoutTurnFolds(s: *State, scale: f32, viewport: f32) void {
     }
 }
 
-fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) !f32 {
+fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) !?f32 {
     const c = f.c;
+    const q = &f.s.timeline.queue_edit;
+    if (q.history and q.isEditing(entry.ID)) return null;
     const bytes = tools.trim(entry.Text);
     const files: []const b.p.Attachment = entry.Attachments orelse &.{};
     const media = files.len > 0;
@@ -7825,14 +8585,63 @@ fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) 
     const available = @max(1, @min(580, width) - 2 * padx);
     var text_h: f32 = 0;
     if (bytes.len > 0) {
-        var lay_ref = try c.text.layoutLinesReadOnly(c.temp(), bytes, .{ .px = f.s.chat_font_size * c.scale }, @max(1, available - 2 * inner) * c.scale, .word, false);
-        defer lay_ref.deinit();
-        text_h = b.num(lay_ref.get().lines.items.len) * (f.s.chat_font_size * 1.56);
+        const ref_tokens = if (f.s.bot_active) &.{} else try b.composer.sessionRefTokens(c, bytes);
+        if (ref_tokens.len > 0) {
+            var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
+            defer pl.layout.deinit();
+            text_h = b.num(pl.layout.lines.items.len) * (f.s.chat_font_size * 1.56);
+        } else {
+            var lay_ref = try c.text.layoutLinesReadOnly(c.temp(), bytes, .{ .px = f.s.chat_font_size * c.scale }, @max(1, available - 2 * inner) * c.scale, .word, false);
+            defer lay_ref.deinit();
+            text_h = b.num(lay_ref.get().lines.items.len) * (f.s.chat_font_size * 1.56);
+        }
     }
     const att_key = b.keyId(key, "attachments");
     const media_h = if (media) try attachmentGrid(f, att_key, rect(0, 0, available, 0), files, false, false, null) else 0;
     const gap: f32 = if (media and !only) 8 else 0;
     return top + media_h + gap + text_h + bottom;
+}
+
+fn measureRecoveryBarHeight(f: *b.Frame, width: f32, run_id: []const u8, runtime_hint: []const u8, status: []const u8, detail: []const u8) !f32 {
+    const c = f.c;
+    const interrupted = b.contains(status, "interrupt") or b.contains(status, "cancel");
+    const agent = b.fallback(b.p.canonicalRuntimeId(runtime_hint), b.fallback(runRuntime(f, run_id), b.fallback(f.thread.Runtime, f.thread_model.runtime)));
+    const heading = if (interrupted)
+        try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ assistantName(b.p.canonicalRuntimeId(agent)) orelse b.fallback(agent, "Kephal"), f.s.tr("Interrupted", "已中断") })
+    else
+        f.s.tr("Turn failed", "本轮执行失败");
+    const left: f32 = if (interrupted) 4 else 16;
+    const right = width - 4;
+    const labels = [_][]const u8{ f.s.tr("Continue", "继续"), f.s.tr("Retry", "重试"), f.s.tr("Copy diagnostics", "复制诊断") };
+    const count: usize = if (interrupted) 2 else 3;
+    var widths: [3]f32 = undefined;
+    var actions_w: f32 = 0;
+    for (labels[0..count], widths[0..count]) |label, *w_out| {
+        w_out.* = 12 + 5 + try b.textWidth(c, label, 11.5, .medium) + 18;
+        actions_w += w_out.* + 4;
+    }
+    actions_w -= 4;
+    const title_w = try b.textWidth(c, heading, 12.5, .medium);
+    const wrapped = left + 22 + title_w + 8 + actions_w > right;
+    var x = if (wrapped) left else right - actions_w;
+    var y: f32 = if (wrapped) 30 else 4;
+    for (0..count) |i| {
+        if (x > left + 0.1 and x + widths[i] > right + 0.1) {
+            x = left;
+            y += 26;
+        }
+        x += widths[i] + 4;
+    }
+    var bottom = y + 26;
+    if (!interrupted) {
+        const msg = tools.trim(detail);
+        if (msg.len != 0) {
+            var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), msg, .{ .px = 12.0 * c.scale, .mono = true }, @max(1, right - left) * c.scale, .word, false);
+            defer layout_ref.deinit();
+            bottom += layout_ref.get().metrics.height / c.scale + 4;
+        }
+    }
+    return bottom;
 }
 
 fn measureReply(f: *b.Frame, key: u64, doc: *const md.Document, area: b.R) !f32 {
@@ -7847,14 +8656,27 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
     if (g.kind == .turn) return snapHeight(c.scale, 32 + gap);
     if (g.start >= f.store.timeline.len) return null;
     const entry = f.store.timeline[g.start];
-    if (f.s.bot_active) return snapHeight(c.scale, try botBubble(f, g, seg_idx, rect(0, 0, width, 0), false) + gap);
-    if (try selectedChoices(c, f.store.timeline, &s.ask_replies, g.start)) |choices| return snapHeight(c.scale, try choiceRow(f, rect(0, 0, width, 0), choices, false) + gap);
+    const area = rect(0, 0, width, 0);
+    if (f.s.bot_active) return snapHeight(c.scale, try botBubble(f, g, seg_idx, area, false) + gap);
+    if (try selectedChoices(c, f.store.timeline, &s.ask_replies, g.start)) |choices| return snapHeight(c.scale, try choiceRow(f, area, choices, false) + gap);
     if (inputEntry(entry)) {
-        return snapHeight(c.scale, (try measureUserBubbleHeight(f, width, g.key, entry)) + gap);
+        const bh = (try measureUserBubbleHeight(f, width, g.key, entry)) orelse return null;
+        return snapHeight(c.scale, bh + gap);
     }
     if (g.kind == .tools) {
-        const th = toolHeight(f, g);
-        return snapHeight(c.scale, th + gap);
+        var h = toolHeight(f, g);
+        if (entry.Attachments) |files| h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
+        return snapHeight(c.scale, h + gap);
+    }
+    if (g.kind == .plan) {
+        var h: f32 = 32;
+        if (try plans.parsePlan(c.temp(), planEntry(entry))) |parsed_plan| {
+            var plan = parsed_plan;
+            plan.run_cancelled = planRunCancelled(f, g.start);
+            h = try plans.measureCard(f, g.key, area, plan, s.plan_expanded.contains(g.key));
+        }
+        if (entry.Attachments) |files| h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
+        return snapHeight(c.scale, h + gap);
     }
     if (g.kind == .reasoning) {
         const open = stepOpen(f, g);
@@ -7869,18 +8691,39 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
             h = 24 + 2 * progress + s.reasoningHeight(g.key, prose_h, progress);
         }
         if (entry.Attachments) |files| {
-            h += try attachments(f, b.keyId(g.key, "attachments"), rect(0, 0, width, 0), files, false, false);
+            h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
         }
         return snapHeight(c.scale, h + gap);
     }
     if (g.kind == .entry) {
-        if (b.same(entry.Kind, "changes") or b.same(entry.Kind, "diagnostic") or b.same(entry.Kind, "hook") or b.same(entry.Kind, "result") or ask_card.isAsyncUserInputEvent(entry)) return null;
-        if (g.live or g.activity_footer or s.streams.contains(g.key)) return null;
-        const doc = try document(f, g.key, b.fallback(entry.Text, entry.Title));
-        const area = rect(0, 0, width, 0);
-        var h: f32 = if (!g.omit_avatar) 28 else 0;
-        h += try measureReply(f, g.key, doc, area);
-        h += try receiptHeight(f, g, area, false);
+        var h: f32 = 0;
+        if (b.same(entry.Kind, "changes")) {
+            const files = try diffs.parseTurnChangesWithHistory(c.temp(), entry, f.store.timeline, b.fallback(f.thread.Worktree, f.project.Path));
+            h = try diffs.measureTurnSummary(f, g.key, area, files, try diffs.Summary.parse(c.temp(), entry), &s.diff_files_expanded);
+        } else if (b.same(entry.Kind, "diagnostic")) {
+            var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), entry.Text, .{ .px = 12.5 * c.scale }, @max(1, width - 44) * c.scale, .word, false);
+            defer layout_ref.deinit();
+            h = @max(36, layout_ref.get().metrics.height / c.scale + 28);
+        } else if (ask_card.isAsyncUserInputEvent(entry)) {
+            h = 28;
+        } else if (b.same(entry.Kind, "hook")) {
+            var detail_h: f32 = 0;
+            const detail_text = b.fallback(entry.OutputTail, b.fallback(entry.OutputHead, entry.Text));
+            if (s.hooks_expanded.contains(g.key) and detail_text.len > 0) {
+                var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), detail_text, .{ .px = 11.5 * c.scale, .mono = true }, @max(1, width - 32) * c.scale, .word, false);
+                defer layout_ref.deinit();
+                detail_h = layout_ref.get().metrics.height / c.scale + 16;
+            }
+            h = 30 + detail_h;
+        } else if (b.same(entry.Kind, "result") and (b.contains(entry.Status, "fail") or b.contains(entry.Status, "err") or b.contains(entry.Status, "interrupt") or b.contains(entry.Status, "cancel"))) {
+            h = try measureRecoveryBarHeight(f, width, entry.RunID, entry.Runtime, entry.Status, entry.Text);
+        } else {
+            if (g.live or g.activity_footer or s.streams.contains(g.key)) return null;
+            const doc = try document(f, g.key, b.fallback(entry.Text, entry.Title));
+            h = if (!g.omit_avatar) 28 else 0;
+            h += try measureReply(f, g.key, doc, area);
+            h += try receiptHeight(f, g, area, false);
+        }
         if (entry.Attachments) |files| {
             h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
         }
@@ -7950,6 +8793,30 @@ test "a hidden growing reply extends layout once per frame without painting or c
     _ = try c.finishFrame(false);
 }
 
+fn measureListRow(fr: *b.Frame, w_dip: f32, tp: f32, tot: usize, ho: usize, list_idx: usize, rem: *usize, skip_folding_child: bool, anchor_bottom_if_clipped: bool) !void {
+    if (rem.* == 0 or list_idx < ho) return;
+    const seg_idx = list_idx - ho;
+    if (seg_idx >= tot) return;
+    const st = &fr.s.timeline;
+    const g = st.segments.items[seg_idx];
+    if (st.row_heights.contains(g.key)) return;
+    if (skip_folding_child and g.parent_turn != 0 and st.turn_folds.contains(g.parent_turn)) return;
+    if (try measureSegmentContentHeight(fr, w_dip, seg_idx, tot)) |content_h| {
+        const row_top: f32 = if (list_idx == 0) tp else 0;
+        const height: f64 = content_h + row_top;
+        try st.row_heights.put(fr.s.allocator, g.key, content_h);
+        if (anchor_bottom_if_clipped and !st.list.following_bottom and st.list.grab_fraction == null and
+            st.list.rowOffset(list_idx) < st.list.scroll_y and st.list.rowOffset(list_idx + 1) > st.list.scroll_y)
+        {
+            const diff = height - st.list.rowHeight(list_idx);
+            st.list.applyRowMeasurement(list_idx, height, diff);
+        } else {
+            measureHistoryRow(st, list_idx, height, fr.c.scale);
+        }
+        rem.* -= 1;
+    }
+}
+
 /// Pre-measure actively folding steps and unmeasured history rows around the viewport
 /// (especially strictly above scroll_y) so scrolling up and step folding stay anchor-locked
 /// with zero 1-frame jump or paint_offset shift.
@@ -7958,20 +8825,6 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
     const c = f.c;
     const hist_off: usize = @intFromBool(s.history_slot);
     if (total == 0) return;
-
-    var sig_h = std.hash.Wyhash.init(0x701e5a1e);
-    const wq: i32 = @intFromFloat(@round(width * 4));
-    const fq: i32 = @intFromFloat(@round(f.s.chat_font_size * 4));
-    const sq: i32 = @intFromFloat(@round(c.scale * 16));
-    sig_h.update(std.mem.asBytes(&[3]i32{ wq, fq, sq }));
-    const sig = sig_h.final();
-    if (s.layout_sig != sig) {
-        s.layout_sig = sig;
-        s.row_heights.clearRetainingCapacity();
-        s.reasoning_heights.clearRetainingCapacity();
-        s.measured_tail = @splat(null);
-        s.reply_wrap = null;
-    }
 
     // 1. Always pre-update any segment actively animating its fold (e.g. auto-folded reasoning/tools)
     //    regardless of following_bottom or position in the timeline.
@@ -7997,23 +8850,6 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
     }
     var budget: usize = 24;
 
-    const measureIdx = struct {
-        fn run(fr: *b.Frame, w_dip: f32, tp: f32, tot: usize, ho: usize, list_idx: usize, rem: *usize) !void {
-            if (rem.* == 0 or list_idx < ho) return;
-            const seg_idx = list_idx - ho;
-            if (seg_idx >= tot) return;
-            const st = &fr.s.timeline;
-            const g = st.segments.items[seg_idx];
-            if (st.row_heights.contains(g.key)) return;
-            if (try measureSegmentContentHeight(fr, w_dip, seg_idx, tot)) |content_h| {
-                const row_top: f32 = if (list_idx == 0) tp else 0;
-                try st.row_heights.put(fr.s.allocator, g.key, content_h);
-                measureHistoryRow(st, list_idx, content_h + row_top, fr.c.scale);
-                rem.* -= 1;
-            }
-        }
-    }.run;
-
     // Walk from the anchored edge using the heights we just measured. For a
     // page of long Markdown replies the estimate can fit dozens of rows even
     // when the actual viewport contains just one or two.
@@ -8024,17 +8860,22 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
         var covered: f64 = 0;
         while (first > 0 and budget > 0 and covered < viewport_h) {
             first -= 1;
-            try measureIdx(f, width, top_pad, total, hist_off, first, &budget);
+            try measureListRow(f, width, top_pad, total, hist_off, first, &budget, false, false);
             covered += s.list.rowHeight(first);
         }
     } else {
         last = first;
         var y = vis.first_y - s.list.scroll_y;
         while (last < s.list.itemCount() and budget > 0 and y < viewport_h) : (last += 1) {
-            try measureIdx(f, width, top_pad, total, hist_off, last, &budget);
+            try measureListRow(f, width, top_pad, total, hist_off, last, &budget, false, false);
             y += s.list.rowHeight(last);
         }
     }
+    // Skip speculative offscreen measurement while stationary (idle hold,
+    // scrollbar fade, hover, or 1 Hz timer ticks) so a stationary or fading
+    // scrollbar never visibly twitches after scrolling stops.
+    const idle_stationary = !s.list.isActivelyScrolling() and (s.list.holdRemaining() > 0 or s.list.isFadingScrollbar() or s.painted_scroll_y == s.list.scroll_y);
+    if (idle_stationary) return;
     // Spread speculative work across refreshes. Never spend a whole frame
     // measuring an offscreen page or scanning to a distant wheel target.
     budget = @min(budget, @max(2, 480 / c.refreshRate()));
@@ -8043,11 +8884,45 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
     var above_idx = first;
     while (above_idx > over.first and budget > 0) {
         above_idx -= 1;
-        try measureIdx(f, width, top_pad, total, hist_off, above_idx, &budget);
+        try measureListRow(f, width, top_pad, total, hist_off, above_idx, &budget, false, false);
     }
     // Rows just below the viewport last.
     while (last < over.last and budget > 0) : (last += 1) {
-        try measureIdx(f, width, top_pad, total, hist_off, last, &budget);
+        try measureListRow(f, width, top_pad, total, hist_off, last, &budget, false, false);
+    }
+}
+
+/// Runs inside `virtualListViewWithOptions` right after this frame's wheel,
+/// trackpad, keyboard, thumb-drag and momentum updates, BEFORE computing the
+/// final painted window, painting rows, or painting the scrollbar.
+fn beforePaintList(c: *b.C, r: b.R, list: *b.core.virtual_list.VirtualList, padding: f32) !void {
+    const f = b.Frame.get(c);
+    const s = &f.s.timeline;
+    const ctx = s.paint_window_ctx;
+    if (ctx.total == 0) return;
+    const hist_off: usize = @intFromBool(s.history_slot);
+    const width = b.columnWidth(r);
+    const scrolling_up = s.painted_scroll_y != null and list.scroll_y < s.painted_scroll_y.?;
+    const above_pad = (if (list.scroll_y > 0) ctx.paint_above else 0) + chat_overscan + padding;
+    const below_pad = (if (list.scroll_y < list.maxScroll()) ctx.paint_below else 0) + chat_overscan + padding;
+    var budget: usize = 24;
+    const start_win = list.visibleRange(r.h, above_pad);
+    const vis = list.visibleRange(r.h, 0);
+    // Measure newly exposed rows strictly above scroll_y nearest-first so
+    // anchor preservation keeps the viewport steady before painting.
+    var up = vis.first;
+    while (up > start_win.first and budget > 0) {
+        up -= 1;
+        try measureListRow(f, width, ctx.top_pad, ctx.total, hist_off, up, &budget, true, false);
+    }
+    const vis_after = list.visibleRange(r.h, 0);
+    const end_win = list.visibleRange(r.h, below_pad);
+    const limit = @min(list.itemCount(), end_win.last);
+    var down = vis_after.first;
+    var covered: f64 = vis_after.first_y - list.scroll_y;
+    while (down < limit and budget > 0 and covered < r.h + below_pad) : (down += 1) {
+        try measureListRow(f, width, ctx.top_pad, ctx.total, hist_off, down, &budget, true, scrolling_up and down == vis_after.first);
+        covered += list.rowHeight(down);
     }
 }
 
@@ -8440,11 +9315,34 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         const now_end = recovery_end + @as(usize, @intFromBool(s.show_now));
         const queue_end = now_end + q_rows;
         const tail = count + @as(usize, @intFromBool(s.history_slot));
-        try syncRowHeights(f, failed_run, has_recovery, top_pad, total, approval_end, async_end, recovery_end, now_end, queue_end, tail);
-        try premeasureAroundViewport(f, b.columnWidth(r), r.h, top_pad, total);
-        try measureLiveTail(f, b.columnWidth(r), failed_run, has_recovery, top_pad, total, approval_end, async_end, recovery_end, now_end, queue_end);
-        layoutTurnFolds(s, c.scale, r.h);
-        if (history_anchor) |anchor| anchor.restore(&s.list);
+        const col_w = b.columnWidth(r);
+        const sig = layoutSig(col_w, f.s.chat_font_size, c.scale);
+        const layout_changed = s.layout_sig != sig;
+        var active_anchor = history_anchor;
+        if (layout_changed) {
+            if (active_anchor == null and !s.list.following_bottom and s.list.itemCount() > 0) {
+                const first_vis = @max(@as(usize, @intFromBool(s.history_slot)), s.list.visibleRange(r.h, 0).first);
+                if (first_vis < s.list.itemCount()) {
+                    active_anchor = .{
+                        .index = first_vis,
+                        .offset = s.list.rowOffset(first_vis) - s.list.scroll_y,
+                        .pending_scroll = s.list.target_y - s.list.scroll_y,
+                    };
+                }
+            }
+            s.layout_sig = sig;
+            s.row_heights.clearRetainingCapacity();
+            s.reasoning_heights.clearRetainingCapacity();
+            s.measured_tail = @splat(null);
+            s.reply_wrap = null;
+            s.segment_keys_dirty = true;
+        }
+        try syncRowHeights(f, col_w, layout_changed, failed_run, has_recovery, top_pad, total, approval_end, async_end, recovery_end, now_end, queue_end, tail);
+        if (active_anchor) |anchor| anchor.restore(&s.list);
+        try premeasureAroundViewport(f, col_w, r.h, top_pad, total);
+        try measureLiveTail(f, col_w, failed_run, has_recovery, top_pad, total, approval_end, async_end, recovery_end, now_end, queue_end);
+        layoutTurnFolds(f, col_w, c.scale, r.h);
+        if (active_anchor) |anchor| anchor.restore(&s.list);
         b.chat_navigator.resolvePendingJump(f);
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
@@ -8473,14 +9371,17 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         const saved_hovered = c.hovered;
         if (suppress_row_hover) c.hovered = null;
         const regions_before = c.layer.regions.items.len;
+        const paint_above = if (archived_h == 0) top_inset else 0;
+        s.paint_window_ctx = .{ .top_pad = top_pad, .paint_above = paint_above, .paint_below = bottom_inset, .total = total };
         {
             defer if (suppress_row_hover) {
                 c.hovered = saved_hovered;
             };
             try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
+                .before_paint = beforePaintList,
                 // Paint scrolled rows behind the top translucent glass header and bottom floating editor
                 // without moving the scroll endpoints or hit-test bounds.
-                .paint_above = if (archived_h == 0) top_inset else 0,
+                .paint_above = paint_above,
                 .paint_below = bottom_inset,
                 .paint_overscan = chat_overscan,
                 .out_rows_end = &rows_end,
@@ -8643,20 +9544,34 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
     if (c.scene.scroll_blit == null) s.scroll_cache_origin = 0;
     if (s.measurements.items.len > 0 and !c.scheduler.isPaused(.workbench)) c.requestFrame();
     const remaining = s.list.maxScroll() - s.list.scroll_y;
-    if (!s.list.following_bottom and remaining > 40 and r.h >= 38) {
-        // Centered "Scroll to bottom" / "回到底部" frosted glass pill (h=30, r=15).
+    const want_bottom = !s.list.following_bottom and remaining > 40 and r.h >= 38;
+    const show_bottom = if (want_bottom or c.state.contains(b.id("chat.bottom.show")))
+        try c.springWith(b.id("chat.bottom.show"), 0.24, 0.22, 0.004, if (want_bottom) 1 else 0)
+    else
+        0;
+    if (show_bottom > 0.01 and r.h >= 38) {
+        // Centered "Scroll to bottom" / "回到底部" sculpted Liquid Glass floating pill (h=32, r=16).
         const lbl = f.s.tr("Scroll to bottom", "回到底部");
         const tw = try b.textWidth(c, lbl, 12, .medium);
-        const pill_w = @min(@max(96, r.w - 32), 44 + tw);
-        const pill = rect(r.x + (r.w - pill_w) / 2, r.bottom() - 38, pill_w, 30);
-        const hit = try c.control(b.id("chat.bottom"), pill, true);
-        const q = c.pixels(pill);
-        try c.scene.shadow(.{ q[0], q[1] + 5 * c.scale, q[2], q[3] }, 15 * c.scale, b.ui.theme.rgba(16, 22, 34, if (p.dark) 0.28 else 0.14), 8 * c.scale, q, false);
-        const pill_fill = if (p.glass_level > 0.005) b.ui.glass.glassTintColor(p, 0.88, 0.80) else p.surface_raised;
-        try c.border(pill, 15, if (hit.hovered) b.ui.theme.mix(pill_fill, p.surface_hover, 0.45) else pill_fill, if (hit.focused and c.focus_visible) p.focus else b.ui.glass.liquidGlassBorder(p), 1);
-        try b.ui.glass.paintLiquidGlassBevel(c, pill, 15, true);
-        try c.icon(.chevron_down, rect(pill.x + 11, pill.y + 8.5, 13, 13), p.accent);
-        try c.labelStyled(rect(pill.x + 28, pill.y, @max(0, pill.w - 36), pill.h), lbl, .{ .px = 12, .weight = .medium, .color = p.text, .ellipsis = false });
+        const pill_w = @min(@max(96, r.w - 32), 46 + tw);
+        const pill = rect(r.x + (r.w - pill_w) / 2, r.bottom() - 40, pill_w, 32);
+        const hit = if (want_bottom) try c.control(b.id("chat.bottom"), pill, true) else w.Interaction{};
+        const pill_first = c.scene.items.items.len;
+        const pill_clip = c.scene.clips.items.len;
+        {
+            const press = try w.ButtonPress.begin(c, b.id("chat.bottom"), hit);
+            defer press.apply(c, pill);
+            if (want_bottom) press.trackPointer(c, pill);
+            try b.ui.glass.paintLiquidButton(c, pill, pill.h * 0.5, .glass, hit.hovered, hit.pressed, hit.focused, false, press.lean(c, pill), std.math.clamp(press.amount, 0, 1), press.light);
+            try c.icon(.chevron_down, rect(pill.x + 12, pill.y + 9.5, 13, 13), p.accent);
+            try c.labelStyled(rect(pill.x + 29, pill.y, @max(0, pill.w - 38), pill.h), lbl, .{ .px = 12, .weight = .medium, .color = p.text, .ellipsis = false });
+        }
+        if (show_bottom < 0.998) {
+            const vis = std.math.clamp(show_bottom, 0, 1);
+            const sc = 0.86 + 0.14 * show_bottom;
+            const dy = (1 - show_bottom) * 14 * c.scale;
+            c.scene.applyPoseAndOpacity(pill_first, pill_clip, 0, dy, sc, sc, (pill.x + pill.w * 0.5) * c.scale, (pill.y + pill.h * 0.5) * c.scale, vis);
+        }
         if (hit.clicked) {
             if (c.scheduler.reduce_motion or remaining <= 40) s.list.setStickToBottom(true) else s.list.onScroll(.wheel, s.list.maxScroll(), c.dt);
             c.requestFrame();
@@ -9138,4 +10053,225 @@ test "cold start reconciling stale bootstrap cache with first live snapshot does
     };
     _ = try prepare(&f3);
     try t.expect(state.timeline.arrival_times.contains(state.timeline.segments.getLast().key));
+}
+
+test "upward scroll across rich history keeps total height and scrollbar stable without fake-top jumps" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "scroll-stability");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(a);
+    try json.appendSlice(a,
+        \\{"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],"Timeline":[
+    );
+    const sample_replies = [_][]const u8{
+        "## Root Cause Analysis\\n\\nI checked [chat.zig](file:///Users/tester/SampleProjects/Kephal/gui/src/views/workbench/chat.zig#L7731-L7780) and [widgets.zig](file:///Users/tester/SampleProjects/Kephal/gui/src/ui/widgets.zig#L1465-L1560).\\n\\n- Unmeasured rows start at 44 DIP instead of a content-aware estimate.\\n- Scrolling upward measures rows lazily above the viewport, growing total height and pushing the scrollbar thumb back down.\\n- Speculative measurement runs before input and during scrollbar fade.\\n\\n```zig\\nfn estimateHeight(text: []const u8, width: f32) f32 {\\n    var lines: f32 = 1;\\n    for (text) |ch| if (ch == '\\\\n') { lines += 1; };\\n    return lines * 24.0;\\n}\\n```\\n\\nEverything below stays anchored once initial estimates match real content.",
+        "### 中文排查总结\\n\\n在历史会话中向上滑动时，如果未测量行只使用固定占位高度，右侧滚动条会不断缩短并向下跳动，看起来像在反复分页加载。\\n\\n| 阶段 | 原因 | 修复策略 |\\n| --- | --- | --- |\\n| 首次同步 | 所有未测量行默认为 44 DIP | 按正文、代码块、表格和气泡结构做零分配估算 |\\n| 滚动帧 | 输入处理后才绘制新行并延迟更新高度 | 在绘制和滚动条计算前完成可见区预测量 |\\n| 静止淡出 | 滚动条淡出帧继续触发离屏预测量 | 静止和淡出期间跳过投机性离屏测量 |\\n\\n> [!NOTE]\\n> 完整历史依然保持一次性读取，无需额外 IPC 请求，且静止时严格回到 0 FPS。",
+        "Here is a longer paragraph explaining the interaction between `VirtualList.applyRowMeasurement`, `measureHistoryRow`, and Core Animation retained layers on macOS. When `rowOffset(index + 1) <= scroll_y`, updating an item height shifts both `totalHeight()` and `scroll_y` by the exact delta so visible pixels remain locked. However, if the initial height was 44 DIP and the measured height is 900 DIP, the scrollbar ratio jumps downward sharply as you approach the top.\\n\\n1. Compute zero-allocation content estimates for Markdown replies, user bubbles, plans, diffs, diagnostics, hooks, and recovery bars.\\n2. Re-estimate offscreen rows immediately when `layout_sig` changes on resize or font change.\\n3. Pre-measure rows entering the post-input painted window before painting rows or the scrollbar.",
+    };
+    var seq: usize = 1;
+    for (0..30) |turn| {
+        if (seq > 1) try json.append(a, ',');
+        try json.print(a,
+            \\{{"Seq":{d},"ID":"u{d}","RunID":"r{d}","Kind":"input","Text":"Turn {d}: 查一下为啥往上滑动历史消息时右侧滚动条还会突然跳动，检查 [chat.zig](file:///Users/tester/SampleProjects/Kephal/gui/src/views/workbench/chat.zig) 并彻底解决。"}}
+        , .{ seq, turn, turn, turn });
+        seq += 1;
+        try json.print(a,
+            \\,{{"Seq":{d},"ID":"t{d}","RunID":"r{d}","Kind":"tool","Title":"shell","Text":"zig build test","Status":"completed"}}
+        , .{ seq, turn, turn });
+        seq += 1;
+        if (turn % 5 == 0) {
+            try json.print(a,
+                \\,{{"Seq":{d},"ID":"p{d}","RunID":"r{d}","Kind":"plan","Text":"{{\"steps\":[{{\"step\":\"Inspect layout\",\"status\":\"completed\"}},{{\"step\":\"Fix estimator\",\"status\":\"completed\"}}]}}"}}
+            , .{ seq, turn, turn });
+            seq += 1;
+        } else if (turn % 7 == 0) {
+            try json.print(a,
+                \\,{{"Seq":{d},"ID":"d{d}","RunID":"r{d}","Kind":"diagnostic","Title":"warning","Text":"Cached layout width changed after sidebar toggle; refreshing estimates."}}
+            , .{ seq, turn, turn });
+            seq += 1;
+        }
+        try json.print(a,
+            \\,{{"Seq":{d},"ID":"a{d}","RunID":"r{d}","Kind":"assistant","Status":"completed","Text":"{s}"}}
+        , .{ seq, turn, turn, sample_replies[turn % sample_replies.len] });
+        seq += 1;
+    }
+    try json.appendSlice(a, "]}");
+
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, json.items), "t1");
+
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 960, 720, false);
+    defer tester.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(ChatTestView.draw, &f);
+    try tester.frame();
+
+    const s = &work.timeline;
+    const initial_total = s.list.totalHeight();
+    const rail = rect(952, 0, 8, 712);
+    const initial_bar = s.list.scrollbarGeometry(rail, 2, 28).?;
+    try t.expect(initial_total > 8000);
+
+    // Scroll continuously from bottom all the way to top using trackpad samples.
+    var prev_thumb_y = initial_bar.thumb.y;
+    var max_downward_thumb_jump: f32 = 0;
+    var post_paint_measurements: usize = 0;
+    var steps_taken: usize = 0;
+    while (s.list.scroll_y > 0.5 and steps_taken < 200) : (steps_taken += 1) {
+        try tester.trackpad(480, 360, -240);
+        try tester.advance(16);
+        post_paint_measurements += s.measurements.items.len;
+        const bar = s.list.scrollbarGeometry(rail, 2, 28).?;
+        if (bar.thumb.y > prev_thumb_y) {
+            max_downward_thumb_jump = @max(max_downward_thumb_jump, bar.thumb.y - prev_thumb_y);
+        }
+        prev_thumb_y = bar.thumb.y;
+    }
+    try t.expectEqual(@as(f64, 0), s.list.scroll_y);
+    try t.expectEqual(@as(usize, 0), post_paint_measurements);
+
+    const final_total = s.list.totalHeight();
+    const rel_err = @abs(final_total - initial_total) / @max(1.0, final_total);
+    // Initial estimated height must be close to the fully measured document height
+    // (before this fix, flat 44 DIP underestimated by >80% and jumped repeatedly).
+    try t.expect(rel_err < 0.15);
+    try t.expect(max_downward_thumb_jump < 4.0);
+
+    // Idle hold & scrollbar fade frames after stopping in mid-history must not mutate totalHeight.
+    s.list.scrollTo(final_total * 0.45);
+    try tester.advance(16);
+    const rest_total = s.list.totalHeight();
+    const rest_y = s.list.scroll_y;
+    for (0..20) |_| {
+        try tester.advance(50);
+        try t.expectEqual(rest_total, s.list.totalHeight());
+        try t.expectEqual(rest_y, s.list.scroll_y);
+    }
+}
+
+test "window resize immediately re-estimates offscreen rows and keeps scroll anchor" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "resize-estimates");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(a);
+    try json.appendSlice(a,
+        \\{"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],"Timeline":[
+    );
+    for (0..24) |i| {
+        if (i > 0) try json.append(a, ',');
+        try json.print(a,
+            \\{{"Seq":{d},"ID":"m{d}","Kind":"assistant","Status":"completed","Text":"Message {d}: This is a multi-sentence paragraph designed to wrap into significantly more lines when the chat column narrows during a window resize or when opening a workspace side panel."}}
+        , .{ i + 1, i, i });
+    }
+    try json.appendSlice(a, "]}");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, json.items), "t1");
+
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 1040, 600, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(ChatTestView.draw, &f);
+    try tester.frame();
+
+    const s = &work.timeline;
+    const wide_total = s.list.totalHeight();
+    s.list.scrollTo(wide_total * 0.5);
+    try tester.advance(16);
+    const anchor_before = s.list.visibleRange(s.list.viewport_h, 0).first;
+
+    // Narrow the viewport significantly so wrapped paragraphs become taller immediately.
+    tester.width = 520;
+    try tester.advance(16);
+    try t.expect(s.list.totalHeight() > wide_total * 1.15);
+    const anchor_after = s.list.visibleRange(s.list.viewport_h, 0).first;
+    try t.expectEqual(anchor_before, anchor_after);
+}
+
+test "history_cache prepend estimates all older rows immediately so fast upward jumps stay accurate" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "history-prepend-estimates");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+
+    var live_json: std.ArrayList(u8) = .empty;
+    defer live_json.deinit(a);
+    try live_json.appendSlice(a,
+        \\{"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],"HasOlder":true,"Timeline":[
+    );
+    for (0..6) |i| {
+        if (i > 0) try live_json.append(a, ',');
+        const seq = 1000 + i * 2;
+        try live_json.print(a,
+            \\{{"Seq":{d},"ID":"lu{d}","RunID":"lr{d}","Kind":"input","Text":"Recent question {d}"}},{{"Seq":{d},"ID":"la{d}","RunID":"lr{d}","Kind":"assistant","Status":"completed","Text":"Recent reply {d} with a short summary paragraph and `inline code`."}}
+        , .{ seq, i, i, i, seq + 1, i, i, i });
+    }
+    try live_json.appendSlice(a, "]}");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live_json.items), "t1");
+
+    var old_json: std.ArrayList(u8) = .empty;
+    defer old_json.deinit(a);
+    try old_json.appendSlice(a, "{\"Before\":1000,\"Entries\":[");
+    for (0..40) |i| {
+        if (i > 0) try old_json.append(a, ',');
+        const seq = 1 + i * 2;
+        try old_json.print(a,
+            \\{{"Seq":{d},"ID":"ou{d}","RunID":"or{d}","Kind":"input","Text":"历史问题 {d}：请分析长对话向上滚动时高度估算偏差导致的滚动条跳动问题。"}},{{"Seq":{d},"ID":"oa{d}","RunID":"or{d}","Kind":"assistant","Status":"completed","Text":"### 历史回复 {d}\n\n这段回复包含多行中英文混排说明、列表与代码块：\n\n- 第一条：检查 `syncRowHeights` 中的初始行高估算。\n- 第二条：检查 `beforePaintList` 在绘制前对新进入视口行的精确测量。\n\n```zig\nconst height = estimateMarkdownHeight(text, width, 14, 1.64, false, false);\n```"}}
+        , .{ seq, i, i, i, seq + 1, i, i, i });
+    }
+    try old_json.appendSlice(a, "]}");
+
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 960, 720, false);
+    defer tester.deinit();
+    var view: b.Store = undefined;
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(ChatTestView.draw, &f);
+    try tester.frame();
+
+    // Complete history arrives once via HistoryCache and prepends 80 historical segments.
+    const Cache = @typeInfo(@TypeOf(store.history_cache.?)).pointer.child;
+    const Source = struct {
+        data: []const u8,
+        pub fn read(self: @This(), before: i64) !std.json.Parsed(b.p.History) {
+            try std.testing.expectEqual(@as(i64, 1000), before);
+            return b.p.parse(b.p.History, std.testing.allocator, self.data);
+        }
+    };
+    store.history_cache = try Cache.collect(a, 1000, Source{ .data = old_json.items }, .{});
+    store.dirty_chat += 1;
+    f.store = try store.historyView(&view);
+    try tester.advance(16);
+
+    const s = &work.timeline;
+    const after_prepend_total = s.list.totalHeight();
+    // 40 historical turns with rich Markdown + 6 recent turns must immediately reflect real height (>> 44 DIP/row).
+    try t.expect(after_prepend_total > 12_000);
+
+    // Rapid wheel flicks all the way to the top: total height must stay close and measurements stay zero.
+    var ticks: usize = 0;
+    while ((s.list.scroll_y > 0 or s.list.isScrolling()) and ticks < 200) : (ticks += 1) {
+        if (ticks % 4 == 0 and s.list.target_y > 0) try tester.wheel(480, 360, -900);
+        try tester.advance(16);
+        try t.expectEqual(@as(usize, 0), s.measurements.items.len);
+    }
+    try t.expectEqual(@as(f64, 0), s.list.scroll_y);
+    const fully_measured_total = s.list.totalHeight();
+    const rel_err = @abs(fully_measured_total - after_prepend_total) / @max(1.0, fully_measured_total);
+    try t.expect(rel_err < 0.15);
 }

@@ -1443,6 +1443,7 @@ pub const paintProjectedTokenIcons = @import("widget_editor.zig").paintProjected
 pub const projectedTokenRects = @import("widget_editor.zig").projectedTokenRects;
 pub const RowView = *const fn (*UiContext, usize, Rect) anyerror!void;
 pub const ListBgView = *const fn (*UiContext, Rect) anyerror!void;
+pub const BeforeListPaint = *const fn (*UiContext, Rect, *core.virtual_list.VirtualList, f32) anyerror!void;
 pub fn virtualListView(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_row: RowView) !void {
     return virtualListViewWithBg(c, id, r, list, item_count, null, render_row);
 }
@@ -1451,6 +1452,9 @@ pub fn virtualListViewWithBg(c: *UiContext, id: u64, r: Rect, list: *core.virtua
 }
 pub const VirtualListOptions = struct {
     render_bg: ?ListBgView = null,
+    /// Optional hook called after scroll/keyboard/thumb input and spring ticks,
+    /// right before computing the visible window, painting rows, and painting the scrollbar.
+    before_paint: ?BeforeListPaint = null,
     /// Extra rows visible behind a top translucent header, outside the scroll and input viewport.
     paint_above: f32 = 0,
     /// Extra rows visible through a floating surface, outside the scroll and input viewport.
@@ -1549,6 +1553,7 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
     }
     // Include the next band and its antialiasing margin without extending hit testing.
     const padding = if (options.out_row_clip != null and @import("gpu").tracks_drawables and list.isActivelyScrolling()) (draw.ScrollBlit.prefetch_px + 16) / c.scale else 0;
+    if (options.before_paint) |before| try before(c, r, list, padding);
     var window = list.visibleRange(r.h, options.paint_overscan + padding);
     var paint = r;
     const old_hit_clip = layer.hit_clip;
