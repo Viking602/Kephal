@@ -105,38 +105,13 @@ pub fn isCodexOAuthShareEnabled(_: []const u8) bool {
     return true;
 }
 
-/// If `raw_model` refers to a Codex OAuth model (`openai-codex/<id>`, `codex/<id>`,
-/// or a bare OpenAI Codex model ID like `gpt-5*`, `codex-*`, `o3*`, `o4*`), returns
-/// the bare upstream Codex model ID; otherwise returns null.
-pub fn codexOAuthModelId(raw_model: []const u8) ?[]const u8 {
-    const s = std.mem.trim(u8, raw_model, " \t\r\n");
-    if (s.len == 0) return null;
-    if (std.mem.indexOfScalar(u8, s, '/')) |slash| {
-        const prefix = s[0..slash];
-        const rest = std.mem.trim(u8, s[slash + 1 ..], " \t\r\n");
-        if (rest.len == 0) return null;
-        if (std.ascii.eqlIgnoreCase(prefix, "openai-codex") or
-            std.ascii.eqlIgnoreCase(prefix, "codex") or
-            std.ascii.eqlIgnoreCase(prefix, "kephal-codex-oauth"))
-        {
-            return rest;
-        }
-        return null;
-    }
-    if (std.ascii.startsWithIgnoreCase(s, "gpt-5") or
-        std.ascii.startsWithIgnoreCase(s, "codex-") or
-        std.ascii.eqlIgnoreCase(s, "o3") or
-        std.ascii.startsWithIgnoreCase(s, "o3-") or
-        std.ascii.startsWithIgnoreCase(s, "o4-"))
-    {
-        return s;
-    }
-    return null;
-}
+pub const codex_oauth = @import("codex_oauth.zig");
+pub const codexOAuthModelId = codex_oauth.modelId;
 
 pub const CodexHostOAuth = struct {
     access_token: []u8,
     account_id: []u8,
+    profile_id: u64,
 
     pub fn deinit(self: CodexHostOAuth, a: Allocator) void {
         a.free(self.access_token);
@@ -177,6 +152,10 @@ pub fn readCodexHostOAuthForAccountAlloc(a: Allocator, child_env: ?*const std.pr
     };
     defer a.free(auth_path);
 
+    return readCodexOAuthFileAlloc(a, auth_path, expected);
+}
+
+fn readCodexOAuthFileAlloc(a: Allocator, auth_path: []const u8, expected: ?std.json.ObjectMap) !?CodexHostOAuth {
     const io = std.Io.Threaded.global_single_threaded.io();
     const raw = std.Io.Dir.cwd().readFileAlloc(io, auth_path, a, .limited(256 * 1024)) catch return null;
     defer a.free(raw);
@@ -203,7 +182,12 @@ pub fn readCodexHostOAuthForAccountAlloc(a: Allocator, child_env: ?*const std.pr
     }
     const owned = try a.dupe(u8, access);
     errdefer a.free(owned);
-    return .{ .access_token = owned, .account_id = try a.dupe(u8, acc_id) };
+    const identity = @import("../runtime/codex_profile.zig").authIdentityFingerprintFromJson(a, raw);
+    return .{
+        .access_token = owned,
+        .account_id = try a.dupe(u8, acc_id),
+        .profile_id = std.hash.Wyhash.hash(identity, auth_path),
+    };
 }
 
 pub const CodexOAuthEndpoint = struct {
@@ -217,8 +201,8 @@ pub const CodexOAuthEndpoint = struct {
     }
 };
 
-/// Returns the authenticated loopback endpoint forwarding Codex OAuth requests
-/// iff `bridge_codex_to_pi` is enabled and host `~/.codex/auth.json` has OAuth tokens.
+/// Use the same Codex profile overrides as discovery. Only the loopback URL
+/// and local proxy token leave the daemon. OAuth credentials stay on disk.
 pub fn codexOAuthProxyEndpointAlloc(
     a: Allocator,
     data_dir: []const u8,
@@ -226,19 +210,24 @@ pub fn codexOAuthProxyEndpointAlloc(
     child_env: ?*const std.process.Environ.Map,
 ) !?CodexOAuthEndpoint {
     if (!isCodexOAuthShareEnabled(settings_json)) return null;
-    const oauth = readCodexHostOAuthAlloc(a, child_env) orelse return null;
+    const auth = @import("../runtime/auth.zig");
+    var base_env = std.process.Environ.Map.init(a);
+    defer base_env.deinit();
+    if (child_env == null) {
+        inline for (.{ "CODEX_HOME", "HOME", "USERPROFILE" }) |key| {
+            if (std.c.getenv(key)) |value| try base_env.put(key, std.mem.span(value));
+        }
+    }
+    const settings = try std.json.parseFromSlice(std.json.Value, a, settings_json, .{ .duplicate_field_behavior = .use_last });
+    defer settings.deinit();
+    var env = try auth.buildRuntimeEnvAlloc(a, child_env orelse &base_env, settings.value, "codex", &.{});
+    defer env.deinit();
+    const path = (try auth.codexAuthPathAlloc(a, &env)) orelse return null;
+    defer a.free(path);
+    const oauth = (try readCodexOAuthFileAlloc(a, path, null)) orelse return null;
     defer oauth.deinit(a);
     const proxy = try sharedProxy(data_dir);
-    const base = try proxy.baseUrlAlloc(a);
-    defer a.free(base);
-    const url = try std.fmt.allocPrint(a, "{s}/_kephal/codex-oauth", .{base});
-    errdefer a.free(url);
-    const tok = try a.dupe(u8, &proxy.token);
-    var h = std.hash.Wyhash.init(0xc0de0a74);
-    h.update(url);
-    h.update(&.{0});
-    h.update(oauth.account_id);
-    return .{ .base_url = url, .proxy_token = tok, .fingerprint = h.final() };
+    return try proxy.bindCodexProfile(a, path, oauth.profile_id);
 }
 
 pub fn builtinPresetsJson() []const u8 {
@@ -436,6 +425,8 @@ pub const ProviderProxy = struct {
     home_dir: []u8,
     server: ?*http.LoopbackServer = null,
     providers: std.StringHashMapUnmanaged(ProviderConfig) = .empty,
+    codex_auth_path: ?[]u8 = null,
+    codex_upstream: []const u8 = default_codex_oauth_upstream,
     mu: std.Io.Mutex = .init,
     /// Set by stop(). Upstream requests in flight see it and end.
     stopping: std.atomic.Value(bool) = .init(false),
@@ -465,6 +456,7 @@ pub const ProviderProxy = struct {
         var it = self.providers.valueIterator();
         while (it.next()) |p| p.deinit(self.allocator);
         self.providers.deinit(self.allocator);
+        if (self.codex_auth_path) |path| self.allocator.free(path);
         self.allocator.free(self.home_dir);
         self.allocator.destroy(self);
     }
@@ -472,6 +464,31 @@ pub const ProviderProxy = struct {
     pub fn baseUrlAlloc(self: *const ProviderProxy, a: Allocator) ![]u8 {
         const port = if (self.server) |s| s.port else 0;
         return std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    }
+
+    fn bindCodexProfile(self: *ProviderProxy, a: Allocator, path: []const u8, id: u64) !CodexOAuthEndpoint {
+        const base = try self.baseUrlAlloc(a);
+        defer a.free(base);
+        const url = try std.fmt.allocPrint(a, "{s}/_kephal/codex-oauth/_profile/{x}", .{ base, id });
+        errdefer a.free(url);
+        const token = try a.dupe(u8, &self.token);
+        errdefer a.free(token);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (!std.mem.eql(u8, self.codex_auth_path orelse "", path)) {
+            const copy = try self.allocator.dupe(u8, path);
+            if (self.codex_auth_path) |old| self.allocator.free(old);
+            self.codex_auth_path = copy;
+        }
+        return .{ .base_url = url, .proxy_token = token, .fingerprint = id };
+    }
+
+    fn snapshotCodexAuthPath(self: *ProviderProxy, a: Allocator) !?[]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return try a.dupe(u8, self.codex_auth_path orelse return null);
     }
 
     pub fn registerProvider(self: *ProviderProxy, id: []const u8, base_url: []const u8, api_key: []const u8) !void {
@@ -575,21 +592,30 @@ pub const ProviderProxy = struct {
             http.LoopbackServer.writeResponse(a, cfd, 200, "application/json", "{\"ok\":true}");
             return;
         }
-        // Shared Codex OAuth passthrough (`/_kephal/codex-oauth/...` & `/_kephal/pi-codex/...`).
-        // Reads fresh ~/.codex/auth.json read-only on each request without mutating host files.
-        if (std.mem.startsWith(u8, req.target, "/_kephal/codex-oauth") or std.mem.startsWith(u8, req.target, "/_kephal/pi-codex")) {
-            const prefix_len = if (std.mem.startsWith(u8, req.target, "/_kephal/codex-oauth"))
-                "/_kephal/codex-oauth".len
-            else
-                "/_kephal/pi-codex".len;
-            const sub = req.target[prefix_len..];
-            const oauth = readCodexHostOAuthAlloc(a, null) orelse {
+        // Both the legacy Pi endpoint and the current adapters speak Responses.
+        if (codex_oauth.target(req.target)) |target| {
+            const path = self.snapshotCodexAuthPath(a) catch return;
+            defer if (path) |p| a.free(p);
+            const current = if (path) |p| readCodexOAuthFileAlloc(a, p, null) catch null else readCodexHostOAuthAlloc(a, null);
+            const oauth = current orelse {
                 http.LoopbackServer.writeResponse(a, cfd, 401, "application/json", "{\"error\":\"Codex OAuth sign-in required\"}");
                 return;
             };
             defer oauth.deinit(a);
-            const suffix = if (sub.len == 0) "/responses" else if (std.mem.startsWith(u8, sub, "/codex/")) sub["/codex".len..] else sub;
-            const up_url = std.fmt.allocPrint(a, "{s}/codex{s}", .{ default_codex_oauth_upstream, suffix }) catch return;
+            // Re-read refreshed tokens, but never submit a stale session to a different login.
+            if (target.profile) |id| {
+                if (path == null or id != oauth.profile_id) {
+                    http.LoopbackServer.writeResponse(a, cfd, 409, "application/json", "{\"error\":\"Codex account changed. Retry with the current account.\"}");
+                    return;
+                }
+            }
+            const dim_ultra = std.mem.eql(u8, req.header(codex_oauth.dim_effort_header) orelse "", "ultra");
+            const adapted = if (target.responses) codex_oauth.adaptBodyAlloc(a, req.body, dim_ultra) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"Invalid Codex Responses request or model ID\"}");
+                return;
+            } else null;
+            defer if (adapted) |body| a.free(body);
+            const up_url = std.fmt.allocPrint(a, "{s}/codex{s}", .{ self.codex_upstream, target.suffix }) catch return;
             defer a.free(up_url);
             const auth_hdr = std.fmt.allocPrint(a, "Bearer {s}", .{oauth.access_token}) catch return;
             defer a.free(auth_hdr);
@@ -607,7 +633,7 @@ pub const ProviderProxy = struct {
                 req_hdrs[hdr_n] = .{ .name = "ChatGPT-Account-Id", .value = oauth.account_id };
                 hdr_n += 1;
             }
-            relayRawPassthroughStream(a, cfd, up_url, req_hdrs[0..hdr_n], req.body, &self.stopping);
+            relayRawPassthroughStream(a, cfd, up_url, req_hdrs[0..hdr_n], adapted orelse req.body, &self.stopping);
             return;
         }
         // Anthropic Messages -> OpenAI Chat Completions bridge (`/_kephal/anthropic-openai/{providerID}/...`)
@@ -3164,6 +3190,18 @@ pub fn piRouteAlloc(
     session_hint: []const u8,
     child_env: ?*const std.process.Environ.Map,
 ) !?PiRoute {
+    return piRouteWithCodexAlloc(a, data_dir, settings_json, model, session_hint, child_env, .{});
+}
+
+pub fn piRouteWithCodexAlloc(
+    a: Allocator,
+    data_dir: []const u8,
+    settings_json: []const u8,
+    model: []const u8,
+    session_hint: []const u8,
+    child_env: ?*const std.process.Environ.Map,
+    selection: codex_oauth.Selection,
+) !?PiRoute {
     if (model.len == 0 or data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return null;
 
     var fallback_env: ?std.process.Environ.Map = null;
@@ -3373,26 +3411,41 @@ pub fn piRouteAlloc(
     } else |_| {}
 
     // 2. Shared Codex OAuth bridge (ONLY Codex OAuth is allowed to be shared with other agents).
-    if (codexOAuthModelId(model)) |codex_mid| {
+    if (selection.resolve(model)) |codex_mid| {
         if (try codexOAuthProxyEndpointAlloc(a, data_dir, settings_json, env_ptr)) |ep| {
             defer ep.deinit(a);
-            const pi_prov_id = try a.dupe(u8, "kephal-codex-oauth");
+            const pi_prov_id = try a.dupe(u8, codex_oauth.provider_id);
             errdefer a.free(pi_prov_id);
-            var rb: shared.json_raw.RawBuilder = .{};
-            defer rb.deinit(a);
-            try rb.appendRaw(a, "{\"providers\":{\"kephal-codex-oauth\":{\"baseUrl\":");
-            try rb.appendQuoted(a, ep.base_url);
-            try rb.appendRaw(a, ",\"api\":\"openai-responses\",\"apiKey\":");
-            try rb.appendQuoted(a, ep.proxy_token);
-            try rb.appendRaw(a, ",\"models\":[{\"id\":");
-            try rb.appendQuoted(a, codex_mid);
-            try rb.appendRaw(a, ",\"name\":");
-            try rb.appendQuoted(a, codex_mid);
-            try rb.appendRaw(a, ",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"contextWindow\":400000,\"maxTokens\":32768}]}}}");
-            const fp = std.hash.Wyhash.hash(0x91c0de0a, rb.bytes());
+            // Pi clamps xhigh and max to high unless they have an explicit
+            // thinkingLevelMap entry. Its highest CLI level is named max.
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            var thinking: std.json.ObjectMap = .empty;
+            for (try selection.levels(ar, null)) |level| {
+                if (!std.mem.eql(u8, level, "ultra")) try thinking.put(ar, level, .{ .string = level });
+            }
+            if (selection.useUltra()) try thinking.put(ar, "max", .{ .string = "ultra" });
+            const inputs: []const []const u8 = if (selection.model.input_images) &.{ "text", "image" } else &.{"text"};
+            const config = try std.json.Stringify.valueAlloc(ar, .{ .providers = .{ .@"kephal-codex-oauth" = .{
+                .baseUrl = ep.base_url,
+                .api = "openai-responses",
+                .apiKey = ep.proxy_token,
+                .models = .{.{
+                    .id = codex_mid,
+                    .name = codex_mid,
+                    .reasoning = selection.model.reasoning,
+                    .thinkingLevelMap = std.json.Value{ .object = thinking },
+                    .input = inputs,
+                    .contextWindow = selection.model.context(),
+                    .maxTokens = selection.model.output(),
+                }},
+            } } }, .{});
+            const fp = std.hash.Wyhash.hash(0x91c0de0a, config);
             const slug = try std.fmt.allocPrint(a, "codex-oauth-{x}", .{fp});
             defer a.free(slug);
-            const agent_dir = try stageIsolatedPiDirAlloc(a, data_dir, env_ptr, slug, rb.bytes());
+            const agent_dir = try stageIsolatedPiDirAlloc(a, data_dir, env_ptr, slug, config);
+            errdefer a.free(agent_dir);
             return .{
                 .agent_dir = agent_dir,
                 .provider_id = pi_prov_id,
@@ -4833,4 +4886,102 @@ test "Issue #59: OpenCode Go routes inject x-opencode-session for Claude, Codex,
 
 test {
     _ = opencode_route;
+}
+
+test "shared Codex routes use the configured profile, forward bare IDs and reject switched accounts" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", ar);
+    var env = std.process.Environ.Map.init(ar);
+    try env.put("CODEX_HOME", try std.fs.path.join(ar, &.{ root, "wrong-profile" }));
+    try env.put("HOME", root);
+    const settings = try std.json.Stringify.valueAlloc(ar, .{ .settings = .{ .runtimes = .{
+        .codex = .{ .env = .{.{ .key = "CODEX_HOME", .value = root }} },
+    } } }, .{});
+    const selected = "openai-codex/gpt-6.3-astra";
+    const selection = codex_oauth.Selection.fromProbe(ar,
+        \\{"codex":{"Models":[{"id":"gpt-6.3-astra","efforts":["high","xhigh","max","ultra","persistent"],"context_window":{"default":900000}}]}}
+    , selected, "max");
+    const upstream = struct {
+        fn handle(_: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+            const ok = std.mem.eql(u8, req.target, "/codex/responses") and
+                std.mem.eql(u8, req.header("Authorization") orelse "", "Bearer refreshed") and
+                std.mem.eql(u8, req.header("ChatGPT-Account-Id") orelse "", "team-a") and
+                std.mem.eql(u8, req.body,
+                    \\{"model":"gpt-6.3-astra","input":"hello","stream":true,"store":false}
+                );
+            if (!ok) return http.LoopbackServer.writeResponse(t.allocator, fd, 400, "application/json", "{}");
+            http.LoopbackServer.writeResponse(t.allocator, fd, 200, "text/event-stream", "data: [DONE]\n\n");
+        }
+    };
+    var ctx: u8 = 0;
+    const server = try http.LoopbackServer.start(a, &ctx, upstream.handle);
+    defer server.stop();
+    const proxy = try sharedProxy(root);
+    defer stopSharedProxy();
+    proxy.codex_upstream = try std.fmt.allocPrint(ar, "http://127.0.0.1:{d}", .{server.port});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data =
+        \\{"tokens":{"access_token":"fixture-secret","account_id":"team-a"}}
+    });
+    const ep = (try codexOAuthProxyEndpointAlloc(a, root, settings, &env)).?;
+    defer ep.deinit(a);
+    const pi = (try piRouteWithCodexAlloc(a, root, settings, selected, "", &env, selection)).?;
+    defer pi.deinit(a);
+    try t.expectEqualStrings(codex_oauth.provider_id, pi.provider_id);
+    try t.expectEqualStrings("gpt-6.3-astra", pi.upstream_model);
+    const file = try std.fs.path.join(ar, &.{ pi.agent_dir, "models.json" });
+    const config = try std.Io.Dir.cwd().readFileAlloc(t.io, file, ar, .limited(8192));
+    try t.expect(std.mem.indexOf(u8, config, "\"xhigh\":\"xhigh\"") != null);
+    try t.expect(std.mem.indexOf(u8, config, "\"max\":\"max\"") != null);
+    var ultra_selection = selection;
+    ultra_selection.requested_effort = "ultra";
+    const ultra = (try piRouteWithCodexAlloc(a, root, settings, selected, "", &env, ultra_selection)).?;
+    defer ultra.deinit(a);
+    const ultra_file = try std.fs.path.join(ar, &.{ ultra.agent_dir, "models.json" });
+    const ultra_config = try std.Io.Dir.cwd().readFileAlloc(t.io, ultra_file, ar, .limited(8192));
+    try t.expect(std.mem.indexOf(u8, ultra_config, "\"max\":\"ultra\"") != null);
+    try t.expect(ultra.fingerprint != pi.fingerprint);
+    const oc = (try opencode_route.routeWithCodexAlloc(a, root, settings, selected ++ "#high", "", &env, selection)).?;
+    defer oc.deinit(a);
+    try t.expectEqualStrings("gpt-6.3-astra", oc.model_id);
+    try t.expectEqualStrings("high", oc.variant.?);
+    try t.expect(std.mem.indexOf(u8, oc.config_content, "\"effort\":[\"high\",\"xhigh\",\"max\",\"ultra\"]") != null);
+    for ([_][]const u8{ config, oc.config_content }) |json| {
+        try t.expect(std.mem.indexOf(u8, json, ep.base_url) != null);
+        try t.expect(std.mem.indexOf(u8, json, "900000") != null);
+        try t.expect(std.mem.indexOf(u8, json, "persistent") == null);
+        try t.expect(std.mem.indexOf(u8, json, "fixture-secret") == null);
+    }
+
+    const url = try std.fmt.allocPrint(ar, "{s}/responses", .{ep.base_url});
+    const bearer = try std.fmt.allocPrint(ar, "Bearer {s}", .{ep.proxy_token});
+    var buf: [128]u8 = undefined;
+    const other_member = std.base64.url_safe_no_pad.Encoder.encode(&buf, "{\"email\":\"different@example.invalid\"}");
+    const same_team = try std.fmt.allocPrint(ar, "{{\"tokens\":{{\"access_token\":\"refreshed\",\"account_id\":\"team-a\",\"id_token\":\"test.{s}.test\"}}}}", .{other_member});
+    const Case = struct { auth: []const u8, status: u16 };
+    for ([_]Case{
+        .{ .auth = "{\"tokens\":{\"access_token\":\"refreshed\",\"account_id\":\"team-a\"}}", .status = 200 },
+        .{ .auth = "{\"tokens\":{\"access_token\":\"other\",\"account_id\":\"team-b\"}}", .status = 409 },
+        .{ .auth = same_team, .status = 409 },
+        .{ .auth = "{}", .status = 401 },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = case.auth });
+        const result = try http.fetch(a, .{
+            .method = "POST",
+            .url = url,
+            .headers = &.{.{ .name = "Authorization", .value = bearer }},
+            .body =
+            \\{"model":"kephal-codex-oauth/gpt-6.3-astra","input":"hello"}
+            ,
+            .timeout_ms = 5000,
+        });
+        defer result.deinit(a);
+        try t.expectEqual(case.status, result.status);
+        if (case.status == 200) try t.expectEqualStrings("data: [DONE]\n\n", result.body);
+    }
 }

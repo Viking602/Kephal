@@ -200,6 +200,18 @@ pub fn routeAlloc(
     session_hint: []const u8,
     child_env: ?*const std.process.Environ.Map,
 ) !?Route {
+    return routeWithCodexAlloc(a, data_dir, settings_json, raw_model, session_hint, child_env, .{});
+}
+
+pub fn routeWithCodexAlloc(
+    a: Allocator,
+    data_dir: []const u8,
+    settings_json: []const u8,
+    raw_model: []const u8,
+    session_hint: []const u8,
+    child_env: ?*const std.process.Environ.Map,
+    selection: providers_mod.codex_oauth.Selection,
+) !?Route {
     const trimmed_model = trim(raw_model);
     if (trimmed_model.len == 0 or trim(settings_json).len == 0) return null;
 
@@ -219,7 +231,7 @@ pub fn routeAlloc(
     const hit_opt: ?Hit = if (mp_v) |mv| (if (mv == .array) try findModel(ar, mv.array.items, model_query) else null) else null;
     const hit = hit_opt orelse {
         // Fallback: shared Codex OAuth bridge (ONLY Codex OAuth may be shared with other agents).
-        if (providers_mod.codexOAuthModelId(model_query)) |codex_mid| {
+        if (selection.resolve(model_query)) |codex_mid| {
             if (try providers_mod.codexOAuthProxyEndpointAlloc(a, data_dir, settings_json, child_env)) |ep| {
                 defer ep.deinit(a);
                 var settings_obj: ObjectMap = .empty;
@@ -227,16 +239,19 @@ pub fn routeAlloc(
                 try settings_obj.put(ar, "apiKey", .{ .string = ep.proxy_token });
 
                 var caps_obj: ObjectMap = .empty;
-                try caps_obj.put(ar, "tools", .{ .bool = true });
+                try caps_obj.put(ar, "tools", .{ .bool = selection.model.tool_calling });
                 var in_modal = std.json.Array.init(ar);
                 try in_modal.append(.{ .string = "text" });
-                try in_modal.append(.{ .string = "image" });
+                if (selection.model.input_images) try in_modal.append(.{ .string = "image" });
                 try caps_obj.put(ar, "input", .{ .array = in_modal });
                 var out_modal = std.json.Array.init(ar);
                 try out_modal.append(.{ .string = "text" });
                 try caps_obj.put(ar, "output", .{ .array = out_modal });
                 var r_obj: ObjectMap = .empty;
-                try r_obj.put(ar, "supported", .{ .bool = true });
+                try r_obj.put(ar, "supported", .{ .bool = selection.model.reasoning });
+                var levels = std.json.Array.init(ar);
+                for (try selection.levels(ar, explicit_variant)) |level| try levels.append(.{ .string = level });
+                if (levels.items.len > 0) try r_obj.put(ar, "effort", .{ .array = levels });
                 try caps_obj.put(ar, "reasoning", .{ .object = r_obj });
 
                 var model_obj: ObjectMap = .empty;
@@ -244,8 +259,8 @@ pub fn routeAlloc(
                 try model_obj.put(ar, "name", .{ .string = codex_mid });
                 try model_obj.put(ar, "capabilities", .{ .object = caps_obj });
                 var lim_obj: ObjectMap = .empty;
-                try lim_obj.put(ar, "context", .{ .integer = 400_000 });
-                try lim_obj.put(ar, "output", .{ .integer = 32_768 });
+                try lim_obj.put(ar, "context", .{ .integer = @intCast(selection.model.context()) });
+                try lim_obj.put(ar, "output", .{ .integer = @intCast(selection.model.output()) });
                 try model_obj.put(ar, "limit", .{ .object = lim_obj });
 
                 var models_map: ObjectMap = .empty;
@@ -256,13 +271,13 @@ pub fn routeAlloc(
                 try prov_obj.put(ar, "settings", .{ .object = settings_obj });
                 try prov_obj.put(ar, "models", .{ .object = models_map });
                 var providers_map: ObjectMap = .empty;
-                try providers_map.put(ar, "kephal-codex-oauth", .{ .object = prov_obj });
+                try providers_map.put(ar, providers_mod.codex_oauth.provider_id, .{ .object = prov_obj });
                 var top_obj: ObjectMap = .empty;
                 try top_obj.put(ar, "providers", .{ .object = providers_map });
 
                 const cfg_json = try std.json.Stringify.valueAlloc(a, Value{ .object = top_obj }, .{});
                 errdefer a.free(cfg_json);
-                const out_pid = try a.dupe(u8, "kephal-codex-oauth");
+                const out_pid = try a.dupe(u8, providers_mod.codex_oauth.provider_id);
                 errdefer a.free(out_pid);
                 const out_mid = try a.dupe(u8, codex_mid);
                 errdefer a.free(out_mid);

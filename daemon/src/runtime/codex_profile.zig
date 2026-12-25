@@ -585,6 +585,12 @@ pub fn authIdentityFingerprint(a: Allocator, io: std.Io, host_env: *const Env) u
     defer a.free(host);
     const raw = Dir.cwd().readFileAlloc(io, host, a, .limited(max_auth_bytes)) catch return 0;
     defer a.free(raw);
+    return authIdentityFingerprintFromJson(a, raw);
+}
+
+/// Callers forwarding a bearer must compare the identity from that same
+/// snapshot, even if the active login changes concurrently.
+pub fn authIdentityFingerprintFromJson(a: Allocator, raw: []const u8) u64 {
     var meta = parseAuthMetaAlloc(a, raw);
     defer meta.deinit(a);
     var h = std.hash.Wyhash.init(0xc0de_a074);

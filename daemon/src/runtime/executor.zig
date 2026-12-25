@@ -55,6 +55,8 @@ pub const LiveTurnSpec = struct {
     epoch: u64 = 0,
     runtime: []u8,
     model: []u8,
+    /// Metadata borrowed from the live turn arena for shared Codex routes.
+    shared_codex: providers.codex_oauth.Selection = .{},
     effort: []u8,
     permission_mode: []u8,
     service_tier: []u8,
@@ -3807,7 +3809,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     var child_env = try buildChildEnv(a);
     defer child_env.deinit();
     const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
-    const oc_route = try providers.openCodeRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &child_env);
+    const oc_route = try providers.opencode_route.routeWithCodexAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &child_env, spec.shared_codex);
     defer if (oc_route) |r| r.deinit(a);
     const route_fp: u64 = if (oc_route) |r| r.fingerprint else 0;
 
@@ -4976,6 +4978,7 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         .thread_id = spec.thread_id,
         .run_id = spec.run_id,
         .settings_json = settings orelse "",
+        .shared_codex = spec.shared_codex,
         .steer = &inbox,
     }, .{ .ctx = sink, .emit_fn = LiveSink.onEvent }, .{ .ctx = &ctx, .cancelled = Ctx.cancelled, .ask = Ctx.ask });
 }
@@ -4990,7 +4993,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     defer probe_env.deinit();
     try auth_probe.applyProfileSetting(a, &probe_env, settings_snap, "pi", "PI_CODING_AGENT_DIR");
     const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
-    const pi_route = try providers.piRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &probe_env);
+    const pi_route = try providers.piRouteWithCodexAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &probe_env, spec.shared_codex);
     defer if (pi_route) |r| r.deinit(a);
     const route_fp: u64 = if (pi_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (pi_route) |r| r.upstream_model else spec.model;
@@ -5340,12 +5343,20 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
     }
 
     if (!sink.outcome.cancelled and !sink.outcome.failed) {
+        var model_arena = std.heap.ArenaAllocator.init(a);
+        defer model_arena.deinit();
+        defer spec.shared_codex = .{};
         const exe_opt: ?[]u8 = blk: {
             const io = std.Io.Threaded.global_single_threaded.io();
             daemon.actor_mu.lockUncancelable(io);
             const pcopy = a.dupe(u8, daemon.probe_json) catch "";
             daemon.actor_mu.unlock(io);
             defer if (pcopy.len > 0) a.free(pcopy);
+            for (providers.codex_oauth_shared_agents) |agent| {
+                if (!std.mem.eql(u8, agent, rt)) continue;
+                spec.shared_codex = providers.codex_oauth.Selection.fromProbe(model_arena.allocator(), pcopy, spec.model, spec.effort);
+                break;
+            }
             break :blk resolveRuntimeExeAlloc(a, daemon.data_dir, pcopy, rt) catch a.dupe(u8, rt) catch null;
         };
         if (exe_opt) |exe| {
