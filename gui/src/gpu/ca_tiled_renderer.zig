@@ -157,12 +157,36 @@ const InlinePreview = union(enum) {
 
 const TextureKind = enum { upload, canvas, scroll, blur, theme };
 
+/// The UI writes new glyphs only into unoccupied slots. Raster workers finish
+/// synchronously before the next UI update. Only the UI thread owns references.
+/// A resize keeps the old storage alive until the replacement is published.
+const AtlasStorage = struct {
+    pixels: []u8,
+    refs: usize = 1,
+
+    pub fn create(len: usize) !*AtlasStorage {
+        const storage = try alloc.create(AtlasStorage);
+        errdefer alloc.destroy(storage);
+        storage.* = .{ .pixels = try largeAlloc(u8, len) };
+        return storage;
+    }
+
+    pub fn release(self: *AtlasStorage) void {
+        self.refs -= 1;
+        if (self.refs == 0) {
+            largeFree(u8, self.pixels);
+            alloc.destroy(self);
+        }
+    }
+};
+
 pub const ResourceImage = struct {
     width: u32 = 0,
     height: u32 = 0,
 };
 
 pub const ResourceEntry = struct {
+    glyph_atlas: ?*AtlasStorage = null,
     theme_tree: ?*native.CaLayerTree = null,
     data: []u8 = &.{},
     stride: usize = 0,
@@ -186,7 +210,8 @@ pub const ResourceEntry = struct {
     }
 
     fn freeData(e: *ResourceEntry) void {
-        largeFree(u8, e.data);
+        if (e.glyph_atlas) |atlas| atlas.release() else largeFree(u8, e.data);
+        e.glyph_atlas = null;
         e.data = &.{};
         e.stride = 0;
         e.materialized_rev = 0;
@@ -360,7 +385,7 @@ pub const Resources = struct {
             break :blk fresh;
         };
         const e = r.textures.getPtr(handle) orelse return error.InvalidTexture;
-        if (e.kind != .upload or e.format != fmt or e.image.width != w or e.image.height != h) return error.InvalidUpload;
+        if (e.glyph_atlas != null or e.kind != .upload or e.format != fmt or e.image.width != w or e.image.height != h) return error.InvalidUpload;
         if (e.preview != null) {
             try e.materializePreview();
             e.freePreview();
@@ -956,7 +981,33 @@ pub const Renderer = struct {
         return try r.resources.upload(old, w, h, fmt, box, bytes, stride);
     }
 
-    /// Atlas.flush exclusively appends glyphs, passing old=0 for a replacement.
+    pub const GlyphStorage = AtlasStorage;
+
+    /// Publish an append-only atlas directly as a CPU texture. New UVs don't
+    /// invalidate existing runs, but replacing the atlas gets a fresh handle.
+    pub fn bindGlyphAtlas(r: *Renderer, atlas: *GlyphStorage, w: u32, h: u32, bpp: u32) !u64 {
+        const format: raster.TextureFormat = switch (bpp) {
+            1 => .r8,
+            4 => .rgba8,
+            else => return error.InvalidUpload,
+        };
+        const stride = @as(usize, w) * bpp;
+        if (w == 0 or h == 0 or atlas.pixels.len / h != stride or atlas.pixels.len % h != 0) return error.InvalidUpload;
+        const handle = try r.resources.insert(.{
+            .kind = .upload,
+            .format = format,
+            .image = .{ .width = w, .height = h },
+            .glyph_atlas = atlas,
+            .data = atlas.pixels,
+            .stride = stride,
+            .revision = 1,
+            .last_frame = r.resources.frame,
+        });
+        atlas.refs += 1;
+        return handle;
+    }
+
+    /// Partial uploads for callers supplying a temporary pixel slice.
     pub fn uploadGlyphAtlas(r: *Renderer, old: u64, w: u32, h: u32, fmt: u32, box: UploadRect, bytes: []const u8, stride: usize) !u64 {
         return r.resources.writeTexture(old, w, h, fmt, box, bytes, stride, .append_glyphs);
     }
