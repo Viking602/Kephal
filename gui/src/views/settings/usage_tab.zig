@@ -1520,9 +1520,9 @@ fn cardBuckets(card: CockpitCard) []const Bucket {
     return q.buckets orelse &.{};
 }
 
-const glass_seg_height: f32 = 31;
-const glass_seg_pad: f32 = 2.5;
-const glass_seg_gap: f32 = 2;
+const glass_seg_height = w.ControlMetrics.regular;
+const glass_seg_pad = w.ControlMetrics.segmentInset(glass_seg_height);
+const glass_seg_gap = w.ControlMetrics.segment_gap;
 
 const GlassChoice = struct {
     label: m.Str,
@@ -1593,25 +1593,18 @@ fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassCh
     const tiles = try c.temp().alloc(w.Rect, choices.len);
     const hits = try c.temp().alloc(w.Interaction, choices.len);
     var x = inner.x;
-    var selected = @min(value, choices.len - 1);
+    const ids = try c.temp().alloc(u64, choices.len);
     for (choices, widths, 0..) |ch, cw, i| {
         const tile_w = cw * shrink + extra;
         const tile = rect(x, inner.y, tile_w, inner.h);
         tiles[i] = tile;
-        const ctrl_id = ch.item_id orelse w.childId(key, i);
-        hits[i] = try c.control(ctrl_id, tile, true);
-        if (hits[i].clicked) {
-            selected = i;
-            c.requestFrame();
-        }
+        ids[i] = ch.item_id orelse w.childId(key, i);
         x = tile.right() + glass_seg_gap;
     }
-
-    const sel = tiles[selected];
-    var pill = try c.elasticPillFor(w.childId(key, 899), selected, rect(sel.x - inner.x, sel.y - inner.y, sel.w, sel.h), true, 0.12, c.focus_visible);
-    pill.x += inner.x;
-    pill.y += inner.y;
-    try ui.glass.paintLiquidActivePill(c, pill, inner.h / 2, 1);
+    const choice = try ui.liquid.choose(c, key, tiles, value, .{ .ids = ids, .hits = hits });
+    const selected = choice.index;
+    if (choice.changed) c.requestFrame();
+    try choice.lens.paint(c, choice.lens.bounds, inner.h / 2, 1);
 
     const pal = c.palette;
     const hov_bg = ui.glass.glassHoverBg(pal);
@@ -1623,6 +1616,8 @@ fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassCh
         if (hit.focused and c.focus_visible) {
             try c.border(tile, tile.h / 2, @splat(0), pal.focus, 1 / c.scale);
         }
+        const content_mark = c.scene.items.items.len;
+        const content_clip = c.scene.clips.items.len;
         const fg = if (active or hit.hovered) pal.text else pal.text_muted;
         if (ch.brand != null or ch.icon != null) {
             const tw = try textWidth(c, ch.label, 12, w.numericWeight(540));
@@ -1640,6 +1635,7 @@ fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassCh
         } else {
             try c.labelWeight(tile, ch.label, 12, w.numericWeight(540), fg, true);
         }
+        choice.lens.magnify(c, tile, content_mark, content_clip);
     }
     return selected;
 }

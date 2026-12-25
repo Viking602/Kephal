@@ -907,6 +907,7 @@ test {
     _ = @import("sandbox_projects.zig");
     _ = @import("project_git.zig");
     _ = @import("settings_modal.zig");
+    _ = @import("appearance_previews.zig");
     _ = model_studio;
     _ = model_picker;
 }

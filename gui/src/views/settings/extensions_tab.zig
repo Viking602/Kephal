@@ -362,10 +362,12 @@ fn cleanStartupCard(p: *Pane, counts: Counts) !void {
     }
     if (items[active_idx].visible) {
         const sel_r = items[active_idx].r;
-        var pill = try c.elasticPillFor(id("ext.lens.pill"), active_idx, rect(sel_r.x - p.body.x, sel_r.y - p.start, sel_r.w, sel_r.h), true, 0.08, c.focus_visible);
+        const pill_motion = try c.liquidPill(id("ext.lens.pill"), active_idx, rect(sel_r.x - p.body.x, sel_r.y - p.start, sel_r.w, sel_r.h), true, 0.08, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty()) {
+            try pill_motion.paint(c, pill, 8, 1);
             try c.border(pill, 8, c.palette.accent_surface, ui.theme.withAlpha(c.palette.accent, 0.36), 1 / c.scale);
         }
     }
@@ -947,7 +949,7 @@ fn ScopePanel(comptime kind: Kind) type {
                 const tile = rect(inner.x, y, inner.w, 28);
                 y += 30;
                 const hit = try c.control(m.keyed(self.key, agent.rid), tile, eligible and !(on and self.count == 1));
-                if (on or hit.hovered) try ui.glass.paintGlassRowHighlight(c, tile, 7, if (on) 1 else 0, 1);
+                try ui.liquid.latch(c, m.keyed(self.key, agent.rid), tile, 7, on, hit);
                 try c.runtimeBrand(agent.rid, rect(tile.x + 7, tile.y + 7, 14, 14), c.palette.text_muted);
                 try c.label(tile.inset(.{ .left = 30, .right = 28 }), agent.label, 12.5, if (eligible) c.palette.text else c.palette.text_subtle, false);
                 if (on) try c.icon(.check, rect(tile.right() - 22, tile.y + 7, 14, 14), c.palette.accent);

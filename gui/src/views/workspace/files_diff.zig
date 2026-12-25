@@ -1429,13 +1429,14 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
             var pill_animating = false;
             if (s.tree_selected_row) |row_i| {
                 const target_pill = rect(4, n(row_i) * row_pitch, list.w - 8, row_pitch - 1);
-                var pill = try c.elasticPillFor(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), target_pill, false, 0.06, c.focus_visible);
+                const pill_motion = try c.liquidPill(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), target_pill, false, 0.06, c.focus_visible);
+                var pill = pill_motion.bounds;
                 if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
                 pill.x += list.x;
                 pill.y += list.y - range.snapped;
                 if (!pill.intersect(list).isEmpty()) {
                     const before_pill = c.scene.items.items.len;
-                    try ui.glass.paintLiquidActivePill(c, pill, 7, 1);
+                    try pill_motion.paint(c, pill, 7, 1);
                     const slice = c.scene.items.items[tree_first..];
                     std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
                 }
@@ -2410,13 +2411,14 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, files: []const rich.dif
     var pill_animating = false;
     if (s.selected_change < row_count) {
         const target_pill = rect(4, n(s.selected_change) * 43, r.w - 8, 42);
-        var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, target_pill, false, 0.06, c.focus_visible);
+        const pill_motion = try c.liquidPill(w.childId(ids.changes, 901), s.selected_change, target_pill, false, 0.06, c.focus_visible);
+        var pill = pill_motion.bounds;
         if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
         pill.x += r.x;
         pill.y += r.y - rows.snapped;
         if (!pill.intersect(r).isEmpty()) {
             const before_pill = c.scene.items.items.len;
-            try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+            try pill_motion.paint(c, pill, 8, 1);
             const slice = c.scene.items.items[list_first..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - list_first);
         }

@@ -807,16 +807,75 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
         _ = try c.caretBlink(id, false, 0, false, false);
     }
     if (before) |hash| result.changed = hash != std.hash.Wyhash.hash(0, e.text());
+    // Exact `INPUT_SHAKE` from `glass-input.tsx`: 200ms 5-step shake [0, -2, 2, -2, 2, 0] px on invalid transition,
+    // plus subtle press `LIGHT` on pointer down.
+    const liquid_mod = @import("liquid.zig");
+    const fx_key = ctx.childId(id, 0x54a5);
+    var shake_dx: f32 = 0;
+    var down_inside = false;
+    var down_at = ctx.Point{ .x = r.x + r.w * 0.5, .y = r.y + r.h * 0.5 };
+    for (c.events.items) |ev| {
+        if (ev.target == id and ev.input == .down) {
+            down_inside = true;
+            down_at = ev.input.down;
+            break;
+        }
+    }
+    var field_light: liquid_mod.LightSample = .{};
+    if (!o.borderless and (o.invalid or down_inside or c.pressed == id or c.fxGet(fx_key) != null)) {
+        const slot = try c.fx(fx_key, .{ .input = .{} });
+        const inf = &slot.payload.input;
+        const shake_trigger = o.invalid and !inf.was_invalid and c.serial > 1 and !c.scheduler.reduce_motion and !c.instant_transition;
+        const dt = slot.stepDelta(c.now, down_inside or shake_trigger);
+        if (shake_trigger) inf.shake_start = c.now;
+        inf.was_invalid = o.invalid;
+        if (down_inside) inf.light.triggerPress(r, down_at, c.now, false, false);
+        const l_act = inf.light.step(c.pressed == id, c.now, dt, c.scheduler.reduce_motion);
+        field_light = inf.light.sample(r, c.palette.dark);
+        const elapsed = c.now - inf.shake_start;
+        const shaking = elapsed >= 0 and elapsed < 0.20 and !c.scheduler.reduce_motion;
+        slot.active = shaking or l_act;
+        if (shaking) {
+            const keys = [_]f32{ 0, -2, 2, -2, 2, 0 };
+            const pos_f = @as(f32, @floatCast(elapsed / 0.20)) * 5.0;
+            const seg: usize = @min(4, @as(usize, @intFromFloat(@floor(pos_f))));
+            const frac = std.math.clamp(pos_f - @as(f32, @floatFromInt(seg)), 0, 1);
+            const ease_in = frac * frac;
+            shake_dx = keys[seg] + (keys[seg + 1] - keys[seg]) * ease_in;
+            c.animateVelocity(240);
+        } else if (l_act) {
+            c.animateVelocity(160);
+        } else if (!o.invalid and c.pressed != id and inf.light.isIdle()) {
+            c.removeFx(fx_key);
+        }
+    }
+    const field_first = c.scene.items.items.len;
+    const field_clip = c.scene.clips.items.len;
+    defer if (@abs(shake_dx) > 0.01) {
+        c.scene.applyPoseAndOpacity(field_first, field_clip, shake_dx * c.scale, 0, 1, 1, 0, 0, 1);
+    };
     if (!o.borderless) {
         const hovered = !o.read_only and (c.hovered == id or (o.trailing_inset > 0 and r.contains(c.pointer) and c.layer.clip.contains(c.pointer)));
         const focused_ring = !o.read_only and result.focused;
-        const fill = glassFieldFill(c.palette, hovered or focused_ring);
-        const edge = glassFieldBorder(c.palette, hovered, focused_ring, o.invalid);
-        if (focused_ring) {
-            const ring_col = if (o.invalid) theme.withAlpha(c.palette.danger, 0.15) else theme.withAlpha(c.palette.accent, 0.15);
-            try c.border(r.inset(.all(-2)), 10, @splat(0), ring_col, 2);
+        const light = try c.tweenInteractive(ctx.childId(id, 0xF1ED), if (focused_ring) 1 else 0, 0.16, .easeOutCubic);
+        const fill = theme.mix(glassFieldFill(c.palette, hovered), glassFieldFill(c.palette, true), light);
+        const edge = theme.mix(glassFieldBorder(c.palette, hovered, false, o.invalid), glassFieldBorder(c.palette, hovered, true, o.invalid), light);
+        const radius: f32 = if (multi) 12 else @min(r.h * 0.5, 11);
+        if (light > 0.001) {
+            const ring_col = theme.withAlpha(if (o.invalid) c.palette.danger else c.palette.accent, 0.14 * light);
+            try c.border(r.inset(.all(-1.5)), radius + 1.5, @splat(0), ring_col, 1.5);
         }
-        try c.border(r, 8, fill, edge, 1);
+        try c.border(r, radius, fill, edge, 1 / c.scale);
+        if (!o.invalid and c.palette.glass_level > 0.005 and !theme.system_high_contrast and r.w > 10 and r.h > 10) {
+            const inner = r.inset(.all(0.75));
+            const inner_rad = @max(1, @min(radius - 0.75, inner.h * 0.5));
+            const lvl = @min(1, c.palette.glass_level / 0.6);
+            try c.border(inner, inner_rad, @splat(0), theme.withAlpha(theme.hex(0xffffff), lvl * (if (c.palette.dark) @as(f32, 0.12) else 0.64)), 1 / c.scale);
+            if (hovered or light > 0.01) {
+                try @import("glass.zig").paintControlLens(c, r, radius, 0.16 + 0.22 * light, 0, 0);
+            }
+        }
+        if (field_light.active()) try @import("glass.zig").paintPressLight(c, r, radius, field_light);
     }
     if (clip.isEmpty()) return result;
     try c.scene.pushClip(q, 0);
@@ -931,4 +990,39 @@ pub fn textInput(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options) !Result {
 }
 pub fn textArea(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options) !Result {
     return editor(c, id, r, e, o, true);
+}
+
+test "invalid textInput runs 200ms INPUT_SHAKE and settles cleanly to 0 FPS" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    var ed = Editor.init(t.allocator);
+    defer ed.deinit();
+    const box = ctx.rect(20, 20, 180, 32);
+
+    try c.beginFrame(320, 120, 1, 1.0);
+    _ = try textInput(c, 8801, box, &ed, .{ .invalid = false });
+    _ = try c.finishFrame(false);
+
+    // Transitioning invalid false -> true starts the 200ms horizontal shake.
+    try c.beginFrame(320, 120, 1, 1.05);
+    _ = try textInput(c, 8801, box, &ed, .{ .invalid = true });
+    _ = try c.finishFrame(false);
+
+    var saw_shake = false;
+    for (1..10) |i| {
+        try c.beginFrame(320, 120, 1, 1.05 + @as(f64, @floatFromInt(i)) * 0.02);
+        _ = try textInput(c, 8801, box, &ed, .{ .invalid = true });
+        for (c.scene.items.items) |it| {
+            if (it.i.transform0[3] != 0 and @abs(it.i.transform0[2]) > 0.2) saw_shake = true;
+        }
+        _ = try c.finishFrame(false);
+    }
+    try t.expect(saw_shake);
+
+    // Past 200ms, shake completes and requests 0 FPS.
+    try c.beginFrame(320, 120, 1, 1.35);
+    _ = try textInput(c, 8801, box, &ed, .{ .invalid = true });
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+    _ = try c.finishFrame(false);
 }

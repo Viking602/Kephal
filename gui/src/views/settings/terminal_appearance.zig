@@ -93,10 +93,25 @@ fn colorHexRow(p: *l.Pane, key: u64, title: m.Str, current: w.Color, swatches: [
     if (anchor.intersect(p.view).isEmpty()) return null;
     const hit = try c.control(w.childId(key, 99), anchor, true);
     const open_now = s.terminal_color_open == key;
-    try c.border(anchor, 8, ui.glass.glassControlBg(c.palette, hit.hovered or open_now), if (open_now) ui.theme.withAlpha(c.palette.accent, 0.75) else if (hit.hovered) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1);
-    try c.border(rect(anchor.x + 8, anchor.y + 6, 16, 16), 4, current, c.palette.border_strong, 1);
-    try c.labelStyled(anchor.inset(.{ .left = 30, .right = 18 }), value, .{ .px = 11.5, .mono = true });
-    try c.icon(.chevron_down, rect(anchor.right() - 17, anchor.y + 9, 10, 10), c.palette.text_subtle);
+    {
+        const press = try w.ButtonPress.begin(c, w.childId(key, 99), hit);
+        defer press.apply(c, anchor);
+        press.trackPointer(c, anchor);
+        try ui.glass.paintSelectPill(
+            c,
+            anchor,
+            hit.hovered,
+            open_now,
+            hit.focused,
+            false,
+            press.lean(c, anchor),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        try c.border(rect(anchor.x + 8, anchor.y + 6, 16, 16), 8, current, c.palette.border_strong, 1);
+        try c.labelStyled(anchor.inset(.{ .left = 30, .right = 20 }), value, .{ .px = 11.5, .mono = true });
+        try c.icon(.chevron_down, rect(anchor.right() - 18, anchor.y + 9, 10, 10), ui.theme.withAlpha(c.palette.text, 0.56));
+    }
     if (hit.clicked) {
         s.terminal_color_open = if (s.terminal_color_open == key) null else key;
         if (s.terminal_color_open == key) try (try s.editor(key, value, false)).setText(value);

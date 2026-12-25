@@ -736,12 +736,13 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
         var tab_x: f32 = 0;
         for (s.panels.items, measured_tabs) |key, layout| {
             if (std.meta.eql(key, cur_sel)) {
-                var pill = try c.elasticPillFor(std.hash.Wyhash.hash(0, "ws.dock.pill"), dockTabId(cur_sel), w.rect(tab_x, tab_y_off, layout.width, tab_h), true, 0.08, c.focus_visible);
+                const pill_motion = try c.liquidPill(std.hash.Wyhash.hash(0, "ws.dock.pill"), dockTabId(cur_sel), w.rect(tab_x, tab_y_off, layout.width, tab_h), true, 0.08, c.focus_visible);
+                var pill = pill_motion.bounds;
                 pill.x += track.x - s.dock_scroll;
                 pill.y += track.y;
                 if (!pill.intersect(clip_rect).isEmpty()) {
                     const before_pill = c.scene.items.items.len;
-                    try ui.glass.paintLiquidActivePill(c, pill, tab_rad, 1);
+                    try pill_motion.paint(c, pill, tab_rad, 1);
                     const slice = c.scene.items.items[track_first..];
                     std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - track_first);
                 }

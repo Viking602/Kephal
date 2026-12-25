@@ -1296,11 +1296,12 @@ fn botUserBubble(f: *b.Frame, key: u64, area: b.R, cap: f32, entry: b.p.Entry, c
     const op = try c.tween(b.keyId(copy_id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if ((show and op < 0.999) or (!show and op > 0.001)) f.s.timeline.live_row_painted = true;
     if (op > 0.01) {
+        const press = try w.ButtonPress.begin(c, copy_id, copy);
+        defer press.apply(c, copy_r);
         if (copy.hovered or copy.focused) {
-            try c.box(copy_r, 7, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
+            try c.box(copy_r, copy_r.h * 0.5, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
         }
-        const base_ink = if (copied) p.ok_text else p.icon_muted;
-        try c.icon(if (copied) .check else .copy, copy_r.inset(.all(6)), b.ui.theme.withAlpha(base_ink, base_ink[3] * op));
+        try w.liquid.iconMorph(c, copy_id, copy_r.inset(.all(6)), .copy, .check, copied, p.icon_muted, p.ok_text, op);
     }
     return bubble.h;
 }
@@ -1448,9 +1449,10 @@ fn botBubble(f: *b.Frame, g: Segment, seg_idx: usize, area: b.R, draw: bool) !f3
     const op = try c.tween(b.keyId(key, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if ((show and op < 0.999) or (!show and op > 0.001)) f.s.timeline.live_row_painted = true;
     if (op > 0.01) {
-        if (hit.hovered or hit.focused) try c.box(ctrl, 7, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
-        const base_ink = if (copied) p.ok_text else p.icon_muted;
-        try c.icon(if (copied) .check else .copy, ctrl.inset(.all(6)), b.ui.theme.withAlpha(base_ink, base_ink[3] * op));
+        const press = try w.ButtonPress.begin(c, key, hit);
+        defer press.apply(c, ctrl);
+        if (hit.hovered or hit.focused) try c.box(ctrl, ctrl.h * 0.5, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
+        try w.liquid.iconMorph(c, key, ctrl.inset(.all(6)), .copy, .check, copied, p.icon_muted, p.ok_text, op);
     }
     return h;
 }
@@ -1588,11 +1590,14 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const op = try c.tween(b.keyId(copy_id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if ((show and op < 0.999) or (!show and op > 0.001)) f.s.timeline.live_row_painted = true;
     if (op > 0.01) {
-        if (copy.hovered or copy.focused) {
-            try c.box(copy_r, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
+        {
+            const press = try w.ButtonPress.begin(c, copy_id, copy);
+            defer press.apply(c, copy_r);
+            if (copy.hovered or copy.focused) {
+                try c.box(copy_r, copy_r.h * 0.5, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
+            }
+            try w.liquid.iconMorph(c, copy_id, rect(copy_r.x + 5.5, copy_r.y + 5.5, 13, 13), .copy, .check, copied, p.icon_muted, p.ok_text, op);
         }
-        const base_ink = if (copied) p.ok_text else p.icon_muted;
-        try c.icon(if (copied) .check else .copy, rect(copy_r.x + 5.5, copy_r.y + 5.5, 13, 13), b.ui.theme.withAlpha(base_ink, base_ink[3] * op));
         if (branch) |h| try paintMessageAction(f, h, branch_r, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), op);
         if (edit) |h| try paintMessageAction(f, h, edit_r, .pencil, f.s.tr("Edit and resend in a new branch", "编辑并在新分支中重新发送"), op);
         if (sent_us) |us| {
@@ -3976,7 +3981,14 @@ fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final
     const show = copied or (!s.suppress_row_hover and rect(r.x, r.y, r.w, height + 26).contains(c.pointer)) or (c.focus_visible and copy.focused);
     const opacity = try c.tween(b.keyId(id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if ((show and opacity < 0.999) or (!show and opacity > 0.001)) s.live_row_painted = true;
-    if (opacity > 0.01) try paintMessageAction(f, copy, area, if (copied) w.IconId.check else w.IconId.copy, f.s.tr("Copy", "复制"), opacity);
+    if (opacity > 0.01) {
+        const press = try w.ButtonPress.begin(c, id, copy);
+        defer press.apply(c, area);
+        if (copy.hovered or copy.focused) {
+            try c.box(area, area.h * 0.5, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * opacity));
+        }
+        try w.liquid.iconMorph(c, id, rect(area.x + 5.5, area.y + 5.5, 13, 13), .copy, .check, copied, c.palette.icon_muted, c.palette.ok_text, opacity);
+    }
     return height + 26;
 }
 
@@ -6893,11 +6905,14 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 const copy_op = (1 - finish.outgoing) * try c.tween(b.keyId(copy_id, "fade"), if (show_copy) 1 else 0, 0.14, .easeOut);
                 if ((show_copy and copy_op < 0.999) or (!show_copy and copy_op > 0.001)) s.live_row_painted = true;
                 if (copy_op > 0.01) {
-                    if (copy.hovered or copy.focused) {
-                        try c.box(copy_rect, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * copy_op));
+                    {
+                        const press = try w.ButtonPress.begin(c, copy_id, copy);
+                        defer press.apply(c, copy_rect);
+                        if (copy.hovered or copy.focused) {
+                            try c.box(copy_rect, copy_rect.h * 0.5, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * copy_op));
+                        }
+                        try w.liquid.iconMorph(c, copy_id, rect(copy_rect.x + 5.5, copy_rect.y + 5.5, 13, 13), .copy, .check, copied, p.icon_muted, p.ok_text, copy_op);
                     }
-                    const base_ink = if (copied) p.ok_text else p.icon_muted;
-                    try c.icon(if (copied) .check else .copy, rect(copy_rect.x + 5.5, copy_rect.y + 5.5, 13, 13), b.ui.theme.withAlpha(base_ink, base_ink[3] * copy_op));
                     if (branch) |bh| try paintMessageAction(f, bh, branch_rect, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), copy_op);
                 }
             }
@@ -7057,43 +7072,59 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
     const side_by_side = button_w + gap + term_w <= width;
     const total_w = button_w + gap + term_w;
     const button = if (side_by_side)
-        rect(cx - total_w / 2, y + 22, button_w, 34)
+        rect(cx - total_w / 2, y + 22, button_w, 36)
     else
-        rect(cx - button_w / 2, y + 22, button_w, 34);
+        rect(cx - button_w / 2, y + 22, button_w, 36);
     const term_btn = if (side_by_side)
-        rect(button.right() + gap, y + 22, term_w, 34)
+        rect(button.right() + gap, y + 22, term_w, 36)
     else
-        rect(cx - term_w / 2, button.bottom() + gap, term_w, 34);
+        rect(cx - term_w / 2, button.bottom() + gap, term_w, 36);
 
     const hit = try c.control(b.id("empty.primary"), button, f.store.connected);
-    const white = b.ui.theme.hex(0xffffff);
-    const tone = if (hit.pressed) b.ui.theme.hex(0) else white;
-    const active = f.store.connected;
-    const tint: f32 = if (active and (hit.hovered or hit.pressed)) 0.08 else 0;
-    const alpha: f32 = if (active) 1 else 0.42;
-    const q = c.pixels(button);
-    if (active) try c.scene.shadow(.{ q[0], q[1] + 2 * c.scale, q[2], q[3] }, 10 * c.scale, b.ui.theme.withAlpha(p.send_grad[0], 0.32), 7 * c.scale, q, false);
-    const quarter = (q[2] + q[3]) / 4;
-    const mid_x = q[0] + q[2] / 2;
-    const mid_y = q[1] + q[3] / 2;
-    try c.scene.gradient(q, 10 * c.scale, false, .{ mid_x - quarter, mid_y - quarter, mid_x + quarter, mid_y + quarter }, &.{
-        .{ .at = 0, .color = b.ui.theme.withAlpha(b.ui.theme.mix(p.send_grad[0], tone, tint), alpha) },
-        .{ .at = 1, .color = b.ui.theme.withAlpha(b.ui.theme.mix(p.send_grad[1], tone, tint), alpha) },
-    });
-    try c.box(rect(button.x + 2, button.y + 0.5, @max(0, button.w - 4), 1), 0.5, b.ui.theme.withAlpha(white, 0.24 * alpha));
-    if (hit.focused and c.focus_visible) try c.border(button, 10, @splat(0), p.focus, 1.5);
-    const ink = b.ui.theme.withAlpha(white, alpha);
-    try c.icon(.plus, rect(button.x + 14, button.y + 9.75, 14.5, 14.5), ink);
-    try c.labelWeight(rect(button.x + 34.5, button.y, @max(0, button.w - 48.5), 34), label, 13, .medium, ink, false);
+    {
+        const press = try w.ButtonPress.begin(c, b.id("empty.primary"), hit);
+        defer press.apply(c, button);
+        if (f.store.connected) press.trackPointer(c, button);
+        try b.ui.glass.paintLiquidButton(
+            c,
+            button,
+            button.h * 0.5,
+            .accent,
+            hit.hovered,
+            hit.pressed,
+            hit.focused,
+            !f.store.connected,
+            press.lean(c, button),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        const ink = b.ui.theme.withAlpha(b.ui.theme.hex(0xffffff), if (f.store.connected) 1 else 0.42);
+        try c.icon(.plus, rect(button.x + 14, button.y + (button.h - 14.5) * 0.5, 14.5, 14.5), ink);
+        try c.labelWeight(rect(button.x + 34.5, button.y, @max(0, button.w - 48.5), button.h), label, 13, .medium, ink, false);
+    }
     if (hit.clicked) try f.emit(.open_project_picker);
 
     const thit = try c.control(b.id("empty.terminal"), term_btn, true);
-    const tbg = if (thit.hovered or thit.pressed) p.surface_hover else p.surface_raised;
-    const trim = if (thit.hovered or thit.pressed) p.border_strong else p.border_subtle;
-    try c.border(term_btn, 10, tbg, trim, 1);
-    if (thit.focused and c.focus_visible) try c.border(term_btn, 10, @splat(0), p.focus, 1.5);
-    try c.icon(.terminal, rect(term_btn.x + 13, term_btn.y + 9.75, 14.5, 14.5), if (thit.hovered) p.text else p.icon_muted);
-    try c.labelWeight(rect(term_btn.x + 33, term_btn.y, @max(0, term_btn.w - 46), 34), term_label, 13, .medium, p.text, false);
+    {
+        const press = try w.ButtonPress.begin(c, b.id("empty.terminal"), thit);
+        defer press.apply(c, term_btn);
+        press.trackPointer(c, term_btn);
+        try b.ui.glass.paintLiquidButton(
+            c,
+            term_btn,
+            term_btn.h * 0.5,
+            .glass,
+            thit.hovered,
+            thit.pressed,
+            thit.focused,
+            false,
+            press.lean(c, term_btn),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        try c.icon(.terminal, rect(term_btn.x + 13, term_btn.y + (term_btn.h - 14.5) * 0.5, 14.5, 14.5), if (thit.hovered) p.text else p.icon_muted);
+        try c.labelWeight(rect(term_btn.x + 33, term_btn.y, @max(0, term_btn.w - 46), term_btn.h), term_label, 13, .medium, p.text, false);
+    }
     if (thit.clicked) try f.emit(.{ .set_surface = .cli });
 }
 
@@ -7112,16 +7143,20 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
     try c.labelWeight(rect(pane.x + 16, y, @max(1, pane.w - 32), 36), headline, 26, .bold, p.text, true);
     y += 46;
 
-    // "Switch project ⌄" pill
+    // "Switch project ⌄" sculpted Liquid Glass pill
     const sw_lbl = f.s.tr("Switch project", "切换项目");
-    const sw_w = @min(col_w * 0.65, 50 + try b.textWidth(c, sw_lbl, 12.5, .medium));
-    const proj_r = rect(cx - sw_w / 2, y, sw_w, 28);
+    const sw_w = @min(col_w * 0.65, 56 + try b.textWidth(c, sw_lbl, 12.5, .medium));
+    const proj_r = rect(cx - sw_w / 2, y, sw_w, 30);
     const p_hit = try c.control(b.id("welcome.project"), proj_r, true);
-    const pill_bg = if (p_hit.hovered) p.surface_hover else b.ui.theme.withAlpha(p.surface_raised, if (p.dark) 0.72 else 0.84);
-    try c.border(proj_r, 14, pill_bg, if (p_hit.focused and c.focus_visible) p.focus else p.border_subtle, 1);
-    try c.icon(.folder_git, rect(proj_r.x + 9, proj_r.y + 7.25, 13.5, 13.5), p.accent);
-    try c.labelWeight(rect(proj_r.x + 27, proj_r.y, @max(0, proj_r.w - 45), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
-    try c.icon(.chevron_down, rect(proj_r.right() - 17, proj_r.y + 8.25, 11.5, 11.5), p.icon_muted);
+    {
+        const press = try w.ButtonPress.begin(c, b.id("welcome.project"), p_hit);
+        defer press.apply(c, proj_r);
+        press.trackPointer(c, proj_r);
+        try b.ui.glass.paintSelectPill(c, proj_r, p_hit.hovered, false, p_hit.focused, false, press.lean(c, proj_r), std.math.clamp(press.amount, 0, 1), press.light);
+        try c.icon(.folder_git, rect(proj_r.x + 11, proj_r.y + 8.25, 13.5, 13.5), p.accent);
+        try c.labelWeight(rect(proj_r.x + 29, proj_r.y, @max(0, proj_r.w - 49), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
+        try c.icon(.chevron_down, rect(proj_r.right() - 19, proj_r.y + 9.25, 11.5, 11.5), b.ui.theme.withAlpha(p.text, 0.56));
+    }
     if (p_hit.clicked) try f.emit(.open_project_picker);
     y += 38;
 

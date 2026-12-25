@@ -805,7 +805,8 @@ fn paintRail(ctx: *MenuCtx, r: Rect) !void {
         }
     }
     if (active_rel) |rel| {
-        var pill = try c.elasticPillFor(w.childId(ctx.key, m.id("rail.pill")), ps.filter, rel, false, 0.08, c.focus_visible);
+        const pill_motion = try c.liquidPill(w.childId(ctx.key, m.id("rail.pill")), ps.filter, rel, false, 0.08, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += r.x;
         pill.y += r.y;
         const pill_clip = rect(r.x, r.y + 2, @max(0, r.w - 1), @max(0, footer_y - (r.y + 2)));
@@ -813,7 +814,7 @@ fn paintRail(ctx: *MenuCtx, r: Rect) !void {
             const before_pill = c.scene.items.items.len;
             try c.scene.pushClip(c.pixels(pill_clip), 0);
             defer c.scene.popClip() catch unreachable;
-            try w.paintLiquidActivePill(c, pill, 8, 1);
+            try pill_motion.paint(c, pill, 8, 1);
             const slice = c.scene.items.items[rail_first..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first);
         }
@@ -842,26 +843,29 @@ fn paintRail(ctx: *MenuCtx, r: Rect) !void {
 fn paintSearchField(c: *w.UiContext, id: u64, r: Rect, ed: *m.Editor, placeholder: Str) !w.EditorResult {
     const pal = c.palette;
     const focused = c.layout.focused == id;
-    const bg = if (pal.dark) ui.theme.withAlpha(pal.surface, 0.72) else ui.theme.withAlpha(ui.theme.hex(0xffffff), 0.80);
-    const bd = if (focused) ui.theme.withAlpha(pal.accent, 0.65) else l.rim(pal);
-    try c.border(r, 8, bg, bd, 1);
-    try c.icon(.search, rect(r.x + 9, r.y + (r.h - 13) / 2, 13, 13), if (focused) pal.accent else pal.icon_muted);
+    const hovered = c.hovered == id or r.contains(c.pointer);
     const has_text = ed.text().len > 0;
-    const clear_w: f32 = if (has_text) 24 else 4;
-    const res = try w.textInput(c, id, rect(r.x + 26, r.y, @max(20, r.w - 26 - clear_w), r.h), ed, .{
+    const clear_id = w.childId(id, 99);
+    const reveal = w.searchClearReveal(c, clear_id, has_text);
+    const drop_d = @min(r.h, 30);
+    const pull = (drop_d + 6) * reveal;
+    const pill_r = rect(r.x, r.y, @max(56, r.w - pull), r.h);
+    try ui.glass.paintSearchPill(c, pill_r, hovered, focused);
+    try c.icon(.search, rect(pill_r.x + 11, pill_r.y + (pill_r.h - 13) / 2, 13, 13), if (focused) pal.accent else pal.icon_muted);
+    const res = try w.textInput(c, id, rect(pill_r.x + 28, pill_r.y, @max(20, pill_r.w - 36), pill_r.h), ed, .{
         .borderless = true,
         .placeholder = placeholder,
         .font = .{ .px = 12.5 },
     });
-    if (has_text) {
-        const xr = rect(r.right() - 22, r.y + (r.h - 18) / 2, 18, 18);
-        if ((try w.iconButton(c, w.childId(id, 99), xr, .x, .{ .icon_size = 11 })).clicked) {
-            try ed.setText("");
-            c.requestFrame();
-            var next = res;
-            next.changed = true;
-            return next;
-        }
+    const clear_slot = rect(r.right() - drop_d, r.y + (r.h - drop_d) * 0.5, drop_d, drop_d);
+    if (try w.searchClearAt(c, clear_id, pill_r.right(), clear_slot, has_text, null, true)) {
+        try ed.setText("");
+        _ = c.layout.setFocus(id);
+        c.requestFrame();
+        var next = res;
+        next.changed = true;
+        next.focused = true;
+        return next;
     }
     return res;
 }
@@ -1192,27 +1196,39 @@ pub const Mark = union(enum) { icon: w.IconId, brand: Str, runtime: Str };
 /// Shared by settings and compact dialog fields.
 pub fn trigger(c: *w.UiContext, key: u64, anchor: Rect, caption: Str, mark: Mark, open: bool) !bool {
     const hit = try c.control(key, anchor, true);
+    const press = try w.ButtonPress.begin(c, key, hit);
+    defer press.apply(c, anchor);
+    press.trackPointer(c, anchor);
     const pal = c.palette;
-    const hover = try c.tween(w.childId(key, 777), if (hit.hovered or open) 1 else 0, 0.15, .softEase);
-    const down = try c.tween(w.childId(key, 778), if (hit.pressed) 1 else 0, 0.10, .softEase);
     const active = try c.tweenInteractive(w.childId(key, 779), if (open) 1 else 0, 0.18, .softEase);
-    const fill = ui.theme.mix(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), hover);
-    const edge = ui.theme.mix(ui.theme.mix(l.rim(pal), pal.border_strong, hover), ui.theme.withAlpha(pal.accent, 0.55), active);
-    try c.border(anchor, 8, ui.theme.mix(fill, pal.surface_pressed, down), if (hit.focused and c.focus_visible) pal.focus else edge, 1);
+    try ui.glass.paintSelectPill(
+        c,
+        anchor,
+        hit.hovered,
+        open,
+        hit.focused,
+        false,
+        press.lean(c, anchor),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
 
-    const icon_r = rect(anchor.x + 9, anchor.y + (anchor.h - 15) / 2, 15, 15);
+    const pad_l = @min(@as(f32, 14), @max(10, anchor.h * 0.40));
+    const pad_r = @min(@as(f32, 13), @max(10, anchor.h * 0.38));
+    const icon_r = rect(anchor.x + pad_l, anchor.y + (anchor.h - 15) / 2, 15, 15);
     switch (mark) {
         .brand => |slug| try c.brandSlug(slug, icon_r, null),
         .runtime => |runtime| try c.runtimeBrand(runtime, icon_r, null),
         .icon => |icon| try c.icon(icon, icon_r, pal.icon_muted),
     }
-    try c.labelStyled(anchor.inset(.{ .left = 30, .right = 24 }), caption, .{
+    try c.labelStyled(anchor.inset(.{ .left = pad_l + 21, .right = pad_r + 18 }), caption, .{
         .px = 12.5,
         .weight = w.numericWeight(520),
         .color = pal.text,
         .ellipsis = true,
     });
-    try l.rotatedIcon(c, .chevron_down, rect(anchor.right() - 20, anchor.y + (anchor.h - 12) / 2, 12, 12), pal.icon_muted, active * std.math.pi);
+    const chev_ink = ui.theme.withAlpha(pal.text, 0.56);
+    try l.rotatedIcon(c, .chevron_down, rect(anchor.right() - pad_r - 12, anchor.y + (anchor.h - 12) / 2, 12, 12), chev_ink, active * std.math.pi);
     for (c.events.items) |event| {
         if (event.target == key and event.input == .key and event.input.key.code == .down) return !open;
     }

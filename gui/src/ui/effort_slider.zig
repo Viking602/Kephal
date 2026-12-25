@@ -31,16 +31,13 @@ fn vendor(runtime: []const u8) Vendor {
     return .agy;
 }
 
-fn spring(comptime duration: f64, comptime bounce: f64) motion.Spring {
-    const frequency = 2 * std.math.pi / duration;
-    return .{ .value = 0, .target = 0, .stiffness = frequency * frequency, .damping = 2 * (1 - bounce) * frequency, .epsilon = 0.0005 };
-}
+const liquid = @import("liquid.zig");
 
 pub const EffortSliderState = struct {
     initialized: bool = false,
     index: usize = 0,
-    position: motion.Spring = spring(0.25, 0.20),
-    press: motion.Spring = spring(0.50, 0.30),
+    position: motion.Spring = liquid.range.motion(0, 0.004),
+    press: motion.Spring = liquid.press.motion(0, 0.008),
     hover: motion.Tween = .init(0, 0, 0, .easeOutCubic),
     ultra: motion.Tween = .init(0, 0, 0, .easeOutCubic),
     stretch: motion.Tween = .init(0, 0, 0, .easeOutCubic),
@@ -90,7 +87,7 @@ fn stateFor(c: *C, id: u64, external: ?*EffortSliderState) !*EffortSliderState {
 }
 fn advanceSpring(c: *C, s: *motion.Spring, target: f32, snap: bool) f32 {
     s.setTarget(target);
-    if (snap or c.scheduler.reduce_motion) s.snap() else if (!c.paused() and s.step(c.dt)) c.animate();
+    if (snap or c.instant_transition or c.scheduler.reduce_motion) s.snap() else if (!c.paused() and s.step(c.dt)) c.animate();
     return @floatCast(s.value);
 }
 fn tween(c: *C, tr: *motion.Tween, target: f32, duration: f64, snap: bool) f32 {
@@ -366,9 +363,27 @@ fn slider(c: *C, id: u64, r: Rect, o: EffortSliderOptions, ticks: []const Rect) 
     const elapsed = now - s.switch_at;
     const pulse: f32 = if (moving and elapsed >= 0 and elapsed < 0.34) @floatCast(@sin(elapsed / 0.34 * std.math.pi) * 0.10) else 0;
     const base = thumb * (1 + 0.03 * hover + 0.06 * press + pulse);
-    const width = base * (1 + stretch * 0.45);
-    const h = base * (1 - stretch * 0.15);
-    try c.box(rect(cx - width / 2, cy - h / 2, width, h), @min(width, h) / 2, alpha(white, opacity));
+    const width = base * (1.42 + stretch * 0.3 + press * 0.36);
+    const h = base * (1 + press * 0.2 - stretch * 0.10);
+    const cap = centered(cx, cy, width, h);
+    const lift = @max(press, stretch);
+    const dx_ptr = c.pointer.x - cx;
+    const dy_ptr = c.pointer.y - cy;
+    const dl_ptr = @sqrt(dx_ptr * dx_ptr + dy_ptr * dy_ptr);
+    const has_ptr = (interaction.hovered or interaction.pressed) and c.pointer.x >= 0 and dl_ptr > 1;
+    const ef_light = try @import("liquid.zig").surfaceLight(c, ui.childId(id, 0xef01), cap, interaction.down, interaction.pressed, if (c.pointer.x >= 0) c.pointer else .{ .x = cx, .y = cy }, false);
+    try @import("glass.zig").paintGlassThumb(c, cap, ramp[1], lift, 2 * pos - 1, opacity);
+    try c.refraction.rail(c, cap, lift, opacity, .{
+        .area = track,
+        .fill = fill,
+        .idle = bg,
+        .active = ramp[1],
+        .refract_ratio = 37.0 / 120.0,
+        .frost_at_rest = 1.0,
+        .cursor_dir = if (has_ptr) .{ dx_ptr / dl_ptr, dy_ptr / dl_ptr } else .{ 0.707, -0.707 },
+        .cursor_mix = if (has_ptr) 0.85 else 0,
+        .light = ef_light,
+    });
     const emblem = thumb * 0.64 * (0.82 + 0.24 * pos + 0.06 * ultra + pulse * 0.9);
     const slug = switch (rt) {
         .codex => "openai",
@@ -616,14 +631,29 @@ fn flowTrack(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !EffortSliderRes
             try c.border(dot, radius, alpha(p.panel_opaque, 0.85), alpha(accent, 0.75), 1.35);
         } else try c.box(dot, radius, if (tx < cx) alpha(white, 0.72) else if (p.dark) alpha(white, 0.25) else alpha(theme.hex(0x0f172a), 0.22));
     }
-    const tw = thumb + stretch * @as(f32, if (compact) 3.5 else 4.5);
-    const th = thumb - stretch * @as(f32, if (compact) 0.8 else 1);
+    const tw = thumb * (1.45 + stretch * 0.55);
+    const th = thumb * (1 + stretch * 0.29);
     const inset = @min(track.w / 2, @max(1.5, (h - th) / 2) + tw / 2);
     const kx = std.math.clamp(cx, track.x + inset, track.right() - inset);
     const cap = centered(kx, cy, tw, th);
     if (hover > 0.01) try c.box(cap.outset(.all(1.5 * hover)), th / 2 + 1.5 * hover, alpha(white, 0.28 * hover));
-    try shadow(c, cap, 1, 3.5, theme.rgba(0, 0, 0, if (p.dark) 0.38 else 0.20));
-    try c.box(cap, th / 2, white);
+    const dx_ptr = c.pointer.x - kx;
+    const dy_ptr = c.pointer.y - cy;
+    const dl_ptr = @sqrt(dx_ptr * dx_ptr + dy_ptr * dy_ptr);
+    const has_ptr = (input.hit.hovered or dragging) and c.pointer.x >= 0 and dl_ptr > 1;
+    const fl_light = try @import("liquid.zig").surfaceLight(c, ui.childId(id, 0xef02), cap, input.hit.down, dragging, if (c.pointer.x >= 0) c.pointer else .{ .x = kx, .y = cy }, false);
+    try @import("glass.zig").paintGlassThumb(c, cap, agent_fill, if (dragging) 1 else @max(stretch, 0.28 * hover), (kx - track.x) * 2 / @max(1, track.w) - 1, 1);
+    try c.refraction.rail(c, cap, stretch, 1, .{
+        .area = track,
+        .fill = fill,
+        .idle = alpha(recessed, base_alpha),
+        .active = mix(to, p.ultra_grad[2], ultra),
+        .refract_ratio = 37.0 / 120.0,
+        .frost_at_rest = 1.0,
+        .cursor_dir = if (has_ptr) .{ dx_ptr / dl_ptr, dy_ptr / dl_ptr } else .{ 0.707, -0.707 },
+        .cursor_mix = if (has_ptr) 0.85 else 0,
+        .light = fl_light,
+    });
     const pip: f32 = if (compact) 3.2 else 4.2;
     const pw = pip + stretch * @as(f32, if (compact) 2 else 2.8);
     const ph = pip - stretch * @as(f32, if (compact) 0.6 else 0.8);

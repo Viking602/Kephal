@@ -1708,13 +1708,22 @@ fn paneBar(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.36, p.glass_level)));
     try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
     const tab_w = @min(140, (bar.w - 8) / number(s.panes.len));
-    for (s.panes, 0..) |pane, i| {
-        const tr_r = w.rect(bar.x + 4 + number(i) * tab_w, bar.y + 3, tab_w - 4, bar.h - 6);
-        const pid = w.childId(pane_tab_base_id, i);
-        const hit = try c.control(pid, tr_r, true);
-        if (pane.active or hit.hovered) try ui.glass.paintGlassRowHighlight(c, tr_r, 6, if (pane.active) 1 else 0, 1);
-        try c.label(tr_r.inset(.symmetric(6, 0)), if (pane.title.len > 0) pane.title else pane.id, 11.5, if (pane.active) p.accent else p.text_muted, true);
-        if (hit.clicked and !pane.active) sink.emit(.{ .terminal_focus_pane = pane.id });
+    if (tab_w <= 4 or s.panes.len == 0) return;
+    const tiles = try c.temp().alloc(w.Rect, s.panes.len);
+    const hits = try c.temp().alloc(w.Interaction, s.panes.len);
+    var current: usize = 0;
+    for (s.panes, tiles, 0..) |pane, *tile, i| {
+        tile.* = w.rect(bar.x + 4 + number(i) * tab_w, bar.y + 3, tab_w - 4, bar.h - 6);
+        if (pane.active) current = i;
+    }
+    const choice = try ui.liquid.choose(c, pane_tab_base_id, tiles, current, .{ .hits = hits, .bar = true });
+    try choice.lens.paint(c, choice.lens.bounds, 7, 1);
+    for (s.panes, tiles, hits, 0..) |pane, tr_r, hit, i| {
+        const active = choice.index == i;
+        if (!active and hit.hovered) try c.box(tr_r, 7, ui.glass.glassHoverBg(p));
+        if (hit.focused and c.focus_visible) try c.border(tr_r, 7, @splat(0), p.focus, 1 / c.scale);
+        try c.label(tr_r.inset(.symmetric(6, 0)), if (pane.title.len > 0) pane.title else pane.id, 11.5, if (active) p.accent else p.text_muted, true);
+        if (active and choice.activated and !pane.active) sink.emit(.{ .terminal_focus_pane = pane.id });
     }
 }
 

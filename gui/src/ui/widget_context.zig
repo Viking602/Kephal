@@ -97,12 +97,20 @@ pub const RectAnim = struct {
     initialized: bool = false,
     from: Rect = .{},
     to: Rect = .{},
-    from_rest_length: f32 = 0,
+    velocity: Rect = .{},
+    rise: f32 = 0,
+    rise_v: f32 = 0,
+    clear: f32 = 0,
+    clear_v: f32 = 0,
+    flex_x: f32 = 0,
+    flex_vx: f32 = 0,
+    flex_y: f32 = 0,
+    flex_vy: f32 = 0,
+    prev_vx: f32 = 0,
+    prev_vy: f32 = 0,
+    was_moving: bool = false,
     start: f64 = 0,
     lead_dur: f64 = 0.18,
-    trail_dur: f64 = 0.274,
-    trail_delay: f64 = 0.016,
-    cross_dur: f64 = 0.23,
     alpha: core.motion.Tween = core.motion.Tween.init(0, 0, 0, .easeOut),
     was_active: bool = false,
     last_key: u64 = 0,
@@ -347,6 +355,7 @@ pub const IslandEntry = struct {
     regions: []Region = &.{},
     mem_ids: []u64 = &.{},
     scroll_ids: []u64 = &.{},
+    fx_ids: []u64 = &.{},
     touched_serial: u64 = 0,
 
     fn deinit(self: *IslandEntry, a: std.mem.Allocator) void {
@@ -354,6 +363,7 @@ pub const IslandEntry = struct {
         if (self.regions.len > 0) a.free(self.regions);
         if (self.mem_ids.len > 0) a.free(self.mem_ids);
         if (self.scroll_ids.len > 0) a.free(self.scroll_ids);
+        if (self.fx_ids.len > 0) a.free(self.fx_ids);
         self.* = .{};
     }
 };
@@ -402,10 +412,13 @@ pub const UiContext = struct {
     animation_marks: u64 = 0,
     recording_mem_ids: std.ArrayList(u64) = .empty,
     recording_scroll_ids: std.ArrayList(u64) = .empty,
+    recording_fx_ids: std.ArrayList(u64) = .empty,
     renderer: ?*draw.gpu.Renderer,
+    refraction: @import("refraction.zig").Pass = .{},
     cache: draw.Cache,
     state: std.AutoHashMapUnmanaged(u64, Memory) = .empty,
     smooth_scrolls: std.AutoHashMapUnmanaged(u64, SmoothScroll) = .empty,
+    liquid_fx: std.AutoHashMapUnmanaged(u64, @import("liquid.zig").FxSlot) = .empty,
     events: std.ArrayList(Routed) = .empty,
     wheels: std.ArrayList(?u64) = .empty,
     focus_stack: std.ArrayList(FocusScope) = .empty,
@@ -468,6 +481,8 @@ pub const UiContext = struct {
     }
     pub fn deinit(c: *UiContext) void {
         if (c.renderer) |r| {
+            c.refraction.reset();
+            c.refraction.trim(r);
             for ([2]u64{ c.text.mask.handle, c.text.color.handle }) |handle| if (handle != 0) r.resources.drop(handle) catch {};
         }
         c.selection.deinit(c.a);
@@ -480,10 +495,12 @@ pub const UiContext = struct {
         while (memories.next()) |m| if (m.effort) |s| c.a.destroy(s);
         c.state.deinit(c.a);
         c.smooth_scrolls.deinit(c.a);
+        c.liquid_fx.deinit(c.a);
         c.clearIslands();
         c.islands.deinit(c.a);
         c.recording_mem_ids.deinit(c.a);
         c.recording_scroll_ids.deinit(c.a);
+        c.recording_fx_ids.deinit(c.a);
         c.pointer_tracks.deinit(c.a);
         c.keep_selections.deinit(c.a);
         c.wheels.deinit(c.a);
@@ -596,6 +613,25 @@ pub const UiContext = struct {
         const slot = try c.state.getOrPut(c.a, id);
         slot.value_ptr.* = .{ .seen = c.serial };
         return slot.value_ptr;
+    }
+    pub fn fx(c: *UiContext, id: u64, default: @import("liquid.zig").FxPayload) !*@import("liquid.zig").FxSlot {
+        if (c.island_recording) try c.recording_fx_ids.append(c.a, id);
+        if (c.liquid_fx.getPtr(id)) |ptr| {
+            ptr.seen = c.serial;
+            return ptr;
+        }
+        const slot = try c.liquid_fx.getOrPut(c.a, id);
+        slot.value_ptr.* = .{ .seen = c.serial, .last_now = c.now, .payload = default };
+        return slot.value_ptr;
+    }
+    pub fn fxGet(c: *UiContext, id: u64) ?*@import("liquid.zig").FxSlot {
+        const ptr = c.liquid_fx.getPtr(id) orelse return null;
+        if (c.island_recording) c.recording_fx_ids.append(c.a, id) catch {};
+        ptr.seen = c.serial;
+        return ptr;
+    }
+    pub fn removeFx(c: *UiContext, id: u64) void {
+        _ = c.liquid_fx.remove(id);
     }
     /// Step a stateful smooth scroll controller stored in `UiContext` by widget `id`.
     /// Drives critically-damped wheel springs, 1:1 trackpad following, and ProMotion VRR cadence,
@@ -718,8 +754,9 @@ pub const UiContext = struct {
         const m = try c.memory(id);
         if (m.spring == null) m.spring = .init(target);
         const s = &m.spring.?;
+        const starting = !s.active;
         s.setTarget(target);
-        if (c.scheduler.reduce_motion or c.instant_transition) s.snap() else if (!c.paused()) _ = s.step(c.dt);
+        if (c.scheduler.reduce_motion or c.instant_transition) s.snap() else if (!c.paused()) _ = s.step(c.transitionDelta(starting));
         if (s.active) c.animate();
         return @floatCast(s.value);
     }
@@ -730,6 +767,12 @@ pub const UiContext = struct {
     pub fn springAmbient(c: *UiContext, id: u64, duration_s: f64, bounce: f64, precision: f64, target: f64) !f32 {
         return c.springCore(id, duration_s, bounce, precision, target, true);
     }
+    // At zero idle FPS, the first input frame's dt includes time spent at
+    // rest. Give new transitions one frame of feedback, while in-flight ones
+    // still catch up to elapsed time after a dropped frame.
+    fn transitionDelta(c: *const UiContext, starting: bool) f64 {
+        return if (starting) @min(c.dt, 1.0 / 60.0) else c.dt;
+    }
     fn springCore(c: *UiContext, id: u64, duration_s: f64, bounce: f64, precision: f64, target: f64, ambient_only: bool) !f32 {
         const m = try c.memory(id);
         if (m.spring == null) m.spring = core.motion.Spring.fromDurationBounce(target, duration_s, bounce, precision);
@@ -738,8 +781,9 @@ pub const UiContext = struct {
         s.stiffness = cfg.stiffness;
         s.damping = cfg.damping;
         s.epsilon = cfg.epsilon;
+        const starting = !s.active;
         s.setTarget(target);
-        if (c.scheduler.reduce_motion or c.instant_transition) s.snap() else if (!c.paused()) _ = s.step(c.dt);
+        if (c.scheduler.reduce_motion or c.instant_transition) s.snap() else if (!c.paused()) _ = s.step(c.transitionDelta(starting));
         if (s.active) {
             if (ambient_only) {
                 c.animateAmbient();
@@ -772,6 +816,8 @@ pub const UiContext = struct {
             m.tween = core.motion.Tween.init(target, target, 0, easing);
         }
         const tw = &m.tween.?;
+        // Background fades reflect elapsed time even when a panel is hidden.
+        const starting = interactive and !tw.active and tw.to != target;
         if (tw.to != target) {
             const snap_now = c.instant_transition or (c.scheduler.reduce_motion and !allow_reduce_motion);
             if (snap_now) {
@@ -788,100 +834,27 @@ pub const UiContext = struct {
         if (c.instant_transition or (c.scheduler.reduce_motion and !allow_reduce_motion)) {
             tw.snap();
         } else if (can_step) {
-            _ = tw.step(c.dt);
+            _ = tw.step(c.transitionDelta(starting));
         }
         if (tw.active) {
             if (interactive) c.animate() else c.animateAmbient();
         }
         return @floatCast(tw.value);
     }
-    /// Asymmetric elastic active pill (MyGo `attachElasticPillReactive`: 180ms lead, 16ms+274ms trail, cross-squeeze).
+    const liquid = @import("liquid.zig");
+
     pub fn elasticPill(c: *UiContext, id: u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
-        return c.animatePill(id, null, target, horizontal, max_squeeze, keyboard);
-    }
-    /// Keyed variant of `elasticPill`: layout-only geometry shifts (scroll, resize,
-    /// async reflow) while `key` stays unchanged update bounds directly with zero drift.
-    pub fn elasticPillFor(c: *UiContext, id: u64, key: u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
-        return c.animatePill(id, key, target, horizontal, max_squeeze, keyboard);
+        return (try liquid.travel(c, id, null, target, .{ .horizontal = horizontal, .squeeze = max_squeeze, .keyboard = keyboard })).bounds;
     }
 
-    fn animatePill(c: *UiContext, id: u64, key: ?u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
-        const m = try c.memory(id);
-        if (m.rect_anim == null) m.rect_anim = .{};
-        const a = &m.rect_anim.?;
-        if (!a.initialized or c.scheduler.reduce_motion or c.instant_transition) {
-            a.initialized = true;
-            if (key) |k| a.last_key = k;
-            a.from = target;
-            a.to = target;
-            a.from_rest_length = if (horizontal) target.w else target.h;
-            a.start = c.now - 10;
-            return target;
-        }
-        const changed = if (key) |k| a.last_key != k else @abs(a.to.x - target.x) > 0.5 or @abs(a.to.y - target.y) > 0.5 or @abs(a.to.w - target.w) > 0.5 or @abs(a.to.h - target.h) > 0.5;
-        if (changed) {
-            const current = evalElasticRect(a, c.now, horizontal, max_squeeze);
-            a.from = current.bounds;
-            a.from_rest_length = current.rest_length;
-            a.to = target;
-            if (key) |k| a.last_key = k;
-            a.start = c.now;
-            if (keyboard) {
-                a.lead_dur = 0.125;
-                a.trail_dur = 0.188;
-                a.trail_delay = 0.012;
-                a.cross_dur = 0.160;
-            } else {
-                a.lead_dur = 0.180;
-                a.trail_dur = 0.274;
-                a.trail_delay = 0.016;
-                a.cross_dur = 0.230;
-            }
-        } else if (key != null) {
-            // Track scroll and layout changes without restarting a selection glide.
-            a.to = target;
-        }
-        const elapsed = c.now - a.start;
-        const total = a.trail_delay + a.trail_dur;
-        if (elapsed < total and !c.paused()) {
-            const travel: f64 = std.math.hypot(@as(f64, a.to.x - a.from.x), @as(f64, a.to.y - a.from.y)) +
-                @abs(@as(f64, a.to.w - a.from.w)) + @abs(@as(f64, a.to.h - a.from.h));
-            const progress = std.math.clamp(elapsed / @max(0.05, total), 0.0, 1.0);
-            const curve_gain: f64 = if (progress < 0.45) 2.2 else if (progress < 0.75) 0.9 else 0.25;
-            const speed = travel / @max(0.05, total) * curve_gain;
-            const floor_speed: f64 = if (progress < 0.25) 450.0 else 0.0;
-            c.animateVelocity(@max(speed, floor_speed));
-            return evalElasticRect(a, c.now, horizontal, max_squeeze).bounds;
-        }
-        a.from = a.to;
-        a.from_rest_length = if (horizontal) a.to.w else a.to.h;
-        return a.to;
+    pub fn elasticPillFor(c: *UiContext, id: u64, key: u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !Rect {
+        return (try c.liquidPill(id, key, target, horizontal, max_squeeze, keyboard)).bounds;
     }
-    fn evalElasticRect(a: *const RectAnim, now: f64, horizontal: bool, max_squeeze: f32) struct { bounds: Rect, rest_length: f32 } {
-        const elapsed = @max(0, now - a.start);
-        const lead_t = core.motion.Easing.sample(.softEase, std.math.clamp(elapsed / a.lead_dur, 0, 1));
-        const trail_t = core.motion.Easing.sample(.softEase, std.math.clamp((elapsed - a.trail_delay) / a.trail_dur, 0, 1));
-        const cross_p = std.math.clamp(elapsed / a.cross_dur, 0, 1);
-        const mid: f32 = @floatCast(4.0 * cross_p * (1.0 - cross_p));
-        const sq = max_squeeze * mid;
-        const lt: f32 = @floatCast(lead_t);
-        const tt: f32 = @floatCast(trail_t);
-        const progress = (lt + tt) / 2;
-        const from_x = a.from.x + a.from.w / 2;
-        const from_y = a.from.y + a.from.h / 2;
-        const to_x = a.to.x + a.to.w / 2;
-        const to_y = a.to.y + a.to.h / 2;
-        const cx = std.math.lerp(from_x, to_x, if (horizontal) progress else lt);
-        const cy = std.math.lerp(from_y, to_y, if (horizontal) lt else progress);
-        const travel = @abs(if (horizontal) to_x - from_x else to_y - from_y);
-        const rest = std.math.lerp(a.from_rest_length, if (horizontal) a.to.w else a.to.h, progress);
-        // Carry any visible stretch through a retarget without baking it into the resting size.
-        const carried = ((if (horizontal) a.from.w else a.from.h) - a.from_rest_length) * (1 - progress);
-        const stretch = std.math.clamp(carried + travel * (lt - tt), 0, rest * 0.35);
-        const width = if (horizontal) rest + stretch else std.math.lerp(a.from.w, a.to.w, lt) * (1 - sq);
-        const height = if (horizontal) std.math.lerp(a.from.h, a.to.h, lt) * (1 - sq) else rest + stretch;
-        return .{ .bounds = rect(cx - width / 2, cy - height / 2, width, height), .rest_length = rest };
+
+    pub fn liquidPill(c: *UiContext, id: u64, key: u64, target: Rect, horizontal: bool, max_squeeze: f32, keyboard: bool) !liquid.Pose {
+        return liquid.travel(c, id, key, target, .{ .horizontal = horizontal, .squeeze = max_squeeze, .keyboard = keyboard });
     }
+
     /// Snappy sliding hover/focus highlight inside menus & pickers (70ms/55ms easeOutCubic + crisp alpha).
     pub fn slidingHighlight(c: *UiContext, id: u64, target: ?Rect, keyboard: bool) !struct { r: Rect, alpha: f32 } {
         const m = try c.memory(id);
@@ -1279,6 +1252,9 @@ pub const UiContext = struct {
         for (entry.scroll_ids) |sid| if (c.smooth_scrolls.getPtr(sid)) |s| {
             s.seen = c.serial;
         };
+        for (entry.fx_ids) |fid| if (c.liquid_fx.getPtr(fid)) |f| {
+            f.seen = c.serial;
+        };
         entry.touched_serial = c.serial;
         if (c.profiler.enabled) c.profiler.current_work.island_hits +|= 1;
         return true;
@@ -1290,6 +1266,7 @@ pub const UiContext = struct {
         c.island_image_pending = false;
         c.recording_mem_ids.clearRetainingCapacity();
         c.recording_scroll_ids.clearRetainingCapacity();
+        c.recording_fx_ids.clearRetainingCapacity();
         return .{
             .active = true,
             .id = id,
@@ -1358,6 +1335,7 @@ pub const UiContext = struct {
         if (new_regions.len > 0) entry.regions = try c.a.dupe(Region, new_regions);
         if (c.recording_mem_ids.items.len > 0) entry.mem_ids = try c.a.dupe(u64, c.recording_mem_ids.items);
         if (c.recording_scroll_ids.items.len > 0) entry.scroll_ids = try c.a.dupe(u64, c.recording_scroll_ids.items);
+        if (c.recording_fx_ids.items.len > 0) entry.fx_ids = try c.a.dupe(u64, c.recording_fx_ids.items);
         const slot = try c.islands.getOrPut(c.a, rec.id);
         if (slot.found_existing) {
             slot.value_ptr.*.deinit(c.a);
@@ -1459,6 +1437,7 @@ pub const UiContext = struct {
         c.serial +%= 1;
         c.scale = scale;
         c.viewport = rect(0, 0, draw.number(width) / scale, draw.number(height) / scale);
+        c.refraction.reset();
         c.root.scene.reset(width, height, c.palette.canvas);
         c.root.* = .{ .scene = c.root.scene, .clip = c.viewport };
         c.layer = c.root;
@@ -1494,6 +1473,7 @@ pub const UiContext = struct {
         c.scene = &c.layer.scene;
     }
     fn composite(c: *UiContext, l: *Layer, regions: *std.ArrayList(Region), next_layer_tag: *u16) anyerror!void {
+        try c.refraction.resolve(c, &l.scene);
         const start = regions.items.len;
         const layer_tag = next_layer_tag.*;
         next_layer_tag.* +%= 1;
@@ -1589,6 +1569,7 @@ pub const UiContext = struct {
         try c.wheels.ensureTotalCapacity(c.a, regions.items.len);
         const render_t0 = c.beginLap();
         const mode = if (c.renderer) |r| blk: {
+            c.refraction.trim(r);
             try c.text.prepare(r, c.scene);
             if (effect) |apply| try apply(c);
             break :blk try c.scene.render(r, &c.cache, present);
@@ -1639,6 +1620,10 @@ pub const UiContext = struct {
         var siter = c.smooth_scrolls.iterator();
         while (siter.next()) |entry| if (entry.value_ptr.seen != c.serial) {
             _ = c.smooth_scrolls.remove(entry.key_ptr.*);
+        };
+        var fiter = c.liquid_fx.iterator();
+        while (fiter.next()) |entry| if (entry.value_ptr.seen != c.serial) {
+            _ = c.liquid_fx.remove(entry.key_ptr.*);
         };
         if (c.ime_target) |t| {
             if (c.layout.focused != t.id) c.ime_target = null;
@@ -1835,6 +1820,48 @@ pub const UiContext = struct {
     }
 };
 
+test "new interactions ignore idle time but in-flight transitions catch up after a dropped frame" {
+    const c = try UiContext.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(480, 200, 1, 1);
+    _ = try c.springWith(1, 0.19, 0.12, 0.005, 0);
+    _ = try c.tweenInteractive(2, 0, 0.16, .easeOutCubic);
+    _ = try c.tween(3, 0, 0.16, .easeOutCubic);
+    _ = try c.finishFrame(false);
+
+    try c.beginFrame(480, 200, 1, 3);
+    const press = try c.springWith(1, 0.19, 0.12, 0.005, 1);
+    const reveal = try c.tweenInteractive(2, 1, 0.16, .easeOutCubic);
+    try std.testing.expect(press > 0 and press < 1);
+    try std.testing.expect(reveal > 0 and reveal < 1);
+    try std.testing.expectEqual(1, try c.tween(3, 1, 0.16, .easeOutCubic));
+    _ = try c.finishFrame(false);
+
+    try c.beginFrame(480, 200, 1, 3.8);
+    try std.testing.expectEqual(1, try c.springWith(1, 0.19, 0.12, 0.005, 1));
+    try std.testing.expectEqual(1, try c.tweenInteractive(2, 1, 0.16, .easeOutCubic));
+    try std.testing.expectEqual(0, c.animationRate());
+    _ = try c.finishFrame(false);
+}
+
+test "short selection moves retain more of the resting pill shape" {
+    const c = try UiContext.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(480, 200, 1, 1);
+    const first = rect(0, 0, 64, 28);
+    const near = rect(16, 0, 64, 28);
+    const far = rect(300, 0, 64, 28);
+    _ = try c.elasticPill(1, first, true, 0.15, false);
+    _ = try c.elasticPill(2, first, true, 0.15, false);
+    _ = try c.elasticPill(1, near, true, 0.15, false);
+    _ = try c.elasticPill(2, far, true, 0.15, false);
+    c.now += 0.06;
+    const a = try c.elasticPill(1, near, true, 0.15, false);
+    const b = try c.elasticPill(2, far, true, 0.15, false);
+    try std.testing.expect(a.w > first.w and a.w < b.w);
+    try std.testing.expect(a.h < first.h and a.h > b.h);
+}
+
 test "rail pill bounds stretch on long jumps, including mid-glide reversals and motion snaps" {
     const c = try UiContext.init(std.testing.allocator, null);
     defer c.deinit();
@@ -1851,6 +1878,7 @@ test "rail pill bounds stretch on long jumps, including mid-glide reversals and 
         try std.testing.expect(moving.h > first.h and moving.h <= first.h * 1.35);
         try std.testing.expect(moving.y > first.y and moving.y < last.y);
         const reversed = try c.elasticPill(1, if (forward) first else last, false, 0.05, true);
+        try std.testing.expectApproxEqAbs(moving.w, reversed.w, 0.001);
         try std.testing.expectApproxEqAbs(moving.y, reversed.y, 0.001);
         try std.testing.expectApproxEqAbs(moving.h, reversed.h, 0.001);
     }

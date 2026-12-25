@@ -1161,15 +1161,18 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                         try c.labelWeight(header.inset(.{ .left = 10, .right = @min(header.w - 10, track_w + 46) }), "Mermaid", 12, .medium, p.text, false);
                         if (track_w >= 64) {
                             const seg_w = (track_w - 4) / 2;
-                            for ([_][]const u8{ tr(lang, "Diagram", "图表"), tr(lang, "Code", "源码") }, 0..) |label, i| {
-                                const segment = rect(track.x + 2 + num(i) * seg_w, track.y + 2, seg_w, 20);
-                                const hit = try c.control(w.childId(key, i), segment, true);
-                                if (source == (i == 1)) try ui.glass.paintLiquidActivePill(c, segment, 10, 1) else if (hit.hovered) try c.box(segment, 10, ui.glass.glassHoverBg(p));
-                                try c.labelWeight(segment, label, 11, .medium, p.text, true);
-                                if (hit.clicked) {
-                                    (try c.memory(key)).flag = i == 1;
-                                    c.requestFrame();
-                                }
+                            const tiles = [_]w.Rect{ rect(track.x + 2, track.y + 2, seg_w, 20), rect(track.x + 2 + seg_w, track.y + 2, seg_w, 20) };
+                            const choice = try ui.liquid.choose(c, key, &tiles, @intFromBool(source), .{});
+                            try choice.lens.paint(c, choice.lens.bounds, 10, 1);
+                            for ([_][]const u8{ tr(lang, "Diagram", "图表"), tr(lang, "Code", "源码") }, tiles, 0..) |label, segment, i| {
+                                const item = w.childId(key, i);
+                                if (i != choice.index and c.hovered == item) try c.box(segment, 10, ui.glass.glassHoverBg(p));
+                                if (c.focus_visible and c.layout.focused == item) try c.border(segment, 10, @splat(0), p.focus, 1 / c.scale);
+                                try c.labelWeight(segment, label, 11, .medium, if (i == choice.index) p.text else p.text_muted, true);
+                            }
+                            if (choice.changed) {
+                                (try c.memory(key)).flag = choice.index == 1;
+                                c.requestFrame();
                             }
                         }
                         if ((try w.iconButton(c, w.childId(key, 2), copy, .copy, .{ .tooltip = tr(lang, "Copy code", "复制代码") })).clicked) {

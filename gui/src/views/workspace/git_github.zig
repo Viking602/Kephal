@@ -1254,11 +1254,7 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const all_w = @ceil(all_m.width / c.scale) + 16;
     const all_r = rect(left_x, btn_y, all_w, 26);
     const all_hit = try c.control(id("git.scope.all"), all_r, true);
-    if (all_active) {
-        try ui.glass.paintLiquidActivePill(c, all_r, 7, 1);
-    } else if (all_hit.hovered) {
-        try c.box(all_r, 7, ui.glass.glassHoverBg(p));
-    }
+    try ui.liquid.latch(c, id("git.scope.all"), all_r, 7, all_active, all_hit);
     try c.labelWeight(all_r, all_lbl, 11.5, .medium, if (all_active) p.text else p.text_muted, true);
     if (all_hit.clicked and !all_active) {
         sink.emit(.{ .git_log_query = .{ .branch = "", .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
@@ -2895,7 +2891,9 @@ fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, availab
     };
     var x = area.x;
     try c.box(rect(x, area.bottom() - 1, area.w, 1), 0, p.border);
-    for (labels, 0..) |text, i| {
+    var tiles: [3]w.Rect = undefined;
+    var hits: [3]w.Interaction = @splat(.{});
+    for (&tiles, 0..) |*tile, i| {
         const preferred: f32 = if (lang == .en) switch (i) {
             0 => 104,
             1 => 88,
@@ -2906,19 +2904,24 @@ fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, availab
             else => 118,
         };
         const tw = @min(area.right() - x, if (i == 2) preferred else @min(preferred, area.w / 3));
-        const tab = rect(x, area.y, tw, area.h);
-        const hit = try c.control(w.childId(ids.pr_detail_tabs, i), tab, i == 0 or available);
-        if (hit.clicked and @backingInt(s.pr_detail_tab) != i) {
-            s.pr_detail_tab = @fromBackingInt(@intCast(i));
-            s.detail_offset = 0;
-            s.detail_height = 0;
-            c.requestFrame();
-        }
-        const active = @backingInt(s.pr_detail_tab) == i;
+        tile.* = rect(x + 1, area.y + 3, @max(0, tw - 2), area.h - 6);
+        x += tw;
+    }
+    const enabled: usize = if (available) tiles.len else 1;
+    const choice = try ui.liquid.choose(c, ids.pr_detail_tabs, tiles[0..enabled], @backingInt(s.pr_detail_tab), .{ .bar = true, .hits = hits[0..enabled] });
+    if (choice.activated and choice.changed) {
+        s.pr_detail_tab = @fromBackingInt(@intCast(choice.index));
+        s.detail_offset = 0;
+        s.detail_height = 0;
+        c.requestFrame();
+    }
+    try choice.lens.paint(c, choice.lens.bounds, 10, 1);
+    for (labels, tiles, hits, 0..) |text, tab, hit, i| {
+        if (i >= enabled) _ = try c.control(w.childId(ids.pr_detail_tabs, i), tab, false);
+        const active = choice.index == i;
+        if (hit.focused and c.focus_visible) try c.border(tab, 10, @splat(0), p.focus, 1 / c.scale);
         const color = if (active) p.accent else if (hit.hovered) p.text else p.text_muted;
         try c.labelWeight(tab, text, 12.5, if (active) .semibold else .medium, color, true);
-        if (active) try c.box(rect(tab.x + 5, area.bottom() - 2, tw - 10, 2), 1, p.accent);
-        x += tw;
     }
     var end = area.right();
     for (pr.Reviewers orelse &.{}) |user| {

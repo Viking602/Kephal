@@ -121,7 +121,6 @@ pub const State = struct {
     sel_last_y: f32 = 0,
     sel_last_h: f32 = 36,
     sel_tracked: bool = false,
-    sel_last_thread: u64 = 0,
     cli_glide_row_index: ?usize = null,
     cli_glide_list_rect: b.R = .{},
     cli_glide_painted: bool = false,
@@ -543,16 +542,9 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
     const snapped_scroll = @round(s.list.scroll_y * scale_f64) / scale_f64;
     const scroll_dy = snapped_scroll - s.sel_last_scroll;
     s.sel_last_scroll = snapped_scroll;
+    s.sel_last_y -= @floatCast(scroll_dy);
     const y_id = b.id("sidebar.sel.y");
-    if (scroll_dy != 0) {
-        const ym = try c.memory(y_id);
-        if (ym.spring) |*sp| {
-            sp.value -= scroll_dy;
-            sp.target -= scroll_dy;
-        }
-        s.sel_last_y -= @floatCast(scroll_dy);
-    }
-
+    var lens = w.liquid.Pose{ .bounds = .{} };
     const has_target = s.sel_row_index != null;
     var alpha_val = try c.tween(b.id("sidebar.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
     var pill_y = s.sel_last_y;
@@ -565,14 +557,12 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
         const target_y: f32 = row_top + 1.0;
         const target_h: f32 = @max(10, full_h - 2.0);
         const active_hash = hash(f.store.active_thread);
-        const folding = s.project_folds.count() != 0 or s.overflow_folds.count() != 0;
-        if (!s.sel_tracked or alpha_val <= 0.01 or (folding and s.sel_last_thread == active_hash)) {
-            (try c.memory(y_id)).spring = b.core.motion.Spring.fromDurationBounce(target_y, 0.26, 0.08, 0.25);
-            s.sel_tracked = true;
-        }
-        s.sel_last_thread = active_hash;
-        pill_y = try c.springAmbient(y_id, 0.26, 0.08, 0.25, target_y);
-        pill_h = target_h;
+        if (!s.sel_tracked or alpha_val <= 0.01) (try c.memory(y_id)).rect_anim = null;
+        s.sel_tracked = true;
+        const local_y: f32 = @floatCast(s.list.rowOffset(idx));
+        lens = try c.liquidPill(y_id, active_hash, rect(0, local_y, list_r.w, target_h), false, 0.05, c.focus_visible);
+        pill_y = target_y + (lens.bounds.y - local_y);
+        pill_h = lens.bounds.h;
         s.sel_last_y = pill_y;
         s.sel_last_h = pill_h;
         if (row_h < full_h - 0.25) {
@@ -585,28 +575,31 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
         }
     } else if (alpha_val <= 0.01) {
         s.sel_tracked = false;
-        s.sel_last_thread = 0;
     }
     if (alpha_val > 0.01 and pill_h > 10) {
         const rail = list_r.w < 60;
         const inset_x: f32 = if (rail) 1 else 6;
-        const pill_r = rect(list_r.x + inset_x, pill_y, @max(0, list_r.w - 2 * inset_x), pill_h);
+        const base_w = @max(0, list_r.w - 2 * inset_x);
+        // Apply volume-conserving inward waist compression from `lens.bounds.w` during
+        // vertical glide so the liquid glass capsule visibly flows without ever colliding
+        // with the sidebar walls.
+        const waist = if (lens.bounds.w > 0 and list_r.w > 0) std.math.clamp(lens.bounds.w / list_r.w, 0.96, 1.0) else 1.0;
+        const pill_w = base_w * waist;
+        const pill_r = rect(list_r.x + (list_r.w - pill_w) * 0.5, pill_y, pill_w, pill_h);
         // The list scissor crops the full pill and its shadow as a row scrolls out.
         if (!pill_r.intersect(list_r).isEmpty()) {
-            if ((try c.memory(y_id)).spring) |spring| {
-                if (spring.active) c.scene.moving_column = .{
-                    .first = c.scene.items.items.len,
-                    .right = @intFromFloat(@ceil(list_r.right() * c.scale)),
-                };
-            }
+            if (w.liquid.inFlight(c, y_id)) c.scene.moving_column = .{
+                .first = c.scene.items.items.len,
+                .right = @intFromFloat(@ceil(list_r.right() * c.scale)),
+            };
             if (row_clip) |rc| {
                 const clipped = c.layer.clip.intersect(rc);
                 if (clipped.isEmpty()) return;
                 try c.scene.pushClip(c.pixels(clipped), 0);
                 defer c.scene.popClip() catch unreachable;
-                try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
+                try lens.paint(c, pill_r, 8.5, alpha_val);
             } else {
-                try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
+                try lens.paint(c, pill_r, 8.5, alpha_val);
             }
         }
     }
@@ -1501,7 +1494,13 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
             const tr_r = rect(pop.x + 6, y, pop.w - 12, 30);
             const hit = try c.control(w.childId(b.id("side.rail.flyout.row"), idx), tr_r, true);
             const selected = !f.s.bot_active and b.same(t.ID, f.store.active_thread);
-            if (selected) try b.ui.glass.paintLiquidActivePill(c, tr_r, 8, 1);
+            if (selected) {
+                const lens = try c.liquidPill(b.id("side.rail.flyout.selection"), hash(t.ID), rect(0, tr_r.y - pop.y, tr_r.w, tr_r.h), false, 0.05, c.focus_visible);
+                var pill = lens.bounds;
+                pill.x += tr_r.x;
+                pill.y += pop.y;
+                try lens.paint(c, pill, 8, 1);
+            }
             const rt = @import("model_catalog.zig").canonical(t.Runtime);
             if (rt.len > 0) try c.runtimeBrand(rt, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), null) else try c.icon(.message_square, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), c.palette.icon_muted);
             try c.labelWeight(rect(tr_r.x + 28, tr_r.y, tr_r.w - 36, tr_r.h), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12.5, .regular, c.palette.text, false);
@@ -1721,10 +1720,9 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             }
             const scroll_changed = f.s.side.painted_cli_scroll_y != null and f.s.side.painted_cli_scroll_y.? != f.s.cli_tab_list.scroll_y;
             const scrolling = f.s.cli_tab_list.isActivelyScrolling();
-            const glide_y_active = if ((try c.memory(b.id("cli.tab.sel.y"))).spring) |sp| sp.active else false;
-            const glide_h_active = if ((try c.memory(b.id("cli.tab.sel.h"))).spring) |sp| sp.active else false;
+            const glide_y_active = w.liquid.inFlight(c, b.id("cli.tab.sel.y"));
             const glide_a_active = if ((try c.memory(b.id("cli.tab.sel.alpha"))).tween) |tw| tw.active else false;
-            if ((scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and c.scene.moving_column == null and !glide_y_active and !glide_h_active and !glide_a_active) {
+            if ((scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and c.scene.moving_column == null and !glide_y_active and !glide_a_active) {
                 const eff_hovered: ?u64 = if (suppress_hover) null else c.hovered;
                 var row_hovered: u64 = 0;
                 var row_pressed: u64 = 0;
@@ -1810,7 +1808,7 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         if (b.ui.gpu.tracks_drawables and rows_end > list_first) c.scene.markThreadList(list_first, c.scene.items.items.len);
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
         const scrolling = s.list.isActivelyScrolling();
-        const pill_y_active = if ((try c.memory(b.id("sidebar.sel.y"))).spring) |sp| sp.active else false;
+        const pill_y_active = w.liquid.inFlight(c, b.id("sidebar.sel.y"));
         const pill_a_active = if ((try c.memory(b.id("sidebar.sel.alpha"))).tween) |tw| tw.active else false;
         const live_list = s.wait_phases.count() != 0 or c.scene.moving_column != null;
         if (suppress_hover and (scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and !folding and !s.renaming and (!live_list or b.ui.gpu.tracks_drawables) and !pill_y_active and !pill_a_active) {
@@ -2081,12 +2079,7 @@ fn runningOnlyToggle(f: *b.Frame, right: f32, y: f32, max_w: f32) !f32 {
     const tw = @min(max_w, 18 + try b.textWidth(c, toggle_lbl, 11.5, .medium));
     const toggle_r = rect(right - tw, y, tw, 24);
     const hit = try c.control(b.id("side.running_only"), toggle_r, true);
-    if (s.running_only) {
-        try c.border(toggle_r, 7, b.ui.theme.withAlpha(c.palette.accent_fill, 0.14), b.ui.theme.withAlpha(c.palette.accent_fill, 0.32), 1);
-    } else if (hit.hovered) {
-        try c.box(toggle_r, 7, c.palette.sidebar_row_hover);
-    }
-    if (hit.focused and c.focus_visible) try c.border(toggle_r, 7, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+    try w.liquid.latch(c, b.id("side.running_only"), toggle_r, 7, s.running_only, hit);
     const toggle_ink = if (s.running_only) c.palette.accent else if (hit.hovered) c.palette.text else c.palette.text_subtle;
     try c.labelWeight(toggle_r, toggle_lbl, 11.5, .medium, toggle_ink, true);
     if (hit.clicked) {
@@ -2546,15 +2539,24 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         const search_id = b.id("side.search");
         const focused = c.layout.focused == search_id;
         const field = rect(area.x + 10, y, width - 20, 32);
-        try c.border(field, 9, c.palette.surface, if (focused) c.palette.focus else c.palette.border_subtle, if (focused) 1.25 else 1 / c.scale);
-        try c.icon(.search, rect(field.x + 9, y + (field.h - 15) / 2, 15, 15), c.palette.icon_muted);
-        _ = try w.textInput(c, search_id, rect(field.x + 24, y, @max(0, field.w - 54), 32), &s.search, .{ .borderless = true, .placeholder = f.s.tr("Search threads", "搜索会话") });
-        if ((try w.iconButton(c, b.id("side.search.clear"), rect(field.right() - 28, y + 3, 26, 26), .x, .{})).clicked) {
-            try s.search.setText("");
-            s.search_open = false;
+        const hovered = c.hovered == search_id or field.contains(c.pointer);
+        const has_text = s.search.text().len > 0;
+        const clear_id = b.id("side.search.clear");
+        const drop_d: f32 = 30;
+        const pill_r = rect(field.x, field.y, @max(56, field.w - (drop_d + 6)), field.h);
+        try b.ui.glass.paintSearchPill(c, pill_r, hovered, focused);
+        try c.icon(.search, rect(pill_r.x + 11, pill_r.y + (pill_r.h - 14) / 2, 14, 14), if (focused) c.palette.accent else c.palette.icon_muted);
+        _ = try w.textInput(c, search_id, rect(pill_r.x + 28, pill_r.y, @max(0, pill_r.w - 36), pill_r.h), &s.search, .{ .borderless = true, .placeholder = f.s.tr("Search threads", "搜索会话") });
+        const clear_slot = rect(field.right() - drop_d, field.y + (field.h - drop_d) * 0.5, drop_d, drop_d);
+        if (try w.searchClearAt(c, clear_id, pill_r.right(), clear_slot, true, null, true)) {
+            if (has_text) {
+                try s.search.setText("");
+            } else {
+                s.search_open = false;
+            }
             c.requestFrame();
         }
-        y += 36;
+        y += 38;
     }
     if (chrome.studio_nav) y = try modeNav(f, area, y);
     if (f.s.surface == .desktop) y = try companionSection(f, area, y);
@@ -2664,14 +2666,20 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const settings_w = @min(settings_max_w, 38 + settings_tw);
     const settings_r = rect(area.x + 10, dock_y + 6, settings_w, 32);
     const sv = try c.control(b.id("side.settings"), settings_r, true);
-    if (f.s.settings_open) {
-        try c.border(settings_r, 8.5, b.ui.glass.glassActivePillBg(c.palette), b.ui.theme.withAlpha(c.palette.accent_fill, 0.34), 1);
-    } else if (sv.hovered) {
-        try c.box(settings_r, 8.5, b.ui.glass.glassHoverBg(c.palette));
+    {
+        const press = try w.ButtonPress.begin(c, b.id("side.settings"), sv);
+        defer press.apply(c, settings_r);
+        press.trackPointer(c, settings_r);
+        if (f.s.settings_open) {
+            try b.ui.glass.paintLiquidActivePill(c, settings_r, 16, 1);
+        } else if (sv.hovered or sv.pressed) {
+            try c.border(settings_r, 16, b.ui.glass.glassHoverBg(c.palette), b.ui.glass.glassHoverBorder(c.palette), 1 / c.scale);
+            try press.lens(c, settings_r, 16, 0);
+        }
+        if (sv.focused and c.focus_visible) try c.border(settings_r, 16, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+        try c.icon(.settings, rect(settings_r.x + 9, settings_r.y + 8.5, 15, 15), if (f.s.settings_open) c.palette.accent else if (sv.hovered) c.palette.text else c.palette.icon_muted);
+        try c.labelWeight(rect(settings_r.x + 31.5, settings_r.y, @max(0, settings_r.w - 38), settings_r.h), settings_lbl, 13, .medium, if (f.s.settings_open or sv.hovered) c.palette.text else c.palette.text_muted, false);
     }
-    if (sv.focused and c.focus_visible) try c.border(settings_r, 8.5, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
-    try c.icon(.settings, rect(settings_r.x + 9, settings_r.y + 8.5, 15, 15), if (f.s.settings_open) c.palette.accent else if (sv.hovered) c.palette.text else c.palette.icon_muted);
-    try c.labelWeight(rect(settings_r.x + 31.5, settings_r.y, @max(0, settings_r.w - 38), settings_r.h), settings_lbl, 13, .medium, if (f.s.settings_open or sv.hovered) c.palette.text else c.palette.text_muted, false);
     if (sv.hovered and !sv.focused) {
         const elapsed = c.now - c.hover_since;
         if (elapsed >= 0.5) try w.tooltip(c, settings_r, f.s.tr("Settings (Ctrl+,)", "设置 (Ctrl+,)")) else c.scheduleWake(0.5 - elapsed);

@@ -84,10 +84,12 @@ pub fn modes(p: *l.Pane) !void {
     }
     var ring_r: ?w.Rect = null;
     if (active_frame) |af| {
-        var anim_r = try c.elasticPillFor(m.id("appearance.mode.ring"), active_idx, rect(af.x - p.body.x, af.y - p.start, af.w, af.h), true, 0.04, c.focus_visible);
+        const anim_r_motion = try c.liquidPill(m.id("appearance.mode.ring"), active_idx, rect(af.x - p.body.x, af.y - p.start, af.w, af.h), true, 0.04, c.focus_visible);
+        var anim_r = anim_r_motion.bounds;
         anim_r.x += p.body.x;
         anim_r.y += p.start;
         ring_r = anim_r;
+        if (anim_r_motion.lift > 0.005) try anim_r_motion.paint(c, anim_r, 8, anim_r_motion.lift);
         var shadow = c.pixels(anim_r);
         shadow[1] += 4 * c.scale;
         try c.scene.shadow(shadow, 8 * c.scale, alpha(if (pal.dark) hex(0) else pal.accent, if (pal.dark) 0.40 else 0.16), 6 * c.scale, c.pixels(anim_r), false);
@@ -151,10 +153,11 @@ pub fn themes(p: *l.Pane) !void {
         try c.border(chip, 8, bg, edge, 1 / c.scale);
     }
     if (chips[active_idx]) |sel_chip| {
-        var pill = try c.elasticPillFor(m.id("theme.pill"), active_idx, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        const pill_motion = try c.liquidPill(m.id("theme.pill"), active_idx, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+        if (!pill.intersect(p.view).isEmpty()) try pill_motion.paint(c, pill, 8, 1);
     }
     for (g.presets, 0..) |preset, i| {
         const chip = chips[i] orelse continue;
@@ -192,66 +195,95 @@ fn sky(c: *w.UiContext, r: w.Rect, inks: [4]w.Color) !void {
     });
 }
 
-fn scenic(c: *w.UiContext, r: w.Rect, index: usize, softness: f32) !void {
+fn scenic(c: *w.UiContext, s: *m.SettingsState, r: w.Rect, index: usize, softness: f32) !void {
     const q = c.pixels(r);
     if (r.isEmpty()) return;
     try c.scene.pushClip(q, 6 * c.scale);
     defer c.scene.popClip() catch unreachable;
-    const inks: [4]w.Color = switch (index) {
-        0 => .{ hex(0x19294d), hex(0x747eab), hex(0xf2bd9f), hex(0x6876a4) },
-        1 => .{ hex(0x192448), hex(0x33486f), hex(0x455e83), hex(0x29496b) },
-        else => .{ hex(0x141938), hex(0x3d346d), hex(0x775590), hex(0x2e2452) },
-    };
-    try sky(c, r, inks);
-    if (index == 2) {
-        const center = .{ q[0] + q[2] * 0.52, q[1] + q[3] * 0.52 };
-        for ([_]f32{ 0.34, 0.58, 0.84 }) |radius| {
-            const glow = alpha(hex(0xe1d8ff), 0.45 - softness * 0.30);
-            try c.scene.gradient(q, 0, true, .{ center[0], center[1], radius * q[3] * 1.2, 0 }, &.{
-                .{ .at = 0.79 - softness * 0.22, .color = @splat(0) }, .{ .at = 0.83, .color = glow }, .{ .at = 0.87 + softness * 0.12, .color = @splat(0) },
-            });
-        }
-        for (0..22) |i| {
-            const x = r.x + r.w * l.num((i * 37 + 7) % 97) / 100;
-            const y = r.y + r.h * l.num((i * 23 + 9) % 95) / 100;
-            const size = r.h * (if (i % 4 == 0) @as(f32, 0.036) else 0.019);
-            try c.box(rect(x, y, size, size), size / 2, alpha(hex(0xfff4e8), 0.85 - softness * 0.75));
-        }
+    if (index != 2) {
+        const fade = std.math.clamp(softness, 0, 1);
+        if (fade < 1) try c.scene.glyph(q, try landscape(c, s, index, false), @splat(1), true);
+        if (fade > 0) try c.scene.glyph(q, try landscape(c, s, index, true), .{ 1, 1, 1, fade }, true);
         return;
     }
-    if (index == 0) {
-        try c.scene.gradient(q, 0, true, .{ q[0] + q[2] * 0.72, q[1] + q[3] * 0.34, q[3] * 0.5, 0 }, &.{
-            .{ .at = 0, .color = hex(0xffe5b6) }, .{ .at = 0.12, .color = hex(0xffebcd) }, .{ .at = 0.20 + softness * 0.25, .color = alpha(hex(0xffd6b1), 0.42) }, .{ .at = 1, .color = @splat(0) },
+    try sky(c, r, .{ hex(0x141938), hex(0x3d346d), hex(0x775590), hex(0x2e2452) });
+    const center = .{ q[0] + q[2] * 0.52, q[1] + q[3] * 0.52 };
+    for ([_]f32{ 0.34, 0.58, 0.84 }) |radius| {
+        const glow = alpha(hex(0xe1d8ff), 0.45 - softness * 0.30);
+        try c.scene.gradient(q, 0, true, .{ center[0], center[1], radius * q[3] * 1.2, 0 }, &.{
+            .{ .at = 0.79 - softness * 0.22, .color = @splat(0) }, .{ .at = 0.83, .color = glow }, .{ .at = 0.87 + softness * 0.12, .color = @splat(0) },
         });
     }
-    // Sample the reference wallpaper's ridgelines and silk crests across the thumbnail.
-    // Integral pixel boundaries keep adjacent gradient strips continuous at fractional DPI.
-    const pieces: usize = @intFromFloat(@max(1, @min(80, @floor(q[2]))));
-    for (0..pieces) |i| {
-        const u = (l.num(i) + 0.5) / l.num(pieces);
-        const x = @round(q[0] + q[2] * l.num(i) / l.num(pieces));
-        const next = @round(q[0] + q[2] * l.num(i + 1) / l.num(pieces));
-        const stripe: ui.scene.Rect = .{ x, q[1], next - x, q[3] };
-        const axis: ui.scene.Vec4 = .{ x, q[1], x, q[1] + q[3] };
-        if (index == 0) {
-            const heights = [4]f32{
-                0.52 + 0.075 * @sin(u * 5.4 + 0.6) + 0.032 * @sin(u * 11.7 + 1.9) - 0.04 * @cos(u * 2.8),
-                0.62 + 0.065 * @sin(u * 4.6 + 2.2) + 0.038 * @cos(u * 9.8 + 0.4),
-                0.73 + 0.055 * @cos(u * 5.1 + 1.1) + 0.028 * @sin(u * 13.2 + 2.7),
-                0.84 + 0.045 * @sin(u * 3.9 + 3.0) + 0.020 * @cos(u * 10.5 + 0.9),
-            };
-            for (heights, [_]u24{ 0x6d7894, 0x485979, 0x334463, 0x172640 }) |h, color| {
+    for (0..22) |i| {
+        const x = r.x + r.w * l.num((i * 37 + 7) % 97) / 100;
+        const y = r.y + r.h * l.num((i * 23 + 9) % 95) / 100;
+        const size = r.h * (if (i % 4 == 0) @as(f32, 0.036) else 0.019);
+        try c.box(rect(x, y, size, size), size / 2, alpha(hex(0xfff4e8), 0.85 - softness * 0.75));
+    }
+}
+
+// Rasterize the two strip-based landscapes once per atlas. A sharp and a soft
+// endpoint bound the cache even during a continuous drag or a window resize.
+const thumb_w = 160;
+const thumb_h = 80;
+fn landscape(c: *w.UiContext, s: *m.SettingsState, index: usize, soft: bool) !ui.scene.Rect {
+    bindThumbAtlas(s, c);
+    const key = w.childId(m.id("wallpaper.landscape"), 2 * index + @as(usize, @intFromBool(soft)));
+    if (s.wp_thumb_cache.get(key)) |uv| return uv;
+    try s.wp_thumb_cache.ensureUnusedCapacity(s.allocator, 1);
+    const pixels = try c.temp().alloc(u8, thumb_w * thumb_h * 4);
+    const inks: [4]w.Color = if (index == 0)
+        .{ hex(0x19294d), hex(0x747eab), hex(0xf2bd9f), hex(0x6876a4) }
+    else
+        .{ hex(0x192448), hex(0x33486f), hex(0x455e83), hex(0x29496b) };
+    const softness: f32 = @floatFromInt(@intFromBool(soft));
+    const mix = ui.theme.mix;
+    for (0..thumb_w) |x| {
+        const u = (l.num(x) + 0.5) / thumb_w;
+        const heights = [4]f32{
+            0.52 + 0.075 * @sin(u * 5.4 + 0.6) + 0.032 * @sin(u * 11.7 + 1.9) - 0.04 * @cos(u * 2.8),
+            0.62 + 0.065 * @sin(u * 4.6 + 2.2) + 0.038 * @cos(u * 9.8 + 0.4),
+            0.73 + 0.055 * @cos(u * 5.1 + 1.1) + 0.028 * @sin(u * 13.2 + 2.7),
+            0.84 + 0.045 * @sin(u * 3.9 + 3.0) + 0.020 * @cos(u * 10.5 + 0.9),
+        };
+        const crests = [3]f32{ 0.25 + 0.14 * @sin(u * 4.2 + 0.5), 0.50 + 0.17 * @sin(u * 3.4 + 1.9), 0.76 + 0.13 * @cos(u * 3.9 + 0.8) };
+        for (0..thumb_h) |y| {
+            const v = (l.num(y) + 0.5) / thumb_h;
+            const t = (v + 0.48 * u) / 1.0576;
+            var color = if (t < 0.42) mix(inks[0], inks[1], t / 0.42) else if (t < 0.68) mix(inks[1], inks[2], (t - 0.42) / 0.26) else mix(inks[2], inks[3], (t - 0.68) / 0.32);
+            if (index == 0) {
+                const dx = (u - 0.72) * 2;
+                const dy = v - 0.34;
+                const r = @sqrt(dx * dx + dy * dy) * 2;
+                const edge = 0.20 + 0.25 * softness;
+                const glow = if (r < edge) 1 - 0.58 * std.math.clamp((r - 0.12) / (edge - 0.12), 0, 1) else 0.42 * (1 - r) / (1 - edge);
+                color = mix(color, mix(hex(0xffebcd), hex(0xffd6b1), r / edge), glow);
                 const fade = 0.012 + softness * 0.15;
-                try c.scene.gradient(stripe, 0, false, axis, &.{ .{ .at = h - fade, .color = alpha(hex(color), 0) }, .{ .at = h + fade, .color = hex(color) } });
-            }
-        } else {
-            const crests = [3]f32{ 0.25 + 0.14 * @sin(u * 4.2 + 0.5), 0.50 + 0.17 * @sin(u * 3.4 + 1.9), 0.76 + 0.13 * @cos(u * 3.9 + 0.8) };
-            for (crests, [_]u24{ 0x60f0d5, 0xbca4ff, 0xf5b2a0 }) |h, color| {
+                for (heights, [_]u24{ 0x6d7894, 0x485979, 0x334463, 0x172640 }) |h, ink| {
+                    color = mix(color, hex(ink), 0.5 + (v - h) / (2 * fade));
+                }
+            } else {
                 const span = 0.14 + softness * 0.16;
-                const peak = alpha(hex(color), 0.94 - 0.36 * softness);
-                try c.scene.gradient(stripe, 0, false, axis, &.{ .{ .at = h - span, .color = alpha(hex(color), 0) }, .{ .at = h - 0.026, .color = peak }, .{ .at = h, .color = ui.theme.mix(peak, hex(0xffffff), 0.42 - 0.35 * softness) }, .{ .at = h + span, .color = alpha(hex(color), 0) } });
+                for (crests, [_]u24{ 0x60f0d5, 0xbca4ff, 0xf5b2a0 }) |h, ink| {
+                    const a = (0.94 - 0.36 * softness) * std.math.clamp((v - h + span) / (span - 0.026), 0, 1);
+                    const crest = mix(hex(ink), hex(0xffffff), (0.42 - 0.35 * softness) * std.math.clamp((v - h + 0.026) / 0.026, 0, 1));
+                    color = mix(color, crest, a * (1 - @max(0, v - h) / span));
+                }
             }
+            const off = (y * thumb_w + x) * 4;
+            for (color, 0..) |channel, i| pixels[off + i] = @intFromFloat(@round(channel * 255));
         }
+    }
+    const uv = try c.text.cacheColorRect(thumb_w, thumb_h, pixels);
+    s.wp_thumb_cache.putAssumeCapacity(key, uv);
+    return uv;
+}
+
+fn bindThumbAtlas(s: *m.SettingsState, c: *w.UiContext) void {
+    const engine_addr = @intFromPtr(&c.text);
+    if (s.wp_thumb_engine != engine_addr) {
+        s.wp_thumb_cache.clearRetainingCapacity();
+        s.wp_thumb_engine = engine_addr;
     }
 }
 
@@ -271,11 +303,7 @@ fn wallpaperCaption(c: *w.UiContext, frame: w.Rect, label: m.Str) !void {
 fn cacheThumb(s: *m.SettingsState, c: *w.UiContext, wp: m.CustomWallpaper) !?ui.scene.Rect {
     const rgba = wp.thumbnail_rgba orelse return null;
     if (wp.thumb_w == 0 or wp.thumb_h == 0) return null;
-    const engine_addr = @intFromPtr(&c.text);
-    if (s.wp_thumb_engine != engine_addr) {
-        s.wp_thumb_cache.clearRetainingCapacity();
-        s.wp_thumb_engine = engine_addr;
-    }
+    bindThumbAtlas(s, c);
     const hash = m.keyed(m.id(wp.ref), rgba[0..@min(rgba.len, 64)]);
     if (s.wp_thumb_cache.get(hash)) |uv| return uv;
     const uv = c.text.cacheColorRect(wp.thumb_w, wp.thumb_h, rgba) catch return null;
@@ -293,7 +321,7 @@ fn defaultPercent(kind: PreviewKind) u8 {
     };
 }
 
-pub fn settingsSliderPreview(c: *w.UiContext, r: w.Rect, kind: PreviewKind, value: u8, wallpaper_key: m.Str) !void {
+fn settingsSliderPreview(c: *w.UiContext, s: *m.SettingsState, r: w.Rect, kind: PreviewKind, value: u8, wallpaper_key: m.Str) !void {
     const fraction = l.num(value) / 100;
     const pal = c.palette;
     if (kind == .glass) {
@@ -342,7 +370,7 @@ pub fn settingsSliderPreview(c: *w.UiContext, r: w.Rect, kind: PreviewKind, valu
         try c.labelWeight(tile, "Aa", 10.5, .semibold, pal.text, true);
     } else {
         const preset = l.selected(&wallpapers, wallpaper_key);
-        try scenic(c, r, if (preset == 0) 0 else preset - 1, if (kind == .blur) fraction else 0);
+        try scenic(c, s, r, if (preset == 0) 0 else preset - 1, if (kind == .blur) fraction else 0);
         if (kind == .clarity) {
             const veil = if (pal.dark) hex(0x0b1220) else hex(0xf8fafc);
             const ink = if (pal.dark) hex(0xffffff) else pal.text;
@@ -377,29 +405,7 @@ fn tactileSlider(c: *w.UiContext, key: u64, r: w.Rect, value_pct: i32, default_p
     };
     const pct: u8 = if (next == l.num(clamped) / 100) @intCast(clamped) else @intFromFloat(@round(next * 20) * 5);
     next = l.num(pct) / 100;
-    const pal = c.palette;
-    const cy = r.y + r.h / 2;
-    const track_h: f32 = 4.5;
-    const track_y = cy - track_h / 2;
-    const track_bg = if (pal.dark) alpha(hex(0xffffff), 0.14) else alpha(pal.border_strong, 0.55);
-    try c.box(rect(start, track_y, width, track_h), track_h / 2, track_bg);
-
-    // Subtle default detent tick (e.g. 60% for glass, 25% for blur, 50% for clarity)
-    const def_x = start + width * (l.num(default_pct) / 100);
-    try c.box(rect(def_x - 0.75, track_y - 2.5, 1.5, track_h + 5), 0.75, alpha(pal.text_subtle, 0.45));
-
-    // Active filled track
-    const fill_w = width * next;
-    if (fill_w > 1) try c.box(rect(start, track_y, fill_w, track_h), track_h / 2, pal.accent_fill);
-
-    // Tactile white circular thumb with drop shadow and accent rim
-    const thumb_d: f32 = if (v.pressed) 15 else if (v.hovered) 14.5 else 14;
-    const thumb = rect(start + fill_w - thumb_d / 2, cy - thumb_d / 2, thumb_d, thumb_d);
-    try c.box(rect(thumb.x, thumb.y + 1, thumb.w, thumb.h), thumb_d / 2, alpha(hex(0x0f172a), if (pal.dark) 0.42 else 0.16));
-    const thumb_fill = if (pal.dark) hex(0xf3f6fa) else hex(0xffffff);
-    const thumb_rim = if (v.focused and c.focus_visible) pal.focus else alpha(pal.accent, if (v.hovered or v.pressed) 0.85 else 0.48);
-    try c.border(thumb, thumb_d / 2, thumb_fill, thumb_rim, 1.25);
-
+    try w.paintRange(c, key, v, rect(start, r.y, width, r.h), next, l.num(default_pct) / 100);
     return .{ .changed = pct != clamped, .pct = pct };
 }
 
@@ -437,7 +443,7 @@ pub fn sliderRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, kind: PreviewK
     try c.icon(.rotate_ccw, l.centered(reset_r, 12.5, 12.5), if (is_default) alpha(pal.icon_muted, 0.34) else pal.icon_muted);
 
     try l.numericLabel(c, pct_r, try p.f.fmt("{d}%", .{shown_pct}), 12, pal.text);
-    try settingsSliderPreview(c, swatch, kind, shown_pct, p.f.s.prefs.Wallpaper);
+    try settingsSliderPreview(c, p.f.s, swatch, kind, shown_pct, p.f.s.prefs.Wallpaper);
     if (kind == .glass and shown_pct == 0) {
         const s = p.f.s;
         const fix_lbl = s.local("Restore 60% glass", "恢复 60% 透明");
@@ -468,7 +474,7 @@ fn previewBackdrop(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !void {
     const clarity = pal.wallpaper_clarity;
     const preset_idx = l.selected(&wallpapers, wp);
     if (wp.len > 0 and preset_idx > 0 and m.equal(wallpapers[preset_idx], wp)) {
-        try scenic(c, r, preset_idx - 1, blur);
+        try scenic(c, s, r, preset_idx - 1, blur);
     } else if (wp.len > 0) {
         var painted_custom = false;
         for (s.data.custom_wallpapers) |cw| {
@@ -490,7 +496,7 @@ fn previewBackdrop(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !void {
                 break;
             }
         }
-        if (!painted_custom) try scenic(c, r, 0, blur);
+        if (!painted_custom) try scenic(c, s, r, 0, blur);
     } else {
         const scale = c.scale;
         defer c.scale = scale;
@@ -587,8 +593,9 @@ pub fn wallpaperSection(p: *l.Pane) !void {
     const preview_w: f32 = if (wide) 146 else @min(200, p.body.w);
     const preview_h: f32 = 90;
     const meta_w = if (wide) @max(60, p.body.w - preview_w - 16) else p.body.w;
-    var desc_lines = try c.text.layoutLines(c.temp(), desc_text, .{ .px = 12 * c.scale }, @max(1, meta_w * c.scale), .word, false);
-    defer desc_lines.deinit();
+    var desc_lines_ref = try c.text.layoutLinesReadOnly(c.temp(), desc_text, .{ .px = 12 * c.scale }, @max(1, meta_w * c.scale), .word, false);
+    defer desc_lines_ref.deinit();
+    const desc_lines = desc_lines_ref.get().*;
     const desc_h = desc_lines.metrics.height / c.scale;
     const meta_h = 22 + 5 + desc_h + 10 + 28;
     const hero_h = if (wide) @max(preview_h, meta_h) else preview_h + 12 + meta_h;
@@ -688,7 +695,7 @@ pub fn wallpaperSection(p: *l.Pane) !void {
                     // Preserve the preset artwork's 54-DIP composition inside the taller captioned tile.
                     const art = rect(frame.x, frame.y, frame.w, 50);
                     if (slot > 0) {
-                        try scenic(c, art, slot - 1, 0);
+                        try scenic(c, s, art, slot - 1, 0);
                     } else {
                         const prev_scale = c.scale;
                         defer c.scale = prev_scale;
@@ -965,11 +972,24 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
 
     const trig_in = try c.control(key, trigger, true);
     const open_now = s.font_picker_open == key;
-    const fill = if (trig_in.pressed) pal.surface_pressed else ui.glass.glassControlBg(pal, trig_in.hovered or open_now);
-    const rim = if (trig_in.focused and c.focus_visible) pal.focus else if (open_now) alpha(pal.accent, 0.75) else if (trig_in.hovered) pal.border_strong else ui.glass.glassCardBorder(pal);
-    try c.border(trigger, 8, fill, rim, 1 / c.scale);
-    try c.labelWeight(trigger.inset(.{ .left = 11, .right = 26 }), display, 12.5, .medium, pal.text, false);
-    try c.icon(.chevron_down, rect(trigger.right() - 22, trigger.y + 8, 14, 14), pal.icon_muted);
+    {
+        const press = try w.ButtonPress.begin(c, key, trig_in);
+        defer press.apply(c, trigger);
+        press.trackPointer(c, trigger);
+        try ui.glass.paintSelectPill(
+            c,
+            trigger,
+            trig_in.hovered,
+            open_now,
+            trig_in.focused,
+            false,
+            press.lean(c, trigger),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        try c.labelWeight(trigger.inset(.{ .left = 14, .right = 28 }), display, 12.5, .medium, pal.text, false);
+        try c.icon(.chevron_down, rect(trigger.right() - 24, trigger.y + 8, 13, 13), alpha(pal.text, 0.56));
+    }
 
     if (trig_in.clicked) {
         if (open_now) {
@@ -1146,8 +1166,9 @@ pub fn typographyPreview(p: *l.Pane) !void {
         "At 8 am, the ferry Kephal sails through the mist toward a small island.",
         "清晨 8 点，Kephal 号渡轮穿过薄雾，驶向远处的小岛。",
     );
-    var text = try c.text.layoutLines(c.temp(), prose, .{ .px = chat_px * c.scale }, width, .word, false);
-    defer text.deinit();
+    var text_ref = try c.text.layoutLinesReadOnly(c.temp(), prose, .{ .px = chat_px * c.scale }, width, .word, false);
+    defer text_ref.deinit();
+    var text = text_ref.get().*;
     var code = try c.text.layoutLines(c.temp(), zig_sample, .{ .px = code_px * c.scale, .mono = true, .tnum = true }, width, .word, false);
     defer code.deinit();
     text.line_height = @max(text.line_height, @ceil(chat_px * 1.58 * c.scale));
@@ -1254,22 +1275,7 @@ fn streamRangeSlider(
         frac = @as(f32, @floatFromInt(next_val - min_v)) / span_f;
     }
 
-    const cy = slider_r.y + slider_r.h / 2;
-    const track_h: f32 = 4.5;
-    const track_y = cy - track_h / 2;
-    const track_bg = if (pal.dark) alpha(hex(0xffffff), 0.14) else alpha(pal.border_strong, 0.55);
-    try c.box(rect(start, track_y, width, track_h), track_h / 2, track_bg);
-    const def_x = start + width * (@as(f32, @floatFromInt(default_v - min_v)) / span_f);
-    try c.box(rect(def_x - 0.75, track_y - 2.5, 1.5, track_h + 5), 0.75, alpha(pal.text_subtle, 0.45));
-    const fill_w = width * frac;
-    if (fill_w > 1) try c.box(rect(start, track_y, fill_w, track_h), track_h / 2, pal.accent_fill);
-    const thumb_d: f32 = if (v.pressed) 15 else if (v.hovered) 14.5 else 14;
-    const thumb = rect(start + fill_w - thumb_d / 2, cy - thumb_d / 2, thumb_d, thumb_d);
-    try c.box(rect(thumb.x, thumb.y + 1, thumb.w, thumb.h), thumb_d / 2, alpha(hex(0x0f172a), if (pal.dark) 0.42 else 0.16));
-    const thumb_fill = if (pal.dark) hex(0xf3f6fa) else hex(0xffffff);
-    const thumb_rim = if (v.focused and c.focus_visible) pal.focus else alpha(pal.accent, if (v.hovered or v.pressed) 0.85 else 0.48);
-    try c.border(thumb, thumb_d / 2, thumb_fill, thumb_rim, 1.25);
-
+    try w.paintRange(c, key, v, rect(start, slider_r.y, width, slider_r.h), frac, l.num(default_v - min_v) / span_f);
     const is_default = next_val == default_v;
     const rst = try c.control(w.childId(key, 99), reset_r, !is_default);
     if (rst.clicked and !is_default) next_val = default_v;
@@ -1345,24 +1351,31 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
         var sx = head.x + tw + 12;
         const sample_w_limit = head.right() - 220;
         if (sx + 130 < sample_w_limit) {
+            var slots: [sample_labels.len]w.Rect = undefined;
+            var count: usize = 0;
             for (sample_labels, 0..) |lbl, idx| {
                 const lw = @ceil((try c.text.measure(lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 14;
                 if (sx + lw > sample_w_limit) break;
-                const pill = rect(sx, head.y + 2, lw, 22);
-                const hit = try c.control(w.childId(m.id("stream.preview.sample"), idx), pill, true);
-                const active = pv.sample_mode == idx;
-                if (active) {
-                    try c.border(pill, 11, pal.accent_surface, alpha(pal.accent, 0.36), 1 / c.scale);
-                } else if (hit.hovered) {
-                    try c.border(pill, 11, pal.surface_hover, pal.border_subtle, 1 / c.scale);
-                }
-                try c.labelWeight(pill, lbl, 11, .medium, if (active) pal.accent else pal.text_muted, true);
-                if (hit.clicked and !active) {
-                    pv.sample_mode = @intCast(idx);
+                slots[idx] = rect(sx, head.y + 2, lw, 22);
+                count += 1;
+                sx += lw + 4;
+            }
+            if (count > 0) {
+                const group = m.id("stream.preview.sample");
+                const choice = try ui.liquid.choose(c, group, slots[0..count], pv.sample_mode, .{});
+                if (choice.activated and choice.changed) {
+                    pv.sample_mode = @intCast(choice.index);
                     pv.restart(c.now);
                     c.requestFrame();
                 }
-                sx += lw + 4;
+                if (pv.sample_mode < count) try choice.lens.paint(c, choice.lens.bounds, 11, 1);
+                for (slots[0..count], 0..) |pill, idx| {
+                    const active = pv.sample_mode == idx;
+                    const item = w.childId(group, idx);
+                    if (!active and c.hovered == item) try c.border(pill, 11, pal.surface_hover, pal.border_subtle, 1 / c.scale);
+                    if (c.focus_visible and c.layout.focused == item) try c.border(pill, 11, @splat(0), pal.focus, 1 / c.scale);
+                    try c.labelWeight(pill, sample_labels[idx], 11, .medium, if (active) pal.accent else pal.text_muted, true);
+                }
             }
         }
 
@@ -1394,9 +1407,8 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
         if (rx > sx + 4) {
             const lr = rect(rx, head.y + 2, loop_w, 22);
             const lhit = try c.control(m.id("stream.preview.loop"), lr, true);
-            const lfill = if (pv.loop) pal.accent_surface else if (lhit.hovered) pal.surface_hover else pal.surface;
-            const lrim = if (pv.loop) alpha(pal.accent, 0.36) else pal.border_subtle;
-            try c.border(lr, 11, lfill, lrim, 1 / c.scale);
+            try c.border(lr, 11, pal.surface, pal.border_subtle, 1 / c.scale);
+            try ui.liquid.latch(c, m.id("stream.preview.loop"), lr, 11, pv.loop, lhit);
             try c.labelWeight(lr, loop_lbl, 11, .medium, if (pv.loop) pal.accent else pal.text_muted, true);
             if (lhit.clicked) {
                 pv.loop = !pv.loop;
@@ -1411,9 +1423,8 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
         if (rx > sx + 4) {
             const br = rect(rx, head.y + 2, bw, 22);
             const bhit = try c.control(m.id("stream.preview.bursty"), br, true);
-            const bfill = if (pv.bursty) pal.accent_surface else if (bhit.hovered) pal.surface_hover else pal.surface;
-            const brim = if (pv.bursty) alpha(pal.accent, 0.36) else pal.border_subtle;
-            try c.border(br, 11, bfill, brim, 1 / c.scale);
+            try c.border(br, 11, pal.surface, pal.border_subtle, 1 / c.scale);
+            try ui.liquid.latch(c, m.id("stream.preview.bursty"), br, 11, pv.bursty, bhit);
             try c.labelWeight(br, burst_lbl, 11, .medium, if (pv.bursty) pal.accent else pal.text_muted, true);
             if (bhit.clicked) {
                 pv.bursty = !pv.bursty;
@@ -1455,15 +1466,17 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
 
     var full_prose_h: f32 = 0;
     if (show_prose) {
-        var fp = try c.text.layoutLines(c.temp(), prose_text, prose_spec, width, .word, false);
-        defer fp.deinit();
+        var fp_ref = try c.text.layoutLinesReadOnly(c.temp(), prose_text, prose_spec, width, .word, false);
+        defer fp_ref.deinit();
+        var fp = fp_ref.get().*;
         fp.line_height = @max(fp.line_height, @ceil(chat_px * 1.60 * c.scale));
         full_prose_h = @max(stream.waitFigureSide(chat_px), fp.line_height * l.num(fp.lines.items.len) / c.scale);
     }
     var full_code_h: f32 = 0;
     if (show_code) {
-        var fc = try c.text.layoutLines(c.temp(), zig_sample, code_spec, width, .word, false);
-        defer fc.deinit();
+        var fc_ref = try c.text.layoutLinesReadOnly(c.temp(), zig_sample, code_spec, width, .word, false);
+        defer fc_ref.deinit();
+        var fc = fc_ref.get().*;
         fc.line_height = @max(fc.line_height, @ceil(code_px * 1.50 * c.scale));
         full_code_h = @max(stream.waitFigureSide(chat_px), fc.line_height * l.num(fc.lines.items.len) / c.scale);
     }
@@ -1555,7 +1568,8 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
         } else {
             pv.settled_at = -1;
             status_phase = s.local("Streaming…", "流式输出中…");
-            c.animateAmbient();
+            // Keep glyph transitions smooth without raising the idle or wait-indicator cadence.
+            c.requestFrameRate(.fixed(@min(60, c.refreshRate())));
         }
     }
 
@@ -1567,8 +1581,9 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
     } else {
         if (show_prose) {
             if (prose_shown_len > 0) {
-                var layout = try c.text.layoutLines(c.temp(), prose_text[0..prose_shown_len], prose_spec, width, .word, false);
-                defer layout.deinit();
+                var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), prose_text[0..prose_shown_len], prose_spec, width, .word, false);
+                defer layout_ref.deinit();
+                var layout = layout_ref.get().*;
                 layout.line_height = @max(layout.line_height, @ceil(chat_px * 1.60 * c.scale));
                 const first_glyph = c.scene.items.items.len;
                 try layout.emitGlyphs(c.scene, inner.x * c.scale, cursor_y * c.scale, pal.text);
@@ -1660,10 +1675,11 @@ pub fn streamingTextSection(p: *l.Pane) !void {
         try c.border(chip, 8, bg, edge, 1 / c.scale);
     }
     if (chips[active_idx]) |sel_chip| {
-        var pill = try c.elasticPillFor(m.id("stream.effect.pill"), active_idx, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        const pill_motion = try c.liquidPill(m.id("stream.effect.pill"), active_idx, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+        if (!pill.intersect(p.view).isEmpty()) try pill_motion.paint(c, pill, 8, 1);
     }
     for (stream.Effect.all, 0..) |eff, i| {
         const chip = chips[i] orelse continue;
@@ -1813,4 +1829,64 @@ test "streaming effect buttons stay inside the card and wrap before the caption"
         }
         try t.expect(chips[chips.len - 1].y >= chips[0].bottom() + 8);
     }
+}
+
+test "wallpaper slider reuses bounded artwork through zoom, blur and scroll" {
+    const t = std.testing;
+    const c = try w.UiContext.init(t.allocator, null);
+    defer c.deinit();
+    var s = m.SettingsState.init(t.allocator);
+    defer s.deinit();
+    for (0..101) |i| {
+        const scale: f32 = if (i % 2 == 0) 1 else 2;
+        try c.beginFrame(900, 600, scale, l.num(i) / 60);
+        for (0..2) |preset| {
+            try scenic(c, &s, rect(16 + l.num(preset) * 180, 28 + l.num(i), 120 + l.num(i) / 4, 50), preset, l.num(i) / 100);
+        }
+        try t.expect(c.scene.items.items.len <= 4);
+        _ = try c.finishFrame(false);
+    }
+    try t.expectEqual(4, s.wp_thumb_cache.count());
+}
+
+test "only a visible streaming preview requests 60 Hz, then parks" {
+    const t = std.testing;
+    const Fixture = struct {
+        state: m.SettingsState,
+        hidden: bool = false,
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var f = m.Frame{ .s = &self.state, .c = c };
+            var scroll: m.Scroll = .{};
+            var pane = try l.Pane.begin(&f, view, view.w, m.id("preview.cadence"), &scroll);
+            defer pane.restore();
+            if (self.hidden) pane.y += view.h;
+            const sp = self.state.prefs.streamText();
+            try streamPreviewCard(&pane, sp, streamConfigOf(sp));
+            try pane.finish();
+        }
+    };
+    const tester = try ui.tester.Tester.init(t.allocator, 760, 540, false);
+    defer tester.deinit();
+    var fixture = Fixture{ .state = m.SettingsState.init(t.allocator) };
+    defer fixture.state.deinit();
+    tester.setView(Fixture.draw, &fixture);
+    try tester.frame();
+    try t.expect(tester.ctx.animationRate() <= ui.platform.ambient_frame_hz);
+    try tester.advance(740);
+    try t.expectEqual(@as(u32, 60), tester.ctx.animationRate());
+    fixture.hidden = true;
+    try tester.advance(17);
+    try t.expectEqual(0, tester.ctx.animationRate());
+    fixture.hidden = false;
+    for (0..100) |_| {
+        try tester.advance(100);
+        if (tester.ctx.animationRate() == 0) break;
+    }
+    try t.expect(fixture.state.stream_preview.settled_at >= 0);
+    try t.expectEqual(0, tester.ctx.animationRate());
+    tester.ctx.scheduler.reduce_motion = true;
+    fixture.state.stream_preview.start_at = -1;
+    try tester.advance(17);
+    try t.expectEqual(0, tester.ctx.animationRate());
 }

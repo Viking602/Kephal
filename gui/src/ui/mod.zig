@@ -4,6 +4,7 @@ pub const text = @import("text.zig");
 pub const scene = @import("scene.zig");
 pub const platform = @import("platform");
 pub const icon_renderer = @import("icon_renderer.zig");
+pub const liquid = @import("liquid.zig");
 pub const glass = @import("glass.zig");
 pub const kubai_motion = @import("kubai_motion.zig");
 pub const stream_text = @import("stream_text.zig");
@@ -14,6 +15,10 @@ pub const tester = @import("tester.zig");
 pub const gpu = @import("gpu");
 
 test {
+    _ = widgets;
+    _ = liquid;
+    _ = @import("widget_overlays.zig");
+    _ = glass;
     _ = platform;
     _ = stream_text;
     _ = mermaid;

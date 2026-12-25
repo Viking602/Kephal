@@ -5,6 +5,7 @@ const core = @import("core");
 const ctx = @import("widget_context.zig");
 const theme = ctx.theme;
 const glass = @import("glass.zig");
+pub const liquid = @import("liquid.zig");
 pub const paintThemeBackdrop = glass.paintThemeBackdrop;
 pub const paintGlassOpticalSheen = glass.paintGlassOpticalSheen;
 pub const paintLiquidGlassBevel = glass.paintLiquidGlassBevel;
@@ -145,6 +146,396 @@ fn ring(c: *UiContext, v: Interaction, r: Rect, radius: f32) !void {
 fn square(r: Rect, size: f32) Rect {
     return rect(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size, size);
 }
+
+/// Desktop toolbars keep their compact slots. Form controls use the regular
+/// size wherever the row permits it, without enlarging a caller's hit area.
+pub const ControlMetrics = struct {
+    pub const compact: f32 = 28;
+    pub const dock: f32 = 30;
+    pub const regular: f32 = 32;
+    pub const glass_gap: f32 = 8;
+    pub const segment_gap: f32 = 2;
+
+    pub fn radius(h: f32) f32 {
+        return @min(h / 2, if (h <= 26) @as(f32, 6) else if (h >= 40) @as(f32, 12) else 8);
+    }
+
+    pub fn segmentTrack(area: Rect) Rect {
+        const h = @min(regular, area.h);
+        return rect(area.x, area.y + (area.h - h) / 2, area.w, h);
+    }
+
+    pub fn segmentInset(h: f32) f32 {
+        return if (h < compact) 2 else if (h >= regular) 3 else 2.5;
+    }
+};
+
+/// Transform only the painted face. The layout, menu anchor, tooltip and
+/// pointer capture always use the original rectangle.
+/// Matches `glass-layer.tsx` + `engine.ts` (`SPRINGS.hoverX/hoverY/press`,
+/// `PULL` rubber-band drag + gel bounce, and `LIGHT` + `GLOW` press optics).
+pub const ButtonPress = struct {
+    first: usize = 0,
+    clip: usize = 0,
+    amount: f32 = 0,
+    vertical: f32 = 0,
+    grow_x: f32 = 0,
+    grow_y: f32 = 0,
+    hover: f32 = 0,
+    pull_x: f32 = 0,
+    pull_y: f32 = 0,
+    pull_sx: f32 = 1,
+    pull_sy: f32 = 1,
+    light: liquid.LightSample = .{},
+
+    fn findRegionRect(c: *const UiContext, id: u64) ?Rect {
+        const items = c.layer.regions.items;
+        var i = items.len;
+        const limit = items.len -| 6;
+        while (i > limit) {
+            i -= 1;
+            if (items[i].hit.id == id) return items[i].hit.rect;
+        }
+        return null;
+    }
+
+    pub fn begin(c: *UiContext, id: u64, hit: Interaction) !ButtonPress {
+        var face = ButtonPress{ .first = c.scene.items.items.len, .clip = c.scene.clips.items.len };
+        const key = childId(id, 0xB17E);
+        const fx_key = childId(id, 0xB180);
+        if (!hit.pressed and !hit.clicked and !hit.hovered and !c.state.contains(key) and c.fxGet(fx_key) == null) return face;
+        const snap = c.instant_transition or c.paused();
+        const rm = c.scheduler.reduce_motion;
+        // A recycled list row can appear beneath a stationary pointer
+        // several frames after the original input. Do not replay its entry.
+        const stale = hit.hovered and !hit.pressed and !hit.clicked and c.events.items.len == 0 and
+            (if (c.state.getPtr(key)) |prior| prior.seen + 1 < c.serial else true);
+        const m = try c.memory(key);
+        if (stale) m.tween = .init(1, 1, 0, .linear);
+        if (m.tween == null) m.tween = .init(0, 0, 0, .linear);
+        face.hover = try c.tweenInteractive(key, if (hit.hovered or hit.pressed) 1 else 0, if (hit.hovered) 0.115 else 0.155, .easeOutCubic);
+
+        if (snap or rm) {
+            c.removeFx(fx_key);
+            return face;
+        }
+
+        const slot = try c.fx(fx_key, .{ .button = .{} });
+        const dt = slot.stepDelta(c.now, false);
+        const bf = &slot.payload.button;
+        const r_opt = findRegionRect(c, id);
+
+        if (stale) {
+            bf.grow_x.snap(1);
+            bf.grow_y.snap(1);
+            bf.press.snap(0);
+            bf.pull_x.snap(0);
+            bf.pull_y.snap(0);
+        }
+
+        // Capture pointer-down / keyboard activation for press LIGHT + GLOW and PULL origin.
+        for (c.events.items) |ev| {
+            if (ev.target != id) continue;
+            switch (ev.input) {
+                .down => |p| {
+                    bf.down_x = p.x;
+                    bf.down_y = p.y;
+                    bf.dragging = true;
+                    if (r_opt) |r| bf.light.triggerPress(r, p, c.now, true, false);
+                },
+                .key => |k| if (k.code == .enter or k.code == .space) {
+                    if (r_opt) |r| bf.light.triggerPress(r, .{ .x = r.x + r.w * 0.5, .y = r.y + r.h * 0.5 }, c.now, true, false);
+                },
+                .up, .blur => bf.dragging = false,
+                else => {},
+            }
+        }
+        if (!hit.pressed) bf.dragging = false;
+
+        // Quick tap (keyboard Enter/Space or sub-frame click) kicks the swell spring so
+        // the button visibly grows and settles instead of skipping press motion.
+        if (hit.clicked and bf.press.x < 0.35) {
+            bf.press.v = @max(bf.press.v, 14.0);
+            if (bf.press.x == 0 and dt == 0) bf.press.x = 0.22;
+        }
+
+        const down = hit.pressed;
+        const hov = hit.hovered or down;
+        const press_act = bf.press.step(if (down) 1 else 0, liquid.press, dt, 0.012);
+        const gx_act = bf.grow_x.step(if (hov) 1 else 0, liquid.hover_x, dt, 0.012);
+        const gy_act = bf.grow_y.step(if (hov) 1 else 0, liquid.hover_y, dt, 0.012);
+
+        // Rubber-band gel pull (`PULL` in `engine.ts`).
+        var pull_act = false;
+        if (r_opt) |r| {
+            const long_side = @max(r.w, r.h);
+            const is_small = long_side <= liquid.PullConstants.small_until;
+            var tx: f32 = 0;
+            var ty: f32 = 0;
+            if (down and bf.dragging and c.pointer.x >= 0) {
+                const ox: f32 = if (is_small)
+                    c.pointer.x - bf.down_x
+                else if (c.pointer.x < r.x)
+                    c.pointer.x - r.x
+                else if (c.pointer.x > r.right())
+                    c.pointer.x - r.right()
+                else
+                    0;
+                const oy: f32 = if (is_small)
+                    c.pointer.y - bf.down_y
+                else if (c.pointer.y < r.y)
+                    c.pointer.y - r.y
+                else if (c.pointer.y > r.bottom())
+                    c.pointer.y - r.bottom()
+                else
+                    0;
+                const limit = if (is_small)
+                    liquid.PullConstants.small_reach + liquid.PullConstants.small_reach_per_px * long_side
+                else
+                    @min(liquid.PullConstants.reach_max, liquid.PullConstants.reach + liquid.PullConstants.reach_per_px * long_side);
+                tx = liquid.rubberBand(ox, limit, liquid.PullConstants.resistance);
+                ty = liquid.rubberBand(oy, limit, liquid.PullConstants.resistance);
+            }
+            const pull_law = if (down and bf.dragging)
+                liquid.Response.fromPeriodBounce(liquid.PullConstants.follow_period + liquid.PullConstants.follow_per_px * long_side, 0)
+            else
+                liquid.pull_release;
+            const px_a = bf.pull_x.step(tx, pull_law, dt, 0.06);
+            const py_a = bf.pull_y.step(ty, pull_law, dt, 0.06);
+            pull_act = px_a or py_a;
+
+            const max_st = if (is_small) liquid.PullConstants.small_stretch_max else liquid.PullConstants.stretch_max;
+            const kx = @min(max_st, liquid.PullConstants.stretch * @abs(bf.pull_x.x) / @max(r.w, 1) + liquid.PullConstants.stretch_per_speed * @abs(bf.pull_x.v));
+            const ky = @min(max_st, liquid.PullConstants.stretch * @abs(bf.pull_y.x) / @max(r.h, 1) + liquid.PullConstants.stretch_per_speed * @abs(bf.pull_y.v));
+            face.pull_x = bf.pull_x.x;
+            face.pull_y = bf.pull_y.x;
+            face.pull_sx = (1 + kx) / @sqrt(1 + ky);
+            face.pull_sy = (1 + ky) / @sqrt(1 + kx);
+            face.light = bf.light.sample(r, c.palette.dark);
+        }
+
+        const light_act = bf.light.step(down, c.now, dt, rm);
+        if (r_opt) |r| face.light = bf.light.sample(r, c.palette.dark);
+
+        face.amount = std.math.clamp(bf.press.x, -0.12, 1.15);
+        face.vertical = std.math.clamp(bf.press.x, 0, 1);
+        face.grow_x = std.math.clamp(bf.grow_x.x, -0.35, 1.45);
+        face.grow_y = std.math.clamp(bf.grow_y.x, -0.35, 1.45);
+
+        const any_active = press_act or gx_act or gy_act or pull_act or light_act or (hit.clicked and bf.press.v != 0);
+        slot.active = any_active;
+        if (any_active) {
+            const speed = @max(@abs(bf.press.v) * 24, @max(@abs(bf.grow_x.v) * 20, @max(@abs(bf.grow_y.v) * 20, @max(@abs(bf.pull_x.v), @abs(bf.pull_y.v)))));
+            c.animateVelocity(@max(140, speed));
+        } else if (!hov and !down and bf.press.x == 0 and bf.grow_x.x == 0 and bf.grow_y.x == 0 and bf.pull_x.x == 0 and bf.pull_y.x == 0 and bf.light.isIdle()) {
+            c.removeFx(fx_key);
+        }
+        return face;
+    }
+
+    pub fn trackPointer(self: ButtonPress, c: *UiContext, r: Rect) void {
+        // Only receive intra-control movement while a visible lens responds.
+        // A grouped face can contain two adjacent hit regions.
+        if (self.hover > 0 and !c.paused() and c.palette.glass_level > 0.005 and !theme.system_high_contrast) {
+            var i = c.layer.regions.items.len;
+            while (i > 0) {
+                i -= 1;
+                const region = &c.layer.regions.items[i];
+                const area = region.hit.rect;
+                if (!r.contains(.{ .x = area.x + area.w / 2, .y = area.y + area.h / 2 })) break;
+                if (region.hit.id == c.hovered) {
+                    region.track_pointer = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn lean(self: ButtonPress, c: *const UiContext, r: Rect) f32 {
+        return if (c.scheduler.reduce_motion) 0 else std.math.clamp((c.pointer.x - r.x) * 2 / @max(1, r.w) - 1, -1, 1) * self.hover;
+    }
+
+    pub fn lens(self: ButtonPress, c: *UiContext, r: Rect, radius: f32, rest: f32) !void {
+        self.trackPointer(c, r);
+        try glass.paintControlOptics(c, r, radius, rest + (1 - rest) * self.hover, self.lean(c, r), std.math.clamp(self.amount, 0, 1), self.light);
+    }
+
+    pub fn apply(self: ButtonPress, c: *UiContext, r: Rect) void {
+        self.applyWithStretch(c, r, 0, 1, 1);
+    }
+
+    pub fn applyWithStretch(self: ButtonPress, c: *UiContext, r: Rect, extra_dy: f32, extra_sx: f32, extra_sy: f32) void {
+        if (r.isEmpty()) return;
+        const max_sc = 1 + (2 * liquid.max_grow_px) / @max(r.w, @max(r.h, 1));
+        const press_max = @min(liquid.press_scale, max_sc);
+        const press_k = 1 + (press_max - 1) * self.amount;
+        // Out-of-phase wobbly liquid drop swell on hover (`HOVER_X` 17/0.42 vs `HOVER_Y` 12/0.34).
+        const h_share = 1 - std.math.clamp(self.amount, 0, 1) * 0.55;
+        const gx = @min(@as(f32, 3.6), r.h * liquid.hover_grow) * self.grow_x;
+        const gy = @min(@as(f32, 3.0), r.h * liquid.hover_grow) * self.grow_y;
+        const sx = (press_k + (gx / @max(r.w, 1)) * h_share) * self.pull_sx * extra_sx;
+        const sy = (press_k + (gy / @max(r.h, 1)) * h_share) * self.pull_sy * extra_sy;
+        const tx = self.pull_x;
+        const ty = self.pull_y + extra_dy;
+        const has_tx = @abs(tx) > 0.01 or @abs(ty) > 0.01;
+        const has_sc = @abs(sx - 1) > 0.0008 or @abs(sy - 1) > 0.0008;
+        if (!has_tx and !has_sc) return;
+        c.scene.applyPoseAndOpacity(self.first, self.clip, tx * c.scale, ty * c.scale, sx, sy, (r.x + r.w / 2) * c.scale, (r.y + r.h / 2) * c.scale, 1);
+    }
+};
+
+/// Peek the current pinch-off reveal progress (`0..1`) of a `searchClear` droplet so
+/// search glass pills can smoothly retract their right edge as the circular `×` pinches off.
+pub fn searchClearReveal(c: *UiContext, id: u64, has_text: bool) f32 {
+    if (c.scheduler.reduce_motion or c.instant_transition or c.paused()) return if (has_text) 1 else 0;
+    const fx_key = childId(id, 0xc1eb);
+    if (c.fxGet(fx_key)) |slot| return std.math.clamp(slot.payload.droplet.out.x, 0, 1);
+    return if (has_text and c.serial <= 1) 1 else 0;
+}
+
+/// Give the clear affordance its own gooey droplet pinch-off (`SPRINGS.dropletOut` / `dropletIn`).
+/// The input has already reserved the trailing slot, so its caret and text never scale with the icon.
+pub fn searchClear(c: *UiContext, id: u64, field: Rect, has_text: bool, shortcut: ?[]const u8) !bool {
+    const area = rect(field.right() - 24, field.y + (field.h - 20) / 2, 20, 20);
+    return searchClearAt(c, id, @max(field.x + 12, area.x - 8), area, has_text, shortcut, false);
+}
+
+/// Sculpted circular glass `×` droplet that pinches off from `pill_end_x` into `area`
+/// (`Search · 捏出清除`), melting smoothly back into the search pill when cleared.
+pub fn searchClearAt(c: *UiContext, id: u64, pill_end_x: f32, area: Rect, has_text: bool, shortcut: ?[]const u8, standalone_pill: bool) !bool {
+    const hit = if (has_text) try c.control(id, area, true) else Interaction{};
+    const fx_key = childId(id, 0xc1eb);
+    var reveal: f32 = if (has_text) 1 else 0;
+    if (!c.scheduler.reduce_motion and !c.instant_transition and !c.paused() and (has_text or c.fxGet(fx_key) != null)) {
+        const slot = try c.fx(fx_key, .{ .droplet = .{ .out = .{ .x = if (has_text) 0 else 1 }, .initialized = false } });
+        const dt = slot.stepDelta(c.now, false);
+        const df = &slot.payload.droplet;
+        if (!df.initialized) {
+            df.out.snap(if (c.serial <= 1 and has_text) 1 else 0);
+            df.initialized = true;
+        }
+        const target: f32 = if (has_text) 1 else 0;
+        const law = if (has_text) liquid.droplet_out else liquid.droplet_in;
+        const active = df.out.step(target, law, dt, 0.01);
+        slot.active = active;
+        if (!has_text and df.out.x < 0.008) df.out.snap(0);
+        reveal = std.math.clamp(df.out.x, 0, 1.06);
+        if (active) {
+            c.animateVelocity(@max(140, @abs(df.out.v) * 32));
+        } else if (!has_text and df.out.x == 0) {
+            c.removeFx(fx_key);
+        }
+    } else if (!has_text) {
+        c.removeFx(fx_key);
+    }
+    if (reveal > 0.005) {
+        const vis = std.math.clamp(reveal, 0, 1);
+        const base_d = @min(area.w, area.h);
+        const d = base_d * (0.48 + 0.52 * reveal);
+        const rest_cx = area.x + area.w * 0.5;
+        const start_cx = pill_end_x;
+        const cx = start_cx + (rest_cx - start_cx) * vis;
+        const cy = area.y + area.h * 0.5;
+        const face = rect(cx - d * 0.5, cy - d * 0.5, d, d);
+        const pal = c.palette;
+        if (standalone_pill) {
+            const bridge_tint = if (pal.dark) theme.withAlpha(pal.panel_opaque, 0.72) else theme.withAlpha(theme.hex(0xffffff), 0.88);
+            try c.refraction.droplet(c, pill_end_x, cy, cx, d * 0.46, vis, bridge_tint);
+            const first = c.scene.items.items.len;
+            const clip = c.scene.clips.items.len;
+            const press = if (has_text) try ButtonPress.begin(c, id, hit) else ButtonPress{};
+            defer if (has_text) press.apply(c, face);
+            try glass.paintLiquidButton(c, face, face.h * 0.5, .glass, hit.hovered, hit.pressed, hit.focused, false, press.lean(c, face), std.math.clamp(press.amount, 0, 1), press.light);
+            const icon_scale = 0.45 + 0.55 * vis;
+            const ink = if (hit.hovered or hit.focused) pal.text else pal.icon_muted;
+            try c.icon(.x, square(face, d * 0.44 * icon_scale), theme.withAlpha(ink, vis * ink[3]));
+            if (vis < 0.995) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, cx * c.scale, cy * c.scale, vis);
+        } else {
+            const fill = if (hit.pressed) pal.surface_pressed else if (hit.hovered) pal.surface_hover else pal.text_muted;
+            const drop_fill = theme.withAlpha(fill, vis * (if (hit.hovered) @as(f32, 0.92) else 0.16));
+            try c.refraction.droplet(c, start_cx - 2, cy, cx, d * 0.40, vis, drop_fill);
+            const pill = square(face, d * 0.80);
+            try c.box(pill, pill.h * 0.5, drop_fill);
+            if (vis > 0.15) try glass.paintControlLens(c, pill, pill.h * 0.5, 0.35 * vis, 0, if (hit.pressed) 0.8 else 0);
+            const icon_scale = 0.4 + 0.6 * vis;
+            const ink = if (hit.hovered or hit.focused) pal.text else pal.icon_muted;
+            try c.icon(.x, square(face, d * 0.54 * icon_scale), theme.withAlpha(ink, vis * ink[3]));
+            try ring(c, hit, area, area.h / 2);
+        }
+    } else if (!has_text) {
+        if (shortcut) |label| try keycap(c, rect(area.right() - 50, area.y + (area.h - 20) * 0.5, 47, 20), label);
+    }
+    return hit.clicked;
+}
+
+test "press feedback preserves the target, swells outward on tap, releases and sleeps" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    const area = rect(22, 18, 92, 32);
+    const id = 108;
+    try c.beginFrame(480, 200, 2, 1);
+    const idle = try ButtonPress.begin(c, id, .{});
+    try t.expectEqual(0, idle.amount);
+    try t.expect(!c.state.contains(childId(id, 0xB17E)));
+    _ = try c.finishFrame(false);
+
+    try c.beginFrame(480, 200, 2, 1.016);
+    try c.events.append(c.input_arena.allocator(), .{ .target = id, .input = .{ .key = .{ .code = .enter } } });
+    const hit = try button(c, id, area, .{ .label = "Apply", .variant = .primary });
+    try t.expect(hit.clicked);
+    try t.expectEqual(area, c.layer.regions.items[0].hit.rect);
+    // Authentic Liquid Glass grows/swells on press rather than shrinking.
+    try t.expect(c.scene.items.items[0].i.transform0[0] > 1);
+    _ = try c.finishFrame(false);
+    for (1..75) |i| {
+        try c.beginFrame(480, 200, 2, 1.016 + @as(f64, @floatFromInt(i)) / 60);
+        _ = try button(c, id, area, .{ .label = "Apply", .variant = .primary });
+        _ = try c.finishFrame(false);
+    }
+    try t.expectEqual(0, c.animationRate());
+    try t.expectEqual(1, c.scene.items.items[0].i.transform0[0]);
+    c.scheduler.reduce_motion = true;
+    try c.beginFrame(480, 200, 2, 2);
+    try t.expectEqual(0, (try ButtonPress.begin(c, id, .{ .pressed = true })).amount);
+    try t.expectEqual(0, c.animationRate());
+    _ = try c.finishFrame(false);
+}
+
+test "the switch lifts into a clear capsule without moving either resting centre" {
+    const t = std.testing;
+    const track = rect(11, 13, 41.1, 18);
+    for (0..101) |i| {
+        const pos = num(i) / 100;
+        const rest = switchThumb(track, pos, 0);
+        const held = switchThumb(track, pos, 1);
+        try t.expect(rest.x >= track.x and rest.right() <= track.right());
+        try t.expectApproxEqAbs(@as(f32, 81.0 / 51.0), rest.w / rest.h, 0.001);
+        try t.expectApproxEqAbs(rest.w * 1.55, held.w, 0.001);
+        try t.expectApproxEqAbs(rest.x + rest.w / 2, held.x + held.w / 2, 0.001);
+        try t.expect(held.h > track.h);
+    }
+}
+
+test "slider value has no spring lag and search loses its clear target on dismissal" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    const field = rect(10, 48, 164, 30);
+    for ([_]f32{ 0, 0.25, 0.8, 1 }, 0..) |value, i| {
+        try c.beginFrame(500, 240, 1.5, 1 + @as(f64, @floatFromInt(i)) / 60);
+        c.pressed = 11;
+        try c.events.append(c.input_arena.allocator(), .{ .target = 11, .input = .{ .move = .{ .x = 20 + value * 100, .y = 18 } } });
+        const res = try slider(c, 11, rect(10, 2, 120, 32), 0, .{ .show_value = false });
+        try t.expectApproxEqAbs(value, res.value, 0.0001);
+        const count = c.layer.regions.items.len;
+        const present = i == 1 or i == 2;
+        _ = try searchClear(c, 12, field, present, null);
+        try t.expectEqual(count + @as(usize, @intFromBool(present)), c.layer.regions.items.len);
+        _ = try c.finishFrame(false);
+    }
+}
+
 fn spinner(c: *UiContext, r: Rect, ink: Color) !void {
     const time = if (c.layer.motion_layer == .workbench) c.workbench_time else c.now;
     const phase: usize = if (c.scheduler.reduce_motion) 0 else @intFromFloat(@mod(time * 12, 8));
@@ -158,17 +549,12 @@ fn spinner(c: *UiContext, r: Rect, ink: Color) !void {
 }
 pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
     const v = try c.control(id, r, !p.disabled and !p.loading);
+    const press = try ButtonPress.begin(c, id, v);
+    defer press.apply(c, r);
+    if (!p.disabled) press.trackPointer(c, r);
     const pal = &c.palette;
     const white = theme.hex(0xffffff);
-    const black = theme.hex(0x000000);
-    const radius: f32 = if (p.variant == .accent_pill)
-        r.h / 2
-    else if (r.h <= 26)
-        6
-    else if (r.h >= 34)
-        10
-    else
-        8;
+    const radius = if (p.variant == .accent_pill or r.h >= 28) r.h * 0.5 else ControlMetrics.radius(r.h);
     const font_px: f32 = if (r.h <= 26) 11.5 else if (r.h >= 34) 13 else if (p.variant == .primary) 12.5 else 12;
     const weight: FontWeight = switch (p.variant) {
         .primary, .danger => numericWeight(600),
@@ -187,73 +573,14 @@ pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
         .secondary, .ghost, .subtle => if (v.hovered or v.pressed) pal.text else pal.icon_muted,
     };
     const icon_ink = if (p.disabled) theme.withAlpha(icon_ink_base, icon_ink_base[3] * alpha_mul) else icon_ink_base;
+    const lean = press.lean(c, r);
+    const pressure = std.math.clamp(press.amount, 0, 1);
 
     switch (p.variant) {
-        .primary => {
-            var c0 = pal.send_grad[0];
-            var c1 = pal.send_grad[1];
-            if (!p.disabled) {
-                if (v.pressed) {
-                    c0 = theme.mix(c0, black, 0.08);
-                    c1 = theme.mix(c1, black, 0.08);
-                } else if (v.hovered) {
-                    c0 = theme.mix(c0, white, 0.08);
-                    c1 = theme.mix(c1, white, 0.08);
-                }
-                const q = c.pixels(r);
-                var sh = q;
-                sh[1] += 2 * c.scale;
-                try c.scene.shadow(sh, radius * c.scale, theme.withAlpha(pal.send_grad[0], 0.32), 7 * c.scale, q, false);
-            } else {
-                c0 = theme.withAlpha(c0, alpha_mul);
-                c1 = theme.withAlpha(c1, alpha_mul);
-            }
-            const q = c.pixels(r);
-            const dx = @sin(135.0 * std.math.pi / 180.0);
-            const dy = -@cos(135.0 * std.math.pi / 180.0);
-            const half = (@abs(q[2] * dx) + @abs(q[3] * dy)) / 2;
-            const cx = q[0] + q[2] / 2;
-            const cy = q[1] + q[3] / 2;
-            try c.scene.gradient(q, radius * c.scale, false, .{ cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half }, &.{
-                .{ .at = 0, .color = c0 },
-                .{ .at = 1, .color = c1 },
-            });
-            if (r.w > 4) try c.box(rect(r.x + 2, r.y + 0.5, r.w - 4, 1), 0.5, theme.withAlpha(white, 0.24 * alpha_mul));
-        },
-        .danger => {
-            var fill = pal.danger;
-            if (!p.disabled) {
-                if (v.pressed) {
-                    fill = theme.mix(fill, black, 0.12);
-                } else if (v.hovered) {
-                    fill = theme.mix(fill, white, 0.08);
-                }
-                const q = c.pixels(r);
-                var sh = q;
-                sh[1] += 2 * c.scale;
-                try c.scene.shadow(sh, radius * c.scale, theme.withAlpha(pal.danger, 0.32), 6 * c.scale, q, false);
-            } else {
-                fill = theme.withAlpha(fill, alpha_mul);
-            }
-            try c.box(r, radius, fill);
-        },
-        .secondary => {
-            const fill = if (p.disabled)
-                theme.withAlpha(pal.surface, pal.surface[3] * alpha_mul)
-            else if (v.pressed)
-                pal.surface_pressed
-            else if (v.hovered)
-                pal.surface_hover
-            else
-                pal.surface_raised;
-            const edge = if (p.disabled)
-                theme.withAlpha(pal.border, pal.border[3] * alpha_mul)
-            else if (v.hovered or v.pressed)
-                pal.border_strong
-            else
-                pal.border;
-            try c.border(r, radius, fill, edge, 1);
-        },
+        .primary => try glass.paintLiquidButton(c, r, radius, .accent, v.hovered, v.pressed, v.focused, p.disabled, lean, pressure, press.light),
+        .danger => try glass.paintLiquidButton(c, r, radius, .danger, v.hovered, v.pressed, v.focused, p.disabled, lean, pressure, press.light),
+        .secondary => try glass.paintLiquidButton(c, r, radius, .glass, v.hovered, v.pressed, v.focused, p.disabled, lean, pressure, press.light),
+        .subtle => try glass.paintLiquidButton(c, r, radius, .subtle, v.hovered, v.pressed, v.focused, p.disabled, lean, pressure, press.light),
         .ghost => {
             const fill = if (p.disabled)
                 clear
@@ -265,24 +592,17 @@ pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
                 clear;
             const edge = if (!p.disabled and v.hovered) glass.glassHoverBorder(pal.*) else clear;
             if (fill[3] > 0.001 or edge[3] > 0.001) try c.border(r, radius, fill, edge, 1);
-        },
-        .subtle => {
-            const fill = if (p.disabled)
-                theme.withAlpha(pal.surface, pal.surface[3] * alpha_mul)
-            else if (v.pressed)
-                pal.surface_pressed
-            else
-                glass.glassControlBg(pal.*, v.hovered);
-            const edge = if (!p.disabled and (v.hovered or v.pressed)) glass.glassHoverBorder(pal.*) else clear;
-            try c.border(r, radius, fill, edge, 1);
+            if (!p.disabled) try press.lens(c, r, radius, 0);
+            try ring(c, v, r, radius);
         },
         .accent_pill => {
             const base = pal.accent_surface;
             const fill = if (p.disabled) theme.withAlpha(base, base[3] * alpha_mul) else surface(c, v, base);
-            try c.border(r, radius, fill, clear, 1);
+            try c.border(r, radius, fill, if (!p.disabled and v.hovered) theme.withAlpha(pal.accent, 0.34) else clear, 1);
+            if (!p.disabled) try press.lens(c, r, radius, 0.36);
+            try ring(c, v, r, radius);
         },
     }
-    try ring(c, v, r, radius);
     const size = if (r.h <= 26) @as(f32, 12) else if (r.h >= 34) @as(f32, 14.5) else 13.5;
     const icon_side = @min(size, @max(0, r.h - 6));
     const pad_x: f32 = if (r.h <= 26) 9 else 10;
@@ -318,16 +638,20 @@ pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
 }
 pub fn iconButton(c: *UiContext, id: u64, r: Rect, icon: IconId, opts: IconButtonOptions) !Interaction {
     const v = try c.control(id, r, !opts.disabled);
+    const press = try ButtonPress.begin(c, id, v);
     const p = c.palette;
-    const radius = if (opts.pill) r.h / 2 else @min(8, r.h / 3);
+    const radius = if (opts.pill) r.h / 2 else ControlMetrics.radius(r.h);
     if (!opts.disabled) {
-        if (opts.active) {
-            try c.border(r, radius, glass.glassActivePillBg(p), theme.withAlpha(p.accent, 0.28), 1);
-        } else if (v.pressed) {
-            try c.border(r, radius, p.surface_pressed, glass.glassHoverBorder(p), 1);
-        } else if (v.hovered) {
-            try c.border(r, radius, glass.glassHoverBg(p), glass.glassHoverBorder(p), 1);
+        const selected = try liquid.selectedAmount(c, id, opts.active);
+        if (selected > 0.005) {
+            const pose = liquid.Pose{ .bounds = r, .lift = 4 * selected * (1 - selected), .lean = selected * 2 - 1 };
+            try pose.paint(c, r, radius, selected);
+        } else if (press.hover > 0.001) {
+            const fill = theme.mix(glass.glassHoverBg(p), p.surface_pressed, std.math.clamp(press.amount, 0, 1));
+            const rim = glass.glassHoverBorder(p);
+            try c.border(r, radius, theme.withAlpha(fill, fill[3] * press.hover), theme.withAlpha(rim, rim[3] * press.hover), 1);
         }
+        try press.lens(c, r, radius, if (opts.active) 0.45 else 0);
     } else if (opts.active) {
         const bg = glass.glassActivePillBg(p);
         try c.border(r, radius, theme.withAlpha(bg, bg[3] * 0.42), theme.withAlpha(p.accent, 0.14), 1);
@@ -345,6 +669,7 @@ pub fn iconButton(c: *UiContext, id: u64, r: Rect, icon: IconId, opts: IconButto
     else
         p.icon_muted;
     try c.icon(icon, square(r, icon_side), icon_ink);
+    press.apply(c, r);
     if (v.hovered and opts.tooltip.len > 0) {
         const elapsed = c.now - c.hover_since;
         if (elapsed >= 0.5) try tooltip(c, r, opts.tooltip) else c.scheduleWake(0.5 - elapsed);
@@ -359,8 +684,13 @@ pub fn selectableCard(c: *UiContext, id: u64, r: Rect, o: CardOptions) !Interact
     const v = try c.control(id, r, !o.disabled);
     if (v.clicked and !o.selected) c.requestFrame();
     const p = &c.palette;
-    const fill = if (o.selected) p.accent_surface else p.surface;
-    try c.border(r, 12, surface(c, v, fill), if (o.selected) p.accent else if (v.hovered) p.border_strong else p.border_subtle, if (o.selected) 1.5 else 1);
+    const amount = try liquid.fill.value(c, childId(id, 0x1a7c), if (o.selected) 1 else 0);
+    const fill = theme.mix(p.surface, p.accent_surface, amount);
+    const edge = theme.mix(if (v.hovered) p.border_strong else p.border_subtle, p.accent, amount);
+    try c.border(r, 12, surface(c, v, fill), edge, 1 + amount * 0.5);
+    const light = try liquid.surfaceLight(c, id, r, v.down or v.clicked, v.pressed, if (c.pointer.x >= 0) c.pointer else .{ .x = r.x + r.w * 0.5, .y = r.y + r.h * 0.5 }, true);
+    const rim_str = @max(if (o.selected or v.hovered) @as(f32, 0.28) else 0, 4 * amount * (1 - amount));
+    if (rim_str > 0.005 or light.active()) try glass.paintControlOptics(c, r, 12, rim_str, 2 * amount - 1, amount, light);
     try ring(c, v, r, 12);
     var content = r.inset(.symmetric(13, 5));
     if (o.selected) {
@@ -497,63 +827,229 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
     return result;
 }
 pub fn switchToggle(c: *UiContext, id: u64, r: Rect, checked: bool) !ToggleResult {
-    const v = try c.control(id, r, true);
-    const next = checked != v.clicked;
-    const t = try c.springWith(id, 0.20, 0.12, 0.0005, if (next) 1 else 0);
-    const pos = std.math.clamp(t, 0, 1);
-    const p = c.palette;
-    const track = rect(r.x + (r.w - 32) / 2, r.y + (r.h - 18) / 2, 32, 18);
-    const trk = glass.choiceTrackColors(p);
-    const base_border = if (v.hovered) p.border_strong else trk.rim;
-    try c.box(track, 9, trk.bg);
-    const q = c.pixels(track);
-    if (pos > 0) try c.scene.gradient(q, 9 * c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] }, &.{
-        .{ .at = 0, .color = theme.withAlpha(p.send_grad[0], pos) },
-        .{ .at = 1, .color = theme.withAlpha(p.send_grad[1], pos) },
-    });
-    try c.border(track, 9, clear, theme.mix(base_border, theme.withAlpha(p.accent, 0.55), pos), 1);
-    const knob = rect(track.x + 3 + 14 * pos, track.y + 3, 12, 12);
-    const kq = c.pixels(knob);
-    try c.scene.shadow(.{ kq[0], kq[1] + c.scale, kq[2], kq[3] }, 6 * c.scale, theme.rgba(0, 0, 0, 0.28), 1.5 * c.scale, kq, false);
-    try c.box(knob, 6, theme.hex(0xffffff));
-    try ring(c, v, track, 9);
-    return .{ .changed = v.clicked, .checked = next };
+    return switchToggleEnabled(c, id, r, checked, true);
 }
+
+fn switchThumb(track: Rect, pos: f32, lift: f32) Rect {
+    // Reference 137×60 rail, 81×51 resting lens, scaled to the hit slot.
+    const unit = track.h / 60;
+    const h = 51 * unit;
+    const width = 81 * unit;
+    const travel = track.w - width - 9 * unit;
+    const center = track.x + track.w / 2 + (pos - 0.5) * travel;
+    const scale = 1 + 0.55 * lift;
+    return rect(center - width * scale / 2, track.y + (track.h - h * scale) / 2, width * scale, h * scale);
+}
+
+pub fn switchToggleEnabled(c: *UiContext, id: u64, r: Rect, checked: bool, enabled: bool) !ToggleResult {
+    const hit = try c.control(id, r, enabled);
+    const unit = @max(0, @min(0.30, r.w / 137, r.h / 60));
+    if (unit == 0) return .{ .changed = false, .checked = checked };
+    const track = rect(r.x + (r.w - 137 * unit) / 2, r.y + (r.h - 60 * unit) / 2, 137 * unit, 60 * unit);
+    const drag = try c.memory(childId(id, 0xD6A6));
+    var next = checked != hit.clicked;
+    const origin: f32 = @floatFromInt(@intFromBool(checked));
+    const span = 47 * unit;
+    if (enabled) for (c.events.items) |event| {
+        if (event.target != id) continue;
+        switch (event.input) {
+            .down => |point| {
+                drag.scroll_x = point.x;
+                drag.scalar = point.x;
+                drag.stamp = c.now;
+                drag.flag = false;
+            },
+            .move => |point| if (event.dragging) {
+                if (@abs(point.x - drag.scroll_x) > 3) drag.flag = true;
+                if (c.now - drag.stamp > 0.08) {
+                    drag.stamp = c.now;
+                    drag.scalar = point.x;
+                }
+            },
+            .up => |point| {
+                if (drag.flag) {
+                    const age = c.now - drag.stamp;
+                    const speed = (point.x - drag.scalar) / @max(0.008, age);
+                    const cancel = @abs(point.y - track.y - track.h / 2) > 24;
+                    next = if (cancel) checked else if (age <= 0.08 and @abs(speed) >= 110) speed > 0 else origin + (point.x - drag.scroll_x) / span > 0.5;
+                }
+                drag.flag = false;
+            },
+            .blur => drag.flag = false,
+            else => {},
+        }
+    };
+    if (!hit.pressed) drag.flag = false;
+    const active = drag.flag;
+    const target = if (active) std.math.clamp(origin + (c.pointer.x - drag.scroll_x) / span, 0, 1) else @as(f32, @floatFromInt(@intFromBool(next)));
+    const p = c.palette;
+    if (!enabled) {
+        (try c.memory(id)).spring = .init(origin);
+        (try c.memory(childId(id, 0x4844))).spring = .init(0);
+        try c.border(track, track.h / 2, theme.withAlpha(p.border_strong, 0.35), p.border_subtle, 1 / c.scale);
+        try c.box(switchThumb(track, origin, 0), track.h / 2, theme.withAlpha(p.text_subtle, 0.55));
+        return .{ .changed = false, .checked = checked };
+    }
+    const position = try (if (active) liquid.follow else liquid.toggle).value(c, id, target);
+    const pos = std.math.clamp(position, 0, 1);
+    const travelling = !active and @abs(position - target) > 0.08;
+    const pressure = try liquid.press.value(c, childId(id, 0x4844), if (hit.pressed or travelling) 1 else 0);
+    // Exact `pressedLens` bounds (`physics.ts`): size allows spring overshoot [-0.12, 1.15],
+    // while optical clarity (`pc`) clamps to [0, 1].
+    const p_bounce = if (c.scheduler.reduce_motion or !liquid.optics(c)) 0 else std.math.clamp(pressure, -0.12, 1.15);
+    const pc = if (c.scheduler.reduce_motion or !liquid.optics(c)) 0 else std.math.clamp(pressure, 0, 1);
+    const trk = glass.choiceTrackColors(p);
+    const off = theme.mix(p.border_strong, trk.bg, 0.35);
+    const edge = if (hit.hovered or theme.system_high_contrast) p.border_strong else trk.rim;
+    const active_fill = theme.mix(off, p.accent_fill, pos);
+    if (pos > 0.05 and liquid.optics(c)) {
+        try glass.paintLiquidAura(c, track, track.h * 0.5, pos * (0.28 + 0.45 * pc), glass.dinggaoCaustic(p));
+    }
+    try c.border(track, track.h / 2, active_fill, theme.mix(edge, p.accent, pos), 1 / c.scale);
+    // Subtle Dinggao precision hairline ticks inside active switch track (`motion-fluid-toggle`).
+    if (pos > 0.18 and track.w >= 34 and liquid.optics(c)) {
+        const tick_a = std.math.clamp((pos - 0.18) / 0.82, 0, 1) * 0.26;
+        const tick_col = theme.withAlpha(theme.hex(0xffffff), tick_a);
+        const left_end = track.x + track.h * 0.38;
+        const span_t = @max(0, (track.w - track.h * 0.95) * pos);
+        if (span_t >= 8) {
+            const count: usize = 5;
+            for (0..count) |ti| {
+                const frac = (@as(f32, @floatFromInt(ti)) + 0.5) / @as(f32, @floatFromInt(count));
+                const tx = left_end + span_t * frac;
+                const th = track.h * (if (ti % 2 == 0) @as(f32, 0.42) else 0.28);
+                try c.box(rect(tx - 0.5, track.y + (track.h - th) * 0.5, 1, th), 0.5, tick_col);
+            }
+        }
+    }
+    const knob = switchThumb(track, position, p_bounce);
+    const sw_light = try liquid.surfaceLight(c, childId(id, 0x4845), knob, hit.down, hit.pressed, if (c.pointer.x >= 0) c.pointer else .{ .x = knob.x + knob.w * 0.5, .y = knob.y + knob.h * 0.5 }, false);
+    const dx = c.pointer.x - (knob.x + knob.w * 0.5);
+    const dy = c.pointer.y - (knob.y + knob.h * 0.5);
+    const dl = @sqrt(dx * dx + dy * dy);
+    const has_ptr = (hit.hovered or hit.pressed) and c.pointer.x >= 0 and dl > 1;
+    try glass.paintGlassThumb(c, knob, theme.mix(off, p.accent_fill, pos), pc, 2 * pos - 1, 1);
+    try c.refraction.rail(c, knob, pc, 1, .{
+        .area = track,
+        .fill = track,
+        .idle = off,
+        .active = theme.mix(off, p.accent_fill, pos),
+        .refract_ratio = 26.0 / 120.0,
+        .frost_at_rest = 1.0,
+        .cursor_dir = if (has_ptr) .{ dx / dl, dy / dl } else .{ 0.707, -0.707 },
+        .cursor_mix = if (has_ptr) 0.85 else 0,
+        .light = sw_light,
+    });
+    if (sw_light.active() and pc <= 0.028) try glass.paintPressLight(c, knob, knob.h * 0.5, sw_light);
+    try ring(c, hit, track, track.h / 2);
+    return .{ .changed = next != checked, .checked = next };
+}
+/// Checkbox matching `controls/Checkbox.tsx`: recessed well, animated accent fill (`ω=18, ζ=1`),
+/// progressively drawn checkmark stroke, and an overhanging `1.2×` clear liquid glass cap that
+/// swells (`1.18×`) on `SPRINGS.press` (`ω=16, ζ=0.60`) and refracts the well + checkmark.
 pub fn checkbox(c: *UiContext, id: u64, r: Rect, checked: bool, label: []const u8) !ToggleResult {
     const v = try c.control(id, r, true);
     const next = checked != v.clicked;
     const d = @min(15, @min(r.w, r.h));
-    const tile = rect(r.x, r.y + (r.h - d) / 2, d, d);
-    if (next) {
-        const q = c.pixels(tile);
+    const slot = rect(r.x, r.y + (r.h - d) / 2, d, d);
+    const on = std.math.clamp(try liquid.fill.value(c, childId(id, 0xc4ec), if (next) 1 else 0), 0, 1);
+    const hold = try liquid.press.value(c, childId(id, 0xc4ed), if (v.pressed or v.clicked) 1 else 0);
+    const lift_bounce = if (c.scheduler.reduce_motion) 0 else std.math.clamp(hold, -0.12, 1.15);
+    const lift = if (c.scheduler.reduce_motion) 0 else std.math.clamp(hold, 0, 1);
+    const cap_side = d * 1.2 * (1 + 0.18 * lift_bounce);
+    const cap_r = square(slot, cap_side);
+    const light = try liquid.surfaceLight(c, childId(id, 0xc4ee), cap_r, v.down or v.clicked, v.pressed, if (c.pointer.x >= 0) c.pointer else .{ .x = slot.x + slot.w * 0.5, .y = slot.y + slot.h * 0.5 }, true);
+
+    // 1. Recessed well + animated gradient fill + crisp fallback checkmark.
+    const pal = c.palette;
+    const well_bg = if (v.hovered) glass.glassHoverBg(pal) else glass.choiceTrackColors(pal).bg;
+    if (on < 1) try c.border(slot, 4, well_bg, theme.withAlpha(pal.border_strong, pal.border_strong[3] * (1 - on)), 1.25);
+    if (on > 0.002) {
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        const q = c.pixels(slot);
         const dx = @sin(135.0 * std.math.pi / 180.0);
         const dy = -@cos(135.0 * std.math.pi / 180.0);
         const half = (@abs(q[2] * dx) + @abs(q[3] * dy)) / 2;
         const cx = q[0] + q[2] / 2;
         const cy = q[1] + q[3] / 2;
         try c.scene.gradient(q, 4 * c.scale, false, .{ cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half }, &.{
-            .{ .at = 0, .color = c.palette.send_grad[0] },
-            .{ .at = 1, .color = c.palette.send_grad[1] },
+            .{ .at = 0, .color = pal.send_grad[0] },
+            .{ .at = 1, .color = pal.send_grad[1] },
         });
-        try c.icon(.check, square(tile, @min(10, d - 2)), theme.hex(0xffffff));
-    } else {
-        try c.border(tile, 4, if (v.hovered) glass.glassHoverBg(c.palette) else clear, c.palette.border_strong, 1.5);
+        if (on > 0.05) {
+            const check_side = @min(10.5, d - 2.5);
+            const check_r = square(slot, check_side);
+            // Progressive horizontal reveal clip approximates stroke-dashoffset when vector fallback paints.
+            if (on < 0.995) {
+                try c.scene.pushClip(c.pixels(rect(check_r.x, check_r.y, check_r.w * on, check_r.h)), 0);
+                try c.icon(.check, check_r, theme.hex(0xffffff));
+                try c.scene.popClip();
+            } else {
+                try c.icon(.check, check_r, theme.hex(0xffffff));
+            }
+        }
+        if (on < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, on);
     }
-    try ring(c, v, tile, 4);
-    try c.label(rect(tile.right() + 7, r.y, @max(0, r.w - d - 7), r.h), label, 12, c.palette.text, false);
+
+    // 2. Overhanging 1.2× clear liquid glass cap: live local refraction while
+    // hovered/pressed/toggling, zero-texture vector clear glass cap at rest.
+    if (liquid.optics(c)) {
+        const animating = lift > 0.015 or (on > 0.005 and on < 0.995) or v.hovered or light.active();
+        if (animating and c.renderer != null and !c.scheduler.reduce_motion) {
+            try c.refraction.cap(c, cap_r, slot, 4, on, on, lift, light);
+        } else {
+            const cap_rad = 4 * 1.2;
+            const sh_q = c.pixels(rect(cap_r.x, cap_r.y + 1 + lift * 1.5, cap_r.w, cap_r.h));
+            try c.scene.shadow(sh_q, cap_rad * c.scale, theme.rgba(0, 0, 0, if (pal.dark) 0.24 else 0.11), (1.8 + lift * 2.2) * c.scale, c.pixels(cap_r), false);
+            try glass.paintControlOptics(c, cap_r, cap_rad, 0.55 + 0.45 * lift, 0, lift, light);
+        }
+    }
+
+    try ring(c, v, slot, 4);
+    try c.label(rect(slot.right() + 8, r.y, @max(0, r.w - d - 8), r.h), label, 12, pal.text, false);
     return .{ .changed = v.clicked, .checked = next };
 }
 pub fn slider(c: *UiContext, id: u64, r: Rect, value: f32, o: SliderOptions) !SliderResult {
     const v = try c.control(id, r, true);
     const label_w: f32 = if (o.show_value) @min(42, r.w * 0.32) else 0;
-    const width = @max(1, r.w - label_w - 18);
-    const start = r.x + 8;
+    const inset = @min(10, @max(0, (r.w - label_w - 1) / 2));
+    const width = @max(1, r.w - label_w - 2 * inset);
+    const start = r.x + inset;
     var next = std.math.clamp(value, 0, 1);
+    const fx_key = childId(id, 0x5268);
+    const cur_thumb_x = start + width * next;
     for (c.events.items) |e| if (e.target == id) {
         switch (e.input) {
-            .down, .up => |p| next = std.math.clamp((p.x - start) / width, 0, 1),
+            .down => |p| {
+                const slot = try c.fx(fx_key, .{ .slider = .{} });
+                slot.payload.slider.light.triggerPress(r, p, c.now, false, false);
+                const half_thumb = @max(14, @min(r.h * 0.85, 22));
+                if (@abs(p.x - cur_thumb_x) <= half_thumb) {
+                    slot.payload.slider.grabbed_thumb = true;
+                    slot.payload.slider.grab_offset = p.x - cur_thumb_x;
+                } else {
+                    slot.payload.slider.grabbed_thumb = false;
+                    slot.payload.slider.grab_offset = 0;
+                    next = std.math.clamp((p.x - start) / width, 0, 1);
+                }
+            },
             .move => |p| if (v.pressed) {
-                next = std.math.clamp((p.x - start) / width, 0, 1);
+                const off: f32 = if (c.fxGet(fx_key)) |slot| (if (slot.payload.slider.grabbed_thumb) slot.payload.slider.grab_offset else 0) else 0;
+                next = std.math.clamp((p.x - off - start) / width, 0, 1);
+            },
+            .up => |p| {
+                const off: f32 = if (c.fxGet(fx_key)) |slot| blk: {
+                    const g = if (slot.payload.slider.grabbed_thumb) slot.payload.slider.grab_offset else 0;
+                    slot.payload.slider.grabbed_thumb = false;
+                    slot.payload.slider.grab_offset = 0;
+                    break :blk g;
+                } else 0;
+                next = std.math.clamp((p.x - off - start) / width, 0, 1);
+            },
+            .blur => if (c.fxGet(fx_key)) |slot| {
+                slot.payload.slider.grabbed_thumb = false;
+                slot.payload.slider.grab_offset = 0;
             },
             .key => |k| next = std.math.clamp(switch (k.code) {
                 .right, .up => next + o.step,
@@ -566,20 +1062,108 @@ pub fn slider(c: *UiContext, id: u64, r: Rect, value: f32, o: SliderOptions) !Sl
         }
     };
     const y = r.y + r.h / 2;
-    const trk = glass.choiceTrackColors(c.palette);
-    try c.box(rect(start, y - 2, width, 4), 2, trk.bg);
-    try c.box(rect(start, y - 2, width * next, 4), 2, c.palette.accent_fill);
-    const thumb_d: f32 = if (v.pressed) 15.6 else if (v.hovered) 14.8 else 14.0;
-    const thumb = rect(start + next * width - thumb_d / 2, y - thumb_d / 2, thumb_d, thumb_d);
-    const tq = c.pixels(thumb);
-    try c.scene.shadow(.{ tq[0], tq[1] + 1.5 * c.scale, tq[2], tq[3] }, (thumb_d / 2) * c.scale, theme.rgba(0, 0, 0, if (c.palette.dark) 0.42 else 0.22), 3 * c.scale, tq, false);
-    try c.border(thumb, thumb_d / 2, theme.hex(0xffffff), if (v.hovered or v.pressed) c.palette.accent else c.palette.border, 1);
-    try ring(c, v, thumb, thumb_d / 2);
+    try paintRange(c, id, v, rect(start, r.y, width, r.h), next, null);
     if (o.show_value) {
         var buf: [12]u8 = undefined;
         try badge(c, rect(r.right() - label_w, y - 10, label_w, 20), try std.fmt.bufPrint(&buf, "{d}%", .{@as(u32, @intFromFloat(@round(100 * next)))}), .accent);
     }
     return .{ .changed = next != value, .value = next };
+}
+
+/// Rail endpoints match the input mapping. Quantized settings keep their
+/// detent and keyboard increments while using the exact `RangeSlider.tsx`
+/// smoothed velocity stretch, press bounce `[-0.12, 1.15]`, and cursor-aimed refraction.
+pub fn paintRange(c: *UiContext, id: u64, hit: Interaction, area: Rect, next: f32, detent: ?f32) !void {
+    const key = childId(id, 0x5267);
+    const fx_key = childId(id, 0x5268);
+    const pos = std.math.clamp(try liquid.range.value(c, key, next), 0, 1);
+    const speed: f32 = @floatCast(c.state.getPtr(key).?.spring.?.velocity);
+    const engaged = hit.pressed or hit.clicked or @abs(pos - next) * area.w > 0.8;
+    const pressure = try liquid.press.value(c, childId(id, 0x1e45), if (engaged) 1 else 0);
+    const p_bounce = if (c.scheduler.reduce_motion or !liquid.optics(c)) 0 else std.math.clamp(pressure, -0.12, 1.15);
+    const pc = if (c.scheduler.reduce_motion or !liquid.optics(c)) 0 else std.math.clamp(pressure, 0, 1);
+
+    // Smoothed velocity stretch (`s.stretch += (target - s.stretch) * min(1, dt * 18)` in `RangeSlider.tsx`).
+    const target_stretch = if (c.scheduler.reduce_motion) 0 else std.math.clamp(speed * area.w * 0.00045, -0.04, 0.04);
+    var stretch: f32 = 0;
+    var light_sample: liquid.LightSample = .{};
+    if (engaged or @abs(target_stretch) > 0.0005 or c.fxGet(fx_key) != null) {
+        const slot = try c.fx(fx_key, .{ .slider = .{} });
+        const dt = slot.stepDelta(c.now, hit.down);
+        const sf = &slot.payload.slider;
+        if (hit.down and !sf.grabbed_thumb) sf.light.triggerPress(area, if (c.pointer.x >= 0) c.pointer else .{ .x = area.x + area.w * pos, .y = area.y + area.h * 0.5 }, c.now, false, false);
+        const alpha_s: f32 = @floatCast(@min(1.0, dt * 18.0));
+        sf.stretch += (target_stretch - sf.stretch) * alpha_s;
+        if (@abs(sf.stretch) < 0.0004 and @abs(target_stretch) < 0.0004) sf.stretch = 0;
+        stretch = sf.stretch;
+        const l_act = sf.light.step(hit.pressed, c.now, dt, c.scheduler.reduce_motion);
+        light_sample = sf.light.sample(area, c.palette.dark);
+        const slider_active = l_act or @abs(sf.stretch) > 0.0004;
+        slot.active = slider_active;
+        if (slider_active) {
+            c.animateVelocity(160);
+        } else if (!engaged and !sf.grabbed_thumb and sf.light.isIdle()) {
+            c.removeFx(fx_key);
+        }
+    }
+
+    const y = area.y + area.h / 2;
+    const rail = rect(area.x, y - 3, area.w, 6);
+    const trk = glass.choiceTrackColors(c.palette);
+    const fill = rect(area.x, rail.y, area.w * pos, rail.h);
+    try c.border(rail, 3, trk.bg, trk.rim, 1 / c.scale);
+    const tick = if (detent) |fraction| area.x + area.w * fraction else null;
+    if (tick) |x| try c.box(rect(x - 0.75, y - 5.5, 1.5, 11), 0.75, theme.withAlpha(c.palette.text_subtle, 0.45));
+    if (pos > 0) {
+        if (liquid.optics(c) and fill.w > 4) {
+            const fq = c.pixels(fill);
+            try c.scene.gradient(fq, 3 * c.scale, false, .{ fq[0], fq[1], fq[0] + fq[2], fq[1] }, &.{
+                .{ .at = 0, .color = c.palette.accent_fill },
+                .{ .at = 1, .color = glass.dinggaoCaustic(c.palette) },
+            });
+            // Subtle precision ticks along filled slider rail (`motion-liquid-slider`).
+            if (area.w >= 110) {
+                const tick_col = theme.withAlpha(theme.hex(0xffffff), 0.24);
+                const steps: usize = 10;
+                for (1..steps) |si| {
+                    const fx = area.x + area.w * (@as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(steps)));
+                    if (fx >= fill.right() - 4) break;
+                    const th: f32 = if (si % 2 == 0) 3.4 else 2.2;
+                    try c.box(rect(fx - 0.5, y - th * 0.5, 1, th), 0.5, tick_col);
+                }
+            }
+        } else {
+            try c.box(fill, 3, c.palette.accent_fill);
+        }
+    }
+    const unit = @max(0, @min(6.0 / 32.0, area.h / 120, area.w / 245));
+    const h = unit * (68 + 52 * p_bounce) * (1 - @abs(stretch) * 0.45);
+    const tw = unit * (132 + 113 * p_bounce) * (1 + @abs(stretch));
+    const cx = area.x + area.w * pos;
+    const inset = @min(area.w / 2, tw * 0.5 * (1 - 0.44 * pc));
+    const center = std.math.clamp(cx - unit * (22 * pc + 60 * stretch), area.x + inset, area.right() - inset);
+    const thumb = rect(center - tw / 2, y - h / 2, tw, h);
+    if (tw > 0) {
+        const dx = c.pointer.x - center;
+        const dy = c.pointer.y - y;
+        const dl = @sqrt(dx * dx + dy * dy);
+        const has_ptr = (hit.hovered or hit.pressed) and c.pointer.x >= 0 and dl > 1;
+        try glass.paintGlassThumb(c, thumb, c.palette.accent_fill, pc, stretch * 22, 1);
+        try c.refraction.rail(c, thumb, pc, 1, .{
+            .area = rail,
+            .fill = fill,
+            .idle = trk.bg,
+            .active = c.palette.accent_fill,
+            .detent = tick,
+            .refract_ratio = 37.0 / 120.0,
+            .frost_at_rest = 1.0,
+            .cursor_dir = if (has_ptr) .{ dx / dl, dy / dl } else .{ 0.707, -0.707 },
+            .cursor_mix = if (has_ptr) 0.85 else 0,
+            .light = light_sample,
+        });
+        if (light_sample.active() and pc <= 0.028) try glass.paintPressLight(c, thumb, h * 0.5, light_sample);
+    }
+    try ring(c, hit, thumb, h / 2);
 }
 fn segment(r: Rect, i: f32, count: usize, vertical: bool) Rect {
     if (vertical) {
@@ -589,25 +1173,14 @@ fn segment(r: Rect, i: f32, count: usize, vertical: bool) Rect {
     const w = r.w / num(count);
     return rect(r.x + w * i, r.y, w, r.h);
 }
-fn selection(c: *UiContext, id: u64, tiles: []const Rect, active: usize, vertical: bool) !IndexResult {
-    const count = tiles.len;
-    var next = @min(active, count - 1);
-    for (tiles, 0..) |tile, i| {
-        const key = childId(id, i);
-        const v = try c.control(key, tile, true);
-        if (v.clicked) next = i;
-        for (c.events.items) |e| if (e.target == key and e.input == .key) {
-            const code = e.input.key.code;
-            if (code == (if (vertical) Key.down else Key.right)) next = (i + 1) % count else if (code == (if (vertical) Key.up else Key.left)) next = (i + count - 1) % count else continue;
-            _ = c.layout.setFocus(childId(id, next));
-        };
-    }
-    return .{ .index = next, .changed = next != active };
-}
 fn labelWidth(c: *UiContext, text: []const u8, px: f32, weight: FontWeight) !f32 {
     if (text.len == 0) return 0;
     const m = try c.text.measure(text, .{ .px = px * c.scale, .weight = weight }, 0);
     return m.width / c.scale;
+}
+fn coveredByPill(tile: Rect, pill: Rect, vertical: bool) f32 {
+    const part = tile.intersect(pill);
+    return if (vertical) part.h / @max(1, tile.h) else part.w / @max(1, tile.w);
 }
 fn itemSurface(c: *UiContext, id: u64, r: Rect, selected: bool) !void {
     if (c.pressed == id) {
@@ -619,11 +1192,9 @@ fn itemSurface(c: *UiContext, id: u64, r: Rect, selected: bool) !void {
 }
 pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const u8, active: usize) !IndexResult {
     if (labels.len == 0) return .{ .index = active, .changed = false };
-    const track_h: f32 = if (r.h < 30.5) r.h else 31;
-    const inset_pad: f32 = if (track_h < 28) 2.0 else 2.5;
-    const track = rect(r.x, r.y + (r.h - track_h) / 2, r.w, track_h);
-    const inner = track.inset(.all(inset_pad));
-    const gap: f32 = if (labels.len > 1) 2 else 0;
+    const track = ControlMetrics.segmentTrack(r);
+    const inner = track.inset(.all(ControlMetrics.segmentInset(track.h)));
+    const gap = ControlMetrics.segment_gap;
     const total_gap = gap * num(labels.len - 1);
     const avail_w = @max(1, inner.w - total_gap);
     const pad_x: f32 = 10;
@@ -644,14 +1215,10 @@ pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const
         tile.w = tile.w * shrink + extra;
         x = tile.right() + gap;
     }
-    const result = try selection(c, id, tiles, active, false);
-    const sel = tiles[result.index];
-    var pill = try c.elasticPillFor(id, result.index, rect(sel.x - inner.x, sel.y - inner.y, sel.w, sel.h), true, 0.15, c.focus_visible);
-    pill.x += inner.x;
-    pill.y += inner.y;
-    const trk = glass.choiceTrackColors(c.palette);
-    try c.border(track, track.h / 2, trk.bg, trk.rim, 1);
-    try glass.paintLiquidActivePill(c, pill, inner.h / 2, 1);
+    const result = try liquid.choose(c, id, tiles, active, .{});
+    const pill = result.lens.bounds;
+    try liquid.track(c, track, track.h / 2);
+    try result.lens.paint(c, pill, inner.h / 2, 1);
     for (labels, tiles, label_ws, 0..) |label, tile, lw, i| {
         const key = childId(id, i);
         const selected = i == result.index;
@@ -661,34 +1228,50 @@ pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const
         }
         try ring(c, .{ .focused = c.layout.focused == key }, tile, tile.h / 2);
         const eff_pad = @min(pad_x, @max(@as(f32, 3), (tile.w - lw) * 0.5));
-        try c.labelWeight(tile.inset(.symmetric(eff_pad, 0)), label, 12, numericWeight(540), if (selected or hovered) c.palette.text else c.palette.text_muted, true);
+        const ink = theme.mix(c.palette.text_muted, c.palette.text, if (hovered) 1 else coveredByPill(tile, pill, false));
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        try c.labelWeight(tile.inset(.symmetric(eff_pad, 0)), label, 12, numericWeight(540), ink, true);
+        result.lens.magnify(c, tile, first, clip);
     }
-    return result;
+    return .{ .index = result.index, .changed = result.changed };
 }
 pub fn tabs(c: *UiContext, id: u64, r: Rect, items: []const Tab, active: usize, orientation: Orientation) !IndexResult {
     if (items.len == 0) return .{ .index = active, .changed = false };
     const vertical = orientation == .vertical;
     const track_rad = if (vertical) @as(f32, 12) else r.h / 2;
-    const trk = glass.choiceTrackColors(c.palette);
-    try c.border(r, track_rad, trk.bg, trk.rim, 1);
     const inner = r.inset(.all(2.5));
     const tiles = try c.temp().alloc(Rect, items.len);
     for (tiles, 0..) |*tile, i| tile.* = segment(inner, num(i), items.len, vertical);
-    const result = try selection(c, id, tiles, active, vertical);
-    const sel_tile = tiles[result.index];
-    var pill = try c.elasticPillFor(id, result.index, rect(sel_tile.x - inner.x, sel_tile.y - inner.y, sel_tile.w, sel_tile.h), !vertical, 0.15, c.focus_visible);
-    pill.x += inner.x;
-    pill.y += inner.y;
-    try glass.paintLiquidActivePill(c, pill, if (vertical) 9 else inner.h / 2, 1);
-    for (items, tiles, 0..) |item, tile, i| {
+    const result = try liquid.choose(c, id, tiles, active, .{ .vertical = vertical, .bar = true });
+    const pill = result.lens.bounds;
+    try result.paintTrack(c, r, track_rad);
+    try result.lens.paint(c, pill, if (vertical) 9 else inner.h / 2, 1);
+    for (items, tiles, 0..) |item, raw_tile, i| {
+        const tile = rect(raw_tile.x + result.pull.x, raw_tile.y + result.pull.y, raw_tile.w, raw_tile.h);
         const key = childId(id, i);
         const selected = i == result.index;
         const hovered = c.hovered == key;
         try itemSurface(c, key, tile, selected);
-        const ink = if (selected or hovered) c.palette.text else c.palette.text_muted;
-        const icon_ink = if (selected) c.palette.text else c.palette.icon_muted;
+        const coverage = coveredByPill(tile, pill, vertical);
+        const ink = theme.mix(c.palette.text_muted, c.palette.text, if (hovered) 1 else coverage);
+        const icon_ink = theme.mix(c.palette.icon_muted, c.palette.text, coverage);
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
         var content = tile.inset(.symmetric(8, 0));
         if (item.icon) |icon| {
+            if (!vertical and item.badge_count == null and tile.h >= 47 and tile.w >= 56) {
+                const cx = tile.x + tile.w / 2;
+                const cy = tile.y + tile.h / 2;
+                try c.icon(icon, rect(cx - 10, cy - 19, 20, 20), icon_ink);
+                try c.labelWeight(rect(content.x, cy + 3, content.w, 16), item.label, 11, .semibold, ink, true);
+                result.lens.magnify(c, tile, first, clip);
+                continue;
+            }
+            if (!vertical and item.badge_count == null) {
+                const label_w = try labelWidth(c, item.label, 12, numericWeight(540));
+                content = content.inset(.symmetric(@max(0, (content.w - 18 - label_w) / 2), 0));
+            }
             try c.icon(icon, rect(content.x, tile.y + (tile.h - 13) / 2, 13, 13), icon_ink);
             content.x += 18;
             content.w = @max(0, content.w - 18);
@@ -701,12 +1284,89 @@ pub fn tabs(c: *UiContext, id: u64, r: Rect, items: []const Tab, active: usize, 
             content.w = @max(0, content.w - (bw + 4));
         }
         try c.labelWeight(content, item.label, 12, numericWeight(540), ink, !vertical and item.icon == null);
+        result.lens.magnify(c, tile, first, clip);
     }
-    return result;
+    return .{ .index = result.index, .changed = result.changed };
 }
+pub const ButtonGroupItem = struct {
+    label: []const u8 = "",
+    icon: ?IconId = null,
+    active: bool = false,
+    disabled: bool = false,
+};
+
+/// Shared single-body Liquid Glass button group (`GlassButtonGroup`):
+/// hovering any item swells the whole glass capsule; pressing injects `LIGHT` + `GLOW`
+/// at the pressed item's coordinates while separating siblings with crisp hairlines.
+pub fn buttonGroup(c: *UiContext, id: u64, r: Rect, items: []const ButtonGroupItem) !?usize {
+    if (items.len == 0 or r.isEmpty()) return null;
+    const radius = r.h * 0.5;
+    var any_hit = Interaction{};
+    var clicked_idx: ?usize = null;
+    var active_press_at: ctx.Point = .{ .x = r.x + r.w * 0.5, .y = r.y + r.h * 0.5 };
+    const slot_w = r.w / num(items.len);
+    const hits = try c.temp().alloc(Interaction, items.len);
+    for (items, hits, 0..) |it, *h, i| {
+        const tile = rect(r.x + slot_w * num(i), r.y, slot_w, r.h);
+        h.* = try c.control(childId(id, i), tile, !it.disabled);
+        if (h.hovered) any_hit.hovered = true;
+        if (h.pressed) {
+            any_hit.pressed = true;
+            active_press_at = if (c.pointer.x >= 0) c.pointer else .{ .x = tile.x + tile.w * 0.5, .y = tile.y + tile.h * 0.5 };
+        }
+        if (h.down) {
+            any_hit.down = true;
+            active_press_at = if (c.pointer.x >= 0) c.pointer else .{ .x = tile.x + tile.w * 0.5, .y = tile.y + tile.h * 0.5 };
+        }
+        if (h.clicked) {
+            any_hit.clicked = true;
+            clicked_idx = i;
+        }
+    }
+    const press = try ButtonPress.begin(c, id, any_hit);
+    defer press.apply(c, r);
+    press.trackPointer(c, r);
+    const pal = c.palette;
+    const group_light = try liquid.surfaceLight(c, id, r, any_hit.down or any_hit.clicked, any_hit.pressed, active_press_at, true);
+    try glass.paintLiquidButton(c, r, radius, .glass, any_hit.hovered, any_hit.pressed, false, false, press.lean(c, r), std.math.clamp(press.amount, 0, 1), group_light);
+    for (items, hits, 0..) |it, h, i| {
+        const tile = rect(r.x + slot_w * num(i), r.y, slot_w, r.h);
+        if (i > 0) try c.box(rect(tile.x, tile.y + tile.h * 0.22, 1 / c.scale, tile.h * 0.56), 0, pal.border_subtle);
+        if (it.active) {
+            try glass.paintLiquidActivePill(c, tile.inset(.all(2)), (tile.h - 4) * 0.5, 1);
+        } else if (h.hovered and !it.disabled) {
+            try c.box(tile.inset(.all(2)), (tile.h - 4) * 0.5, glass.glassHoverBg(pal));
+        }
+        try ring(c, h, tile, radius);
+        const ink = if (it.disabled) pal.text_subtle else if (it.active) pal.accent else if (h.hovered or h.pressed) pal.text else pal.text_muted;
+        if (it.icon) |ic| {
+            const side: f32 = 13;
+            if (it.label.len == 0) {
+                try c.icon(ic, square(tile, side), ink);
+            } else {
+                const lw = try labelWidth(c, it.label, 12, numericWeight(540));
+                const start_x = tile.x + @max(6, (tile.w - side - 5 - lw) * 0.5);
+                try c.icon(ic, rect(start_x, tile.y + (tile.h - side) * 0.5, side, side), ink);
+                try c.labelWeight(rect(start_x + side + 5, tile.y, @max(0, tile.right() - 6 - (start_x + side + 5)), tile.h), it.label, 12, numericWeight(540), ink, false);
+            }
+        } else if (it.label.len > 0) {
+            try c.labelWeight(tile.inset(.symmetric(6, 0)), it.label, 12, numericWeight(540), ink, true);
+        }
+    }
+    return clicked_idx;
+}
+
 pub fn badge(c: *UiContext, r: Rect, s: []const u8, tone: Tone) !void {
     const ink = toneColor(c, tone);
-    try c.box(r, r.h / 2, theme.mix(c.palette.surface, ink, 0.15));
+    const rad = r.h / 2;
+    const pal = c.palette;
+    const fill = theme.mix(pal.surface, ink, if (pal.dark) 0.18 else 0.14);
+    if (liquid.optics(c)) {
+        try c.border(r, rad, fill, theme.withAlpha(ink, if (pal.dark) 0.28 else 0.22), 1 / c.scale);
+        try glass.paintControlLens(c, r, rad, 0.34, 0, 0);
+    } else {
+        try c.box(r, rad, fill);
+    }
     try c.label(r.inset(.symmetric(3, 0)), s, 11, ink, true);
 }
 pub fn divider(c: *UiContext, r: Rect, vertical: bool) !void {
@@ -978,4 +1638,114 @@ pub fn emptyState(c: *UiContext, r: Rect, icon: IconId, title: []const u8, subti
     const width = @min(r.w, 140);
     const id = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, title), action_label);
     return button(c, id, rect(center - width / 2, y + 94, width, 32), .{ .label = action_label, .variant = .secondary });
+}
+
+test "switch drag previews the track, commits once and cancels away from the control" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    const area = rect(10, 10, 32, 18);
+    const events = [_]ctx.Input{
+        .{ .down = .{ .x = 18, .y = 19 } },
+        .{ .move = .{ .x = 31, .y = 19 } },
+        .{ .up = .{ .x = 36, .y = 19 } },
+        .{ .down = .{ .x = 33, .y = 19 } },
+        .{ .move = .{ .x = 16, .y = 19 } },
+        .{ .up = .{ .x = 16, .y = 64 } },
+    };
+    var checked = false;
+    try c.beginFrame(300, 200, 1, 0);
+    _ = try switchToggle(c, 512, area, checked);
+    _ = try c.finishFrame(false);
+    for (events, 0..) |event, i| {
+        try c.feed(event);
+        try c.beginFrame(300, 200, 1, 1 + @as(f64, @floatFromInt(i)) / 60);
+        const res = try switchToggle(c, 512, area, checked);
+        if (i == 1) {
+            const sp = c.state.get(512).?.spring.?;
+            try t.expect(sp.value > 0 and sp.value < 1);
+            try t.expectEqual(1, sp.target);
+        }
+        try t.expectEqual(i == 2, res.changed);
+        checked = res.checked;
+        _ = try c.finishFrame(false);
+    }
+    try t.expect(checked);
+}
+
+test "button rubber-band pull translates and stretches during drag, rebounds and sleeps" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    const area = rect(40, 40, 60, 32);
+    const id: u64 = 9001;
+    try c.beginFrame(300, 200, 1, 1.0);
+    _ = try button(c, id, area, .{ .label = "Go", .variant = .secondary });
+    _ = try c.finishFrame(false);
+
+    try c.feed(.{ .down = .{ .x = 70, .y = 56 } });
+    try c.beginFrame(300, 200, 1, 1.016);
+    _ = try button(c, id, area, .{ .label = "Go", .variant = .secondary });
+    _ = try c.finishFrame(false);
+
+    // Drag right by 40px -> rubber-band pull moves & stretches button along X, keeping hit region fixed.
+    try c.feed(.{ .move = .{ .x = 110, .y = 56 } });
+    for (1..10) |i| {
+        try c.beginFrame(300, 200, 1, 1.016 + num(i) * 0.016);
+        _ = try button(c, id, area, .{ .label = "Go", .variant = .secondary });
+        _ = try c.finishFrame(false);
+    }
+    const pulled = c.scene.items.items[0].i;
+    const pulled_center_x = pulled.transform0[0] * (area.x + area.w / 2) + pulled.transform0[2];
+    try t.expect(pulled_center_x > area.x + area.w / 2 + 2.0);
+    try t.expect(pulled.transform0[0] > 1.01);
+    try t.expectEqual(area, c.layout.regions.items[0].rect);
+
+    // Release -> gel rebound settles cleanly back to rest at 0 FPS.
+    try c.feed(.{ .up = .{ .x = 110, .y = 56 } });
+    try c.feed(.{ .move = .{ .x = 250, .y = 180 } });
+    for (1..90) |i| {
+        try c.beginFrame(300, 200, 1, 1.20 + num(i) * 0.016);
+        _ = try button(c, id, area, .{ .label = "Go", .variant = .secondary });
+        _ = try c.finishFrame(false);
+    }
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+    try t.expectEqual(@as(f32, 1), c.scene.items.items[0].i.transform0[0]);
+}
+
+test "checkbox animates fill and overhanging clear glass cap, buttonGroup activates clicked item" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    var checked = false;
+    try c.beginFrame(360, 160, 1, 1.0);
+    _ = try checkbox(c, 9101, rect(12, 12, 140, 24), checked, "Enable glass");
+    _ = try buttonGroup(c, 9102, rect(12, 56, 180, 32), &.{
+        .{ .label = "One", .active = true },
+        .{ .label = "Two" },
+    });
+    _ = try c.finishFrame(false);
+
+    // Click checkbox and second button group item.
+    try c.feed(.{ .down = .{ .x = 20, .y = 24 } });
+    try c.feed(.{ .up = .{ .x = 20, .y = 24 } });
+    try c.beginFrame(360, 160, 1, 1.016);
+    const res = try checkbox(c, 9101, rect(12, 12, 140, 24), checked, "Enable glass");
+    try t.expect(res.changed and res.checked);
+    checked = res.checked;
+    _ = try buttonGroup(c, 9102, rect(12, 56, 180, 32), &.{
+        .{ .label = "One", .active = true },
+        .{ .label = "Two" },
+    });
+    _ = try c.finishFrame(false);
+
+    try c.feed(.{ .down = .{ .x = 145, .y = 72 } });
+    try c.feed(.{ .up = .{ .x = 145, .y = 72 } });
+    try c.beginFrame(360, 160, 1, 1.032);
+    const picked = try buttonGroup(c, 9102, rect(12, 56, 180, 32), &.{
+        .{ .label = "One", .active = true },
+        .{ .label = "Two" },
+    });
+    try t.expectEqual(@as(?usize, 1), picked);
+    _ = try c.finishFrame(false);
 }

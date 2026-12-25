@@ -1,5 +1,6 @@
 const std = @import("std");
 const w = @import("widgets.zig");
+const liquid = @import("liquid.zig");
 const theme = @import("theme.zig");
 const glass = @import("glass.zig");
 const Rect = w.Rect;
@@ -130,23 +131,33 @@ const Timing = struct {
     }
 };
 
-fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.IconId, action_r: Rect, action_hot: bool, close: Rect, hot: bool, opacity: f32, scale_val: f32) !void {
+fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.IconId, action_r: Rect, action_hot: bool, close: Rect, hot: bool, opacity: f32, scale_val: f32, swipe_dx: f32) !void {
     const first = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
-    const rad: f32 = 19;
-    const q = c.pixels(r);
-    var shadow = q;
-    shadow[1] += 10 * c.scale;
-    try c.scene.shadow(shadow, rad * c.scale, glass.liquidGlassShadow(c.palette), 14 * c.scale, q, false);
+    const rad: f32 = r.h * 0.5;
+    const pal = c.palette;
     const moving = item.loading and !c.scheduler.reduce_motion and !c.paused();
     const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0;
-    const fill = theme.withAlpha(theme.mix(c.palette.panel_opaque, accent, if (c.palette.dark) 0.14 + 0.04 * pulse else 0.08 + 0.03 * pulse), 0.96);
     const rim_alpha: f32 = if (item.loading)
-        (if (c.palette.dark) 0.42 + 0.20 * pulse else 0.34 + 0.18 * pulse)
-    else if (c.palette.dark) 0.42 else 0.34;
-    try c.border(r, rad, fill, theme.withAlpha(accent, rim_alpha), 1);
+        (if (pal.dark) 0.44 + 0.20 * pulse else 0.36 + 0.18 * pulse)
+    else if (pal.dark) 0.38 else 0.30;
+
+    // Authentic frosted Liquid Glass toast surface (`GlassToaster`), honoring solid/high-contrast fallback.
+    if (pal.glass_level > 0.005 and !theme.system_high_contrast) {
+        try glass.paintOverlayGlass(c, r, rad, .popover);
+        const tint_wash = theme.withAlpha(accent, if (pal.dark) 0.11 + 0.04 * pulse else 0.065 + 0.025 * pulse);
+        try c.border(r, rad, tint_wash, theme.withAlpha(accent, rim_alpha), 1);
+        try glass.paintControlLens(c, r, rad, 0.52, 0, 0);
+    } else {
+        const q = c.pixels(r);
+        var shadow = q;
+        shadow[1] += 10 * c.scale;
+        try c.scene.shadow(shadow, rad * c.scale, glass.liquidGlassShadow(pal), 14 * c.scale, q, false);
+        const fill = theme.withAlpha(theme.mix(pal.panel_opaque, accent, if (pal.dark) 0.14 + 0.04 * pulse else 0.08 + 0.03 * pulse), 0.96);
+        try c.border(r, rad, fill, theme.withAlpha(accent, rim_alpha), 1);
+    }
     const badge = rect(r.x + 12, r.y + (r.h - 22) / 2, 22, 22);
-    try c.box(badge, 11, theme.withAlpha(accent, (if (c.palette.dark) @as(f32, 0.18) else 0.14) + 0.08 * pulse));
+    try c.box(badge, 11, theme.withAlpha(accent, (if (pal.dark) @as(f32, 0.18) else 0.14) + 0.08 * pulse));
     const glyph_rect = badge.inset(.all(4.25));
     if (item.loading) {
         const spin_icon: w.IconId = switch (icon) {
@@ -171,14 +182,14 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
     defer lines.deinit();
     lines.line_height = 12.5 * 1.38 * c.scale;
     const text_h = @as(f32, @floatFromInt(lines.metrics.line_count)) * lines.line_height;
-    try lines.emitGlyphs(c.scene, (badge.right() + 9) * c.scale, (r.y + r.h / 2) * c.scale - text_h / 2, c.palette.text);
+    try lines.emitGlyphs(c.scene, (badge.right() + 9) * c.scale, (r.y + r.h / 2) * c.scale - text_h / 2, pal.text);
     if (!action_r.isEmpty()) {
         try c.border(action_r, 12, if (action_hot) theme.withAlpha(accent, 0.24) else theme.withAlpha(accent, 0.14), theme.withAlpha(accent, 0.36), 1);
         if (icon == .wifi_off) try c.icon(.refresh, rect(action_r.x + 8, action_r.y + 6.5, 11, 11), accent);
         try c.labelWeight(action_r.inset(.{ .left = if (icon == .wifi_off) 17 else 0 }), item.action_label, 11.5, w.numericWeight(600), accent, true);
     }
-    if (hot) try c.box(close, 11, glass.glassHoverBg(c.palette));
-    try c.icon(.x, close.inset(.all(5.25)), c.palette.text_muted);
+    if (hot) try c.box(close, 11, glass.glassHoverBg(pal));
+    try c.icon(.x, close.inset(.all(5.25)), pal.text_muted);
     if (item.loading and r.w > 48) {
         const track = rect(r.x + 18, r.bottom() - 2.5, r.w - 36, 2.0);
         try c.box(track, 1, theme.withAlpha(accent, 0.14));
@@ -192,8 +203,8 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
             try c.box(rect(vis_x, track.y, vis_r - vis_x, track.h), 1, theme.withAlpha(accent, 0.78));
         }
     }
-    // Apply enter/exit scale & opacity uniformly across glass, glyphs and shadows.
-    c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, scale_val, scale_val, (r.x + r.w * 0.5) * c.scale, (r.y + r.h * 0.5) * c.scale, std.math.clamp(opacity, 0, 1));
+    // Apply spring arrive/leave scale, horizontal swipe offset, and opacity uniformly.
+    c.scene.applyPoseAndOpacity(first, first_clip, swipe_dx * c.scale, 0, scale_val, scale_val, (r.x + r.w * 0.5) * c.scale, (r.y + r.h * 0.5) * c.scale, std.math.clamp(opacity, 0, 1));
 }
 
 pub fn paint(c: *w.UiContext, viewport: Rect, toasts: []const ToastItem) !void {
@@ -252,10 +263,78 @@ pub fn paint(c: *w.UiContext, viewport: Rect, toasts: []const ToastItem) !void {
         if (target.intersect(clip).isEmpty()) continue;
         const close_id = w.childId(id, 0);
         const action_id = w.childId(id, 1);
+        const fx_key = w.childId(id, 0x70a5);
         const hovered = c.hovered == id or c.hovered == close_id or (action_w > 0 and c.hovered == action_id);
         const pos = t.position(now, item, c.scheduler.reduce_motion, hovered);
-        if (t.phase == .dismissed) continue;
-        const r = rect(target.x, target.y - 60 * (1 - pos), width, height);
+        if (t.phase == .dismissed) {
+            c.removeFx(fx_key);
+            continue;
+        }
+        // Horizontal swipe-to-dismiss + spring arrive (`ARRIVE` ω=16, ζ=0.60 scaling 0.80 -> 1.0).
+        var arrive_val: f32 = if (t.phase == .enter or t.phase == .refresh) pos else 1;
+        var swipe_dx: f32 = 0;
+        var fx_animating = false;
+        const need_fx = !c.scheduler.reduce_motion and (t.phase == .enter or t.phase == .refresh or t.phase == .leave or c.pressed == id or c.fxGet(fx_key) != null);
+        if (need_fx) {
+            const fx_slot = try c.fx(fx_key, .{ .toast = .{} });
+            const dt = @min(@max(0, c.now - fx_slot.last_now), 0.4);
+            fx_slot.last_now = c.now;
+            const tf = &fx_slot.payload.toast;
+            if (!tf.arrive_initialized) {
+                tf.arrive.snap(if (t.phase == .enter) 0 else if (t.phase == .refresh) 0.75 else 1);
+                tf.arrive_initialized = true;
+            }
+            if (replacement) tf.arrive.snap(0.75);
+            const arr_act = tf.arrive.step(1, liquid.press, dt, 0.008);
+            arrive_val = std.math.clamp(tf.arrive.x, 0, 1.15);
+
+            // Handle horizontal swipe drag on toast body (not on action/close buttons).
+            for (c.events.items) |ev| {
+                if (ev.target != id) continue;
+                switch (ev.input) {
+                    .down => |p| {
+                        tf.swiping = true;
+                        tf.swipe_down_x = p.x;
+                        tf.swipe_vx = 0;
+                    },
+                    .move => |p| if (tf.swiping and ev.dragging) {
+                        const prev_x = tf.swipe_x;
+                        tf.swipe_x = p.x - tf.swipe_down_x;
+                        if (dt > 0.001) tf.swipe_vx = (tf.swipe_x - prev_x) / @as(f32, @floatCast(dt));
+                    },
+                    .up => |p| if (tf.swiping) {
+                        tf.swiping = false;
+                        const dx = p.x - tf.swipe_down_x;
+                        if ((@abs(dx) >= 64 or @abs(tf.swipe_vx) >= 280) and t.phase != .leave) {
+                            tf.dismissed_dir = if (dx >= 0) 1 else -1;
+                            t.phase = .leave;
+                            t.mark = now + leave_ms;
+                            t.leave_from = @min(1, pos);
+                        }
+                    },
+                    .blur => tf.swiping = false,
+                    else => {},
+                }
+            }
+            if (c.pressed != id) tf.swiping = false;
+            var sw_act = false;
+            if (t.phase == .leave and tf.dismissed_dir != 0) {
+                tf.swipe_x += tf.dismissed_dir * @as(f32, @floatCast(dt)) * 420;
+                sw_act = true;
+            } else if (!tf.swiping and (@abs(tf.swipe_x) > 0.1 or @abs(tf.swipe_vx) > 0.5)) {
+                var sp = liquid.SpringF32{ .x = tf.swipe_x, .v = tf.swipe_vx };
+                sw_act = sp.step(0, liquid.pull_release, dt, 0.15);
+                tf.swipe_x = sp.x;
+                tf.swipe_vx = sp.v;
+            }
+            swipe_dx = tf.swipe_x;
+            fx_animating = (arr_act and (t.phase == .enter or t.phase == .refresh)) or sw_act;
+            if (!fx_animating and t.phase == .hold and !tf.swiping and @abs(tf.swipe_x) <= 0.1 and tf.arrive.x == 1 and tf.arrive.v == 0) {
+                c.removeFx(fx_key);
+            }
+        }
+        const enter_dy: f32 = if (t.phase == .leave) 0 else -18 * (1 - std.math.clamp(pos, 0, 1));
+        const r = rect(target.x, target.y + enter_dy, width, height);
         y += height + 8;
         if (pos > 0 and !r.intersect(clip).isEmpty()) {
             try c.region(id, r, false, .default);
@@ -283,12 +362,18 @@ pub fn paint(c: *w.UiContext, viewport: Rect, toasts: []const ToastItem) !void {
                 .err => .{ c.palette.danger, .alert_triangle },
             };
             const icon = item.icon orelse default_icon;
-            const scale_min: f32 = if (t.phase == .leave) 0.955 else 0.95;
-            const scale_val: f32 = if (c.scheduler.reduce_motion) 1.0 else scale_min + (1.0 - scale_min) * pos;
-            try drawPill(c, r, item, accent, icon, action_r, action_press.hovered, close, press.hovered, pos, scale_val);
+            // Exact `glass-toast.tsx`: arrives from scale 0.80 on spring {ω:16, ζ:0.60}, leaves growing slightly to 1.03.
+            const scale_val: f32 = if (c.scheduler.reduce_motion)
+                1.0
+            else if (t.phase == .leave)
+                1.0 + 0.03 * (1 - std.math.clamp(pos, 0, 1))
+            else
+                0.80 + 0.20 * arrive_val;
+            const swipe_fade: f32 = 1 - @min(@as(f32, 0.55), @abs(swipe_dx) / 160.0);
+            try drawPill(c, r, item, accent, icon, action_r, action_press.hovered, close, press.hovered, pos * swipe_fade, scale_val, swipe_dx);
         }
-        // Only spin frames during active enter/leave motion; schedule a single OS wake during stationary hold!
-        if (t.phase == .enter or t.phase == .refresh or t.phase == .leave) {
+        // Only spin frames during active enter/leave/swipe motion; schedule a single OS wake during stationary hold!
+        if (t.phase == .enter or t.phase == .refresh or t.phase == .leave or fx_animating) {
             c.animate();
         } else if (item.loading and !c.scheduler.reduce_motion) {
             c.animateAmbient();
@@ -412,5 +497,43 @@ test "loading toast spins at ambient cadence and stops animating under reduce_mo
     // Reduce-motion keeps the persistent toast visible without spinning frames.
     tester.ctx.scheduler.reduce_motion = true;
     try tester.advance(50);
+    try std.testing.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+}
+
+test "toast supports horizontal swipe-to-dismiss and settles to 0 FPS once gone" {
+    const Fixture = struct {
+        active: bool = true,
+        fn view(c: *w.UiContext, viewport: Rect) !void {
+            const f: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            if (!f.active) return;
+            try paint(c, viewport, &.{.{
+                .id = 123,
+                .text = "Swipe me away",
+                .kind = .info,
+                .persistent = true,
+                .active = &f.active,
+            }});
+        }
+    };
+    const tester = try @import("tester.zig").Tester.init(std.testing.allocator, 480, 140, false);
+    defer tester.deinit();
+    var f = Fixture{};
+    tester.setView(Fixture.view, &f);
+    try tester.frame();
+    for (0..24) |_| try tester.advance(16);
+    try std.testing.expect(f.active);
+    const toast_id = w.childId(123, 0);
+    const r = for (tester.ctx.layout.regions.items) |hit| {
+        if (hit.id == toast_id) break hit.rect;
+    } else return error.MissingToast;
+    const cx = r.x + r.w * 0.4;
+    const cy = r.y + r.h * 0.5;
+    try tester.mouseDown(cx, cy);
+    try tester.advance(16);
+    try tester.moveMouse(cx + 90, cy);
+    try tester.advance(16);
+    try tester.mouseUp(cx + 90, cy);
+    for (0..30) |_| try tester.advance(16);
+    try std.testing.expect(!f.active);
     try std.testing.expectEqual(@as(u32, 0), tester.ctx.animationRate());
 }

@@ -174,25 +174,11 @@ pub fn pageSegments(c: *C, key: u64, r: Rect, labels: [2][]const u8, icons: ?[2]
     const trk = w.choiceTrackColors(c.palette);
     try c.border(r, r.h / 2, trk.bg, trk.rim, 1);
     const width = (r.w - 7) / 2;
-    var next = selected;
     var tiles: [2]Rect = undefined;
-    for (&tiles, 0..) |*tile, i| {
-        tile.* = rect(r.x + 2.5 + num(i) * (width + 2), r.y + 2.5, width, r.h - 5);
-        const button_id = w.childId(key, i);
-        const hit = try c.control(button_id, tile.*, true);
-        if (hit.clicked) next = i;
-        for (c.events.items) |e| if (e.target == button_id and e.input == .key and (e.input.key.code == .left or e.input.key.code == .right)) {
-            next = 1 - i;
-            c.layout.focused = w.childId(key, next);
-        };
-    }
-    if (next < tiles.len) {
-        const sel = tiles[next];
-        var pill_rect = try c.elasticPillFor(key, next, rect(sel.x - r.x, sel.y - r.y, sel.w, sel.h), true, 0.14, c.focus_visible);
-        pill_rect.x += r.x;
-        pill_rect.y += r.y;
-        try w.paintLiquidActivePill(c, pill_rect, pill_rect.h / 2, 1);
-    }
+    for (&tiles, 0..) |*tile, i| tile.* = rect(r.x + 2.5 + num(i) * (width + 2), r.y + 2.5, width, r.h - 5);
+    const choice = try ui.liquid.choose(c, key, &tiles, selected, .{});
+    const next = choice.index;
+    try choice.lens.paint(c, choice.lens.bounds, choice.lens.bounds.h / 2, 1);
     for (tiles, labels, 0..) |tile, label, i| {
         const active = next == i;
         const btn_id = w.childId(key, i);
@@ -200,6 +186,8 @@ pub fn pageSegments(c: *C, key: u64, r: Rect, labels: [2][]const u8, icons: ?[2]
         const focused = c.focus_visible and c.layout.focused == btn_id;
         if (!active and hovered) try c.box(tile, tile.h / 2, ui.glass.glassHoverBg(c.palette));
         if (focused) try c.border(tile, tile.h / 2, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+        const content_mark = c.scene.items.items.len;
+        const content_clip = c.scene.clips.items.len;
         const ink = if (active or hovered) c.palette.text else c.palette.text_muted;
         const weight: w.FontWeight = if (active) w.numericWeight(600) else w.numericWeight(500);
         if (icons) |glyphs| {
@@ -208,6 +196,7 @@ pub fn pageSegments(c: *C, key: u64, r: Rect, labels: [2][]const u8, icons: ?[2]
             try c.icon(glyphs[i], rect(x, tile.y + (tile.h - 12) / 2, 12, 12), if (active) c.palette.text else c.palette.icon_muted);
             try c.labelWeight(rect(x + 16, tile.y, @max(0, tile.right() - x - 16), tile.h), label, 11.5, weight, ink, false);
         } else try c.labelWeight(tile, label, 11, if (active) w.numericWeight(600) else w.numericWeight(540), ink, true);
+        choice.lens.magnify(c, tile, content_mark, content_clip);
     }
     if (next != selected) c.requestFrame();
     return next;

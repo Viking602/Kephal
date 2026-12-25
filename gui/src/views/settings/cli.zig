@@ -260,11 +260,12 @@ pub fn paint(p: *l.Pane) !void {
         }
     }
     if (active_host_rel) |rel| {
-        var pill = try c.elasticPillFor(m.id("cli.host.pill"), active_host_key, rel, true, 0.05, c.focus_visible);
+        const pill_motion = try c.liquidPill(m.id("cli.host.pill"), active_host_key, rel, true, 0.05, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty()) {
-            try ui.glass.paintLiquidActivePill(c, pill, 12, 1);
+            try pill_motion.paint(c, pill, 12, 1);
         }
     }
     for (hosts, host_rects, host_inputs) |opt, r, input| {
@@ -327,11 +328,12 @@ pub fn paint(p: *l.Pane) !void {
         }
     }
     if (active_shell_rel) |rel| {
-        var pill = try c.elasticPillFor(m.id("cli.shell.pill"), active_shell_key, rel, true, 0.06, c.focus_visible);
+        const pill_motion = try c.liquidPill(m.id("cli.shell.pill"), active_shell_key, rel, true, 0.06, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty()) {
-            try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+            try pill_motion.paint(c, pill, 8, 1);
         }
     }
     for (shells, shell_rects, shell_inputs) |opt, r, input| {

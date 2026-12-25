@@ -56,10 +56,6 @@ fn topbarSoftPillColors(p: b.ui.theme.Palette) struct { bg: w.Color, hov: w.Colo
     };
 }
 
-fn glassChoiceTrackColors(p: b.ui.theme.Palette) b.ui.glass.ChoiceTrack {
-    return b.ui.glass.choiceTrackColors(p);
-}
-
 fn monoTextWidth(c: *b.C, label: []const u8, px: f32, weight: w.FontWeight) !f32 {
     if (label.len == 0) return 0;
     const m = try c.text.measure(label, .{ .px = px * c.scale, .weight = weight, .mono = true }, 0);
@@ -78,9 +74,14 @@ fn projectChip(f: *b.Frame, r: b.R, label: []const u8, named: bool) !bool {
     const c = f.c;
     const soft = topbarSoftPillColors(c.palette);
     const v: w.Interaction = if (named) .{} else try c.control(b.id("project.picker"), f.s.chrome.hit(r), true);
-    const fill: w.Color = if (named) @splat(0) else if (v.hovered) soft.hov else soft.bg;
-    const bd: w.Color = if (named) soft.proj_bd else if (v.focused and c.focus_visible) c.palette.focus else if (v.hovered) c.palette.border else @splat(0);
-    try c.border(r, 13, fill, bd, 1);
+    const press = try w.ButtonPress.begin(c, b.id("project.picker"), v);
+    defer press.apply(c, r);
+    if (!named) {
+        press.trackPointer(c, r);
+        try b.ui.glass.paintLiquidButton(c, r, r.h * 0.5, .subtle, v.hovered, v.pressed, v.focused, false, press.lean(c, r), std.math.clamp(press.amount, 0, 1), press.light);
+    } else {
+        try c.border(r, r.h * 0.5, @splat(0), soft.proj_bd, 1);
+    }
     const side: f32 = if (named) 12 else 12.5;
     const chip_icon: w.IconId = if (!named) .folder_plus else if (f.project.isWorkspace()) .layers else .folder;
     const icon_col = if (named and f.project.isWorkspace()) c.palette.accent else c.palette.text_muted;
@@ -94,16 +95,9 @@ fn branchChip(f: *b.Frame, r: b.R, label: []const u8, open: bool) !bool {
     const c = f.c;
     const s = f.s;
     const v = try c.control(b.id("branch.picker"), s.chrome.hit(r), true);
-    const soft = topbarSoftPillColors(c.palette);
-    const highlighted = v.hovered or open;
-    const fill = if (highlighted) soft.hov else soft.bg;
-    const bd: w.Color = if (v.focused and c.focus_visible)
-        c.palette.focus
-    else if (highlighted)
-        c.palette.border
-    else
-        .{ 0, 0, 0, 0 };
-    try c.border(r, 13, fill, bd, 1);
+    const press = try w.ButtonPress.begin(c, b.id("branch.picker"), v);
+    press.trackPointer(c, r);
+    try b.ui.glass.paintSelectPill(c, r, v.hovered, open, v.focused, false, press.lean(c, r), std.math.clamp(press.amount, 0, 1), press.light);
     if (s.branches_loading and s.branch_head == null) {
         try b.live_shimmer.paintSpinningLoader(f, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted, f.store.connected);
     } else {
@@ -116,7 +110,8 @@ fn branchChip(f: *b.Frame, r: b.R, label: []const u8, open: bool) !bool {
         .mono = true,
         .color = c.palette.text,
     });
-    if (r.w >= 54) try c.icon(.chevron_down, rect(r.right() - 19, r.y + (r.h - 10.5) / 2, 10.5, 10.5), c.palette.text_subtle);
+    if (r.w >= 54) try c.icon(.chevron_down, rect(r.right() - 19, r.y + (r.h - 10.5) / 2, 10.5, 10.5), b.ui.theme.withAlpha(c.palette.text, 0.56));
+    press.apply(c, r);
     if (v.hovered and !open and !v.focused) {
         const elapsed = c.now - c.hover_since;
         if (elapsed >= 0.45) try w.tooltip(c, r, s.tr("Switch Git branch", "切换 Git 分支")) else c.scheduleWake(0.45 - elapsed);
@@ -126,11 +121,12 @@ fn branchChip(f: *b.Frame, r: b.R, label: []const u8, open: bool) !bool {
 
 fn dockToggleButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, active: bool, tip: []const u8) !w.Interaction {
     const v = try c.control(key, r, true);
-    const soft = topbarSoftPillColors(c.palette);
-    if (active or v.hovered) try c.box(r, 8, soft.bg);
-    if (v.focused and c.focus_visible) try c.border(r, 8, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+    const press = try w.ButtonPress.begin(c, key, v);
+    try w.liquid.latch(c, key, r, 8, active, v);
+    try press.lens(c, r, 8, 0);
     const fg = if (active or v.hovered) c.palette.text else c.palette.text_muted;
     try c.icon(icon, rect(r.x + (r.w - 15) / 2, r.y + (r.h - 15) / 2, 15, 15), fg);
+    press.apply(c, r);
     if (v.hovered and !v.focused and tip.len > 0) {
         const elapsed = c.now - c.hover_since;
         if (elapsed >= 0.5) try w.tooltip(c, r, tip) else c.scheduleWake(0.5 - elapsed);
@@ -245,9 +241,13 @@ fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     if (edge.* - width - 6 < min_x) return;
     const r = s.chrome.hit(rect(edge.* - width, bar_y + 6, width, 28));
     const hit = try c.control(b.id("updater.pill"), r, true);
+    const press = try w.ButtonPress.begin(c, b.id("updater.pill"), hit);
+    defer press.apply(c, r);
+    press.trackPointer(c, r);
     const ink = if (ready or downloaded) p.ok_text else p.accent;
     const bg = if (hit.hovered) b.ui.theme.withAlpha(ink, 0.22) else b.ui.theme.withAlpha(ink, 0.13);
     try c.border(r, 14, bg, b.ui.theme.withAlpha(ink, 0.36), 1);
+    try press.lens(c, r, 14, 0.42);
     const icon: w.IconId = if (ready) .rotate_cw else if (downloaded) .external_link else .arrow_up_circle;
     const spinning_upd = b.same(job.status, "restarting") or (ready and s.restarting);
     const icon_r = rect(r.x + 8.5, r.y + (r.h - 12.5) / 2, 12.5, 12.5);
@@ -463,29 +463,29 @@ fn workspaceTarget(f: *b.Frame) bool {
 fn paintModeSwitch(f: *b.Frame, edge: *f32, bar: b.R) !void {
     const c = f.c;
     const s = f.s;
-    const pad_x: f32 = 2.5;
-    const gap: f32 = 2.0;
-    const seg_h: f32 = 23.0;
+    const h = w.ControlMetrics.compact;
+    const pad_x = w.ControlMetrics.segmentInset(h);
+    const gap = w.ControlMetrics.segment_gap;
+    const seg_h = h - 2 * pad_x;
     const segment: f32 = if (s.language == .en) 66 else 48;
     const track_w = 2 * segment + 2 * pad_x + gap;
-    const track = s.chrome.hit(rect(edge.* - track_w, bar.y + (bar.h - 28) / 2, track_w, 28));
-    edge.* = track.x - 8;
-    const trk = glassChoiceTrackColors(c.palette);
-    try c.border(track, 14, trk.bg, trk.rim, 1);
+    const track = s.chrome.hit(rect(edge.* - track_w, bar.y + (bar.h - h) / 2, track_w, h));
+    edge.* = track.x - w.ControlMetrics.glass_gap;
 
     const tile_y = track.y + (track.h - seg_h) / 2;
     const tiles = [2]b.R{
         rect(track.x + pad_x, tile_y, segment, seg_h),
         rect(track.x + pad_x + segment + gap, tile_y, segment, seg_h),
     };
-    const target_tile = tiles[@intFromBool(s.surface.usesSessions())];
-    var pill_r = try c.elasticPillFor(b.id("cli.slide"), @intFromBool(s.surface.usesSessions()), rect(target_tile.x - track.x, target_tile.y - track.y, target_tile.w, target_tile.h), true, 0.08, c.focus_visible);
-    pill_r.x += track.x;
-    pill_r.y += track.y;
+    var hits: [2]w.Interaction = undefined;
+    const choice = try w.liquid.choose(c, b.id("cli.switch"), &tiles, @intFromBool(s.surface.usesSessions()), .{ .hits = &hits, .bar = true });
+    try choice.paintTrack(c, track, track.h / 2);
+    const pill_r = choice.lens.bounds;
+    if (choice.activated) try f.emit(.{ .set_surface = if (choice.index == 1) .cli else .desktop });
     const in_base = s.mode == .chat;
     const thumb_alpha = try c.tween(b.id("cli.slide.alpha"), if (in_base) 1.0 else 0.42, 0.16, .softEase);
     if (thumb_alpha > 0.01) {
-        try b.ui.glass.paintLiquidActivePill(c, pill_r, pill_r.h * 0.5, thumb_alpha);
+        try choice.lens.paint(c, pill_r, pill_r.h * 0.5, thumb_alpha);
     }
 
     var cli_live = false;
@@ -498,10 +498,13 @@ fn paintModeSwitch(f: *b.Frame, edge: *f32, bar: b.R) !void {
 
     const labels = [_][]const u8{ s.tr("Desktop", "桌面"), s.tr("Terminal", "终端") };
     for (labels, tiles, 0..) |label, tile, i| {
-        const v = try c.control(w.childId(b.id("cli.switch"), i), tile, true);
-        const active = in_base and (s.surface.usesSessions() == (i == 1));
+        const v = hits[i];
+        if (c.focus_visible and v.focused) try c.border(tile, tile.h / 2, @splat(0), c.palette.focus, 1 / c.scale);
+        const active = in_base and choice.index == i;
         const weight: w.FontWeight = if (active) b.weight(640) else b.weight(520);
-        const ink = if (active or v.hovered or v.focused) c.palette.text else c.palette.text_muted;
+        const ink = if (v.hovered or v.focused) c.palette.text else b.ui.theme.mix(c.palette.text_muted, c.palette.text, choice.lens.coverage(tile) * thumb_alpha);
+        const content_mark = c.scene.items.items.len;
+        const content_clip = c.scene.clips.items.len;
         if (i == 1 and dot_p > 0.01) {
             const lw = try b.textWidth(c, label, 11.5, weight);
             const dot_sz: f32 = 5.5;
@@ -519,7 +522,7 @@ fn paintModeSwitch(f: *b.Frame, edge: *f32, bar: b.R) !void {
         } else {
             try c.labelWeight(tile, label, 11.5, weight, ink, true);
         }
-        if (v.clicked) try f.emit(.{ .set_surface = if (i == 1) .cli else .desktop });
+        choice.lens.magnify(c, tile, content_mark, content_clip);
     }
 }
 

@@ -22,7 +22,7 @@ fn stop(at: f32, color: Color) draw.Stop {
     return .{ .at = at, .color = color };
 }
 
-fn linear(c: *C, r: Rect, radius: f32, comptime degrees: f32, stops: []const draw.Stop) !void {
+fn linear(c: *C, r: Rect, radius: f32, degrees: f32, stops: []const draw.Stop) !void {
     const dx = @sin(degrees * std.math.pi / 180);
     const dy = -@cos(degrees * std.math.pi / 180);
     const q = c.pixels(r);
@@ -303,6 +303,505 @@ pub fn paintGlassOpticalSheen(c: *C, r: Rect, radius: f32, sheen_top: Color, spe
     if (!r.isEmpty()) try c.scene.opticalSheen(c.pixels(r), radius * c.scale, sheen_top, spec_edge, c.scale);
 }
 
+/// Press-point internal glass light (`LIGHT`) + luminous bloom (`GLOW`),
+/// matching `engine.ts` (`LIGHT` & `GLOW`). Pure GPU radial gradients clipped to
+/// the rounded control bounds — zero extra textures, zero readback.
+pub fn paintPressLight(c: *C, r: Rect, radius: f32, light: @import("liquid.zig").LightSample) !void {
+    const p = c.palette;
+    if (!light.active() or p.glass_level <= 0.005 or theme.system_high_contrast or r.isEmpty()) return;
+    const rad = @min(radius, @min(r.w, r.h) / 2) * c.scale;
+    const q = c.pixels(r);
+    const level = @min(1, p.glass_level / 0.6);
+    if (light.glow_alpha > 0.002 and light.glow_radius > 1) {
+        const ga = std.math.clamp(light.glow_alpha * level, 0, 0.72);
+        const col = alpha(white, ga);
+        try c.scene.gradient(q, rad, true, .{ light.glow_x * c.scale, light.glow_y * c.scale, light.glow_radius * c.scale, 0 }, &.{
+            stop(0, col),
+            stop(0.45, alpha(white, ga * 0.48)),
+            stop(1, clear),
+        });
+    }
+    if (light.light_alpha > 0.002 and light.light_radius > 1) {
+        const la = std.math.clamp(light.light_alpha * level, 0, 0.55);
+        try c.scene.gradient(q, rad, true, .{ light.light_x * c.scale, light.light_y * c.scale, light.light_radius * c.scale, 0 }, &.{
+            stop(0, alpha(white, la)),
+            stop(0.55, alpha(white, la * 0.42)),
+            stop(1, clear),
+        });
+    }
+}
+
+/// Theme-harmonized Dinggao luminous caustic tint (`sky-400` `#38bdf8` blended with
+/// the active theme's accent so all 7 palettes glow naturally in both Light and Dark).
+pub fn dinggaoCaustic(p: Palette) Color {
+    return theme.mix(p.accent_fill, hex(0x38bdf8), if (p.preset == .graphite) 0.52 else 0.36);
+}
+
+/// Soft diffused radial ambient aura behind an active or moving Liquid Glass capsule
+/// (`sampleWithAura` in `motion-segmented-capsule` / `motion-magnetic-dock-pill`).
+/// Pure GPU radial gradient — zero blur passes, zero backdrop readback.
+pub fn paintLiquidAura(c: *C, r: Rect, radius: f32, strength: f32, tint: Color) !void {
+    const p = c.palette;
+    const st = std.math.clamp(strength, 0, 1);
+    if (st <= 0.005 or p.glass_level <= 0.005 or theme.system_high_contrast or r.isEmpty()) return;
+    const level = @min(1, p.glass_level / 0.6) * st;
+    const pad_x = @min(14.0, @max(6.0, r.w * 0.07));
+    const pad_y = @min(10.0, @max(5.0, r.h * 0.24));
+    const halo = r.outset(.symmetric(pad_x, pad_y));
+    const q = c.pixels(halo);
+    const rad = @min(radius + pad_y, @min(halo.w, halo.h) * 0.5) * c.scale;
+    const cx = q[0] + q[2] * 0.5;
+    const cy = q[1] + q[3] * 0.52;
+    const reach = @max(q[2] * 0.54, q[3] * 0.85);
+    const peak: f32 = level * (if (p.dark) @as(f32, 0.24) else 0.20);
+    try c.scene.gradient(q, rad, true, .{ cx, cy, reach, 0 }, &.{
+        stop(0, alpha(tint, peak)),
+        stop(0.48, alpha(tint, peak * 0.44)),
+        stop(1, clear),
+    });
+}
+
+/// Thin glass over an already composited surface using Dinggao's dual-direction Fresnel:
+/// crisp pure-white top-left key rim (`dirA`) + luminous sky/accent lower-right caustic
+/// bounce (`dirB`) + smooth top dome grazing sheen. Compact controls never trigger blur.
+pub fn paintControlLens(c: *C, r: Rect, radius: f32, strength: f32, lean: f32, pressure: f32) !void {
+    const p = c.palette;
+    if (strength < 0.005 or p.glass_level <= 0.005 or theme.system_high_contrast or @min(r.w, r.h) < 7) return;
+    const level = @min(1, p.glass_level / 0.6) * std.math.clamp(strength, 0, 1);
+    const held = std.math.clamp(pressure, 0, 1);
+    const tilt = std.math.clamp(lean, -1, 1);
+    const rad = @min(radius, @min(r.w, r.h) / 2) * c.scale;
+    const q = c.pixels(r);
+    const width = @max(1, c.scale * (0.92 + 0.34 * held));
+    const key = alpha(white, level * (if (p.dark) @as(f32, 0.52) else 0.96));
+    const caustic = dinggaoCaustic(p);
+    const bounce = alpha(theme.mix(white, caustic, if (p.dark) 0.62 else 0.52), level * (if (p.dark) @as(f32, 0.44) else 0.68));
+    const contour = alpha(theme.mix(white, caustic, 0.28), level * (if (p.dark) @as(f32, 0.10) else 0.22));
+    const soft = alpha(white, level * (if (p.dark) @as(f32, 0.14) else 0.34));
+    try c.scene.conicBorder(q, rad, width, -2.25 + tilt * 0.48, &.{
+        stop(0, key),      stop(0.16, soft), stop(0.28, contour), stop(0.40, soft),
+        stop(0.5, bounce), stop(0.66, soft), stop(0.78, contour), stop(0.90, soft),
+        stop(1, key),
+    });
+    const intensity = level * (if (p.dark) @as(f32, 0.15) else 0.32) * (1 - 0.28 * held);
+    const x = q[0] + q[2] * (0.34 + 0.26 * tilt);
+    const reach = @min(q[2] * 0.78, q[3] * 1.95);
+    try c.scene.gradient(q, rad, true, .{ x, q[1] - reach * 0.32, reach, 0 }, &.{
+        stop(0, alpha(white, intensity)), stop(0.58, alpha(white, intensity * 0.44)), stop(1, alpha(white, 0)),
+    });
+}
+
+/// Sculpted pill-capsule Liquid Glass surface for Select / Dropdown triggers,
+/// matching `GlassSelect` (`rounded-full`, soft floating elevation shadow,
+/// frosted translucent interior, crisp outer hairline, 1px inset curved luminous
+/// bevel ring, top catchlight, warm lower caustic, and press `LIGHT` + `GLOW`).
+pub fn paintSelectPill(
+    c: *C,
+    r: Rect,
+    hovered: bool,
+    open: bool,
+    focused: bool,
+    disabled: bool,
+    lean: f32,
+    pressure: f32,
+    light: @import("liquid.zig").LightSample,
+) !void {
+    if (r.isEmpty()) return;
+    const p = c.palette;
+    const rad = r.h * 0.5;
+    const hot = !disabled and (hovered or open);
+    const solid = p.glass_level <= 0.005 or theme.system_high_contrast;
+    if (solid) {
+        const bg = if (disabled) glassTintColor(p, 0.44, 0.36) else glassControlBg(p, hot);
+        const edge = if (focused and c.focus_visible)
+            p.focus
+        else if (hot)
+            p.border_strong
+        else
+            glassCardBorder(p);
+        try c.border(r, rad, bg, edge, if (focused and c.focus_visible) 1.5 else 1);
+        return;
+    }
+
+    const level = @min(1, p.glass_level / 0.6);
+    const lift_k: f32 = if (disabled) 0.45 else if (open) 1.15 else if (hovered) 1.08 else 1.0;
+    // 1. Soft pillowy elevation shadow + tight contact shadow (matches GlassSelect on grid).
+    if (!disabled) {
+        try shadow(c, r, rad, 4.5 * lift_k, 16 * lift_k, if (p.dark) ink(0, 0.34) else ink(0x101824, 0.068));
+        try shadow(c, r, rad, 1.0, 3.0, if (p.dark) ink(0, 0.20) else ink(0x101824, 0.040));
+    }
+
+    // 2. Translucent frosted glass body with folded upper dome specular wash (zero clip mask).
+    if (p.dark) {
+        const top_a: f32 = if (disabled) 0.06 else if (hot) 0.21 else 0.17;
+        const dome_a: f32 = if (disabled) 0.05 else if (hot) 0.13 else 0.095;
+        const mid_a: f32 = if (disabled) 0.04 else if (hot) 0.105 else 0.075;
+        const bot_a: f32 = if (disabled) 0.05 else if (hot) 0.14 else 0.10;
+        try c.box(r, rad, alpha(p.panel_opaque, theme.glassTint(0.38, p.glass_level)));
+        try linear(c, r, rad, 180, &.{
+            stop(0, alpha(white, top_a)),
+            stop(0.28, alpha(white, dome_a)),
+            stop(0.55, alpha(white, mid_a)),
+            stop(1, alpha(white, bot_a)),
+        });
+    } else {
+        const top_a = theme.glassTint(if (disabled) 0.56 else if (hot) 0.88 else 0.80, p.glass_level);
+        const dome_a = theme.glassTint(if (disabled) 0.46 else if (hot) 0.74 else 0.64, p.glass_level);
+        const mid_a = theme.glassTint(if (disabled) 0.40 else if (hot) 0.66 else 0.56, p.glass_level);
+        const bot_a = theme.glassTint(if (disabled) 0.46 else if (hot) 0.76 else 0.66, p.glass_level);
+        try linear(c, r, rad, 180, &.{
+            stop(0, alpha(white, top_a)),
+            stop(0.28, alpha(white, dome_a)),
+            stop(0.56, alpha(hex(0xf8f9fb), mid_a)),
+            stop(1, alpha(hex(0xf2f4f8), bot_a)),
+        });
+    }
+
+    // 3. Crisp 1px outer hairline + flush inner luminous bevel ring (thick curved glass rim,
+    // no double-ring gap, matching `GlassSelect` in both light and dark modes).
+    const outer_rim = if (focused and c.focus_visible)
+        p.focus
+    else if (p.dark)
+        alpha(white, if (hot) 0.24 else 0.16)
+    else
+        ink(0x0f172a, if (hot) 0.125 else 0.092);
+    try c.border(r, rad, clear, outer_rim, if (focused and c.focus_visible) 1.5 else 1 / c.scale);
+
+    if (!disabled and r.w > 10 and r.h > 10) {
+        const inner = r.inset(.all(0.75));
+        const inner_rad = @max(1, inner.h * 0.5);
+        const rim_w = @max(1, c.scale * (if (p.dark) @as(f32, 1.1) else 1.55));
+        const top_hi = alpha(white, level * (if (p.dark) @as(f32, 0.26) else 0.96));
+        if (hot or @abs(lean) > 0.01 or pressure > 0.01) {
+            if (open) try paintLiquidAura(c, r, rad, 0.65, dinggaoCaustic(p));
+            const side_soft = alpha(white, level * (if (p.dark) @as(f32, 0.10) else 0.48));
+            const bot_caustic = alpha(theme.mix(white, dinggaoCaustic(p), if (p.dark) 0.58 else 0.48), level * (if (p.dark) @as(f32, 0.34) else 0.78));
+            try c.scene.conicBorder(c.pixels(inner), inner_rad * c.scale, rim_w, -2.25 + lean * 0.38, &.{
+                stop(0, top_hi),
+                stop(0.24, side_soft),
+                stop(0.50, bot_caustic),
+                stop(0.76, side_soft),
+                stop(1, top_hi),
+            });
+            const q = c.pixels(r);
+            const spec_x = q[0] + q[2] * (0.42 + 0.28 * std.math.clamp(lean, -1, 1));
+            const spec_reach = @max(q[2] * 0.55, q[3] * 1.4);
+            const spec_a = level * (if (p.dark) @as(f32, 0.065) else 0.18) * 1.35 * (1 - 0.28 * std.math.clamp(pressure, 0, 1));
+            try c.scene.gradient(q, rad * c.scale, true, .{ spec_x, q[1] - spec_reach * 0.45, spec_reach, 0 }, &.{
+                stop(0, alpha(white, spec_a)),
+                stop(0.55, alpha(white, spec_a * 0.38)),
+                stop(1, clear),
+            });
+            const caust_c = alpha(dinggaoCaustic(p), level * (if (p.dark) @as(f32, 0.08) else 0.11));
+            const caust_reach = @min(q[2] * 0.65, q[3] * 0.98);
+            try c.scene.gradient(q, rad * c.scale, true, .{ q[0] + q[2] * (0.62 + 0.16 * lean), q[1] + q[3] + caust_reach * 0.22, caust_reach, 0 }, &.{
+                stop(0, caust_c),
+                stop(0.55, alpha(caust_c, caust_c[3] * 0.35)),
+                stop(1, clear),
+            });
+        } else {
+            try c.border(inner, inner_rad, clear, alpha(white, level * (if (p.dark) @as(f32, 0.20) else 0.86)), if (p.dark) 1.0 else 1.45);
+        }
+        if (light.active()) try paintPressLight(c, r, rad, light);
+    }
+}
+
+pub const ButtonTone = enum { glass, accent, danger, subtle };
+
+/// Global sculpted Liquid Glass button surface (`Get Started`, `Done`, `Copy`, `Liquid`),
+/// sharing the same molded dome + flush curved inner bevel + floating shadow + cursor specular +
+/// press `LIGHT`/`GLOW` optics as `paintSelectPill`, with zero compositor blur passes (0 FPS idle).
+pub fn paintLiquidButton(
+    c: *C,
+    r: Rect,
+    radius: f32,
+    tone: ButtonTone,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    disabled: bool,
+    lean: f32,
+    pressure: f32,
+    light: @import("liquid.zig").LightSample,
+) !void {
+    if (r.isEmpty()) return;
+    const p = c.palette;
+    const rad = @min(radius, @min(r.w, r.h) * 0.5);
+    const solid = p.glass_level <= 0.005 or theme.system_high_contrast;
+    const alpha_mul: f32 = if (disabled) 0.42 else 1.0;
+
+    if (solid) {
+        const bg: Color = switch (tone) {
+            .accent => if (disabled) alpha(p.send_grad[0], alpha_mul) else if (pressed) theme.mix(p.send_grad[0], hex(0), 0.10) else if (hovered) theme.mix(p.send_grad[0], white, 0.08) else p.send_grad[0],
+            .danger => if (disabled) alpha(p.danger, alpha_mul) else if (pressed) theme.mix(p.danger, hex(0), 0.12) else if (hovered) theme.mix(p.danger, white, 0.08) else p.danger,
+            .glass => if (disabled) alpha(p.surface, p.surface[3] * alpha_mul) else if (pressed) p.surface_pressed else if (hovered) p.surface_hover else p.surface_raised,
+            .subtle => if (disabled) alpha(p.surface, p.surface[3] * alpha_mul) else if (pressed) p.surface_pressed else if (hovered) p.surface_hover else glassControlBg(p, false),
+        };
+        const edge: Color = if (focused and c.focus_visible)
+            p.focus
+        else switch (tone) {
+            .accent, .danger => clear,
+            .glass, .subtle => if (hovered or pressed) p.border_strong else p.border,
+        };
+        try c.border(r, rad, bg, edge, if (focused and c.focus_visible) 1.5 else 1 / c.scale);
+        return;
+    }
+
+    const level = @min(1, p.glass_level / 0.6);
+    const q = c.pixels(r);
+    const lift_k: f32 = if (disabled) 0.4 else if (pressed) 0.72 else if (hovered) 1.12 else 1.0;
+
+    switch (tone) {
+        .accent => {
+            var c0 = p.send_grad[0];
+            var c1 = p.send_grad[1];
+            if (disabled) {
+                c0 = alpha(c0, alpha_mul);
+                c1 = alpha(c1, alpha_mul);
+            } else if (pressed) {
+                c0 = theme.mix(c0, hex(0), 0.08);
+                c1 = theme.mix(c1, hex(0), 0.08);
+            } else if (hovered) {
+                c0 = theme.mix(c0, white, 0.10);
+                c1 = theme.mix(c1, white, 0.10);
+            }
+            if (!disabled) {
+                try shadow(c, r, rad, 4.0 * lift_k, 14 * lift_k, alpha(p.send_grad[0], if (p.dark) 0.40 else 0.28));
+            }
+            const dx = @sin(135.0 * std.math.pi / 180.0);
+            const dy = -@cos(135.0 * std.math.pi / 180.0);
+            const half = (@abs(q[2] * dx) + @abs(q[3] * dy)) / 2;
+            const cx = q[0] + q[2] / 2;
+            const cy = q[1] + q[3] / 2;
+            try c.scene.gradient(q, rad * c.scale, false, .{ cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half }, &.{
+                stop(0, c0),
+                stop(1, c1),
+            });
+            // Folded top dome sheen via rounded-rect gradient (zero clip mask).
+            if (!disabled) {
+                try linear(c, r, rad, 180, &.{
+                    stop(0, alpha(white, 0.26 * level)),
+                    stop(0.36, alpha(white, 0.05 * level)),
+                    stop(0.52, clear),
+                    stop(1, clear),
+                });
+            }
+            const rim_col = if (focused and c.focus_visible) p.focus else alpha(white, (if (hovered) @as(f32, 0.42) else 0.28) * alpha_mul);
+            try c.border(r, rad, clear, rim_col, if (focused and c.focus_visible) 1.5 else 1 / c.scale);
+            if (!disabled and r.w > 10 and r.h > 10) {
+                const inner = r.inset(.all(0.75));
+                const inner_rad = @max(1, @min(rad - 0.75, inner.h * 0.5));
+                if (hovered or pressed or @abs(lean) > 0.01) {
+                    try c.scene.conicBorder(c.pixels(inner), inner_rad * c.scale, @max(1, c.scale * 1.15), -std.math.pi * 0.5 + lean * 0.36, &.{
+                        stop(0, alpha(white, 0.56 * level)),
+                        stop(0.24, alpha(white, 0.14 * level)),
+                        stop(0.50, alpha(white, 0.34 * level)),
+                        stop(0.76, alpha(white, 0.14 * level)),
+                        stop(1, alpha(white, 0.56 * level)),
+                    });
+                } else {
+                    try c.border(inner, inner_rad, clear, alpha(white, 0.28 * level), 1 / c.scale);
+                }
+                if (light.active()) try paintPressLight(c, r, rad, light);
+            }
+        },
+        .danger => {
+            var fill = p.danger;
+            if (disabled) {
+                fill = alpha(fill, alpha_mul);
+            } else if (pressed) {
+                fill = theme.mix(fill, hex(0), 0.10);
+            } else if (hovered) {
+                fill = theme.mix(fill, white, 0.10);
+            }
+            if (!disabled) {
+                try shadow(c, r, rad, 3.5 * lift_k, 12 * lift_k, alpha(p.danger, if (p.dark) 0.38 else 0.24));
+            }
+            try c.box(r, rad, fill);
+            if (!disabled) {
+                try linear(c, r, rad, 180, &.{
+                    stop(0, alpha(white, 0.22 * level)),
+                    stop(0.42, clear),
+                    stop(1, clear),
+                });
+            }
+            try c.border(r, rad, clear, if (focused and c.focus_visible) p.focus else alpha(white, 0.24 * alpha_mul), if (focused and c.focus_visible) 1.5 else 1 / c.scale);
+            if (!disabled and light.active()) try paintPressLight(c, r, rad, light);
+        },
+        .glass, .subtle => {
+            const subtle = tone == .subtle;
+            if (!disabled and (!subtle or hovered)) {
+                const sh_scale: f32 = if (subtle) 0.55 else 1.0;
+                try shadow(c, r, rad, 3.5 * lift_k * sh_scale, 12 * lift_k * sh_scale, if (p.dark) ink(0, 0.28 * sh_scale) else ink(0x101824, 0.068 * sh_scale));
+            }
+            const hot = !disabled and (hovered or pressed);
+            if (p.dark) {
+                const base_a: f32 = if (subtle) 0.22 else 0.38;
+                const top_a: f32 = if (disabled) 0.05 else if (pressed) 0.21 else if (hovered) 0.19 else if (subtle) 0.10 else 0.15;
+                const mid_a: f32 = if (disabled) 0.03 else if (pressed) 0.12 else if (hovered) 0.10 else if (subtle) 0.05 else 0.075;
+                const bot_a: f32 = if (disabled) 0.04 else if (pressed) 0.15 else if (hovered) 0.13 else if (subtle) 0.06 else 0.10;
+                try c.box(r, rad, alpha(p.panel_opaque, theme.glassTint(base_a, p.glass_level) * alpha_mul));
+                try linear(c, r, rad, 180, &.{
+                    stop(0, alpha(white, top_a)),
+                    stop(0.38, alpha(white, mid_a)),
+                    stop(1, alpha(white, bot_a)),
+                });
+            } else {
+                const k: f32 = if (subtle) 0.78 else 1.0;
+                const top_b: f32 = if (disabled) 0.50 else if (pressed) 0.90 else if (hovered) 0.86 else 0.78;
+                const mid_b: f32 = if (disabled) 0.36 else if (pressed) 0.74 else if (hovered) 0.68 else 0.58;
+                const bot_b: f32 = if (disabled) 0.42 else if (pressed) 0.82 else if (hovered) 0.76 else 0.66;
+                const top_a = theme.glassTint(top_b * k, p.glass_level);
+                const mid_a = theme.glassTint(mid_b * k, p.glass_level);
+                const bot_a = theme.glassTint(bot_b * k, p.glass_level);
+                try linear(c, r, rad, 180, &.{
+                    stop(0, alpha(white, top_a)),
+                    stop(0.40, alpha(hex(0xf8f9fb), mid_a)),
+                    stop(1, alpha(hex(0xf1f3f7), bot_a)),
+                });
+            }
+            const outer_rim = if (focused and c.focus_visible)
+                p.focus
+            else if (p.dark)
+                alpha(white, if (hot) 0.24 else if (subtle) 0.11 else 0.16)
+            else
+                ink(0x0f172a, if (hot) 0.125 else if (subtle) 0.065 else 0.090);
+            try c.border(r, rad, clear, outer_rim, if (focused and c.focus_visible) 1.5 else 1 / c.scale);
+
+            if (!disabled and r.w > 10 and r.h > 10) {
+                const inner = r.inset(.all(0.75));
+                const inner_rad = @max(1, @min(rad - 0.75, inner.h * 0.5));
+                const rim_k: f32 = if (subtle and !hot) 0.72 else 1.0;
+                if (hot or @abs(lean) > 0.01 or pressure > 0.01) {
+                    if (!subtle and (hovered or pressed)) try paintLiquidAura(c, r, rad, if (pressed) 0.72 else 0.48, dinggaoCaustic(p));
+                    const rim_w = @max(1, c.scale * (if (p.dark) @as(f32, 1.1) else 1.5));
+                    const top_hi = alpha(white, level * rim_k * (if (p.dark) @as(f32, 0.34) else 0.96));
+                    const side_soft = alpha(white, level * rim_k * (if (p.dark) @as(f32, 0.09) else 0.46));
+                    const bot_hi = alpha(theme.mix(white, dinggaoCaustic(p), if (p.dark) 0.58 else 0.48), level * rim_k * (if (p.dark) @as(f32, 0.32) else 0.78));
+                    try c.scene.conicBorder(c.pixels(inner), inner_rad * c.scale, rim_w, -2.25 + lean * 0.38, &.{
+                        stop(0, top_hi),
+                        stop(0.24, side_soft),
+                        stop(0.50, bot_hi),
+                        stop(0.76, side_soft),
+                        stop(1, top_hi),
+                    });
+                    const spec_x = q[0] + q[2] * (0.42 + 0.28 * std.math.clamp(lean, -1, 1));
+                    const spec_reach = @max(q[2] * 0.55, q[3] * 1.4);
+                    const spec_a = level * rim_k * (if (p.dark) @as(f32, 0.065) else 0.17) * 1.35 * (1 - 0.28 * std.math.clamp(pressure, 0, 1));
+                    try c.scene.gradient(q, rad * c.scale, true, .{ spec_x, q[1] - spec_reach * 0.45, spec_reach, 0 }, &.{
+                        stop(0, alpha(white, spec_a)),
+                        stop(0.55, alpha(white, spec_a * 0.36)),
+                        stop(1, clear),
+                    });
+                } else {
+                    try c.border(inner, inner_rad, clear, alpha(white, level * rim_k * (if (p.dark) @as(f32, 0.18) else 0.84)), if (p.dark) 1.0 else 1.35);
+                }
+                if (light.active()) try paintPressLight(c, r, rad, light);
+            }
+        },
+    }
+}
+
+/// Sculpted pill-capsule Liquid Glass search bar surface (`Search · 捏出清除`),
+/// matching the circular pinch-off `×` droplet in `w.searchClearAt`.
+pub fn paintSearchPill(c: *C, r: Rect, hovered: bool, focused: bool) !void {
+    if (r.isEmpty()) return;
+    const p = c.palette;
+    const rad = r.h * 0.5;
+    if (p.glass_level <= 0.005 or theme.system_high_contrast) {
+        const bg = if (focused) p.surface_raised else p.surface;
+        const edge = if (focused) p.focus else if (hovered) p.border_strong else p.border;
+        try c.border(r, rad, bg, edge, if (focused) 1.25 else 1 / c.scale);
+        return;
+    }
+    const level = @min(1, p.glass_level / 0.6);
+    const lift_k: f32 = if (focused) 1.12 else if (hovered) 1.05 else 0.92;
+    try shadow(c, r, rad, 3.0 * lift_k, 11 * lift_k, if (p.dark) ink(0, 0.26) else ink(0x101824, 0.058));
+    if (p.dark) {
+        try c.box(r, rad, alpha(p.panel_opaque, theme.glassTint(if (focused) 0.44 else 0.34, p.glass_level)));
+        try linear(c, r, rad, 180, &.{
+            stop(0, alpha(white, if (focused) 0.13 else 0.095)),
+            stop(0.5, alpha(white, if (focused) 0.08 else 0.055)),
+            stop(1, alpha(white, if (focused) 0.11 else 0.08)),
+        });
+    } else {
+        try linear(c, r, rad, 180, &.{
+            stop(0, alpha(white, theme.glassTint(if (focused) 0.84 else 0.72, p.glass_level))),
+            stop(0.55, alpha(hex(0xf8f9fb), theme.glassTint(if (focused) 0.74 else 0.60, p.glass_level))),
+            stop(1, alpha(hex(0xf2f4f8), theme.glassTint(if (focused) 0.80 else 0.68, p.glass_level))),
+        });
+    }
+    const edge = if (focused)
+        alpha(p.accent, if (p.dark) 0.72 else 0.65)
+    else if (p.dark)
+        alpha(white, if (hovered) 0.22 else 0.14)
+    else
+        ink(0x0f172a, if (hovered) 0.12 else 0.085);
+    try c.border(r, rad, clear, edge, if (focused) 1.25 / c.scale else 1 / c.scale);
+    if (r.w > 10 and r.h > 10) {
+        const inner = r.inset(.all(0.75));
+        const inner_rad = @max(1, inner.h * 0.5);
+        try c.border(inner, inner_rad, clear, alpha(white, level * (if (p.dark) @as(f32, 0.18) else 0.84)), if (p.dark) 1.0 else 1.25);
+    }
+}
+
+/// Full control lens optics: rim catchlight + top specular + subtle warm bottom
+/// caustic + press-point `LIGHT`/`GLOW`.
+pub fn paintControlOptics(c: *C, r: Rect, radius: f32, strength: f32, lean: f32, pressure: f32, light: @import("liquid.zig").LightSample) !void {
+    try paintControlLens(c, r, radius, strength, lean, pressure);
+    const p = c.palette;
+    if (p.glass_level > 0.005 and !theme.system_high_contrast and @min(r.w, r.h) >= 12) {
+        const level = @min(1, p.glass_level / 0.6) * std.math.clamp(strength, 0, 1);
+        if (level > 0.15) {
+            // Subtle warm bottom caustic inside lower rim (`vec3(1.0, 0.92, 0.86)` in `engine.ts`).
+            const q = c.pixels(r);
+            const rad = @min(radius, @min(r.w, r.h) / 2) * c.scale;
+            const warm = ink(0xffebdb, level * (if (p.dark) @as(f32, 0.065) else 0.14));
+            const reach = @min(q[2] * 0.6, q[3] * 0.95);
+            try c.scene.gradient(q, rad, true, .{ q[0] + q[2] * (0.5 + 0.16 * lean), q[1] + q[3] + reach * 0.22, reach, 0 }, &.{
+                stop(0, warm), stop(0.55, alpha(warm, warm[3] * 0.35)), stop(1, clear),
+            });
+        }
+    }
+    if (light.active()) try paintPressLight(c, r, radius, light);
+}
+
+/// The known track colour is carried through the thumb as it lifts. A
+/// bright rim and lower reflection remain legible on either side of the fill.
+pub fn paintGlassThumb(c: *C, r: Rect, tint: Color, lift: f32, lean: f32, opacity: f32) !void {
+    if (r.isEmpty()) return;
+    const p = c.palette;
+    const rad = @min(r.w, r.h) / 2;
+    const u = std.math.clamp(lift, 0, 1);
+    const op = std.math.clamp(opacity, 0, 1);
+    const solid_thumb = theme.system_high_contrast or p.glass_level <= 0.005;
+    if (!solid_thumb and u > 0.04) {
+        try paintLiquidAura(c, r, rad, u * 0.72 * op, theme.mix(tint, dinggaoCaustic(p), 0.45));
+    }
+    try shadow(c, r, rad, 1 + u * 3, 1.8 + 4.2 * u, ink(0, (if (p.dark) @as(f32, 0.42) else 0.20) * op));
+    if (solid_thumb) return c.border(r, rad, alpha(white, op), fade(p.border_strong, op), 1 / c.scale);
+    const through = @min(1, p.glass_level / 0.6) * u;
+    const caust = theme.mix(tint, dinggaoCaustic(p), 0.48);
+    const edge = theme.mix(hex(0xe9ebef), caust, 0.36 * through);
+    try linear(c, r, rad, 175, &.{
+        stop(0, alpha(white, op)),
+        stop(0.24, alpha(white, (1 - 0.42 * through) * op)),
+        stop(0.58, alpha(theme.mix(white, caust, 0.18 * through), (1 - 0.92 * through) * op)),
+        stop(0.86, alpha(edge, (0.64 + 0.28 * u) * op)),
+        stop(1, alpha(theme.mix(white, caust, 0.35 * through), op)),
+    });
+    try paintControlLens(c, r, rad, op, lean, u);
+}
+
+/// Tie the bending band to the curvature of the glass. A broad planar
+/// centre keeps labels readable even on a large sheet over moving content.
+fn shapeLens(lens: *theme.GlassMaterial, radius: f32, scale: f32, depth: f32) void {
+    const bezel = @min(lens.lens[0], @max(6, radius * 1.35) * scale);
+    lens.lens[0] = bezel;
+    lens.lens[1] = bezel * depth;
+    lens.lens[3] = @max(1, 0.85 * scale);
+}
+
 pub fn paintLiquidGlassBevel(c: *C, r: Rect, radius: f32, prominent: bool) !void {
     const level = std.math.clamp(c.palette.glass_level, 0, 1);
     if (r.w <= 8 or r.h <= 8 or level <= 0.005) return;
@@ -522,13 +1021,19 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
         }
     }
     try c.border(r, radius, clear, islandBorder(p, kind), 1);
+    if (p.glass_level > 0.005 and !theme.system_high_contrast and r.w > 24 and r.h > 24) {
+        // Molded inner specular cushion rim (`apple-glass-split-sidebar` thick glass wall feel).
+        const cushion = r.inset(.all(1.0));
+        const lvl = @min(1, p.glass_level / 0.6);
+        try c.border(cushion, @max(1, radius - 1.0), clear, alpha(white, lvl * (if (p.dark) @as(f32, 0.055) else 0.42)), 1 / c.scale);
+    }
     if (stage or right_is) {
         try paintLiquidGlassBevel(c, r, radius, false);
     } else {
         // Frosted glass sheen for Topbar & Sidebar without corner radial wash bleed
         const level = std.math.clamp(p.glass_level, 0, 1);
         const mult = if (level <= 0.60) level / 0.60 else 1 + 0.18 * (level - 0.60) / 0.40;
-        try paintGlassOpticalSheen(c, r, radius, fade(alpha(white, if (p.dark) 0.036 else 0.22), mult), fade(alpha(white, if (p.dark) 0.11 else 0.72), mult));
+        try paintGlassOpticalSheen(c, r, radius, fade(alpha(white, if (p.dark) 0.044 else 0.26), mult), fade(alpha(white, if (p.dark) 0.13 else 0.78), mult));
     }
 }
 
@@ -641,6 +1146,7 @@ pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, materia
     const p = c.palette;
     const tint = floatingDockGlassTint(p, elevated);
     try shadow(c, r, radius, 8, 28, floatingDockGlassShadow(p));
+    if (theme.system_high_contrast) return c.border(r, radius, alpha(tint, 1), p.border_strong, 1);
     var fill = alpha(tint, theme.glassTint(tint[3], p.glass_level));
     if (fill[3] < 1) {
         if (material == .liquid) {
@@ -650,6 +1156,7 @@ pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, materia
             // Use >= 4.75 DIP so 2x Retina reaches the quarter-resolution (d=4) blur tier
             // even at high glass_level (theme.glassBlur scales down to 0.85x at level=1.0).
             lens.blur = theme.glassBlur(if (elevated) 5.5 else 4.75, p.glass_level) * c.scale;
+            shapeLens(&lens, radius, c.scale, 1.25);
             try c.scene.backdropGlassLens(q, radius * c.scale, lens);
             fill = clear;
         } else {
@@ -671,21 +1178,36 @@ fn overlayPaneBlur(m: f32, clarity: f32, level: f32) f32 {
 
 pub const OverlayKind = enum { modal, popover, dropdown };
 pub fn paintOverlayGlass(c: *C, r: Rect, radius: f32, kind: OverlayKind) !void {
-    return paintOverlayGlassMinOpacity(c, r, radius, kind, 0);
+    return paintOverlayGlassInternal(c, r, radius, null, kind, 0);
 }
 pub fn paintOverlayGlassMinOpacity(c: *C, r: Rect, radius: f32, kind: OverlayKind, min_opacity: f32) !void {
+    return paintOverlayGlassInternal(c, r, radius, null, kind, min_opacity);
+}
+/// Like `paintOverlayGlass`, but anchors the backdrop sample grid and blur sigma
+/// to a fixed `sample_bounds` envelope (covering both trigger and panel during
+/// gooey `.stretch` emergence) so growing/shrinking the live rounded rect never
+/// shimmers or re-blurs on every frame.
+pub fn paintOverlayGlassAnchored(c: *C, r: Rect, radius: f32, sample_bounds: Rect, kind: OverlayKind) !void {
+    return paintOverlayGlassInternal(c, r, radius, sample_bounds, kind, 0);
+}
+fn paintOverlayGlassInternal(c: *C, r: Rect, radius: f32, sample_bounds: ?Rect, kind: OverlayKind, min_opacity: f32) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
     const sh_y: f32 = if (kind == .modal) 28 else 16;
     const sh_blur: f32 = if (kind == .modal) 84 else 40;
-    const fixed_sample = kind != .modal and p.glass_level > 0.005;
+    const solid = p.glass_level <= 0.005 or theme.system_high_contrast;
+    const fixed_sample = kind != .modal and !solid;
     if (!fixed_sample) try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
     const surface = if (kind == .modal) theme.settingsSheetBase(p) else p.panel_opaque;
-    if (p.glass_level <= 0.005) return c.border(r, radius, alpha(surface, 1), liquidGlassBorder(p), 1);
+    if (solid) return c.border(r, radius, alpha(surface, 1), p.border_strong, 1);
     const q = c.pixels(r);
-    const short = @min(q[2], q[3]);
+    const ref_r = sample_bounds orelse r;
+    const ref_q = c.pixels(ref_r);
+    const short = @min(ref_q[2], ref_q[3]);
     if (kind == .modal) {
-        try c.scene.backdropGlassLens(q, radius * c.scale, theme.settingsGlass(p, short, c.scale));
+        var sheet = theme.settingsGlass(p, short, c.scale);
+        shapeLens(&sheet, radius, c.scale, 1.35);
+        try c.scene.backdropGlassLens(q, radius * c.scale, sheet);
         try c.border(r, radius, clear, liquidGlassBorder(p), 1);
         try paintLiquidGlassBevel(c, r, radius, true);
         return;
@@ -702,11 +1224,21 @@ pub fn paintOverlayGlassMinOpacity(c: *C, r: Rect, radius: f32, kind: OverlayKin
     const clarity: f32 = if (kind == .dropdown) 0.52 else 0.44;
     const tint_a = @max(min_opacity, @min(theme.glassTint(base, p.glass_level) * 0.88, 1));
     var lens = theme.regularGlass(p, short, c.scale, alpha(surface, tint_a), clarity, clear);
+    shapeLens(&lens, radius, c.scale, 1.55);
     lens.blur = overlayPaneBlur(short / c.scale, clarity, p.glass_level) * c.scale;
     if (fixed_sample) {
         // The outer shadow cuts out the menu interior. Draw it after taking
         // the sample so the menu never blurs its own moving shadow.
         try c.scene.menuGlass(q, radius * c.scale, lens, 6 * c.scale);
+        if (sample_bounds != null) {
+            const pad_px = 6 * c.scale;
+            c.scene.items.items[c.scene.items.items.len - 1].i.uv = .{
+                @min(q[0], ref_q[0]),
+                @min(q[1], ref_q[1]) - pad_px,
+                @max(q[0] + q[2], ref_q[0] + ref_q[2]) - @min(q[0], ref_q[0]),
+                @max(q[1] + q[3], ref_q[1] + ref_q[3]) - @min(q[1], ref_q[1]) + 2 * pad_px,
+            };
+        }
         try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
     } else try c.scene.backdropGlassLens(q, radius * c.scale, lens);
     try c.border(r, radius, clear, liquidGlassBorder(p), 1);
@@ -762,12 +1294,56 @@ pub fn choiceTrackColors(p: Palette) ChoiceTrack {
     };
 }
 
+/// Reconstruct the local track through a crystal Dinggao liquid lens (`motion-segmented-capsule`):
+/// soft radial ambient aura, cool crystalline translucency, top-left dome sheen, and
+/// dual-direction white/caustic Fresnel rim — zero compositor blur splits.
+pub fn paintRaisedPill(c: *C, r: Rect, radius: f32, lift: f32, lean: f32, opacity: f32) !void {
+    const p = c.palette;
+    const strength = lift * @min(1, p.glass_level / 0.6);
+    const op = std.math.clamp(opacity, 0, 1);
+    const caust = dinggaoCaustic(p);
+    if (strength > 0.02) {
+        try paintLiquidAura(c, r, radius, strength * 0.92 * op, caust);
+    }
+    // Keep resting pill softly anchored at both ends so landing is completely seamless.
+    try paintLiquidActivePillMotion(c, r, radius, op * (1 - 0.58 * strength), 0, lean, 0);
+    if (strength < 0.01) return;
+    const a = op * strength;
+    const cool = theme.mix(white, caust, 0.34);
+    const sh_col = if (p.dark) ink(0, 0.30 * a) else alpha(theme.mix(hex(0x0f172a), caust, 0.36), 0.15 * a);
+    try shadow(c, r, radius, 3.0, 9.5, sh_col);
+    try linear(c, r, radius, 162 + lean * 12, &.{
+        stop(0, alpha(white, a * (if (p.dark) @as(f32, 0.32) else 0.66))),
+        stop(0.18, alpha(cool, a * (if (p.dark) @as(f32, 0.18) else 0.26))),
+        stop(0.48, alpha(white, a * (if (p.dark) @as(f32, 0.04) else 0.08))),
+        stop(0.78, alpha(cool, a * (if (p.dark) @as(f32, 0.14) else 0.18))),
+        stop(0.93, alpha(caust, a * (if (p.dark) @as(f32, 0.26) else 0.28))),
+        stop(1, alpha(theme.mix(white, caust, 0.30), a * (if (p.dark) @as(f32, 0.28) else 0.56))),
+    });
+    try paintControlLens(c, r, radius, a * 0.95, lean, lift * 0.72);
+}
+
 pub fn paintLiquidActivePill(c: *C, r: Rect, radius: f32, alpha_value: f32) !void {
+    return paintLiquidActivePillMotion(c, r, radius, alpha_value, 0, 0, 0);
+}
+
+pub fn paintLiquidActivePillLean(c: *C, r: Rect, radius: f32, alpha_value: f32, lean: f32) !void {
+    return paintLiquidActivePillMotion(c, r, radius, alpha_value, @abs(lean), lean, lean);
+}
+
+/// Dinggao-inspired Liquid Glass active pill for navigation lists, sidebars, settings rails,
+/// and segmented controls:
+/// - At rest: molded translucent crystal cushion + dual-direction white/caustic Fresnel rim.
+/// - In motion (`motion > 0.01`): blooms a soft diffused radial ambient aura, opens optical
+///   crystal translucency, sweeps a diagonal specular glass sheen across its surface
+///   (`apple-glass-calendar-lens`), and rotates the white/cyan-accent Fresnel rim — unmistakable
+///   Liquid Glass optics while keeping icons and text 100% razor-sharp!
+pub fn paintLiquidActivePillMotion(c: *C, r: Rect, radius: f32, alpha_value: f32, motion: f32, lean: f32, sheen: f32) !void {
     const op = std.math.clamp(alpha_value, 0, 1);
     if (r.w <= 4 or r.h <= 4 or op <= 0.01) return;
     const rad = @min(radius, @min(r.w, r.h) / 2);
     const p = c.palette;
-    if (p.glass_level <= 0.005) {
+    if (p.glass_level <= 0.005 or theme.system_high_contrast) {
         const selected = p.sidebar_row_selected;
         const bg = if (p.dark) alpha(theme.mix(p.panel_opaque, selected, selected[3]), 1) else if (p.preset == .graphite) hex(0xeaedf1) else white;
         const rim = if (p.dark) p.border_strong else switch (p.preset) {
@@ -781,39 +1357,103 @@ pub fn paintLiquidActivePill(c: *C, r: Rect, radius: f32, alpha_value: f32) !voi
         };
         return c.border(r, rad, fade(bg, op), fade(rim, op), 1);
     }
-    const colors: [4]Color = switch (p.preset) {
-        .spring_missive => if (p.dark) .{ ink(0x38b2a4, 0.20 * op), ink(0x4ac2b2, 0.12 * op), ink(0xcbb27d, 0.14 * op), ink(0xdaf6f0, 0.24 * op) } else .{ alpha(white, 0.74 * op), ink(0xe0f6f0, 0.68 * op), ink(0xfefbf3, 0.84 * op), alpha(white, 0.92 * op) },
-        .nebula => if (p.dark) .{ ink(0x8b5cf6, 0.24 * op), ink(0x38bdf8, 0.13 * op), ink(0xba9cff, 0.18 * op), ink(0xe8e2ff, 0.24 * op) } else .{ alpha(white, 0.74 * op), ink(0xeee7ff, 0.66 * op), ink(0xe8f8ff, 0.80 * op), alpha(white, 0.92 * op) },
-        .graphite => if (p.dark) .{ alpha(white, 0.13 * op), ink(0xcee0e0, 0.095 * op), ink(0xf4f8fc, 0.15 * op), alpha(white, 0.22 * op) } else .{ alpha(white, 0.90 * op), ink(0xf4f8fa, 0.84 * op), alpha(white, 0.96 * op), ink(0x161a22, 0.075 * op) },
-        .velvet_eclipse => if (p.dark) .{ ink(0xcfa06a, 0.22 * op), ink(0x9a2e4b, 0.18 * op), ink(0x5c3670, 0.16 * op), ink(0xf2dcc2, 0.24 * op) } else .{ alpha(white, 0.76 * op), ink(0xf8e7eb, 0.68 * op), ink(0xfaf0e4, 0.82 * op), alpha(white, 0.92 * op) },
-        .glacier_violet => if (p.dark) .{ ink(0x7c6eb8, 0.24 * op), ink(0x3b5d96, 0.16 * op), ink(0xdde4f4, 0.14 * op), ink(0xdde4f4, 0.26 * op) } else .{ alpha(white, 0.76 * op), ink(0xebe8fa, 0.68 * op), ink(0xe7f0fc, 0.82 * op), alpha(white, 0.92 * op) },
-        .wonder_horizon => if (p.dark) .{ ink(0xc64a9e, 0.23 * op), ink(0xd7b7a6, 0.15 * op), ink(0x4f6a7e, 0.16 * op), ink(0xf4dceb, 0.24 * op) } else .{ alpha(white, 0.76 * op), ink(0xf8e6f2, 0.68 * op), ink(0xf7ece6, 0.82 * op), alpha(white, 0.92 * op) },
-        .aurora_slate => if (p.dark) .{ ink(0x2b8b84, 0.24 * op), ink(0xbbe9f4, 0.14 * op), ink(0x243d78, 0.18 * op), ink(0xc9f0f8, 0.25 * op) } else .{ alpha(white, 0.76 * op), ink(0xe2f5f4, 0.68 * op), ink(0xe6f2fc, 0.82 * op), alpha(white, 0.92 * op) },
-    };
-    if (p.dark) {
-        try shadow(c, r, rad, 5, 16, ink(0, 0.42 * op));
-        try c.box(r, rad, alpha(white, 0.04 * op));
-        try linear(c, r, rad, 102, &.{ stop(0, colors[0]), stop(0.56, colors[1]), stop(1, colors[2]) });
-    } else {
-        const rgb: u24 = switch (p.preset) {
-            .spring_missive => 0x163e3a,
-            .nebula => 0x382680,
-            .graphite => 0x121822,
-            .velvet_eclipse => 0x4e1c36,
-            .glacier_violet => 0x2a3c6e,
-            .wonder_horizon => 0x5c2450,
-            .aurora_slate => 0x18424c,
-        };
-        const lift: f32 = switch (p.preset) {
-            .spring_missive => 0.105,
-            .nebula => 0.11,
-            .graphite => 0.095,
-            .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => 0.105,
-        };
-        try shadow(c, r, rad, 5, 16, ink(rgb, lift * op));
-        try shadow(c, r, rad, 1, 3, ink(rgb, 0.05 * op));
-        try linear(c, r, rad, 98, &.{ stop(0, colors[0]), stop(0.54, colors[1]), stop(1, colors[2]) });
+    const m = std.math.clamp(motion, 0, 1);
+    const caust = dinggaoCaustic(p);
+    // 1. Soft diffused radial ambient aura (subtle at rest, glowing cleanly during liquid glide).
+    if (m > 0.015) {
+        try paintLiquidAura(c, r, rad, m * 0.90 * op, caust);
     }
-    try c.border(r, rad, clear, colors[3], 1);
-    try paintGlassOpticalSheen(c, r, rad, alpha(white, op * (@as(f32, if (p.dark) 0.055 else 0.30))), alpha(white, op * (@as(f32, if (p.dark) 0.34 else 0.96))));
+
+    const colors: [4]Color = switch (p.preset) {
+        .spring_missive => if (p.dark) .{ ink(0x38b2a4, 0.22 * op), ink(0x4ac2b2, 0.11 * op), ink(0xcbb27d, 0.15 * op), ink(0xdaf6f0, 0.26 * op) } else .{ alpha(white, 0.78 * op), ink(0xe2f7f3, 0.62 * op), ink(0xfdfbf4, 0.84 * op), alpha(white, 0.94 * op) },
+        .nebula => if (p.dark) .{ ink(0x8b5cf6, 0.25 * op), ink(0x38bdf8, 0.13 * op), ink(0xba9cff, 0.18 * op), ink(0xe8e2ff, 0.26 * op) } else .{ alpha(white, 0.78 * op), ink(0xeee8ff, 0.60 * op), ink(0xe7f8ff, 0.80 * op), alpha(white, 0.94 * op) },
+        .graphite => if (p.dark) .{ alpha(white, 0.14 * op), ink(0xcee0e0, 0.09 * op), ink(0xf4f8fc, 0.15 * op), alpha(white, 0.24 * op) } else .{ alpha(white, 0.90 * op), ink(0xf3f7fb, 0.80 * op), alpha(white, 0.96 * op), ink(0x161a22, 0.08 * op) },
+        .velvet_eclipse => if (p.dark) .{ ink(0xcfa06a, 0.23 * op), ink(0x9a2e4b, 0.17 * op), ink(0x5c3670, 0.16 * op), ink(0xf2dcc2, 0.26 * op) } else .{ alpha(white, 0.78 * op), ink(0xf9e8ec, 0.62 * op), ink(0xfbf1e6, 0.82 * op), alpha(white, 0.94 * op) },
+        .glacier_violet => if (p.dark) .{ ink(0x7c6eb8, 0.25 * op), ink(0x3b5d96, 0.16 * op), ink(0xdde4f4, 0.15 * op), ink(0xdde4f4, 0.28 * op) } else .{ alpha(white, 0.78 * op), ink(0xece9fb, 0.62 * op), ink(0xe6f1fd, 0.82 * op), alpha(white, 0.94 * op) },
+        .wonder_horizon => if (p.dark) .{ ink(0xc64a9e, 0.24 * op), ink(0xd7b7a6, 0.15 * op), ink(0x4f6a7e, 0.16 * op), ink(0xf4dceb, 0.26 * op) } else .{ alpha(white, 0.78 * op), ink(0xf8e7f3, 0.62 * op), ink(0xf7ede7, 0.82 * op), alpha(white, 0.94 * op) },
+        .aurora_slate => if (p.dark) .{ ink(0x2b8b84, 0.25 * op), ink(0xbbe9f4, 0.14 * op), ink(0x243d78, 0.18 * op), ink(0xc9f0f8, 0.27 * op) } else .{ alpha(white, 0.78 * op), ink(0xe2f6f5, 0.62 * op), ink(0xe5f2fd, 0.82 * op), alpha(white, 0.94 * op) },
+    };
+    // 2. Floating liquid shadow (expands gently during transit, tinted subtly by caustic).
+    const lift_scale = std.math.clamp(r.h / 40, 0.55, 1) * (1 + 0.35 * m);
+    if (p.dark) {
+        try shadow(c, r, rad, 3 * lift_scale, 9.5 * lift_scale, ink(0, (0.32 + 0.12 * m) * op));
+        try c.box(r, rad, alpha(white, (0.04 + 0.03 * m) * op));
+        try linear(c, r, rad, 118 + lean * 12, &.{
+            stop(0, fade(colors[0], 1 - 0.18 * m)),
+            stop(0.56, fade(colors[1], 1 - 0.30 * m)),
+            stop(1, fade(theme.mix(colors[2], caust, 0.28 * m), 1)),
+        });
+    } else {
+        const sh_col = alpha(theme.mix(hex(0x162436), caust, 0.34), (0.105 + 0.055 * m) * op);
+        try shadow(c, r, rad, 3 * lift_scale, 9.5 * lift_scale, sh_col);
+        try shadow(c, r, rad, 1, 2.5, ink(0x121822, (0.045 + 0.02 * m) * op));
+        // While gliding, center becomes airier and crystal-clear while bottom-right catches caustic light.
+        try linear(c, r, rad, 118 + lean * 12, &.{
+            stop(0, fade(colors[0], 1 - 0.16 * m)),
+            stop(0.54, fade(colors[1], 1 - 0.34 * m)),
+            stop(1, fade(theme.mix(colors[2], caust, 0.22 * m), 1 - 0.10 * m)),
+        });
+    }
+
+    // 3. Molded liquid glass inner depth + travelling diagonal specular sheen while gliding.
+    if (m > 0.015) {
+        const q = c.pixels(r);
+        const sweep_u = std.math.clamp(0.5 + sheen * 0.42, 0.08, 0.92);
+        const sx = q[0] + q[2] * sweep_u;
+        const sy = q[1] + q[3] * (0.35 - 0.18 * lean);
+        const reach = @max(q[2] * 0.34, q[3] * 1.45);
+        const sheen_a = m * op * (if (p.dark) @as(f32, 0.24) else 0.44);
+        try c.scene.gradient(q, rad * c.scale, true, .{ sx, sy, reach, 0 }, &.{
+            stop(0, alpha(white, sheen_a)),
+            stop(0.45, alpha(white, sheen_a * 0.36)),
+            stop(1, clear),
+        });
+        // Lower-right liquid caustic bloom inside the curved rim (`fresnelB` glow).
+        const caust_a = m * op * (if (p.dark) @as(f32, 0.24) else 0.22);
+        const cr = @max(q[2] * 0.38, q[3] * 1.25);
+        try c.scene.gradient(q, rad * c.scale, true, .{ q[0] + q[2] * (0.72 + 0.12 * lean), q[1] + q[3] + cr * 0.15, cr, 0 }, &.{
+            stop(0, alpha(caust, caust_a)),
+            stop(0.55, alpha(caust, caust_a * 0.35)),
+            stop(1, clear),
+        });
+    }
+
+    // 4. Crisp outer optical contour + Dinggao dual-direction white/caustic Fresnel rim.
+    const rim_col = if (m > 0.015) theme.mix(colors[3], alpha(white, if (p.dark) 0.48 else 0.98), m * 0.65) else colors[3];
+    try c.border(r, rad, clear, rim_col, 1 / c.scale);
+    try paintControlLens(c, r, rad, op * (0.85 + 0.15 * m), lean, 0.18 + 0.55 * m);
+}
+
+test "all theme variants keep control optics local and suppress them on solid surfaces" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    var frame: f64 = 0;
+    for ([_]theme.Preset{ .spring_missive, .nebula, .graphite, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate }) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            for (0..3) |mode| {
+                frame += 1;
+                theme.system_high_contrast = mode == 2;
+                c.palette = theme.palette(preset, dark);
+                if (mode == 1) c.palette.glass_level = 0;
+                try c.beginFrame(640, 440, 2, frame);
+                try paintControlLens(c, ui.rect(20, 12, 96, 30), 15, 1, 0.75, 0.3);
+                try t.expectEqual(@as(usize, if (mode == 0) 2 else 0), c.scene.items.items.len);
+                try paintGlassThumb(c, ui.rect(130, 14, 19, 19), c.palette.accent, 1, -0.5, 1);
+                for (c.scene.items.items) |item| try t.expectEqual(0, item.effect);
+                try paintFloatingSurface(c, ui.rect(22, 80, 230, 115), 14, true, .liquid);
+                try paintOverlayGlass(c, ui.rect(30, 54, 120, 84), 14, .dropdown);
+                var lenses: usize = 0;
+                for (c.scene.items.items) |item| {
+                    if (item.effect == 0) continue;
+                    lenses += 1;
+                    try t.expect(item.i.inner[0] <= 14 * 1.35 * c.scale);
+                }
+                try t.expectEqual(@as(usize, if (mode == 0) 2 else 0), lenses);
+                _ = try c.finishFrame(false);
+            }
+        }
+    }
 }

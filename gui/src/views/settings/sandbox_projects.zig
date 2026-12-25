@@ -850,11 +850,12 @@ pub fn paintSandbox(p: *Pane) !void {
     }
 
     if (active_rel) |rel| {
-        var pill = try c.elasticPillFor(id("sandbox.mode.pill"), active_key, rel, true, 0.05, c.focus_visible);
+        const pill_motion = try c.liquidPill(id("sandbox.mode.pill"), active_key, rel, true, 0.05, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty()) {
-            try ui.glass.paintLiquidActivePill(c, pill, 12, 1);
+            try pill_motion.paint(c, pill, 12, 1);
         }
     }
 

@@ -87,16 +87,8 @@ pub fn paintTabGlideIfNeeded(f: *b.Frame) !void {
     const scroll_dy = snapped_scroll - s.cli_glide_last_scroll;
     s.cli_glide_last_scroll = snapped_scroll;
     const y_id = b.id("cli.tab.sel.y");
-    const h_id = b.id("cli.tab.sel.h");
-    if (scroll_dy != 0) {
-        const ym = try c.memory(y_id);
-        if (ym.spring) |*sp| {
-            sp.value -= scroll_dy;
-            sp.target -= scroll_dy;
-        }
-        s.cli_glide_last_y -= @floatCast(scroll_dy);
-    }
-
+    var lens = w.liquid.Pose{ .bounds = .{} };
+    s.cli_glide_last_y -= @floatCast(scroll_dy);
     const has_target = s.cli_glide_row_index != null;
     const alpha_val = try c.tween(b.id("cli.tab.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
     var pill_y = s.cli_glide_last_y;
@@ -104,13 +96,12 @@ pub fn paintTabGlideIfNeeded(f: *b.Frame) !void {
     if (s.cli_glide_row_index) |idx| {
         const target_y: f32 = list_r.y + @as(f32, @floatCast(list.rowOffset(idx) - snapped_scroll)) + 2.0;
         const target_h: f32 = @max(10, @as(f32, @floatCast(list.rowHeight(idx))) - 4.0);
-        if (!s.cli_glide_tracked or alpha_val <= 0.01) {
-            (try c.memory(y_id)).spring = b.core.motion.Spring.fromDurationBounce(target_y, 0.26, 0.08, 0.25);
-            (try c.memory(h_id)).spring = b.core.motion.Spring.fromDurationBounce(target_h, 0.26, 0.08, 0.25);
-            s.cli_glide_tracked = true;
-        }
-        pill_y = try c.springWith(y_id, 0.26, 0.08, 0.25, target_y);
-        pill_h = try c.springWith(h_id, 0.26, 0.08, 0.25, target_h);
+        if (!s.cli_glide_tracked or alpha_val <= 0.01) (try c.memory(y_id)).rect_anim = null;
+        s.cli_glide_tracked = true;
+        const local_y: f32 = @floatCast(list.rowOffset(idx));
+        lens = try c.liquidPill(y_id, b.keyId(y_id, f.s.active_cli_block), rect(0, local_y, list_r.w, target_h), false, 0.05, c.focus_visible);
+        pill_y = target_y + (lens.bounds.y - local_y);
+        pill_h = lens.bounds.h;
         s.cli_glide_last_y = pill_y;
         s.cli_glide_last_h = pill_h;
     } else if (alpha_val <= 0.01) {
@@ -120,7 +111,7 @@ pub fn paintTabGlideIfNeeded(f: *b.Frame) !void {
         const inset_x: f32 = if (list_r.w < 60) 1 else 5;
         const pill_r = rect(list_r.x + inset_x, pill_y, @max(0, list_r.w - 2 * inset_x), pill_h);
         if (pill_r.bottom() >= list_r.y and pill_r.y <= list_r.bottom()) {
-            try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
+            try lens.paint(c, pill_r, 8.5, alpha_val);
         }
     }
 }
