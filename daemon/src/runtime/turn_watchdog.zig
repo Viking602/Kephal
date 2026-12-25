@@ -1802,7 +1802,8 @@ test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-w
         cancelled: std.atomic.Value(bool) = .init(false),
         steer_busy: std.atomic.Value(bool) = .init(false),
         ext_blocked: std.atomic.Value(bool) = .init(false),
-        interrupted: std.atomic.Value(bool) = .init(false),
+        interrupted: std.Io.Event = .unset,
+        interrupt_ms: i64 = 0,
         card_published: std.atomic.Value(usize) = .init(0),
         mu: std.Io.Mutex = .init,
         last_card_id: [16]u8 = @splat(0),
@@ -1832,8 +1833,17 @@ test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-w
             if (std.mem.eql(u8, state, "pending")) _ = self.card_published.fetchAdd(1, .acq_rel);
         }
         fn interrupt(p: *anyopaque) bool {
-            @as(*@This(), @ptrCast(@alignCast(p))).interrupted.store(true, .release);
+            const self: *@This() = @ptrCast(@alignCast(p));
+            self.interrupt_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+            self.interrupted.set(std.testing.io);
             return true;
+        }
+        fn expectInterrupt(self: *@This(), wd: *const TurnStallWatchdog) !void {
+            // The watchdog publishes settled before calling the interrupt hook.
+            try self.interrupted.waitTimeout(std.testing.io, .{
+                .duration = .{ .raw = .fromMilliseconds(3000), .clock = .awake },
+            });
+            try std.testing.expect(wd.isSettled());
         }
         fn hooks(self: *@This()) HostHooks {
             return .{
@@ -1868,14 +1878,12 @@ test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-w
         wd.start(h.hooks());
         try io.sleep(.fromMilliseconds(300), .awake);
         try std.testing.expect(!wd.isSettled());
+        // A busy runner may resume this thread after the entire silence window.
+        // Measure the actual interrupt against the instant approval was released.
+        const unblocked_ms = std.Io.Clock.awake.now(io).toMilliseconds();
         h.ext_blocked.store(false, .release);
-        try io.sleep(.fromMilliseconds(100), .awake);
-        try std.testing.expect(!wd.isSettled());
-        for (0..100) |_| {
-            if (wd.isSettled()) break;
-            try io.sleep(.fromMilliseconds(20), .awake);
-        }
-        try std.testing.expect(wd.isSettled());
+        try h.expectInterrupt(&wd);
+        try std.testing.expect(h.interrupt_ms - unblocked_ms >= wd.cfg.cmd_prompt_ms);
     }
 
     // Case 1: Non-AGY (Claude) unattended turn with hung Bash tool auto-settles cleanly.
@@ -1896,12 +1904,7 @@ test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-w
         wd.syncOpenTools(.{ .command_count = 1, .other_count = 0, .sample_command = "Bash · rg foo" });
         wd.noteReplyDelta("Finished analyzing the repository.");
 
-        var waited: usize = 0;
-        while (!wd.isSettled() and waited < 100) : (waited += 1) {
-            std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
-        }
-        try std.testing.expect(wd.isSettled());
-        try std.testing.expect(h.interrupted.load(.acquire));
+        try h.expectInterrupt(&wd);
         const diag = wd.copyDiagnosticAlloc(a);
         defer a.free(diag);
         try std.testing.expect(std.mem.indexOf(u8, diag, "Claude Code") != null);
@@ -1937,7 +1940,7 @@ test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-w
 
         std.Io.sleep(io, .fromMilliseconds(150), .awake) catch {};
         try std.testing.expect(!wd.isSettled());
-        try std.testing.expect(!h.interrupted.load(.acquire));
+        try std.testing.expect(!h.interrupted.isSet());
         try std.testing.expectEqual(@as(usize, 1), h.card_published.load(.acquire));
     }
 
@@ -2007,12 +2010,7 @@ test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-w
         h.mu.unlock(io);
         try std.testing.expect(try warm_pool.runtime_asks.resolve(std.heap.page_allocator, &cid, "answer:{\"turn_stall\":[\"Finish turn & keep reply\"]}"));
 
-        waited = 0;
-        while (!wd.isSettled() and waited < 100) : (waited += 1) {
-            std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
-        }
-        try std.testing.expect(wd.isSettled());
-        try std.testing.expect(h.interrupted.load(.acquire));
+        try h.expectInterrupt(&wd);
     }
 
     // Case 5: AGY transcript guard blocks while schedule timer is active and settles once final reply stalls.
