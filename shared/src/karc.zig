@@ -22,7 +22,126 @@ pub fn archiveCrc(bytes: []const u8) u32 {
         };
         return @truncate(z.crc32(0, bytes.ptr, @intCast(bytes.len)));
     }
-    return std.hash.Crc32.hash(bytes);
+    if (Fold.enabled and !@inComptime() and bytes.len >= 128 and Fold.supported()) return ~Fold.run(bytes);
+    return ~finish(bytes, 0xffffffff);
+}
+
+// Reduce four independent 128-bit blocks at a time. The reflected CRC
+// of one followed by N zero bits is the carry-less multiplier for N
+// positions. Generate it with the same IEEE polynomial as the table.
+// Generic release builds also run on older machines. Check the host
+// before using the same accelerated path as a native build.
+const Fold = struct {
+    const Block = @Vector(2, u64);
+    const enabled = builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64;
+    const Support = enum(u8) { unknown, portable, accelerated };
+    var host: std.atomic.Value(Support) = .init(.unknown);
+
+    fn supported() bool {
+        if (builtin.cpu.has(.x86, .pclmul)) return true;
+        const cached = host.load(.monotonic);
+        if (cached != .unknown) return cached == .accelerated;
+        // CPUID.01H:ECX[1] reports PCLMULQDQ. Legacy XMM instructions
+        // require no AVX state. Every x86-64 processor has CPUID leaf 1.
+        var eax: u32 = undefined;
+        var ebx: u32 = undefined;
+        var ecx: u32 = undefined;
+        var edx: u32 = undefined;
+        asm volatile ("cpuid"
+            : [_] "={eax}" (eax),
+              [_] "={ebx}" (ebx),
+              [_] "={ecx}" (ecx),
+              [_] "={edx}" (edx),
+            : [_] "{eax}" (@as(u32, 1)),
+              [_] "{ecx}" (@as(u32, 0)),
+        );
+        const ok = ecx & 2 != 0;
+        host.store(if (ok) .accelerated else .portable, .monotonic);
+        return ok;
+    }
+
+    inline fn mul(a: Block, b: Block, comptime select: u8) Block {
+        return asm ("pclmulqdq $" ++ (if (select == 0) "0" else "17") ++ ", %[b], %[v]"
+            : [v] "=x" (-> Block),
+            : [a] "0" (a),
+              [b] "x" (b),
+        );
+    }
+
+    fn factor(comptime bits: usize) u64 {
+        @setEvalBranchQuota(8192);
+        var v: u32 = 1;
+        for (0..bits) |_| v = (v >> 1) ^ (if (v & 1 != 0) @as(u32, 0xedb88320) else 0);
+        return v;
+    }
+
+    inline fn combine(comptime bits: usize, a: Block, b: Block) Block {
+        const k: Block = comptime .{ factor(bits), factor(bits - 64) };
+        return b ^ mul(a, k, 0x00) ^ mul(a, k, 0x11);
+    }
+
+    inline fn load(bytes: []const u8, offset: usize) Block {
+        const ptr: *align(1) const Block = @ptrCast(bytes[offset..][0..16]);
+        return ptr.*;
+    }
+
+    fn run(bytes: []const u8) u32 {
+        var blocks: [4]Block = undefined;
+        inline for (0..4) |i| blocks[i] = load(bytes, 16 * i);
+        blocks[0][0] ^= 0xffffffff;
+        var rest = bytes[64..];
+        while (rest.len >= 64) : (rest = rest[64..]) {
+            inline for (0..4) |i| blocks[i] = combine(512, blocks[i], load(rest, 16 * i));
+        }
+        // Rejoin the staggered blocks, then reduce the last 16 bytes
+        // and the short tail with the portable checksum.
+        var merged = blocks[0];
+        inline for (blocks[1..]) |other| merged = combine(128, merged, other);
+        const last: [16]u8 = @bitCast(merged);
+        return finish(rest, finish(&last, 0));
+    }
+};
+
+fn finish(bytes: []const u8, seed: u32) u32 {
+    // Eight independent table lookups per step remove the byte-at-a-time
+    // dependency chain on platforms without a system zlib.
+    var remaining = bytes;
+    var crc: u32 = seed;
+    while (remaining.len >= 8) : (remaining = remaining[8..]) {
+        const word = std.mem.readInt(u64, remaining[0..8], .little) ^ crc;
+        var next: u32 = 0;
+        inline for (0..8) |i| next ^= crc_tables[7 - i][@as(u8, @truncate(word >> (8 * i)))];
+        crc = next;
+    }
+    for (remaining) |b| crc = crc_tables[0][@as(u8, @truncate(crc ^ b))] ^ (crc >> 8);
+    return crc;
+}
+
+const crc_tables: [8][256]u32 = blk: {
+    @setEvalBranchQuota(50000);
+    var tables: [8][256]u32 = undefined;
+    for (0..256) |byte| {
+        var v: u32 = byte;
+        for (0..8) |i| {
+            for (0..8) |_| v = (v >> 1) ^ (if (v & 1 != 0) @as(u32, 0xedb88320) else 0);
+            tables[i][byte] = v;
+        }
+    }
+    break :blk tables;
+};
+
+test "archive CRC agrees with the portable reference across unaligned blocks and tails" {
+    var sample: [8192]u8 = undefined;
+    var random = std.Random.DefaultPrng.init(57219);
+    random.random().bytes(&sample);
+    for (0..64) |start| {
+        for ([_]usize{ 0, 1, 7, 8, 16, 63, 64, 127, 128, 129, 191, 192, 521, 4096 + start }) |len| {
+            const data = sample[start..][0..len];
+            const expected = std.hash.Crc32.hash(data);
+            try std.testing.expectEqual(expected, ~finish(data, 0xffffffff));
+            try std.testing.expectEqual(expected, archiveCrc(data));
+        }
+    }
 }
 
 pub const FrameIndexEntry = struct {
@@ -47,7 +166,7 @@ pub const window_bytes = 2 << 20;
 /// Read just the top-level sequence. Text, nested tool arguments and JSON
 /// escaped into output fields must never participate in the index.
 pub fn entrySeq(a: Allocator, line: []const u8) !i64 {
-    var scanner = std.json.Scanner.initCompleteInput(a, line);
+    var scanner = @import("timeline_json.zig").Source.init(a, line);
     defer scanner.deinit();
     if (try scanner.next() != .object_begin) return error.InvalidHistoryEntry;
     while (try scanner.peekNextTokenType() != .object_end) {

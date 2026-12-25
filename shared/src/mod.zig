@@ -1,5 +1,7 @@
 pub const frame = @import("frame.zig");
 pub const karc = @import("karc.zig");
+pub const timeline_json = @import("timeline_json.zig");
+pub const json_lines = @import("json_lines.zig");
 pub const zstd = @import("zstd.zig");
 pub const HttpClient = @import("http_client.zig");
 pub const json_raw = @import("json_raw.zig");
@@ -57,7 +59,10 @@ test {
     _ = attachment;
     _ = account;
     _ = frame;
+    _ = karc;
     _ = json_raw;
+    _ = timeline_json;
+    _ = json_lines;
     _ = model_name;
     _ = protocol;
     _ = session_reference;
