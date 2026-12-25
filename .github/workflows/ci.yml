@@ -322,12 +322,20 @@ jobs:
 
               const history = try protocol.parse(protocol.HistoryParams, a, @embedFile("history"));
               defer history.deinit();
-              try std.testing.expect(history.value.Whole == true and history.value.Before == 65297);
+              try std.testing.expect(history.value.Whole == true and history.value.Summaries == true and history.value.Before == 65297);
               try std.testing.expectEqualStrings("long-thread", history.value.ThreadID);
               const compact = try protocol.parse(protocol.History, a, @embedFile("history_compact"));
               defer compact.deinit();
               try std.testing.expect(compact.value.HasOlder and compact.value.Before == 502);
               try std.testing.expectEqual(501, compact.value.Entries.?[0].Seq);
+              const forward = try protocol.parse(protocol.HistoryParams, a, @embedFile("history_forward"));
+              defer forward.deinit();
+              try std.testing.expect(forward.value.Compact and forward.value.Summaries == true);
+              try std.testing.expectEqual(501, forward.value.AfterSeq.?);
+              const summary = try protocol.parse(protocol.History, a, @embedFile("history_summary"));
+              defer summary.deinit();
+              try std.testing.expect(summary.value.HasNewer == true);
+              try std.testing.expect(summary.value.Entries.?[0].DetailDeferred == true);
 
               const timeline = try protocol.parse(protocol.ThreadTimeline, a, @embedFile("assistant_phases"));
               defer timeline.deinit();
@@ -397,6 +405,7 @@ jobs:
           zig test \
             --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
             --dep bot_state --dep bot_requests --dep ask_reply --dep assistant_phases --dep run_retry --dep history --dep history_compact \
+            --dep history_forward --dep history_summary \
             -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
             -Mshared=shared/src/mod.zig \
@@ -409,6 +418,8 @@ jobs:
             -Massistant_phases=protocol/rpc-fixtures/assistant_phases.json \
             -Mhistory=protocol/rpc-fixtures/history.json \
             -Mhistory_compact=protocol/rpc-fixtures/history_compact.json \
+            -Mhistory_forward=protocol/rpc-fixtures/history_forward.json \
+            -Mhistory_summary=protocol/rpc-fixtures/history_summary.json \
             -Mrun_retry=protocol/rpc-fixtures/run_retry.json \
             -Mbot_requests=protocol/rpc-fixtures/bot_requests.json
 

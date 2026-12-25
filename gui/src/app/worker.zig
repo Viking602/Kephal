@@ -75,7 +75,7 @@ pub fn decodeRawSegments(a: Allocator, bytes: []const u8) !SnapshotV2Delta {
             },
             .timeline => {
                 if (out.timeline) |old| old.deinit();
-                out.timeline = try p.parse(?[]const p.Entry, a, seg.bytes);
+                out.timeline = try shared.timeline_json.parse(?[]const p.Entry, a, seg.bytes, p.parse_options);
                 out.timeline_delta = seg.flags.delta;
                 out.has_older = seg.flags.has_older;
             },
@@ -118,7 +118,8 @@ pub const Completion = struct {
     timeout_ms: u32 = 0,
     streaming: bool = false,
     selection_read: bool = false,
-    whole_before: i64 = 0,
+    history_floor: i64 = 0,
+    history_detail: bool = false,
     /// Periodic recovery signal. A successful ping here requests a snapshot
     /// while event polling is degraded; a failed ping requests a launcher probe.
     recovery_poll: bool = false,
@@ -347,7 +348,7 @@ fn isGitHubMethod(method: []const u8) bool {
     return std.mem.startsWith(u8, method, "github.");
 }
 
-const Lane = enum { fg, snapshot, history, query, workspace, bg, title, github, input };
+const Lane = enum { fg, snapshot, history, detail, query, workspace, bg, title, github, input };
 
 fn classifyLane(method: []const u8, params_json: []const u8, streaming: bool) Lane {
     if (streaming) return .fg;
@@ -535,6 +536,7 @@ pub const AsyncWorker = struct {
     pending: Queue = .{},
     snapshot_pending: Queue = .{},
     history_pending: Queue = .{},
+    detail_pending: Queue = .{},
     query_pending: Queue = .{},
     workspace_pending: Queue = .{},
     bg_pending: Queue = .{},
@@ -549,7 +551,9 @@ pub const AsyncWorker = struct {
     rpc_busy: bool = false,
     snapshot_busy: bool = false,
     history_busy: bool = false,
+    detail_busy: bool = false,
     history_ticket: std.atomic.Value(u64) = .init(0),
+    detail_ticket: std.atomic.Value(u64) = .init(0),
     query_busy: bool = false,
     workspace_busy: bool = false,
     bg_busy: bool = false,
@@ -558,6 +562,7 @@ pub const AsyncWorker = struct {
     rpc_thread: std.Thread,
     snapshot_thread: ?std.Thread = null,
     history_thread: ?std.Thread = null,
+    detail_thread: ?std.Thread = null,
     query_thread: ?std.Thread,
     workspace_thread: ?std.Thread = null,
     bg_thread: ?std.Thread,
@@ -635,7 +640,7 @@ pub const AsyncWorker = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.stopping.set(io);
-        self.history_ticket.store(0, .release);
+        self.cancelHistory();
         self.cv.broadcast(io);
     }
 
@@ -644,6 +649,7 @@ pub const AsyncWorker = struct {
         self.rpc_thread.join();
         if (self.snapshot_thread) |thread| thread.join();
         if (self.history_thread) |thread| thread.join();
+        if (self.detail_thread) |thread| thread.join();
         if (self.query_thread) |thread| thread.join();
         if (self.workspace_thread) |thread| thread.join();
         if (self.bg_thread) |thread| thread.join();
@@ -659,6 +665,7 @@ pub const AsyncWorker = struct {
         while (self.pending.pop()) |node| node.deinit();
         while (self.snapshot_pending.pop()) |node| node.deinit();
         while (self.history_pending.pop()) |node| node.deinit();
+        while (self.detail_pending.pop()) |node| node.deinit();
         while (self.query_pending.pop()) |node| node.deinit();
         while (self.workspace_pending.pop()) |node| node.deinit();
         while (self.bg_pending.pop()) |node| node.deinit();
@@ -686,9 +693,32 @@ pub const AsyncWorker = struct {
             .ThreadID = thread,
             .Before = before,
             .Whole = true,
+            .Summaries = true,
         }, .{ .emit_null_optional_fields = false });
         defer self.allocator.free(params);
         return self.enqueue("history", "", params, 45000, .{ .whole = before });
+    }
+
+    pub fn loadDetail(self: *AsyncWorker, thread: []const u8, seq: i64) !u64 {
+        if (seq <= 0 or seq == std.math.maxInt(i64)) return error.InvalidHistoryRange;
+        const params = try std.json.Stringify.valueAlloc(self.allocator, p.HistoryParams{
+            .ThreadID = thread,
+            .Before = seq + 1,
+            .AfterSeq = if (seq > 1) seq - 1 else null,
+            .Compact = true,
+            .Limit = 1,
+        }, .{ .emit_null_optional_fields = false });
+        defer self.allocator.free(params);
+        return self.enqueue("history", "", params, 10000, .{ .detail = seq + 1 });
+    }
+
+    pub fn cancelHistory(self: *AsyncWorker) void {
+        self.history_ticket.store(0, .release);
+        self.cancelDetail();
+    }
+
+    pub fn cancelDetail(self: *AsyncWorker) void {
+        self.detail_ticket.store(0, .release);
     }
 
     const Mode = union(enum) {
@@ -696,13 +726,14 @@ pub const AsyncWorker = struct {
         stream,
         selection,
         whole: i64,
+        detail: i64,
     };
 
     fn enqueue(self: *AsyncWorker, method: []const u8, command_id: []const u8, params_json: []const u8, timeout_ms: u32, mode: Mode) !u64 {
         const streaming = mode == .stream;
         const a = self.allocator;
         const node = try a.create(Completion);
-        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection or mode == .whole };
+        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection };
         errdefer node.deinit();
         node.method = try a.dupe(u8, method);
         node.command_id = try a.dupe(u8, command_id);
@@ -716,14 +747,20 @@ pub const AsyncWorker = struct {
         if (self.stopping.isSet()) return error.Stopped;
         node.ticket = self.next_ticket;
         self.next_ticket += 1;
-        if (mode == .whole) {
-            // Isolate the one large read from snapshot switches, typing and
-            // clicks, even when the previous selected thread is still loading.
-            if (self.history_thread == null) self.history_thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.history });
-            node.whole_before = mode.whole;
-            self.history_ticket.store(node.ticket, .release);
-            if (self.history_pending.pop()) |old| old.deinit();
-            self.history_pending.push(node);
+        if (mode == .whole or mode == .detail) {
+            // A click on a visible tool must not wait behind the full prefix
+            // or a legacy fallback. Start each connection only on first use.
+            const detail = mode == .detail;
+            const thread = if (detail) &self.detail_thread else &self.history_thread;
+            const queue = if (detail) &self.detail_pending else &self.history_pending;
+            const latest = if (detail) &self.detail_ticket else &self.history_ticket;
+            if (thread.* == null) thread.* = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, if (detail) Lane.detail else Lane.history });
+            node.selection_read = true;
+            node.history_detail = detail;
+            node.history_floor = if (detail) mode.detail else mode.whole;
+            latest.store(node.ticket, .release);
+            if (queue.removeSelectionRead("history")) |old| old.deinit();
+            queue.push(node);
         } else if (node.selection_read) {
             const lane = if (self.snapshot_thread != null and std.mem.eql(u8, method, "snapshot"))
                 &self.snapshot_pending
@@ -734,7 +771,7 @@ pub const AsyncWorker = struct {
             if (lane.removeSelectionRead(method)) |old| old.deinit();
             lane.push(node);
         } else switch (route) {
-            .history => unreachable,
+            .history, .detail => unreachable,
             .snapshot => {
                 if (self.snapshot_thread != null) self.snapshot_pending.push(node) else self.pending.push(node);
             },
@@ -911,26 +948,40 @@ pub const AsyncWorker = struct {
         timeout_ms: u32,
 
         pub fn read(self: HistorySource, before: i64) !std.json.Parsed(p.History) {
-            return self.conn.typed(p.History, self.allocator, "history", "", p.HistoryParams{
+            const params = try std.json.Stringify.valueAlloc(self.allocator, p.HistoryParams{
                 .ThreadID = self.thread,
                 .Before = before,
                 .Limit = 1000,
                 .Compact = true,
-            }, self.timeout_ms);
+                .Summaries = true,
+            }, .{ .emit_null_optional_fields = false });
+            defer self.allocator.free(params);
+            const reply = try self.conn.call(self.allocator, "history", "", params, self.timeout_ms);
+            defer reply.deinit();
+            if (reply.response.value.@"error" != null or reply.codec != .json) return error.HistoryUnavailable;
+            return shared.timeline_json.parse(p.History, self.allocator, reply.response.value.result.bytes, p.parse_options);
         }
     };
 
     fn fetchHistory(self: *AsyncWorker, conn: *v2_conn.PersistentConn, job: *Completion) !*HistoryCache {
-        const selection = @import("history.zig").Selection{ .latest = &self.history_ticket, .ticket = job.ticket };
+        const latest = if (job.history_detail) &self.detail_ticket else &self.history_ticket;
+        const selection = @import("history.zig").Selection{ .latest = latest, .ticket = job.ticket };
+        try selection.check();
         const reply = try conn.call(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms);
-        return HistoryCache.open(self.allocator, reply, job.whole_before, selection) catch |err| {
+        if (job.history_detail) {
+            defer reply.deinit();
+            try selection.check();
+            if (reply.response.value.@"error" != null or reply.codec != .json) return error.HistoryUnavailable;
+            return HistoryCache.fromDetail(self.allocator, job.history_floor, reply.response.value.result.bytes);
+        }
+        return HistoryCache.open(self.allocator, reply, job.history_floor, selection) catch |err| {
             if (err == error.OutOfMemory or err == error.Superseded) return err;
             // A legacy daemon, corrupt block or over-budget transfer can still
             // be read to completion here without involving the event loop.
             const scope = try p.parse(p.HistoryParams, self.allocator, job.params_json);
             defer scope.deinit();
             const source = HistorySource{ .conn = conn, .allocator = self.allocator, .thread = scope.value.ThreadID, .timeout_ms = job.timeout_ms };
-            return HistoryCache.collect(self.allocator, job.whole_before, source, selection);
+            return HistoryCache.collect(self.allocator, job.history_floor, source, selection);
         };
     }
 
@@ -942,6 +993,7 @@ pub const AsyncWorker = struct {
             .fg => &self.pending,
             .snapshot => &self.snapshot_pending,
             .history => &self.history_pending,
+            .detail => &self.detail_pending,
             .query => &self.query_pending,
             .workspace => &self.workspace_pending,
             .bg => &self.bg_pending,
@@ -953,6 +1005,7 @@ pub const AsyncWorker = struct {
             .fg => &self.rpc_busy,
             .snapshot => &self.snapshot_busy,
             .history => &self.history_busy,
+            .detail => &self.detail_busy,
             .query => &self.query_busy,
             .workspace => &self.workspace_busy,
             .bg => &self.bg_busy,
@@ -974,7 +1027,7 @@ pub const AsyncWorker = struct {
                 self.cv.broadcast(io);
                 self.mutex.unlock(io);
             }
-            if (job.whole_before > 0) {
+            if (job.history_floor > 0) {
                 job.outcome = .{ .history_loaded = self.fetchHistory(&conn, job) };
                 self.publish(job);
                 continue;

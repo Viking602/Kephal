@@ -114,6 +114,9 @@ pub const Daemon = struct {
     build_id: []u8,
     self_exe: []u8,
     store: Store,
+    history_mu: std.Io.Mutex = .init,
+    history_reader: ?Store = null,
+    marker_mu: std.Io.Mutex = .init,
     pty: PtyManager,
     auth_mgr: auth_probe.RuntimeAuthManager,
     install_mgr: installer.Manager = .{},
@@ -443,6 +446,7 @@ pub const Daemon = struct {
         self.relay_mgr.deinit();
         self.auth_mgr.deinit();
         self.pty.deinit();
+        if (self.history_reader) |*reader| reader.close();
         self.store.close();
         self.allocator.free(self.probe_json);
         if (self.extensions_settings_json) |ej| self.allocator.free(ej);
@@ -2304,6 +2308,47 @@ pub const Daemon = struct {
         return error.RuntimeNotFound;
     }
 
+    fn markerResponse(a: Allocator, thread_id: []const u8, markers: []u8) !RpcResult {
+        defer a.free(markers);
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "ThreadID", thread_id);
+        try rb.fieldRaw(a, &f, "Markers", markers);
+        try rb.endObject(a);
+        return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
+    }
+
+    fn historyPage(store: *Store, h: shared.protocol.HistoryParams) !RpcResult {
+        const a = store.allocator;
+        const limit = if (h.Limit > 0) h.Limit else 240;
+        const compact = h.Compact and h.Before > 0;
+        // A navigator jump may be much further back than the adjacent page.
+        const eff_limit: i64 = if (h.MinSeq > 0 and h.Before > h.MinSeq)
+            @min(@as(i64, 1000), @max(limit, h.Before - h.MinSeq +| 32))
+        else
+            limit;
+        const forward = compact and h.AfterSeq != null;
+        const page = if (forward)
+            try store.forwardHistory(h.ThreadID, h.AfterSeq.?, h.Before, limit, h.Summaries orelse false)
+        else if (compact)
+            try store.compactHistory(h.ThreadID, h.Before, h.MinSeq, limit, h.Summaries orelse false)
+        else
+            try store.queryThreadTimelinePageAlloc(h.ThreadID, 0, h.Before, eff_limit);
+        defer a.free(page.entries_json);
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldRaw(a, &f, "Entries", page.entries_json);
+        try rb.fieldBool(a, &f, "HasOlder", page.has_older);
+        if (forward) try rb.fieldBool(a, &f, "HasNewer", page.has_newer);
+        if (compact and page.before > 0 and page.before != h.Before) try rb.fieldInt(a, &f, "Before", page.before);
+        try rb.endObject(a);
+        return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
+    }
+
     /// Core Actor RPC dispatcher.
     /// High-frequency PTY I/O, independent mutex-guarded subsystems, and slow subprocess/HTTP
     /// queries execute outside `actor_mu` so keystrokes and frames never stall behind probes;
@@ -2330,10 +2375,38 @@ pub const Daemon = struct {
                 if (std.mem.eql(u8, self.data_dir, ":memory:")) {
                     self.actor_mu.lockUncancelable(io);
                     defer self.actor_mu.unlock(io);
-                    return .{ .codec = .raw_bytes, .body = try self.store.exportHistory(h.ThreadID, h.Before) };
+                    return .{ .codec = .raw_bytes, .body = try self.store.exportHistory(h.ThreadID, h.Before, h.Summaries orelse false) };
                 }
-                return .{ .codec = .raw_bytes, .body = try Store.readHistory(a, self.data_dir, h.ThreadID, h.Before) };
+                return .{ .codec = .raw_bytes, .body = try Store.readHistory(a, self.data_dir, h.ThreadID, h.Before, h.Summaries orelse false) };
             }
+            if (h.Compact and h.Before > 0 and !std.mem.eql(u8, self.data_dir, ":memory:")) {
+                // Keep the connection for SQLite's page cache. Never pin a WAL
+                // snapshot across RPCs, idle time or pipe writes.
+                self.history_mu.lockUncancelable(io);
+                defer self.history_mu.unlock(io);
+                if (self.history_reader == null) {
+                    self.history_reader = try Store.openReader(a, self.data_dir);
+                    self.history_reader.?.shared_archive_cache = &self.store.archive_cache;
+                }
+                const reader = &self.history_reader.?;
+                try c_sqlite.exec(reader.db, "BEGIN");
+                defer c_sqlite.exec(reader.db, "ROLLBACK") catch {
+                    reader.close();
+                    self.history_reader = null;
+                };
+                return historyPage(reader, h);
+            }
+        }
+        if (is_v2 and std.mem.eql(u8, method, "thread.markers") and !std.mem.eql(u8, self.data_dir, ":memory:")) {
+            const params = shared.protocol.parse(struct { ThreadID: []const u8 = "" }, a, params_json) catch
+                return markerResponse(a, "", try a.dupe(u8, "[]"));
+            defer params.deinit();
+            const id = params.value.ThreadID;
+            self.marker_mu.lockUncancelable(io);
+            defer self.marker_mu.unlock(io);
+            var reader = try Store.openReader(a, self.data_dir);
+            defer reader.close();
+            return markerResponse(a, id, try reader.readNavMarkers(&self.store, &self.actor_mu, id));
         }
         if (std.mem.eql(u8, method, "cli.pty.input")) {
             const P = struct { block_id: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
@@ -3030,7 +3103,8 @@ pub const Daemon = struct {
                 }
             }
             if (is_v2 and known_revs != null) {
-                const segs = try self.store.buildSnapshotV2SegmentsAlloc(thread_id, after_seq, cursor, known_revs.?);
+                const summaries = parsed_opt.?.value.Summaries orelse false;
+                const segs = try self.store.snapshotSegments(thread_id, after_seq, cursor, known_revs.?, summaries);
                 return .{ .codec = .raw_segments, .body = segs };
             }
             const json_snap = try self.store.buildSnapshotV1JsonAlloc(thread_id, after_seq, cursor);
@@ -3074,56 +3148,14 @@ pub const Daemon = struct {
                 parsed_opt = shared.protocol.parse(P, a, params_json) catch null;
                 if (parsed_opt) |p| thread_id = p.value.ThreadID;
             }
-            const markers_json = try self.store.queryThreadNavMarkersAlloc(thread_id);
-            defer a.free(markers_json);
-            var rb: shared.json_raw.RawBuilder = .{};
-            errdefer rb.deinit(a);
-            var f = true;
-            try rb.beginObject(a);
-            try rb.fieldString(a, &f, "ThreadID", thread_id);
-            try rb.fieldRaw(a, &f, "Markers", markers_json);
-            try rb.endObject(a);
-            return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
+            return markerResponse(a, thread_id, try self.store.queryThreadNavMarkersAlloc(thread_id));
         }
 
         if (std.mem.eql(u8, method, "history")) {
-            var thread_id: []const u8 = "";
-            var before_seq: i64 = 0;
-            var min_seq: i64 = 0;
-            var limit: i64 = 240;
-            var compact = false;
-            var parsed_opt: ?std.json.Parsed(shared.protocol.HistoryParams) = null;
-            defer if (parsed_opt) |p| p.deinit();
-            if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) {
-                parsed_opt = shared.protocol.parse(shared.protocol.HistoryParams, a, params_json) catch null;
-                if (parsed_opt) |p| {
-                    thread_id = p.value.ThreadID;
-                    before_seq = p.value.Before;
-                    min_seq = p.value.MinSeq;
-                    compact = p.value.Compact and before_seq > 0;
-                    if (p.value.Limit > 0) limit = p.value.Limit;
-                }
-            }
-            // When jumping to a specific unloaded navigator turn (`MinSeq > 0`), expand
-            // the page ceiling up to 1000 rows so the jump usually settles in one RPC.
-            const eff_limit: i64 = if (min_seq > 0 and before_seq > min_seq)
-                @min(@as(i64, 1000), @max(limit, before_seq - min_seq +| 32))
-            else
-                limit;
-            const page = if (compact)
-                try self.store.compactHistory(thread_id, before_seq, min_seq, limit)
-            else
-                try self.store.queryThreadTimelinePageAlloc(thread_id, 0, before_seq, eff_limit);
-            defer a.free(page.entries_json);
-            var rb: shared.json_raw.RawBuilder = .{};
-            errdefer rb.deinit(a);
-            var f = true;
-            try rb.beginObject(a);
-            try rb.fieldRaw(a, &f, "Entries", page.entries_json);
-            try rb.fieldBool(a, &f, "HasOlder", page.has_older);
-            if (compact and page.before > 0 and page.before != before_seq) try rb.fieldInt(a, &f, "Before", page.before);
-            try rb.endObject(a);
-            return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
+            if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) return historyPage(&self.store, .{});
+            const params = try shared.protocol.parse(shared.protocol.HistoryParams, a, params_json);
+            defer params.deinit();
+            return historyPage(&self.store, params.value);
         }
 
         if (std.mem.eql(u8, method, "project.open") or std.mem.eql(u8, method, "project.import") or std.mem.eql(u8, method, "project.add")) {
@@ -5311,6 +5343,95 @@ test "question replies survive immediate send, steering and queue drain without 
     const markers = try d.store.queryThreadNavMarkersAlloc("t");
     defer a.free(markers);
     try t.expectEqualStrings("[]", markers);
+}
+
+test "disk history uses fresh short read transactions and summary requests leave stored tools intact" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const d = try Daemon.init(a, dir, "test", "release:1:1", "/tmp/kephal-test");
+    defer d.deinit();
+    try d.store.upsertProject("p", "/repo", "{\"ID\":\"p\"}");
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "", "{\"ID\":\"t\",\"ProjectID\":\"p\"}", "{}");
+    try d.store.upsertTimelineEntry("prompt", "t", "r", 3,
+        \\{"ID":"prompt","Kind":"input","Seq":3,"Text":"find it"}
+    );
+    const bytes: [32000]u8 = @splat('a');
+    const full = try std.json.Stringify.valueAlloc(a, .{
+        .ID = "output",
+        .Kind = "tool",
+        .Seq = 90,
+        .Title = "Shell · ls",
+        .Text = @as([]const u8, &bytes),
+        .Status = "completed",
+    }, .{});
+    defer a.free(full);
+    try d.store.upsertTimelineEntry("output", "t", "r", 90, full);
+
+    const snapshot = try d.dispatchRpc("snapshot", "",
+        \\{"ThreadID":"t","Summaries":true,"KnownRevs":[0,0,0,0,0,0]}
+    , true);
+    defer snapshot.deinit(a);
+    try t.expect(snapshot.codec == .raw_segments);
+    try t.expect(snapshot.body.len < bytes.len and std.mem.indexOf(u8, snapshot.body, "\"DetailDeferred\":true") != null);
+
+    const before =
+        \\{"ThreadID":"t","Compact":true,"Summaries":true,"Before":91,"Limit":1}
+    ;
+    const summary = try d.dispatchRpc("history", "", before, true);
+    defer summary.deinit(a);
+    const parsed = try shared.protocol.parse(shared.protocol.History, a, summary.body);
+    defer parsed.deinit();
+    try t.expect(parsed.value.HasOlder and parsed.value.Entries.?.len == 1);
+    try t.expect(parsed.value.Entries.?[0].DetailDeferred == true and parsed.value.Entries.?[0].Text.len == 0);
+    const whole = try d.dispatchRpc("history", "",
+        \\{"ThreadID":"t","Whole":true,"Summaries":true,"Before":91}
+    , true);
+    defer whole.deinit(a);
+    try t.expect(whole.codec == .raw_bytes);
+    var entries = try @import("../store/archive.zig").decodeRangeAlloc(a, whole.body, 0, 91);
+    defer {
+        for (entries.items) |entry| a.free(entry);
+        entries.deinit(a);
+    }
+    try t.expectEqual(2, entries.items.len);
+    try t.expect(std.mem.indexOf(u8, entries.items[0], "find it") != null);
+    const tool = try shared.protocol.parse(shared.protocol.Entry, a, entries.items[1]);
+    defer tool.deinit();
+    try t.expect(tool.value.DetailDeferred == true and tool.value.Text.len == 0);
+    try t.expectEqual(90, tool.value.Seq);
+    const db = d.history_reader.?.db;
+    try t.expect(c_sqlite.sqlite3_get_autocommit(db) != 0);
+    const detail =
+        \\{"ThreadID":"t","AfterSeq":89,"Before":91,"Limit":1,"Compact":true}
+    ;
+    const response = try d.dispatchRpc("history", "", detail, true);
+    defer response.deinit(a);
+    const result = try shared.protocol.parse(shared.protocol.History, a, response.body);
+    defer result.deinit();
+    try t.expect(result.value.HasNewer == false);
+    try t.expectEqualStrings(&bytes, result.value.Entries.?[0].Text);
+    try t.expect(result.value.Entries.?[0].DetailDeferred == null);
+    try d.store.upsertTimelineEntry("output", "t", "r", 90,
+        \\{"ID":"output","Kind":"tool","Seq":90,"Text":"updated"}
+    );
+    const newer = try d.dispatchRpc("history", "", detail, true);
+    defer newer.deinit(a);
+    try t.expect(std.mem.indexOf(u8, newer.body, "updated") != null);
+    try t.expect(d.history_reader.?.db == db and c_sqlite.sqlite3_get_autocommit(db) != 0);
+    try t.expectError(error.InvalidHistoryRange, d.dispatchRpc("history", "",
+        \\{"ThreadID":"t","AfterSeq":90,"Before":90,"Compact":true}
+    , true));
+    try t.expect(c_sqlite.sqlite3_get_autocommit(db) != 0);
+    const markers = try d.dispatchRpc("thread.markers", "", "{\"ThreadID\":\"t\"}", true);
+    defer markers.deinit(a);
+    try t.expect(std.mem.indexOf(u8, markers.body, "find it") != null);
+    const updated = try d.dispatchRpc("thread.markers", "", "{\"ThreadID\":\"t\"}", true);
+    defer updated.deinit(a);
+    try t.expectEqualStrings(markers.body, updated.body);
 }
 
 test "Issue #13: startup orphan reconciliation clears crashed running runs so threads never deadlock" {

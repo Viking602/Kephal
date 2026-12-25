@@ -5,16 +5,51 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const actor = @import("../core/actor.zig");
 const router = @import("../core/router.zig");
+const discover = @import("discover.zig");
 const Daemon = actor.Daemon;
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // Turn PROMPT_ONE: reasoning, text, tool call, permission request, tool result, text.
 // Turn PROMPT_TWO: one text segment. Turn PROMPT_HANG: starts a grandchild that holds no
 // pipe of the fake and writes its pid to grandchild.pid, then gives no answer, so only
 // cancel ends it.
 const fake_opencode = @embedFile("mock_opencode2.py");
+
+// Run real CLI discovery before attaching any workers. Keep overrides in the
+// probe's own map so the shared process launcher never borrows a mutated environ.
+fn probeFixture(d: *Daemon, exe: []const u8, legacy_data: ?[]const u8) !void {
+    const a = d.allocator;
+    var env = try discover.Env.initProcess(a);
+    defer env.deinit();
+    env.probe_network = false;
+    try env.map.put("KEPHAL_OPENCODE", exe);
+    if (legacy_data) |path| {
+        try env.map.put("XDG_DATA_HOME", path);
+        // Exercise the serve path's profile setup with a signed-in legacy home.
+        // The child must see the new profile without importing the old auth file.
+        var child = try env.map.clone(a);
+        defer child.deinit();
+        try @import("opencode.zig").applyProfileEnv(a, std.testing.io, d.data_dir, &child);
+        const data = try std.fs.path.join(a, &.{ d.data_dir, "runtime-profiles", "opencode", "data" });
+        defer a.free(data);
+        try std.testing.expectEqualStrings(data, child.get("XDG_DATA_HOME") orelse return error.ProfileEnvMissing);
+        const auth = try std.fs.path.join(a, &.{ data, "opencode", "auth.json" });
+        defer a.free(auth);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, auth, .{}));
+    }
+    const catalog = try discover.probeAllWithEnvJsonAlloc(a, &env, d.data_dir, d.probe_json, d.settings_json, "opencode", 20_000);
+    errdefer a.free(catalog);
+
+    // Subsequent probes read the daemon settings. Verify the override before the
+    // initial catalog is installed, so the cached path cannot mask a missing one.
+    const params = try std.json.Stringify.valueAlloc(a, .{ .id = "opencode", .config = .{ .executable = exe } }, .{});
+    defer a.free(params);
+    a.free(try rpc(a, d, "runtimes.save", params));
+    const resolved = try d.resolveRuntimeExeForAuthAlloc("opencode");
+    defer a.free(resolved);
+    try std.testing.expectEqualStrings(exe, resolved);
+    a.free(d.probe_json);
+    d.probe_json = catalog;
+}
 
 fn rpc(a: std.mem.Allocator, d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
     const res = try d.dispatchRpc(method, "", params, false);
@@ -56,15 +91,26 @@ fn readLogAlloc(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20)) catch a.dupe(u8, "");
 }
 
-fn waitLogContains(a: std.mem.Allocator, dir: []const u8, name: []const u8, needle: []const u8) !void {
-    var i: usize = 0;
-    while (i < 400) : (i += 1) {
-        const t = try readLogAlloc(a, dir, name);
+fn expectLiveRun(a: std.mem.Allocator, d: *Daemon, run_id: []const u8) !void {
+    if (d.active_runs.load(.acquire) != 0) return;
+    const run = try runJsonAlloc(a, d, run_id);
+    defer a.free(run);
+    std.debug.print("OpenCode fixture ended before it was ready: {s}\n", .{run});
+    return error.OpenCodeRunEndedBeforeReady;
+}
+
+fn waitForPrompt(a: std.mem.Allocator, d: *Daemon, run_id: []const u8, dir: []const u8, prompt: []const u8) !void {
+    // Cold CLI startup and loopback setup precede the prompt and control registration.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 45_000;
+    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        try expectLiveRun(a, d, run_id);
+        const t = try readLogAlloc(a, dir, "requests.jsonl");
         defer a.free(t);
-        if (std.mem.indexOf(u8, t, needle) != null) return;
+        if (std.mem.indexOf(u8, t, prompt) != null) return;
         sleepMs(50);
     }
-    return error.TestTimeout;
+    return error.OpenCodePromptTimeout;
 }
 
 fn countOf(hay: []const u8, needle: []const u8) usize {
@@ -119,22 +165,10 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     defer a.free(exe);
     _ = std.c.chmod(exe.ptr, 0o755);
 
-    const log_z = try a.dupeSentinel(u8, log_dir, 0);
-    defer a.free(log_z);
-    const real_z = try a.dupeSentinel(u8, real_data, 0);
-    defer a.free(real_z);
-    _ = setenv("KEPHAL_OPENCODE", exe.ptr, 1);
-    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
-    _ = setenv("XDG_DATA_HOME", real_z.ptr, 1);
-    defer {
-        _ = unsetenv("KEPHAL_OPENCODE");
-        _ = unsetenv("OC_TEST_LOG");
-        _ = unsetenv("XDG_DATA_HOME");
-    }
-
     const self_exe = "/opt/kephal/kephal";
     const d = try Daemon.init(a, data_dir, "0.2.0-zig", "release:1:1", self_exe);
     defer d.deinit();
+    try probeFixture(d, exe, real_data);
     const subs = try router.Subsystems.init(a, "0.2.0-zig", data_dir, self_exe, &d.store);
     defer subs.deinit();
     subs.attach(d);
@@ -146,9 +180,9 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
         if (i == 400) std.debug.print("runs still active: {d} {d}\n", .{ d.active_runs.load(.acquire), d.active_dag_runs.load(.acquire) });
     }
 
-    // 1. runtime.probe finds the executable through KEPHAL_OPENCODE and reports its version.
+    // 1. The probe RPC returns the CLI discovered through the isolated KEPHAL_OPENCODE.
     {
-        const body = try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}");
+        const body = try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"CachedOnly\":true}");
         defer a.free(body);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
@@ -337,7 +371,7 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     defer a.free(r3_body);
     const r3 = try shared.protocol.parse(shared.protocol.Run, a, r3_body);
     defer r3.deinit();
-    try waitLogContains(a, log_dir, "requests.jsonl", "PROMPT_HANG");
+    try waitForPrompt(a, d, r3.value.ID, log_dir, "PROMPT_HANG");
     const pid_txt = try readLogAlloc(a, log_dir, "pid");
     defer a.free(pid_txt);
     const proc_path = try std.fmt.allocPrint(a, "/proc/{s}", .{std.mem.trim(u8, pid_txt, " \n")});
@@ -503,23 +537,15 @@ test "OpenCode title generation runs a read-only turn and refuses tool permissio
     const exe = try std.fs.path.joinZ(a, &.{ root, "opencode" });
     defer a.free(exe);
     _ = std.c.chmod(exe.ptr, 0o755);
-    const log_z = try a.dupeSentinel(u8, log_dir, 0);
-    defer a.free(log_z);
-    _ = setenv("KEPHAL_OPENCODE", exe.ptr, 1);
-    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
-    defer {
-        _ = unsetenv("KEPHAL_OPENCODE");
-        _ = unsetenv("OC_TEST_LOG");
-    }
 
     const self_exe = "/opt/kephal/kephal";
     const d = try Daemon.init(a, data_dir, "0.2.0-zig", "release:1:1", self_exe);
     defer d.deinit();
+    try probeFixture(d, exe, null);
     const subs = try router.Subsystems.init(a, "0.2.0-zig", data_dir, self_exe, &d.store);
     defer subs.deinit();
     subs.attach(d);
 
-    a.free(try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}"));
     const proj_p = try std.fmt.allocPrint(a, "{{\"Path\":\"{s}\",\"Name\":\"OC\"}}", .{proj_dir});
     defer a.free(proj_p);
     const proj_body = try rpc(a, d, "project.open", proj_p);
@@ -601,23 +627,14 @@ fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
         ,
     });
 
-    const exe = try std.fs.path.join(a, &.{ root, "opencode2" });
+    const exe = try std.fs.path.joinZ(a, &.{ root, "opencode2" });
     defer a.free(exe);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe, .data = @embedFile("mock_opencode2.py") });
-    const exe_z = try a.dupeSentinel(u8, exe, 0);
-    defer a.free(exe_z);
-    _ = std.c.chmod(exe_z.ptr, 0o755);
-    const log_z = try a.dupeSentinel(u8, log_dir, 0);
-    defer a.free(log_z);
-    _ = setenv("KEPHAL_OPENCODE", exe_z.ptr, 1);
-    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
-    defer {
-        _ = unsetenv("KEPHAL_OPENCODE");
-        _ = unsetenv("OC_TEST_LOG");
-    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe, .data = fake_opencode });
+    _ = std.c.chmod(exe.ptr, 0o755);
 
     const d = try Daemon.init(a, data_dir, "0.2.0", "release:1:1", "/opt/kephal/kephal");
     defer d.deinit();
+    try probeFixture(d, exe, null);
     const subs = try router.Subsystems.init(a, "0.2.0", data_dir, "/opt/kephal/kephal", &d.store);
     defer subs.deinit();
     subs.attach(d);
@@ -633,7 +650,6 @@ fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
     try std.testing.expect(std.mem.indexOf(u8, snap, "\"provider_agents_opencode_migrated\":true") != null);
 
     // 2. Sending a turn with the shared model pool entry injects OPENCODE_CONFIG_CONTENT and selects kephal-opencode-go.
-    a.free(try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}"));
     const proj_p = try std.fmt.allocPrint(a, "{{\"Path\":\"{s}\",\"Name\":\"OCPool\"}}", .{proj_dir});
     defer a.free(proj_p);
     const proj_body = try rpc(a, d, "project.open", proj_p);
@@ -673,8 +689,10 @@ fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
 
 fn exerciseSteering(a: std.mem.Allocator, d: *Daemon, log_dir: []const u8, tid: []const u8, active_id: []const u8) !void {
     errdefer d.cancelActiveRun(active_id);
+    try waitForPrompt(a, d, active_id, log_dir, "PROMPT_STEER");
     for (0..400) |_| {
         if (d.canSteerRun(active_id)) break;
+        try expectLiveRun(a, d, active_id);
         sleepMs(25);
     } else return error.SteerControlMissing;
 

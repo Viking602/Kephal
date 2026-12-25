@@ -568,6 +568,8 @@ pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
     // Keep a closing detail mounted until its last visible frame.
     inspected: std.AutoHashMapUnmanaged(u64, b.core.motion.Tween) = .empty,
+    // Frame-arena data, consumed by Desktop before dispatching user actions.
+    wanted_details: std.ArrayList(b.Store.DetailKey) = .empty,
     /// The person's fold choice per reasoning or tool step: true is open, false is folded.
     /// A step without a choice follows the default in stepOpen.
     step_choice: std.AutoHashMapUnmanaged(u64, bool) = .empty,
@@ -601,7 +603,8 @@ pub const State = struct {
     docs: std.AutoHashMapUnmanaged(u64, Document) = .empty,
     doc_bytes: usize = 0,
     tool_cache: std.AutoHashMapUnmanaged(u64, CachedToolMeta) = .empty,
-    history_before: i64 = 0,
+    history_version: u64 = 0,
+    live_floor: i64 = 0,
     agent_reports: agents.Reports = .{},
     child_tools: std.AutoHashMapUnmanaged(u64, ToolMotion) = .empty,
     expanded: Set = .empty,
@@ -769,10 +772,12 @@ pub const State = struct {
     }
     // Invalidation or replacement of the selected prefix must also prune
     // cached controls and heights belonging to the previous history.
-    fn pruneHistoryCaches(s: *State, f: *b.Frame) !void {
-        const before = if (f.store.history_cache) |cache| cache.before else 0;
-        if (s.history_before == before) return;
-        if (s.history_before != 0) {
+    fn pruneHistoryCaches(s: *State, f: *b.Frame, raw: []const Segment) !void {
+        const version = if (f.store.history_cache != null) f.store.history_version +| 1 else 0;
+        const advanced = s.live_floor > 0 and f.store.oldest_seq > s.live_floor;
+        s.live_floor = f.store.oldest_seq;
+        if (s.history_version == version and !advanced) return;
+        if (s.history_version != 0 or advanced) {
             const tmp = f.c.temp();
             var keep: Set = .empty;
             for (f.store.timeline) |e| {
@@ -781,8 +786,9 @@ pub const State = struct {
                 if (isFoldableWorkRow(e)) try keep.put(tmp, toolStepKey(f, e), {});
             }
             for (s.segments.items) |seg| try keep.put(tmp, seg.key, {});
+            for (raw) |seg| try keep.put(tmp, seg.key, {});
             var stale: std.ArrayList(u64) = .empty;
-            inline for (.{ &s.known_entries, &s.row_heights, &s.superseded_steps, &s.tool_cache }) |cache| {
+            inline for (.{ &s.known_entries, &s.row_heights, &s.disclosure_heights, &s.superseded_steps, &s.tool_cache }) |cache| {
                 stale.clearRetainingCapacity();
                 var keys = cache.keyIterator();
                 while (keys.next()) |key| {
@@ -790,6 +796,9 @@ pub const State = struct {
                 }
                 for (stale.items) |key| {
                     if (comptime @TypeOf(cache) == @TypeOf(&s.tool_cache)) {
+                        // Only remove primary timeline steps. Drawer
+                        // inspections use a separate key space.
+                        _ = s.inspected.remove(w.childId(key, b.id("trace.step")));
                         var tm = cache.fetchRemove(key).?.value;
                         f.s.allocator.free(tm.storage);
                         tm.motion.deinit(f.s.allocator);
@@ -797,10 +806,11 @@ pub const State = struct {
                 }
             }
         }
-        s.history_before = before;
+        s.history_version = version;
     }
     fn clearToolCache(s: *State, a: std.mem.Allocator) void {
-        s.history_before = 0;
+        s.history_version = 0;
+        s.live_floor = 0;
         var tools_it = s.tool_cache.valueIterator();
         while (tools_it.next()) |tm| {
             a.free(tm.storage);
@@ -2248,7 +2258,7 @@ fn segments(f: *b.Frame) !usize {
         }
     }
     for (raw.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
-    try s.pruneHistoryCaches(f);
+    try s.pruneHistoryCaches(f, raw.items);
     return prepended;
 }
 
@@ -3207,6 +3217,51 @@ fn toggleInspection(f: *b.Frame, key: u64) !void {
     f.c.requestFrame();
 }
 
+fn inspectDeferred(f: *b.Frame, key: u64, area: b.R, cache: anytype, read_path: []const u8) !f32 {
+    const c = f.c;
+    const pal = c.palette;
+    const row_data = cache.rows.items[0];
+    const view_label = if (cache.original_open) f.s.tr("Preview", "预览") else f.s.tr("View original", "查看原文");
+    const tw = @min(area.w, 26 + try b.textWidth(c, view_label, 12.5, .medium));
+    if ((try w.button(c, b.keyId(key, "original"), rect(area.x, area.y + 2, tw, 24), .{ .label = view_label, .variant = .ghost })).clicked) {
+        cache.original_open = !cache.original_open;
+        f.s.timeline.content_version +%= 1;
+        c.requestFrame();
+    }
+    const body = rect(area.x, area.y + 28, area.w, 0);
+    if (!cache.original_open) {
+        const original = try tools.classifyIn(c.temp(), row_data);
+        const h = try inspect(f, key, body, row_data, original, read_path);
+        if (f.s.timeline.read_cards.entries.getPtr(key)) |card| card.deferred = true;
+        return 28 + h;
+    }
+    const current = cache.outputPage() orelse return 28;
+    const left = rect(area.right() - 54, area.y + 2, 24, 24);
+    const right = rect(area.right() - 26, area.y + 2, 24, 24);
+    const prev = try w.iconButton(c, b.keyId(key, "original.prev"), left, .chevron_left, .{ .disabled = cache.output_index == 0 });
+    const next = try w.iconButton(c, b.keyId(key, "original.next"), right, .chevron_right, .{ .disabled = cache.output_index + 1 >= current.count });
+    if (prev.clicked or next.clicked) {
+        cache.output_index = if (prev.clicked) cache.output_index -| 1 else @min(cache.output_index + 1, current.count - 1);
+        f.s.timeline.content_version +%= 1;
+        c.requestFrame();
+    }
+    const page = cache.outputPage() orelse return 28;
+    const field = switch (page.field) {
+        .text => f.s.tr("Text", "正文"),
+        .head => f.s.tr("Output start", "输出开头"),
+        .tail => f.s.tr("Output end", "输出结尾"),
+    };
+    const count = try std.fmt.allocPrint(c.temp(), "{s}   {d} / {d}", .{ field, cache.output_index + 1, page.count });
+    const avail = left.x - area.x - tw - 8;
+    if (avail > 12) try c.labelStyled(rect(area.x + tw + 4, area.y + 2, avail, 24), count, .{ .px = 11.5, .tnum = true, .color = pal.text_muted, .align_x = .right });
+    var layout = try c.text.wrapLines(c.temp(), page.bytes, .{ .px = 12.5 * c.scale, .mono = true }, @max(1, (body.w - 22) * c.scale), .word, false);
+    defer layout.deinit();
+    const height = 16 + layout.metrics.height / c.scale;
+    try c.border(rect(body.x, body.y + 4, body.w, height), 10, toolOutputBg(pal), b.ui.theme.withAlpha(pal.code_border, 0.85), 1);
+    try layout.emitGlyphs(c.scene, (body.x + 11) * c.scale, (body.y + 12) * c.scale, pal.text);
+    return 28 + 4 + height + 6;
+}
+
 fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, read_path: []const u8, clicked: bool) !f32 {
     const c = f.c;
     const inspected = &f.s.timeline.inspected;
@@ -3220,9 +3275,27 @@ fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tool
         _ = inspected.remove(key);
         return 0;
     }
+    if (e.DetailDeferred == true and (tw.to > 0 or f.store.details.get(e) == .ready)) {
+        try f.s.timeline.wanted_details.append(c.temp(), .{ .seq = e.Seq, .id = e.ID });
+    }
     if (tw.value <= 0) return 0;
     const reveal = try ToolReveal.begin(c, detail, @floatCast(tw.value));
     defer reveal.end(c);
+    if (e.DetailDeferred == true) {
+        const result = f.store.details.get(e);
+        switch (result) {
+            .ready => |page| return reveal.height(c, try inspectDeferred(f, key, detail, page, read_path)),
+            .loading, .failed => {
+                const failed = result == .failed;
+                const label = if (failed)
+                    f.s.tr("Couldn’t load output. Close and reopen to retry.", "输出加载失败，请折叠后重新展开重试。")
+                else
+                    f.s.tr("Loading output…", "正在加载输出…");
+                try c.labelWeight(rect(detail.x + 8, detail.y, detail.w - 8, 28), label, 12.5, .regular, c.palette.text_muted, false);
+                return reveal.height(c, 32);
+            },
+        }
+    }
     return reveal.height(c, try inspect(f, key, detail, e, info, read_path));
 }
 
@@ -4109,7 +4182,7 @@ const ChatTestView = struct {
     }
 };
 
-test "one tool-heavy turn crossing the snapshot boundary has no history buttons or split header" {
+test "a complete prefix merges a tool-heavy turn without a pager before or after publication" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "test");
     defer store.deinit();
@@ -4129,7 +4202,7 @@ test "one tool-heavy turn crossing the snapshot boundary has no history buttons 
     t.setView(ChatTestView.draw, &f);
     try t.frame();
     const s = &work.timeline;
-    try std.testing.expect(!s.history_slot and !earlierAction(&f));
+    try std.testing.expect(!s.history_slot and !showHistoryRetry(&f));
     const Source = struct {
         pub fn read(_: @This(), before: i64) !std.json.Parsed(b.p.History) {
             try std.testing.expectEqual(5000, before);
@@ -4145,7 +4218,7 @@ test "one tool-heavy turn crossing the snapshot boundary has no history buttons 
     var view: b.Store = undefined;
     f.store = try store.historyView(&view);
     try t.advance(33);
-    try std.testing.expect(!s.history_slot and !earlierAction(&f));
+    try std.testing.expect(!s.history_slot and !showHistoryRetry(&f));
     try std.testing.expectEqual(4, f.store.timeline.len);
     var turns: usize = 0;
     for (s.segments.items) |g| if (g.kind == .turn) {
@@ -4157,6 +4230,60 @@ test "one tool-heavy turn crossing the snapshot boundary has no history buttons 
     try t.advance(33);
     try std.testing.expectEqual(4, (try store.historyView(&view)).timeline.len);
     try std.testing.expectEqual(2, store.timeline.len);
+}
+
+test "a large scroll can cross the complete history in both directions without another request" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var rows: [40]struct { ID: []const u8, Seq: usize, Kind: []const u8 = "input", Text: []const u8 = "prompt" } = undefined;
+    var ids: [40][9]u8 = undefined;
+    for (&rows, &ids, 0..) |*row_data, *id, i| {
+        row_data.* = .{ .ID = try std.fmt.bufPrint(id, "q{d}", .{i}), .Seq = if (i < 20) i + 1 else i + 80 };
+    }
+    const tail = try std.json.Stringify.valueAlloc(a, .{ .HasOlder = true, .Timeline = rows[20..] }, .{});
+    defer a.free(tail);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, tail), "a");
+    const earlier = try std.json.Stringify.valueAlloc(a, .{ .Before = 100, .Entries = rows[0..20] }, .{});
+    defer a.free(earlier);
+    const Cache = @typeInfo(@TypeOf(store.history_cache.?)).pointer.child;
+    const Source = struct {
+        data: []const u8,
+        pub fn read(self: @This(), before: i64) !std.json.Parsed(b.p.History) {
+            try std.testing.expectEqual(100, before);
+            return b.p.parse(b.p.History, std.testing.allocator, self.data);
+        }
+    };
+    store.history_cache = try Cache.collect(a, 100, Source{ .data = earlier }, .{});
+    const prefix = store.history_cache;
+    var view: b.Store = undefined;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 740, 560, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = try store.historyView(&view), .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    try t.frame();
+    const s = &work.timeline;
+    for ([_]bool{ false, true }) |touch| {
+        s.list.scrollTo(0);
+        try t.advance(16);
+        if (touch) try t.trackpad(300, 200, 1e6) else try t.wheel(300, 200, 1e6);
+        try t.advance(16);
+        try std.testing.expect(!s.history_slot and !f.store.has_older);
+        try std.testing.expect(s.list.maxScroll() > 0);
+        try std.testing.expectEqual(s.list.maxScroll(), s.list.scroll_y);
+        if (touch) try t.trackpad(300, 200, -1e6) else try t.wheel(300, 200, -1e6);
+        try t.advance(16);
+        try std.testing.expectEqual(0, s.list.scroll_y);
+        try std.testing.expectEqual(40, s.segments.items.len);
+        try std.testing.expectEqual(1, f.store.timeline[0].Seq);
+        try std.testing.expectEqual(119, f.store.timeline[39].Seq);
+        try std.testing.expect(store.history_cache == prefix and store.pending_history == null);
+    }
 }
 
 test "a submitted choice replaces just its question and never adds a user bubble" {
@@ -6590,10 +6717,8 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     return 14;
 }
 
-// Ordinary history arrives as one complete list. A read failure offers
-// a single retry. Bot history still uses its separate paginated API.
-fn earlierAction(f: *b.Frame) bool {
-    return f.store.has_older and (f.s.bot_active or f.store.history_failed);
+fn showHistoryRetry(f: *b.Frame) bool {
+    return !f.s.bot_active and f.store.has_older and f.store.history_failed;
 }
 
 fn row(c: *b.C, index: usize, row_rect: b.R) !void {
@@ -6609,36 +6734,13 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     var anchor: f32 = 0;
     var r = rect(row_rect.x + (row_rect.w - width) / 2, row_rect.y + s.paint_offset + top_pad, width, row_rect.h - top_pad);
     if (s.history_slot and index == 0) {
-        if (!earlierAction(f)) return;
-        const loading = f.store.loading_older;
-        const text = if (!f.s.bot_active)
-            f.s.tr("Retry loading history", "重试加载历史消息")
-        else if (loading) f.s.tr("Loading…", "正在加载…") else f.s.tr("Load earlier messages", "加载更早消息");
-        const tw = try b.textWidth(c, text, 12.5, .medium);
-        const width_pill = 24 + 12.5 + 6 + tw;
-        const pill = rect(r.x + (r.w - width_pill) / 2, r.y + 5, width_pill, 28);
-        const line_col = b.ui.theme.withAlpha(p.border_subtle, 0.75);
-        const line_y = pill.y + pill.h / 2;
-        if (pill.x > r.x + 12) try c.box(rect(r.x, line_y, pill.x - r.x - 12, 1), 0, line_col);
-        if (r.right() > pill.right() + 12) try c.box(rect(pill.right() + 12, line_y, r.right() - pill.right() - 12, 1), 0, line_col);
-        const hit = try c.control(b.id("chat.history"), pill, !loading);
-        const bg = if (loading) p.accent_surface else if (hit.hovered) b.ui.glass.glassHoverBg(p) else p.surface_raised;
-        const rim = if (loading) b.ui.theme.withAlpha(p.accent, 0.40) else if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.42) else p.border;
-        const ink = if (loading) p.accent else if (hit.hovered) p.text else p.text_muted;
-        try c.border(pill, 14, bg, rim, 1);
-        const icon_r = rect(pill.x + 12, pill.y + (pill.h - 12.5) / 2, 12.5, 12.5);
-        if (loading)
-            try b.live_shimmer.paintSpinningLoader(f, icon_r, p.accent, f.store.connected)
-        else
-            try c.icon(.history, icon_r, ink);
-        try c.labelWeight(rect(icon_r.right() + 6, pill.y, tw + 2, pill.h), text, 12.5, .medium, ink, false);
-        if (hit.clicked) {
-            if (!f.s.bot_active) return f.emit(.{ .load_history_to_seq = 0 });
-            // The desktop observes upward list input, including retries at the top.
-            s.list.scrollTo(0);
-            s.list.following_bottom = false;
-            try c.events.append(c.input_arena.allocator(), .{ .target = b.id("chat.list"), .input = .{ .scroll = .{ .at = c.pointer, .dy = -1 } } });
-        }
+        if (!showHistoryRetry(f)) return;
+        const label = f.s.tr("History unavailable. Retry", "历史消息读取失败，点击重试");
+        const label_width = try b.textWidth(c, label, 12.5, .medium);
+        const retry = rect(r.x + (r.w - label_width) / 2, r.y + 5, label_width, 28);
+        const hit = try c.control(b.id("chat.history.retry"), retry, f.store.connected);
+        try c.labelWeight(retry, label, 12.5, .medium, if (hit.hovered) p.accent else p.text_muted, false);
+        if (hit.clicked) return f.emit(.{ .load_history_to_seq = 0 });
         return;
     }
     const i = index - @intFromBool(s.history_slot);
@@ -7419,7 +7521,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.queue_drag.reset();
         s.queue_drag.pending_dirty = null;
     }
-    if (!s.history_slot and earlierAction(f)) {
+    if (!s.history_slot and showHistoryRetry(f)) {
         try s.prependRows(1);
         s.history_slot = true;
     }
@@ -7671,7 +7773,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
             // Breathing room above the floating composer, inside the scroll range.
             s.list.updateItemHeight(idx, 20);
         } else if (s.history_slot and idx == 0) {
-            s.list.updateItemHeight(0, top_pad + @as(f32, if (earlierAction(f)) 44 else 0));
+            s.list.updateItemHeight(0, top_pad + @as(f32, if (showHistoryRetry(f)) 44 else 0));
         } else if (slot_changed) {
             if (s.row_heights.get(k)) |known| {
                 s.list.updateItemHeight(idx, known + row_top);
@@ -8299,6 +8401,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
     const c = f.c;
     const s = &f.s.timeline;
     s.releaseBubbleLayouts();
+    s.wanted_details = .empty;
     const p = c.palette;
     const failed_run = failedRunFor(f);
     const has_recovery = failed_run != null and !(s.segments.items.len > 0 and s.segments.items[s.segments.items.len - 1].start < f.store.timeline.len and b.same(f.store.timeline[s.segments.items[s.segments.items.len - 1].start].Kind, "result"));

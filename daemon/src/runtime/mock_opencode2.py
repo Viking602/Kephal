@@ -14,7 +14,9 @@ if cmd != "serve":
     print({"--version": "opencode v2.5.1", "models": "fake/model-a\nfake/model-b", "auth": "[]"}[cmd])
     sys.exit()
 
-log = Path(os.environ["OC_TEST_LOG"])
+# The Windows one-shot wrapper passes its own directory. POSIX fixtures
+# place the executable beside their log directory.
+log = Path(os.environ["OC_TEST_LOG"]) if os.name == "nt" else Path(__file__).resolve().parent / "log"
 (log / "pid").write_text(str(os.getpid()))
 (log / "env.txt").write_text("".join(f"{k}={v}\n" for k, v in os.environ.items() if k.startswith("XDG_")))
 if "OPENCODE_CONFIG_CONTENT" in os.environ:

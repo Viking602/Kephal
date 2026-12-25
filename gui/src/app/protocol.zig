@@ -254,6 +254,8 @@ pub const Entry = struct {
     ExitCode: ?i64 = null,
     OutputHead: String = "",
     OutputTail: String = "",
+    /// Transient projection of a folded tool. Fetch its original entry by Seq.
+    DetailDeferred: ?bool = null,
     OutputLines: i64 = 0,
     OutputBytes: i64 = 0,
 
@@ -669,10 +671,16 @@ pub const ThreadParams = struct {
     MaxTurns: i64 = 0,
     AfterSeq: i64 = 0,
     Compact: bool = false,
+    Summaries: ?bool = null,
     SkipExtras: bool = false,
     TimelineEventsAfter: i64 = 0,
     TimelineCursors: ?Map(i64) = null,
     KnownRevs: ?[6]u64 = null,
+
+    /// Startup and later selections must request the same projection.
+    pub fn selectedSnapshot(thread: String, known: [6]u64) ThreadParams {
+        return .{ .ThreadID = thread, .KnownRevs = known, .Summaries = true };
+    }
 };
 
 pub const EventsParams = struct {
@@ -1006,6 +1014,7 @@ pub const HistoryParams = wire.HistoryParams;
 pub const History = struct {
     Entries: ?[]const Entry = null,
     HasOlder: bool = false,
+    HasNewer: ?bool = null,
     Before: ?i64 = null,
 };
 

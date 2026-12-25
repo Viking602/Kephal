@@ -1,0 +1,15 @@
+{
+  "Entries": [
+    {
+      "Seq": 506,
+      "ID": "read-file",
+      "Kind": "tool",
+      "Status": "completed",
+      "Title": "Shell · cat output.txt",
+      "Text": "",
+      "DetailDeferred": true
+    }
+  ],
+  "HasOlder": false,
+  "HasNewer": true
+}

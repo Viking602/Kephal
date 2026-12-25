@@ -187,6 +187,8 @@ const LiveTimeline = struct {
 /// UI-thread owned. Workers publish immutable completions through AsyncWorker.
 /// Borrowed views stay valid until the next UI mutation. The build ID is copied.
 pub const AppStore = struct {
+    pub const DetailKey = @import("history.zig").Details.Key;
+
     allocator: Allocator,
     local_build: []const u8,
     active_thread: []const u8 = "",
@@ -199,8 +201,10 @@ pub const AppStore = struct {
     // Only the selected chat sees the prefix. Snapshots and event cursors
     // always operate on the live tail.
     history_cache: ?*HistoryCache = null,
-    pending_whole: ?u64 = null,
+    pending_history: ?u64 = null,
     history_failed: bool = false,
+    history_version: u64 = 0,
+    details: @import("history.zig").Details = .{},
     history_requested: bool = false,
     timeline_rows: std.ArrayList(p.Entry) = .empty,
     // Both navigation bars need this on every animation frame. Update it
@@ -312,6 +316,7 @@ pub const AppStore = struct {
     }
     pub fn deinit(self: *AppStore) void {
         self.discardLastLive();
+        self.details.clear(self.allocator);
         self.resetHistoryCache();
         inline for (.{ "snapshot", "settings", "cli_capabilities", "storage", "usage", "daemon" }) |f|
             if (@field(self, f)) |parsed| parsed.deinit();
@@ -333,7 +338,7 @@ pub const AppStore = struct {
         self.history_cache = null;
         self.history_requested = false;
         self.history_failed = false;
-        self.pending_whole = null;
+        self.pending_history = null;
         self.loading_older = false;
     }
 
@@ -343,7 +348,7 @@ pub const AppStore = struct {
             self.oldest_seq <= 0 or self.active_thread.len == 0) return;
         self.history_requested = true;
         self.history_failed = false;
-        self.pending_whole = queue.loadHistory(self.active_thread, self.oldest_seq) catch {
+        self.pending_history = queue.loadHistory(self.active_thread, self.oldest_seq) catch {
             self.history_failed = true;
             self.mark(.{ .chat = true });
             return;
@@ -369,6 +374,7 @@ pub const AppStore = struct {
     }
 
     fn invalidateEditedHistory(self: *AppStore, rows: []const p.Entry, is_delta: bool) void {
+        if (self.details.invalidate(self.allocator, rows, is_delta)) self.mark(.{ .chat = true });
         // The live delta index deliberately excludes older rows. A rare
         // status/edit event below the floor must also refresh the prefix.
         if (!is_delta or (!self.history_requested and self.history_cache == null)) return;
@@ -572,6 +578,7 @@ pub const AppStore = struct {
             self.has_older = false;
         }
         self.clearNavMarkers();
+        self.details.clear(self.allocator);
         self.resetHistoryCache();
         self.oldest_seq = if (self.timeline.len == 0) 0 else self.timeline[0].Seq;
         self.timeline_cutoff = 0;
@@ -1098,10 +1105,9 @@ pub const AppStore = struct {
             self.refresh_catalog = true;
         } else {
             self.event_cursor = 0;
-            // The live snapshot stays visible during a restart. Retain its
-            // matching prefix too, invalidate outstanding tickets and check
-            // the contents again after the successor's first snapshot.
-            self.pending_whole = null;
+            // Keep the readable window while offline and drop detached output.
+            self.details.clear(self.allocator);
+            self.pending_history = null;
             self.history_requested = false;
             self.loading_older = false;
             self.pending_nav_markers = null;
@@ -1135,7 +1141,8 @@ pub const AppStore = struct {
     }
 
     fn superseded(self: *const AppStore, item: *const worker.Completion) bool {
-        if (item.whole_before > 0) return self.pending_whole != item.ticket or self.oldest_seq != item.whole_before;
+        if (item.history_detail) return self.details.pending != item.ticket;
+        if (item.history_floor > 0) return self.pending_history != item.ticket or self.oldest_seq != item.history_floor;
         return (same(item.method, "snapshot") and self.pending_snapshot != item.ticket) or
             (same(item.method, "thread.markers") and self.pending_nav_markers != item.ticket);
     }
@@ -1148,23 +1155,26 @@ pub const AppStore = struct {
     fn consumeCurrent(self: *AppStore, item: *const worker.Completion, decoded_opt: ?*worker.Decoded) !void {
         if (self.pending_snapshot == item.ticket) self.pending_snapshot = null;
         if (self.pending_nav_markers == item.ticket) self.pending_nav_markers = null;
-        if (item.whole_before > 0) {
-            self.pending_whole = null;
+        if (item.history_detail) {
+            self.details.finish(item.ticket, item.outcome.history_loaded);
+            self.mark(.{ .chat = true });
+            return;
+        }
+        if (item.history_floor > 0) {
+            self.pending_history = null;
             self.loading_older = false;
+            defer self.mark(.{ .chat = true });
             const cache = item.outcome.history_loaded catch {
-                self.resetHistoryCache();
-                self.history_requested = true;
+                // Preserve the last complete view if a reconnect refresh fails.
                 self.history_failed = true;
-                self.mark(.{ .chat = true });
                 return;
             };
             if (!self.has_older or cache.before != self.oldest_seq) return;
-            if (self.history_cache) |old| {
-                if (old.sameContents(cache)) return;
-                old.release();
-            }
+            self.history_failed = false;
+            if (self.history_cache) |old| if (old.sameContents(cache)) return;
+            if (self.history_cache) |old| old.release();
             self.history_cache = cache.retain();
-            self.mark(.{ .chat = true });
+            self.history_version +%= 1;
             return;
         }
         // A history RPC for a drawer is consumed by its own desktop callback.
@@ -1293,10 +1303,7 @@ pub const AppStore = struct {
         if (self.connected and self.refresh_snapshot and !self.retry_on_poll and self.pending_snapshot == null) {
             var cursors: p.Map(i64) = .{};
             defer cursors.deinit(self.allocator);
-            var params: p.ThreadParams = .{
-                .ThreadID = self.active_thread,
-                .KnownRevs = self.known_revs,
-            };
+            var params = p.ThreadParams.selectedSnapshot(self.active_thread, self.known_revs);
             if (self.timeline_cutoff > 0 and self.active_thread.len != 0) {
                 try cursors.map.put(self.allocator, self.active_thread, self.timeline_cutoff);
                 params.TimelineCursors = cursors;
@@ -1740,6 +1747,46 @@ test "a late delta from before A to B to A cannot complete the new selection" {
     try std.testing.expectEqual(0, store.timeline_cutoff);
 }
 
+test "a long delta stream and a refreshed tail retain a continuous selected timeline" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    try store.applySnapshotV2(.{ .cutoff_seq = 1, .has_older = true, .timeline = try p.parse(?[]const p.Entry, a,
+        \\[{"ID":"start","Seq":10,"Kind":"input"}]
+    ) }, "");
+    const Source = struct {
+        pub fn read(_: @This(), before: i64) !Parsed(p.History) {
+            try std.testing.expectEqual(10, before);
+            return p.parse(p.History, std.testing.allocator,
+                \\{"Entries":[{"ID":"first","Seq":1,"Kind":"input"}]}
+            );
+        }
+    };
+    store.history_cache = try HistoryCache.collect(a, 10, Source{}, .{});
+    const prefix = store.history_cache;
+    var rows: [480]struct { ID: []const u8, Seq: usize } = undefined;
+    var ids: [480][8]u8 = undefined;
+    for (&rows, &ids, 11..) |*row, *id, seq| row.* = .{ .ID = try std.fmt.bufPrint(id, "m{d}", .{seq}), .Seq = seq };
+    const raw = try std.json.Stringify.valueAlloc(a, &rows, .{});
+    defer a.free(raw);
+    try store.applySnapshotV2(.{ .timeline_delta = true, .cutoff_seq = 2, .timeline = try p.parse(?[]const p.Entry, a, raw) }, "");
+    try t.expectEqual(481, store.timeline.len);
+    try store.applySnapshotV2(.{ .cutoff_seq = 3, .has_older = true, .timeline = try p.parse(?[]const p.Entry, a,
+        \\[{"ID":"m490","Seq":490}]
+    ) }, "");
+    try t.expectEqual(481, store.timeline.len);
+    try t.expectEqual(10, store.oldest_seq);
+    try t.expectEqual(3, store.timeline_cutoff);
+    try t.expect(prefix == store.history_cache);
+    var temp: AppStore = undefined;
+    const view = try store.historyView(&temp);
+    try t.expect(!view.has_older);
+    try t.expectEqual(482, view.timeline.len);
+    try t.expectEqual(1, view.timeline[0].Seq);
+    for (view.timeline[1..], 10..) |row, i| try t.expectEqual(@as(i64, @intCast(i)), row.Seq);
+}
+
 test "a failed history read does not restart on the next frame or replace a new selection" {
     const t = std.testing;
     const a = t.allocator;
@@ -1749,10 +1796,10 @@ test "a failed history read does not restart on the next frame or replace a new 
     try store.applySnapshot(try p.parse(p.Snapshot, a,
         \\{"CutoffSeq":2,"HasOlder":true,"Timeline":[{"ID":"live","Seq":65536,"Kind":"assistant","Text":"a"}]}
     ), "t");
-    store.pending_whole = 42;
+    store.pending_history = 42;
     store.history_requested = true;
     store.loading_older = true;
-    var result = worker.Completion{ .allocator = a, .ticket = 41, .whole_before = 65536, .method = "history", .outcome = .{ .history_loaded = error.InvalidHistoryOrder } };
+    var result = worker.Completion{ .allocator = a, .ticket = 41, .history_floor = 65536, .method = "history", .outcome = .{ .history_loaded = error.InvalidHistoryOrder } };
     try store.consumeCompletion(&result);
     try t.expect(store.loading_older and !store.history_failed);
     result.ticket = 42;
