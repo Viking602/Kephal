@@ -22,8 +22,31 @@ fn probeFixture(d: *Daemon, exe: []const u8, legacy_data: ?[]const u8) !void {
     defer env.deinit();
     env.probe_network = false;
     try env.map.put("KEPHAL_OPENCODE", exe);
-    if (legacy_data) |path| try env.map.put("XDG_DATA_HOME", path);
+    if (legacy_data) |path| {
+        try env.map.put("XDG_DATA_HOME", path);
+        // Exercise the serve path's profile setup with a signed-in legacy home.
+        // The child must see the new profile without importing the old auth file.
+        var child = try env.map.clone(a);
+        defer child.deinit();
+        try @import("opencode.zig").applyProfileEnv(a, std.testing.io, d.data_dir, &child);
+        const data = try std.fs.path.join(a, &.{ d.data_dir, "runtime-profiles", "opencode", "data" });
+        defer a.free(data);
+        try std.testing.expectEqualStrings(data, child.get("XDG_DATA_HOME") orelse return error.ProfileEnvMissing);
+        const auth = try std.fs.path.join(a, &.{ data, "opencode", "auth.json" });
+        defer a.free(auth);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, auth, .{}));
+    }
     const catalog = try discover.probeAllWithEnvJsonAlloc(a, &env, d.data_dir, d.probe_json, d.settings_json, "opencode", 20_000);
+    errdefer a.free(catalog);
+
+    // Subsequent probes read the daemon settings. Verify the override before the
+    // initial catalog is installed, so the cached path cannot mask a missing one.
+    const params = try std.json.Stringify.valueAlloc(a, .{ .id = "opencode", .config = .{ .executable = exe } }, .{});
+    defer a.free(params);
+    a.free(try rpc(a, d, "runtimes.save", params));
+    const resolved = try d.resolveRuntimeExeForAuthAlloc("opencode");
+    defer a.free(resolved);
+    try std.testing.expectEqualStrings(exe, resolved);
     a.free(d.probe_json);
     d.probe_json = catalog;
 }
