@@ -1,0 +1,159 @@
+//! A wire-only projection of finished tool results. Keep the stored bytes
+//! and every unrecognized field. Never truncate commands, plans, interactive
+//! prompts, delegations or edit payloads used to build other cards.
+const std = @import("std");
+const shared = @import("shared");
+const Allocator = std.mem.Allocator;
+pub const threshold = 4 << 10;
+
+const Field = enum { ID, Seq, Kind, Status, Title, Text, OutputHead, OutputTail, DetailDeferred };
+const Range = struct { start: usize, end: usize, text: bool };
+
+fn string(raw: []const u8) []const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return "";
+    return raw[1 .. raw.len - 1];
+}
+
+fn oneOf(value: []const u8, names: []const []const u8) bool {
+    for (names) |name| if (std.ascii.eqlIgnoreCase(value, name)) return true;
+    return false;
+}
+
+fn isOutput(title: []const u8) bool {
+    const end = std.mem.indexOfAny(u8, title, " \t") orelse title.len;
+    const name = title[0..end];
+    return oneOf(name, &.{
+        "shell", "bash",         "powershell",  "terminal",       "command",  "commandExecution",
+        "exec",  "exec_command", "run_command", "write_stdin",    "grep",     "glob",
+        "read",  "read_file",    "readfile",    "list_directory", "list_dir", "ls",
+        "find",  "search",
+    }) or (std.ascii.startsWithIgnoreCase(title, "File ") and !std.ascii.eqlIgnoreCase(title, "File changes"));
+}
+
+/// Some runtimes put a compact JSON argument object before a newline and
+/// then stdout. Preserve the entire header, including its original escaping.
+fn header(raw: []const u8) []const u8 {
+    const bounded = raw[0..@min(raw.len, 2048)];
+    var i: usize = 0;
+    while (i + 1 < bounded.len) : (i += 1) {
+        if (raw[i] != '\\') continue;
+        if (raw[i + 1] == 'n') {
+            const first = std.mem.trim(u8, raw[0..i], " \t");
+            if (first.len > 1 and ((first[0] == '{' and first[first.len - 1] == '}') or
+                (first[0] == '[' and first[first.len - 1] == ']'))) return first;
+            break;
+        }
+        i += 1;
+    }
+    return "";
+}
+
+/// Returning null passes the original record through. Scan complete tokens,
+/// not substrings in user-controlled JSON. Nested keys and output containing
+/// an escaped "Status" cannot turn a running tool into a finished one.
+fn project(a: Allocator, raw: []const u8) !?[]u8 {
+    if (raw.len < threshold or std.mem.indexOf(u8, raw, "\"tool\"") == null) return null;
+    var src = shared.timeline_json.Source.init(a, raw);
+    defer src.deinit();
+    if (try src.next() != .object_begin) return null;
+    var seen: std.enums.EnumSet(Field) = .empty;
+    var title: []const u8 = "";
+    var large: [3]Range = undefined;
+    var count: usize = 0;
+    while (true) {
+        const key = try src.next();
+        if (key == .object_end) break;
+        if (key != .string) return null;
+        const ty = try src.peekNextTokenType();
+        const start = src.scanner.cursor;
+        try src.skipValue();
+        const end = src.scanner.cursor;
+        const field = std.meta.stringToEnum(Field, key.string) orelse continue;
+        if (seen.contains(field)) return null;
+        seen.insert(field);
+        const value = raw[start..end];
+        switch (field) {
+            .Kind => if (!std.mem.eql(u8, value, "\"tool\"")) return null,
+            .Status => if (!oneOf(string(value), &.{ "completed", "complete", "failed", "error", "cancelled", "canceled", "done", "success", "succeeded" })) return null,
+            .ID => if (string(value).len == 0) return null,
+            .Seq => if (ty != .number or (std.fmt.parseInt(i64, value, 10) catch return null) <= 0) return null,
+            .Title => title = string(value),
+            .DetailDeferred => return null,
+            .Text, .OutputHead, .OutputTail => {
+                if (ty != .string or value.len < threshold + 2) continue;
+                large[count] = .{ .start = start + 1, .end = end - 1, .text = field == .Text };
+                count += 1;
+            },
+        }
+    }
+    const close = src.scanner.cursor - 1;
+    if (count == 0 or try src.next() != .end_of_document) return null;
+    for ([_]Field{ .Kind, .Status, .Seq, .ID }) |field| if (!seen.contains(field)) return null;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var pos: usize = 0;
+    for (large[0..count]) |r| {
+        const args = if (r.text) header(raw[r.start..r.end]) else "";
+        if (r.text and !isOutput(title) and !(args.len != 0 and std.mem.indexOf(u8, title, " / ") != null)) continue;
+        try buf.appendSlice(a, raw[pos..r.start]);
+        try buf.appendSlice(a, args);
+        pos = r.end;
+    }
+    if (pos == 0) return null;
+    try buf.appendSlice(a, raw[pos..close]);
+    try buf.appendSlice(a, ",\"DetailDeferred\":true}");
+    return try buf.toOwnedSlice(a);
+}
+
+pub fn summary(a: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
+    return project(a, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
+test "summary keeps arguments and nested fields, and only folds completed large tools" {
+    const t = std.testing;
+    const a = t.allocator;
+    const filler: [5200]u8 = @splat('x');
+    const huge = "中\\文\n" ++ filler;
+    const titles = [_][]const u8{ "Shell · pwd", "Bash", "File src/main.zig", "bash", "read", "exec_command" };
+    for ([_][]const u8{ "codex", "claude", "agy", "opencode", "pi", "dimagent" }, titles) |runtime, title| {
+        const raw = try std.json.Stringify.valueAlloc(a, .{
+            .ID = "ex",
+            .Runtime = runtime,
+            .Seq = 11,
+            .Kind = "tool",
+            .Status = "completed",
+            .Title = title,
+            .Text = "{\"cmd\":\"pwd\"}\n" ++ huge,
+            .OutputHead = huge,
+            .OutputTail = huge,
+            .More = .{ .Text = "keep", .Seq = 10 },
+        }, .{});
+        defer a.free(raw);
+        const small = (try summary(a, raw)) orelse return error.ExpectedSummary;
+        defer a.free(small);
+        try t.expect(small.len < 320);
+        const parsed = try shared.protocol.parse(shared.protocol.Entry, a, small);
+        defer parsed.deinit();
+        try t.expect(parsed.value.DetailDeferred == true);
+        try t.expectEqualStrings("{\"cmd\":\"pwd\"}", parsed.value.Text);
+        try t.expectEqualStrings(runtime, parsed.value.Runtime);
+        try t.expectEqualStrings(title, parsed.value.Title);
+        try t.expect(std.mem.indexOf(u8, small, "\"Text\":\"keep\"") != null);
+    }
+    for ([_][]const u8{ "Shell", "subAgentActivity", "update_plan", "File changes", "ask_user" }, 0..) |title, i| {
+        const raw = try std.json.Stringify.valueAlloc(a, .{
+            .ID = "safe",
+            .Seq = 10,
+            .Kind = "tool",
+            .Title = title,
+            .Text = huge,
+            .Status = @as([]const u8, if (i == 0) "running" else "completed"),
+            .Nested = .{ .Status = "completed", .Title = "Shell" },
+        }, .{});
+        defer a.free(raw);
+        try t.expect(try summary(a, raw) == null);
+    }
+}

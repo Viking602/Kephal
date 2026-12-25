@@ -1,0 +1,8 @@
+{
+  "ThreadID": "long-thread",
+  "Before": 65297,
+  "AfterSeq": 501,
+  "Limit": 128,
+  "Summaries": true,
+  "Compact": true
+}

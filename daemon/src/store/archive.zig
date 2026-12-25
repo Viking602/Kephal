@@ -169,6 +169,22 @@ pub const Writer = struct {
         self.block.clearRetainingCapacity();
     }
 
+    /// Forward an entire frame to a KARC reader. The CRC covers the raw
+    /// bytes and survives relocation. The receiver still verifies each CRC.
+    pub fn appendEncoded(self: *Writer, source: FrameIndexEntry, payload: []const u8) !void {
+        if (source.min_seq <= self.last or source.max_seq < source.min_seq or
+            source.count == 0 or source.count > source.max_seq - source.min_seq + 1 or
+            source.count > source.raw_len / 9 or source.comp_len != payload.len)
+            return error.InvalidHistoryOrder;
+        try self.flush();
+        if (self.out.items.len + payload.len > self.limit) return error.HistoryTooLarge;
+        var entry = source;
+        entry.offset = self.out.items.len;
+        try self.index.append(self.a, entry);
+        try self.out.appendSlice(self.a, payload);
+        self.last = entry.max_seq;
+    }
+
     pub fn finish(self: *Writer, compacted: bool) ![]u8 {
         try self.flush();
         const a = self.a;
@@ -230,7 +246,7 @@ pub fn readIndexFromFileAlloc(a: Allocator, path: []const u8) ![]FrameIndexEntry
     return readIndex(a, io, f, try f.length(io));
 }
 
-fn readIndex(a: Allocator, io: std.Io, f: std.Io.File, file_len: u64) ![]FrameIndexEntry {
+pub fn readIndex(a: Allocator, io: std.Io, f: std.Io.File, file_len: u64) ![]FrameIndexEntry {
     if (file_len < header_size) return error.InvalidKarc;
 
     var hdr: [header_size]u8 = undefined;
@@ -241,7 +257,7 @@ fn readIndex(a: Allocator, io: std.Io, f: std.Io.File, file_len: u64) ![]FrameIn
     const idx_off = std.mem.readInt(u64, hdr[16..24], .little);
     const idx_len = std.mem.readInt(u32, hdr[24..28], .little);
     const idx_crc = std.mem.readInt(u32, hdr[28..32], .little);
-    if (idx_len > 16 << 20 or idx_off > file_len or idx_len > file_len - idx_off) return error.CorruptKarc;
+    if (idx_len > 16 << 20 or idx_off < header_size or idx_off > file_len or idx_len > file_len - idx_off) return error.CorruptKarc;
 
     const idx_buf = try a.alloc(u8, idx_len);
     defer a.free(idx_buf);
@@ -250,10 +266,84 @@ fn readIndex(a: Allocator, io: std.Io, f: std.Io.File, file_len: u64) ![]FrameIn
 
     const parsed_idx = try std.json.parseFromSlice([]const FrameIndexEntry, a, idx_buf, .{ .ignore_unknown_fields = true });
     defer parsed_idx.deinit();
+    if (parsed_idx.value.len != std.mem.readInt(u32, hdr[8..12], .little)) return error.CorruptKarc;
+    var end: u64 = header_size;
+    for (parsed_idx.value) |fe| {
+        if (fe.offset < end or fe.offset > idx_off or fe.comp_len > idx_off - fe.offset or
+            fe.comp_len == 0 or fe.raw_len == 0 or
+            (fe.codec != codec_raw and fe.codec != codec_zstd) or
+            (fe.codec == codec_raw and fe.comp_len != fe.raw_len)) return error.CorruptKarc;
+        end = fe.offset + fe.comp_len;
+    }
     return a.dupe(FrameIndexEntry, parsed_idx.value);
 }
 
-pub const RangeLimit = struct { rows: usize = 0, bytes: usize = 0 };
+/// One shared budget for the active archive, regardless of runtime. Archives
+/// are replaced atomically. Check the opened file, not the path before open.
+/// A busy reader must never block a snapshot on the actor.
+pub const ReadCache = struct {
+    const Slot = struct { offset: u64, payload: []u8 };
+    const budget = 2 << 20;
+    mutex: std.Io.Mutex = .init,
+    path: []u8 = &.{},
+    stat: ?std.Io.File.Stat = null,
+    index: []FrameIndexEntry = &.{},
+    ordered: bool = false,
+    blocks: std.ArrayList(Slot) = .empty, // oldest first
+    used: usize = 0,
+
+    pub fn deinit(self: *ReadCache, a: Allocator) void {
+        for (self.blocks.items) |slot| a.free(slot.payload);
+        self.blocks.deinit(a);
+        a.free(self.index);
+        a.free(self.path);
+        self.blocks = .empty;
+        self.index = &.{};
+        self.path = &.{};
+        self.used = 0;
+        self.stat = null;
+    }
+
+    fn matches(self: *ReadCache, path: []const u8, st: std.Io.File.Stat) bool {
+        const prev = self.stat orelse return false;
+        return prev.inode == st.inode and prev.size == st.size and
+            prev.mtime.toNanoseconds() == st.mtime.toNanoseconds() and
+            prev.ctime.toNanoseconds() == st.ctime.toNanoseconds() and std.mem.eql(u8, self.path, path);
+    }
+
+    fn find(self: *ReadCache, offset: u64) ?[]u8 {
+        for (self.blocks.items, 0..) |slot, i| {
+            if (slot.offset == offset) {
+                const hit = self.blocks.orderedRemove(i);
+                self.blocks.appendAssumeCapacity(hit);
+                return hit.payload;
+            }
+        }
+        return null;
+    }
+
+    fn keep(self: *ReadCache, a: Allocator, offset: u64, payload: []u8) bool {
+        if (payload.len > budget / 2) return false;
+        while (self.blocks.items.len >= 32 or self.used + payload.len > budget) {
+            const evicted = self.blocks.orderedRemove(0);
+            self.used -= evicted.payload.len;
+            a.free(evicted.payload);
+        }
+        self.blocks.append(a, .{ .offset = offset, .payload = payload }) catch return false;
+        self.used += payload.len;
+        return true;
+    }
+};
+
+pub const RangeLimit = struct {
+    rows: usize = 0,
+    bytes: usize = 0,
+    /// A descending query can have a positive lower bound when a newer
+    /// edit is stored outside the archive.
+    newest_first: bool = false,
+    /// Owned by the daemon. Only pass this for bounded reads with its allocator.
+    cache: ?*ReadCache = null,
+};
 
 /// Seek just the frames overlapping the requested sequence range. Bounded
 /// tail queries start at the end of the file. A zero limit is unbounded.
@@ -283,6 +373,65 @@ pub fn readRangeFromFileAlloc(
     return result.lines;
 }
 
+/// Bulk exports read adjacent compressed frames in a single bounded I/O.
+pub fn visitEncodedPrefix(a: Allocator, path: []const u8, before: i64, visitor: anytype) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const frames = try readIndex(a, io, f, try f.length(io));
+    defer a.free(frames);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var first: usize = 0;
+    while (first < frames.len) {
+        if (frames[first].min_seq >= before) {
+            first += 1;
+            continue;
+        }
+        if (frames[first].comp_len > 32 << 20) return error.HistoryTooLarge;
+        const offset = frames[first].offset;
+        var len: usize = frames[first].comp_len;
+        var end = first + 1;
+        while (end < frames.len) : (end += 1) {
+            const next = frames[end];
+            if (next.min_seq >= before or next.offset != offset + len or len + next.comp_len > 1 << 20) break;
+            len += next.comp_len;
+        }
+        try buf.resize(a, len);
+        if (try f.readPositionalAll(io, buf.items, offset) != len) return error.CorruptKarc;
+        for (frames[first..end]) |fe| {
+            const at: usize = @intCast(fe.offset - offset);
+            try visitor.onFrame(fe, buf.items[at..][0..fe.comp_len]);
+        }
+        first = end;
+    }
+}
+
+// The writer orders frames by sequence. Older custom archives with
+// overlapping ranges can still use a linear scan.
+fn orderedFrames(frames: []const FrameIndexEntry) bool {
+    for (frames, 0..) |fe, i| {
+        if (fe.min_seq > fe.max_seq or (i > 0 and frames[i - 1].max_seq >= fe.min_seq)) return false;
+    }
+    return true;
+}
+
+fn intersectingFrames(frames: []const FrameIndexEntry, after: i64, before: i64) []const FrameIndexEntry {
+    var lo: usize = 0;
+    var hi = frames.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (frames[mid].max_seq <= after) lo = mid + 1 else hi = mid;
+    }
+    const first = lo;
+    hi = frames.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (frames[mid].min_seq < before) lo = mid + 1 else hi = mid;
+    }
+    return frames[first..lo];
+}
+
 /// Deliver lines from matching frames in the same order as readRangeFromFileAlloc.
 /// The visitor borrows each line until onLine returns. At most one decompressed
 /// frame is live, including when building an index for the entire archive.
@@ -297,26 +446,58 @@ pub fn visitRangeFromFile(
     const io = std.Io.Threaded.global_single_threaded.io();
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
-    const file_len = try f.length(io);
-    const frames = try readIndex(a, io, f, file_len);
-    defer a.free(frames);
-    const reverse = after_seq <= 0 and (limit.rows > 0 or limit.bytes > 0);
+    const st = try f.stat(io);
+    const locked = if (limit.cache) |c| (if (c.mutex.tryLock()) c else null) else null;
+    defer if (locked) |c| c.mutex.unlock(io);
+    var cache: ?*ReadCache = null;
+    const frames = blk: {
+        if (locked) |c| {
+            if (c.matches(path, st)) {
+                cache = c;
+                break :blk c.index;
+            }
+            c.deinit(a);
+        }
+        const entries = try readIndex(a, io, f, st.size);
+        if (locked) |c| {
+            const cost = entries.len * @sizeOf(FrameIndexEntry);
+            if (cost <= ReadCache.budget / 2) {
+                c.path = a.dupe(u8, path) catch break :blk entries;
+                c.stat = st;
+                c.index = entries;
+                c.ordered = orderedFrames(entries);
+                c.used = cost;
+                cache = c;
+            }
+        }
+        break :blk entries;
+    };
+    defer if (cache == null) a.free(frames);
+    const candidates = if (cache != null and cache.?.ordered) intersectingFrames(frames, after_seq, before_seq) else frames;
+    const reverse = limit.newest_first or (after_seq <= 0 and (limit.rows > 0 or limit.bytes > 0));
     var guaranteed_count: usize = 0;
     var guaranteed_bytes: usize = 0;
     var step: usize = 0;
-    while (step < frames.len) : (step += 1) {
-        const fi = if (reverse) frames.len - 1 - step else step;
-        const fe = frames[fi];
+    while (step < candidates.len) : (step += 1) {
+        const fi = if (reverse) candidates.len - 1 - step else step;
+        const fe = candidates[fi];
         if (fe.max_seq <= after_seq or fe.min_seq >= before_seq) continue;
-        if (fe.comp_len > 32 << 20 or fe.offset > file_len or fe.comp_len > file_len - fe.offset) return error.CorruptKarc;
+        if (fe.raw_len > 16 << 20 or fe.comp_len > 32 << 20) return error.HistoryTooLarge;
 
-        const comp_buf = try a.alloc(u8, fe.comp_len);
-        defer a.free(comp_buf);
-        if (try f.readPositionalAll(io, comp_buf, fe.offset) != fe.comp_len) return error.CorruptKarc;
+        const hit = if (cache) |c| c.find(fe.offset) else null;
+        const comp_buf = hit orelse try a.alloc(u8, fe.comp_len);
+        var borrowed = hit != null;
+        defer if (!borrowed) a.free(comp_buf);
+        if (!borrowed and try f.readPositionalAll(io, comp_buf, fe.offset) != fe.comp_len) return error.CorruptKarc;
         const decoded = if (fe.codec == codec_zstd) try c_libs.zstd.decompressAlloc(a, comp_buf, 16 << 20) else null;
         defer if (decoded) |buf| a.free(buf);
         const raw = decoded orelse comp_buf;
-        if (archiveCrc(raw) != fe.crc32) return error.CorruptKarc;
+        // Cached compressed bytes are immutable and entered this cache only
+        // after the checksum passed for this exact file version and frame.
+        if (raw.len != fe.raw_len or (!borrowed and archiveCrc(raw) != fe.crc32)) return error.CorruptKarc;
+        if (!borrowed and fe.codec == codec_zstd) {
+            if (cache) |c| borrowed = c.keep(a, fe.offset, comp_buf);
+        }
 
         var frame_lines: usize = 0;
         var frame_bytes: usize = 0;
@@ -337,6 +518,81 @@ pub fn visitRangeFromFile(
         if (limit.rows > 0 and guaranteed_count >= limit.rows) break;
         if (limit.bytes > 0 and guaranteed_count > 1 and guaranteed_bytes > limit.bytes) break;
     }
+}
+
+test "binary frame lookup respects exclusive bounds and sparse sequence numbers" {
+    const t = std.testing;
+    var frames: [31]FrameIndexEntry = undefined;
+    for (&frames, 0..) |*fe, i| {
+        fe.min_seq = @intCast(i * 100 + 1);
+        fe.max_seq = fe.min_seq + 49;
+    }
+    try t.expect(orderedFrames(&frames));
+    try t.expectEqual(0, intersectingFrames(&frames, 50, 101).len);
+    try t.expectEqual(2, intersectingFrames(&frames, 149, 202).len);
+    try t.expectEqual(201, intersectingFrames(&frames, 150, 301)[0].min_seq);
+    try t.expectEqual(31, intersectingFrames(&frames, 0, 3051).len);
+    try t.expectEqual(0, intersectingFrames(&frames, 3050, 3100).len);
+    frames[1].min_seq = 50;
+    try t.expect(!orderedFrames(&frames));
+}
+
+test "bounded archive cache keeps only compressed bytes and notices atomic replacement" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: ReadCache = .{};
+    defer cache.deinit(a);
+    const line: [800]u8 = @splat('x');
+    const bytes = try encodeArchiveAlloc(a, &.{&line}, &.{1}, false);
+    defer a.free(bytes);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "test.karc", .data = bytes });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "test.karc", a);
+    defer a.free(path);
+    const Visitor = struct {
+        want: []const u8,
+        pub fn onLine(self: *@This(), got: []const u8) !void {
+            try std.testing.expectEqualStrings(self.want, got);
+        }
+    };
+    var v = Visitor{ .want = &line };
+    const range = RangeLimit{ .rows = 1, .cache = &cache };
+    try visitRangeFromFile(a, path, 0, 2, range, &v);
+    try t.expectEqual(1, cache.blocks.items.len);
+    const buf = cache.blocks.items[0].payload;
+    try visitRangeFromFile(a, path, 0, 2, range, &v);
+    try t.expect(cache.blocks.items[0].payload.ptr == buf.ptr);
+    try t.expect(cache.used < line.len);
+    {
+        try t.expect(cache.mutex.tryLock());
+        defer cache.mutex.unlock(t.io);
+        try visitRangeFromFile(a, path, 0, 2, range, &v);
+    }
+    const changed: [800]u8 = @splat('y');
+    v.want = &changed;
+    const replacement = try encodeArchiveAlloc(a, &.{v.want}, &.{1}, false);
+    defer a.free(replacement);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "new.karc", .data = replacement });
+    try std.Io.Dir.rename(tmp.dir, "new.karc", tmp.dir, "test.karc", t.io);
+    try visitRangeFromFile(a, path, 0, 2, range, &v);
+    replacement[replacement.len - 1] ^= 1;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.karc", .data = replacement });
+    try std.Io.Dir.rename(tmp.dir, "bad.karc", tmp.dir, "test.karc", t.io);
+    try t.expectError(error.CorruptKarc, visitRangeFromFile(a, path, 0, 2, range, &v));
+    try t.expectEqual(0, cache.used);
+}
+
+test "archive cache enforces byte budget and promotes a recently used block" {
+    const t = std.testing;
+    const a = t.allocator;
+    var c: ReadCache = .{};
+    defer c.deinit(a);
+    for (0..4) |i| try t.expect(c.keep(a, i, try a.alloc(u8, ReadCache.budget / 4)));
+    try t.expect(c.find(0) != null);
+    try t.expect(c.keep(a, 4, try a.alloc(u8, ReadCache.budget / 4)));
+    try t.expect(c.find(1) == null and c.find(0) != null);
+    try t.expectEqual(ReadCache.budget, c.used);
 }
 
 test "archive visitor borrows one frame at a time and propagates early failure" {

@@ -1,5 +1,6 @@
 {
   "ThreadID": "long-thread",
   "Before": 65297,
-  "Whole": true
+  "Whole": true,
+  "Summaries": true
 }

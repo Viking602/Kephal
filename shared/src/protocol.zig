@@ -617,6 +617,8 @@ pub const Entry = struct {
     AskReply: ?QuestionReply = null,
     OutputHead: String = "",
     OutputTail: String = "",
+    /// Transient projection of a folded tool. Fetch its original entry by Seq.
+    DetailDeferred: ?bool = null,
     ExitCode: ?i32 = null,
     StartedAt: String = "",
     EndedAt: String = "",
@@ -690,6 +692,7 @@ pub const ThreadParams = struct {
     MaxTurns: i64 = 0,
     AfterSeq: i64 = 0,
     Compact: bool = false,
+    Summaries: ?bool = null,
     SkipExtras: bool = false,
     TimelineEventsAfter: i64 = 0,
     TimelineCursors: ?Map(i64) = null,
@@ -700,8 +703,13 @@ pub const ThreadParams = struct {
 
 pub const HistoryParams = struct {
     /// On IPC v2 request one seekable KARC image of the full prefix before Before.
-    /// Absent on normal history requests, including legacy and drawer clients.
+    /// Selected conversations opt in. Drawer clients can still read a range.
     Whole: ?bool = null,
+    /// A compact forward page in the open interval (AfterSeq, Before).
+    AfterSeq: ?i64 = null,
+    /// Project large finished tools in both Whole and Compact responses.
+    /// Omit for individual details or an unmodified full export.
+    Summaries: ?bool = null,
     ThreadID: String = "",
     Before: i64 = 0,
     MinSeq: i64 = 0,
@@ -713,6 +721,7 @@ pub const HistoryParams = struct {
 pub const History = struct {
     Entries: ?[]const Entry = null,
     HasOlder: bool = false,
+    HasNewer: ?bool = null,
     /// Adjusted exclusive end of a byte-bounded jump. Defaults to the request.
     Before: ?i64 = null,
 };
