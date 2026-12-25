@@ -1307,7 +1307,8 @@ pub const Engine = struct {
         return entry.borrow();
     }
 
-    fn wrapLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
+    /// Owned layout for transient content that must bypass the retained text cache.
+    pub fn wrapLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
         const view = std.unicode.Utf8View.init(bytes) catch {
             const clean = try sanitizeUtf8Alloc(e.a, bytes);
             defer e.a.free(clean);

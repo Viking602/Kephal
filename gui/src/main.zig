@@ -218,7 +218,7 @@ const Host = struct {
             if (d.store.history_cache) |cache| {
                 h.profiled_history = true;
                 const ms = @as(f64, @floatFromInt(kit.platform.now() - profile_t0)) * 1000.0 / @as(f64, @floatFromInt(h.window.frequency));
-                std.debug.print("[startup +{d:6.1}ms] history complete rows={d} live={d} transport={s}\n", .{
+                std.debug.print("[startup +{d:6.1}ms] complete history rows={d} live={d} transport={s}\n", .{
                     ms, cache.count + d.store.timeline.len, d.store.timeline.len, if (cache.index != null) "whole" else "compact",
                 });
             }
@@ -799,7 +799,7 @@ const EarlyTickets = struct {
 // navigation markers. AppStore requests those separately on connection. A V1
 // daemon can still return its usual JSON snapshot.
 fn submitInitialSnapshot(w: *app.worker.AsyncWorker, thread_id: []const u8) !u64 {
-    const params = app.protocol.ThreadParams{ .ThreadID = thread_id, .KnownRevs = @splat(0) };
+    const params = app.protocol.ThreadParams.selectedSnapshot(thread_id, @splat(0));
     const body = try std.json.Stringify.valueAlloc(w.allocator, params, .{ .emit_null_optional_fields = false });
     defer w.allocator.free(body);
     return w.submitSelection(.snapshot, body);
@@ -1160,6 +1160,7 @@ test "the early worker sends no probe before a terminal window opens" {
                 defer parsed.deinit();
                 try t.expectEqualStrings("t1", parsed.value.ThreadID);
                 try t.expectEqual([_]u64{ 0, 0, 0, 0, 0, 0 }, parsed.value.KnownRevs.?);
+                try t.expect(parsed.value.Summaries == true);
             }
         }
         try t.expectEqual(@as(usize, 1), files_reqs);

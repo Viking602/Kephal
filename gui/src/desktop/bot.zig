@@ -258,9 +258,11 @@ pub fn refresh(d: *Desktop) !void {
     b.pending = if (b.snapshot == null) .loading else .refreshing;
 }
 
-pub fn loadOlder(d: *Desktop) !void {
+// Bot state has its own 50-turn cursor. Drain it after successful reads,
+// independent of layout, scroll position and animation frames.
+fn continueHistory(d: *Desktop) !void {
     const b = &d.bots;
-    if (!b.has_older or b.pending != .none or b.timeline.items.len == 0) return;
+    if (!d.work.bot_active or d.worker == null or !b.has_older or b.pending != .none or b.timeline.items.len == 0 or b.timeline.items[0].ID.len == 0) return;
     const item = b.chatView().current() orelse return;
     b.ticket = try d.submit("bot.state", p.BotRequest{
         .bot_id = item.id,
@@ -463,6 +465,7 @@ pub fn complete(d: *Desktop, node: *const Item) !void {
     const streaming = b.pending == .streaming;
     const was_refresh = b.pending == .refreshing or streaming;
     const paging = b.pending == .paging;
+    var loaded_history = false;
     b.pending = .none;
     defer b.activate = false;
     defer {
@@ -470,6 +473,8 @@ pub fn complete(d: *Desktop, node: *const Item) !void {
         if (b.dirty) {
             b.dirty = false;
             refresh(d) catch |err| d.noticeError(err);
+        } else if (loaded_history) {
+            continueHistory(d) catch |err| d.noticeError(err);
         }
     }
     const test_model = same(node.method, "bot.models.test");
@@ -501,7 +506,11 @@ pub fn complete(d: *Desktop, node: *const Item) !void {
         defer next.deinit();
         if (!d.work.bot_active or !same(next.value.bot_id, b.state().bot_id)) return;
         const page = try root.wb.bot.entries(next.arena.allocator(), next.value.messages);
+        if (b.timeline.items.len == 0 or page.len == 0 or page[0].ID.len == 0) return;
+        // Never loop on a stale or inclusive cursor from a previous server.
+        for (page) |row| if (same(row.ID, b.timeline.items[0].ID)) return;
         try b.updateRows(page, next.value.has_older, true);
+        loaded_history = true;
         b.revision +%= 1;
         return;
     }
@@ -550,6 +559,7 @@ pub fn complete(d: *Desktop, node: *const Item) !void {
     b.preview = null;
     if (b.snapshot) |prev| prev.deinit();
     b.snapshot = next;
+    loaded_history = true;
     b.revision +%= 1;
 }
 
@@ -648,6 +658,47 @@ test "Bot selection uses the main composer and timeline while isolating drafts a
     try t.expect(!d.work.bot_active and !d.bots.view.open);
     try t.expectEqualStrings("thread draft", d.work.compose.draft().editor.text());
     try t.expectEqualStrings("", d.store.active_thread);
+}
+
+test "opening a Bot drains all previous turns automatically and stops on a repeated cursor" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = dir }, null, null);
+    d.bots.pending = .loading;
+    d.bots.activate = true;
+    const responses = [_][]const u8{
+        \\{"version":1,"request_id":"b","result":{"bot_id":"bot","bots":[{"id":"bot","conversation_id":"c"}],"has_older":true,"messages":[{"role":"user","id":"third"}]}}
+        ,
+        \\{"version":1,"request_id":"b","result":{"bot_id":"bot","has_older":true,"messages":[{"role":"user","id":"second"}]}}
+        ,
+        \\{"version":1,"request_id":"b","result":{"bot_id":"bot","has_older":false,"messages":[{"role":"user","id":"first"}]}}
+        ,
+    };
+    for (responses, 1..) |bytes, n| {
+        const response = try root.app.ipc_client.framing.decodeResponse(t.allocator, bytes, "b");
+        defer response.deinit();
+        const reply = Item{ .allocator = t.allocator, .method = "bot.state", .ticket = d.bots.ticket, .outcome = .{ .rpc = response } };
+        try complete(&d, &reply);
+        try t.expectEqual(n, d.bots.timeline.items.len);
+        try t.expectEqual(n < responses.len, d.bots.pending == .paging);
+    }
+    try t.expect(!d.bots.has_older);
+    try t.expectEqualStrings("first", d.bots.timeline.items[0].ID);
+    try t.expectEqualStrings("third", d.bots.timeline.items[2].ID);
+    d.bots.has_older = true;
+    try continueHistory(&d);
+    const repeated = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"b","result":{"bot_id":"bot","has_older":true,"messages":[{"role":"user","id":"first"}]}}
+    , "b");
+    defer repeated.deinit();
+    const duplicate = Item{ .allocator = t.allocator, .method = "bot.state", .ticket = d.bots.ticket, .outcome = .{ .rpc = repeated } };
+    try complete(&d, &duplicate);
+    try t.expect(d.bots.pending == .none and d.bots.timeline.items.len == 3);
 }
 
 test "Bot history stays anchored as pages arrive and the live page advances" {

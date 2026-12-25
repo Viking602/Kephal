@@ -38,6 +38,7 @@ pub const CachedRow = struct {
 
 pub const CachedCard = struct {
     sig: u64,
+    deferred: bool = false,
     touched: u64,
     arena: std.heap.ArenaAllocator,
     parsed: ParsedCode,
@@ -68,6 +69,18 @@ pub const CachedCard = struct {
 
 pub const Cache = struct {
     entries: std.AutoHashMapUnmanaged(u64, CachedCard) = .empty,
+
+    /// A deferred inspection owns its parsed code and shaped rows only
+    /// while mounted. Closing a step or folding its parent skips its paint.
+    pub fn releaseHidden(self: *Cache, serial: u64) void {
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.deferred and kv.value_ptr.touched != serial) {
+                kv.value_ptr.deinit();
+                self.entries.removeByPtr(kv.key_ptr);
+            }
+        }
+    }
 
     pub fn clear(self: *Cache) void {
         var it = self.entries.valueIterator();

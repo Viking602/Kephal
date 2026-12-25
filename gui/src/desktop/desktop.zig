@@ -229,7 +229,6 @@ pub const Desktop = struct {
     pane_reload_retries: u8 = 0,
     pane_reload_after_ms: i64 = 0,
     citation: ?struct { ticket: u64, first: usize, last: usize } = null,
-    history_at_top: bool = false,
     refresh_change_summary: bool = true,
     // Pending new-session composer selections before the first message creates the thread (matches Go MyGo UI).
     new_perm_mode: Str = "",
@@ -1208,9 +1207,11 @@ pub const Desktop = struct {
         try d.store.select(next_project, next_thread);
         prefs.Project = next_project;
         prefs.Thread = next_thread;
-        d.history_at_top = false;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
-        if (d.worker) |q| d.store.submitPendingSelections(q) catch |err| if (err != error.Stopped) return err;
+        if (d.worker) |q| {
+            q.cancelHistory();
+            d.store.submitPendingSelections(q) catch |err| if (err != error.Stopped) return err;
+        }
         d.files_refresh_ticket = 0;
         d.files_loaded_live = false;
         d.pane_reload_pending = false;
@@ -1225,8 +1226,6 @@ pub const Desktop = struct {
         try data.scopeChanged(d, same_workspace, project_changed);
     }
     pub fn loadOlderHistoryToSeq(d: *Desktop, target_seq: i64) !void {
-        // The navigator owns its target until the complete timeline arrives.
-        // A zero target is the explicit retry action after a transport error.
         if (d.store.timeline_pending or target_seq >= d.store.oldest_seq) return;
         const queue = d.worker orelse return error.DaemonOffline;
         d.store.requestHistory(queue);
@@ -2172,24 +2171,14 @@ pub const Desktop = struct {
         d.work.bots = d.bots.chatView();
         d.work.bots.data_dir = d.config.dir;
         defer d.work.bots = .{};
+        d.work.timeline.wanted_details = .empty;
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
-        if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
-        // Bot conversations use their own paged API. Ordinary conversations
-        // have no scrolling, gap or return-to-bottom history requests.
-        if (d.work.bot_active and d.work.mode == .chat and !d.stageTerminal() and !d.overlay()) {
-            const list = &d.work.timeline.list;
-            const nav = &d.work.timeline.navigator;
-            const dy = for (c.events.items) |ev| {
-                if (ev.target == wb.id("chat.list") and ev.input == .scroll) break ev.input.scroll.dy;
-            } else 0;
-            const reading = d.bots.has_older and !list.following_bottom;
-            const at_top = reading and list.scroll_y < 1;
-            const arrived = dy == 0 and at_top and !d.history_at_top and list.maxScroll() > 0;
-            if (d.worker != null and d.bots.pending != .paging and nav.scroll == null and nav.pending_jump_seq == 0 and
-                !nav.dragging and reading and @min(list.scroll_y, list.target_y) <= list.viewport_h and (arrived or dy < 0))
-                bots.loadOlder(d) catch |err| d.notice(@errorName(err));
-            d.history_at_top = at_top;
+        d.work.timeline.read_cards.releaseHidden(c.serial);
+        if (d.worker) |queue| {
+            const thread = if (d.store.connected and !d.store.timeline_pending) d.store.active_thread else "";
+            try d.store.details.sync(d.store.allocator, queue, thread, d.work.timeline.wanted_details.items);
         }
+        if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
         if (d.work.mode != .chat) try d.paintSurface(d.work.content_rect, d.work.stage_rect, .studio);
         d.pane.terminal.viewport = .{};
         d.pane.terminal.hide_header = d.stageTerminal() and !d.work.cli_terminal_rect.isEmpty();
