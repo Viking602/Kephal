@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
     });
 
     if (target.result.os.tag == .windows) shared_mod.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
+    if (target.result.os.tag == .macos) shared_mod.linkSystemLibrary("z", .{ .use_pkg_config = .no });
 
     inline for (.{ "h2", "h3" }) |name| {
         const dep = b.dependency(name, .{ .target = target, .optimize = optimize });
