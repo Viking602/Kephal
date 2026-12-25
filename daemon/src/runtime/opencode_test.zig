@@ -6,6 +6,9 @@ const shared = @import("shared");
 const actor = @import("../core/actor.zig");
 const router = @import("../core/router.zig");
 const Daemon = actor.Daemon;
+// Initialize the process launcher before setting fixture variables. Its borrowed
+// environ slice must not include entries that disappear at fixture teardown.
+const fixtureIo = @import("../workspace/workspace.zig").sharedProcIo;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -56,15 +59,26 @@ fn readLogAlloc(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20)) catch a.dupe(u8, "");
 }
 
-fn waitLogContains(a: std.mem.Allocator, dir: []const u8, name: []const u8, needle: []const u8) !void {
-    var i: usize = 0;
-    while (i < 400) : (i += 1) {
-        const t = try readLogAlloc(a, dir, name);
+fn expectLiveRun(a: std.mem.Allocator, d: *Daemon, run_id: []const u8) !void {
+    if (d.active_runs.load(.acquire) != 0) return;
+    const run = try runJsonAlloc(a, d, run_id);
+    defer a.free(run);
+    std.debug.print("OpenCode fixture ended before it was ready: {s}\n", .{run});
+    return error.OpenCodeRunEndedBeforeReady;
+}
+
+fn waitForPrompt(a: std.mem.Allocator, d: *Daemon, run_id: []const u8, dir: []const u8, prompt: []const u8) !void {
+    // Cold CLI startup and loopback setup precede the prompt and control registration.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 45_000;
+    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        try expectLiveRun(a, d, run_id);
+        const t = try readLogAlloc(a, dir, "requests.jsonl");
         defer a.free(t);
-        if (std.mem.indexOf(u8, t, needle) != null) return;
+        if (std.mem.indexOf(u8, t, prompt) != null) return;
         sleepMs(50);
     }
-    return error.TestTimeout;
+    return error.OpenCodePromptTimeout;
 }
 
 fn countOf(hay: []const u8, needle: []const u8) usize {
@@ -95,7 +109,7 @@ fn pendingApprovalIdAlloc(a: std.mem.Allocator, d: *Daemon, run_id: []const u8) 
 test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP servers, resume, cancel" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const io = std.testing.io;
+    const io = fixtureIo();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -337,7 +351,7 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     defer a.free(r3_body);
     const r3 = try shared.protocol.parse(shared.protocol.Run, a, r3_body);
     defer r3.deinit();
-    try waitLogContains(a, log_dir, "requests.jsonl", "PROMPT_HANG");
+    try waitForPrompt(a, d, r3.value.ID, log_dir, "PROMPT_HANG");
     const pid_txt = try readLogAlloc(a, log_dir, "pid");
     defer a.free(pid_txt);
     const proc_path = try std.fmt.allocPrint(a, "/proc/{s}", .{std.mem.trim(u8, pid_txt, " \n")});
@@ -486,7 +500,7 @@ fn waitPidGone(a: std.mem.Allocator, pid: std.posix.pid_t) bool {
 test "OpenCode title generation runs a read-only turn and refuses tool permissions" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const io = std.testing.io;
+    const io = fixtureIo();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -575,7 +589,7 @@ test "OpenCode live steering accepts drafts and queued promotions on the origina
 fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const io = fixtureIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -673,8 +687,10 @@ fn runOpenCodeFixture(scenario: enum { pool, steer }) !void {
 
 fn exerciseSteering(a: std.mem.Allocator, d: *Daemon, log_dir: []const u8, tid: []const u8, active_id: []const u8) !void {
     errdefer d.cancelActiveRun(active_id);
+    try waitForPrompt(a, d, active_id, log_dir, "PROMPT_STEER");
     for (0..400) |_| {
         if (d.canSteerRun(active_id)) break;
+        try expectLiveRun(a, d, active_id);
         sleepMs(25);
     } else return error.SteerControlMissing;
 
