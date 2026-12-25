@@ -199,7 +199,7 @@ fn startupSyncMain(d: *Daemon) void {
 /// without auto-fetching on every click.
 pub const QuotaPoller = struct {
     d: *Daemon,
-    stop_flag: std.atomic.Value(bool) = .init(false),
+    stop_event: std.Io.Event = .unset,
     thread: ?std.Thread = null,
     initial_delay_ms: i64 = 5_000,
     period_ms: i64 = 3 * 60_000,
@@ -213,28 +213,16 @@ pub const QuotaPoller = struct {
     }
 
     pub fn stop(self: *QuotaPoller, a: Allocator) void {
-        self.stop_flag.store(true, .release);
+        self.stop_event.set(std.Io.Threaded.global_single_threaded.io());
         if (self.thread) |t| t.join();
         a.destroy(self);
     }
 
-    fn wait(self: *QuotaPoller, ms: i64) bool {
-        const lio = std.Io.Threaded.global_single_threaded.io();
-        var left = ms;
-        while (left > 0) {
-            if (self.stop_flag.load(.acquire) or self.d.stopping.load(.acquire)) return false;
-            const step = @min(left, 250);
-            lio.sleep(.fromMilliseconds(step), .awake) catch {};
-            left -= step;
-        }
-        return !self.stop_flag.load(.acquire) and !self.d.stopping.load(.acquire);
-    }
-
     fn loop(self: *QuotaPoller) void {
-        if (!self.wait(self.initial_delay_ms)) return;
+        if (!self.d.waitBackgroundInterval(&self.stop_event, self.initial_delay_ms)) return;
         while (true) {
             self.d.refreshBackgroundQuotas();
-            if (!self.wait(self.period_ms)) return;
+            if (!self.d.waitBackgroundInterval(&self.stop_event, self.period_ms)) return;
         }
     }
 };
@@ -331,6 +319,11 @@ test "QuotaPoller starts and stops promptly without blocking shutdown" {
     const a = std.testing.allocator;
     const d = try Daemon.init(a, ":memory:", "0.1.0", "test-quota-poller", "");
     defer d.deinit();
+    var stop: std.Io.Event = .unset;
+    try std.testing.expect(d.waitBackgroundInterval(&stop, 2));
+    try std.testing.expect(d.waitBackgroundInterval(&stop, 2));
+    stop.set(std.Io.Threaded.global_single_threaded.io());
+    try std.testing.expect(!d.waitBackgroundInterval(&stop, 60_000));
     const poller = try QuotaPoller.start(a, d);
     poller.stop(a);
 }
