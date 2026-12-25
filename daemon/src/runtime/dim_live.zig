@@ -71,6 +71,7 @@ pub const Options = struct {
     run_id: []const u8 = "",
     /// Daemon settings JSON for custom-provider model binding.
     settings_json: []const u8 = "",
+    shared_codex: @import("../providers/codex_oauth.zig").Selection = .{},
     /// Mid-turn steering inbox registered with the actor.
     steer: ?*dim_steer.Inbox = null,
 };
@@ -823,18 +824,23 @@ const Turn = struct {
         const preset = preview.dimPermissionPreset(opts.role, mode);
         var sel = parseModelSelection(opts.model);
         var startup: ?std.json.Value = null;
-        if (opts.settings_json.len > 0) {
-            if (wire.resolveCustomModelWithDataDir(self.ar, opts.data_dir, opts.settings_json, opts.model, firstNonEmpty(opts.thread_id, opts.run_id))) |b| {
-                sel = .{ .modelId = b.model_id };
-                startup = std.json.parseFromSliceLeaky(std.json.Value, self.ar, b.startup_json, .{}) catch null;
-            }
+        var shared_codex = false;
+        if (try wire.resolveBinding(self.ar, opts.data_dir, opts.settings_json, opts.model, firstNonEmpty(opts.thread_id, opts.run_id), opts.shared_codex)) |b| {
+            sel = .{ .modelId = b.model_id };
+            startup = try std.json.parseFromSliceLeaky(std.json.Value, self.ar, b.startup_json, .{});
+            shared_codex = b.shared_codex;
         }
         const effort = mapEffort(opts.effort);
         // A custom model runs at the standard tier: the Go tier proxy routes are not ported.
         const tier = if (startup != null) "" else wireTier(opts.service_tier);
         if (opts.session_id.len > 0) {
             if (self.attach(opts.session_id)) {
-                self.syncResumed(preset, sel, effort, tier, startup);
+                self.syncPermissions(preset);
+                if (sel) |model| self.syncModel(model, effort, tier, startup) catch |err| {
+                    // The stored model or proxy token may belong to an older
+                    // daemon. Do not submit a shared turn if rebinding failed.
+                    if (shared_codex) return err;
+                };
                 self.restoreQuestions();
                 return;
             } else |err| {
@@ -873,8 +879,7 @@ const Turn = struct {
         try self.attach(sid);
     }
 
-    /// Go syncResumedConfig: best effort, errors keep the stored session config.
-    fn syncResumed(self: *Turn, preset: []const u8, sel: ?ModelSel, effort: []const u8, tier: []const u8, startup: ?std.json.Value) void {
+    fn syncPermissions(self: *Turn, preset: []const u8) void {
         const gp = std.json.Stringify.valueAlloc(self.a, .{ .sessionId = self.session_id, .branchId = self.branch_id }, .{}) catch return;
         defer self.a.free(gp);
         if (self.client.call("session.permission.get", gp, 10_000)) |res| {
@@ -900,17 +905,20 @@ const Turn = struct {
                 }
             } else |_| {}
         } else |_| {}
-        const s = sel orelse return;
-        const mp = std.json.Stringify.valueAlloc(self.a, .{
+    }
+
+    fn syncModel(self: *Turn, s: ModelSel, effort: []const u8, tier: []const u8, startup: ?std.json.Value) !void {
+        const mp = try std.json.Stringify.valueAlloc(self.a, .{
             .sessionId = self.session_id,
             .branchId = self.branch_id,
             .providerId = s.provider,
             .modelId = s.modelId,
             .modelPreferences = buildPrefs(effort, tier),
             .startup = startup,
-        }, json_opts) catch return;
+        }, json_opts);
         defer self.a.free(mp);
-        self.client.callIgnore("session.model.update", mp, 10_000);
+        const result = try self.client.call("session.model.update", mp, 10_000);
+        self.a.free(result);
     }
 
     fn submit(self: *Turn, prompt: []const u8) !void {
@@ -1225,7 +1233,9 @@ pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.Tu
     t.open(opts) catch |err| {
         if (hooks.cancelled(hooks.ctx)) return;
         var buf: [512]u8 = undefined;
-        return t.fail(std.fmt.bufPrint(&buf, "attach new dim session: {s}", .{if (err == error.DimRpcError) client.err_msg else @errorName(err)}) catch "attach new dim session failed");
+        if (err == error.CodexOAuthNotSignedIn) return t.fail("Codex OAuth sign-in required");
+        const action: []const u8 = if (t.session_id.len > 0) "dim session.model.update" else "open dim session";
+        return t.fail(std.fmt.bufPrint(&buf, "{s}: {s}", .{ action, if (err == error.DimRpcError) client.err_msg else @errorName(err) }) catch "open dim session failed");
     };
     sink.emit(.{ .kind = .session_bound, .id = t.session_id });
     if (hooks.cancelled(hooks.ctx)) return;
@@ -1438,6 +1448,9 @@ const ScriptDim = struct {
     log_len: usize = 0,
     create: [2048]u8 = undefined,
     create_len: usize = 0,
+    update: [2048]u8 = undefined,
+    update_len: usize = 0,
+    reject_update: bool = false,
     mcp: [2048]u8 = undefined,
     mcp_len: usize = 0,
     answer: [1024]u8 = undefined,
@@ -1494,6 +1507,11 @@ const ScriptDim = struct {
             self.send(std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessionId\":\"s1\",\"sequence\":0}}}}", .{id}) catch return);
         } else if (std.mem.eql(u8, method, "session.attach")) {
             self.send(std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessionId\":\"s1\",\"running\":false,\"sequence\":0,\"defaultBranch\":{{\"branchId\":\"b1\",\"sequence\":0}}}}}}", .{id}) catch return);
+        } else if (std.mem.eql(u8, method, "session.model.update")) {
+            keep(&self.update, &self.update_len, params);
+            if (self.reject_update) {
+                self.send(std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"stale connection\"}}}}", .{id}) catch return);
+            } else self.send(ok);
         } else if (std.mem.eql(u8, method, "session.mcp_temporary.attach")) {
             keep(&self.mcp, &self.mcp_len, params);
             self.send(ok);
@@ -1703,4 +1721,67 @@ test "dim steer that Dim runs after the turn ended continues in a new turn" {
     try std.testing.expectEqualStrings("Done more", rec.text.items);
     try std.testing.expectEqual(core.TurnEventKind.completed, rec.kinds.items[rec.kinds.items.len - 1]);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, fake.log[0..fake.log_len], "session.submit\n"));
+}
+
+test "Dim shared Codex create, resume and retry use a bare model and fail closed on update failure" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    defer @import("../providers/providers.zig").stopSharedProxy();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{
+        .codex = .{ .env = .{.{ .key = "CODEX_HOME", .value = root }} },
+    } }, .{});
+    defer a.free(settings);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data =
+        \\{"tokens":{"access_token":"dim-test-credential","account_id":"dim-test"}}
+    });
+    const Case = struct { model: []const u8, session: []const u8 = "s1", reject: bool = false, ultra: bool = false };
+    for ([_]Case{
+        .{ .model = "openai-codex/gpt-6.3-astra", .session = "" },
+        .{ .model = "kephal-codex-oauth/gpt-6.3-astra", .ultra = true },
+        .{ .model = "codex/gpt-6.3-astra", .reject = true },
+        .{ .model = "gpt-6.3-astra" },
+    }) |case| {
+        var sv: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketpairFailed;
+        var fake: ScriptDim = .{ .fd = sv[1], .reject_update = case.reject };
+        const th = try std.Thread.spawn(.{}, ScriptDim.run, .{&fake});
+        var rec: ScriptRecorder = .{ .a = a };
+        defer rec.deinit();
+        {
+            var client: Client = .{ .a = a, .conn = .{ .fd = sv[0] } };
+            defer client.deinit();
+            runWithClient(a, &client, .{
+                .prompt = "continue",
+                .session_id = case.session,
+                .model = case.model,
+                .effort = if (case.ultra) "ultra" else "high",
+                .shared_codex = .{ .requested_effort = if (case.ultra) "ultra" else "high" },
+                .data_dir = root,
+                .cwd = root,
+                .settings_json = settings,
+            }, .{ .ctx = &rec, .emit_fn = ScriptRecorder.emit }, .{ .ctx = &rec, .cancelled = ScriptRecorder.cancelled, .ask = ScriptRecorder.ask });
+        }
+        th.join();
+        _ = std.c.close(sv[1]);
+        const params = if (case.session.len == 0) fake.create[0..fake.create_len] else fake.update[0..fake.update_len];
+        try t.expect(std.mem.indexOf(u8, params, "\"modelId\":\"gpt-6.3-astra\"") != null);
+        const expected = if (case.ultra) "\"reasoningEffort\":\"max\"" else "\"reasoningEffort\":\"high\"";
+        try t.expect(std.mem.indexOf(u8, params, expected) != null);
+        try t.expectEqual(case.ultra, std.mem.indexOf(u8, params, "\"X-Kephal-Codex-Effort\":\"ultra\"") != null);
+        try t.expect(std.mem.indexOf(u8, params, "/_kephal/codex-oauth/") != null);
+        try t.expect(std.mem.indexOf(u8, params, "dim-test-credential") == null);
+        try t.expectEqual(!case.reject, std.mem.indexOf(u8, fake.log[0..fake.log_len], "session.submit") != null);
+        if (case.reject) {
+            try t.expect(std.mem.indexOf(u8, rec.cards.items, "stale connection") != null);
+        } else try t.expectEqualStrings("Done", rec.text.items);
+    }
+    try tmp.dir.deleteFile(t.io, "auth.json");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try t.expectError(error.CodexOAuthNotSignedIn, wire.resolveBinding(arena.allocator(), root, settings, "openai-codex/gpt-6.3-astra", "", .{}));
 }

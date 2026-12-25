@@ -55,7 +55,7 @@ const provider_presets = [_]PresetSpec{
     } },
     .{ .id = "deepseek", .name = "DeepSeek", .category = .cloud, .api = "multi", .base_url = "https://api.deepseek.com/v1", .models = &.{
         .{ .id = "deepseek-chat", .name = "DeepSeek V3", .enabled = true, .reasoning = false, .context_window = 128_000, .max_tokens = 8192 },
-        .{ .id = "deepseek-reasoner", .name = "DeepSeek R1", .enabled = true, .reasoning = true, .context_window = 128_000, .max_tokens = 16384 },
+        .{ .id = "deepseek-reasoner", .name = "DeepSeek R1", .enabled = true, .reasoning = true, .efforts = &.{ "low", "high", "max" }, .context_window = 128_000, .max_tokens = 16384 },
     } },
     .{ .id = "google", .name = "Google Gemini", .category = .cloud, .api = "google-generative-ai", .base_url = "https://generativelanguage.googleapis.com/v1beta", .models = &.{
         .{ .id = "gemini-2.5-pro", .name = "Gemini 2.5 Pro", .enabled = true, .reasoning = true, .context_window = 1_000_000, .max_tokens = 65536, .input_images = true },
@@ -864,12 +864,13 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
         }
     }
     if (active_rel) |rel| {
-        var pill = try c.elasticPillFor(id("provider.rail.pill"), current, rel, false, 0.05, c.focus_visible);
+        const pill_motion = try c.liquidPill(id("provider.rail.pill"), current, rel, false, 0.05, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty()) {
             const before_pill = c.scene.items.items.len;
-            try ui.glass.paintLiquidActivePill(c, pill, 9, 1);
+            try pill_motion.paint(c, pill, 9, 1);
             const slice = c.scene.items.items[rail_first..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first);
         }
@@ -1176,9 +1177,11 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
             try c.border(pill, pill.h / 2, if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (hit.hovered) ui.glass.glassHoverBorder(pal) else pal.border_subtle, 1 / c.scale);
         }
         if (pill_rects[@backingInt(category)]) |sel_pill| {
-            var ep = try c.elasticPillFor(w.childId(filter_key, 99), @backingInt(category), rect(sel_pill.x - p.body.x, sel_pill.y - p.start, sel_pill.w, sel_pill.h), true, 0.08, c.focus_visible);
+            const ep_motion = try c.liquidPill(w.childId(filter_key, 99), @backingInt(category), rect(sel_pill.x - p.body.x, sel_pill.y - p.start, sel_pill.w, sel_pill.h), true, 0.08, c.focus_visible);
+            var ep = ep_motion.bounds;
             ep.x += p.body.x;
             ep.y += p.start;
+            if (!ep.intersect(p.view).isEmpty()) try ep_motion.paint(c, ep, ep.h / 2, 1);
             if (!ep.intersect(p.view).isEmpty()) try c.border(ep, ep.h / 2, pal.accent_surface, alpha(pal.accent, 0.55), 1 / c.scale);
         }
         for (labels, 0..) |label, ci| {
@@ -1413,10 +1416,9 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
         const act = try c.control(w.childId(w.childId(key, 50), i), chip, supported);
         if (!supported) {
             try c.border(chip, 9, l.glassTint(c.palette, 0.30, 0.22), c.palette.border_subtle, 1 / c.scale);
-        } else if (on) {
-            try ui.glass.paintLiquidActivePill(c, chip, 9, 1);
         } else {
-            try l.choiceSurface(c, chip, act, false);
+            if (!on) try l.choiceSurface(c, chip, act, false);
+            try ui.liquid.latch(c, w.childId(w.childId(key, 50), i), chip, 9, on, act);
         }
         try c.runtimeBrand(rid, rect(chip.x + 8, chip.y + 9.5, 13, 13), if (!supported) c.palette.text_subtle else null);
         try c.labelWeight(chip.inset(.{ .left = 26, .right = 6 }), name, 11.5, .medium, if (!supported) c.palette.text_subtle else if (on) c.palette.text else c.palette.text_muted, false);
@@ -2205,6 +2207,8 @@ const CardEditAction = enum { none, updated, deleted };
 fn paintCapToggleTile(c: *w.UiContext, key: u64, r: w.Rect, icon_id: w.IconId, tone: CapTone, active: bool, tip: m.Str) !bool {
     const pal = c.palette;
     const hit = try c.control(key, r, true);
+    const press = try w.ButtonPress.begin(c, key, hit);
+    const amount = try ui.liquid.selectedAmount(c, key, active);
     if (active) {
         try capIconTile(c, r, icon_id, tone);
         if (hit.hovered) try c.border(r, 6, alpha(white, if (pal.dark) 0.08 else 0.25), pal.border_strong, 1 / c.scale);
@@ -2221,6 +2225,9 @@ fn paintCapToggleTile(c: *w.UiContext, key: u64, r: w.Rect, icon_id: w.IconId, t
         const fg = if (hit.hovered) pal.text_muted else alpha(pal.text_subtle, 0.48);
         try c.icon(icon_id, rect(r.x + (r.w - isz) / 2, r.y + (r.h - isz) / 2, isz, isz), fg);
     }
+    if (amount > 0.001 and amount < 0.999) try ui.glass.paintControlLens(c, r, 6, 4 * amount * (1 - amount), 2 * amount - 1, amount);
+    try press.lens(c, r, 6, 0);
+    press.apply(c, r);
     if (hit.focused and c.focus_visible) try c.border(r, 6, @splat(0), pal.focus, 1 / c.scale);
     if (hit.hovered and tip.len > 0) {
         const hover_age = c.now - c.hover_since;
@@ -2588,10 +2595,11 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         }
     }
     if (chip_rects[@min(s.capability_filter, filters.len - 1)]) |sel_chip| {
-        var pill = try c.elasticPillFor(id("models.capability.pill"), s.capability_filter, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        const pill_motion = try c.liquidPill(id("models.capability.pill"), s.capability_filter, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+        if (!pill.intersect(p.view).isEmpty()) try pill_motion.paint(c, pill, 8, 1);
     }
     for (filters, 0..) |flt, i| {
         const chip = chip_rects[i] orelse continue;

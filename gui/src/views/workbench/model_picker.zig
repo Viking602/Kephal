@@ -139,7 +139,8 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
         }
     }
     if (active_rel) |rel| {
-        var pill = try c.elasticPillFor(b.id("model.rail.pill"), s.picker.filter, rel, false, 0.08, c.focus_visible);
+        const pill_motion = try c.liquidPill(b.id("model.rail.pill"), s.picker.filter, rel, false, 0.08, c.focus_visible);
+        var pill = pill_motion.bounds;
         pill.x += r.x;
         pill.y += r.y;
         const pill_clip = rect(r.x, r.y + 2, @max(0, r.w - 1), @max(0, footer_y - (r.y + 2)));
@@ -147,7 +148,7 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
             const before_pill = c.scene.items.items.len;
             try c.scene.pushClip(c.pixels(pill_clip), 0);
             defer c.scene.popClip() catch unreachable;
-            try w.paintLiquidActivePill(c, pill, 8, 1);
+            try pill_motion.paint(c, pill, 8, 1);
             const slice = c.scene.items.items[rail_first_item..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first_item);
         }
@@ -439,11 +440,12 @@ const ConfigCard = struct {
                 }
             }
             if (active_rel) |rel| {
-                var agent_pill = try c.elasticPillFor(b.keyId(card.key, "agent.pill"), b.keyId(card.key, rt), rel, true, 0.10, c.focus_visible);
+                const agent_pill_motion = try c.liquidPill(b.keyId(card.key, "agent.pill"), b.keyId(card.key, rt), rel, true, 0.10, c.focus_visible);
+                var agent_pill = agent_pill_motion.bounds;
                 agent_pill.x += tray.x;
                 agent_pill.y += tray.y - scroll_y;
                 if (!agent_pill.intersect(tray_clip).isEmpty()) {
-                    try w.paintLiquidActivePill(c, agent_pill, 7, 1);
+                    try agent_pill_motion.paint(c, agent_pill, 7, 1);
                 }
             }
             for (card.chips) |chip| {

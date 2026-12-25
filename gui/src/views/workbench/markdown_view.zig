@@ -1719,11 +1719,17 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     const v = try c.control(copy_id, copy, true);
     if (v.clicked) try f.emit(.{ .copy_text = src });
     const copied = try copyFeedback(c, state, copy_id, v.clicked);
-    if (v.hovered or (v.focused and c.focus_visible)) try c.box(copy, if (light_spring) 5 else 7, if (light_spring) b.ui.theme.hex(0xEEEBE0) else c.palette.surface_hover);
-    const ink = if (light_spring) b.ui.theme.hex(if (copied) 0x117A6D else 0x60697A) else if (copied) c.palette.ok_text else c.palette.text_muted;
-    const copy_side: f32 = if (light_spring) 11 else 14;
-    try c.icon(if (copied) .check else .copy, rect(copy.x + 7, copy.y + (copy.h - copy_side) / 2, copy_side, copy_side), ink);
-    if (!compact and !light_spring) try c.labelWeight(rect(copy.x + 27, copy.y, copy.w - 29, copy.h), if (copied) f.s.tr("Copied", "已复制") else f.s.tr("Copy", "复制"), 12, .medium, ink, false);
+    {
+        const press = try b.w.ButtonPress.begin(c, copy_id, v);
+        defer press.apply(c, copy);
+        if (v.hovered or (v.focused and c.focus_visible)) try c.box(copy, copy.h * 0.5, if (light_spring) b.ui.theme.hex(0xEEEBE0) else c.palette.surface_hover);
+        const idle_ink = if (light_spring) b.ui.theme.hex(0x60697A) else c.palette.text_muted;
+        const ok_ink = if (light_spring) b.ui.theme.hex(0x117A6D) else c.palette.ok_text;
+        const ink = if (copied) ok_ink else idle_ink;
+        const copy_side: f32 = if (light_spring) 11 else 14;
+        try b.w.liquid.iconMorph(c, copy_id, rect(copy.x + 7, copy.y + (copy.h - copy_side) / 2, copy_side, copy_side), .copy, .check, copied, idle_ink, ok_ink, 1);
+        if (!compact and !light_spring) try c.labelWeight(rect(copy.x + 27, copy.y, copy.w - 29, copy.h), if (copied) f.s.tr("Copied", "已复制") else f.s.tr("Copy", "复制"), 12, .medium, ink, false);
+    }
 
     if (diagram) {
         try layout.drawCard(c, rect(body.x, body.y, body.w, body_h), key, live);

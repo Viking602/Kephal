@@ -309,8 +309,10 @@ pub fn planFromToolResult(a: Allocator, result: ?Value) ?Plan {
 
 /// A custom model that Dim reaches through startup.connection.
 pub const Binding = struct {
-    /// Go CustomModelQualifiedID: "<provider slug>/<model id>".
+    /// Third-party providers use a qualified ID. Dim forwards the shared
+    /// Responses model verbatim, so Codex needs its bare upstream ID.
     model_id: []const u8,
+    shared_codex: bool = false,
     /// startupInputWire JSON.
     startup_json: []const u8,
 };
@@ -414,6 +416,10 @@ pub fn resolveCustomModel(ar: Allocator, settings_json: []const u8, raw_model: [
 }
 
 pub fn resolveCustomModelWithDataDir(ar: Allocator, data_dir: []const u8, settings_json: []const u8, raw_model: []const u8, session_hint: []const u8) ?Binding {
+    return resolveBinding(ar, data_dir, settings_json, raw_model, session_hint, .{}) catch null;
+}
+
+pub fn resolveBinding(ar: Allocator, data_dir: []const u8, settings_json: []const u8, raw_model: []const u8, session_hint: []const u8, selection: @import("../providers/codex_oauth.zig").Selection) !?Binding {
     const providers_mod = @import("../providers/providers.zig");
     const opencode_oauth = @import("../providers/opencode_oauth.zig");
     const q = trim(raw_model);
@@ -424,20 +430,32 @@ pub fn resolveCustomModelWithDataDir(ar: Allocator, data_dir: []const u8, settin
     const hit: ?Hit = if (root.get("model_providers")) |list| (if (list == .array) findModel(list.array.items, q) else null) else null;
     if (hit == null) {
         // Fallback: shared Codex OAuth bridge (ONLY Codex OAuth may be shared with other agents).
-        if (data_dir.len > 0) if (providers_mod.codexOAuthModelId(q)) |codex_mid| {
-            if (providers_mod.codexOAuthProxyEndpointAlloc(ar, data_dir, settings_json, null) catch null) |ep| {
-                const Conn = struct { apiFormat: []const u8, baseUrl: []const u8, apiKey: []const u8 };
-                const Startup = struct { connection: Conn, contextWindow: u64 = 400_000, maxOutputTokens: u64 = 32_768 };
-                const startup = std.json.Stringify.valueAlloc(ar, Startup{
+        if (data_dir.len > 0) if (selection.resolve(q)) |codex_mid| {
+            if (try providers_mod.codexOAuthProxyEndpointAlloc(ar, data_dir, settings_json, null)) |ep| {
+                const Conn = struct {
+                    apiFormat: []const u8,
+                    baseUrl: []const u8,
+                    apiKey: []const u8,
+                    headers: ?std.json.Value = null,
+                };
+                var headers: ObjectMap = .empty;
+                if (selection.useUltra()) try headers.put(ar, providers_mod.codex_oauth.dim_effort_header, .{ .string = "ultra" });
+                const Startup = struct { connection: Conn, contextWindow: u64, maxOutputTokens: u64 };
+                const startup = try std.json.Stringify.valueAlloc(ar, Startup{
+                    .contextWindow = selection.model.context(),
+                    .maxOutputTokens = selection.model.output(),
                     .connection = .{
                         .apiFormat = "openai-responses",
                         .baseUrl = ep.base_url,
                         .apiKey = ep.proxy_token,
+                        .headers = if (headers.count() > 0) .{ .object = headers } else null,
                     },
-                }, .{}) catch return null;
-                const model_id = std.fmt.allocPrint(ar, "kephal-codex-oauth/{s}", .{codex_mid}) catch return null;
-                return .{ .model_id = model_id, .startup_json = startup };
+                }, .{ .emit_null_optional_fields = false });
+                return .{ .model_id = codex_mid, .shared_codex = true, .startup_json = startup };
             }
+            // Never resume a stored custom connection for an explicit shared
+            // selection after logout. Bare IDs may still be native Dim models.
+            if (std.mem.indexOfScalar(u8, q, '/') != null) return error.CodexOAuthNotSignedIn;
         };
         return null;
     }

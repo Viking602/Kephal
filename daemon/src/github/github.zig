@@ -2,7 +2,7 @@
 //! Emits exact PascalCase shapes matching `gui/src/desktop/data.zig` & `gui/src/app/protocol.zig`.
 const std = @import("std");
 const shared = @import("shared");
-const workspace = @import("../workspace/workspace.zig");
+const gh = @import("gh.zig");
 const Allocator = std.mem.Allocator;
 
 const strField = @import("shared").fields.string;
@@ -28,11 +28,13 @@ fn authorLogin(obj: std.json.ObjectMap) []const u8 {
 
 pub const Kind = enum { issue, pr };
 
-pub fn detailJsonAlloc(a: Allocator, cwd: []const u8, kind: Kind, number: u32) ![]u8 {
+const detail_timeout_ms = 15_000;
+
+pub fn detailJsonAlloc(a: Allocator, bin: []const u8, cwd: []const u8, kind: Kind, number: u32) ![]u8 {
     if (kind == .issue) {
         // Older GitHub Enterprise schemas may lack these connections. Keep the
         // normal issue view usable and report unavailable links separately.
-        if (issueWithLinks(a, cwd, number)) |json| return json else |err| switch (err) {
+        if (issueWithLinks(a, bin, cwd, number)) |json| return json else |err| switch (err) {
             error.OutOfMemory => return err,
             else => {},
         }
@@ -45,9 +47,9 @@ pub fn detailJsonAlloc(a: Allocator, cwd: []const u8, kind: Kind, number: u32) !
     };
     var nb: [16]u8 = undefined;
     const ns = try std.fmt.bufPrint(&nb, "{d}", .{number});
-    const out = try workspace.runCommand(a, cwd, &.{ "gh", @tagName(kind), "view", ns, "--json", fields });
+    const out = try gh.run(a, bin, cwd, &.{ @tagName(kind), "view", ns, "--json", fields }, detail_timeout_ms);
     defer out.deinit(a);
-    if (out.exit_code != 0) return error.GhFailed;
+    if (!out.ok) return error.GhFailed;
     return formatDetailAlloc(a, kind, number, out.stdout);
 }
 
@@ -157,7 +159,7 @@ fn nextCursor(o: std.json.ObjectMap, key: []const u8, previous: []const u8) ![]c
     return cursor;
 }
 
-fn issueWithLinks(a: Allocator, cwd: []const u8, number: u32) ![]u8 {
+fn issueWithLinks(a: Allocator, bin: []const u8, cwd: []const u8, number: u32) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
@@ -168,15 +170,20 @@ fn issueWithLinks(a: Allocator, cwd: []const u8, number: u32) ![]u8 {
     var events: []const u8 = "";
     while (true) {
         const initial = result == null;
-        const out = try workspace.runCommand(a, cwd, &.{
-            "gh",                                                                                          "api",                                                                  "graphql",                                        "-f",                                                                                    "query=" ++ issueQuery,
-            "-F",                                                                                          "owner={owner}",                                                        "-F",                                             "name={repo}",                                                                           "-F",
-            arg,                                                                                           "-F",                                                                   if (initial) "initial=true" else "initial=false", "-F",                                                                                    if (initial or refs.len > 0) "getLinks=true" else "getLinks=false",
-            "-F",                                                                                          if (initial or events.len > 0) "getEvents=true" else "getEvents=false", "-F",                                             if (refs.len == 0) "links=null" else try std.mem.concat(temp, u8, &.{ "links=", refs }), "-F",
-            if (events.len == 0) "events=null" else try std.mem.concat(temp, u8, &.{ "events=", events }),
-        });
+        const out = try gh.run(a, bin, cwd, &.{
+            "api", "graphql",
+            "-f",  "query=" ++ issueQuery,
+            "-F",  "owner={owner}",
+            "-F",  "name={repo}",
+            "-F",  arg,
+            "-F",  if (initial) "initial=true" else "initial=false",
+            "-F",  if (initial or refs.len > 0) "getLinks=true" else "getLinks=false",
+            "-F",  if (initial or events.len > 0) "getEvents=true" else "getEvents=false",
+            "-F",  if (refs.len == 0) "links=null" else try std.mem.concat(temp, u8, &.{ "links=", refs }),
+            "-F",  if (events.len == 0) "events=null" else try std.mem.concat(temp, u8, &.{ "events=", events }),
+        }, detail_timeout_ms);
         defer out.deinit(a);
-        if (out.exit_code != 0) return error.GhFailed;
+        if (!out.ok) return error.GhFailed;
         const v = try std.json.parseFromSliceLeaky(std.json.Value, temp, out.stdout, .{ .allocate = .alloc_always });
         if (v != .object or v.object.contains("errors")) return error.InvalidGitHubDetail;
         const repo = child(child(v.object, "data"), "repository");

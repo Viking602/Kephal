@@ -339,10 +339,9 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
     if (items.len == 0 or r.intersect(p.view).isEmpty()) return null;
     const c = p.f.c;
     const pal = c.palette;
-    const track_h: f32 = 31;
-    const track = rect(r.x, r.y + (r.h - track_h) / 2, r.w, track_h);
-    const inner = track.inset(.all(2.5));
-    const gap: f32 = if (items.len > 1) 2 else 0;
+    const track = w.ControlMetrics.segmentTrack(r);
+    const inner = track.inset(.all(w.ControlMetrics.segmentInset(track.h)));
+    const gap = w.ControlMetrics.segment_gap;
     const avail_w = @max(1, inner.w - gap * l.num(items.len - 1));
     const tiles = try c.temp().alloc(w.Rect, items.len);
     var natural: f32 = 0;
@@ -362,32 +361,11 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
         x = tile.right() + gap;
     }
 
-    var next = @min(active, items.len - 1);
-    for (tiles, 0..) |tile, i| {
-        const seg_id = w.childId(key, i);
-        const v = try c.control(seg_id, tile, true);
-        if (v.clicked) next = i;
-        for (c.events.items) |ev| if (ev.target == seg_id and ev.input == .key) {
-            const code = ev.input.key.code;
-            next = switch (code) {
-                .right => (i + 1) % items.len,
-                .left => (i + items.len - 1) % items.len,
-                .home => 0,
-                .end => items.len - 1,
-                else => continue,
-            };
-            _ = c.layout.setFocus(w.childId(key, next));
-        };
-    }
-
-    const sel = tiles[next];
-    var pill = try c.elasticPillFor(key, next, rect(sel.x - inner.x, sel.y - inner.y, sel.w, sel.h), true, 0.15, c.focus_visible);
-    pill.x += inner.x;
-    pill.y += inner.y;
-
-    const trk = ui.glass.choiceTrackColors(pal);
-    try c.border(track, track.h / 2, trk.bg, trk.rim, 1);
-    try ui.glass.paintLiquidActivePill(c, pill, inner.h / 2, 1);
+    const choice = try ui.liquid.choose(c, key, tiles, active, .{});
+    const next = choice.index;
+    const pill = choice.lens.bounds;
+    try ui.liquid.track(c, track, track.h / 2);
+    try choice.lens.paint(c, pill, inner.h / 2, 1);
     if (items[next].tint_fill != null or items[next].tint_rim != null) {
         try c.border(pill, inner.h / 2, items[next].tint_fill orelse @as(w.Color, @splat(0)), items[next].tint_rim orelse @as(w.Color, @splat(0)), 1);
     }
@@ -400,6 +378,8 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
             try c.box(tile, tile.h / 2, ui.glass.glassHoverBg(pal));
         }
         if (c.layout.focused == seg_id and c.focus_visible) try c.border(tile, tile.h / 2, @splat(0), pal.focus, 1 / c.scale);
+        const content_mark = c.scene.items.items.len;
+        const content_clip = c.scene.clips.items.len;
         const text_ink = if (sel_i) (item.icon_color orelse pal.text) else if (hovered) pal.text else pal.text_muted;
         const icon_ink = if (sel_i) (item.icon_color orelse pal.text) else if (item.icon_color) |col| ui.theme.withAlpha(col, 0.75) else pal.icon_muted;
         if (item.icon) |ic| {
@@ -412,6 +392,7 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
         } else {
             try c.labelWeight(tile.inset(.symmetric(6, 0)), item.label, 12, w.numericWeight(540), text_ink, true);
         }
+        choice.lens.magnify(c, tile, content_mark, content_clip);
     }
     return if (next != active) next else null;
 }
@@ -896,11 +877,12 @@ fn agents(p: *Pane) !void {
     }
     if (active_card_tile) |sel_tile| {
         const rel = rect(sel_tile.x - p.body.x, sel_tile.y - p.start, sel_tile.w, sel_tile.h);
-        var pill_r = try c.elasticPillFor(id("agents.strip.pill"), s.runtime_index, rel, true, 0.06, c.focus_visible);
+        const pill_r_motion = try c.liquidPill(id("agents.strip.pill"), s.runtime_index, rel, true, 0.06, c.focus_visible);
+        var pill_r = pill_r_motion.bounds;
         pill_r.x += p.body.x;
         pill_r.y += p.start;
         if (!pill_r.intersect(p.view).isEmpty()) {
-            try ui.glass.paintLiquidActivePill(c, pill_r, 12, 1);
+            try pill_r_motion.paint(c, pill_r, 12, 1);
             try c.border(pill_r, 12, ui.theme.withAlpha(pal.accent, if (pal.dark) 0.10 else 0.06), ui.theme.withAlpha(pal.accent, if (pal.dark) 0.42 else 0.32), 1 / c.scale);
         }
     }

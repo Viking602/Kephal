@@ -7,6 +7,11 @@ const builtin = @import("builtin");
 pub const api_version: c_int = 15800;
 pub const chromium_major: u32 = 158;
 
+// cef_transition_type_t qualifiers from include/internal/cef_types.h.
+pub const tt_forward_back_flag: c_uint = 0x01000000;
+pub const tt_direct_load_flag: c_uint = 0x02000000;
+pub const tt_is_redirect_mask: c_uint = 0xC0000000;
+
 // cef_log_severity_t
 pub const log_severity_default: c_int = 0;
 pub const log_severity_verbose: c_int = 1;
@@ -869,7 +874,7 @@ pub const Request = extern struct {
     get_first_party_for_cookies: ?*anyopaque = null,
     set_first_party_for_cookies: ?*anyopaque = null,
     get_resource_type: ?*anyopaque = null,
-    get_transition_type: ?*anyopaque = null,
+    get_transition_type: ?*const fn (*Request) callconv(.c) c_uint = null,
     get_identifier: ?*anyopaque = null,
 };
 

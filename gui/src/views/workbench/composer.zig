@@ -250,6 +250,7 @@ pub const DockTransition = struct {
 
 pub const State = struct {
     marquee: marquee.MarqueeState = .{},
+    actions: ActionStrip = .{},
     drafts: std.AutoHashMapUnmanaged(u64, Draft) = .empty,
     current: ?u64 = null,
     search: Editor,
@@ -378,6 +379,7 @@ pub const State = struct {
             draft_state.perm_bytes.clearRetainingCapacity();
         if (s.current == key) return;
         s.current = key;
+        s.actions = .{};
         s.picker.row_effort = null;
         if (f.thread.Model.len != 0) s.picker.remember(modelKey(selection(f)));
         s.trigger_key = null;
@@ -1600,7 +1602,13 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
             const mr = rect(r.x + 8, y, r.w - 16, 24);
             const active = b.same(m.model, mi.id);
             const hit = try c.control(w.childId(b.id("chip.cfg.model"), k), mr, true);
-            if (active) try c.box(mr, 6, p.accent_surface) else if (hit.hovered) try c.box(mr, 6, p.surface_hover);
+            if (active) {
+                const lens = try c.liquidPill(b.id("chip.cfg.model.lens"), k, rect(0, mr.y - r.y, mr.w, mr.h), false, 0.05, c.focus_visible);
+                var pill = lens.bounds;
+                pill.x += mr.x;
+                pill.y += r.y;
+                try lens.paint(c, pill, 6, 1);
+            } else if (hit.hovered) try c.box(mr, 6, p.surface_hover);
             try c.labelWeight(rect(mr.x + 8, mr.y, mr.w - 28, mr.h), b.fallback(mi.name, mi.id), 11.5, if (active) .medium else .regular, p.text, false);
             if (active) try c.icon(.check, rect(mr.right() - 18, mr.y + 5, 13, 13), p.accent);
             if (hit.clicked) {
@@ -1810,7 +1818,7 @@ fn paintRichMenu(
             break;
         }
     };
-    const trans = try w.CornerTransition.sample(c, menu_id, open.*) orelse return null;
+    const trans = try w.CornerTransition.sampleMode(c, menu_id, open.*, .stretch) orelse return null;
     const row_h: f32 = 42;
     const pop_w = @min(width, @max(120, c.viewport.w - 12));
     const pop_h = @min(12 + row_h * b.num(items.len), @max(60, c.viewport.h - 12));
@@ -1819,9 +1827,11 @@ fn paintRichMenu(
         .{ pop_w, pop_h },
         .{ .x = c.viewport.x, .y = c.viewport.y, .w = c.viewport.w, .h = c.viewport.h },
         .top_start,
-        6,
+        10,
     ).rect;
     const pop = rect(placed.x, placed.y, placed.w, placed.h);
+    const dir: f32 = if (pop.y + pop.h * 0.5 < anchor.y + anchor.h * 0.5) -1 else 1;
+    w.CornerTransition.recordStretchDir(c, menu_id, dir);
     const events = c.events;
     if (!open.*) c.events = .empty;
     defer c.events = events;
@@ -1832,9 +1842,37 @@ fn paintRichMenu(
         try c.region(trap, c.viewport, false, .default);
         try c.region(menu_id, pop, false, .default);
     }
-    const first_item = c.scene.items.items.len;
-    const first_clip = c.scene.clips.items.len;
-    try w.paintOverlayGlass(c, pop, 14, .popover);
+    const panel_r: f32 = 18;
+    const geom = trans.stretchGeometry(c, anchor, pop, panel_r);
+    if (geom.panel_alpha > 0.01 and geom.live_panel.w > 6 and geom.live_panel.h > 6) {
+        const glass_first = c.scene.items.items.len;
+        const glass_clip = c.scene.clips.items.len;
+        if (geom.animating) {
+            const env_x = @min(anchor.x, pop.x);
+            const env_y = @min(anchor.y, pop.y);
+            const env = rect(env_x, env_y, @max(anchor.right(), pop.right()) - env_x, @max(anchor.bottom(), pop.bottom()) - env_y);
+            try b.ui.glass.paintOverlayGlassAnchored(c, geom.live_panel, geom.live_radius, env, .popover);
+        } else {
+            try b.ui.glass.paintOverlayGlass(c, geom.live_panel, geom.live_radius, .popover);
+        }
+        if (geom.panel_alpha < 0.999) {
+            c.scene.applyPoseAndOpacity(glass_first, glass_clip, 0, 0, 1, 1, 0, 0, geom.panel_alpha);
+        }
+        if (geom.neck_strength > 0.02) {
+            try c.refraction.gooeyNeck(c, geom.live_trigger, geom.live_panel, geom.neck_strength, geom.live_trigger.h * 0.5, geom.live_radius);
+        }
+        var pick_down = false;
+        var pick_at: @TypeOf(c.pointer) = .{ .x = geom.live_panel.x + geom.live_panel.w * 0.5, .y = geom.live_panel.y + geom.live_panel.h * 0.5 };
+        for (c.events.items) |ev| {
+            if (ev.input == .down and pop.contains(ev.input.down)) {
+                pick_down = true;
+                pick_at = ev.input.down;
+                break;
+            }
+        }
+        const pop_light = try w.liquid.surfaceLight(c, b.keyId(menu_id, "pick"), geom.live_panel, pick_down, c.pressed != null and pop.contains(c.pointer), pick_at, true);
+        if (pop_light.active()) try b.ui.glass.paintPressLight(c, geom.live_panel, geom.live_radius, pop_light);
+    }
 
     const p = c.palette;
     var hover_target: ?b.R = null;
@@ -1845,38 +1883,58 @@ fn paintRichMenu(
         }
     };
     const hl = try c.slidingHighlight(b.keyId(menu_id, "hl"), hover_target, c.focus_visible);
-    if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
-        const hl_r = rect(pop.x + hl.r.x, pop.y + hl.r.y, hl.r.w, hl.r.h);
-        try b.ui.glass.paintGlassRowHighlight(c, hl_r, 9, 0, hl.alpha);
-    }
 
     var chosen: ?usize = null;
-    for (items, 0..) |item, i| {
+    var row_hits: [16]w.Interaction = @splat(.{});
+    for (items, 0..) |_, i| {
         const row_r = rect(pop.x + 6, pop.y + 6 + row_h * b.num(i), pop.w - 12, row_h);
         const key = w.childId(menu_id, i);
         const hit = if (open.*) try c.control(key, row_r, true) else w.Interaction{};
-        const is_sel = i == selected;
-        const accent = item.tint orelse p.accent;
-        if (is_sel) {
-            try c.border(row_r, 9, b.ui.theme.withAlpha(accent, if (p.dark) 0.14 else 0.09), b.ui.theme.withAlpha(accent, 0.30), 1);
-        }
-        if (hit.focused and c.focus_visible) try c.border(row_r, 9, @splat(0), p.focus, 1);
-        const icon_ink = if (item.tint) |t| t else if (is_sel) p.accent else p.icon_muted;
-        const title_ink = if (item.tint) |t| t else if (is_sel) p.text else p.text;
-        try c.icon(item.icon, rect(row_r.x + 9, row_r.y + 14, 14, 14), icon_ink);
-        try c.labelWeight(rect(row_r.x + 31, row_r.y + 5, @max(0, row_r.w - 56), 17), item.title, 12, .medium, title_ink, false);
-        try c.label(rect(row_r.x + 31, row_r.y + 22, @max(0, row_r.w - 56), 15), item.subtitle, 10.5, p.text_subtle, false);
-        if (is_sel) try c.icon(.check, rect(row_r.right() - 21, row_r.y + 14.5, 13, 13), accent);
+        if (i < row_hits.len) row_hits[i] = hit;
         if (hit.clicked) {
             chosen = i;
             open.* = false;
+        }
+    }
+    if (trans.list_out > 0.01 and geom.panel_alpha > 0.05) {
+        const clip_box = geom.live_panel.inset(.all(2));
+        if (clip_box.w > 4 and clip_box.h > 4) {
+            const list_first = c.scene.items.items.len;
+            const list_clip = c.scene.clips.items.len;
+            if (geom.animating) try c.scene.pushClip(c.pixels(clip_box), @max(0, geom.live_radius - 2) * c.scale);
+            defer if (geom.animating) c.scene.popClip() catch unreachable;
+            if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
+                const hl_r = rect(pop.x + hl.r.x, pop.y + hl.r.y, hl.r.w, hl.r.h);
+                try b.ui.glass.paintGlassRowHighlight(c, hl_r, 12, 0, hl.alpha);
+            }
+            for (items, 0..) |item, i| {
+                const row_r = rect(pop.x + 6, pop.y + 6 + row_h * b.num(i), pop.w - 12, row_h);
+                const hit = if (i < row_hits.len) row_hits[i] else w.Interaction{};
+                const row_first = c.scene.items.items.len;
+                const row_clip = c.scene.clips.items.len;
+                const is_sel = i == selected;
+                const accent = item.tint orelse p.accent;
+                if (is_sel) {
+                    try c.border(row_r, 12, b.ui.theme.withAlpha(accent, if (p.dark) 0.14 else 0.09), b.ui.theme.withAlpha(accent, 0.30), 1);
+                }
+                if (hit.focused and c.focus_visible) try c.border(row_r, 12, @splat(0), p.focus, 1);
+                const icon_ink = if (item.tint) |t| t else if (is_sel) p.accent else p.icon_muted;
+                const title_ink = if (item.tint) |t| t else if (is_sel) p.text else p.text;
+                try c.icon(item.icon, rect(row_r.x + 9, row_r.y + 14, 14, 14), icon_ink);
+                try c.labelWeight(rect(row_r.x + 31, row_r.y + 5, @max(0, row_r.w - 56), 17), item.title, 12, .medium, title_ink, false);
+                try c.label(rect(row_r.x + 31, row_r.y + 22, @max(0, row_r.w - 56), 15), item.subtitle, 10.5, p.text_subtle, false);
+                if (is_sel) try c.icon(.check, rect(row_r.right() - 21, row_r.y + 14.5, 13, 13), accent);
+                trans.applyRow(c, pop, anchor, i, items.len, row_first, row_clip);
+            }
+            if (trans.list_out < 0.999 or @abs(geom.list_ride_y) > 0.05) {
+                c.scene.applyPoseAndOpacity(list_first, list_clip, 0, geom.list_ride_y * c.scale, 1, 1, 0, 0, trans.list_out);
+            }
         }
     }
     if (chosen != null) {
         c.layer.interactive = false;
         c.requestFrame();
     }
-    trans.apply(c, pop, anchor, first_item, first_clip);
     return chosen;
 }
 
@@ -1913,6 +1971,150 @@ fn effortGaugeRatio(f: *b.Frame, row: models.Row, active_level: []const u8) !str
     return .{ .ratio = ratio, .ultra = b.same(effective, "ultra") };
 }
 
+/// The last circle always occupies one slot. A second circle and the
+/// steer pill borrow space from the model group as the draft changes.
+const ActionStrip = struct {
+    const Pose = struct {
+        stop: f32 = 0,
+        pair: f32 = 0,
+        steer: f32 = 0,
+        ready: f32 = 0,
+
+        fn between(a: Pose, z: Pose, t: f32) Pose {
+            if (t >= 1) return z;
+            var result: Pose = undefined;
+            inline for (.{ "stop", "pair", "steer", "ready" }) |field| {
+                @field(result, field) = @field(a, field) + (@field(z, field) - @field(a, field)) * t;
+            }
+            return result;
+        }
+
+        fn circles(v: Pose, end: f32, y: f32) struct { send: b.R, stop: b.R } {
+            // The diameters always add up to exactly the occupied space.
+            const send = Toolbar.height * std.math.clamp(1 - v.stop + v.pair, 0, 1);
+            const stop = Toolbar.height * v.stop;
+            return .{
+                .send = rect(end - send, y + (Toolbar.height - send) / 2, send, send),
+                .stop = rect(end - send - Toolbar.gap * v.pair - stop, y + (Toolbar.height - stop) / 2, stop, stop),
+            };
+        }
+    };
+    from: Pose = .{},
+    to: Pose = .{},
+    motion: ?b.core.motion.Tween = null,
+
+    fn sample(self: *ActionStrip, c: *b.C, running: bool, ready: bool, steer: bool) Pose {
+        const target = Pose{
+            .stop = if (running) 1 else 0,
+            .pair = if (running and ready) 1 else 0,
+            .steer = if (steer) 1 else 0,
+            .ready = if (ready) 1 else 0,
+        };
+        if (self.motion == null or c.instant_transition or c.scheduler.reduce_motion or c.paused()) {
+            self.* = .{ .from = target, .to = target, .motion = .init(1, 1, 0, .linear) };
+            return target;
+        }
+        const tw = &self.motion.?;
+        const changed = !std.meta.eql(target, self.to);
+        if (changed) {
+            self.from = Pose.between(self.from, self.to, @floatCast(tw.value));
+            self.to = target;
+            const expand = target.pair + target.steer > self.from.pair + self.from.steer;
+            tw.* = .init(0, 1, if (expand) 0.255 else 0.195, .{ .cubicBezier = .{ .x1 = 0.27, .y1 = 0.06, .x2 = 0.22, .y2 = 1 } });
+        }
+        if (tw.step(if (changed) @min(c.dt, 1.0 / 60.0) else c.dt)) c.animate();
+        return Pose.between(self.from, self.to, @floatCast(tw.value));
+    }
+};
+
+// Use the same capsule for hit testing, shadows, hover, focus and clipping.
+// Only the width of a labelled action varies.
+const Toolbar = struct {
+    const height = w.ControlMetrics.dock;
+    const radius = height / 2;
+    const gap = w.ControlMetrics.glass_gap;
+    const icon_size: f32 = 15;
+    const stop_size: f32 = 9;
+
+    fn button(x: f32, y: f32, width: f32) b.R {
+        return rect(x, y, width, height);
+    }
+
+    fn glyph(r: b.R, x: f32, size: f32) b.R {
+        return rect(x, r.y + (r.h - size) / 2, size, size);
+    }
+
+    fn centered(r: b.R, size: f32) b.R {
+        return glyph(r, r.x + (r.w - size) / 2, size);
+    }
+
+    fn surface(c: *b.C, r: b.R, hit: w.Interaction, press: w.ButtonPress) !void {
+        if (press.hover > 0.001) {
+            const bg = b.ui.theme.mix(c.palette.surface_hover, c.palette.surface_pressed, std.math.clamp(press.amount, 0, 1));
+            try c.box(r, radius, b.ui.theme.withAlpha(bg, bg[3] * press.hover));
+            try press.lens(c, r, radius, 0);
+        }
+        if (hit.focused and c.focus_visible) try c.border(r, radius, @splat(0), c.palette.focus, 1.5);
+    }
+
+    const menu_pad: f32 = 47; // icon inset 8 + icon 15 + gap 4 + trailing chevron and padding 20
+    fn menu(c: *b.C, r: b.R, icon: w.IconId, label: []const u8, ink: w.Color, key: u64, open: bool) !void {
+        if (r.w == height) return c.icon(icon, centered(r, icon_size), ink);
+        try c.icon(icon, glyph(r, r.x + 8, icon_size), ink);
+        try c.labelWeight(rect(r.x + 27, r.y, r.w - menu_pad, r.h), label, 12, .medium, ink, false);
+        const turn = try c.tweenInteractive(key, if (open) 1 else 0, 0.16, .easeOut);
+        try b.live_shimmer.paintDownChevron(c, glyph(r, r.right() - 16, 10), turn, ink);
+    }
+
+    // Reserve each menu's hit target before fitting long model names. A compact
+    // menu keeps its icon, tooltip and popup anchor on narrow panes.
+    const Layout = struct { tier: f32, perm: f32, model: f32, option: f32 };
+
+    fn fit(available: f32, tier: f32, perm: f32, model: f32, option: f32) Layout {
+        var sizes = Layout{ .tier = tier, .perm = perm, .model = @min(model, 200), .option = option };
+        const fixed = height + gap * @as(f32, if (tier > 0) 3 else 2) + @as(f32, if (option > 0) 1 else 0);
+        const room = available - fixed;
+        if (tier > 0 and tier + perm + sizes.model + option > room) sizes.tier = height;
+        if (sizes.tier + perm + sizes.model + option > room) sizes.perm = height;
+        const capsule_space = room - sizes.tier - sizes.perm;
+        if (option > 0 and option + height > capsule_space) sizes.option = height;
+        sizes.model = @max(height, @min(sizes.model, capsule_space - sizes.option));
+        return sizes;
+    }
+};
+
+test "composer toolbar keeps complete menu targets and centered icons at narrow widths" {
+    const t = std.testing;
+    for ([_]f32{ 0, 71, 104 }) |tier| {
+        for ([_]f32{ 0, 72, 116 }) |option| {
+            // Width left after padding, context, steer, stop and send.
+            for ([_]f32{ 310, 350, 420, 590, 850 }) |available| {
+                const sizes = Toolbar.fit(available, tier, 120, 236, option);
+                var total = Toolbar.height + Toolbar.gap + sizes.perm + Toolbar.gap + sizes.model;
+                if (tier != 0) total += sizes.tier + Toolbar.gap;
+                if (option != 0) total += sizes.option + 1;
+                try t.expect(total <= available);
+                for ([_]f32{ sizes.tier, sizes.perm, sizes.model, sizes.option }) |width| {
+                    if (width == 0) continue;
+                    try t.expect(width >= Toolbar.height);
+                    const area = Toolbar.button(12, 24, width);
+                    const icon = Toolbar.centered(area, Toolbar.icon_size);
+                    try t.expectEqual(30, area.h);
+                    try t.expectEqual(area.h / 2, Toolbar.radius);
+                    try t.expectEqual(icon.y - area.y, area.bottom() - icon.bottom());
+                }
+                try t.expectEqual(tier > 0, sizes.tier > 0);
+                try t.expectEqual(option > 0, sizes.option > 0);
+                if (available == 850) {
+                    try t.expectEqual(tier, sizes.tier);
+                    try t.expectEqual(120, sizes.perm);
+                    try t.expectEqual(option, sizes.option);
+                }
+            }
+        }
+    }
+}
+
 fn paintUnifiedCapsule(
     f: *b.Frame,
     capsule: b.R,
@@ -1946,9 +2148,15 @@ fn paintUnifiedCapsule(
     else
         .{};
 
+    const group = try w.ButtonPress.begin(c, b.id("composer.capsule"), .{
+        .hovered = left_hit.hovered or right_hit.hovered,
+        .pressed = left_hit.pressed or right_hit.pressed,
+        .clicked = left_hit.clicked or right_hit.clicked,
+    });
+    defer group.apply(c, capsule);
     // 1. Single liquid-glass capsule shell: soft shadow + 100° gradient + 1px bright rim.
     const q = c.pixels(capsule);
-    const rad = 13 * c.scale;
+    const rad = Toolbar.radius * c.scale;
     try c.scene.shadow(
         .{ q[0], q[1] + 1 * c.scale, q[2], q[3] },
         rad,
@@ -1970,17 +2178,22 @@ fn paintUnifiedCapsule(
         .wonder_horizon => b.ui.theme.rgba(248, 234, 244, 0.54),
         .aurora_slate => b.ui.theme.rgba(230, 246, 248, 0.54),
     };
-    try c.scene.linearOklab(q, rad, .{ q[0], q[1], q[0] + q[2], q[1] + q[3] * 0.18 }, &.{
-        .{ .at = 0, .color = grad_a },
-        .{ .at = 1, .color = grad_b },
-    });
+    if (p.glass_level <= 0.005 or b.ui.theme.system_high_contrast)
+        try c.box(capsule, Toolbar.radius, b.ui.theme.withAlpha(p.surface_raised, 1))
+    else
+        try c.scene.linearOklab(q, rad, .{ q[0], q[1], q[0] + q[2], q[1] + q[3] * 0.18 }, &.{
+            .{ .at = 0, .color = grad_a },
+            .{ .at = 1, .color = grad_b },
+        });
 
     // Subtle zone hover highlight clipped inside the capsule pill (white frosted wash in light mode).
     const hover_wash = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.09) else b.ui.theme.rgba(255, 255, 255, 0.44);
-    if (left_hit.hovered or s.picker_open or right_hit.hovered or s.effort_open or s.orch_open) {
+    const left_wash = try c.tweenInteractive(b.id("composer.model.wash"), if (left_hit.hovered or s.picker_open) 1 else 0, 0.12, .easeOutCubic);
+    const right_wash = try c.tweenInteractive(b.id("composer.option.wash"), if (has_right and (right_hit.hovered or s.effort_open or s.orch_open)) 1 else 0, 0.12, .easeOutCubic);
+    if (left_wash > 0.001 or right_wash > 0.001) {
         try c.scene.pushClip(q, rad);
-        if (left_hit.hovered or s.picker_open) try c.box(r_left, 0, hover_wash);
-        if (has_right and (right_hit.hovered or s.effort_open or s.orch_open)) try c.box(r_right, 0, hover_wash);
+        if (left_wash > 0.001) try c.box(r_left, 0, b.ui.theme.withAlpha(hover_wash, hover_wash[3] * left_wash));
+        if (has_right and right_wash > 0.001) try c.box(r_right, 0, b.ui.theme.withAlpha(hover_wash, hover_wash[3] * right_wash));
         try c.scene.popClip();
     }
 
@@ -1991,14 +2204,16 @@ fn paintUnifiedCapsule(
         b.ui.theme.rgba(255, 255, 255, 0.16)
     else
         b.ui.theme.rgba(255, 255, 255, 0.84);
-    try c.border(capsule, 13, if (expired) b.ui.theme.withAlpha(p.danger, if (p.dark) 0.10 else 0.06) else @splat(0), rim, 1);
+    try c.border(capsule, Toolbar.radius, if (expired) b.ui.theme.withAlpha(p.danger, if (p.dark) 0.10 else 0.06) else @splat(0), rim, 1);
+    try group.lens(c, capsule, Toolbar.radius, 0.64);
     if ((left_hit.focused or right_hit.focused) and c.focus_visible) {
-        try c.border(if (left_hit.focused) r_left else r_right, 13, @splat(0), p.focus, 1.5);
+        try c.border(if (left_hit.focused) r_left else r_right, Toolbar.radius, @splat(0), p.focus, 1.5);
     }
 
     // 2. Left zone: 18x18 circular icon badge + 13.5px brand logo + 11.5px semibold model name + rotating 10px chevron.
-    if (r_left.w >= 26) {
-        const badge = rect(r_left.x + 4, r_left.y + 4, 18, 18);
+    const compact_left = r_left.w < 54;
+    {
+        const badge = if (compact_left) Toolbar.centered(r_left, 18) else Toolbar.glyph(r_left, r_left.x + 6, 18);
         const badge_bg = if (expired)
             p.danger_surface
         else if (p.dark)
@@ -2021,7 +2236,6 @@ fn paintUnifiedCapsule(
             try c.brandSlug(row.brandSlug(), mark, null);
         } else try c.modelBrand(selected.runtime, selected.model, mark, null);
     }
-    const compact_left = r_left.w < 54;
     if (left_hit.hovered) {
         if (expired) {
             try tooltipDelayed(c, r_left, f.s.tr("Account session expired — sign in again or switch model", "账号登录已失效，请重新登录或切换模型"), 0.25);
@@ -2030,20 +2244,25 @@ fn paintUnifiedCapsule(
         }
     }
     if (!compact_left) {
-        const text_x = r_left.x + 27;
+        const text_x = r_left.x + 29;
         const chev_x = r_left.right() - 16;
         try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else p.text, false);
-        const model_chev = try c.tween(b.id("composer.model.chev"), if (s.picker_open) 1 else 0, 0.16, .easeOut);
-        try b.live_shimmer.paintDownChevron(c, rect(chev_x, r_left.y + 8, 10, 10), model_chev, if (expired) p.danger else p.icon_muted);
+        const model_chev = try c.tweenInteractive(b.id("composer.model.chev"), if (s.picker_open) 1 else 0, 0.16, .easeOut);
+        try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(r_left, chev_x, 10), model_chev, if (expired) p.danger else p.icon_muted);
     }
 
-    // 3. Center 1x13 vertical hairline + Right zone (Effort gauge + label, or AGY Orchestrator).
+    // 3. Center 1x14 vertical hairline + Right zone (Effort gauge + label, or AGY Orchestrator).
     if (has_right) {
         const sep_col = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.14) else b.ui.theme.rgba(22, 26, 34, 0.12);
-        try c.box(rect(r_left.right(), capsule.y + 6.5, 1, 13), 0, sep_col);
+        try c.box(rect(r_left.right(), capsule.y + (capsule.h - 14) / 2, 1, 14), 0, sep_col);
 
+        if (right_w == Toolbar.height) {
+            try c.runtimeBrand(selected.runtime, Toolbar.centered(r_right, Toolbar.icon_size), null);
+            if (right_hit.hovered) try tooltipDelayed(c, r_right, if (has_effort) effort_label else orch_label, 0.35);
+            return .{ .model_clicked = left_hit.clicked, .effort_clicked = has_effort and right_hit.clicked, .orch_clicked = has_orch and right_hit.clicked };
+        }
         var zx = r_right.x + 7;
-        try c.runtimeBrand(selected.runtime, rect(zx, r_right.y + 7.25, 11.5, 11.5), null);
+        try c.runtimeBrand(selected.runtime, Toolbar.glyph(r_right, zx, 12), null);
         zx += 16;
 
         if (has_effort and b.same(effort_level, "persistent")) {
@@ -2139,8 +2358,8 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 25, 1);
     state.editor_rect = rect(r.x + 44, r.y + 7, r.w - 88, r.h - 14);
     try textArea(f, state.editor_rect);
-    const plus = rect(r.x + 8, r.bottom() - 42, 34, 34);
-    try c.box(plus, 17, c.palette.surface_hover);
+    const plus = Toolbar.button(r.x + 10, r.bottom() - 10 - Toolbar.height, Toolbar.height);
+    try c.box(plus, Toolbar.radius, c.palette.surface_hover);
     if ((try w.iconButton(c, b.id("bot.assign"), plus, .plus, .{
         .pill = true,
         .tooltip = f.s.tr("Delegate a task", "派发任务"),
@@ -2148,13 +2367,15 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     })).clicked) try f.emit(.{ .bot_panel = .dispatch });
     const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
     const stop = f.run != null and !ready;
-    const send = rect(r.right() - 42, plus.y, 34, 34);
+    const send = Toolbar.button(r.right() - 10 - Toolbar.height, plus.y, Toolbar.height);
     const hit = try c.control(b.id("send"), send, !f.s.bots.pending and (ready or stop));
+    const press = try w.ButtonPress.begin(c, b.id("send"), hit);
     const tint = b.bot.color(c, f.s.bots, bot.id);
-    try c.box(send, 17, if (hit.pressed) b.ui.theme.mix(tint, b.ui.theme.hex(0), 0.15) else if (ready or stop) tint else b.ui.theme.withAlpha(tint, 0.72));
+    try c.box(send, Toolbar.radius, if (hit.pressed) b.ui.theme.mix(tint, b.ui.theme.hex(0), 0.15) else if (ready or stop) tint else b.ui.theme.withAlpha(tint, 0.72));
     const white = b.ui.theme.hex(0xffffff);
-    if (stop) try c.box(send.inset(.all(11)), 2, white) else try c.icon(.arrow_up, send.inset(.all(8)), white);
-    if (hit.focused and c.focus_visible) try c.border(send.inset(.all(-2)), 19, @splat(0), c.palette.focus, 1.5);
+    if (stop) try c.box(Toolbar.centered(send, Toolbar.stop_size), 2, white) else try c.icon(.arrow_up, Toolbar.centered(send, Toolbar.icon_size), white);
+    if (hit.focused and c.focus_visible) try c.border(send, Toolbar.radius, @splat(0), c.palette.focus, 1.5);
+    press.apply(c, send);
     if (hit.clicked) {
         if (stop) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } }) else try submitMode(f, false);
     }
@@ -2234,7 +2455,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     d.att_had_items = has_files;
 
     const att_top = top;
-    const toolbar_y = r.bottom() - 11 - 30;
+    const toolbar_y = r.bottom() - 11 - Toolbar.height;
     const editor_top = att_top + att_h;
     s.editor_rect = rect(r.x + side_pad, editor_top, r.w - side_pad * 2, @max(22, toolbar_y - 8 - editor_top));
     // Render editor before live attachments so newly-added attachment hit targets remain clickable on frame 0
@@ -2303,10 +2524,9 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     if (c.events.items.len != 0 and bounds(f, f.s.content_rect).h != r.h) c.requestFrame();
 
-    // 4. Bottom toolbar (MyGo v0.2.0 layout):
+    // 4. Bottom toolbar
     //    LEFT:  [Attach paperclip] [Speed tier pill] [Permission mode pill]
     //    RIGHT: [Context window pill] [Unified Model | Effort capsule] [Steer?] [Stop?] [Send circle]
-    const pill_y = toolbar_y + 2;
     const selected = selection(f);
     const picker_id = b.id("model.pop");
     const full_catalog = s.picker_open or w.popoverMounted(c, picker_id) or s.effort_open;
@@ -2319,40 +2539,45 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const ready = std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 or hasStructuredDraft(d) or f.s.timeline.annotations.items.items.len > 0;
 
     // 4a. Bottom-RIGHT actions: Send circle (30x30 r=15), Stop circle (30x30 r=15) left of Send, optional Steer.
-    var right_x = r.right() - side_pad;
-    const hide_send = f.run != null and !ready;
-    if (!hide_send) {
-        const send_r = rect(right_x - 30, toolbar_y, 30, 30);
-        const send_hit = try c.control(b.id("send"), send_r, ready);
-        if (ready) {
+    const run_rt = activeRunRuntime(f);
+    const steer = canSteer(f.run, run_rt) and ready and draftSteerBlock(d, run_rt) == null;
+    const pose = s.actions.sample(c, f.run != null, ready, steer);
+    const slot = Toolbar.height + Toolbar.gap;
+    const end = r.right() - side_pad;
+    const circles = pose.circles(end, toolbar_y);
+    const send_r = circles.send;
+    const send_alpha = send_r.w / Toolbar.height;
+    if (send_r.w >= 1) {
+        const send_hit = if (send_r.w >= 20 and (f.run == null or ready)) try c.control(b.id("send"), send_r, ready) else w.Interaction{};
+        const press = try w.ButtonPress.begin(c, b.id("send"), send_hit);
+        const disabled_bg = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(35, 41, 53, 0.08);
+        const charge = std.math.clamp(pose.ready / send_alpha, 0, 1);
+        if (charge < 1) try c.box(send_r, (send_r.w / 2), b.ui.theme.withAlpha(disabled_bg, disabled_bg[3] * (1 - charge)));
+        if (charge > 0) {
+            const face = c.scene.items.items.len;
+            const clip = c.scene.clips.items.len;
             const sq = c.pixels(send_r);
             try c.scene.shadow(
-                .{ sq[0], sq[1] + 4 * c.scale, sq[2], sq[3] },
-                15 * c.scale,
-                b.ui.theme.withAlpha(p.primary_fill, 0.45),
-                7 * c.scale,
+                .{ sq[0], sq[1] + 2 * c.scale, sq[2], sq[3] },
+                (send_r.w / 2) * c.scale,
+                b.ui.theme.withAlpha(p.primary_fill, if (p.dark) 0.32 else 0.24),
+                4 * c.scale,
                 sq,
                 false,
             );
             const g0 = if (send_hit.pressed) b.ui.theme.mix(p.send_grad[0], b.ui.theme.hex(0x000000), 0.12) else if (send_hit.hovered) b.ui.theme.mix(p.send_grad[0], b.ui.theme.hex(0xffffff), 0.10) else p.send_grad[0];
             const g1 = if (send_hit.pressed) b.ui.theme.mix(p.send_grad[1], b.ui.theme.hex(0x000000), 0.12) else if (send_hit.hovered) b.ui.theme.mix(p.send_grad[1], b.ui.theme.hex(0xffffff), 0.10) else p.send_grad[1];
-            try c.scene.linearOklab(sq, 15 * c.scale, .{ sq[0], sq[1], sq[0] + sq[2], sq[1] + sq[3] }, &.{
+            try c.scene.linearOklab(sq, (send_r.w / 2) * c.scale, .{ sq[0], sq[1], sq[0] + sq[2], sq[1] + sq[3] }, &.{
                 .{ .at = 0, .color = g0 },
                 .{ .at = 1, .color = g1 },
             });
-            try b.ui.glass.paintGlassOpticalSheen(
-                c,
-                send_r,
-                15,
-                b.ui.theme.rgba(255, 255, 255, if (p.dark) 0.16 else 0.24),
-                b.ui.theme.rgba(255, 255, 255, 0.28),
-            );
-        } else {
-            const disabled_bg = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(35, 41, 53, 0.08);
-            try c.box(send_r, 15, disabled_bg);
+            try press.lens(c, send_r, (send_r.w / 2), 0.65);
+            if (charge < 1) c.scene.applyPoseAndOpacity(face, clip, 0, 0, 1, 1, 0, 0, charge);
         }
-        try c.icon(.arrow_up, rect(send_r.x + 7.5, send_r.y + 7.5, 15, 15), if (ready) b.ui.theme.hex(0xffffff) else p.text_subtle);
-        if (send_hit.focused and c.focus_visible) try c.border(send_r, 15, @splat(0), p.focus, 1.5);
+        const arrow = Toolbar.centered(send_r, (Toolbar.icon_size - 2 * (1 - charge)) * send_alpha);
+        if (send_r.w >= 8) try c.icon(.arrow_up, arrow, b.ui.theme.mix(p.text_subtle, b.ui.theme.hex(0xffffff), charge));
+        if (send_hit.focused and c.focus_visible) try c.border(send_r, (send_r.w / 2), @splat(0), p.focus, 1.5);
+        press.apply(c, send_r);
         if (send_hit.hovered and ready) {
             const rt = activeRunRuntime(f);
             const tip = if (canSteer(f.run, rt))
@@ -2364,34 +2589,38 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             try tooltipDelayed(c, send_r, tip, 0.35);
         }
         if (send_hit.clicked) try submitMode(f, false);
-        right_x = send_r.x - 6;
     }
 
-    if (f.run) |run| {
-        const cancelling = b.same(run.State, "cancelling");
-        const stop_r = rect(right_x - 30, toolbar_y, 30, 30);
-        const stop_hit = try c.control(b.id("stop"), stop_r, !cancelling);
+    var right_x = end - slot * (1 + pose.pair);
+    if (circles.stop.w >= 1) {
+        const cancelling = if (f.run) |run| b.same(run.State, "cancelling") else false;
+        const stop_r = circles.stop;
+        const stop_hit = if (f.run != null and stop_r.w >= 20) try c.control(b.id("stop"), stop_r, !cancelling) else w.Interaction{};
+        const press = try w.ButtonPress.begin(c, b.id("stop"), stop_hit);
         const stop_bg = b.ui.theme.withAlpha(p.danger, if (stop_hit.pressed) 0.28 else if (stop_hit.hovered) 0.20 else 0.12);
         const stop_rim = b.ui.theme.withAlpha(p.danger, if (stop_hit.hovered) 0.48 else 0.34);
-        try c.border(stop_r, 15, stop_bg, stop_rim, 1);
-        if (stop_hit.focused and c.focus_visible) try c.border(stop_r, 15, @splat(0), p.focus, 1.5);
-        if (cancelling) {
-            try b.live_shimmer.paintSpinningLoader(f, rect(stop_r.x + 8, stop_r.y + 8, 14, 14), p.danger, f.store.connected);
-        } else {
-            try c.box(rect(stop_r.x + 10.5, stop_r.y + 10.5, 9, 9), 2, p.danger);
+        try c.border(stop_r, (stop_r.w / 2), stop_bg, stop_rim, 1);
+        try press.lens(c, stop_r, (stop_r.w / 2), 0.45);
+        if (stop_hit.focused and c.focus_visible) try c.border(stop_r, (stop_r.w / 2), @splat(0), p.focus, 1.5);
+        if (cancelling and stop_r.w >= 20) {
+            try b.live_shimmer.paintSpinningLoader(f, Toolbar.centered(stop_r, 14), p.danger, f.store.connected);
+        } else if (stop_r.w >= 8) {
+            try c.box(Toolbar.centered(stop_r, Toolbar.stop_size * pose.stop), 2 * pose.stop, p.danger);
         }
+        press.apply(c, stop_r);
         if (stop_hit.hovered) try tooltipDelayed(c, stop_r, if (cancelling) f.s.tr("Stopping…", "正在停止…") else f.s.tr("Stop run (Esc)", "停止运行 (Esc)"), 0.35);
-        if (stop_hit.clicked and !cancelling) try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
-        right_x = stop_r.x - 6;
+        if (stop_hit.clicked) if (f.run) |run| try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
     }
 
-    const run_rt = activeRunRuntime(f);
-    if (canSteer(f.run, run_rt) and ready and draftSteerBlock(d, run_rt) == null) {
+    if (pose.steer > 0.001) {
         const steer_lbl = f.s.tr("Steer", "引导");
         const steer_w = 40 + try b.textWidth(c, steer_lbl, 12, b.weight(540));
-        const steer_r = rect(right_x - steer_w, toolbar_y, steer_w, 30);
+        const visible_w = steer_w * pose.steer;
+        const h = @min(Toolbar.height, visible_w);
+        const steer_r = rect(right_x - visible_w, toolbar_y + (Toolbar.height - h) / 2, visible_w, h);
         const disabled = !f.store.connected or d.editor.text().len > 32 * 1024;
-        const sh = try c.control(b.id("composer.steer"), steer_r, !disabled);
+        const sh = if (steer and visible_w >= Toolbar.height) try c.control(b.id("composer.steer"), steer_r, !disabled) else w.Interaction{};
+        const press = try w.ButtonPress.begin(c, b.id("composer.steer"), sh);
         const theme = b.ui.theme;
         const white = theme.hex(0xffffff);
         const fill = if (disabled)
@@ -2403,21 +2632,43 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const border = if (disabled) p.border_subtle else if (sh.focused and c.focus_visible) p.focus else if (sh.hovered) p.border_strong else if (p.glass_level <= 0.005) p.border else theme.mix(p.border, theme.withAlpha(white, if (p.dark) 0.24 else 0.78), if (p.dark) 0.34 else 0.38);
         const first = c.scene.items.items.len;
         const first_clip = c.scene.clips.items.len;
+        const radius = @min(visible_w / 2, Toolbar.radius);
         if (!disabled and p.glass_level > 0.005) {
             var shadow = c.pixels(steer_r);
             shadow[1] += c.scale;
-            try c.scene.shadow(shadow, 15 * c.scale, if (p.dark) theme.rgba(0, 0, 0, 0.26) else theme.rgba(18, 28, 42, 0.045), 2 * c.scale, c.pixels(steer_r), false);
+            try c.scene.shadow(shadow, radius * c.scale, if (p.dark) theme.rgba(0, 0, 0, 0.26) else theme.rgba(18, 28, 42, 0.045), 2 * c.scale, c.pixels(steer_r), false);
         }
-        try c.border(steer_r, 15, fill, border, 1);
-        try c.icon(.corner_down_right, rect(steer_r.x + 11, steer_r.y + 8.75, 12.5, 12.5), if (sh.hovered and !disabled) p.accent else p.icon_muted);
-        try c.labelWeight(rect(steer_r.x + 29, steer_r.y, steer_w - 40, 30), steer_lbl, 12, b.weight(540), if (sh.hovered) p.text else theme.mix(p.text, p.text_muted, 0.20), false);
-        if (disabled) c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, 0.45);
+        try c.border(steer_r, radius, fill, border, if (sh.focused and c.focus_visible) 1.5 else 1);
+        try press.lens(c, steer_r, radius, 0.58);
+        if (visible_w > 8) {
+            const size = Toolbar.icon_size * h / Toolbar.height;
+            const gx = steer_r.x + @min(10, (visible_w - size) / 2);
+            try c.icon(.corner_down_right, Toolbar.glyph(steer_r, gx, size), if (sh.hovered and !disabled) p.accent else p.icon_muted);
+        }
+        // Do not draw a clipped label into a partly opened pill.
+        const label_alpha = std.math.clamp(1 - (steer_w - visible_w) / 9, 0, 1);
+        if (label_alpha > 0) {
+            const ink = if (sh.hovered) p.text else theme.mix(p.text, p.text_muted, 0.20);
+            try c.labelWeight(rect(steer_r.x + 29, steer_r.y, steer_w - 40, steer_r.h), steer_lbl, 12, b.weight(540), theme.withAlpha(ink, ink[3] * label_alpha), false);
+        }
+        const opacity = @min(1, pose.steer * 2) * (if (disabled) @as(f32, 0.45) else 1);
+        if (opacity < 1) c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, opacity);
+        press.apply(c, steer_r);
         if (sh.hovered) try tooltipDelayed(c, steer_r, steerHint(f, true), 0.35);
         if (sh.clicked) try submitMode(f, true);
-        right_x = steer_r.x - 6;
+        right_x = steer_r.x - Toolbar.gap * pose.steer;
     }
 
-    // 4b. UNIFIED Model + Effort Compound Capsule (h=26, r=13) on right, immediately left of Send/Stop.
+    // 4b. Measure both groups before allocating the remaining model width.
+    const has_tiers = current != null and current.?.service_tiers.len > 0;
+    const show_speed = has_tiers or supportsSpeedRuntime(selected.runtime);
+    const cur_tier = activeServiceTier(f, current);
+    const tier_index = if (has_tiers) speedIndex(current.?.service_tiers, cur_tier) else 0;
+    const tier_opt = if (has_tiers) current.?.service_tiers[tier_index] else b.p.ServiceTierOption{ .tier = cur_tier };
+    const tier_lbl = localizedSpeedTitle(f.s, tier_opt.tier, tier_opt.name);
+    const active_perm = activePermissionMode(f);
+    const pm = findPermissionMode(active_perm);
+    const perm_lbl = f.s.tr(pm.en, pm.zh);
     const has_orch = isOrchestratorAvailable(f, selected, current);
     const has_effort = !has_orch and current != null and selected.runtime.len > 0;
     const orch_label: []const u8 = if (has_orch) blk: {
@@ -2427,25 +2678,21 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     const tel = try b.computeSessionTelemetry(f);
     const ctx_width = try b.telemetry.contextPillWidth(f, tel);
-    const min_left_reserve: f32 = 34 + ctx_width + 4;
-    const max_capsule_w = @max(64, right_x - (r.x + side_pad + min_left_reserve));
-    const right_zone_w: f32 = if (has_effort)
-        @min(max_capsule_w * 0.48, 50 + try b.textWidth(c, effort_label, 11, .medium))
-    else if (has_orch)
-        @min(max_capsule_w * 0.48, 32 + try b.textWidth(c, orch_label, 11, .medium))
-    else
-        0;
-    const natural_model_w = 46 + try b.textWidth(c, model_label, 11.5, .medium);
-    const max_model_w = @max(26, max_capsule_w - (if (has_effort or has_orch) right_zone_w + 1 else 0));
-    const left_zone_w = @min(natural_model_w, @min(200, max_model_w));
-    const capsule_w = left_zone_w + (if (has_effort or has_orch) right_zone_w + 1 else 0);
-    const capsule_r = rect(right_x - capsule_w, pill_y, capsule_w, 26);
-
+    const ctx_space = if (ctx_width > 0) ctx_width + Toolbar.gap else 0;
+    const sizes = Toolbar.fit(
+        right_x - r.x - side_pad - ctx_space,
+        if (show_speed) Toolbar.menu_pad + try b.textWidth(c, tier_lbl, 12, .medium) else 0,
+        Toolbar.menu_pad + try b.textWidth(c, perm_lbl, 12, .medium),
+        48 + try b.textWidth(c, model_label, 11.5, .medium),
+        if (has_effort) 50 + try b.textWidth(c, effort_label, 11, .medium) else if (has_orch) 32 + try b.textWidth(c, orch_label, 11, .medium) else 0,
+    );
+    const capsule_w = sizes.model + (if (has_effort or has_orch) sizes.option + 1 else 0);
+    const capsule_r = Toolbar.button(right_x - capsule_w, toolbar_y, capsule_w);
     const cap_res = try paintUnifiedCapsule(
         f,
         capsule_r,
-        left_zone_w,
-        right_zone_w,
+        sizes.model,
+        sizes.option,
         selected,
         current,
         model_label,
@@ -2455,12 +2702,10 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         effort_label,
         orch_label,
     );
-    right_x = capsule_r.x - 6;
     s.ctx_rect = .{};
-    if (ctx_width > 0 and right_x - ctx_width >= r.x + side_pad + 30) {
-        const cr = rect(right_x - ctx_width, toolbar_y + 1, ctx_width, 28);
+    if (ctx_width > 0) {
+        const cr = Toolbar.button(capsule_r.x - ctx_space, toolbar_y, ctx_width);
         try b.telemetry.paintContextPill(f, cr, tel);
-        right_x = cr.x - 4;
     } else {
         s.ctx_pop_open = false;
     }
@@ -2502,99 +2747,62 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     }
     if (!has_orch) s.orch_open = false;
 
-    // 4c. Bottom-LEFT controls: Attach -> Speed tier -> Permission mode (gap=4).
-    var left_x = r.x + side_pad;
-
-    // Attach button (26x26, r=7, .paperclip 14.5px, borderless transparent).
-    const attach_r = rect(left_x, pill_y, 26, 26);
+    // 4c. The leading controls use the same geometry in every interaction state.
+    const attach_r = Toolbar.button(r.x + side_pad, toolbar_y, Toolbar.height);
     const att_hit = try c.control(b.id("composer.attach"), attach_r, true);
-    if (att_hit.hovered or att_hit.pressed) try c.box(attach_r, 7, if (att_hit.pressed) p.surface_pressed else p.surface_hover);
-    if (att_hit.focused and c.focus_visible) try c.border(attach_r, 7, @splat(0), p.focus, 1);
-    try c.icon(.paperclip, rect(attach_r.x + 5.75, attach_r.y + 5.75, 14.5, 14.5), if (att_hit.hovered) p.text else p.icon_muted);
+    const attach_press = try w.ButtonPress.begin(c, b.id("composer.attach"), att_hit);
+    try Toolbar.surface(c, attach_r, att_hit, attach_press);
+    try c.icon(.paperclip, Toolbar.centered(attach_r, Toolbar.icon_size), if (att_hit.hovered) p.text else p.icon_muted);
+    attach_press.apply(c, attach_r);
     if (att_hit.hovered) try tooltipDelayed(c, attach_r, f.s.tr("Attach files", "添加附件（支持多选）"), 0.5);
     if (att_hit.clicked) try f.emit(.pick_attachments);
-    left_x += 26 + 4;
+    var left_x = attach_r.right() + Toolbar.gap;
 
-    // Speed tier pill (left side, right after Attach).
-    const has_tiers = current != null and current.?.service_tiers.len > 0;
-    const show_speed = has_tiers or supportsSpeedRuntime(selected.runtime);
-    const cur_tier = activeServiceTier(f, current);
-    const tier_index = if (has_tiers) speedIndex(current.?.service_tiers, cur_tier) else 0;
     if (show_speed) {
-        const opt = if (has_tiers) current.?.service_tiers[tier_index] else b.p.ServiceTierOption{ .tier = cur_tier };
-        const tier_lbl = localizedSpeedTitle(f.s, opt.tier, opt.name);
-        const kind = classifySpeedTier(opt.tier, opt.name);
-        const t_weight: b.ui.text.FontWeight = .medium;
-        const tw = 45 + try b.textWidth(c, tier_lbl, 12, t_weight);
-        if (left_x + tw <= right_x) {
-            const tr_r = rect(left_x, pill_y, tw, 26);
-            s.tier_rect = tr_r;
-            const t_hit = try c.control(b.id("composer.tier"), tr_r, has_tiers);
-            if (has_tiers and (t_hit.hovered or s.tier_open)) try c.box(tr_r, 7, p.surface_hover);
-            if (t_hit.focused and c.focus_visible) try c.border(tr_r, 7, @splat(0), p.focus, 1);
-            const purple = b.ui.theme.hex(if (p.dark) 0xb5a7e8 else 0x6d28d9);
-            const base_ink = switch (kind) {
-                .ultra => purple,
-                .fast => p.accent,
-                .standard => if (t_hit.hovered and has_tiers) p.text else p.text_muted,
-            };
-            const t_ink = if (has_tiers) base_ink else b.ui.theme.withAlpha(p.text_muted, 0.48);
-            const t_icon: w.IconId = switch (kind) {
-                .ultra => .rocket,
-                .fast => .zap,
-                .standard => .gauge,
-            };
-            try c.icon(t_icon, rect(tr_r.x + 8, tr_r.y + 6.5, 13, 13), t_ink);
-            try c.labelWeight(rect(tr_r.x + 26, tr_r.y, @max(0, tr_r.w - 42), tr_r.h), tier_lbl, 12, t_weight, t_ink, false);
-            const t_chev = try c.tween(b.id("composer.tier.chev"), if (s.tier_open) 1 else 0, 0.16, .easeOut);
-            try b.live_shimmer.paintDownChevron(c, rect(tr_r.right() - 16, tr_r.y + 8, 10, 10), t_chev, t_ink);
-            if (t_hit.hovered and !s.tier_open) try tooltipDelayed(c, tr_r, localizedSpeedSubtitle(f.s, kind, opt.description), 0.5);
-            if (t_hit.clicked and has_tiers) {
-                const next_open = !s.tier_open;
-                closeAllMenus(s);
-                s.tier_open = next_open;
-            }
-            left_x = tr_r.right() + 4;
-        } else {
-            s.tier_open = false;
-            s.tier_rect = .{};
+        const kind = classifySpeedTier(tier_opt.tier, tier_opt.name);
+        const tr_r = Toolbar.button(left_x, toolbar_y, sizes.tier);
+        s.tier_rect = tr_r;
+        const t_hit = try c.control(b.id("composer.tier"), tr_r, has_tiers);
+        const tier_press = try w.ButtonPress.begin(c, b.id("composer.tier"), .{ .hovered = t_hit.hovered or s.tier_open, .pressed = t_hit.pressed, .clicked = t_hit.clicked });
+        if (has_tiers) try Toolbar.surface(c, tr_r, t_hit, tier_press);
+        const base_ink = switch (kind) {
+            .ultra => b.ui.theme.hex(if (p.dark) 0xb5a7e8 else 0x6d28d9),
+            .fast => p.accent,
+            .standard => if (t_hit.hovered and has_tiers) p.text else p.text_muted,
+        };
+        const t_ink = if (has_tiers) base_ink else b.ui.theme.withAlpha(p.text_muted, 0.48);
+        const t_icon: w.IconId = switch (kind) {
+            .ultra => .rocket,
+            .fast => .zap,
+            .standard => .gauge,
+        };
+        try Toolbar.menu(c, tr_r, t_icon, tier_lbl, t_ink, b.id("composer.tier.chev"), s.tier_open);
+        tier_press.apply(c, tr_r);
+        if (t_hit.hovered and !s.tier_open) try tooltipDelayed(c, tr_r, if (sizes.tier == Toolbar.height) tier_lbl else localizedSpeedSubtitle(f.s, kind, tier_opt.description), 0.5);
+        if (t_hit.clicked and has_tiers) {
+            const next_open = !s.tier_open;
+            closeAllMenus(s);
+            s.tier_open = next_open;
         }
+        left_x = tr_r.right() + Toolbar.gap;
     } else {
         s.tier_open = false;
         s.tier_rect = .{};
     }
 
-    // Permission mode pill (left side, right after Speed tier).
-    const active_perm = activePermissionMode(f);
-    const pm = findPermissionMode(active_perm);
-    const perm_lbl = f.s.tr(pm.en, pm.zh);
-    const perm_w = 45 + try b.textWidth(c, perm_lbl, 12, .medium);
-    if (left_x + perm_w <= right_x) {
-        const pr = rect(left_x, pill_y, perm_w, 26);
-        s.perm_rect = pr;
-        const p_hit = try c.control(b.id("composer.perm"), pr, true);
-        if (p_hit.hovered or s.perm_open) try c.box(pr, 7, p.surface_hover);
-        if (p_hit.focused and c.focus_visible) try c.border(pr, 7, @splat(0), p.focus, 1);
-        const non_default = !b.same(pm.id, "full-access");
-        const p_ink = if (!non_default)
-            (if (p_hit.hovered) p.text else p.text_muted)
-        else if (p_hit.hovered)
-            p.text
-        else
-            p.accent;
-        try c.icon(pm.icon, rect(pr.x + 8, pr.y + 6.5, 13, 13), p_ink);
-        try c.labelWeight(rect(pr.x + 26, pr.y, @max(0, pr.w - 42), pr.h), perm_lbl, 12, .medium, p_ink, false);
-        const p_chev = try c.tween(b.id("composer.perm.chev"), if (s.perm_open) 1 else 0, 0.16, .easeOut);
-        try b.live_shimmer.paintDownChevron(c, rect(pr.right() - 16, pr.y + 8, 10, 10), p_chev, p_ink);
-        if (p_hit.clicked) {
-            const next_open = !s.perm_open;
-            closeAllMenus(s);
-            s.perm_open = next_open;
-        }
-        left_x = pr.right() + 4;
-    } else {
-        s.perm_open = false;
-        s.perm_rect = .{};
+    const pr = Toolbar.button(left_x, toolbar_y, sizes.perm);
+    s.perm_rect = pr;
+    const p_hit = try c.control(b.id("composer.perm"), pr, true);
+    const perm_press = try w.ButtonPress.begin(c, b.id("composer.perm"), .{ .hovered = p_hit.hovered or s.perm_open, .pressed = p_hit.pressed, .clicked = p_hit.clicked });
+    try Toolbar.surface(c, pr, p_hit, perm_press);
+    const p_ink = if (p_hit.hovered) p.text else if (b.same(pm.id, "full-access")) p.text_muted else p.accent;
+    try Toolbar.menu(c, pr, pm.icon, perm_lbl, p_ink, b.id("composer.perm.chev"), s.perm_open);
+    perm_press.apply(c, pr);
+    if (p_hit.hovered and !s.perm_open and sizes.perm == Toolbar.height) try tooltipDelayed(c, pr, perm_lbl, 0.35);
+    if (p_hit.clicked) {
+        const next_open = !s.perm_open;
+        closeAllMenus(s);
+        s.perm_open = next_open;
     }
 
     // 5. Below-card Workspace Mode & Git Branch Strip (New Session Canvas only, matching Go chat.go:259).
@@ -2793,4 +3001,33 @@ test "crossAgentNotice distinguishes fresh handoff vs saved native session resum
     f.thread.RuntimeSessions = rs;
     const n2 = crossAgentNotice(&f) orelse return error.MissingResumeNotice;
     try std.testing.expectEqual(.resume_native, n2.kind);
+}
+
+test "composer circles share space without overlapping on rapid draft and run changes" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var strip = ActionStrip{};
+    var prior: f32 = 0;
+    for (0..80) |i| {
+        try c.beginFrame(900, 500, 1, 1 + @as(f64, @floatFromInt(i)) / 60);
+        const running = i >= 1 and i < 25;
+        const ready = (i >= 4 and i < 10) or (i >= 13 and i < 35);
+        const pose = strip.sample(c, running, ready, ready and running);
+        const circles = pose.circles(580, 20);
+        try t.expect(circles.stop.right() <= circles.send.x + 0.001);
+        try t.expectApproxEqAbs(@as(f32, 580), circles.send.right(), 0.001);
+        try t.expectApproxEqAbs(Toolbar.height * (1 + pose.pair), circles.send.w + circles.stop.w, 0.001);
+        try t.expect(pose.steer <= pose.pair and pose.pair <= pose.stop);
+        try t.expect(@abs(prior - pose.pair) < 0.35);
+        prior = pose.pair;
+        _ = try c.finishFrame(false);
+    }
+    try t.expectEqual(0, c.animationRate());
+    c.scheduler.reduce_motion = true;
+    try c.beginFrame(900, 500, 1, 3);
+    const full = strip.sample(c, true, true, true);
+    try t.expect(full.steer == 1 and full.stop == 1 and full.pair == 1);
+    try t.expectEqual(0, c.animationRate());
+    _ = try c.finishFrame(false);
 }

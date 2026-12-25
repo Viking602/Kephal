@@ -389,6 +389,15 @@ fn planBody(f: *b.Frame, r: b.R, plan: PlanData, offset: f32) !void {
     try renderPlanStepRail(f, rect(r.x + 10, top.y + h, r.w - 20, 0), plan, clip);
 }
 
+pub fn measureCard(f: *b.Frame, key: u64, r: b.R, plan: PlanData, expanded: bool) !f32 {
+    const c = f.c;
+    const progress: f32 = if (c.state.get(b.keyId(key, "body"))) |mem|
+        if (mem.spring) |sp| std.math.clamp(@as(f32, @floatCast(sp.value)), 0, 1) else if (expanded) 1 else 0
+    else if (expanded) 1 else 0;
+    if (progress <= 0.001) return 38;
+    return 38 + progress * try bodyHeight(c, r, plan);
+}
+
 pub fn paintCard(f: *b.Frame, key: u64, r: b.R, plan: PlanData, expanded: *bool) !f32 {
     const c = f.c;
     const progress = std.math.clamp(try c.spring(b.keyId(key, "body"), if (expanded.*) 1 else 0), 0, 1);

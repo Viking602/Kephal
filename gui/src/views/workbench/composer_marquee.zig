@@ -69,42 +69,38 @@ pub fn composerMarqueePalette(p: theme.Palette) MarqueeColors {
     };
 }
 
-// The gradient walks the box perimeter clockwise from twelve o'clock.
-// The rounded stroke independently clips the gradient at the corners.
-fn boxPoint(r: b.R, u: f32) b.Point {
-    const hw = r.w / 2;
-    const hh = r.h / 2;
-    var d = @mod(u, 1.0) * 2 * (r.w + r.h);
-    if (d < hw) return .{ .x = d, .y = -hh };
-    d -= hw;
-    if (d < r.h) return .{ .x = hw, .y = d - hh };
-    d -= r.h;
-    if (d < r.w) return .{ .x = hw - d, .y = hh };
-    d -= r.w;
-    if (d < r.h) return .{ .x = -hw, .y = hh - d };
-    return .{ .x = d - r.h - hw, .y = -hh };
+// Travel clockwise from twelve o'clock in units of rounded perimeter length.
+// Mirror the first quarter so opposite beams cross every tangent together.
+fn pathOffset(r: b.R, radius: f32, u: f32) b.Point {
+    const hw = r.w * 0.5;
+    const hh = r.h * 0.5;
+    const rad = std.math.clamp(radius, 0, @min(hw, hh));
+    const x = hw - rad;
+    const y = hh - rad;
+    const arc = rad * (std.math.pi / 2.0);
+    const t = @mod(u, 1.0);
+    const half = if (t >= 0.5) t - 0.5 else t;
+    const d = @min(half, 0.5 - half) * 4 * (x + arc + y);
+    var p: b.Point = if (d <= x)
+        .{ .x = d, .y = -hh }
+    else if (d < x + arc) blk: {
+        const angle = (d - x) / rad;
+        break :blk .{ .x = x + rad * @sin(angle), .y = -y - rad * @cos(angle) };
+    } else .{ .x = hw, .y = d - (x + arc + y) };
+    if (half > 0.25) p.y = -p.y;
+    if (t >= 0.5) return .{ .x = -p.x, .y = -p.y };
+    return p;
 }
 
-fn angleAt(r: b.R, u: f32) f32 {
-    const p = boxPoint(r, u);
+fn angleAt(r: b.R, radius: f32, u: f32) f32 {
+    const p = pathOffset(r, radius, u);
     return @mod(std.math.atan2(p.x, -p.y), two_pi);
 }
 
 pub fn perimeterPoint(r: b.R, radius: f32, u: f32) b.Point {
     if (r.isEmpty()) return .{ .x = r.x, .y = r.y };
-    const p = boxPoint(r, u);
-    const rad = std.math.clamp(radius, 0, @min(r.w, r.h) / 2);
-    const cx = r.w / 2 - rad;
-    const cy = r.h / 2 - rad;
-    var t: f32 = 1;
-    if (@abs(p.x) > cx and @abs(p.y) > cy) {
-        // Intersect the gradient ray with the circular arc of the corner.
-        const len2 = p.x * p.x + p.y * p.y;
-        const dot = @abs(p.x) * cx + @abs(p.y) * cy;
-        const disc = dot * dot - len2 * (cx * cx + cy * cy - rad * rad);
-        t = (dot + @sqrt(@max(0, disc))) / len2;
-    }
-    return .{ .x = r.x + r.w / 2 + t * p.x, .y = r.y + r.h / 2 + t * p.y };
+    const p = pathOffset(r, radius, u);
+    return .{ .x = r.x + r.w / 2 + p.x, .y = r.y + r.h / 2 + p.y };
 }
 
 fn smooth(x: f32) f32 {
@@ -147,62 +143,60 @@ fn steady(c: *b.C, r: b.R, radius: f32, alpha: f32) !void {
     });
 }
 
+// Sample halfway between colour keys as well: on long straight runs angular
+// interpolation alone stretches a short highlight as it passes the centre.
+const Beam = struct {
+    const offsets = [_]f32{ -beam_len, -beam_len * 0.74, -beam_len * 0.42, -beam_len * 0.14, 0, lead_len };
+    const samples = offsets.len * 2 - 1;
+};
+
 fn buildMarqueeStops(
     path: b.R,
+    radius: f32,
     phase: f32,
     intensity: f32,
     pal: MarqueeColors,
     alpha_scale: f32,
     base_rim_scale: f32,
     out_start_angle: *f32,
-) [13]Stop {
-    const k = std.math.clamp(intensity, 0, 1) * alpha_scale;
-    const base_col = theme.withAlpha(pal.base_rim, std.math.clamp(intensity, 0, 1) * base_rim_scale);
-    const base_ang = angleAt(path, phase - beam_len);
-    out_start_angle.* = base_ang;
-
-    const atFor = struct {
-        fn call(p: b.R, base: f32, frac: f32) f32 {
-            var delta = angleAt(p, frac) - base;
-            while (delta < 0) delta += two_pi;
-            while (delta >= two_pi) delta -= two_pi;
-            return delta / two_pi;
+) [2 * Beam.samples + 1]Stop {
+    const k = std.math.clamp(intensity, 0, 1);
+    const rim = theme.withAlpha(pal.base_rim, k * pal.base_rim[3] * base_rim_scale);
+    const origin = angleAt(path, radius, phase - beam_len);
+    out_start_angle.* = origin;
+    var stops: [2 * Beam.samples + 1]Stop = undefined;
+    const strengths = [2][4]f32{ .{ 0.50, 0.88, 1.00, 0.94 }, .{ 0.42, 0.74, 0.86, 0.78 } };
+    // Both beams share the same geometric samples, half a turn apart.
+    stops[0] = .{ .at = 0, .color = rim };
+    stops[Beam.samples] = .{ .at = 0.5, .color = rim };
+    for (1..Beam.offsets.len) |j| {
+        const mid = (Beam.offsets[j - 1] + Beam.offsets[j]) * 0.5;
+        const mid_at = @mod(angleAt(path, radius, phase + mid) - origin, two_pi) / two_pi;
+        const end_at = @mod(angleAt(path, radius, phase + Beam.offsets[j]) - origin, two_pi) / two_pi;
+        for ([_][4]Color{ pal.beam1, pal.beam2 }, strengths, 0..) |beam, weights, i| {
+            const at = i * Beam.samples + 2 * j;
+            const shift = b.num(i) * 0.5;
+            const next = if (j == Beam.offsets.len - 1) rim else theme.withAlpha(beam[j - 1], weights[j - 1] * k * alpha_scale);
+            stops[at - 1] = .{ .at = mid_at + shift, .color = theme.mix(stops[at - 2].color, next, 0.5) };
+            stops[at] = .{ .at = end_at + shift, .color = next };
         }
-    }.call;
-
-    const b1 = pal.beam1;
-    const b2 = pal.beam2;
-    return .{
-        // Primary luminous comet
-        .{ .at = 0.0, .color = base_col },
-        .{ .at = atFor(path, base_ang, phase - beam_len * 0.74), .color = theme.withAlpha(b1[0], 0.50 * k) },
-        .{ .at = atFor(path, base_ang, phase - beam_len * 0.42), .color = theme.withAlpha(b1[1], 0.88 * k) },
-        .{ .at = atFor(path, base_ang, phase - beam_len * 0.14), .color = theme.withAlpha(b1[2], 1.00 * k) },
-        .{ .at = atFor(path, base_ang, phase), .color = theme.withAlpha(b1[3], 0.94 * k) },
-        .{ .at = atFor(path, base_ang, phase + lead_len), .color = base_col },
-        // 180-degree opposing companion comet
-        .{ .at = atFor(path, base_ang, phase + 0.5 - beam_len), .color = base_col },
-        .{ .at = atFor(path, base_ang, phase + 0.5 - beam_len * 0.74), .color = theme.withAlpha(b2[0], 0.42 * k) },
-        .{ .at = atFor(path, base_ang, phase + 0.5 - beam_len * 0.42), .color = theme.withAlpha(b2[1], 0.74 * k) },
-        .{ .at = atFor(path, base_ang, phase + 0.5 - beam_len * 0.14), .color = theme.withAlpha(b2[2], 0.86 * k) },
-        .{ .at = atFor(path, base_ang, phase + 0.5), .color = theme.withAlpha(b2[3], 0.78 * k) },
-        .{ .at = atFor(path, base_ang, phase + 0.5 + lead_len), .color = base_col },
-        .{ .at = 1.0, .color = base_col },
-    };
+    }
+    stops[stops.len - 1] = .{ .at = 1, .color = rim };
+    return stops;
 }
 
 fn paintMarqueeLayers(c: *b.C, r: b.R, radius: f32, phase: f32, intensity: f32) !void {
     if (intensity <= 0.005) return;
     const pal = composerMarqueePalette(c.palette);
     const weights = if (c.palette.dark) [4]f32{ 0.12, 0.22, 0.38, 0.96 } else [4]f32{ 0.09, 0.17, 0.32, 0.95 };
-    const offsets = [4]f32{ -2.0, -1.0, -0.2, 0.55 };
-    const widths = [4]f32{ 7.4, 4.4, 2.5, 1.55 };
-    const rim_scales = [4]f32{ 0.0, 0.0, 0.18, 0.35 };
+    const offsets = [4]f32{ -1.5, -0.8, 0, 0.6 };
+    const widths = [4]f32{ 6.0, 3.8, 2.1, 1.35 };
+    const rim_scales = [4]f32{ 0, 0, 0.25, 1 };
 
     for (offsets, widths, weights, rim_scales) |d, width, weight, rim_scale| {
         const path = inset(r, d);
         var start_ang: f32 = 0;
-        const stops = buildMarqueeStops(path, phase, intensity, pal, weight, rim_scale, &start_ang);
+        const stops = buildMarqueeStops(path, radius - d, phase, intensity, pal, weight, rim_scale, &start_ang);
         try paintConicRing(c, r, radius, d, width, start_ang, &stops);
     }
 }
@@ -263,6 +257,41 @@ pub fn paint(f: *b.Frame, r: b.R, radius: f32, state: *MarqueeState, focused: bo
         try paintMarqueeLayers(c, r, radius, phase, focus_t * env);
     } else {
         try steady(c, r, radius, focus_t);
+    }
+}
+
+test "marquee travels the rounded path without speeding up at a corner" {
+    const t = std.testing;
+    const r = b.rect(5, 10, 800, 118);
+    const radius: f32 = 14;
+    const length = 2 * (r.w + r.h - 4 * radius) + two_pi * radius;
+    const start = perimeterPoint(r, radius, 0);
+    try t.expectEqual(b.Point{ .x = 405, .y = 10 }, start);
+    try t.expectEqual(start, perimeterPoint(r, radius, 1));
+    try t.expectEqual(b.Point{ .x = 805, .y = 69 }, perimeterPoint(r, radius, 0.25));
+    var prev = start;
+    for (1..1025) |i| {
+        const next = perimeterPoint(r, radius, b.num(i) / 1024);
+        const dx = next.x - prev.x;
+        const dy = next.y - prev.y;
+        try t.expectApproxEqAbs(length / 1024, @sqrt(dx * dx + dy * dy), 0.002);
+        prev = next;
+    }
+}
+
+test "both marquee beams wrap continuously and keep the palette rim opacity" {
+    const t = std.testing;
+    const pal = composerMarqueePalette(theme.palette(.spring_missive, false));
+    for ([_]b.R{ b.rect(0, 0, 652, 115), b.rect(0, 0, 1680, 120), b.rect(0, 0, 652, 390) }) |r| {
+        for (0..100) |i| {
+            var origin: f32 = 0;
+            const stops = buildMarqueeStops(r, 14, start_phase + b.num(i) / 100, 1, pal, 1, 1, &origin);
+            try t.expect(stops.len <= 32);
+            try t.expectEqual(pal.base_rim, stops[0].color);
+            try t.expectEqual(stops[0].color, stops[stops.len - 1].color);
+            for (1..stops.len) |j| try t.expect(stops[j].at > stops[j - 1].at);
+            for (0..Beam.samples) |j| try t.expectApproxEqAbs(stops[j].at + 0.5, stops[j + Beam.samples].at, 0.00001);
+        }
     }
 }
 

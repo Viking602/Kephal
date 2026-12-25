@@ -892,7 +892,7 @@ pub const CefTab = struct {
             if (h.show_dev_tools) |f| f(h, null, null, null, &pt);
         } else if (std.mem.eql(u8, action, "save_link") or std.mem.eql(u8, action, "save_image")) {
             const raw = if (std.mem.eql(u8, action, "save_image")) img_copy else link_copy;
-            if (policy.sitePermissionOrigin(raw).len == 0 or !policy.isNavigationAllowed(raw)) return;
+            if (policy.sitePermissionOrigin(raw).len == 0 or !policy.isNavigationAllowed(raw, false)) return;
             if (self.backend.lib) |lib| {
                 if (h.start_download) |f| {
                     var s = lib.toCefString(raw);
@@ -1166,7 +1166,7 @@ pub const CefBackend = struct {
             return true;
         }
         if (std.mem.eql(u8, msg.type, "navigate")) {
-            if (!policy.isNavigationAllowed(msg.url)) {
+            if (!policy.isNavigationAllowed(msg.url, !msg.agent_driven)) {
                 self.emitRefused(msg.tab_id, "blocked_scheme");
                 return true;
             }
@@ -1362,7 +1362,7 @@ pub const CefBackend = struct {
     }
 
     fn openTab(self: *CefBackend, msg: wire.HostMsg) void {
-        if (!policy.isNavigationAllowed(msg.url)) {
+        if (!policy.isNavigationAllowed(msg.url, !msg.agent_driven)) {
             self.emitRefused(msg.tab_id, "blocked_scheme");
             return;
         }
@@ -2092,7 +2092,7 @@ fn cbOnLoadError(self: *t.LoadHandler, _: ?*t.Browser, frame: ?*t.Frame, err_cod
     lw.backend.emitTabUpdate(tab);
 }
 
-fn cbOnBeforeBrowse(self: *t.RequestHandler, _: ?*t.Browser, frame: ?*t.Frame, req_opt: ?*t.Request, _: c_int, _: c_int) callconv(.c) c_int {
+fn cbOnBeforeBrowse(self: *t.RequestHandler, _: ?*t.Browser, frame: ?*t.Frame, req_opt: ?*t.Request, _: c_int, is_redirect: c_int) callconv(.c) c_int {
     if (!frameIsMain(frame)) return 0;
     const req = req_opt orelse return 0;
     const rw: *ReqWrap = @fieldParentPtr("h", self);
@@ -2101,7 +2101,8 @@ fn cbOnBeforeBrowse(self: *t.RequestHandler, _: ?*t.Browser, frame: ?*t.Frame, r
     const get_url = req.get_url orelse return 0;
     const u = lib.fromUserfreeAlloc(tab.a, get_url(req));
     defer tab.a.free(u);
-    if (policy.isNavigationAllowed(u)) return 0;
+    const transition = if (req.get_transition_type) |get| get(req) else 0;
+    if (policy.isBrowseAllowed(u, tab.snap.url, transition, is_redirect != 0)) return 0;
     rw.backend.emitRefused(tab.tab_id, "blocked_scheme");
     return 1;
 }
@@ -2137,8 +2138,9 @@ fn cbOnBeforePopup(
     const target_owned = cef_lib.CefLib.fromCefStringAlloc(b.a, target_url_ptr);
     defer b.a.free(target_owned);
 
-    if (user_gesture == 0 or opener.snap.agent_driven or !policy.isNavigationAllowed(target_owned)) {
-        if (policy.isNavigationAllowed(target_owned)) {
+    const allowed = policy.isNavigationAllowed(target_owned, policy.isLocalFileUrl(opener.snap.url));
+    if (user_gesture == 0 or opener.snap.agent_driven or !allowed) {
+        if (allowed) {
             var rb: shared.json_raw.RawBuilder = .{};
             defer rb.deinit(b.a);
             var f = true;

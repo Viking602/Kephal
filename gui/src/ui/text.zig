@@ -23,6 +23,8 @@ const Coverage = struct { base: u16, cp: u21, weight: FontWeight, italic: bool, 
 const CoverageEntry = struct { face: u16, glyph: u32 };
 pub const Glyph = struct { face_idx: u16, glyph_id: u32, rect: [4]u32, bearing: [2]f32, advance: f32, scale: f32, is_color: bool };
 const Atlas = struct {
+    const shared = @hasDecl(R, "bindGlyphAtlas");
+    storage: if (shared) ?*R.GlyphStorage else void = if (shared) null else {},
     pixels: []u8 = &.{},
     width: u32 = 1024,
     height: u32 = 256,
@@ -74,6 +76,14 @@ const Atlas = struct {
         at.dirty_rects[at.dirty_count] = box;
         at.dirty_count += 1;
     }
+    fn releasePixels(at: *Atlas, a: A) void {
+        if (shared) {
+            if (at.storage) |storage| storage.release();
+            at.storage = null;
+        } else a.free(at.pixels);
+        at.pixels = &.{};
+    }
+
     fn reserve(at: *Atlas, a: A, w: u32, h: u32) ![2]u32 {
         if (w + 2 > 16384 or h + 2 > 16384) return error.GlyphTooLarge;
         var x = at.x;
@@ -99,14 +109,17 @@ const Atlas = struct {
             if (nw < x + w + 1) return error.AtlasFull;
         }
         if (at.pixels.len == 0 or nw != at.width or nh != at.height) {
-            const bytes = try a.alloc(u8, @as(usize, nw) * nh * at.bpp);
+            const len = @as(usize, nw) * nh * at.bpp;
+            const storage = if (shared) try R.GlyphStorage.create(len) else {};
+            const bytes = if (shared) storage.pixels else try a.alloc(u8, len);
             @memset(bytes, 0);
             if (at.pixels.len > 0) {
                 const row = at.width * at.bpp;
                 for (0..at.height) |j| @memcpy(bytes[j * nw * at.bpp ..][0..row], at.pixels[j * row ..][0..row]);
-                a.free(at.pixels);
+                at.releasePixels(a);
                 at.replace = true;
             }
+            if (shared) at.storage = storage;
             at.pixels = bytes;
             at.width = nw;
             at.height = nh;
@@ -127,7 +140,10 @@ const Atlas = struct {
         const stride = at.width * at.bpp;
         const old = at.handle;
         var current = if (at.replace) 0 else old;
-        for (at.dirty_rects[0..at.dirty_count]) |b| {
+        if (shared) {
+            // Subsequent appends are visible through the same texture.
+            if (current == 0) current = try r.bindGlyphAtlas(at.storage.?, at.width, at.height, at.bpp);
+        } else for (at.dirty_rects[0..at.dirty_count]) |b| {
             const pixels = at.pixels[@as(usize, b.y) * stride + b.x * at.bpp ..];
             const format: u32 = if (at.bpp == 1) 0 else 2;
             if (comptime @hasDecl(R, "uploadGlyphAtlas")) {
@@ -253,8 +269,8 @@ pub const Engine = struct {
         e.coverage.deinit(e.a);
         e.cache.deinit(e.a);
         e.mask_scratch.deinit(e.a);
-        e.a.free(e.mask.pixels);
-        e.a.free(e.color.pixels);
+        e.mask.releasePixels(e.a);
+        e.color.releasePixels(e.a);
     }
     pub fn trimShapeCache(e: *Engine) void {
         e.layouts.trim(0);
@@ -2773,4 +2789,42 @@ test "layoutLinesReadOnly and layoutInlineLines hit cache without allocations an
     var in2 = try e.layoutInlineLines(std.testing.failing_allocator, &spans, spec, 200, .word);
     defer in2.deinit();
     try std.testing.expectEqual(in_ptr, in2.cells.items.ptr);
+}
+
+test "shared glyph storage survives resize and either owner releasing first" {
+    if (comptime !Atlas.shared) return error.SkipZigTest;
+    const t = std.testing;
+    const r = try R.open(null, 64, 64, 1);
+    defer r.close();
+    for ([_]u32{ 1, 4 }) |bpp| {
+        var at: Atlas = .{ .width = 16, .height = 16, .bpp = bpp };
+        defer at.releasePixels(t.allocator);
+        const first = try at.reserve(t.allocator, 3, 4);
+        const pos = (first[0] + first[1] * at.width) * bpp;
+        at.pixels[pos] = 91;
+        try at.flush(r);
+        const old = at.handle;
+        const published = r.resources.textures.get(old).?;
+        try t.expect(published.data.ptr == at.pixels.ptr);
+        const next = try at.reserve(t.allocator, 4, 4);
+        const off = (next[0] + next[1] * at.width) * bpp;
+        at.pixels[off] = 127;
+        try at.flush(r);
+        try t.expectEqual(old, at.handle);
+        try t.expectEqual(published.revision, r.resources.textures.get(old).?.revision);
+        try t.expectEqual(127, published.data[off]);
+        _ = try at.reserve(t.allocator, 8, 40);
+        try t.expect(published.data.ptr != at.pixels.ptr);
+        try t.expectEqual(91, published.data[pos]);
+        try t.expectEqual(127, at.pixels[off]);
+        try at.flush(r);
+        try t.expect(at.handle != old and !r.resources.textures.contains(old));
+        if (bpp == 1) {
+            try r.resources.drop(at.handle);
+            try t.expectEqual(91, at.pixels[pos]);
+        } else {
+            at.releasePixels(t.allocator);
+            try t.expectEqual(127, r.resources.textures.get(at.handle).?.data[off]);
+        }
+    }
 }

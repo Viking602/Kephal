@@ -155,6 +155,7 @@ pub fn stepZoom(current: f64, dir: i32) f64 {
 pub fn isUrlAllowed(url: []const u8) bool {
     if (url.len == 0) return false;
     if (std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) return true;
+    if (shared.origin.isLocalFileUrl(url)) return true;
     if (std.mem.startsWith(u8, url, "kephal-preview://")) return true;
     if (std.ascii.eqlIgnoreCase(url, "about:blank")) return true;
     return false;
@@ -2149,7 +2150,8 @@ test "BrowserManager policy gate, tab lifecycle, and state serialization" {
     var bm = try BrowserManager.init(a, ":memory:", "");
     defer bm.deinit();
 
-    try std.testing.expectError(error.UrlBlockedByPolicy, bm.openTab("t1", "file:///etc/passwd"));
+    try std.testing.expectError(error.UrlBlockedByPolicy, bm.openTab("t1", "file://server/share"));
+    try std.testing.expectError(error.UrlBlockedByPolicy, bm.openTab("t1", "javascript:alert(1)"));
     const id = try bm.openTab("t1", "https://example.com");
     try std.testing.expectEqual(@as(u64, 1), id);
     const js = try bm.stateJsonAlloc();

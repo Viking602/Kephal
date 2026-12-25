@@ -2320,6 +2320,28 @@ pub const Daemon = struct {
         return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
     }
 
+    fn codexParent(self: *Daemon, a: Allocator, io: std.Io, run_id: []const u8) ![]const u8 {
+        // First turns may not have persisted a ProviderID yet. Copy the live
+        // binding while protected, and release both locks before any file I/O.
+        {
+            self.pid_mu.lockUncancelable(io);
+            defer self.pid_mu.unlock(io);
+            if (self.active_controls.getPtr(run_id)) |ctrl| {
+                if (ctrl.target != .codex) return "";
+                return a.dupe(u8, ctrl.codex_thread_id);
+            }
+        }
+        const raw = blk: {
+            self.actor_mu.lockUncancelable(io);
+            defer self.actor_mu.unlock(io);
+            break :blk (try self.store.getRunJsonAlloc(run_id)) orelse return "";
+        };
+        defer self.allocator.free(raw);
+        const Binding = struct { Runtime: []const u8 = "", ProviderID: []const u8 = "" };
+        const run = try std.json.parseFromSliceLeaky(Binding, a, raw, shared.protocol.parse_options);
+        return if (std.mem.eql(u8, run.Runtime, "codex")) run.ProviderID else "";
+    }
+
     fn historyPage(store: *Store, h: shared.protocol.HistoryParams) !RpcResult {
         const a = store.allocator;
         const limit = if (h.Limit > 0) h.Limit else 240;
@@ -2364,13 +2386,22 @@ pub const Daemon = struct {
         // A complete history can span hundreds of MiB of JSON. Use this
         // connection's RPC thread and a private WAL snapshot. Never hold the
         // actor lock while reading or compressing a disk-backed conversation.
-        if (is_v2 and std.mem.eql(u8, method, "history") and params_json.len != 0 and
+        if (std.mem.eql(u8, method, "history") and params_json.len != 0 and
             !std.mem.eql(u8, params_json, "null"))
         {
             const params = try shared.protocol.parse(shared.protocol.HistoryParams, a, params_json);
             defer params.deinit();
             const h = params.value;
-            if (h.Whole orelse false) {
+            if (h.CodexParentRunID) |run_id| {
+                if (run_id.len == 0 or h.ThreadID.len == 0 or h.Compact or (h.Whole orelse false)) return error.InvalidParams;
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const temp = scratch.allocator();
+                const parent = try self.codexParent(temp, io, run_id);
+                const page = try @import("../runtime/codex_history.zig").history(temp, io, self.data_dir, parent, h);
+                return .{ .codec = .json, .body = try std.json.Stringify.valueAlloc(a, page, .{ .emit_null_optional_fields = false }) };
+            }
+            if (is_v2 and (h.Whole orelse false)) {
                 if (h.Before <= 0 or h.ThreadID.len == 0) return error.InvalidParams;
                 if (std.mem.eql(u8, self.data_dir, ":memory:")) {
                     self.actor_mu.lockUncancelable(io);
@@ -2379,7 +2410,7 @@ pub const Daemon = struct {
                 }
                 return .{ .codec = .raw_bytes, .body = try Store.readHistory(a, self.data_dir, h.ThreadID, h.Before, h.Summaries orelse false) };
             }
-            if (h.Compact and h.Before > 0 and !std.mem.eql(u8, self.data_dir, ":memory:")) {
+            if (is_v2 and h.Compact and h.Before > 0 and !std.mem.eql(u8, self.data_dir, ":memory:")) {
                 // Keep the connection for SQLite's page cache. Never pin a WAL
                 // snapshot across RPCs, idle time or pipe writes.
                 self.history_mu.lockUncancelable(io);
@@ -6850,4 +6881,68 @@ test "hasWatchdogExternalBlocker detects pending approvals (excluding self card)
     try std.testing.expect(d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", "wd-card-1"));
     try d.store.updateTaskJson("task-sub-1", "{\"ID\":\"task-sub-1\",\"State\":\"completed\"}");
     try std.testing.expect(!d.hasWatchdogExternalBlocker(parent.value.ID, "r-parent", "wd-card-1"));
+}
+
+test "native Codex child history verifies the run, skips inherited context and returns visible messages and matching tools" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const d = try Daemon.init(a, dir, "test", "release:1:1", "/tmp/kephal-test");
+    defer d.deinit();
+    try d.store.upsertProject("p", "/repo", "{\"ID\":\"p\"}");
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "", "{\"ID\":\"t\",\"ProjectID\":\"p\"}", "{}");
+    try d.store.upsertRun("run", "t", "completed", 1,
+        \\{"ID":"run","Runtime":"codex","ProviderID":"parent"}
+    , "{}");
+    const path = "runtime-profiles/codex/home/sessions/2026/12/23";
+    try tmp.dir.createDirPath(t.io, path);
+    const data =
+        \\{"type":"session_meta","payload":{"id":"01a2a610-1234-7000-8000-000000000001","parent_thread_id":"parent","forked_from_id":"parent","subagent_history_start_ordinal":2,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","agent_path":"/root/ui"}}}}}
+        \\{"type":"session_meta","payload":{"id":"parent"}}
+        \\{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"inherited"}]}}
+        \\{"type":"response_item","payload":{"type":"agent_message","recipient":"/root/ui","content":[{"type":"text","text":"Check UI"},{"type":"encrypted_content","text":"opaque"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"text","text":"hidden"}]}}
+        \\{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"ls","call_id":"a"}}
+        \\{"type":"response_item","payload":{"type":"function_call","name":"read","arguments":"{}","call_id":"b"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"b","output":"second"}}
+        \\{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"a","output":"first"}}
+        \\{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done"}}
+        \\{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Done"}]}}
+        \\{"type":"response_item","payload":
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path ++ "/rollout-2026-12-23T19-00-00-01a2a610-1234-7000-8000-000000000001.jsonl", .data = data });
+    var query = shared.protocol.HistoryParams{ .ThreadID = "01a2a610-1234-7000-8000-000000000001", .CodexParentRunID = "run" };
+    const Check = struct {
+        fn page(daemon: *Daemon, params: shared.protocol.HistoryParams) !std.json.Parsed(shared.protocol.History) {
+            const json = try std.json.Stringify.valueAlloc(t.allocator, params, .{});
+            defer t.allocator.free(json);
+            const res = try daemon.dispatchRpc("history", "", json, true);
+            defer res.deinit(t.allocator);
+            return shared.protocol.parse(shared.protocol.History, t.allocator, res.body);
+        }
+    };
+    const page = try Check.page(d, query);
+    defer page.deinit();
+    const rows = page.value.Entries.?;
+    try t.expectEqual(4, rows.len);
+    try t.expectEqualStrings("Check UI", rows[0].Text);
+    try t.expectEqualStrings("first", rows[1].OutputHead);
+    try t.expectEqualStrings("second", rows[2].OutputHead);
+    try t.expectEqualStrings("Done", rows[3].Text);
+    try t.expectEqual(.final_answer, rows[3].Phase.?);
+    try t.expectEqual(data.len, page.value.CodexBytes.?);
+    query.CodexKnownBytes = data.len;
+    const unchanged = try Check.page(d, query);
+    defer unchanged.deinit();
+    try t.expect(unchanged.value.Entries == null and unchanged.value.CodexBytes == data.len);
+    try d.store.upsertRun("other", "t", "completed", 2,
+        \\{"ID":"other","Runtime":"codex","ProviderID":"not-parent"}
+    , "{}");
+    query.CodexParentRunID = "other";
+    const other = try Check.page(d, query);
+    defer other.deinit();
+    try t.expect(other.value.Entries == null and other.value.CodexBytes == null);
 }

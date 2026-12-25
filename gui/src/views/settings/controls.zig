@@ -8,8 +8,9 @@ pub const num = ui.scene.number;
 
 pub fn numericLabel(c: *w.UiContext, r: Rect, value: m.Str, px: f32, color: w.Color) !void {
     const q = c.pixels(r);
-    var line = try c.text.layoutLines(c.temp(), value, .{ .px = px * c.scale, .weight = .semibold, .tnum = true }, q[2], .none, true);
-    defer line.deinit();
+    var line_ref = try c.text.layoutLinesReadOnly(c.temp(), value, .{ .px = px * c.scale, .weight = .semibold, .tnum = true }, q[2], .none, true);
+    defer line_ref.deinit();
+    const line = line_ref.get().*;
     try line.emitGlyphs(c.scene, q[0] + (q[2] - line.metrics.width) / 2, q[1] + (q[3] - line.line_height) / 2, color);
 }
 
@@ -25,10 +26,14 @@ pub fn centered(view: Rect, width: f32, height: f32) Rect {
 /// Quiet shell chrome, with the keyboard focus ring inside the hit target.
 pub fn shellButton(c: *w.UiContext, key: u64, r: Rect) !w.Interaction {
     const input = try c.control(key, r, true);
+    const press = try w.ButtonPress.begin(c, key, input);
+    defer press.apply(c, r);
+    press.trackPointer(c, r);
+    const radius = r.h * 0.5;
     const target: f64 = if (input.pressed) 1.0 else if (input.hovered) 0.65 else 0.0;
     const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
     const pal = c.palette;
-    const hover_bg = if (pal.glass_level <= 0.005) pal.surface_hover else ui.theme.withAlpha(white, if (pal.dark) 0.085 else 0.60);
+    const hover_bg = if (pal.glass_level <= 0.005) pal.surface_hover else ui.theme.withAlpha(white, if (pal.dark) 0.085 else 0.64);
     const fill = if (t <= 0.005)
         @as(w.Color, @splat(0))
     else if (t <= 0.65)
@@ -36,7 +41,8 @@ pub fn shellButton(c: *w.UiContext, key: u64, r: Rect) !w.Interaction {
     else
         ui.theme.mix(hover_bg, pal.surface_pressed, (t - 0.65) / 0.35);
     const edge = if (input.focused and c.focus_visible) pal.focus else @as(w.Color, @splat(0));
-    try c.border(r, 8, fill, edge, 1 / c.scale);
+    try c.border(r, radius, fill, edge, 1 / c.scale);
+    try press.lens(c, r, radius, 0);
     return input;
 }
 const white = ui.theme.hex(0xffffff);
@@ -80,15 +86,20 @@ pub fn glassCard(c: *w.UiContext, card: Rect) !void {
 pub fn glassCardRadius(c: *w.UiContext, card: Rect, radius: f32) !void {
     const pal = c.palette;
     var shadow = c.pixels(card);
-    shadow[1] += 2 * c.scale;
+    shadow[1] += 2.5 * c.scale;
     const sh_col = ui.glass.glassCardShadow(pal);
-    try c.scene.shadow(shadow, radius * c.scale, sh_col, 5 * c.scale, c.pixels(card), false);
-    try c.border(card, radius, glassFill(pal, 0.50, 0.44), rim(pal), 1 / c.scale);
+    try c.scene.shadow(shadow, radius * c.scale, sh_col, 6 * c.scale, c.pixels(card), false);
+    try c.border(card, radius, glassFill(pal, 0.52, 0.44), rim(pal), 1 / c.scale);
     const level = std.math.clamp(pal.glass_level, 0, 1);
     if (level > 0.005) {
         const mult: f32 = if (level <= 0.60) level / 0.60 else 1.0 + 0.18 * (level - 0.60) / 0.40;
-        const top_a: f32 = (if (pal.dark) @as(f32, 0.036) else 0.20) * mult;
-        const spec_a: f32 = (if (pal.dark) @as(f32, 0.11) else 0.66) * mult;
+        // Molded inner specular cushion rim (`apple-glass-calendar-lens` / `apple-glass-split-sidebar`).
+        if (card.w > 20 and card.h > 20) {
+            const inner = card.inset(.all(0.9));
+            try c.border(inner, @max(1, radius - 0.9), @splat(0), ui.theme.withAlpha(white, (if (pal.dark) @as(f32, 0.06) else 0.52) * mult), 1 / c.scale);
+        }
+        const top_a: f32 = (if (pal.dark) @as(f32, 0.042) else 0.24) * mult;
+        const spec_a: f32 = (if (pal.dark) @as(f32, 0.13) else 0.72) * mult;
         try ui.glass.paintGlassOpticalSheen(c, card, radius, ui.theme.withAlpha(white, top_a), ui.theme.withAlpha(white, spec_a));
     }
 }
@@ -136,44 +147,30 @@ pub fn accentButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon:
     if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
     const clickable = enabled and !loading;
     const input = if (clickable) try c.control(key, r, true) else w.Interaction{};
-    const pal = c.palette;
-    const target: f64 = if (!clickable) 0.0 else if (input.pressed) -1.0 else if (input.hovered) 1.0 else 0.0;
-    const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
+    const press = try w.ButtonPress.begin(c, key, input);
+    defer press.apply(c, r);
+    if (clickable) press.trackPointer(c, r);
+    const radius = r.h * 0.5;
     const moving = loading and !c.scheduler.reduce_motion and !c.paused();
     const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0;
+    if (moving) c.animateAmbient();
     const alpha_mul: f32 = if (clickable or loading) 1.0 else 0.42;
-    var c0 = pal.send_grad[0];
-    var c1 = pal.send_grad[1];
+    try ui.glass.paintLiquidButton(
+        c,
+        r,
+        radius,
+        .accent,
+        clickable and input.hovered,
+        clickable and input.pressed,
+        input.focused,
+        !clickable and !loading,
+        press.lean(c, r),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
     if (loading) {
-        c0 = ui.theme.mix(c0, white, 0.05 + 0.09 * pulse);
-        c1 = ui.theme.mix(c1, white, 0.05 + 0.09 * pulse);
-    } else if (!clickable) {
-        c0 = ui.theme.withAlpha(c0, alpha_mul);
-        c1 = ui.theme.withAlpha(c1, alpha_mul);
-    } else if (t < -0.005) {
-        c0 = ui.theme.mix(c0, ui.theme.hex(0x000000), 0.10 * (-t));
-        c1 = ui.theme.mix(c1, ui.theme.hex(0x000000), 0.10 * (-t));
-    } else if (t > 0.005) {
-        c0 = ui.theme.mix(c0, white, 0.08 * t);
-        c1 = ui.theme.mix(c1, white, 0.08 * t);
+        try c.box(r, radius, ui.theme.withAlpha(white, 0.06 + 0.08 * pulse));
     }
-    const q = c.pixels(r);
-    if (clickable or loading) {
-        var sh = q;
-        sh[1] += 2 * c.scale;
-        try c.scene.shadow(sh, 8 * c.scale, ui.theme.withAlpha(pal.send_grad[0], 0.32), 7 * c.scale, q, false);
-    }
-    const dx = @sin(135.0 * std.math.pi / 180.0);
-    const dy = -@cos(135.0 * std.math.pi / 180.0);
-    const half = (@abs(q[2] * dx) + @abs(q[3] * dy)) / 2;
-    const cx = q[0] + q[2] / 2;
-    const cy = q[1] + q[3] / 2;
-    try c.scene.gradient(q, 8 * c.scale, false, .{ cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half }, &.{
-        .{ .at = 0, .color = c0 },
-        .{ .at = 1, .color = c1 },
-    });
-    if (r.w > 4) try c.box(rect(r.x + 2, r.y + 0.5, r.w - 4, 1), 0.5, ui.theme.withAlpha(white, 0.24 * alpha_mul));
-    if (input.focused and c.focus_visible) try c.border(r, 8, @splat(0), pal.focus, 1.5);
     const ink = ui.theme.withAlpha(white, alpha_mul);
     try paintButtonContent(c, r, label, icon, ink, ink, loading);
     return input.clicked;
@@ -188,7 +185,8 @@ pub fn settingsGlassButton(c: *w.UiContext, key: u64, area: Rect, label: m.Str, 
 }
 pub fn settingsGlassButtonState(c: *w.UiContext, key: u64, area: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
     const width = @min(area.w, try buttonWidth(c, label, icon orelse (if (loading) w.IconId.loader_circle else null)));
-    const r = rect(area.right() - width, area.y + (area.h - 28) / 2, width, 28);
+    const h = @min(area.h, w.ControlMetrics.regular);
+    const r = rect(area.right() - width, area.y + (area.h - h) / 2, width, h);
     return glassButtonState(c, key, r, label, icon, enabled, loading);
 }
 /// Sleek animated indeterminate shimmer track shown beneath active settings operations.
@@ -225,31 +223,33 @@ pub fn glassButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: 
     if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
     const clickable = enabled and !loading;
     const input = if (clickable) try c.control(key, r, true) else w.Interaction{};
+    const press = try w.ButtonPress.begin(c, key, input);
+    defer press.apply(c, r);
+    if (clickable) press.trackPointer(c, r);
+    const radius = r.h * 0.5;
     const pal = c.palette;
     const target: f64 = if (!clickable) 0.0 else if (input.pressed) 1.0 else if (input.hovered) 0.7 else 0.0;
     const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
     const hov = @min(@as(f32, 1.0), t / 0.7);
-    const prs = @max(@as(f32, 0.0), (t - 0.7) / 0.3);
-    const rest_fill = glassFill(pal, 0.64, 0.48);
-    const hov_fill = glassFill(pal, 0.84, 0.64);
     const moving = loading and !c.scheduler.reduce_motion and !c.paused();
     const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0;
-    const base_fill = if (loading)
-        ui.theme.mix(rest_fill, pal.accent_surface, 0.35 + 0.25 * pulse)
-    else if (!clickable)
-        glassFill(pal, 0.44, 0.36)
-    else
-        ui.theme.mix(rest_fill, hov_fill, hov);
-    const fill = if (prs > 0.005) ui.theme.mix(base_fill, pal.surface_pressed, 0.35 * prs) else base_fill;
-    const edge = if (input.focused and c.focus_visible)
-        pal.focus
-    else if (loading)
-        ui.theme.withAlpha(pal.accent, 0.34 + 0.22 * pulse)
-    else if (!clickable)
-        pal.border_subtle
-    else
-        ui.theme.mix(rim(pal), pal.border_strong, hov);
-    try c.border(r, 8, fill, edge, 1 / c.scale);
+    if (moving) c.animateAmbient();
+    try ui.glass.paintLiquidButton(
+        c,
+        r,
+        radius,
+        .glass,
+        clickable and input.hovered,
+        clickable and input.pressed,
+        input.focused,
+        !clickable and !loading,
+        press.lean(c, r),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
+    if (loading) {
+        try c.border(r, radius, ui.theme.withAlpha(pal.accent_surface, 0.35 + 0.25 * pulse), ui.theme.withAlpha(pal.accent, 0.34 + 0.22 * pulse), 1 / c.scale);
+    }
     const icon_ink = if (loading) pal.accent else if (!clickable) pal.text_subtle else ui.theme.mix(pal.icon_muted, pal.accent, hov);
     const label_ink = if (clickable or loading) pal.text else pal.text_subtle;
     try paintButtonContent(c, r, label, icon, icon_ink, label_ink, loading);
@@ -258,13 +258,18 @@ pub fn glassButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: 
 pub fn dangerGlassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
     if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
     const input = if (enabled) try c.control(key, r, true) else w.Interaction{};
+    const press = try w.ButtonPress.begin(c, key, input);
+    defer press.apply(c, r);
+    if (enabled) press.trackPointer(c, r);
+    const radius = r.h * 0.5;
     const pal = c.palette;
     const target: f64 = if (!enabled) 0.0 else if (input.pressed) 1.0 else if (input.hovered) 0.7 else 0.0;
     const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
-    const fill = if (!enabled) glassFill(pal, 0.4, 0.3) else ui.theme.withAlpha(pal.danger, 0.08 + 0.12 * t);
-    const edge = if (input.focused and c.focus_visible) pal.focus else ui.theme.withAlpha(pal.danger, if (enabled) 0.42 + 0.16 * t else 0.18);
+    try ui.glass.paintLiquidButton(c, r, radius, .glass, enabled and input.hovered, enabled and input.pressed, input.focused, !enabled, press.lean(c, r), std.math.clamp(press.amount, 0, 1), press.light);
+    const fill = if (!enabled) @as(w.Color, @splat(0)) else ui.theme.withAlpha(pal.danger, 0.07 + 0.11 * t);
+    const edge = if (input.focused and c.focus_visible) pal.focus else ui.theme.withAlpha(pal.danger, if (enabled) 0.38 + 0.18 * t else 0.18);
     const ink = if (enabled) pal.danger else pal.text_subtle;
-    try c.border(r, 8, fill, edge, 1 / c.scale);
+    try c.border(r, radius, fill, edge, 1 / c.scale);
     try paintButtonContent(c, r, label, icon, ink, ink, false);
     return input.clicked;
 }
@@ -280,8 +285,9 @@ pub fn draftFooter(p: *Pane, key: u64, reset_key: u64, save_key: u64, reset_labe
     const save = if (saving) s.local("Saving…", "正在保存…") else s.local("Save & apply", "保存并应用");
     const sw = @min(foot.w * 0.44, try buttonWidth(c, save, .save));
     const rw = @min(foot.w * 0.32, try buttonWidth(c, reset_label, .rotate_ccw));
-    const save_r = rect(foot.right() - sw, foot.y + 13, sw, 28);
-    const reset_r = rect(save_r.x - 8 - rw, save_r.y, rw, 28);
+    const h = w.ControlMetrics.regular;
+    const save_r = rect(foot.right() - sw, foot.y + @round((foot.h - h) / 2), sw, h);
+    const reset_r = rect(save_r.x - w.ControlMetrics.glass_gap - rw, save_r.y, rw, h);
     try c.box(rect(foot.x + 3, foot.y + 23.5, 7, 7), 3.5, c.palette.warning);
     try c.labelWeight(rect(foot.x + 17, foot.y + 13, reset_r.x - foot.x - 23, 28), if (saving) save else s.local("Unsaved changes", "有未保存的更改"), 12, w.numericWeight(540), if (saving) c.palette.text_muted else c.palette.warning, false);
     if (try glassButton(c, reset_key, reset_r, reset_label, .rotate_ccw, !saving)) return .reset;
@@ -305,8 +311,9 @@ pub fn parseHexRgb(raw: m.Str) ?[3]u8 {
 pub fn wrapNote(p: *Pane, text: m.Str, color: w.Color) !void {
     if (text.len == 0) return;
     const c = p.f.c;
-    var lines = try c.text.layoutLines(c.temp(), text, .{ .px = 12 * c.scale }, @max(1, p.body.w * c.scale), .word, false);
-    defer lines.deinit();
+    var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), text, .{ .px = 12 * c.scale }, @max(1, p.body.w * c.scale), .word, false);
+    defer lines_ref.deinit();
+    const lines = lines_ref.get().*;
     const h = @max(18, lines.metrics.height / c.scale);
     const r = p.row(h);
     if (!r.intersect(p.view).isEmpty()) try lines.emitGlyphs(c.scene, r.x * c.scale, r.y * c.scale, color);
@@ -333,8 +340,9 @@ pub fn banner(p: *Pane, text: m.Str, tone: w.Tone) !void {
         else => pal.surface,
     };
     const inner_w = @max(1, p.body.w - 24);
-    var lines = try c.text.layoutLines(c.temp(), text, .{ .px = 12 * c.scale }, inner_w * c.scale, .word, false);
-    defer lines.deinit();
+    var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), text, .{ .px = 12 * c.scale }, inner_w * c.scale, .word, false);
+    defer lines_ref.deinit();
+    const lines = lines_ref.get().*;
     const h = @max(32, lines.metrics.height / c.scale + 16);
     const r = p.row(h);
     if (r.intersect(p.view).isEmpty()) return;
@@ -362,9 +370,12 @@ pub fn modelPicker(p: *Pane, key: u64, anchor: Rect, value: m.ModelChoice, empty
 }
 pub fn pickerReset(c: *w.UiContext, key: u64, r: Rect, label: m.Str) !bool {
     const hit = try c.control(key, r, true);
-    try c.border(r, 13, if (hit.hovered) ui.glass.glassHoverBg(c.palette) else ui.glass.glassControlBg(c.palette, false), if (hit.hovered) ui.glass.glassHoverBorder(c.palette) else rim(c.palette), 1);
+    const press = try w.ButtonPress.begin(c, key, hit);
+    defer press.apply(c, r);
+    press.trackPointer(c, r);
+    try ui.glass.paintLiquidButton(c, r, r.h * 0.5, .glass, hit.hovered, hit.pressed, hit.focused, false, press.lean(c, r), std.math.clamp(press.amount, 0, 1), press.light);
     try c.icon(.rotate_ccw, rect(r.x + 8, r.y + (r.h - 11) / 2, 11, 11), c.palette.icon_muted);
-    try c.labelWeight(r.inset(.{ .left = 20, .right = 5 }), label, 11, w.numericWeight(520), c.palette.text_muted, true);
+    try c.labelWeight(r.inset(.{ .left = 20, .right = 6 }), label, 11, w.numericWeight(520), c.palette.text_muted, true);
     return hit.clicked;
 }
 pub fn button(f: *m.Frame, key: u64, r: Rect, label: m.Str, variant: w.ButtonVariant, action: m.SettingsAction) !void {
@@ -646,8 +657,9 @@ pub const Pane = struct {
         const stacked = p.body.w < width + 140;
         const cw = @min(p.body.w, width);
         const tw = if (stacked) p.body.w else p.body.w - cw - 18;
-        var lines = try c.text.layoutLines(c.temp(), desc, .{ .px = 12 * c.scale }, @max(1, tw * c.scale), .word, false);
-        defer lines.deinit();
+        var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), desc, .{ .px = 12 * c.scale }, @max(1, tw * c.scale), .word, false);
+        defer lines_ref.deinit();
+        var lines = lines_ref.get().*;
         lines.line_height = 12 * 1.45 * c.scale;
         const th = 19 + (if (desc.len > 0) 3 + num(lines.metrics.line_count) * 12 * 1.45 else 0);
         const h = if (stacked) th + 8 + height else @max(th, height);
@@ -695,23 +707,14 @@ pub const Pane = struct {
         return p.toggleAt(key, try p.field(text), value);
     }
     pub fn toggleAt(p: *Pane, key: u64, r: Rect, value: bool) !?bool {
-        if (r.intersect(p.view).isEmpty()) return null;
-        const res = try w.switchToggle(p.f.c, key, rect(r.right() - 32, r.y + (r.h - 18) / 2, 32, 18), value);
-        return if (res.changed) res.checked else null;
+        return p.toggleAtEnabled(key, r, value, true);
     }
     pub fn toggleAtEnabled(p: *Pane, key: u64, r: Rect, value: bool, enabled: bool) !?bool {
         if (r.intersect(p.view).isEmpty()) return null;
-        if (enabled) return p.toggleAt(key, r, value);
-        const c = p.f.c;
-        const pal = c.palette;
-        const sw = rect(r.right() - 32, r.y + (r.h - 18) / 2, 32, 18);
-        _ = try c.control(key, sw, false);
-        const track = ui.theme.withAlpha(pal.border_strong, if (pal.dark) 0.35 else 0.45);
-        const thumb = ui.theme.withAlpha(pal.text_subtle, if (pal.dark) 0.45 else 0.55);
-        try c.border(sw, 9, track, pal.border_subtle, 1 / c.scale);
-        const tx = if (value) sw.right() - 16 else sw.x + 2;
-        try c.box(rect(tx, sw.y + 2, 14, 14), 7, thumb);
-        return null;
+        const h = @min(r.h, w.ControlMetrics.regular);
+        const sw = rect(r.right() - @min(41, r.w), r.y + (r.h - h) / 2, @min(41, r.w), h);
+        const res = try w.switchToggleEnabled(p.f.c, key, sw, value, enabled);
+        return if (res.changed) res.checked else null;
     }
     pub fn percent(p: *Pane, key: u64, text: m.Str, value: i32) !?u8 {
         const r = try p.field(text);
@@ -725,8 +728,9 @@ pub const Pane = struct {
         const percent_value: u8 = @intFromFloat(@round(res.value * 100));
         const pct_r = rect(r.right() - bw, r.y, bw, r.h);
         const txt = try p.f.fmt("{d}%", .{percent_value});
-        var lines = try c.text.layoutLines(c.temp(), txt, .{ .px = 12 * c.scale, .weight = .semibold, .tnum = true }, 0, .none, true);
-        defer lines.deinit();
+        var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), txt, .{ .px = 12 * c.scale, .weight = .semibold, .tnum = true }, 0, .none, true);
+        defer lines_ref.deinit();
+        const lines = lines_ref.get().*;
         const tx = pct_r.right() * c.scale - lines.metrics.width;
         const ty = pct_r.y * c.scale + (pct_r.h * c.scale - lines.metrics.height) / 2;
         try lines.emitGlyphs(c.scene, tx, ty, c.palette.text_muted);

@@ -309,6 +309,7 @@ pub const Reports = struct {
         const root = (try t.payload(a, row.Text)).root;
         if (t.nameIs(row.Title, "subAgentActivity")) {
             data.status = statusOf(t.string(root, &.{"kind"}), live);
+            data.summary = b.fallback(output(root, 0), data.summary);
             data.ended_at = b.fallback(row.EndedAt, row.StartedAt);
             return;
         }
@@ -481,13 +482,23 @@ pub const DrawerState = struct {
     /// Owned copy of the child thread ID currently desired by the open Side Chat panel (observed by Desktop).
     wanted_child_thread_buf: [160]u8 = undefined,
     wanted_child_thread_len: usize = 0,
+    native_run_buf: [160]u8 = undefined,
+    native_run_len: usize = 0,
+    native_running: bool = false,
+    child_unavailable: bool = false,
+
+    pub fn wantedNativeRun(self: *const DrawerState) []const u8 {
+        return self.native_run_buf[0..self.native_run_len];
+    }
 
     pub fn wantedChildThread(self: *const DrawerState) []const u8 {
         return self.wanted_child_thread_buf[0..self.wanted_child_thread_len];
     }
 
     pub fn setWantedChildThread(self: *DrawerState, id: []const u8) void {
-        const n = @min(id.len, self.wanted_child_thread_buf.len);
+        self.native_run_len = 0;
+        self.native_running = false;
+        const n = if (id.len <= self.wanted_child_thread_buf.len) id.len else 0;
         if (n > 0) @memcpy(self.wanted_child_thread_buf[0..n], id[0..n]);
         self.wanted_child_thread_len = n;
     }
@@ -534,7 +545,7 @@ pub const DrawerState = struct {
     fn showList(self: *DrawerState) void {
         if (self.selected_key != 0) self.highlighted_key = self.selected_key;
         self.selected_key = 0;
-        self.wanted_child_thread_len = 0;
+        self.setWantedChildThread("");
     }
 
     pub fn setOpen(self: *DrawerState, open: bool) void {
@@ -703,6 +714,21 @@ const SideItem = struct {
     parent_run_id: []const u8 = "",
 };
 
+// Native Codex agents have a provider thread ID but no Kephal thread.
+// They are read-only here. Never enable follow-ups against a provider ID.
+fn wantConversation(f: *const b.Frame, item: SideItem) void {
+    const d = &f.s.subagent_drawer;
+    const id = item.data.thread_id;
+    if (childThread(f, id)) |th| return d.setWantedChildThread(th.ID);
+    if (id.len == 0 or b.same(id, f.store.active_thread) or item.parent_run_id.len == 0 or item.parent_run_id.len > d.native_run_buf.len) return;
+    const e = f.store.timeline[item.entry_index orelse return];
+    if (!t.nameIs(e.Title, "subAgentActivity") and !t.nameIs(e.Title, "collab:spawnAgent")) return;
+    d.setWantedChildThread(id);
+    @memcpy(d.native_run_buf[0..item.parent_run_id.len], item.parent_run_id);
+    d.native_run_len = item.parent_run_id.len;
+    d.native_running = inProgress(item.data);
+}
+
 fn collectItems(f: *b.Frame, a: A) ![]const SideItem {
     var list: std.ArrayList(SideItem) = .empty;
     var seen_threads: std.StringHashMapUnmanaged(void) = .empty;
@@ -848,7 +874,7 @@ fn paintDirectoryRow(f: *b.Frame, item: SideItem, row: b.R, highlighted: bool) !
         d.selected_key = item.key;
         d.highlighted_key = item.key;
         d.last_selected_key = 0;
-        if (childThread(f, data.thread_id)) |th| d.setWantedChildThread(th.ID);
+        wantConversation(f, item);
         c.requestFrame();
     }
 }
@@ -1314,9 +1340,7 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
         }
         const child_th = childThread(f, active.data.thread_id);
         const child_run = if (child_th) |th| activeChildRun(f, th.ID) else null;
-        if (d.open or !show_close) {
-            if (child_th) |th| d.setWantedChildThread(th.ID);
-        }
+        if (d.open or !show_close) wantConversation(f, active);
 
         // Open in main view button (when backed by a real child thread)
         if (child_th) |th| {
@@ -1423,8 +1447,17 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
             const start_y = body.y + 12 - painted_scroll;
 
             const side_entries = try resolveSideEntries(f, c.temp(), active);
+            const empty_hint = if (d.native_run_len == 0) "" else if (!f.store.connected)
+                f.s.tr("Reconnect to load this subagent’s conversation.", "重新连接后可加载子智能体对话。")
+            else if (d.child_unavailable and b.same(d.child_thread_id, active.data.thread_id))
+                f.s.tr("The local Codex conversation is unavailable.", "本地 Codex 子会话记录不可用。")
+            else if (!b.same(d.child_thread_id, active.data.thread_id))
+                f.s.tr("Loading subagent conversation…", "正在加载子智能体对话…")
+            else
+                "";
             const conv_h = try b.chat.paintSideConversation(f, active.key, rect(body.x + pad_x, start_y, content_w, 0), .{
                 .entries = side_entries,
+                .empty_hint = empty_hint,
                 .runtime = rt,
                 .running = is_running,
                 .started_at = active.data.started_at,
@@ -1590,6 +1623,15 @@ test "Codex child state follows native activity by run and agent thread, not the
     try tester.click(queue_row.x + queue_row.w / 2, queue_row.y + queue_row.h / 2);
     try tester.frame();
     try testing.expectEqual(queue_key, work.subagent_drawer.selected_key);
+    try testing.expectEqualStrings("queue", work.subagent_drawer.wantedChildThread());
+    try testing.expectEqualStrings("r", work.subagent_drawer.wantedNativeRun());
+    try testing.expect(work.subagent_drawer.native_running);
+    try testing.expect(childThread(&f, "queue") == null);
+    work.subagent_drawer.child_thread_id = "queue";
+    work.subagent_drawer.child_entries = &.{.{ .Kind = "assistant", .Text = "Child reply" }};
+    const selected = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(0, (try resolveSideEntries(&f, tester.ctx.temp(), selected[0])).len);
+    try testing.expectEqualStrings("Child reply", (try resolveSideEntries(&f, tester.ctx.temp(), selected[1]))[0].Text);
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
         \\"CutoffSeq":7,"TimelineDelta":true,"Timeline":[
         \\{"ID":"e","RunID":"r","Seq":7,"Kind":"tool","Title":"subAgentActivity","Status":"completed","Text":"{\"kind\":\"interrupted\",\"agentThreadId\":\"queue\"}"}]}
@@ -1600,6 +1642,7 @@ test "Codex child state follows native activity by run and agent thread, not the
     try testing.expectEqual(Status.completed, done[0].data.status);
     try testing.expectEqualStrings("2026-12-17T00:01:00Z", done[0].data.ended_at);
     try testing.expectEqual(Status.interrupted, done[1].data.status);
+    try testing.expect(!work.subagent_drawer.native_running);
     try testing.expectEqual(queue_key, work.subagent_drawer.selected_key);
     try testing.expectEqual(0, work.timeline.live_agents.running);
     try testing.expect(!work.subagent_drawer.stats(&store).running);

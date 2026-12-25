@@ -50,11 +50,16 @@ const fake_gh =
     \\printf '%s\n' "$*" >> "$dir/gh.log"
     \\case "$*" in *denied*) echo "HTTP 401: Bad credentials" >&2; exit 1;; esac
     \\case "$1 $2" in
-    \\  "api graphql") case "$*" in *pullRequest\(number*) cat "$dir/pr.json";; *) echo '{"data":{}}';; esac ;;
+    \\  "api graphql") case "$*" in
+    \\    *pullRequest\(number*) cat "$dir/pr.json" ;;
+    \\    *issue\(number*number=3*) echo '{"data":{"repository":{"nameWithOwner":"acme/kephal","issue":{"number":3,"body":"Full issue","comments":{"nodes":[{"body":"Reply"}]},"closedByPullRequestsReferences":{"nodes":[{"number":42,"url":"https://github.com/acme/kephal/pull/42"}]}}}}}' ;;
+    \\    *) echo '{"data":{}}' ;;
+    \\  esac ;;
     \\  "api user") echo octocat ;;
     \\  "pr create") echo "https://github.com/acme/kephal/pull/77" ;;
     \\  "run view") i=0; while [ $i -lt 1200 ]; do echo "FAIL: TestFoo"; i=$((i+1)); done ;;
     \\  "issue view") cat "$dir/issue.json" ;;
+    \\  "pr view") echo '{"number":42,"title":"Add dock","headRefName":"feat/pr-dock"}' ;;
     \\  "pr list") [ -e "$dir/unauth-pr-list" ] && { echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }; cat "$dir/prs.json" ;;
     \\  "issue list") [ -e "$dir/fail-issue-list" ] && { echo "boom" >&2; exit 1; }; cat "$dir/issues.json" ;;
     \\esac
@@ -189,7 +194,6 @@ test "github PR methods call gh with the repo of the project" {
     const env = try Env.create(std.testing.allocator);
     defer env.destroy();
 
-
     try env.expectReply("github.pr.comment", "\"Number\":42,\"Body\":\" Fixed! \"", .{}, &.{"\"OK\":true"});
     try env.expectLog(&.{"pr comment 42 -R acme/kephal --body=Fixed!"});
     try env.expectReply("github.pr.comment", "\"Number\":42,\"Body\":\"Done\",\"ReplyThreadID\":\"PRRT_1\"", .{}, &.{"\"OK\":true"});
@@ -257,6 +261,23 @@ test "github issue methods call gh and a project without a GitHub remote fails c
     const other = try env.openProject(plain, "Plain");
     a.free(env.project_id);
     env.project_id = other;
+}
+
+test "github details use the same resolved gh as the list even outside PATH" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const env = try Env.create(std.testing.allocator);
+    defer env.destroy();
+
+    // Only gh.resolveBinAlloc knows about the fake executable in env.root.
+    try env.expectReply("github.issue.list", "", .{}, &.{"\"Number\":3"});
+    try env.expectReply("github.issue.detail", "\"Number\":3", .{}, &.{ "\"Body\":\"Full issue\"", "\"Body\":\"Reply\"", "\"RelatedPRs\":[{\"Number\":42" });
+    try env.expectLog(&.{ "issue list", "api graphql", "number=3" });
+
+    // No GraphQL issue for #7. The plain view fallback must use that binary too.
+    try env.expectReply("github.issue.detail", "\"Number\":7", .{}, &.{ "\"RelatedPRs\":null", "\"Body\":\"On it\"" });
+    try env.expectLog(&.{ "api graphql", "number=7", "issue view 7 --json" });
+    try env.expectReply("github.pr.detail", "\"Number\":42", .{}, &.{"\"HeadRef\":\"feat/pr-dock\""});
+    try env.expectLog(&.{"pr view 42 --json"});
 }
 
 test "github list methods put the current-branch PR first and report gh auth state" {

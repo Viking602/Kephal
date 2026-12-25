@@ -257,18 +257,22 @@ fn compactTabs(f: *m.Frame, r: w.Rect) !void {
     try c.scene.pushClip(c.pixels(r), 0);
     defer c.scene.popClip() catch unreachable;
     try c.region(key, r, false, .default);
+    const selected = tiles[@backingInt(s.tab)];
+    const target = rect(selected.x - 6, 0, selected.w + 12, @min(28, r.h - 4));
+    const lens = try c.liquidPill(m.id("settings.compact.lens"), @backingInt(s.tab), target, true, 0.10, c.focus_visible);
+    var pill = lens.bounds;
+    pill.x += r.x - offset;
+    pill.y += r.y + (r.h - pill.h) / 2;
+    try lens.paint(c, pill, pill.h / 2, 1);
     for (groups) |group| for (group.tabs) |tab| {
         var tile = tiles[@backingInt(tab)];
         tile.x += r.x - offset;
         if (tile.intersect(r).isEmpty()) continue;
-        if ((try c.control(tabId(tab), tile, true)).clicked) try selectTab(f, tab);
+        const hit = try c.control(tabId(tab), tile.outset(.symmetric(5, 0)), true);
+        if (hit.clicked) try selectTab(f, tab);
+        if (hit.focused and c.focus_visible) try c.border(tile.outset(.symmetric(5, 0)), 12, @splat(0), c.palette.focus, 1 / c.scale);
         try c.labelWeight(tile, tab.label(s.language()), 12.5, .medium, if (tab == s.tab) c.palette.text else c.palette.text_muted, true);
     };
-    const selected = tiles[@backingInt(s.tab)];
-    var line = try c.elasticPillFor(m.id("settings.compact.underline"), @backingInt(s.tab), rect(selected.x, 0, selected.w, 2), true, 0, true);
-    line.x += r.x - offset;
-    line.y = r.bottom() - 2;
-    try c.box(line, 1, c.palette.accent);
 }
 
 const RailMeta = struct { text: m.Str = "", tone: enum { subtle, accent, online } = .subtle };
@@ -388,11 +392,12 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
         }
         if (all_rects[@backingInt(s.tab)]) |active_row| {
             const rel_r = rect(active_row.x - nav.body.x, active_row.y - nav.start, active_row.w, active_row.h);
-            var pill_r = try c.elasticPillFor(m.id("settings.rail.pill"), @backingInt(s.tab), rel_r, false, 0.05, c.focus_visible);
+            const pill_r_motion = try c.liquidPill(m.id("settings.rail.pill"), @backingInt(s.tab), rel_r, false, 0.05, c.focus_visible);
+            var pill_r = pill_r_motion.bounds;
             pill_r.x += nav.body.x;
             pill_r.y += nav.start;
             if (!pill_r.intersect(nav.view).isEmpty()) {
-                try ui.glass.paintLiquidActivePill(c, pill_r, 8, 1);
+                try pill_r_motion.paint(c, pill_r, 8, 1);
             }
         }
         for (rows[0..count]) |entry| {
@@ -485,9 +490,13 @@ fn archivedSummary(f: *m.Frame) !?m.Str {
     return try f.fmt("{d} 个项目 · {d} 个会话", .{ repos, archived });
 }
 
-fn settingsContent(f: *m.Frame, view: w.Rect) !void {
+fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
     const s = f.s;
     const c = f.c;
+    // Keep scrolling cards inside the sheet's opaque clip. Allow one physical
+    // pixel for the sheet inset, two for AA, and one for scissor rounding.
+    // Otherwise even a thin moving sheen can require a full-card mask.
+    const view = bounds.inset(.{ .bottom = 4 / c.scale });
     const compact = c.viewport.w < 840;
     const width = if (compact) @max(0, view.w - 32) else columnWidth(s.tab, view.w);
     const index = @backingInt(s.tab);
@@ -549,8 +558,9 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
     try c.labelWeight(rect(title.x, title.y, text_width, title.h), s.tab.label(s.language()), 20, w.numericWeight(650), c.palette.text, false);
     if (s.tab != .about) {
         const sub = subtitles[index];
-        var lines = try c.text.layoutLines(c.temp(), s.local(sub[0], sub[1]), .{ .px = 12.5 * c.scale }, @max(1, text_width * c.scale), .word, false);
-        defer lines.deinit();
+        var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), s.local(sub[0], sub[1]), .{ .px = 12.5 * c.scale }, @max(1, text_width * c.scale), .word, false);
+        defer lines_ref.deinit();
+        var lines = lines_ref.get().*;
         lines.line_height = 12.5 * 1.5 * c.scale;
         try lines.emitGlyphs(c.scene, pane.body.x * c.scale, pane.y * c.scale, c.palette.text_muted);
         pane.y += layout.num(lines.metrics.line_count) * 12.5 * 1.5;
@@ -630,7 +640,9 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
     try pane.endSection();
     if (s.tab != .model_providers or s.new_provider != null or pane.body.w < 620) pane.y += if (s.tab == .model_providers and s.new_provider != null) @as(f32, 28) else 16;
     if (reveal_p < 0.999) {
-        const dy = if (reveal_dir == 0) @as(f32, 0) else (1 - reveal_p) * 8 * reveal_dir * c.scale;
+        // Pure-translation directional glide + fade preserves batched TextSurfaceCache runs
+        // (sx=1, sy=1 avoids splitting every Settings glyph into individual CALayers).
+        const dy = if (reveal_dir == 0) @as(f32, 0) else (1 - reveal_p) * 10 * reveal_dir * c.scale;
         const op = if (reveal_dir == 0) reveal_p else 0.65 + 0.35 * reveal_p;
         c.scene.applyPoseAndOpacity(first_item, first_clip, if (compact) dy else 0, if (compact) 0 else dy, 1, 1, 0, 0, op);
     }
@@ -640,4 +652,31 @@ pub fn matches(text: m.Str, query: m.Str) bool {
     if (query.len > text.len) return false;
     for (0..text.len - query.len + 1) |i| if (std.ascii.eqlIgnoreCase(text[i..][0..query.len], query)) return true;
     return false;
+}
+
+test "scrolling appearance cards clear the sheet edge without large raster masks" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const state: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            _ = try paintSettingsModal(c, view, state);
+        }
+    };
+    const tester = try ui.tester.Tester.init(t.allocator, 1920, 1200, true);
+    defer tester.deinit();
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    tester.scale = 2;
+    tester.setView(Fixture.draw, &state);
+    try tester.frame();
+    for ([_]f32{ 160, 275, 540, 460, -650 }) |dy| {
+        const prev = state.pages[0].offset;
+        try tester.trackpad(600, 308, dy);
+        try tester.advance(16);
+        try t.expect(state.pages[0].offset != prev);
+        for (tester.ctx.scene.clips.items) |clip| {
+            if (clip.mask != 0) try t.expect(clip.bounds.pixels() < 128 * 1024);
+        }
+    }
 }

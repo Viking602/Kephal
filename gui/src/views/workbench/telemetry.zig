@@ -769,7 +769,8 @@ fn paintSparkDot(c: *b.C, cx: f32, cy: f32, radius: f32, angle: f32, color: Colo
     try c.box(rect(tx - core_r, ty - core_r, 2 * core_r, 2 * core_r), core_r, b.ui.theme.withAlpha(core_col, 0.96 * alpha));
 }
 
-fn ringAnimated(c: *b.C, r: b.R, pct: f32, fx: *const ContextFx, stroke: f32) !void {
+fn ringAnimated(c: *b.C, r: b.R, pct: f32, fx: *const ContextFx, placement: enum { composer, popover }) !void {
+    const stroke: f32 = if (placement == .composer) 1.8 else 2;
     if (fx.kind == .idle) return ringStroke(c, r, pct, stroke);
 
     const p = c.palette;
@@ -778,6 +779,9 @@ fn ringAnimated(c: *b.C, r: b.R, pct: f32, fx: *const ContextFx, stroke: f32) !v
     const base_fill = contextColor(p, pct);
     const relief = reliefColor(p);
     const motion_on = !c.scheduler.reduce_motion and !c.instant_transition;
+    // The inline gauge animates along its stroke. Only the detail popover
+    // has room for ripples, spark halos and scaling beyond the ring.
+    const outer_motion = motion_on and placement == .popover;
     const cx = r.x + r.w * 0.5;
     const cy = r.y + r.h * 0.5;
     const mid_r = @max(@as(f32, 1), r.h * 0.5 - stroke * 0.5);
@@ -804,7 +808,7 @@ fn ringAnimated(c: *b.C, r: b.R, pct: f32, fx: *const ContextFx, stroke: f32) !v
         .rising => {
             const u = fx.progress();
             const glow = pulseEnvelope(u, 0.18) * fx.intensity;
-            if (motion_on and u < 0.76) {
+            if (outer_motion and u < 0.76) {
                 const ur = easeOutCubic(u / 0.76);
                 const expand = 4.6 * ur;
                 const aura_r = rect(r.x - expand, r.y - expand, r.w + 2 * expand, r.h + 2 * expand);
@@ -828,17 +832,17 @@ fn ringAnimated(c: *b.C, r: b.R, pct: f32, fx: *const ContextFx, stroke: f32) !v
                     .{ .at = frac, .color = track },
                     .{ .at = 1, .color = track },
                 });
-                if (motion_on) try paintSparkDot(c, cx, cy, mid_r, frac * 2.0 * std.math.pi, base_fill, glow);
+                if (outer_motion) try paintSparkDot(c, cx, cy, mid_r, frac * 2.0 * std.math.pi, base_fill, glow);
             }
             const pop_u = std.math.clamp(u / 0.65, 0, 1);
-            const scale: f32 = if (motion_on) 1.0 + 0.10 * pulseEnvelope(pop_u, 0.25) * fx.intensity else 1.0;
+            const scale: f32 = if (outer_motion) 1.0 + 0.10 * pulseEnvelope(pop_u, 0.25) * fx.intensity else 1.0;
             if (scale != 1) c.scene.applyPoseAndOpacity(first, clips, 0, 0, scale, scale, cx * c.scale, cy * c.scale, 1);
         },
         .compacted => {
             const u = fx.progress();
             const env = pulseEnvelope(u, 0.24) * fx.intensity;
             // Phase 1: inward implosion halo pulling context inward.
-            if (motion_on and u < 0.28) {
+            if (outer_motion and u < 0.28) {
                 const ui = easeOutCubic(u / 0.28);
                 const shrink = 4.6 * (1.0 - ui);
                 const imp_r = rect(r.x - shrink, r.y - shrink, r.w + 2 * shrink, r.h + 2 * shrink);
@@ -846,7 +850,7 @@ fn ringAnimated(c: *b.C, r: b.R, pct: f32, fx: *const ContextFx, stroke: f32) !v
                 if (imp_a > 0.01) try c.border(imp_r, imp_r.h / 2, @splat(0), b.ui.theme.withAlpha(relief, imp_a), 1.25);
             }
             // Phase 2: outward fresh emerald relief ripple after rebound.
-            if (motion_on and u >= 0.22 and u < 0.90) {
+            if (outer_motion and u >= 0.22 and u < 0.90) {
                 const uo = easeOutCubic((u - 0.22) / 0.68);
                 const expand = 5.0 * uo;
                 const rel_r = rect(r.x - expand, r.y - expand, r.w + 2 * expand, r.h + 2 * expand);
@@ -889,11 +893,11 @@ fn ringAnimated(c: *b.C, r: b.R, pct: f32, fx: *const ContextFx, stroke: f32) !v
                     .{ .at = 1, .color = track },
                 });
             }
-            if (motion_on and frac > 0.004 and frac < 0.996) {
+            if (outer_motion and frac > 0.004 and frac < 0.996) {
                 try paintSparkDot(c, cx, cy, mid_r, frac * 2.0 * std.math.pi, relief, env);
             }
             // Physical compression squeeze (0..24%) -> damped elastic rebound (24..72%).
-            const scale: f32 = if (!motion_on)
+            const scale: f32 = if (!outer_motion)
                 1.0
             else if (u < 0.24)
                 1.0 - 0.20 * @sin((u / 0.24) * (std.math.pi * 0.5)) * fx.intensity
@@ -902,117 +906,6 @@ fn ringAnimated(c: *b.C, r: b.R, pct: f32, fx: *const ContextFx, stroke: f32) !v
                 break :blk 1.0 - 0.20 * @cos(rb * 1.65 * std.math.pi) * @exp(-rb * 3.8) * fx.intensity;
             } else 1.0;
             if (scale != 1) c.scene.applyPoseAndOpacity(first, clips, 0, 0, scale, scale, cx * c.scale, cy * c.scale, 1);
-        },
-    }
-}
-
-fn paintContextPillFx(c: *b.C, r: b.R, fx: *const ContextFx, display_pct: f32) !void {
-    if (fx.kind == .idle) return;
-    const p = c.palette;
-    const white = b.ui.theme.hex(0xffffff);
-    const motion_on = !c.scheduler.reduce_motion and !c.instant_transition;
-
-    switch (fx.kind) {
-        .idle => unreachable,
-        .compacting_live => {
-            const relief = reliefColor(p);
-            const breath: f32 = if (motion_on) 0.5 + 0.5 * @sin(@as(f32, @floatCast(fx.elapsed * 5.2))) else 0.7;
-            const fill_a: f32 = if (p.dark) 0.11 else 0.065;
-            const edge_a: f32 = if (p.dark) 0.50 else 0.40;
-            try c.border(
-                r,
-                8,
-                b.ui.theme.withAlpha(relief, fill_a * (0.5 + 0.5 * breath)),
-                b.ui.theme.withAlpha(relief, edge_a * (0.45 + 0.55 * breath)),
-                1,
-            );
-        },
-        .rising => {
-            const u = fx.progress();
-            const env = pulseEnvelope(u, 0.18) * fx.intensity;
-            const tone = contextColor(p, display_pct);
-            const fill_a: f32 = if (p.dark) 0.14 else 0.085;
-            const edge_a: f32 = if (p.dark) 0.62 else 0.46;
-            try c.border(
-                r,
-                8,
-                b.ui.theme.withAlpha(tone, fill_a * env),
-                b.ui.theme.withAlpha(tone, edge_a * env),
-                1,
-            );
-            if (motion_on and u < 0.78) {
-                const sw = easeOutCubic(u / 0.78);
-                const band_w = @max(@as(f32, 18), r.w * 0.58);
-                const sx = r.x - band_w + (r.w + band_w * 1.35) * sw;
-                const sheen_col = b.ui.theme.mix(tone, white, if (p.dark) 0.45 else 0.65);
-                const sheen_peak: f32 = if (p.dark) 0.28 else 0.24;
-                const a_mid = sheen_peak * (1.0 - sw) * fx.intensity;
-                if (a_mid > 0.01) {
-                    try c.scene.pushClip(c.pixels(r), 8 * c.scale);
-                    defer c.scene.popClip() catch unreachable;
-                    const q = c.pixels(rect(sx, r.y, band_w, r.h));
-                    try c.scene.linearOklab(q, 0, .{ q[0], q[1], q[0] + q[2], q[1] }, &.{
-                        .{ .at = 0, .color = b.ui.theme.withAlpha(sheen_col, 0) },
-                        .{ .at = 0.5, .color = b.ui.theme.withAlpha(sheen_col, a_mid) },
-                        .{ .at = 1, .color = b.ui.theme.withAlpha(sheen_col, 0) },
-                    });
-                }
-            }
-        },
-        .compacted => {
-            const u = fx.progress();
-            const env = pulseEnvelope(u, 0.24) * fx.intensity;
-            const relief = reliefColor(p);
-            const fill_a: f32 = if (p.dark) 0.18 else 0.115;
-            const edge_a: f32 = if (p.dark) 0.74 else 0.58;
-            try c.border(
-                r,
-                8,
-                b.ui.theme.withAlpha(relief, fill_a * env),
-                b.ui.theme.withAlpha(relief, edge_a * env),
-                1,
-            );
-            if (motion_on) {
-                try c.scene.pushClip(c.pixels(r), 8 * c.scale);
-                defer c.scene.popClip() catch unreachable;
-                // Phase 1: dual converging pinch beams collapsing inward from both edges.
-                if (u < 0.42) {
-                    const pc = easeOutCubic(u / 0.42);
-                    const pinch_peak: f32 = if (p.dark) 0.30 else 0.24;
-                    const pa = pinch_peak * @sin(pc * std.math.pi) * fx.intensity;
-                    if (pa > 0.01) {
-                        const bw = @max(@as(f32, 12), r.w * 0.36);
-                        const beam_col = b.ui.theme.mix(relief, white, 0.50);
-                        const lx = r.x - bw * 0.5 + (r.w * 0.5) * pc;
-                        const rx = r.right() - bw * 0.5 - (r.w * 0.5) * pc;
-                        for ([_]f32{ lx, rx }) |bx| {
-                            const q = c.pixels(rect(bx, r.y, bw, r.h));
-                            try c.scene.linearOklab(q, 0, .{ q[0], q[1], q[0] + q[2], q[1] }, &.{
-                                .{ .at = 0, .color = b.ui.theme.withAlpha(beam_col, 0) },
-                                .{ .at = 0.5, .color = b.ui.theme.withAlpha(beam_col, pa) },
-                                .{ .at = 1, .color = b.ui.theme.withAlpha(beam_col, 0) },
-                            });
-                        }
-                    }
-                }
-                // Phase 2: right-to-left fresh relief sheen tracking the rewind drop.
-                if (u >= 0.20 and u < 0.88) {
-                    const sw = easeOutCubic((u - 0.20) / 0.68);
-                    const band_w = @max(@as(f32, 20), r.w * 0.62);
-                    const sx = r.right() - (r.w + band_w * 1.2) * sw;
-                    const sheen_col = b.ui.theme.mix(relief, white, if (p.dark) 0.48 else 0.68);
-                    const sweep_peak: f32 = if (p.dark) 0.32 else 0.26;
-                    const a_mid = sweep_peak * (1.0 - sw) * fx.intensity;
-                    if (a_mid > 0.01) {
-                        const q = c.pixels(rect(sx, r.y, band_w, r.h));
-                        try c.scene.linearOklab(q, 0, .{ q[0], q[1], q[0] + q[2], q[1] }, &.{
-                            .{ .at = 0, .color = b.ui.theme.withAlpha(sheen_col, 0) },
-                            .{ .at = 0.5, .color = b.ui.theme.withAlpha(sheen_col, a_mid) },
-                            .{ .at = 1, .color = b.ui.theme.withAlpha(sheen_col, 0) },
-                        });
-                    }
-                }
-            }
         },
     }
 }
@@ -1082,11 +975,10 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
     }
     if (hit.hovered or s.ctx_pop_open or (hit.focused and c.focus_visible)) {
         const ink = if (hit.focused and c.focus_visible) c.palette.focus else if (s.ctx_pop_open) c.palette.border_strong else b.ui.glass.glassHoverBorder(c.palette);
-        try c.border(r, 8, b.ui.glass.glassHoverBg(c.palette), ink, 1);
+        try c.border(r, r.h / 2, b.ui.glass.glassHoverBg(c.palette), ink, if (hit.focused and c.focus_visible) 1.5 else 1);
     }
-    try paintContextPillFx(c, r, fx, fx.display_pct);
     const gauge = rect(r.x + 7, r.y + (r.h - 14) / 2, 14, 14);
-    try ringAnimated(c, gauge, fx.display_pct, fx, 1.8);
+    try ringAnimated(c, gauge, fx.display_pct, fx, .composer);
     const x = gauge.right() + 5.5;
     const txt_r = rect(x, r.y, @max(0, r.right() - x - 8), r.h);
     const base_ink = if (fx.display_pct >= 60) contextColor(c.palette, fx.display_pct) else c.palette.text_muted;
@@ -1158,7 +1050,7 @@ fn contextContent(c: *b.C, panel: b.R) !void {
     const r = panel.inset(.symmetric(15, 13));
     const badge = try displayPercent(a, st, fx, true);
     const bw = 16 + try b.tnumWidth(c, badge, 11.5, .semibold);
-    try ringAnimated(c, rect(r.x, r.y + 2, 16, 16), shown_pct, fx, 2.0);
+    try ringAnimated(c, rect(r.x, r.y + 2, 16, 16), shown_pct, fx, .popover);
     try c.labelWeight(rect(r.x + 23, r.y, r.w - bw - 27, 20), s.tr("Context window", "上下文窗口"), 13.5, .semibold, p.text, false);
     const br = rect(r.right() - bw, r.y, bw, 20);
     const badge_boost: f32 = if (fx.kind == .rising or fx.kind == .compacted) pulseEnvelope(fx.progress(), 0.22) * fx.intensity else 0;
@@ -1853,6 +1745,59 @@ test "streaming thinking updates live output and tok/s after context-only or ear
     try std.testing.expectEqual(@as(i64, 1600), st2.turn_output);
     try std.testing.expectApproxEqAbs(@as(f32, 1600.0 / 17.0), st2.tok_per_sec, 0.1);
     try std.testing.expectApproxEqAbs(@as(f32, 1600.0 / 17.0), st2.overall_speed, 0.1);
+}
+
+test "composer context updates paint only the ring and percentage glyphs" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    var store = try b.Store.init(t.allocator, "context-paint");
+    defer store.deinit();
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{}, .thread = .{ .ID = "context" } };
+    const pill = rect(40, 32, 64, 30);
+    const gauge = rect(47, 40, 14, 14);
+    var st = SessionTelemetry{ .context_tokens = 58_000, .context_window = 100_000, .context_percent = 58, .has_data = true };
+    for (0..95) |i| {
+        try c.beginFrame(480, 200, 2, 1 + @as(f64, @floatFromInt(i)) * 0.02);
+        switch (i) {
+            1 => {
+                st.context_tokens = 61_000;
+                st.context_percent = 61;
+            },
+            39 => st.compacting = true,
+            44 => {
+                st.compacting = false;
+                st.compact_count = 1;
+                st.context_tokens = 18_000;
+                st.context_percent = 18;
+            },
+            else => {},
+        }
+        try paintContextPill(&f, pill, st);
+        const ring = c.pixels(gauge);
+        var saw_ring = false;
+        var saw_text = false;
+        for (c.scene.items.items) |item| {
+            const q = item.i.rect;
+            if (item.i.params[0] == 2 or item.i.params[0] == 3) {
+                saw_text = true;
+                continue;
+            }
+            // Include the actual pose so a scaled ring or a halo cannot reach the padding.
+            const x = item.i.transform0;
+            const y = item.i.transform1;
+            try t.expect(x[0] * q[0] + x[2] >= ring[0] - 0.001);
+            try t.expect(y[1] * q[1] + y[2] >= ring[1] - 0.001);
+            try t.expect(x[0] * (q[0] + q[2]) + x[2] <= ring[0] + ring[2] + 0.001);
+            try t.expect(y[1] * (q[1] + q[3]) + y[2] <= ring[1] + ring[3] + 0.001);
+            saw_ring = saw_ring or std.meta.eql(q, ring);
+        }
+        try t.expect(saw_ring and saw_text);
+        _ = try c.finishFrame(false);
+    }
+    try t.expect(!c.needsFrame());
 }
 
 test "ContextFx animates context rises and compactions cleanly, ignores thread/window switches, and settles to 0 FPS" {

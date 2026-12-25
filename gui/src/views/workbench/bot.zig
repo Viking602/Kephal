@@ -423,14 +423,17 @@ pub fn details(f: *b.Frame, r: b.R) !void {
     try c.label(rect(name.x, name.bottom() + 2, name.w, 20), s.bots.scope(f), 12, p.text_muted, true);
     const y = name.bottom() + 36;
     const tw: f32 = if (s.language == .en) 81 else 68;
-    for ([_]bool{ false, true }) |lib| {
-        const tab = rect(if (lib) x + 2 else x - tw - 2, y, tw, 28);
-        const active = s.bot_library == lib;
-        const hit = try c.control(if (lib) b.id("bot.library") else b.id("bot.activity"), tab, true);
-        if (active) try b.ui.glass.paintLiquidActivePill(c, tab, 14, 1) else if (hit.hovered) try c.box(tab, 14, p.surface_hover);
+    const tabs = [_]b.R{ rect(x - tw - 2, y, tw, 28), rect(x + 2, y, tw, 28) };
+    var hits: [2]w.Interaction = undefined;
+    const choice = try w.liquid.choose(c, b.id("bot.sections"), &tabs, @intFromBool(s.bot_library), .{ .ids = &.{ b.id("bot.activity"), b.id("bot.library") }, .hits = &hits });
+    try choice.lens.paint(c, choice.lens.bounds, 14, 1);
+    for (tabs, hits, 0..) |tab, hit, index| {
+        const lib = index == 1;
+        const active = index == choice.index;
+        if (!active and hit.hovered) try c.box(tab, 14, p.surface_hover);
         if (hit.focused and c.focus_visible) try c.border(tab, 14, @splat(0), p.focus, 1.5);
         try c.labelWeight(tab, if (lib) s.tr("Library", "资料库") else s.tr("Activity", "动态"), 13, if (active) .semibold else .regular, if (active) p.text else p.text_muted, true);
-        if (hit.clicked and !active) {
+        if (active and choice.changed) {
             s.bot_library = lib;
             s.bot_list.scrollTo(0);
             c.requestFrame();

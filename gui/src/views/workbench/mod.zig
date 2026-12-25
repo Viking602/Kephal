@@ -268,31 +268,26 @@ pub fn searchField(c: *C, key: u64, r: R, editor: *core.editor_core.EditorCore, 
     const focused = c.layout.focused == key;
     const hovered = c.hovered == key or r.contains(c.pointer);
     const pal = c.palette;
-    if (focused) {
-        try c.border(r.inset(.all(-2)), 10, @splat(0), ui.theme.withAlpha(pal.focus, if (pal.dark) 0.24 else 0.15), 2);
-    }
-    const bg = ui.glass.glassControlBg(pal, hovered or focused);
-    const rim = if (focused) ui.theme.withAlpha(pal.accent, 0.75) else if (hovered) pal.border_strong else ui.glass.glassCardBorder(pal);
-    try c.border(r, 8, bg, rim, 1);
-    try c.icon(.search, rect(r.x + 10, r.y + (r.h - 13) / 2, 13, 13), pal.icon_muted);
     const has_text = editor.text().len > 0;
-    const trail_w: f32 = if (has_text) 24 else if (shortcut) 57 else 6;
-    const input = rect(r.x + 24, r.y, @max(0, r.w - 24 - trail_w), r.h);
-    if (has_text) {
-        const clear_r = rect(r.right() - 22, r.y + (r.h - 18) / 2, 18, 18);
-        const clear_hit = try c.control(w.childId(key, 0xC1EA), clear_r, true);
-        if (clear_hit.hovered) try c.box(clear_r, 9, ui.glass.glassHoverBg(pal));
-        try c.icon(.x, clear_r.inset(.all(3.5)), if (clear_hit.hovered) pal.text else pal.icon_muted);
-        if (clear_hit.clicked) {
-            try editor.setText("");
-            _ = c.layout.setFocus(key);
-            c.requestFrame();
-            return .{ .changed = true, .focused = true };
-        }
-    } else if (shortcut) {
-        try w.keycap(c, rect(r.right() - 54, r.y + (r.h - 20) / 2, 47, 20), "Ctrl M");
+    const clear_id = w.childId(key, 0xC1EA);
+    const reveal = w.searchClearReveal(c, clear_id, has_text);
+    const drop_d = @min(r.h, 30);
+    const pull = (drop_d + 6) * reveal;
+    const pill_r = rect(r.x, r.y, @max(56, r.w - pull), r.h);
+    try ui.glass.paintSearchPill(c, pill_r, hovered, focused);
+    try c.icon(.search, rect(pill_r.x + 11, pill_r.y + (pill_r.h - 13) / 2, 13, 13), if (focused) pal.accent else pal.icon_muted);
+    const shortcut_w: f32 = if (!has_text and shortcut) 57 else 10;
+    const input = rect(pill_r.x + 28, pill_r.y, @max(0, pill_r.w - 28 - shortcut_w), pill_r.h);
+    const clear_slot = rect(r.right() - drop_d, r.y + (r.h - drop_d) * 0.5, drop_d, drop_d);
+    const cleared = try w.searchClearAt(c, clear_id, pill_r.right(), clear_slot, has_text, if (shortcut) "Ctrl M" else null, true);
+    if (cleared) {
+        try editor.setText("");
+        _ = c.layout.setFocus(key);
+        c.requestFrame();
     }
-    return w.textInput(c, key, input, editor, .{ .borderless = true, .placeholder = placeholder, .font = .{ .px = 12.5 } });
+    var res = try w.textInput(c, key, input, editor, .{ .borderless = true, .placeholder = placeholder, .font = .{ .px = 12.5 } });
+    res.changed = res.changed or cleared;
+    return res;
 }
 
 pub const WorkbenchState = struct {
