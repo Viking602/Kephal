@@ -425,7 +425,7 @@ pub const ProviderProxy = struct {
     home_dir: []u8,
     server: ?*http.LoopbackServer = null,
     providers: std.StringHashMapUnmanaged(ProviderConfig) = .empty,
-    codex_auth_path: ?[]u8 = null,
+    codex_auth_paths: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
     codex_upstream: []const u8 = default_codex_oauth_upstream,
     mu: std.Io.Mutex = .init,
     /// Set by stop(). Upstream requests in flight see it and end.
@@ -456,7 +456,9 @@ pub const ProviderProxy = struct {
         var it = self.providers.valueIterator();
         while (it.next()) |p| p.deinit(self.allocator);
         self.providers.deinit(self.allocator);
-        if (self.codex_auth_path) |path| self.allocator.free(path);
+        var paths = self.codex_auth_paths.valueIterator();
+        while (paths.next()) |path| self.allocator.free(path.*);
+        self.codex_auth_paths.deinit(self.allocator);
         self.allocator.free(self.home_dir);
         self.allocator.destroy(self);
     }
@@ -476,19 +478,29 @@ pub const ProviderProxy = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (!std.mem.eql(u8, self.codex_auth_path orelse "", path)) {
+        if (self.codex_auth_paths.get(id)) |bound| {
+            if (!std.mem.eql(u8, bound, path)) return error.CodexOAuthAccountChanged;
+        } else {
             const copy = try self.allocator.dupe(u8, path);
-            if (self.codex_auth_path) |old| self.allocator.free(old);
-            self.codex_auth_path = copy;
+            errdefer self.allocator.free(copy);
+            try self.codex_auth_paths.put(self.allocator, id, copy);
         }
         return .{ .base_url = url, .proxy_token = token, .fingerprint = id };
     }
 
-    fn snapshotCodexAuthPath(self: *ProviderProxy, a: Allocator) !?[]u8 {
+    fn readBoundCodexOAuth(self: *ProviderProxy, id: u64) !?CodexHostOAuth {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        return try a.dupe(u8, self.codex_auth_path orelse return null);
+        // Each path is immutable and owned until stop() joins all request workers.
+        // Read refreshed credentials outside the lock, only from this endpoint's home.
+        const path = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            break :blk self.codex_auth_paths.get(id) orelse return error.CodexOAuthAccountChanged;
+        };
+        const oauth = (try readCodexOAuthFileAlloc(self.allocator, path, null)) orelse return null;
+        errdefer oauth.deinit(self.allocator);
+        if (id != oauth.profile_id) return error.CodexOAuthAccountChanged;
+        return oauth;
     }
 
     pub fn registerProvider(self: *ProviderProxy, id: []const u8, base_url: []const u8, api_key: []const u8) !void {
@@ -594,21 +606,18 @@ pub const ProviderProxy = struct {
         }
         // Both the legacy Pi endpoint and the current adapters speak Responses.
         if (codex_oauth.target(req.target)) |target| {
-            const path = self.snapshotCodexAuthPath(a) catch return;
-            defer if (path) |p| a.free(p);
-            const current = if (path) |p| readCodexOAuthFileAlloc(a, p, null) catch null else readCodexHostOAuthAlloc(a, null);
+            const current = if (target.profile) |id| self.readBoundCodexOAuth(id) catch |err| switch (err) {
+                error.CodexOAuthAccountChanged => {
+                    http.LoopbackServer.writeResponse(a, cfd, 409, "application/json", "{\"error\":\"Codex account changed. Retry with the current account.\"}");
+                    return;
+                },
+                else => null,
+            } else readCodexHostOAuthAlloc(a, null);
             const oauth = current orelse {
                 http.LoopbackServer.writeResponse(a, cfd, 401, "application/json", "{\"error\":\"Codex OAuth sign-in required\"}");
                 return;
             };
             defer oauth.deinit(a);
-            // Re-read refreshed tokens, but never submit a stale session to a different login.
-            if (target.profile) |id| {
-                if (path == null or id != oauth.profile_id) {
-                    http.LoopbackServer.writeResponse(a, cfd, 409, "application/json", "{\"error\":\"Codex account changed. Retry with the current account.\"}");
-                    return;
-                }
-            }
             const dim_ultra = std.mem.eql(u8, req.header(codex_oauth.dim_effort_header) orelse "", "ultra");
             const adapted = if (target.responses) codex_oauth.adaptBodyAlloc(a, req.body, dim_ultra) catch {
                 http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"Invalid Codex Responses request or model ID\"}");
@@ -4958,6 +4967,17 @@ test "shared Codex routes use the configured profile, forward bare IDs and rejec
         try t.expect(std.mem.indexOf(u8, json, "fixture-secret") == null);
     }
 
+    // Bind a second home on the same proxy before issuing any requests to the
+    // first. Both routes must remain usable, including after one signs out.
+    try tmp.dir.createDirPath(t.io, "second");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "second/auth.json", .data =
+        \\{"tokens":{"access_token":"second-token","account_id":"team-b"}}
+    });
+    try env.put("CODEX_HOME", try std.fs.path.join(ar, &.{ root, "second" }));
+    const second = (try codexOAuthProxyEndpointAlloc(a, root, "{}", &env)).?;
+    defer second.deinit(a);
+    try t.expect(second.fingerprint != ep.fingerprint);
+    try t.expectError(error.CodexOAuthAccountChanged, proxy.readBoundCodexOAuth(0));
     const url = try std.fmt.allocPrint(ar, "{s}/responses", .{ep.base_url});
     const bearer = try std.fmt.allocPrint(ar, "Bearer {s}", .{ep.proxy_token});
     var buf: [128]u8 = undefined;
@@ -4984,4 +5004,8 @@ test "shared Codex routes use the configured profile, forward bare IDs and rejec
         try t.expectEqual(case.status, result.status);
         if (case.status == 200) try t.expectEqualStrings("data: [DONE]\n\n", result.body);
     }
+    const active = (try proxy.readBoundCodexOAuth(second.fingerprint)).?;
+    defer active.deinit(proxy.allocator);
+    try t.expectEqualStrings("team-b", active.account_id);
+    try t.expectEqualStrings("second-token", active.access_token);
 }
