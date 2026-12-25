@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         .libs = &.{ sqlite_lib, zstd_lib, qr_lib },
         .macos_sdk = macos_sdk,
     };
-    const daemon_mod = daemonModule(b, deps);
+    const daemon_mod = daemonModule(b, deps, "src/main.zig");
 
     const is_dev = b.option(bool, "dev", "Build isolated dev-channel daemon binary (kephal-dev)") orelse false;
     const windows_gui = b.option(bool, "windows-gui", "Use Windows GUI subsystem (no console window)") orelse (os_tag == .windows);
@@ -47,7 +47,7 @@ pub fn build(b: *std.Build) void {
 
     // The tests get their own module: the CLI end-to-end tests in src/cli/ read the path of the built
     // binary from test_options, and that path depends on the exe, which is built from daemon_mod.
-    const test_mod = daemonModule(b, deps);
+    const test_mod = daemonModule(b, deps, "src/main.zig");
     const test_options = b.addOptions();
     test_options.addOptionPath("kephal_exe", exe.getEmittedBin());
     const mock_codex_probe = b.addExecutable(.{
@@ -67,6 +67,17 @@ pub fn build(b: *std.Build) void {
     run_tests.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
     const test_step = b.step("test", "Run daemon unit & integration tests");
     test_step.dependOn(&run_tests.step);
+
+    // Runs only on demand. Test-local storage keeps benchmarks independent
+    // from user databases, active daemons and their archive caches.
+    const bench = b.addTest(.{
+        .root_module = daemonModule(b, deps, "src/history_bench.zig"),
+        .filters = &.{"benchmark selected history"},
+    });
+    const run_bench = testRun(b, bench, true);
+    const jsonl = b.option([]const u8, "history-jsonl", "Read an existing Kephal Entry JSONL file instead of generating benchmark data");
+    run_bench.setEnvironmentVariable("KEPHAL_BENCH_JSONL", jsonl orelse "");
+    b.step("bench-history", "Measure 300 MiB JSONL and seekable history reads").dependOn(&run_bench.step);
 
     // End-to-end CLI tests: the built kephal binary against a real daemon.
     // The test runs in the directory of the binary and finds it by name.
@@ -131,10 +142,10 @@ fn addMacOsSdk(b: *std.Build, mod: *std.Build.Module, macos_sdk: ?[]const u8) vo
     mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
 }
 
-/// The daemon root module (src/main.zig) with its imports and libraries.
-fn daemonModule(b: *std.Build, deps: ModuleDeps) *std.Build.Module {
+/// Daemon and opt-in benchmarks share imports and libraries.
+fn daemonModule(b: *std.Build, deps: ModuleDeps, root: []const u8) *std.Build.Module {
     const mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = b.path(root),
         .target = deps.target,
         .optimize = deps.optimize,
         .link_libc = true,
