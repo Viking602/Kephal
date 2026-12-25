@@ -216,9 +216,32 @@ const Columns = struct {
     }
 };
 
-fn memoryValue(a: A, bytes: u64) ![]const u8 {
-    // The OS backends also return zero when the process counter is unavailable.
-    return if (bytes > 0) try formatBytes(a, bytes) else "—";
+fn memoryLabel(s: *const b.WorkbenchState, metric: pm.MemoryMetric, compact: bool) []const u8 {
+    return switch (metric) {
+        .platform_default => if (compact) s.tr("MEM", "内存") else s.tr("Memory", "内存占用"),
+        .private_working_set => s.tr(if (compact) "Private WS" else "Private working set", "私有工作集"),
+        .working_set => s.tr("Working set", "工作集"),
+        .pss => if (compact) "PSS" else s.tr("Proportional set size", "分摊内存 (PSS)"),
+        .physical_footprint => s.tr(if (compact) "Footprint" else "Physical footprint", "内存足迹"),
+        .rss => if (compact) "RSS" else s.tr("Resident size (RSS)", "常驻内存 (RSS)"),
+    };
+}
+
+fn memoryValue(a: A, bytes: ?u64) ![]const u8 {
+    return if (bytes) |value| try formatBytes(a, value) else "—";
+}
+
+fn processTip(a: A, s: *const b.WorkbenchState, metric: pm.MemoryMetric, proc: pm.ProcessInfo) ![]const u8 {
+    // A long command line may be clipped at the edge of the window.
+    const label: ?[]const u8 = switch (metric) {
+        .private_working_set => s.tr("Working set incl. shared pages", "含共享页的工作集"),
+        .pss, .physical_footprint => memoryLabel(s, .rss, false),
+        else => null,
+    };
+    if (label) |name| if (proc.resident_bytes) |resident| {
+        return std.fmt.allocPrint(a, "PID {d} (PPID {d}) · {s} {s} · {s}", .{ proc.pid, proc.ppid, name, try formatBytes(a, resident), proc.cmdline });
+    };
+    return std.fmt.allocPrint(a, "PID {d} (PPID {d}) · {s}", .{ proc.pid, proc.ppid, proc.cmdline });
 }
 
 fn gpuValue(a: A, snap: pm.Snapshot) ![]const u8 {
@@ -258,8 +281,8 @@ fn paintProcessRow(c: *b.C, index: usize, row_r: b.R) !void {
     try c.labelStyled(rect(title_x, content_r.y + 21, title_w, 15), sub, .{ .px = 10.5, .mono = true, .color = p.text_subtle });
 
     // Tabular CPU / Memory / GPU columns
-    const p_cpu = if (snap.has_rate_delta) try formatPercent(a, proc.cpu_percent) else "…";
-    const p_cpu_ink = if (!snap.has_rate_delta)
+    const p_cpu = if (proc.cpu_time_ns == null) "—" else if (snap.has_rate_delta) try formatPercent(a, proc.cpu_percent) else "…";
+    const p_cpu_ink = if (proc.cpu_time_ns == null or !snap.has_rate_delta)
         p.text_subtle
     else if (proc.cpu_percent >= 50)
         p.fail_accent
@@ -351,7 +374,7 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
     try metricTile(c, tile, s.tr("CPU usage", "CPU 占用"), cpu_val, cpu_ink);
 
     tile.x += tile_w + 7;
-    try metricTile(c, tile, s.tr("Memory", "内存占用"), try memoryValue(a, snap.total_memory_bytes), p.text);
+    try metricTile(c, tile, memoryLabel(s, snap.memory_metric, false), try memoryValue(a, snap.total_memory_bytes), p.text);
 
     tile.x += tile_w + 7;
     const gpu_label = if (!snap.has_proc_gpu and snap.device_gpu_percent != null) s.tr("Device GPU", "整卡占用") else s.tr("GPU usage", "GPU 占用");
@@ -389,7 +412,7 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
 
     try c.labelWeight(rect(r.x, y, name_w, 18), s.tr("Process", "进程"), 11, .medium, p.text_muted, false);
     try c.labelStyled(rect(col.cpu, y, cpu_col_w, 18), "CPU", .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
-    try c.labelStyled(rect(col.memory, y, mem_col_w, 18), s.tr("MEM", "内存"), .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
+    try c.labelStyled(rect(col.memory, y, mem_col_w, 18), memoryLabel(s, snap.memory_metric, true), .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
     try c.labelStyled(rect(col.gpu, y, gpu_col_w, 18), "GPU", .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
 
     // 5. Scrollable process rows (VirtualList owns wheel routing, smooth scrolling, and scrollbar drag)
@@ -406,8 +429,7 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
             const hp = snap.processes[idx];
             const elapsed = c.now - c.hover_since;
             if (elapsed >= 0.45) {
-                const tip = try std.fmt.allocPrint(a, "PID {d} (PPID {d}) · {s}", .{ hp.pid, hp.ppid, hp.cmdline });
-                try w.tooltip(c, mon.hovered_anchor, tip);
+                try w.tooltip(c, mon.hovered_anchor, try processTip(a, s, snap.memory_metric, hp));
             } else {
                 c.scheduleWake(0.45 - elapsed);
             }
@@ -460,6 +482,49 @@ test "formatBytes formats B, KiB, MiB and GiB cleanly" {
     try std.testing.expectEqualStrings("1.50 GiB", try formatBytes(a, 1536 * 1024 * 1024));
 }
 
+test "runtime monitor labels the sampled memory metric and keeps shared pages in the tooltip only" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    const proc = pm.ProcessInfo{
+        .pid = 42,
+        .ppid = 9,
+        .role = .gui,
+        .name = &.{},
+        .label = &.{},
+        .cmdline = try a.dupe(u8, "kephal-gui.exe"),
+        .memory_bytes = 57 << 20,
+        .resident_bytes = 145 << 20,
+        .cpu_time_ns = 0,
+        .gpu_time_ns = 0,
+    };
+    state.language = .zh_CN;
+    try t.expectEqualStrings("私有工作集", memoryLabel(&state, .private_working_set, false));
+    try t.expectEqualStrings("私有工作集", memoryLabel(&state, .private_working_set, true));
+    try t.expectEqualStrings("工作集", memoryLabel(&state, .working_set, false));
+    try t.expectEqualStrings("57.0 MiB", try memoryValue(a, proc.memory_bytes));
+    try t.expectEqualStrings("0 B", try memoryValue(a, 0));
+    try t.expectEqualStrings("—", try memoryValue(a, null));
+    try t.expectEqualStrings("PID 42 (PPID 9) · 含共享页的工作集 145 MiB · kephal-gui.exe", try processTip(a, &state, .private_working_set, proc));
+    try t.expectEqualStrings("分摊内存 (PSS)", memoryLabel(&state, .pss, false));
+    try t.expectEqualStrings("内存足迹", memoryLabel(&state, .physical_footprint, true));
+    try t.expectEqualStrings("PID 42 (PPID 9) · 常驻内存 (RSS) 145 MiB · kephal-gui.exe", try processTip(a, &state, .pss, proc));
+    state.language = .en;
+    try t.expectEqualStrings("Private working set", memoryLabel(&state, .private_working_set, false));
+    try t.expectEqualStrings("Private WS", memoryLabel(&state, .private_working_set, true));
+    try t.expectEqualStrings("Working set", memoryLabel(&state, .working_set, true));
+    try t.expectEqualStrings("Memory", memoryLabel(&state, .platform_default, false));
+    try t.expectEqualStrings("PID 42 (PPID 9) · kephal-gui.exe", try processTip(a, &state, .working_set, proc));
+    try t.expectEqualStrings("PSS", memoryLabel(&state, .pss, true));
+    try t.expectEqualStrings("Physical footprint", memoryLabel(&state, .physical_footprint, false));
+    try t.expectEqualStrings("RSS", memoryLabel(&state, .rss, true));
+    try t.expectEqualStrings("PID 42 (PPID 9) · Resident size (RSS) 145 MiB · kephal-gui.exe", try processTip(a, &state, .physical_footprint, proc));
+    try t.expectEqualStrings("PID 42 (PPID 9) · kephal-gui.exe", try processTip(a, &state, .rss, proc));
+}
+
 test "GPU allocations never turn into utilization or device-wide memory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -467,7 +532,6 @@ test "GPU allocations never turn into utilization or device-wide memory" {
     var sample = pm.Snapshot{ .self_gpu_mem_bytes = 24 << 20, .device_gpu_mem_bytes = 256 << 20 };
     try std.testing.expectEqualStrings("—", try gpuValue(a, sample));
     try std.testing.expect(!hasDeviceLine(sample));
-    try std.testing.expectEqualStrings("—", try memoryValue(a, 0));
     sample.device_gpu_percent = 12;
     try std.testing.expectEqualStrings("12.0%", try gpuValue(a, sample));
     sample.has_proc_gpu = true;
@@ -569,6 +633,7 @@ test "runtime monitor process list scrolls when wheel or trackpad events target 
             .label = try std.fmt.allocPrint(a, "Worker {d}", .{i}),
             .cmdline = try std.fmt.allocPrint(a, "kephal-worker --idx={d}", .{i}),
             .memory_bytes = 16 * 1024 * 1024,
+            .resident_bytes = 48 * 1024 * 1024,
             .cpu_time_ns = 0,
             .gpu_time_ns = 0,
             .cpu_percent = 1.5,
@@ -580,6 +645,7 @@ test "runtime monitor process list scrolls when wheel or trackpad events target 
     state.monitor.freeze_snapshot = true;
     state.monitor.snapshot = .{
         .processes = procs,
+        .memory_metric = .private_working_set,
         .self_gpu_mem_bytes = procs[0].gpu_mem_bytes,
         .total_memory_bytes = 160 * 1024 * 1024,
         .total_cpu_percent = 15.0,
@@ -618,6 +684,10 @@ test "runtime monitor process list scrolls when wheel or trackpad events target 
     // Scroll directly over row 0 (a child control inside the scroll region) with trackpad & wheel.
     const cx = row0.x + row0.w / 2;
     const cy = row0.y + row0.h / 2;
+    try tester.moveMouse(cx, cy);
+    try tester.frame();
+    try tester.advance(500);
+    try std.testing.expectEqual(@as(?usize, 0), state.monitor.hovered_proc);
     try tester.trackpad(cx, cy, 180);
     try tester.frame();
     try tester.advance(32);

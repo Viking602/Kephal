@@ -17,6 +17,15 @@ pub const Role = enum {
     child,
 };
 
+pub const MemoryMetric = enum {
+    platform_default,
+    private_working_set,
+    working_set,
+    pss,
+    physical_footprint,
+    rss,
+};
+
 pub const ProcessInfo = struct {
     pid: u32,
     ppid: u32,
@@ -24,8 +33,11 @@ pub const ProcessInfo = struct {
     name: []u8,
     label: []u8,
     cmdline: []u8,
-    memory_bytes: u64,
-    cpu_time_ns: u64,
+    /// The same metric is used for every row, sorting and the snapshot total.
+    memory_bytes: ?u64,
+    /// Unadjusted resident size (full working set on Windows).
+    resident_bytes: ?u64 = null,
+    cpu_time_ns: ?u64,
     gpu_time_ns: u64,
     gpu_mem_bytes: u64 = 0,
     has_gpu: bool = false,
@@ -43,7 +55,8 @@ pub const Snapshot = struct {
     sample_ns: i128 = 0,
     has_rate_delta: bool = false,
     total_cpu_percent: f32 = 0,
-    total_memory_bytes: u64 = 0,
+    memory_metric: MemoryMetric = .platform_default,
+    total_memory_bytes: ?u64 = null,
     total_gpu_percent: f32 = 0,
     has_proc_gpu: bool = false,
     // Independent counters. A process footprint may already include storage
@@ -88,7 +101,7 @@ pub const Sampler = struct {
     prev_dev_gpu: DeviceGpuNodes = .{},
 
     const PrevCounters = struct {
-        cpu_ns: u64,
+        cpu_ns: ?u64,
         gpu_ns: u64,
     };
 
@@ -117,13 +130,13 @@ pub const Sampler = struct {
         snap.has_rate_delta = can_delta;
 
         var total_cpu: f64 = 0;
-        var total_mem: u64 = 0;
+        var total_mem: ?u64 = null;
         var total_gpu: f64 = 0;
         var any_proc_gpu = false;
         const cpu_count = logicalCpuCount();
 
         for (snap.processes) |*proc| {
-            total_mem +|= proc.memory_bytes;
+            if (proc.memory_bytes) |bytes| total_mem = (total_mem orelse 0) +| bytes;
             if (proc.role == .gui) {
                 snap.self_gpu_mem_bytes = proc.gpu_mem_bytes;
             }
@@ -131,11 +144,13 @@ pub const Sampler = struct {
             if (can_delta) {
                 if (self.prev_procs.get(proc.pid)) |prev| {
                     const dt_f: f64 = @floatFromInt(dt_ns);
-                    if (proc.cpu_time_ns >= prev.cpu_ns) {
-                        const pct = normalizeCpuPercent(proc.cpu_time_ns - prev.cpu_ns, dt_ns, cpu_count);
+                    // A retained row can temporarily lack usage counters.
+                    // Never count the process lifetime as one sample interval.
+                    if (proc.cpu_time_ns) |cpu_ns| if (prev.cpu_ns) |prev_ns| {
+                        const pct = normalizeCpuPercent(cpu_ns -| prev_ns, dt_ns, cpu_count);
                         proc.cpu_percent = @floatCast(pct);
                         total_cpu += pct;
-                    }
+                    };
                     if (proc.has_gpu and proc.gpu_time_ns >= prev.gpu_ns) {
                         const dgpu: f64 = @floatFromInt(proc.gpu_time_ns - prev.gpu_ns);
                         const gpct = std.math.clamp(100.0 * dgpu / dt_f, 0.0, 100.0);
@@ -202,7 +217,9 @@ fn processLessThan(_: void, lhs: ProcessInfo, rhs: ProcessInfo) bool {
     const lr = roleRank(lhs.role);
     const rr = roleRank(rhs.role);
     if (lr != rr) return lr < rr;
-    if (lhs.memory_bytes != rhs.memory_bytes) return lhs.memory_bytes > rhs.memory_bytes;
+    const lm = lhs.memory_bytes orelse 0;
+    const rm = rhs.memory_bytes orelse 0;
+    if (lm != rm) return lm > rm;
     return lhs.pid < rhs.pid;
 }
 
@@ -346,10 +363,13 @@ fn cSlice(buf: []const u8) []const u8 {
 const MacProcSample = extern struct {
     pid: u32,
     ppid: u32,
-    memory_bytes: u64,
+    footprint_bytes: u64,
+    resident_bytes: u64,
     cpu_time_ns: u64,
     gpu_time_ns: u64,
     has_gpu: u8,
+    has_usage: u8,
+    has_identity: u8,
     comm: [64]u8,
     cmdline: [192]u8,
 };
@@ -383,17 +403,26 @@ fn collectMacos(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         raw = larger;
     };
 
-    var list = try a.alloc(ProcessInfo, n);
+    return macSnapshot(a, raw[0..n], gpu, gui_pid, daemon_pid);
+}
+
+fn macSnapshot(a: Allocator, raw: []const MacProcSample, gpu: MacGpuDeviceInfo, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
+    var list = try a.alloc(ProcessInfo, raw.len);
     var built: usize = 0;
     errdefer {
         for (list[0..built]) |*p| p.deinit(a);
         a.free(list);
     }
 
-    const gui_parent = for (raw[0..n]) |item| {
-        if (item.pid == gui_pid) break item.ppid;
-    } else 0;
-    for (raw[0..n]) |item| {
+    var gui_parent: u32 = 0;
+    var metric: MemoryMetric = .rss;
+    for (raw) |item| {
+        if (item.pid != gui_pid) continue;
+        gui_parent = item.ppid;
+        if (item.footprint_bytes > 0) metric = .physical_footprint;
+        break;
+    }
+    for (raw) |item| {
         const comm = cSlice(&item.comm);
         const cmd = cSlice(&item.cmdline);
         var cls = classifyProcess(item.pid, gui_pid, daemon_pid, comm, cmd);
@@ -407,6 +436,8 @@ fn collectMacos(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         const cmd_dup = try a.dupe(u8, if (cmd.len > 0) cmd else comm);
         errdefer a.free(cmd_dup);
 
+        const resident: ?u64 = if (item.has_usage != 0) item.resident_bytes else null;
+        const footprint: ?u64 = if (item.footprint_bytes > 0) item.footprint_bytes else null;
         list[built] = .{
             .pid = item.pid,
             .ppid = item.ppid,
@@ -414,8 +445,9 @@ fn collectMacos(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
             .name = name_dup,
             .label = label_dup,
             .cmdline = cmd_dup,
-            .memory_bytes = item.memory_bytes,
-            .cpu_time_ns = item.cpu_time_ns,
+            .memory_bytes = if (metric == .physical_footprint) footprint else resident,
+            .resident_bytes = resident,
+            .cpu_time_ns = if (item.has_usage != 0) item.cpu_time_ns else null,
             .gpu_time_ns = item.gpu_time_ns,
             .has_gpu = item.has_gpu != 0,
         };
@@ -425,6 +457,7 @@ fn collectMacos(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     const gpu_name = cSlice(&gpu.name);
     const name_copy: []u8 = if (gpu_name.len > 0) try a.dupe(u8, gpu_name) else &.{};
     return .{
+        .memory_metric = metric,
         .device_gpu_name = name_copy,
         .device_gpu_percent = if (gpu.utilization_pct >= 0) @floatFromInt(gpu.utilization_pct) else null,
         .device_gpu_mem_bytes = gpu.in_use_mem_bytes,
@@ -447,6 +480,25 @@ fn readSmallFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
     return buf[0..total];
 }
 
+fn parseLinuxPss(rollup: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, rollup, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
+        if (!std.mem.eql(u8, fields.next() orelse continue, "Pss:")) continue;
+        const kib = std.fmt.parseUnsigned(u64, fields.next() orelse return null, 10) catch return null;
+        if (!std.mem.eql(u8, fields.next() orelse return null, "kB") or fields.next() != null) return null;
+        return std.math.mul(u64, kib, 1024) catch null;
+    }
+    return null;
+}
+
+fn linuxPss(pid: u32) ?u64 {
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/smaps_rollup", .{pid}, 0) catch return null;
+    var buf: [4096]u8 = undefined;
+    return parseLinuxPss(readSmallFile(path, &buf) orelse return null);
+}
+
 fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     const Node = struct {
         pid: u32,
@@ -454,7 +506,7 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         comm: [64]u8 = @splat(0),
         comm_len: usize = 0,
         cpu_ticks: u64 = 0,
-        rss_pages: u64 = 0,
+        rss_pages: ?u64 = null,
         selected: bool = false,
     };
 
@@ -484,15 +536,14 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         const ppid = std.fmt.parseUnsigned(u32, fields.next() orelse continue, 10) catch 0;
         var utime: u64 = 0;
         var stime: u64 = 0;
-        var rss: u64 = 0;
+        var rss: ?u64 = null;
         var idx: usize = 4; // field 4 is ppid; next is 5 (pgrp)
         while (fields.next()) |tok| {
             idx += 1;
             if (idx == 14) utime = std.fmt.parseUnsigned(u64, tok, 10) catch 0;
             if (idx == 15) stime = std.fmt.parseUnsigned(u64, tok, 10) catch 0;
             if (idx == 24) {
-                const signed = std.fmt.parseInt(i64, tok, 10) catch 0;
-                if (signed > 0) rss = @intCast(signed);
+                rss = std.fmt.parseUnsigned(u64, tok, 10) catch null;
                 break;
             }
         }
@@ -538,6 +589,10 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     }
     var cmd_raw: [512]u8 = undefined;
     var cmd_fmt: [192]u8 = undefined;
+    // Rollups walk page tables. Only read them for the selected process
+    // tree, and keep one metric even when a child denies access or exits.
+    const gui_pss = linuxPss(gui_pid);
+    const metric: MemoryMetric = if (gui_pss != null) .pss else .rss;
     for (nodes.items) |n| {
         if (!n.selected) continue;
         const comm = n.comm[0..n.comm_len];
@@ -572,6 +627,8 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         const cmd = if (cmd_len > 0) cmd_fmt[0..cmd_len] else comm;
         const cls = classifyProcess(n.pid, gui_pid, daemon_pid, comm, cmd);
         const gpu_info = readLinuxProcDrmGpu(n.pid);
+        const resident: ?u64 = if (n.rss_pages) |pages| std.math.mul(u64, pages, page_size) catch null else null;
+        const memory = if (metric == .rss) resident else if (n.pid == gui_pid) gui_pss else linuxPss(n.pid);
         try out.append(a, .{
             .pid = n.pid,
             .ppid = n.ppid,
@@ -579,7 +636,8 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
             .name = try a.dupe(u8, if (comm.len > 0) comm else cls.label),
             .label = try a.dupe(u8, cls.label),
             .cmdline = try a.dupe(u8, cmd),
-            .memory_bytes = n.rss_pages *| page_size,
+            .memory_bytes = memory,
+            .resident_bytes = resident,
             .cpu_time_ns = @intCast((@as(u128, n.cpu_ticks) * std.time.ns_per_s) / clk_tck),
             .gpu_time_ns = gpu_info.gpu_ns,
             .gpu_mem_bytes = gpu_info.vram_bytes,
@@ -608,6 +666,7 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     }
 
     return .{
+        .memory_metric = metric,
         .device_gpu_percent = dev_gpu_pct,
         .device_gpu_mem_bytes = dev_vram,
         .processes = try out.toOwnedSlice(a),
@@ -756,6 +815,48 @@ const PROCESS_MEMORY_COUNTERS = extern struct {
     QuotaNonPagedPoolUsage: usize,
     PagefileUsage: usize,
     PeakPagefileUsage: usize,
+};
+
+const PROCESS_MEMORY_COUNTERS_EX2 = extern struct {
+    base: PROCESS_MEMORY_COUNTERS,
+    PrivateUsage: usize,
+    PrivateWorkingSetSize: usize,
+    SharedCommitUsage: u64,
+};
+
+const WinMemory = struct {
+    working_set: ?u64 = null,
+    private_working_set: ?u64 = null,
+
+    fn fromCounters(pmc: *const PROCESS_MEMORY_COUNTERS_EX2) WinMemory {
+        // Older Windows versions can succeed but write only the base or EX
+        // prefix. A reported private working set of zero is a valid reading.
+        if (pmc.base.cb < @sizeOf(PROCESS_MEMORY_COUNTERS)) return .{};
+        return .{
+            .working_set = pmc.base.WorkingSetSize,
+            .private_working_set = if (pmc.base.cb >= @sizeOf(PROCESS_MEMORY_COUNTERS_EX2)) pmc.PrivateWorkingSetSize else null,
+        };
+    }
+
+    fn read(h: *anyopaque, request_private: bool) WinMemory {
+        var pmc = std.mem.zeroes(PROCESS_MEMORY_COUNTERS_EX2);
+        if (request_private and K32GetProcessMemoryInfo(h, &pmc.base, @sizeOf(PROCESS_MEMORY_COUNTERS_EX2)) != 0)
+            return fromCounters(&pmc);
+        if (K32GetProcessMemoryInfo(h, &pmc.base, @sizeOf(PROCESS_MEMORY_COUNTERS)) == 0) return .{};
+        return .{ .working_set = pmc.base.WorkingSetSize };
+    }
+
+    fn availableMetric(self: WinMemory) MemoryMetric {
+        return if (self.private_working_set != null) .private_working_set else .working_set;
+    }
+
+    fn bytes(self: WinMemory, metric: MemoryMetric) ?u64 {
+        return switch (metric) {
+            .private_working_set => self.private_working_set,
+            .working_set => self.working_set,
+            else => unreachable,
+        };
+    }
 };
 
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
@@ -1083,12 +1184,16 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *De
     }
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // Choose once using our own handle. A failed child query must never
+    // substitute shared pages into a private working set total.
+    const gui_mem = WinMemory.read(GetCurrentProcess(), true);
+    const memory_metric = gui_mem.availableMetric();
     for (nodes.items) |n| {
         if (!n.selected) continue;
         const comm = n.name[0..n.name_len];
         const cls = classifyProcess(n.pid, gui_pid, daemon_pid, comm, comm);
-        var mem: u64 = 0;
-        var cpu_ns: u64 = 0;
+        var mem: WinMemory = .{};
+        var cpu_ns: ?u64 = null;
         var gpu_ns: u64 = 0;
         var gpu_mem: u64 = 0;
         var has_gpu = false;
@@ -1111,11 +1216,7 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *De
             if (GetProcessTimes(h, &ct, &et, &kt, &ut) != 0) {
                 cpu_ns = fileTimeToNs(kt) +| fileTimeToNs(ut);
             }
-            var pmc: PROCESS_MEMORY_COUNTERS = std.mem.zeroes(PROCESS_MEMORY_COUNTERS);
-            pmc.cb = @sizeOf(PROCESS_MEMORY_COUNTERS);
-            if (K32GetProcessMemoryInfo(h, &pmc, @sizeOf(PROCESS_MEMORY_COUNTERS)) != 0) {
-                mem = @intCast(pmc.WorkingSetSize);
-            }
+            mem = if (own_handle) WinMemory.read(h, memory_metric == .private_working_set) else gui_mem;
             if (gpu_api.query_stats) |query_stats| {
                 for (adapters[0..adapter_count], 0..) |ad, ai| {
                     if (queryWinProcAdapterGpu(query_stats, ad, h)) |pg| {
@@ -1138,7 +1239,8 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *De
             .name = try a.dupe(u8, if (comm.len > 0) comm else cls.label),
             .label = try a.dupe(u8, cls.label),
             .cmdline = try a.dupe(u8, comm),
-            .memory_bytes = mem,
+            .memory_bytes = mem.bytes(memory_metric),
+            .resident_bytes = mem.working_set,
             .cpu_time_ns = cpu_ns,
             .gpu_time_ns = gpu_ns,
             .gpu_mem_bytes = gpu_mem,
@@ -1171,6 +1273,7 @@ fn collectWindows(a: Allocator, gui_pid: u32, daemon_pid: ?u32, out_dev_gpu: *De
     }
 
     return .{
+        .memory_metric = memory_metric,
         .device_gpu_name = gpu_name,
         .device_gpu_mem_bytes = dev_vram,
         .processes = try out.toOwnedSlice(a),
@@ -1213,6 +1316,99 @@ test "classifyProcess identifies Kephal GUI, Daemon, agents, MCP servers, browse
     try std.testing.expectEqualStrings("AGY ACP", classifyProcess(308, 100, 200, "agy", "agy acp").label);
 }
 
+test "Linux rollup reads only the exact Pss field in KiB and preserves a measured zero" {
+    const t = std.testing;
+    const raw =
+        \\00123000-7ffe0000 ---p 00000000 00:00 0 [rollup]
+        \\Rss:               120000 kB
+        \\Pss_Dirty:           2000 kB
+        \\Pss:                61440 kB
+        \\Pss_File:            1000 kB
+        \\SwapPss:               24 kB
+    ;
+    try t.expectEqual(@as(?u64, 60 << 20), parseLinuxPss(raw));
+    try t.expectEqual(@as(?u64, 0), parseLinuxPss("Pss:\t0 kB\n"));
+    for ([_][]const u8{
+        "",        "Rss: 42 kB\nPss_Anon: 25 kB\nSwapPss: 2 kB", "Pss: -1 kB",
+        "Pss: 40", "Pss: 12 MB",                                 "Pss: 18446744073709551615 kB",
+    }) |bad| try t.expect(parseLinuxPss(bad) == null);
+}
+
+test "macOS keeps a single memory metric across footprint, task-only and unreadable processes" {
+    const t = std.testing;
+    var rows = std.mem.zeroes([4]MacProcSample);
+    for (&rows, 0..) |*row, i| {
+        row.pid = @intCast(10 + i);
+        row.has_identity = 1;
+    }
+    rows[0].has_usage = 1;
+    rows[0].resident_bytes = 80 << 20;
+    rows[0].footprint_bytes = 42 << 20;
+    rows[1].has_usage = 1;
+    rows[1].resident_bytes = 70 << 20;
+    rows[1].footprint_bytes = 30 << 20;
+    rows[2].has_usage = 1;
+    rows[2].resident_bytes = 100 << 20;
+
+    const gpu = std.mem.zeroes(MacGpuDeviceInfo);
+    var primary = try macSnapshot(t.allocator, &rows, gpu, 11, null);
+    defer primary.deinit(t.allocator);
+    try t.expectEqual(MemoryMetric.physical_footprint, primary.memory_metric);
+    try t.expectEqual(@as(?u64, 42 << 20), primary.processes[0].memory_bytes);
+    try t.expectEqual(@as(?u64, 70 << 20), primary.processes[1].resident_bytes);
+    try t.expect(primary.processes[2].memory_bytes == null);
+    try t.expectEqual(@as(?u64, 100 << 20), primary.processes[2].resident_bytes);
+    try t.expect(primary.processes[3].resident_bytes == null);
+    try t.expectEqual(@as(?u64, 0), primary.processes[2].cpu_time_ns);
+    try t.expect(primary.processes[3].cpu_time_ns == null);
+
+    rows[1].footprint_bytes = 0;
+    var fallback = try macSnapshot(t.allocator, &rows, gpu, 11, null);
+    defer fallback.deinit(t.allocator);
+    try t.expectEqual(MemoryMetric.rss, fallback.memory_metric);
+    try t.expectEqual(@as(?u64, 80 << 20), fallback.processes[0].memory_bytes);
+    try t.expectEqual(@as(?u64, 100 << 20), fallback.processes[2].memory_bytes);
+    try t.expect(fallback.processes[3].memory_bytes == null);
+}
+
+test "Windows memory excludes shared pages and commit, including a zero private working set" {
+    const t = std.testing;
+    var counters = std.mem.zeroes(PROCESS_MEMORY_COUNTERS_EX2);
+    counters.base.cb = @sizeOf(PROCESS_MEMORY_COUNTERS_EX2);
+    counters.base.WorkingSetSize = 145 << 20;
+    counters.PrivateUsage = 141 << 20;
+    counters.PrivateWorkingSetSize = 57 << 20;
+    counters.SharedCommitUsage = 30 << 20;
+    const gui = WinMemory.fromCounters(&counters);
+    const metric = gui.availableMetric();
+    try t.expectEqual(MemoryMetric.private_working_set, metric);
+    try t.expectEqual(@as(?u64, 57 << 20), gui.bytes(metric));
+    try t.expectEqual(@as(u64, 145 << 20), gui.working_set.?);
+
+    counters.PrivateWorkingSetSize = 0;
+    const child = WinMemory.fromCounters(&counters);
+    try t.expectEqual(metric, child.availableMetric());
+    try t.expectEqual(@as(?u64, 0), child.bytes(metric));
+}
+
+test "Windows legacy counters only contribute to a full working set snapshot" {
+    const t = std.testing;
+    var counters = std.mem.zeroes(PROCESS_MEMORY_COUNTERS_EX2);
+    counters.base.WorkingSetSize = 32 << 20;
+    counters.PrivateWorkingSetSize = 17 << 20;
+    for ([_]u32{ @sizeOf(PROCESS_MEMORY_COUNTERS), @offsetOf(PROCESS_MEMORY_COUNTERS_EX2, "PrivateWorkingSetSize") }) |size| {
+        counters.base.cb = size;
+        const legacy = WinMemory.fromCounters(&counters);
+        try t.expectEqual(MemoryMetric.working_set, legacy.availableMetric());
+        try t.expectEqual(@as(?u64, 32 << 20), legacy.bytes(.working_set));
+        try t.expect(legacy.bytes(.private_working_set) == null);
+    }
+    counters.base.cb = 0;
+    const missing = WinMemory.fromCounters(&counters);
+    try t.expect(missing.bytes(.working_set) == null);
+    try t.expect(missing.bytes(.private_working_set) == null);
+}
+
 test "Sampler collects live self process memory and computes CPU delta without leaking" {
     const a = std.testing.allocator;
     var sampler: Sampler = .{};
@@ -1227,16 +1423,25 @@ test "Sampler collects live self process memory and computes CPU delta without l
     var total: u64 = 0;
     for (first.processes, 0..) |proc, index| {
         for (first.processes[0..index]) |other| try std.testing.expect(other.pid != proc.pid);
-        total +|= proc.memory_bytes;
+        total +|= proc.memory_bytes orelse 0;
         if (proc.pid == self_pid) {
             found_self = true;
             try std.testing.expectEqual(Role.gui, proc.role);
-            try std.testing.expect(proc.memory_bytes > 0);
+            const bytes = proc.memory_bytes orelse return error.MissingMemorySample;
+            try std.testing.expect(bytes > 0);
             try std.testing.expectEqual(proc.gpu_mem_bytes, first.self_gpu_mem_bytes);
+            const resident = proc.resident_bytes orelse return error.MissingResidentSize;
+            switch (first.memory_metric) {
+                .private_working_set => try std.testing.expect(builtin.os.tag == .windows and bytes <= resident),
+                .working_set, .rss => try std.testing.expectEqual(resident, bytes),
+                .physical_footprint => try std.testing.expect(builtin.os.tag == .macos),
+                .pss => try std.testing.expect(builtin.os.tag == .linux),
+                .platform_default => return error.MissingMemoryMetric,
+            }
         }
     }
     try std.testing.expect(found_self);
-    try std.testing.expectEqual(total, first.total_memory_bytes);
+    try std.testing.expectEqual(total, first.total_memory_bytes.?);
     if (builtin.os.tag == .macos) {
         try std.testing.expect(first.device_gpu_name.len > 0);
     }

@@ -327,7 +327,14 @@ fn sampleProcess(sampler: *metrics.Sampler) !u64 {
     var sample = try sampler.sample(scratch, null);
     defer sample.deinit(scratch);
     for (sample.processes) |item| {
-        if (item.pid == metrics.currentPid() and item.memory_bytes > 0) return item.memory_bytes;
+        if (item.pid != metrics.currentPid()) continue;
+        // Older checkouts already expose the benchmark metric directly.
+        // Preserve the historical Windows working set, Linux RSS and Mac footprint.
+        const bytes: ?u64 = if (@hasField(@TypeOf(item), "resident_bytes")) switch (sample.memory_metric) {
+            .pss, .private_working_set => item.resident_bytes,
+            else => item.memory_bytes,
+        } else item.memory_bytes;
+        if (bytes) |value| if (value > 0) return value;
     }
     return error.MissingMemorySample;
 }

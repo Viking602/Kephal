@@ -9,6 +9,7 @@
 #import <QuartzCore/CALayer.h>
 #import <QuartzCore/CATransaction.h>
 #import <UserNotifications/UserNotifications.h>
+#include <errno.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 
 static const short KEPHAL_WAKE_SUBTYPE = 0x4B57;
 static const short KEPHAL_TIMER_SUBTYPE = 0x4B54;
@@ -3043,10 +3045,13 @@ int64_t kephal_macos_now_ns(void) {
 typedef struct KephalMacProcSample {
     uint32_t pid;
     uint32_t ppid;
-    uint64_t memory_bytes;
+    uint64_t footprint_bytes;
+    uint64_t resident_bytes;
     uint64_t cpu_time_ns;
     uint64_t gpu_time_ns;
     uint8_t has_gpu;
+    uint8_t has_usage;
+    uint8_t has_identity;
     char comm[64];
     char cmdline[192];
 } KephalMacProcSample;
@@ -3136,23 +3141,35 @@ static bool kephalParseCreatorPid(CFStringRef creator, uint32_t *out_pid) {
     return true;
 }
 
-// Read argv before the short BSD name. A child can still have its parent's
-// name between fork and exec. Do not keep a row for a process that has exited.
-static void kephalAddProcess(KephalMacProcSample *rows, size_t *count, size_t cap,
-                             pid_t pid, uint32_t parent, bool launcher, mach_timebase_info_data_t tb) {
+// Keep the traversal queue independent of permissions on the usage counters.
+// A known root or child with unreadable metadata can still have visible children.
+static void kephalQueueProcess(KephalMacProcSample *rows, size_t *count, size_t cap,
+                               pid_t pid, uint32_t parent, bool launcher) {
     if (pid <= 1 || *count >= cap) return;
     for (size_t i = 0; i < *count; i++) {
         if (rows[i].pid == (uint32_t)pid) return;
     }
     KephalMacProcSample *dst = &rows[*count];
     memset(dst, 0, sizeof(*dst));
+    // Read argv before the short BSD name. Between fork and exec the child
+    // can still have its parent's name.
     bool has_argv = kephalReadProcCmdline(pid, dst->cmdline, sizeof(dst->cmdline));
     struct proc_bsdshortinfo bsd;
-    if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &bsd, sizeof(bsd)) != (int)sizeof(bsd)) return;
+    errno = 0;
+    if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &bsd, sizeof(bsd)) != (int)sizeof(bsd)) {
+        // Never follow an unverified GUI parent into an unrelated process tree.
+        if (launcher || errno == ESRCH) return;
+        dst->pid = (uint32_t)pid;
+        dst->ppid = pid == getpid() ? (uint32_t)getppid() : parent;
+        (*count)++;
+        return;
+    }
     if (parent && bsd.pbsi_ppid != parent) return;
     if (launcher && strcmp(bsd.pbsi_comm, "kephal") && strcmp(bsd.pbsi_comm, "kephal-dev")) return;
     dst->pid = (uint32_t)pid;
     dst->ppid = bsd.pbsi_ppid;
+    dst->has_identity = 1;
+    (*count)++;
     kephalCopyStr(dst->comm, sizeof(dst->comm), bsd.pbsi_comm);
     if (!has_argv) {
         char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
@@ -3163,20 +3180,26 @@ static void kephalAddProcess(KephalMacProcSample *rows, size_t *count, size_t ca
             kephalCopyStr(dst->cmdline, sizeof(dst->cmdline), dst->comm);
         }
     }
+}
 
+static bool kephalReadUsage(KephalMacProcSample *dst, mach_timebase_info_data_t tb) {
+    pid_t pid = (pid_t)dst->pid;
     struct rusage_info_v4 ri = {0};
     uint64_t ticks;
     if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
-        dst->memory_bytes = ri.ri_phys_footprint > 0 ? ri.ri_phys_footprint : ri.ri_resident_size;
+        dst->footprint_bytes = ri.ri_phys_footprint;
+        dst->resident_bytes = ri.ri_resident_size;
         ticks = ri.ri_user_time + ri.ri_system_time;
     } else {
         struct proc_taskinfo ti;
-        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) != (int)sizeof(ti)) return;
-        dst->memory_bytes = ti.pti_resident_size;
+        errno = 0;
+        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) != (int)sizeof(ti)) return errno != ESRCH;
+        dst->resident_bytes = ti.pti_resident_size;
         ticks = ti.pti_total_user + ti.pti_total_system;
     }
     dst->cpu_time_ns = (uint64_t)(((__uint128_t)ticks * tb.numer) / tb.denom);
-    (*count)++;
+    dst->has_usage = 1;
+    return true;
 }
 
 size_t kephal_macos_sample_processes(
@@ -3204,10 +3227,10 @@ size_t kephal_macos_sample_processes(
         // functions return PID counts, not byte lengths. Always sample our
         // roots first, even on a busy host or when the result fills up.
         size_t out_count = 0;
-        kephalAddProcess(out_buf, &out_count, cap, (pid_t)gui_pid, 0, false, tb);
+        kephalQueueProcess(out_buf, &out_count, cap, (pid_t)gui_pid, 0, false);
         uint32_t gui_ppid = out_count ? out_buf[0].ppid : 0;
-        kephalAddProcess(out_buf, &out_count, cap, (pid_t)daemon_pid, 0, false, tb);
-        kephalAddProcess(out_buf, &out_count, cap, (pid_t)gui_ppid, 0, true, tb);
+        kephalQueueProcess(out_buf, &out_count, cap, (pid_t)daemon_pid, 0, false);
+        kephalQueueProcess(out_buf, &out_count, cap, (pid_t)gui_ppid, 0, true);
         if (cap > INT_MAX / sizeof(pid_t)) return SIZE_MAX;
         pid_t local[32];
         pid_t *children = cap <= sizeof(local) / sizeof(*local) ? local : malloc(cap * sizeof(*children));
@@ -3220,11 +3243,21 @@ size_t kephal_macos_sample_processes(
                 break;
             }
             for (int i = 0; i < n && out_count < cap; i++) {
-                kephalAddProcess(out_buf, &out_count, cap, children[i], parent, false, tb);
+                kephalQueueProcess(out_buf, &out_count, cap, children[i], parent, false);
             }
         }
         if (children != local) free(children);
         if (out_count == cap) return cap;
+
+        // Drop traversal-only PIDs after expanding the tree. Retain verified
+        // rows even when the kernel won't return their memory counters.
+        size_t visible = 0;
+        for (size_t i = 0; i < out_count; i++) {
+            if (!out_buf[i].has_identity || !kephalReadUsage(&out_buf[i], tb)) continue;
+            if (visible != i) out_buf[visible] = out_buf[i];
+            visible++;
+        }
+        out_count = visible;
 
         // Read device totals and per-process GPU time without opening a graphics device.
         io_iterator_t accel_iter = 0;

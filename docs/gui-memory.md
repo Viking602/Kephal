@@ -27,7 +27,7 @@ zig build memory-bench -Doptimize=ReleaseSmall --search-prefix "$(brew --prefix)
 
 Linux 去掉 `--search-prefix`，Windows 使用与 GUI 构建相同的 FreeType 和 HarfBuzz 路径。终端测试需要项目固定版本的 libghostty-vt。对比旧版时只把新版的 `gui/build.zig` 和 `gui/src/memory_bench.zig` 放进旧版的独立测试副本，保持旧版运行代码不变。
 
-每项使用独立进程。前三项在离屏渲染器中运行真实工作台，完成绘制后按运行监视器的口径读取当前进程。测量包含渲染器和驱动在该进程内的开销，不含桌面窗口、窗口合成器、守护进程和外部运行时。Windows 记录工作集，Linux 记录 RSS，macOS 优先记录 physical footprint。
+每项使用独立进程。前三项在离屏渲染器中运行真实工作台，完成绘制后读取当前进程的内存。测量包含渲染器和驱动在该进程内的开销，不含桌面窗口、窗口合成器、守护进程和外部运行时。为便于与历史结果对比，Windows 基准继续记录含共享页的完整工作集，Linux 记录 RSS，macOS 优先记录 physical footprint。
 
 | ReleaseSmall 测试 | Windows D3D11 | Linux Vulkan | macOS 历史基线 |
 | --- | ---: | ---: | ---: |
@@ -121,9 +121,21 @@ python3 scripts/gui-memory.py sample "$GUI_PID" --seconds 15 --interval-ms 10
 
 读取 `metrics.physical_footprint`。其中 `median_mib`、`mean_mib`、`p95_mib` 和 `max_mib` 分别表示整个采样区间的中位数、均值、第 95 百分位数和采样最大值。采样间隔是两次读取之间的等待时间，实际频率还受系统调度影响。`compare` 沿用最后 12 次读数的中位数，适合复查回放结束后的驻留量。瞬时峰值可能高于采样最大值。
 
-运行指标顶部的“内存占用”是本次采样中所有进程行的内存之和，包括界面、启动器、守护进程和它们拉起的各级子进程。按 PID 去重，短时额度查询和 Git 命令也会影响合计。单位按 1024 换算，100 MB 约为 95.37 MiB。
+### 运行指标面板的内存统计
 
-macOS 优先读取进程的 `ri_phys_footprint`。统一内存设备上图形资源的分配量与进程占用可以重叠，合计时不额外加减显存。Windows 的进程内存使用工作集，Linux 使用 RSS。比较改动前后的差异时，请固定系统、屏幕缩放和窗口像素尺寸。
+顶部合计覆盖界面、启动器、守护进程和它们拉起的各级子进程。按 PID 去重，短时额度查询和 Git 命令也会影响合计。数值先按字节相加，再按 1024 换算并舍入。显存单独记录，避免在统一内存设备上重复计算图形资源。
+
+| 平台 | 默认显示和汇总 | 悬停进程行可查看 | 主指标不可用时整表回退 |
+| --- | --- | --- | --- |
+| Windows | 私有工作集 | 含共享页的完整工作集 | 工作集 |
+| Linux | 分摊内存（PSS） | 常驻内存（RSS） | RSS |
+| macOS | 内存足迹（Physical Footprint） | 常驻内存（Resident Size） | RSS |
+
+每次采样用界面进程的读数确定整张表的指标。单个子进程取不到该指标时显示“—”，该行不参与合计。回退到工作集或 RSS 时，多个进程可能分别计入同一共享页。
+
+- Windows 读取 [`PrivateWorkingSetSize`](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)。用 `scripts/gui-memory.py sample` 核对时，分别查看 `private_working_set` 和 `working_set`。私有提交量 `private_commit` 不参与合计。
+- Linux 只对选中的进程读取 [`/proc/<pid>/smaps_rollup`](https://docs.kernel.org/filesystems/proc.html) 中的 `Pss`，按共享比例分摊驻留页。若四个进程共同映射同一块 32 MiB 的常驻内存，且没有其他进程共享，四行的 PSS 合计增加约 32 MiB。悬停值和单进程基准沿用 RSS。
+- macOS 优先使用 [`ri_phys_footprint`](https://developer.apple.com/videos/play/wwdc2022/10106/)，其中可包含压缩内存。系统只返回常驻大小时，该读数不会混入足迹合计。遍历进程树与读取资源计数器分开，中间进程无法提供计数器时仍会查找它的子进程。
 
 ### macOS 静止窗口
 
