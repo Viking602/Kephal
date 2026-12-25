@@ -692,6 +692,23 @@ const GradStopData = struct {
     at: f32,
 };
 
+// The shared shader measures angles in pixels, clockwise from twelve o'clock.
+// CAGradientLayer measures both its start ray and its stops in a unit square.
+// computeGradPoints already normalizes the start ray. Project each subsequent
+// ray in the same space before taking its offset from that start.
+fn projectConicStops(stops: []GradStopData, w: f64, h: f64, start: f64) void {
+    if (w == h or w <= 0 or h <= 0) return;
+    const tau = 2 * std.math.pi;
+    const origin = std.math.atan2(h * @sin(start), w * @cos(start));
+    for (stops) |*stop| {
+        // Preserve the two sides of the seam, including hard stops.
+        if (stop.at <= 0 or stop.at >= 1) continue;
+        const angle = start + tau * @as(f64, stop.at);
+        const ray = std.math.atan2(h * @sin(angle), w * @cos(angle));
+        stop.at = @floatCast(@mod(ray - origin, tau) / tau);
+    }
+}
+
 const DesiredNode = struct {
     class: NodeClass,
     parent_idx: u32 = root_parent,
@@ -1316,6 +1333,9 @@ pub const CaLayerTree = struct {
                     prev_at = next_at;
                 }
             }
+        }
+        if (kind == .conic) {
+            projectConicStops(self.grad_stops.items[start..], inst.rect[2], inst.rect[3], inst.grad[2]);
         }
         const len: u32 = @intCast(self.grad_stops.items.len - start);
         var h = std.hash.Wyhash.init(0x67ad_5709);
@@ -3091,6 +3111,31 @@ test "wide text surface buckets preserve the entire row without doubling its hei
     }
     const wide = textSurfaceSize(2048, 34);
     try t.expectEqual(@as(u32, 40), wide.h);
+}
+
+test "native conic stops preserve physical rays on wide, tall and square layers" {
+    const t = std.testing;
+    const tau: f64 = 2 * std.math.pi;
+    for ([_][2]f64{ .{ 800, 100 }, .{ 100, 800 }, .{ 256, 256 } }) |size| {
+        const w = size[0];
+        const h = size[1];
+        for ([_]f64{ 0, tau / 8, tau * 0.93, -tau * 0.4 }) |start| {
+            var stops = std.mem.zeroes([17]GradStopData);
+            for (&stops, 0..) |*stop, i| stop.at = num(i) / 16;
+            projectConicStops(&stops, w, h, start);
+            try t.expectEqual(0, stops[0].at);
+            try t.expectEqual(1, stops[16].at);
+            const origin = std.math.atan2(@sin(start) / w, @cos(start) / h);
+            for (stops, 0..) |stop, i| {
+                if (i > 0) try t.expect(stop.at > stops[i - 1].at);
+                const ray = origin + tau * @as(f64, stop.at);
+                const actual = std.math.atan2(w * @sin(ray), h * @cos(ray));
+                const expected = start + tau * @as(f64, @floatFromInt(i)) / 16;
+                try t.expectApproxEqAbs(@sin(expected), @sin(actual), 0.00001);
+                try t.expectApproxEqAbs(@cos(expected), @cos(actual), 0.00001);
+            }
+        }
+    }
 }
 
 test "native CA translates a clipped row without replacing its box, gradient or shadow" {
