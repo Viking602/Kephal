@@ -2915,17 +2915,16 @@ pub const Daemon = struct {
                 break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
             } orelse return error.WorkspaceNotFound;
             defer a.free(root_dir);
-            const fc = try workspace.readFileChecked(a, root_dir, p.value.Path);
-            defer fc.deinit(a);
-            const binary = std.mem.indexOfScalar(u8, fc.text, 0) != null;
+            const fv = try workspace.readFileForView(a, root_dir, p.value.Path);
+            defer fv.deinit(a);
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
             var f = true;
             try rb.beginObject(a);
             try rb.fieldString(a, &f, "Path", p.value.Path);
-            try rb.fieldString(a, &f, "Text", if (binary) "" else fc.text);
-            try rb.fieldString(a, &f, "Digest", &fc.digest);
-            try rb.fieldBool(a, &f, "Binary", binary);
+            try rb.fieldString(a, &f, "Text", fv.text);
+            try rb.fieldString(a, &f, "Digest", if (fv.has_digest) &fv.digest else "");
+            try rb.fieldBool(a, &f, "Binary", fv.binary);
             try rb.endObject(a);
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
         }
