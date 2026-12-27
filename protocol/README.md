@@ -59,6 +59,8 @@ The side panel can issue a read-only [native Codex child request](rpc-fixtures/h
 
 Golden JSON payloads in `protocol/rpc-fixtures/` serve as contract tests verified by `shared`, `daemon`, and `gui` unit suites so daemon serialization and GUI deserialization structs never drift out of sync.
 
+A [closed child thread](rpc-fixtures/subagent_closed.json) carries `SubagentClosed: true` in snapshots and thread updates. The desktop hides it from agent lists and keeps its history accessible at the original delegation. A follow-up sets the flag to false. When the flag is absent, the desktop uses the available tool results.
+
 An [assistant timeline entry](rpc-fixtures/assistant_phases.json) can carry an optional `Phase` of `commentary` or `final_answer`. `Status` tracks the individual message. A completed progress message stays in the work log, and a final answer may still be streaming. After the run finishes, the GUI shows all explicitly marked answer parts and places usage below the last one. Steering and answering a question preserve each message's role.
 
 For older Codex history without phase metadata, the GUI shows the last assistant item because the daemon already groups streamed text by `agentMessage` ID. Other untagged runtimes can split one reply across adjacent entries, so the GUI keeps the last consecutive group. Expanding the turn shows the original messages in order.

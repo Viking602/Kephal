@@ -755,6 +755,17 @@ test "bridge subagent_status reports running, then completed with output" {
     try std.testing.expect(denied.is_error);
 }
 
+fn expectChildClosed(env: *Env, tid: []const u8, expected: bool) !void {
+    const a = std.testing.allocator;
+    env.d.actor_mu.lockUncancelable(io());
+    defer env.d.actor_mu.unlock(io());
+    const raw = (try env.d.store.getThreadJsonAlloc(tid)).?;
+    defer a.free(raw);
+    const child = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer child.deinit();
+    try std.testing.expectEqual(expected, child.value.object.get("SubagentClosed").?.bool);
+}
+
 test "bridge subagent_followup sends a new prompt to the same child session" {
     const a = std.testing.allocator;
     const env = try Env.create(a, test_tmp.path("b1-subagent-followup"));
@@ -770,14 +781,19 @@ test "bridge subagent_followup sends a new prompt to the same child session" {
     try std.testing.expect(s.has("child says: first"));
     const id = try firstSubagentId(a, s.text);
     defer a.free(id);
-    const child_before = try std.fmt.allocPrint(a, "{s}", .{s.text});
-    defer a.free(child_before);
+    const p1 = try std.json.parseFromSlice(std.json.Value, a, s.text, .{});
+    defer p1.deinit();
+    const c1 = p1.value.object.get("Subagents").?.array.items[0].object.get("ThreadID").?.string;
+    try expectChildClosed(env, c1, true);
 
+    env.runner.release.store(false, .release);
     const args = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"prompt\":\"second\"}}", .{id});
     defer a.free(args);
     const f = try callTool(&b, "subagent_followup", args);
     defer f.deinit(a);
     try std.testing.expect(!f.is_error);
+    try expectChildClosed(env, c1, false);
+    env.runner.release.store(true, .release);
 
     const w = try callTool(&b, "subagent_wait", "{\"timeout_seconds\":30}");
     defer w.deinit(a);
@@ -786,13 +802,11 @@ test "bridge subagent_followup sends a new prompt to the same child session" {
     try std.testing.expect(!w.has("child says: first"));
 
     // Same child thread before and after the follow-up.
-    const p1 = try std.json.parseFromSlice(std.json.Value, a, s.text, .{});
-    defer p1.deinit();
     const p2 = try std.json.parseFromSlice(std.json.Value, a, w.text, .{});
     defer p2.deinit();
-    const c1 = p1.value.object.get("Subagents").?.array.items[0].object.get("ThreadID").?.string;
     const c2 = p2.value.object.get("Subagents").?.array.items[0].object.get("ThreadID").?.string;
     try std.testing.expectEqualStrings(c1, c2);
+    try expectChildClosed(env, c2, true);
 }
 
 test "bridge subagent_cancel stops a running child" {
@@ -1462,6 +1476,7 @@ test "bridge delegate_task sets ParentThreadID/Role and subagent_close releases 
     defer waited.deinit(a);
     try std.testing.expect(waited.has("\"Done\":true"));
     try std.testing.expect(waited.has("\"Closed\":true"));
+    try expectChildClosed(env, child_tid, true);
 
     // Parent can now claim the same file immediately without conflict.
     const reclaim = try callTool(&b, "session_claim_files", "{\"paths\":[\"gui/src/views/workbench/sidebar.zig\"],\"note\":\"parent edit\"}");
@@ -1482,4 +1497,7 @@ test "bridge delegate_task sets ParentThreadID/Role and subagent_close releases 
     try std.testing.expect(!closed.is_error);
     try std.testing.expect(closed.has("\"ok\":true"));
     try std.testing.expect(closed.has(id2));
+    const second = try std.json.parseFromSlice(std.json.Value, a, bg2.text, .{});
+    defer second.deinit();
+    try expectChildClosed(env, second.value.object.get("Subagents").?.array.items[0].object.get("ThreadID").?.string, true);
 }

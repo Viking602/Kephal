@@ -27,6 +27,8 @@ pub const SubagentData = struct {
     summary: []const u8,
     started_at: []const u8 = "",
     ended_at: []const u8 = "",
+    agent_id: []const u8 = "",
+    closed: bool = false,
     thread_id: []const u8 = "",
     run_id: []const u8 = "",
 };
@@ -96,25 +98,44 @@ fn childStep(a: A, item: V) !ChildStep {
 
 /// Some providers wrap the child state inside the tool's result. The outer
 /// completion acknowledges the spawn and need not mean the child is finished.
-fn childrenFrom(a: A, value: V, depth: usize) ![]const V {
-    if (depth > 5) return &.{};
+fn agentResult(a: A, value: V, depth: usize) !V {
+    if (depth > 5) return .null;
+    const err = t.field(value, &.{"isError"});
+    const ok = t.field(value, &.{"ok"});
+    if ((err == .bool and err.bool) or (ok == .bool and !ok.bool)) return .null;
     const children = t.field(value, &.{"subagents"});
-    if (children == .array) return children.array.items;
+    const closed = t.field(value, &.{"closed"});
+    if ((children == .array and children.array.items.len != 0) or closed == .array or
+        (closed == .bool and t.string(value, &.{"threadId"}).len != 0)) return value;
     switch (value) {
         .string => if (std.mem.startsWith(u8, std.mem.trimStart(u8, value.string, " \r\n\t"), "{"))
-            return childrenFrom(a, (try t.payload(a, value.string)).root, depth + 1),
+            return agentResult(a, (try t.payload(a, value.string)).root, depth + 1),
         .array => for (value.array.items) |part| {
-            const matches = try childrenFrom(a, part, depth + 1);
-            if (matches.len > 0) return matches;
+            const result = try agentResult(a, part, depth + 1);
+            if (result != .null) return result;
         },
-        .object => return childrenFrom(a, t.field(value, &.{ "structuredContent", "result", "content", "text" }), depth + 1),
+        // Codex can send structuredContent: null alongside the actual MCP
+        // result in content[].text. Stop only when we have child records.
+        .object => for ([_][]const u8{ "structuredContent", "result", "content", "contentItems", "output", "text" }) |name| {
+            const part = t.field(value, &.{name});
+            if (part == .null) continue;
+            const result = try agentResult(a, part, depth + 1);
+            if (result != .null) return result;
+        },
         else => {},
     }
+    return .null;
+}
+
+fn childRecords(a: A, result: V) ![]const V {
+    const children = t.field(result, &.{"subagents"});
+    if (children == .array) return children.array.items;
+    if (t.field(result, &.{"closed"}) == .bool) return a.dupe(V, &.{result});
     return &.{};
 }
 
 fn childRecord(a: A, value: V) !V {
-    const children = try childrenFrom(a, value, 0);
+    const children = try childRecords(a, try agentResult(a, value, 0));
     if (children.len == 1) return children[0];
     const states = t.field(value, &.{"agentsStates"});
     if (states == .object and states.object.count() == 1) return states.object.values()[0];
@@ -196,9 +217,14 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         for (list.array.items) |item| steps.appendAssumeCapacity(try childStep(a, item));
     }
     var summary = output(child, 0);
-    if (summary.len == 0) summary = output(t.field(args, &.{ "final_summary", "summary", "output", "result", "response" }), 0);
-    if (summary.len == 0) summary = output(t.field(doc.root, &.{ "result", "output", "error", "contentItems" }), 0);
-    if (summary.len == 0 and child == .null) summary = if (raw_root == .null) try t.outputText(a, raw_result) else output(raw_root, 0);
+    if (summary.len == 0) summary = output(t.field(args, &.{ "final_summary", "summary" }), 0);
+    // A background spawn can have an empty Output. Its enclosing JSON is
+    // an acknowledgement and must never appear as an assistant message.
+    if (summary.len == 0 and child == .null) {
+        summary = output(t.field(args, &.{ "output", "result", "response" }), 0);
+        if (summary.len == 0) summary = output(t.field(doc.root, &.{ "result", "output", "error", "contentItems" }), 0);
+        if (summary.len == 0) summary = if (raw_root == .null) try t.outputText(a, raw_result) else output(raw_root, 0);
+    }
     if (summary.len == 0 and doc.root == .null and !b.same(e.Kind, "subagent")) summary = e.Text;
     const states = t.field(doc.root, &.{"agentsStates"});
     const receivers = t.field(doc.root, &.{"receiverThreadIds"});
@@ -214,7 +240,10 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
     const named = b.fallback(role, b.fallback(t.string(recipient, &.{ "agentRole", "role" }), t.string(child, &.{ "agentRole", "role", "title" })));
     const activity = t.nameIs(e.Title, "subAgentActivity");
     const native_spawn = std.ascii.startsWithIgnoreCase(e.Title, "collab:") or activity;
+    const closed = t.field(child, &.{"closed"});
     return .{
+        .agent_id = b.fallback(t.string(child, &.{ "id", "agentId" }), t.string(raw_root, &.{ "agentId", "conversationId" })),
+        .closed = closed == .bool and closed.bool,
         .runtime = b.fallback(t.string(child, &.{ "agent", "runtime" }), b.fallback(runtime, runtimeFrom(e, actual_model))),
         .name = name,
         .role = b.fallback(named, if (t.nameIs(e.Kind, "subagent") and !t.nameIs(e.Title, "subagent")) e.Title else t.preview(prompt)),
@@ -252,58 +281,107 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
 // Index wait results and status reports once per changed timeline. Keep row numbers, not
 // parsed strings that could outlive the snapshot or the frame's scratch arena.
 pub const Reports = struct {
-    sources: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    const Source = struct { index: usize, closed: bool = false };
+    sources: std.AutoHashMapUnmanaged(u64, Source) = .empty,
     signature: u64 = 0,
 
     fn key(run: []const u8, id: []const u8) u64 {
         return b.keyId(b.keyId(b.id("child.report"), run), id);
     }
 
-    fn records(a: A, row: b.p.Entry) ![]const V {
+    fn resultFor(a: A, row: b.p.Entry) !V {
         const doc = try t.payload(a, row.Text);
         const raw = b.fallback(row.OutputTail, b.fallback(doc.trailing, row.OutputHead));
-        return childrenFrom(a, if (raw.len == 0) doc.root else (try t.payload(a, raw)).root, 0);
+        return agentResult(a, if (raw.len == 0) doc.root else (try t.payload(a, raw)).root, 0);
+    }
+
+    // A close or follow-up can be in a later parent run. Kephal closes by
+    // agent ID, whereas native providers typically address a child thread.
+    fn mark(self: *Reports, a: A, id: []const u8, index: usize, closed: bool) !void {
+        if (id.len == 0) return;
+        try self.sources.put(a, b.keyId(b.id("child.closed"), id), .{ .index = index, .closed = closed });
+    }
+
+    fn closeIds(self: *Reports, a: A, ids: V, index: usize) !void {
+        if (ids != .array) return;
+        for (ids.array.items) |id| {
+            if (id == .string) try self.mark(a, id.string, index, true);
+        }
+    }
+
+    fn nativeClose(self: *Reports, a: A, temp: A, row: b.p.Entry, op: []const u8, i: usize) !void {
+        if (statusOf(row.Status, true) != .completed) return;
+        const doc = try t.payload(temp, row.Text);
+        if (t.nameIs(op, "manage_subagents")) {
+            if (t.nameIs(t.string(doc.args, &.{"action"}), "kill"))
+                try self.closeIds(a, t.field(doc.args, &.{"conversationIds"}), i);
+        } else if (t.nameIs(op, "collab:closeAgent")) {
+            try self.closeIds(a, t.field(doc.root, &.{"receiverThreadIds"}), i);
+        } else {
+            try self.mark(a, t.string(doc.args, &.{ "agentId", "target", "id" }), i, true);
+        }
     }
 
     pub fn update(self: *Reports, a: A, temp: A, entries: []const b.p.Entry, start: usize) !void {
         if (start == 0) self.sources.clearRetainingCapacity() else {
             var it = self.sources.iterator();
             while (it.next()) |kv| {
-                if (kv.value_ptr.* >= start) self.sources.removeByPtr(kv.key_ptr);
+                if (kv.value_ptr.index >= start) self.sources.removeByPtr(kv.key_ptr);
             }
         }
         var sig: u64 = 0;
         for (entries[start..], start..) |row, i| {
             const event = row.agentEvent();
-            if (event != .wait and event != .status) continue;
-            if (t.nameIs(row.Title, "subAgentActivity")) {
-                const id = t.string((try t.payload(temp, row.Text)).root, &.{"agentThreadId"});
-                if (id.len > 0) try self.sources.put(a, key(row.RunID, id), i);
-                sig = b.keyId(b.keyId(sig, row.Text), row.EndedAt);
+            if (event != .wait and event != .status and event != .control) continue;
+            const op = b.p.agent_events.operation(row.Title, row.Text);
+            if (event == .control and !t.oneOf(op, &.{ "subagent_close", "subagent_cancel", "subagent_followup", "close_agent", "collab:closeAgent", "manage_subagents" })) continue;
+            sig = b.keyId(b.keyId(b.keyId(b.keyId(sig, row.Status), row.Text), row.OutputHead), row.OutputTail);
+            if (event == .control and ((row.ExitCode orelse 0) != 0 or statusOf(row.Status, true) == .failed)) continue;
+            if (event == .control and t.oneOf(op, &.{ "close_agent", "collab:closeAgent", "manage_subagents" })) {
+                try self.nativeClose(a, temp, row, op, i);
                 continue;
             }
-            if (event == .status or t.nameIs(b.p.agent_events.operation(row.Title, row.Text), "subagent_wait")) {
-                for (try records(temp, row)) |child| {
+            if (t.nameIs(row.Title, "subAgentActivity")) {
+                const id = t.string((try t.payload(temp, row.Text)).root, &.{"agentThreadId"});
+                if (id.len > 0) try self.sources.put(a, key(row.RunID, id), .{ .index = i });
+                sig = b.keyId(sig, row.EndedAt);
+                continue;
+            }
+            if (event == .status or event == .control or t.nameIs(op, "subagent_wait")) {
+                const result = try resultFor(temp, row);
+                // A batch close can succeed for just a subset of requested IDs.
+                try self.closeIds(a, t.field(result, &.{"closed"}), i);
+                for (try childRecords(temp, result)) |child| {
                     const id = t.string(child, &.{"threadId"});
-                    if (id.len > 0) try self.sources.put(a, key(row.RunID, id), i);
+                    const closed = t.field(child, &.{"closed"});
+                    if (closed == .bool) {
+                        try self.mark(a, id, i, closed.bool);
+                        try self.mark(a, t.string(child, &.{"id"}), i, closed.bool);
+                    }
+                    if (id.len > 0 and !t.nameIs(op, "subagent_followup")) try self.sources.put(a, key(row.RunID, id), .{ .index = i });
                 }
-                sig = b.keyId(b.keyId(b.keyId(sig, row.Text), row.OutputHead), row.OutputTail);
                 continue;
             }
             const states = t.field((try t.payload(temp, row.Text)).root, &.{"agentsStates"});
             if (states != .object) continue;
-            sig = b.keyId(sig, row.Text);
             for (states.object.keys(), states.object.values()) |id, state| {
                 if (id.len == 0 or t.string(state, &.{"status"}).len == 0) continue;
-                try self.sources.put(a, key(row.RunID, id), i);
+                try self.sources.put(a, key(row.RunID, id), .{ .index = i });
             }
         }
         self.signature = sig;
     }
 
     pub fn resolve(self: *const Reports, a: A, entries: []const b.p.Entry, run: []const u8, live: bool, data: *SubagentData) !void {
+        var latest: ?Source = null;
+        for ([_][]const u8{ data.agent_id, data.thread_id }) |id| {
+            if (id.len == 0) continue;
+            const source = self.sources.get(b.keyId(b.id("child.closed"), id)) orelse continue;
+            if (latest == null or latest.?.index < source.index) latest = source;
+        }
+        if (latest) |source| data.closed = source.closed;
         if (data.thread_id.len == 0 or data.status == .failed) return;
-        const index = self.sources.get(key(run, data.thread_id)) orelse return;
+        const index = (self.sources.get(key(run, data.thread_id)) orelse return).index;
         if (index >= entries.len) return;
         const row = entries[index];
         const root = (try t.payload(a, row.Text)).root;
@@ -315,7 +393,7 @@ pub const Reports = struct {
         }
         const states = t.field(root, &.{"agentsStates"});
         const state = if (states == .object) states.object.get(data.thread_id) orelse return else blk: {
-            for (try records(a, entries[index])) |record| {
+            for (try childRecords(a, try resultFor(a, row))) |record| {
                 if (b.same(t.string(record, &.{"threadId"}), data.thread_id)) break :blk record;
             }
             return;
@@ -328,10 +406,25 @@ pub const Reports = struct {
     }
 };
 
+// A background delegation's acknowledgement can still say "running" when
+// replayed days later. Only the matching child run owns its state and clock.
+fn resolveChildRun(data: *SubagentData, runs: []const b.p.Run) void {
+    if (data.thread_id.len == 0 or data.run_id.len == 0) return;
+    for (runs) |run| {
+        if (!b.same(run.ID, data.run_id) or !b.same(run.ThreadID, data.thread_id)) continue;
+        if (run.State.len > 0) data.status = statusOf(run.State, run.FinishedAt.len == 0);
+        data.started_at = b.fallback(run.StartedAt, b.fallback(run.CreatedAt, data.started_at));
+        data.ended_at = b.fallback(run.FinishedAt, data.ended_at);
+        return;
+    }
+}
+
 pub fn conversation(f: *b.Frame, a: A, e: b.p.Entry, live: bool, detailed: bool) !SubagentData {
     var data = try parseAgent(a, e, live, detailed);
     try f.s.timeline.agent_reports.resolve(a, f.store.timeline, e.RunID, live, &data);
+    resolveChildRun(&data, f.snap.Runs orelse &.{});
     if (childThread(f, data.thread_id)) |th| {
+        data.closed = th.SubagentClosed orelse data.closed;
         data.name = b.fallback(data.name, usableName(th.Title));
         data.runtime = b.fallback(th.Runtime, data.runtime);
         data.model = b.fallback(data.model, th.Model);
@@ -339,6 +432,13 @@ pub fn conversation(f: *b.Frame, a: A, e: b.p.Entry, live: bool, detailed: bool)
         if (activeChildRun(f, th.ID) != null) data.status = .running;
     }
     return data;
+}
+
+pub fn isClosed(threads: []const b.p.Thread, id: []const u8, fallback: bool) bool {
+    if (id.len != 0) for (threads) |th| {
+        if (b.same(th.ID, id)) return th.SubagentClosed orelse fallback;
+    };
+    return fallback;
 }
 
 pub fn childThread(f: *const b.Frame, id: []const u8) ?b.p.Thread {
@@ -451,6 +551,7 @@ pub const Identity = struct {
     title: []const u8,
     model: []const u8,
     status: Status,
+    closed: bool = false,
 };
 
 pub fn identity(a: A, data: SubagentData, s: *const b.WorkbenchState) !Identity {
@@ -463,6 +564,7 @@ pub fn identity(a: A, data: SubagentData, s: *const b.WorkbenchState) !Identity 
         else
             b.fallback(data.model, effort),
         .status = data.status,
+        .closed = data.closed,
     };
 }
 
@@ -471,6 +573,7 @@ pub const DrawerState = struct {
     /// Floating Liquid Glass status & progress modal opened by clicking a subagent
     /// node in the sidebar tree (or a delegation row in chat).
     modal_open: bool = false,
+    modal_history: bool = false,
     modal_key: u64 = 0,
     modal_parent_buf: [160]u8 = undefined,
     modal_parent_len: usize = 0,
@@ -627,6 +730,7 @@ pub const DrawerState = struct {
 
     pub fn resetForThreadSwitch(self: *DrawerState) void {
         self.modal_open = false;
+        self.modal_history = false;
         self.modal_key = 0;
         self.modal_parent_len = 0;
         self.modal_child_len = 0;
@@ -706,17 +810,18 @@ pub fn listedByDelegation(a: A, entries: []const b.p.Entry, worker: []const u8) 
 pub fn hasRunningChild(f: *const b.Frame, run: b.p.Run, entries: []const b.p.Entry) bool {
     var reports = Reports{};
     const a = f.c.temp();
+    reports.update(a, a, entries, 0) catch {};
     for (entries) |child| {
         if (!b.same(child.RunID, run.ID) or !child.isSubagentEntry()) continue;
-        if (t.nameIs(child.Title, "subAgentActivity")) {
-            if (reports.sources.count() == 0) reports.update(a, a, entries, 0) catch continue;
-            var data = parseAgent(a, child, true, false) catch continue;
-            reports.resolve(a, entries, run.ID, true, &data) catch continue;
-            if (data.status == .running) return true;
-        } else if (child.EndedAt.len == 0 and statusOf(child.Status, true) == .running) return true;
+        var data = parseAgent(a, child, true, false) catch continue;
+        reports.resolve(a, entries, run.ID, true, &data) catch continue;
+        if (isClosed(f.snap.Threads orelse &.{}, data.thread_id, data.closed)) continue;
+        resolveChildRun(&data, f.snap.Runs orelse &.{});
+        if (data.status == .running) return true;
     }
     for (f.snap.Tasks orelse &.{}) |task| {
-        if (taskInThread(task, run.ThreadID) and activeTask(task)) return true;
+        if (taskInThread(task, run.ThreadID) and activeTask(task) and !isClosed(f.snap.Threads orelse &.{}, task.WorkerThreadID, false) and
+            !listedByDelegation(a, entries, task.WorkerThreadID)) return true;
     }
     return false;
 }
@@ -740,13 +845,15 @@ pub fn statsForStore(store: *const b.Store) Stats {
         reports.update(a, a, store.timeline, 0) catch {};
         for (store.timeline) |e| {
             if (!e.isSubagentEntry()) continue;
-            result.count += 1;
-            if (result.running) continue;
             const live = for (store.active_runs) |run| {
                 if (b.same(run.ThreadID, tid) and (e.RunID.len == 0 or b.same(e.RunID, run.ID))) break true;
             } else false;
             var data = parseAgent(a, e, live, false) catch continue;
             reports.resolve(a, store.timeline, e.RunID, live, &data) catch {};
+            if (isClosed(snap.Threads orelse &.{}, data.thread_id, data.closed)) continue;
+            result.count += 1;
+            if (result.running) continue;
+            resolveChildRun(&data, snap.Runs orelse &.{});
             if (data.status == .running) result.running = true;
             if (data.thread_id.len > 0) for (store.active_runs) |run| {
                 if (b.same(data.thread_id, run.ThreadID)) result.running = true;
@@ -755,8 +862,8 @@ pub fn statsForStore(store: *const b.Store) Stats {
     }
     for (snap.Tasks orelse &.{}) |task| {
         if (!taskInThread(task, tid)) continue;
+        if (isClosed(snap.Threads orelse &.{}, task.WorkerThreadID, false) or listedByDelegation(a, store.timeline, task.WorkerThreadID)) continue;
         if (activeTask(task)) result.running = true;
-        if (result.count != 0 and listedByDelegation(a, store.timeline, task.WorkerThreadID)) continue;
         result.count += 1;
     }
     return result;
@@ -805,6 +912,11 @@ fn wantConversation(f: *const b.Frame, item: SideItem) void {
 }
 
 fn collectItems(f: *b.Frame, a: A) ![]const SideItem {
+    return collectItemsIncluding(f, a, null);
+}
+
+// Only the original delegation row can request a closed child's transcript.
+fn collectItemsIncluding(f: *b.Frame, a: A, history_key: ?u64) ![]const SideItem {
     var list: std.ArrayList(SideItem) = .empty;
     var seen_threads: std.StringHashMapUnmanaged(void) = .empty;
     const tid = f.store.active_thread;
@@ -815,11 +927,11 @@ fn collectItems(f: *b.Frame, a: A) ![]const SideItem {
         if (!e.isSubagentEntry()) continue;
         const live_entry = b.chat.activeEntry(f, e, ei);
         const key = b.w.childId(b.id("subagent.drawer.item"), b.chat.entryKey(tid, e));
-        var data = try conversation(f, a, e, live_entry, f.s.subagent_drawer.selected_key == key);
+        const data = try conversation(f, a, e, live_entry, f.s.subagent_drawer.selected_key == key or history_key == key);
         if (data.thread_id.len > 0) {
-            if (activeChildRun(f, data.thread_id) != null) data.status = .running;
             try seen_threads.put(a, data.thread_id, {});
         }
+        if (data.closed and history_key != key) continue;
         try list.append(a, .{
             .key = key,
             .data = data,
@@ -832,6 +944,7 @@ fn collectItems(f: *b.Frame, a: A) ![]const SideItem {
     for (f.snap.Tasks orelse &.{}) |task| {
         if (!taskInThread(task, tid)) continue;
         if (task.WorkerThreadID.len > 0 and seen_threads.contains(task.WorkerThreadID)) continue;
+        if (isClosed(f.snap.Threads orelse &.{}, task.WorkerThreadID, false)) continue;
         var data = workerData(f, task);
         if (data.thread_id.len > 0 and activeChildRun(f, data.thread_id) != null) data.status = .running;
         const key = b.keyId(b.keyId(b.id("subagent.worker"), tid), b.fallback(task.ID, task.WorkerThreadID));
@@ -965,7 +1078,23 @@ fn paintDirectory(f: *b.Frame, pane: b.R, items: []const SideItem) !void {
     try c.scene.pushClip(c.pixels(pane), 0);
     defer c.scene.popClip() catch unreachable;
     if (items.len == 0) {
-        _ = try b.w.emptyState(c, pane, .sparkles, if (f.store.timeline_pending) f.s.tr("Loading subagents…", "正在加载子智能体…") else f.s.tr("No subagents yet", "当前会话暂无子智能体"), if (f.store.timeline_pending) "" else f.s.tr("Delegated tasks will appear here.", "委派任务后，可以在这里查看子智能体的对话。"), "");
+        const loading = f.store.timeline_pending;
+        const closed = !loading and f.store.timeline_agent_count > 0 and for (f.store.timeline) |entry| {
+            if (entry.isSubagentEntry()) break true;
+        } else false;
+        const title = if (loading)
+            f.s.tr("Loading subagents…", "正在加载子智能体…")
+        else if (closed)
+            f.s.tr("All subagents closed", "子智能体均已关闭")
+        else
+            f.s.tr("No subagents yet", "当前会话暂无子智能体");
+        const hint = if (loading)
+            ""
+        else if (closed)
+            f.s.tr("Open the original call in the conversation to view its history.", "可在主对话的原调用记录中查看详情。")
+        else
+            f.s.tr("Delegated tasks will appear here.", "委派任务后，可以在这里查看子智能体的对话。");
+        _ = try b.w.emptyState(c, pane, .sparkles, title, hint, "");
         return;
     }
     const section_h: f32 = 34;
@@ -1583,6 +1712,7 @@ pub fn openModalForNode(f: *b.Frame, node: b.sidebar_subagent_tree.Node) void {
     const d = &f.s.subagent_drawer;
     const changing = d.modal_key != node.key or !b.same(d.modalChildThread(), node.child_thread_id);
     d.modal_open = true;
+    d.modal_history = node.closed;
     d.modal_key = node.key;
     DrawerState.copyBuf(&d.modal_parent_buf, &d.modal_parent_len, node.parent_thread_id);
     DrawerState.copyBuf(&d.modal_child_buf, &d.modal_child_len, node.child_thread_id);
@@ -1598,7 +1728,7 @@ pub fn openModalForNode(f: *b.Frame, node: b.sidebar_subagent_tree.Node) void {
         d.modal_following_bottom = true;
         d.modal_last_key = 0;
     }
-    armModalWantedThread(f, node.child_thread_id, node.native_run_id, node.status == .running or node.status == .waiting);
+    armModalWantedThread(f, node.child_thread_id, node.native_run_id, !node.closed and (node.status == .running or node.status == .waiting));
 }
 
 /// Opens the live Subagent Status & Progress Modal for a delegation item key in the active chat.
@@ -1607,7 +1737,7 @@ pub fn openModalForKey(f: *b.Frame, key: u64) void {
         openModalForNode(f, node);
         return;
     }
-    const items = collectItems(f, f.c.temp()) catch return;
+    const items = collectItemsIncluding(f, f.c.temp(), key) catch return;
     for (items) |it| {
         if (it.key != key) continue;
         const is_codex_native = if (it.entry_index) |ei|
@@ -1619,6 +1749,7 @@ pub fn openModalForKey(f: *b.Frame, key: u64) void {
             .parent_thread_id = f.store.active_thread,
             .parent_title = b.fallback(f.thread.Title, f.s.tr("New thread", "新会话")),
             .child_thread_id = it.data.thread_id,
+            .closed = it.data.closed,
             .native_run_id = if (is_codex_native and childThread(f, it.data.thread_id) == null) it.parent_run_id else "",
             .entry_index = it.entry_index,
             .runtime = b.fallback(it.data.runtime, f.thread.Runtime),
@@ -1775,7 +1906,7 @@ fn paintModalContent(c: *b.C, panel: b.R) !void {
     // Resolve live node from sidebar tree (works across ALL sessions!) and active-chat SideItem if present.
     const live_node = f.s.side.subagent_tree.findNode(d.modal_key, d.modalChildThread());
     const active_items = if (b.same(d.modalParentThread(), f.store.active_thread) or d.modalParentThread().len == 0)
-        (collectItems(f, c.temp()) catch &.{})
+        (collectItemsIncluding(f, c.temp(), d.modal_key) catch &.{})
     else
         &.{};
     var matched_side: ?SideItem = null;
@@ -1796,7 +1927,13 @@ fn paintModalContent(c: *b.C, panel: b.R) !void {
         b.fallback(n.native_run_id, d.modalNativeRun())
     else
         d.modalNativeRun();
-    const child_th = findThreadAny(f, child_id);
+    const closed = isClosed(f.snap.Threads orelse &.{}, child_id, if (matched_side) |si| si.data.closed else d.modal_history);
+    if (closed and !d.modal_history and d.modal_open) {
+        d.closeModal();
+        c.requestFrame();
+        return;
+    }
+    const child_th = if (closed) null else findThreadAny(f, child_id);
     const child_run = if (child_th) |th| activeChildRun(f, th.ID) else null;
 
     var data = SubagentData{
@@ -1822,6 +1959,7 @@ fn paintModalContent(c: *b.C, panel: b.R) !void {
         if (data.name.len == 0) data.name = usableName(th.Title);
     }
 
+    if (closed and inProgress(data)) data.status = .interrupted;
     const rt = b.fallback(data.runtime, f.thread.Runtime);
     const is_running = data.status == .running or child_run != null;
     if (d.modal_open) armModalWantedThread(f, child_id, native_run, is_running or data.status == .waiting);
@@ -2090,7 +2228,7 @@ fn paintModalContent(c: *b.C, panel: b.R) !void {
         const pad_x: f32 = 20;
         const content_w = @max(40, body.w - pad_x * 2);
         const start_y = body.y + 14 - painted_scroll;
-        const waiting_history = child_id.len > 0 and !b.same(d.child_thread_id, child_id) and (child_th != null or native_run.len > 0);
+        const waiting_history = child_id.len > 0 and !b.same(d.child_thread_id, child_id) and (child_th != null or native_run.len > 0 or d.wantedChildThread().len > 0);
         const empty_hint = if (!f.store.connected and side_entries.len == 0)
             f.s.tr("Reconnect to load live subagent activity.", "重新连接后可加载子代理实时活动。")
         else if (d.child_unavailable and b.same(d.child_thread_id, child_id))
@@ -2143,7 +2281,9 @@ fn paintModalContent(c: *b.C, panel: b.R) !void {
         try paintFollowupComposer(f, comp_r, th, child_run);
     } else {
         try c.box(rect(panel.x + 14, panel.bottom() - 36, @max(0, panel.w - 28), 1), 0, p.border_subtle);
-        const note = if (is_running)
+        const note = if (closed)
+            f.s.tr("Closed · Read-only history", "已关闭 · 只读记录")
+        else if (is_running)
             f.s.tr("Live monitor · Main agent will close this subagent slot upon completion", "实时监控中 · 完成后将由主代理主动关闭此子代理以释放槽位")
         else
             f.s.tr("Read-only snapshot · Runtime slot released", "只读记录 · 运行槽位已释放");
@@ -2218,6 +2358,152 @@ test "the chat count, workspace and agent list agree on wrapped tools, shell com
     try testing.expectEqualStrings("Reviewed", completed[0].data.summary);
     try testing.expectEqualStrings("Kite", completed[0].label);
     try testing.expect(!work.subagent_drawer.stats(&store).running);
+}
+
+test "MCP text results link a background delegation to its child and later reports" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entries = [_]b.p.Entry{
+        .{ .Kind = "tool", .Title = "kephal / delegate_task", .RunID = "parent-run", .Status = "completed", .Text =
+        \\{"title":"Inspect sidebar","agent":"codex","prompt":"Check the tree","background":true}
+        \\{"content":[{"type":"text","text":"{\"Subagents\":[{\"ID\":\"agent\",\"ThreadID\":\"child\",\"RunID\":\"child-run\",\"State\":\"running\",\"Output\":\"\"}],\"Done\":false}"}],"structuredContent":null}
+        },
+        .{ .Kind = "tool", .Title = "kephal / subagent_status", .RunID = "parent-run", .OutputHead =
+        \\{"structuredContent":{},"content":[{"type":"text","text":"{\"Subagents\":[{\"ThreadID\":\"other\",\"Output\":\"Unrelated\"},{\"ThreadID\":\"child\",\"State\":\"completed\",\"Output\":\"Checked\"}]}"}]}
+        },
+    };
+    var data = try parseAgent(a, entries[0], true, false);
+    try testing.expectEqualStrings("child", data.thread_id);
+    try testing.expectEqualStrings("child-run", data.run_id);
+    try testing.expectEqual(Status.running, data.status);
+    try testing.expectEqualStrings("", data.summary);
+    const wrapped = try parseAgent(a, .{ .Kind = "tool", .Title = "delegate_task", .Text =
+        \\{"arguments":{"prompt":"Inspect"},"result":{"structuredContent":null,"content":[{"text":"{\"Subagents\":[{\"ThreadID\":\"child\",\"State\":\"running\",\"Output\":\"\"}]}"}]}}
+    }, true, false);
+    try testing.expectEqualStrings("child", wrapped.thread_id);
+    try testing.expectEqualStrings("", wrapped.summary);
+    var reports = Reports{};
+    try reports.update(a, a, &entries, 0);
+    try reports.resolve(a, &entries, "parent-run", true, &data);
+    try testing.expectEqual(Status.completed, data.status);
+    try testing.expectEqualStrings("Checked", data.summary);
+}
+
+test "only acknowledged closures hide a child and a follow-up can reopen it across parent runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const events = [_]b.p.Entry{
+        .{ .Kind = "tool", .Title = "kephal / subagent_close", .Status = "completed", .RunID = "later", .Text =
+        \\{"ids":["a","b"]}
+        \\{"structuredContent":null,"content":[{"text":"{\"ok\":true,\"Closed\":[\"a\"]}"}]}
+        },
+        .{ .Kind = "tool", .Title = "subagent_close", .Status = "failed", .OutputHead = "{\"Closed\":[\"b\"]}" },
+        .{ .Kind = "tool", .Title = "subagent_close", .Status = "completed", .Text = "{\"id\":\"b\"}", .OutputHead = "{\"ok\":true,\"Closed\":[]}" },
+        .{ .Kind = "tool", .Title = "subagent_followup", .OutputHead = "{\"ID\":\"a\",\"ThreadID\":\"one\",\"Closed\":false,\"State\":\"running\"}" },
+        .{ .Kind = "tool", .Title = "subagent_wait", .OutputHead = "{\"Subagents\":[{\"ThreadID\":\"one\",\"Closed\":true,\"State\":\"completed\"}]}" },
+    };
+    var reports = Reports{};
+    var data = try parseAgent(a, .{ .Kind = "tool", .Title = "delegate_task", .OutputHead = "{\"Subagents\":[{\"ID\":\"a\",\"ThreadID\":\"one\"}]}" }, false, false);
+    var other = try parseAgent(a, .{ .Kind = "tool", .Title = "delegate_task", .OutputHead = "{\"Subagents\":[{\"ID\":\"b\",\"ThreadID\":\"two\"}]}" }, false, false);
+    try reports.update(a, a, events[0..3], 0);
+    try reports.resolve(a, &events, "first", false, &data);
+    try reports.resolve(a, &events, "first", false, &other);
+    try std.testing.expect(data.closed and !other.closed);
+    try reports.update(a, a, events[0..4], 3);
+    try reports.resolve(a, &events, "first", false, &data);
+    try std.testing.expect(!data.closed);
+    try reports.update(a, a, &events, 4);
+    try reports.resolve(a, &events, "first", false, &data);
+    try std.testing.expect(data.closed);
+}
+
+test "native child close actions require a successful result and an exact recipient" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entries = [_]b.p.Entry{
+        .{ .Kind = "tool", .Title = "collab:closeAgent", .Text = "{\"receiverThreadIds\":[\"c1\"]}", .Status = "completed" },
+        .{ .Kind = "tool", .Title = "close_agent", .Text = "{\"id\":\"c2\"}", .Status = "completed" },
+        .{ .Kind = "tool", .Title = "manage_subagents", .Text = "{\"Action\":\"kill\",\"ConversationIds\":[\"c3\"]}", .Status = "completed" },
+        .{ .Kind = "tool", .Title = "close_agent", .Text = "{\"id\":\"c4\"}", .Status = "running" },
+        .{ .Kind = "tool", .Title = "close_agent", .Text = "{\"id\":\"c4\"}", .Status = "failed" },
+    };
+    var reports = Reports{};
+    try reports.update(a, a, &entries, 0);
+    for ([_][]const u8{ "c1", "c2", "c3", "c4" }, 0..) |id, i| {
+        var data = try parseAgent(a, .{ .Kind = "tool", .Title = "spawn_agent" }, false, false);
+        data.thread_id = id;
+        try reports.resolve(a, &entries, "first", false, &data);
+        try std.testing.expectEqual(i < 3, data.closed);
+    }
+}
+
+test "a persisted child finishes without a wait report and opens its conversation" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var store = try b.Store.init(a, "child-run");
+    defer store.deinit();
+    try store.select("p", "parent");
+    store.connected = true;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 920, 660, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(drawAgentTestChat, &f);
+    const header =
+        \\{"Threads":[{"ID":"parent","ProjectID":"p"},{"ID":"child","ParentThreadID":"parent","ProjectID":"p","Role":"subagent-readonly","Title":"Inspect"}],
+        \\"Runs":[{"ID":"r","ThreadID":"parent","State":"running"},
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
+        \\{"ID":"cr","ThreadID":"child","State":"running"}],"CutoffSeq":2,"Timeline":[
+        \\{"ID":"q","RunID":"r","Seq":1,"Kind":"input","Text":"Check"},
+        \\{"ID":"d","RunID":"r","Seq":2,"Kind":"tool","Title":"kephal / delegate_task","Status":"completed","Text":"{\"agent\":\"codex\",\"prompt\":\"Inspect\"}","OutputHead":"{\"Subagents\":[{\"ID\":\"a\",\"ThreadID\":\"child\",\"RunID\":\"cr\",\"State\":\"running\"}]}"}]}
+    ), "parent");
+    try tester.frame();
+    try testing.expectEqual(1, work.timeline.live_agents.running);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
+        \\{"ID":"other","ThreadID":"child","State":"failed"},
+        \\{"ID":"cr","ThreadID":"child","State":"completed","StartedAt":"2026-12-26T06:21:00Z","FinishedAt":"2026-12-26T06:21:25Z"}],
+        \\"CutoffSeq":3,"TimelineDelta":true,"Timeline":[]}
+    ), "parent");
+    try tester.frame();
+    try testing.expectEqual(0, work.timeline.live_agents.running);
+    try testing.expect(!work.subagent_drawer.stats(&store).running);
+    const items = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqual(Status.completed, items[0].data.status);
+    try testing.expectEqualStrings("2026-12-26T06:21:25Z", items[0].data.ended_at);
+    openModalForKey(&f, items[0].key);
+    try testing.expectEqualStrings("child", work.subagent_drawer.wantedChildThread());
+    work.subagent_drawer.child_thread_id = "child";
+    work.subagent_drawer.child_entries = &.{.{ .Kind = "assistant", .Text = "Checked" }};
+    try testing.expectEqualStrings("Checked", (try resolveSideEntries(&f, tester.ctx.temp(), items[0]))[0].Text);
+    const key = items[0].key;
+    work.subagent_drawer.closeModal();
+    work.subagent_drawer.selected_key = key;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
+        \\{"ID":"cr","ThreadID":"child","State":"completed"}],"CutoffSeq":4,"TimelineDelta":true,"Timeline":[
+        \\{"ID":"x","RunID":"r","Seq":4,"Kind":"tool","Title":"kephal / subagent_close","Status":"completed","OutputHead":"{\"ok\":true,\"Closed\":[\"a\"]}"}]}
+    ), "parent");
+    try tester.frame();
+    try testing.expectEqual(0, work.timeline.live_agents.total);
+    try testing.expectEqual(0, work.subagent_drawer.stats(&store).count);
+    const visible = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(0, visible.len);
+    try testing.expect(selectedIndex(visible, &work.subagent_drawer) == null);
+    try testing.expectEqual(0, work.subagent_drawer.selected_key);
+    try testing.expect(work.side.subagent_tree.findNode(key, "child") == null);
+    openModalForKey(&f, key);
+    try testing.expect(work.subagent_drawer.modal_history);
+    try testing.expectEqualStrings("child", work.subagent_drawer.wantedChildThread());
+    const history = try collectItemsIncluding(&f, tester.ctx.temp(), key);
+    try testing.expectEqual(1, history.len);
+    try testing.expectEqualStrings("Checked", (try resolveSideEntries(&f, tester.ctx.temp(), history[0]))[0].Text);
 }
 
 test "Codex child state follows native activity by run and agent thread, not the outer tool status" {
@@ -2296,6 +2582,29 @@ test "Codex child state follows native activity by run and agent thread, not the
     try testing.expect(!work.subagent_drawer.stats(&store).running);
     try testing.expect(!hasRunningChild(&f, f.run.?, store.timeline));
     try testing.expect(b.chat.hiddenEntry(store.timeline[6]));
+
+    // The new turn starts with a pending close. Only the successful tail edit
+    // removes both agents, including the count on the previous collapsed turn.
+    const next =
+        \\{"Threads":[{"ID":"parent","ProjectID":"p","Runtime":"codex"}],"Runs":[{"ID":"next","ThreadID":"parent","State":"running"}],"TimelineDelta":true,
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, next ++
+        \\"CutoffSeq":9,"Timeline":[{"ID":"q2","RunID":"next","Seq":8,"Kind":"input","Text":"Close both"},
+        \\{"ID":"x","RunID":"next","Seq":9,"Kind":"tool","Title":"collab:closeAgent","Status":"running","Text":"{\"receiverThreadIds\":[\"ui\",\"queue\"]}"}]}
+    ), "parent");
+    try tester.frame();
+    try testing.expectEqual(2, countForThread(&f));
+    try testing.expect(for (work.timeline.segments.items) |seg| {
+        if (seg.subagents.total == 2) break true;
+    } else false);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, next ++
+        \\"CutoffSeq":10,"Timeline":[{"ID":"x","RunID":"next","Seq":10,"Kind":"tool","Title":"collab:closeAgent","Status":"completed","Text":"{\"receiverThreadIds\":[\"ui\",\"queue\"]}"}]}
+    ), "parent");
+    try tester.frame();
+    try testing.expectEqual(0, countForThread(&f));
+    try testing.expectEqual(0, work.subagent_drawer.selected_key);
+    try testing.expectEqualStrings("", work.subagent_drawer.wantedChildThread());
+    for (work.timeline.segments.items) |seg| try testing.expectEqual(0, seg.subagents.total);
 }
 
 test "agent names come from the right receiver, wrapped arguments, native result and late reports" {

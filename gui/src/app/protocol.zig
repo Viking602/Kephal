@@ -153,6 +153,7 @@ pub const Thread = struct {
     ID: String = "",
     ProjectID: String = "",
     ParentThreadID: String = "",
+    SubagentClosed: ?bool = null,
     Title: String = "",
     Runtime: String = "",
     Model: String = "",
@@ -186,6 +187,10 @@ pub const Thread = struct {
     ArchiveBytes: i64 = 0,
     HandoffSummary: String = "",
     NativeEvicted: bool = false,
+
+    pub fn inSessionList(self: *const Thread) bool {
+        return !self.Archived and self.SubagentClosed != true;
+    }
 };
 
 pub const AgentMention = struct {

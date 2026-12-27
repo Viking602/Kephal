@@ -227,7 +227,7 @@ fn commands(f: *m.Frame, rows: *std.ArrayList(Entry), query: m.Str) !void {
         try append(f, rows, m.keyed(m.id("command"), cmd.id), s.local(cmd.label, m.fallback(cmd.zh, cmd.label)), cmd.label, m.fallback(cmd.shortcut, s.local("Command", "命令")), .command, query, .{ .palette_execute = .{ .command = cmd.id } });
     };
     for (s.data.threads) |thread| {
-        if (thread.Archived) continue;
+        if (!thread.inSessionList()) continue;
         try append(f, rows, m.keyed(m.id("thread"), thread.ID), m.fallback(thread.Title, thread.ID), thread.ID, s.tr(.sessions), .message_square, query, .{ .palette_execute = .{ .thread = thread.ID } });
     }
     for (0..@typeInfo(m.SettingsTab).@"enum".field_names.len) |i| {

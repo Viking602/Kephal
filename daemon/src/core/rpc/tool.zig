@@ -719,15 +719,35 @@ fn runOutputAlloc(a: Allocator, st: *Store, run_id: []const u8) ![]u8 {
     return a.dupe(u8, tailUtf8(out.items, max_output_bytes));
 }
 
-/// Proactively releases live runtime resources (warm subprocesses, file claims,
-/// CUA/PTY handles) of a completed or cancelled subagent while keeping its
-/// persisted thread history viewable in the sidebar tree and status modal.
+/// Keep visibility on the child itself so a snapshot can restore the directory
+/// even when the parent's delegation is outside the loaded history range.
+fn setSubagentClosedLocked(ctx: *const rpc.Ctx, rec: *const subagent.SubagentRecord, closed: bool) !void {
+    const d = ctx.daemon;
+    const a = ctx.a;
+    var thread = (try loadObject(a, try d.store.getThreadJsonAlloc(rec.child_thread))) orelse return;
+    defer thread.deinit();
+    const obj = &thread.value.object;
+    if (!std.mem.eql(u8, getStr(obj.*, "ParentThreadID"), rec.parent_thread)) return;
+    if (obj.get("SubagentClosed")) |old| {
+        if (old == .bool and old.bool == closed) return;
+    }
+    try obj.put(thread.arena.allocator(), "SubagentClosed", .{ .bool = closed });
+    const updated = try std.json.Stringify.valueAlloc(a, thread.value, .{});
+    defer a.free(updated);
+    try d.store.updateThreadJson(rec.child_thread, updated);
+    const seq = try d.store.emitEvent("ThreadConfigChanged", "tool", rec.child_thread, "", 0, null);
+    d.event_cv.broadcast(io());
+    d.broadcastDelta(seq, .{ .threads = true }, rec.child_thread, .thread_upsert, updated);
+}
+
+/// Release the runtime slot and hide the child without deleting its history.
 /// Caller holds actor_mu.
-fn closeSubagentResourcesLocked(ctx: *const rpc.Ctx, rec: *subagent.SubagentRecord) void {
+fn closeSubagentResourcesLocked(ctx: *const rpc.Ctx, rec: *subagent.SubagentRecord) !void {
     ctx.subs.collab.closeSubagent(rec);
     @import("../../runtime/warm_pool.zig").evictThread(rec.child_thread, "");
     @import("../../cua/driver_mcp.zig").closeSession(rec.child_thread);
     _ = ctx.daemon.pty.closeSession(rec.child_thread);
+    try setSubagentClosedLocked(ctx, rec, true);
 }
 
 /// Status of one subagent, read from its child run. Caller holds actor_mu.
@@ -741,7 +761,7 @@ fn subagentJsonLocked(ctx: *const rpc.Ctx, rec: *subagent.SubagentRecord, rb: *R
     const state = if (run) |r| getStr(r.value.object, "State") else "missing";
     done.* = !isActiveRunState(state);
     if (done.* and !rec.closed) {
-        closeSubagentResourcesLocked(ctx, rec);
+        try closeSubagentResourcesLocked(ctx, rec);
     }
     var f = true;
     try rb.beginObject(a);
@@ -956,6 +976,7 @@ fn subagentFollowup(ctx: *const rpc.Ctx) ![]u8 {
     const run_id = try sendToThreadLocked(ctx.daemon, a, rec.child_thread, prompt);
     defer a.free(run_id);
     try ctx.subs.collab.setSubagentRun(rec, run_id);
+    try setSubagentClosedLocked(ctx, rec, false);
     var rb: RawBuilder = .{};
     errdefer rb.deinit(a);
     var done = false;
@@ -976,7 +997,7 @@ fn subagentCancel(ctx: *const rpc.Ctx) ![]u8 {
     defer a.free(params);
     const res = try coreCallLocked(ctx.daemon, a, "run.cancel", params);
     a.free(res);
-    closeSubagentResourcesLocked(ctx, rec);
+    try closeSubagentResourcesLocked(ctx, rec);
     var rb: RawBuilder = .{};
     errdefer rb.deinit(a);
     var done = false;
@@ -1011,7 +1032,7 @@ fn subagentClose(ctx: *const rpc.Ctx) ![]u8 {
                 defer alloc.free(params);
                 if (coreCallLocked(c.daemon, alloc, "run.cancel", params)) |res| alloc.free(res) else |_| {}
             }
-            closeSubagentResourcesLocked(c, rec);
+            try closeSubagentResourcesLocked(c, rec);
             return true;
         }
     }.run;

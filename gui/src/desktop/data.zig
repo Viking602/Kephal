@@ -3017,7 +3017,7 @@ fn consume(d: *D, node: *const Item) !void {
                 } else {
                     const id = projects[0].ID;
                     const tid = for (threads) |t| {
-                        if (!t.Archived and same(t.ProjectID, id)) break t.ID;
+                        if (t.inSessionList() and same(t.ProjectID, id)) break t.ID;
                     } else "";
                     try d.selectInitialProject(id, tid);
                 }
@@ -4662,6 +4662,18 @@ test "native child history keeps unchanged rows and ignores obsolete replies" {
     job.outcome = .{ .rpc = reply };
     try consume(&d, &job);
     try t.expect(drawer.child_thread_id.len == 0 and drawer.child_entries.len == 0);
+}
+
+test "project selection skips closed subagents without deleting their history" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+        \\{"Threads":[{"ID":"child","ProjectID":"p","ParentThreadID":"parent","SubagentClosed":true},{"ID":"parent","ProjectID":"p"}]}
+    ), "");
+    try @import("actions.zig").projectSelect(&d, "p");
+    try t.expectEqualStrings("parent", d.store.active_thread);
+    try t.expectEqual(2, d.store.snapshot.?.value.Threads.?.len);
 }
 
 test "project switch isolates workspace visibility and dock while sibling sessions share them" {

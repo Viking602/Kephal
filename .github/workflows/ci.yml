@@ -396,6 +396,12 @@ jobs:
               try std.testing.expectEqual(0, runs[1].Retry.?.Limit);
               try std.testing.expect(runs[2].Retry == null);
 
+              const closed = try protocol.parse(protocol.Thread, a, @embedFile("subagent_closed"));
+              defer closed.deinit();
+              try std.testing.expectEqualStrings("parent-thread", closed.value.ParentThreadID);
+              try std.testing.expect(closed.value.SubagentClosed == true);
+              try std.testing.expect(!closed.value.Archived and !closed.value.inSessionList());
+
               const ci = try protocol.parse(protocol.ConnectInfo, a, @embedFile("connect_info"));
               defer ci.deinit();
               try std.testing.expectEqualStrings("kephal", ci.value.Backend);
@@ -447,7 +453,7 @@ jobs:
           }
           ZIGTEST
           zig test \
-            --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
+            --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 --dep subagent_closed \
             --dep bot_state --dep bot_requests --dep ask_reply --dep assistant_phases --dep run_retry --dep history --dep history_compact \
             --dep history_forward --dep history_summary --dep history_codex_child --dep browser_handoff --dep runtime_operations \
             -Mroot="$TMP_TEST" \
@@ -468,7 +474,8 @@ jobs:
             -Mhistory_forward=protocol/rpc-fixtures/history_forward.json \
             -Mhistory_summary=protocol/rpc-fixtures/history_summary.json \
             -Mrun_retry=protocol/rpc-fixtures/run_retry.json \
-            -Mbot_requests=protocol/rpc-fixtures/bot_requests.json
+            -Mbot_requests=protocol/rpc-fixtures/bot_requests.json \
+            -Msubagent_closed=protocol/rpc-fixtures/subagent_closed.json
 
   nix-linux-check:
     name: Linux Nix Flake Check (x86_64)
