@@ -29,39 +29,57 @@ def missed_runner(job):
     )
 
 
-def current_head(run):
-    sha = run["head_sha"]
-    if run["event"] == "push" and run["head_branch"] == "main":
-        return api("git/ref/heads/main")["object"]["sha"] == sha
-    if run["event"] == "pull_request":
-        # Commit associations can omit PRs from the default branch of a fork.
-        repo = run["head_repository"]
-        head = f"{repo['owner']['login']}:{run['head_branch']}"
-        query = urlencode({"state": "open", "base": "main", "head": head})
-        return any(
-            pr["state"] == "open" and pr["base"]["ref"] == "main"
-            and pr["head"]["sha"] == sha and pr["head"]["ref"] == run["head_branch"]
-            and (pr["head"]["repo"] or {}).get("id") == repo["id"]
-            for pr in api(f"pulls?{query}")
-        )
-    return False
+def open_pr(run):
+    # Commit associations can omit PRs from the default branch of a fork.
+    repo = run["head_repository"]
+    head = f"{repo['owner']['login']}:{run['head_branch']}"
+    query = urlencode({"state": "open", "base": "main", "head": head})
+    for pr in api(f"pulls?{query}"):
+        if (pr["state"] == "open" and pr["base"]["ref"] == "main"
+                and pr["head"]["sha"] == run["head_sha"] and pr["head"]["ref"] == run["head_branch"]
+                and (pr["head"]["repo"] or {}).get("id") == repo["id"]):
+            return pr
+    return None
+
+
+def belongs_to_pr(run, pr):
+    # A branch can be reused after closing a different PR. GitHub sometimes
+    # returns an empty association list for forks and for closed PRs.
+    if run["event"] != "pull_request" or run["created_at"] < pr["created_at"]:
+        return False
+    links = run["pull_requests"]
+    return not links or any(link["number"] == pr["number"] for link in links)
 
 
 def still_current(run):
-    if not run["head_repository"] or not current_head(run):
+    if not run["head_repository"]:
+        return False
+    pr = None
+    if run["event"] == "pull_request":
+        pr = open_pr(run)
+        if not pr or not belongs_to_pr(run, pr):
+            return False
+    elif run["event"] == "push" and run["head_branch"] == "main":
+        if api("git/ref/heads/main")["object"]["sha"] != run["head_sha"]:
+            return False
+    else:
         return False
 
     # A PR reopen or a manual main dispatch can reuse the same commit. Retrying
     # its predecessor would cancel the new run via CI's github.ref concurrency.
-    events = ("pull_request",) if run["event"] == "pull_request" else ("push", "workflow_dispatch")
     runs = api(f"actions/workflows/{run['workflow_id']}/runs?head_sha={run['head_sha']}&per_page=100")
     if runs["total_count"] != len(runs["workflow_runs"]):
         return False
     for other in runs["workflow_runs"]:
-        if (other["event"] in events and other["head_branch"] == run["head_branch"]
-                and (other["head_repository"] or {}).get("id") == run["head_repository"]["id"]
-                and other["id"] != run["id"]
-                and (other["run_number"] > run["run_number"] or other["status"] != "completed")):
+        if (other["id"] == run["id"] or other["head_branch"] != run["head_branch"]
+                or (other["head_repository"] or {}).get("id") != run["head_repository"]["id"]):
+            continue
+        if pr is not None:
+            if not belongs_to_pr(other, pr):
+                continue
+        elif other["event"] not in ("push", "workflow_dispatch"):
+            continue
+        if other["run_number"] > run["run_number"] or other["status"] != "completed":
             return False
     return True
 

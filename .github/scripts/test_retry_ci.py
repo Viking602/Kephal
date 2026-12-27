@@ -10,7 +10,10 @@ class RetryTest(unittest.TestCase):
     def setUp(self):
         self.run = dict(id=7, workflow_id=5, run_number=3, run_attempt=1, status="completed", conclusion="failure",
                         path=".github/workflows/ci.yml", event="push", head_sha="abc",
+                        created_at="2026-12-27T10:00:00Z", pull_requests=[],
                         head_branch="main", head_repository={"id": 42, "owner": {"login": "alice"}})
+        self.pr = dict(number=88, state="open", base={"ref": "main"}, created_at="2026-12-27T09:00:00Z",
+                       head=dict(ref="main", sha="abc", repo={"id": 42}))
         self.job = dict(id=10, runner_id=0, runner_name="", steps=[], conclusion="cancelled")
         self.jobs = [self.job, {"conclusion": "success"}, {"conclusion": "skipped"}]
         self.annotation = dict(annotation_level="failure", message=(
@@ -18,6 +21,7 @@ class RetryTest(unittest.TestCase):
         self.data = {
             "actions/runs/7": self.run,
             "git/ref/heads/main": {"object": {"sha": "abc"}},
+            "pulls?state=open&base=main&head=alice%3Amain": [self.pr],
             "check-runs/10/annotations": [self.annotation],
             "actions/workflows/5/runs?head_sha=abc&per_page=100": {
                 "total_count": 1, "workflow_runs": [self.run],
@@ -86,9 +90,9 @@ class RetryTest(unittest.TestCase):
 
     def test_only_retries_the_current_head_of_an_open_pull_request(self):
         self.run.update(event="pull_request", head_branch="fix/feature+retry")
-        head = dict(ref="fix/feature+retry", sha="abc", repo={"id": 42})
-        pr = dict(state="open", base={"ref": "main"}, head=head)
-        self.data["pulls?state=open&base=main&head=alice%3Afix%2Ffeature%2Bretry"] = [pr]
+        head = self.pr["head"]
+        head["ref"] = self.run["head_branch"]
+        self.data["pulls?state=open&base=main&head=alice%3Afix%2Ffeature%2Bretry"] = [self.pr]
         self.check("actions/jobs/10/rerun")
         head["repo"] = {"id": 43}
         self.check()
@@ -96,7 +100,7 @@ class RetryTest(unittest.TestCase):
         head["sha"] = "new"
         self.check()
         head["sha"] = "abc"
-        pr["state"] = "closed"
+        self.pr["state"] = "closed"
         self.check()
 
     def test_newer_dispatch_on_the_same_main_commit_supersedes_the_push(self):
@@ -108,16 +112,23 @@ class RetryTest(unittest.TestCase):
         self.check()
 
     def test_fork_default_branch_is_independent_of_main_but_not_a_reopened_pr(self):
-        self.run.update(event="pull_request", pull_requests=[])
-        head = dict(ref="main", sha="abc", repo={"id": 42})
-        self.data["pulls?state=open&base=main&head=alice%3Amain"] = [
-            dict(state="open", base={"ref": "main"}, head=head),
-        ]
+        self.run.update(event="pull_request")
         other = dict(self.run, id=8, run_number=4, head_repository={"id": 43})
         runs = self.data["actions/workflows/5/runs?head_sha=abc&per_page=100"]
         runs.update(total_count=2, workflow_runs=[other, self.run])
         self.check("actions/jobs/10/rerun")
         other["head_repository"] = self.run["head_repository"]
+        self.check()
+
+    def test_old_pr_on_a_reused_branch_does_not_block_the_new_pr(self):
+        self.run.update(event="pull_request", pull_requests=[{"number": 88}])
+        old = dict(self.run, id=6, run_number=2, status="in_progress", pull_requests=[{"number": 87}])
+        runs = self.data["actions/workflows/5/runs?head_sha=abc&per_page=100"]
+        runs.update(total_count=2, workflow_runs=[old, self.run])
+        self.check("actions/jobs/10/rerun")
+        old.update(pull_requests=[], created_at="2026-12-27T08:00:00Z")
+        self.check("actions/jobs/10/rerun")
+        self.run["pull_requests"] = [{"number": 87}]
         self.check()
 
 
