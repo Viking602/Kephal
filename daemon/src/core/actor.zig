@@ -2258,20 +2258,13 @@ pub const Daemon = struct {
     }
 
     pub fn resolveRuntimeExeForAuthAlloc(self: *Daemon, runtime_id: []const u8) ![]u8 {
-        const a = self.allocator;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var settings_snap: []u8 = &.{};
-        var probe_snap: []u8 = &.{};
-        {
-            self.actor_mu.lockUncancelable(io);
-            defer self.actor_mu.unlock(io);
-            settings_snap = try a.dupe(u8, self.settings_json);
-            errdefer a.free(settings_snap);
-            probe_snap = try a.dupe(u8, self.probe_json);
-        }
-        defer a.free(settings_snap);
-        defer a.free(probe_snap);
+        const settings = try self.snapshotSettingsJsonAlloc();
+        defer self.allocator.free(settings);
+        return self.resolveRuntimeExeWithSettingsAlloc(runtime_id, settings);
+    }
 
+    fn resolveRuntimeExeWithSettingsAlloc(self: *Daemon, runtime_id: []const u8, settings_snap: []const u8) ![]u8 {
+        const a = self.allocator;
         // 1. Respect configured executable override in settings.runtimes.<id>.executable
         if (std.json.parseFromSlice(std.json.Value, a, settings_snap, .{})) |sp| {
             defer sp.deinit();
@@ -2291,6 +2284,13 @@ pub const Daemon = struct {
         } else |_| {}
 
         // 2. Reuse verified CLI Path from cached probe map
+        const probe_snap = blk: {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.actor_mu.lockUncancelable(io);
+            defer self.actor_mu.unlock(io);
+            break :blk try a.dupe(u8, self.probe_json);
+        };
+        defer a.free(probe_snap);
         if (std.json.parseFromSlice(std.json.Value, a, probe_snap, .{})) |pp| {
             defer pp.deinit();
             if (pp.value == .object) {
@@ -2635,7 +2635,9 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = try self.install_mgr.statusJsonAlloc(a) };
         }
         if (std.mem.eql(u8, method, "runtime.auth.status")) {
-            return .{ .codec = .json, .body = try self.auth_mgr.statusJsonAlloc(a) };
+            const p = try shared.protocol.parse(shared.protocol.RuntimeAuthStatusParams, a, if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) "{}" else params_json);
+            defer p.deinit();
+            return .{ .codec = .json, .body = try self.auth_mgr.statusForClient(a, p.value.IncludeFinished) };
         }
         if (std.mem.eql(u8, method, "runtime.auth.login") or std.mem.eql(u8, method, "runtime.auth.logout")) {
             const P = struct {
@@ -2653,11 +2655,12 @@ pub const Daemon = struct {
             if (rt.len == 0) return error.InvalidParams;
             const prov = std.mem.trim(u8, if (p.value.Provider.len > 0) p.value.Provider else p.value.provider, " \t\r\n");
             const is_logout = std.mem.eql(u8, method, "runtime.auth.logout");
-            const exe = try self.resolveRuntimeExeForAuthAlloc(rt);
+            // Resolve the executable and its account directory from the same snapshot.
+            const settings = try self.snapshotSettingsJsonAlloc();
+            defer a.free(settings);
+            const exe = try self.resolveRuntimeExeWithSettingsAlloc(rt, settings);
             defer a.free(exe);
-            const settings = if (std.mem.eql(u8, rt, "pi") or std.mem.eql(u8, rt, "codex")) try self.snapshotSettingsJsonAlloc() else null;
-            defer if (settings) |s| a.free(s);
-            try self.auth_mgr.startAction(rt, prov, p.value.CredentialID, exe, is_logout, p.value.NoBrowser or p.value.no_browser, settings orelse "{}");
+            try self.auth_mgr.startAction(rt, prov, p.value.CredentialID, exe, is_logout, p.value.NoBrowser or p.value.no_browser, settings);
             return .{ .codec = .json, .body = try self.auth_mgr.statusJsonAlloc(a) };
         }
         if (std.mem.eql(u8, method, "runtime.auth.input")) {
@@ -6951,4 +6954,31 @@ test "native Codex child history verifies the run, skips inherited context and r
     const other = try Check.page(d, query);
     defer other.deinit();
     try t.expect(other.value.Entries == null and other.value.CodexBytes == null);
+}
+
+test "interactive auth uses the selected Claude and DimAgent profiles" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try Daemon.init(a, ":memory:", "test", "test", "test");
+    defer d.deinit();
+    const exe = @import("test_options").mock_codex_probe;
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{
+        .claude = .{ .executable = exe, .env = &.{.{ .key = "CLAUDE_CONFIG_DIR", .value = "selected claude profile" }} },
+        .dim = .{ .executable = exe, .env = &.{.{ .key = "DIMCODE_HOME", .value = "selected dim profile" }} },
+    } }, .{});
+    a.free(d.settings_json);
+    d.settings_json = settings;
+    for ([_][]const u8{ "claude", "dim" }) |id| {
+        const params = try std.json.Stringify.valueAlloc(a, .{ .Runtime = id }, .{});
+        defer a.free(params);
+        const start = try d.dispatchRpc("runtime.auth.logout", "", params, false);
+        defer start.deinit(a);
+    }
+    for (0..500) |_| {
+        if (d.auth_mgr.runningJobCount() == 0) break;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.AuthTimeout;
+    const result = try d.auth_mgr.statusForClient(a, true);
+    defer a.free(result);
+    try t.expectEqual(2, std.mem.count(u8, result, "\"state\":\"succeeded\""));
 }

@@ -375,6 +375,9 @@ pub const PtySession = struct {
     master_fd: if (is_windows) ?*anyopaque else std.c.fd_t,
     child_pid: if (is_windows) u32 else std.c.pid_t,
     win_mu: std.Io.Mutex = .init,
+    win_started: std.Io.Event = .unset,
+    win_status_ready: std.Io.Event = .unset,
+    callback_mu: std.Io.Mutex = .init,
     win_hpc: if (is_windows) ?win_pty.HPCON else void = if (is_windows) null else {},
     win_in_write: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
     win_out_read: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
@@ -472,6 +475,7 @@ pub const PtySession = struct {
                 self.exit_code.store(@bitCast(code), .release);
             }
         }
+        self.win_status_ready.set(std.Io.Threaded.global_single_threaded.io());
         self.closeWinHpc();
     }
 
@@ -899,71 +903,84 @@ pub const PtySession = struct {
             _ = win_pty.CloseHandle(ph);
         };
 
-        const self = try a.create(PtySession);
-        errdefer a.destroy(self);
-        const id_copy = try a.dupe(u8, id);
-        errdefer a.free(id_copy);
-        const cwd_copy = try a.dupe(u8, resolved_cwd);
-        errdefer a.free(cwd_copy);
-        const title_src = if (opts.title.len > 0) opts.title else std.fs.path.basename(shell_str);
-        const title_copy = try a.dupe(u8, title_src);
-        errdefer a.free(title_copy);
-        var ring = try RingBuffer.init(a, default_ring_bytes);
-        errdefer ring.deinit(a);
+        const self = owned: {
+            const session = try a.create(PtySession);
+            errdefer a.destroy(session);
+            const id_copy = try a.dupe(u8, id);
+            errdefer a.free(id_copy);
+            const cwd_copy = try a.dupe(u8, resolved_cwd);
+            errdefer a.free(cwd_copy);
+            const title_src = if (opts.title.len > 0) opts.title else std.fs.path.basename(shell_str);
+            const title_copy = try a.dupe(u8, title_src);
+            errdefer a.free(title_copy);
+            var ring = try RingBuffer.init(a, default_ring_bytes);
+            errdefer ring.deinit(a);
 
-        // Ownership of hpc, pty_in_write, pty_out_read, pi.hProcess transfers into PtySession.
-        const owned_hpc = hpc.?;
-        const owned_in_write = pty_in_write.?;
-        const owned_out_read = pty_out_read.?;
-        const owned_proc = pi.hProcess.?;
-        hpc = null;
-        pty_in_write = null;
-        pty_out_read = null;
-        pi.hProcess = null;
+            // Ownership of hpc, pty_in_write, pty_out_read, pi.hProcess transfers into PtySession.
+            const owned_hpc = hpc.?;
+            const owned_in_write = pty_in_write.?;
+            const owned_out_read = pty_out_read.?;
+            const owned_proc = pi.hProcess.?;
+            hpc = null;
+            pty_in_write = null;
+            pty_out_read = null;
+            pi.hProcess = null;
 
-        self.* = .{
-            .allocator = a,
-            .id = id_copy,
-            .cwd = cwd_copy,
-            .title = title_copy,
-            .master_fd = null,
-            .child_pid = pi.dwProcessId,
-            .win_hpc = owned_hpc,
-            .win_in_write = owned_in_write,
-            .win_out_read = owned_out_read,
-            .win_proc = owned_proc,
-            .cols = cols,
-            .rows = rows,
-            .ring = ring,
-            .loc = location.LocationTracker.init(title_copy, cwd_copy),
-            .on_output = opts.on_output,
-            .on_output_ctx = opts.on_output_ctx,
-            .on_exit = opts.on_exit,
-            .on_exit_ctx = opts.on_exit_ctx,
-            .pane_id = opts.pane_id,
-            .owner_live_threads = opts.owner_live_threads,
+            session.* = .{
+                .allocator = a,
+                .id = id_copy,
+                .cwd = cwd_copy,
+                .title = title_copy,
+                .master_fd = null,
+                .child_pid = pi.dwProcessId,
+                .win_hpc = owned_hpc,
+                .win_in_write = owned_in_write,
+                .win_out_read = owned_out_read,
+                .win_proc = owned_proc,
+                .cols = cols,
+                .rows = rows,
+                .ring = ring,
+                .loc = location.LocationTracker.init(title_copy, cwd_copy),
+                .on_output = opts.on_output,
+                .on_output_ctx = opts.on_output_ctx,
+                .on_exit = opts.on_exit,
+                .on_exit_ctx = opts.on_exit_ctx,
+                .pane_id = opts.pane_id,
+                .owner_live_threads = opts.owner_live_threads,
+            };
+            session.recordResizeMarkLocked(0, cols, rows);
+            break :owned session;
         };
-        self.recordResizeMarkLocked(0, cols, rows);
+        errdefer self.release();
 
-        // Reader thread drains ConPTY output pipe; watcher thread closes ConPTY when child exits.
+        // No callback may run until both workers own their references. If
+        // watcher startup fails, release the reader only to drain and join it
+        // before returning the callback context to the caller.
+        const io = std.Io.Threaded.global_single_threaded.io();
         self.retain();
         if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
         const reader = std.Thread.spawn(shared.worker_thread, readLoop, .{self}) catch |err| {
             if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
+            if (self.win_out_read) |handle| _ = win_pty.CloseHandle(handle);
+            self.win_out_read = null;
             self.stop(true);
             return err;
         };
-        reader.detach();
 
         self.retain();
         if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
         const watcher = std.Thread.spawn(shared.worker_thread, winWaitLoop, .{self}) catch |err| {
             if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
+            self.closed.store(true, .release);
+            self.win_started.set(io);
             self.stop(true);
+            reader.join();
             return err;
         };
+        self.win_started.set(io);
+        reader.detach();
         watcher.detach();
 
         if (is_shell and opts.initial_prompt.len > 0) {
@@ -1281,6 +1298,16 @@ pub const PtySession = struct {
         }
     }
 
+    /// Call outside the owner's lock. Wait out an in-flight callback before
+    /// freeing its context, even if the PTY itself is still draining output.
+    pub fn detachCallbacks(self: *PtySession) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.callback_mu.lockUncancelable(io);
+        defer self.callback_mu.unlock(io);
+        self.on_output_ctx = null;
+        self.on_exit_ctx = null;
+    }
+
     fn readLoop(self: *PtySession) void {
         const live_threads = self.owner_live_threads;
         defer if (live_threads) |c| {
@@ -1292,6 +1319,7 @@ pub const PtySession = struct {
         var win_filtered: [8192 + 16]u8 = undefined;
         var vt_responder: VtQueryResponder = .{};
         var conpty_osc_filter: ConPtyOsc133AFilter = .{};
+        if (is_windows) self.win_started.waitUncancelable(io);
         while (if (is_windows) true else !self.closed.load(.acquire)) {
             const n_bytes: usize = if (is_windows) blk: {
                 const h = self.win_out_read orelse break;
@@ -1316,10 +1344,18 @@ pub const PtySession = struct {
             self.mu.unlock(io);
             vt_responder.feed(chunk, self, PtySession.writeRawReply);
             if (self.on_output) |cb| {
+                self.callback_mu.lockUncancelable(io);
+                defer self.callback_mu.unlock(io);
                 if (self.on_output_ctx) |ctx| cb(ctx, self.id, chunk);
             }
         }
-        if (!is_windows) self.finishUnix();
+        if (!is_windows) {
+            self.finishUnix();
+        } else if (!self.closed.load(.acquire)) {
+            // Pipe EOF can race GetExitCodeProcess. Never report the default
+            // success code before the process watcher publishes its result.
+            self.win_status_ready.waitUncancelable(io);
+        }
         self.mu.lockUncancelable(io);
         self.exited.store(true, .release);
         self.seq += 1;
@@ -1327,6 +1363,8 @@ pub const PtySession = struct {
         self.mu.unlock(io);
         if (!self.closed.load(.acquire) and !self.detached.load(.acquire)) {
             if (self.on_exit) |cb| {
+                self.callback_mu.lockUncancelable(io);
+                defer self.callback_mu.unlock(io);
                 if (self.on_exit_ctx) |ctx| cb(ctx, self, self.exit_code.load(.acquire));
             }
         }
