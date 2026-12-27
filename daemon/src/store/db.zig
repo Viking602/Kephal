@@ -162,6 +162,16 @@ pub const Store = struct {
     /// Open a reader without migrations or maintenance. Only one worker
     /// may use this connection at a time, and only within a short snapshot.
     pub fn openReader(a: Allocator, dir: []const u8) !Store {
+        return openWorker(a, dir, false);
+    }
+
+    /// Private connection to the existing WAL database. Never migrate, create
+    /// a missing file, or wait on another connection during maintenance.
+    pub fn openMaintenance(a: Allocator, dir: []const u8) !Store {
+        return openWorker(a, dir, true);
+    }
+
+    fn openWorker(a: Allocator, dir: []const u8, writable: bool) !Store {
         const path = try std.fs.path.join(a, &.{ dir, "kephal.sqlite" });
         defer a.free(path);
         const z = try a.dupeSentinel(u8, path, 0);
@@ -170,8 +180,13 @@ pub const Store = struct {
         errdefer if (db) |handle| {
             _ = sqlite.sqlite3_close_v2(handle);
         };
-        if (sqlite.sqlite3_open_v2(z.ptr, &db, sqlite.OPEN_READONLY | sqlite.OPEN_NOMUTEX, null) != sqlite.OK or db == null) return error.SqliteOpenFailed;
-        _ = sqlite.sqlite3_busy_timeout(db.?, 1500);
+        const mode = if (writable) sqlite.OPEN_READWRITE else sqlite.OPEN_READONLY;
+        if (sqlite.sqlite3_open_v2(z.ptr, &db, mode | sqlite.OPEN_NOMUTEX, null) != sqlite.OK or db == null) return error.SqliteOpenFailed;
+        if (writable) {
+            try sqlite.exec(db.?, "PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0;");
+        } else {
+            _ = sqlite.sqlite3_busy_timeout(db.?, 1500);
+        }
         return .{ .allocator = a, .db = db.?, .dir = try a.dupe(u8, dir) };
     }
 
@@ -741,8 +756,11 @@ pub const Store = struct {
         if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
         defer _ = sqlite.sqlite3_finalize(stmt.?);
         try sqlite.bindText(stmt.?, 1, key);
-        if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return null;
-        return try self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 0));
+        return switch (sqlite.sqlite3_step(stmt.?)) {
+            sqlite.ROW => try self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 0)),
+            sqlite.DONE => null,
+            else => error.SqliteStepFailed,
+        };
     }
 
     pub fn getProjectJsonAlloc(self: *Store, id: []const u8) !?[]u8 {

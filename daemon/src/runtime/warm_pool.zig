@@ -339,9 +339,25 @@ pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
 /// that match either `session_id` or a NUL-separated `thread_id` segment in their pool key.
 /// Returns the number of evicted warm entries.
 pub fn evictRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id: []const u8) usize {
+    const batch = detachRuntimeThread(runtime, thread_id, session_id);
+    batch.destroy();
+    return batch.len;
+}
+
+pub const Detached = struct {
+    entries: [max_pooled_entries + 4]*WarmEntry = undefined,
+    len: usize = 0,
+
+    pub fn destroy(self: *const Detached) void {
+        for (self.entries[0..self.len]) |e| e.killAndDestroy();
+    }
+};
+
+/// Remove parked processes atomically with the session unbind. The caller
+/// can then release actor_mu before killing children and joining stderr.
+pub fn detachRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id: []const u8) Detached {
     const io = std.Io.Threaded.global_single_threaded.io();
-    var doomed: [max_pooled_entries + 4]*WarmEntry = undefined;
-    var n: usize = 0;
+    var batch: Detached = .{};
     pool_mu.lockUncancelable(io);
     var i: usize = 0;
     while (i < pool_entries.items.len) {
@@ -357,16 +373,15 @@ pub fn evictRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id
                 break;
             };
         }
-        if (by_runtime and (by_sid or by_key) and n < doomed.len) {
-            doomed[n] = pool_entries.swapRemove(i);
-            n += 1;
+        if (by_runtime and (by_sid or by_key) and batch.len < batch.entries.len) {
+            batch.entries[batch.len] = pool_entries.swapRemove(i);
+            batch.len += 1;
             continue;
         }
         i += 1;
     }
     pool_mu.unlock(io);
-    for (doomed[0..n]) |e| e.killAndDestroy();
-    return n;
+    return batch;
 }
 
 /// Kill all parked warm processes belonging to `runtime` (e.g. after login/logout

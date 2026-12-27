@@ -123,6 +123,7 @@ pub const Daemon = struct {
     relay_mgr: *relay_mod.RelayManager,
     bot_http: shared.HttpClient,
     actor_mu: std.Io.Mutex = .init, // serializes Core Actor execution cleanly across I/O reader threads
+    storage_mu: std.Io.Mutex = .init, // one maintenance pass at a time, always acquired before actor_mu
     event_cv: std.Io.Condition = .init,
     stopping: std.atomic.Value(bool) = .init(false),
     draining: std.atomic.Value(bool) = .init(false),
@@ -3089,6 +3090,11 @@ pub const Daemon = struct {
             }
         }
 
+        // Maintenance drops actor_mu for its slow phases. Serialize even the
+        // receipt lookup so two retries cannot both start the same pass.
+        const maintaining = std.mem.eql(u8, method, "storage.maintain");
+        if (maintaining) self.storage_mu.lockUncancelable(io);
+        defer if (maintaining) self.storage_mu.unlock(io);
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
 

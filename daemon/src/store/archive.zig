@@ -13,6 +13,7 @@ pub const codec_raw = format.codec_raw;
 pub const codec_zstd = format.codec_zstd;
 pub const target_frame_raw = format.target_frame_raw;
 pub const FrameIndexEntry = format.FrameIndexEntry;
+const max_frame_raw = 16 << 20;
 
 test "history writer rolls over at the row limit, validates ranges and enforces its budget" {
     const t = std.testing;
@@ -128,6 +129,9 @@ pub const Writer = struct {
     }
 
     pub fn append(self: *Writer, line: []const u8, seq: i64) !void {
+        // Readers bound decompression per frame. A single large line cannot
+        // roll over into another frame and also needs room for the newline.
+        if (line.len >= max_frame_raw) return error.HistoryTooLarge;
         // A pair of long tool logs can exceed the normal block size. Keep a
         // few together so repeated output shares a compression dictionary.
         // Ordinary messages and persistent archives retain the small blocks.
@@ -209,7 +213,7 @@ pub const Writer = struct {
     }
 };
 
-/// Decode all raw JSON lines from a `.karc` image whose seq matches `[min_seq_exclusive, before_seq)`.
+/// Decode all raw JSON lines from a `.karc` image whose seq matches `(after_seq, before_seq)`.
 pub fn decodeRangeAlloc(a: Allocator, karc_bytes: []const u8, after_seq: i64, before_seq: i64) !std.ArrayList([]u8) {
     const parsed_idx = try format.parseIndex(a, karc_bytes);
     defer parsed_idx.deinit();
@@ -222,13 +226,17 @@ pub fn decodeRangeAlloc(a: Allocator, karc_bytes: []const u8, after_seq: i64, be
 
     for (parsed_idx.value) |fe| {
         if (fe.max_seq <= after_seq or fe.min_seq >= before_seq) continue;
-        const raw = try format.readFrame(a, karc_bytes, fe, 16 << 20);
+        const raw = try format.readFrame(a, karc_bytes, fe, max_frame_raw);
         defer a.free(raw);
 
         var lines = std.mem.splitScalar(u8, raw, '\n');
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \r\t");
             if (trimmed.len == 0) continue;
+            if (fe.min_seq <= after_seq or fe.max_seq >= before_seq) {
+                const seq = try format.entrySeq(a, trimmed);
+                if (seq <= after_seq or seq >= before_seq) continue;
+            }
             const copy = try a.dupe(u8, trimmed);
             errdefer a.free(copy);
             try results.append(a, copy);
@@ -356,15 +364,19 @@ pub fn readRangeFromFileAlloc(
 ) !std.ArrayList([]u8) {
     const Collector = struct {
         allocator: Allocator,
+        after: i64,
+        before: i64,
         lines: std.ArrayList([]u8) = .empty,
 
         pub fn onLine(self: *@This(), line: []const u8) !void {
+            const seq = try format.entrySeq(self.allocator, line);
+            if (seq <= self.after or seq >= self.before) return;
             const copy = try self.allocator.dupe(u8, line);
             errdefer self.allocator.free(copy);
             try self.lines.append(self.allocator, copy);
         }
     };
-    var result = Collector{ .allocator = a };
+    var result = Collector{ .allocator = a, .after = after_seq, .before = before_seq };
     errdefer {
         for (result.lines.items) |it| a.free(it);
         result.lines.deinit(a);
@@ -432,7 +444,8 @@ fn intersectingFrames(frames: []const FrameIndexEntry, after: i64, before: i64) 
     return frames[first..lo];
 }
 
-/// Deliver lines from matching frames in the same order as readRangeFromFileAlloc.
+/// Deliver complete matching frames. Each visitor filters its boundary
+/// entries, avoiding a second parse when it already needs the sequence.
 /// The visitor borrows each line until onLine returns. At most one decompressed
 /// frame is live, including when building an index for the entire archive.
 pub fn visitRangeFromFile(
@@ -482,14 +495,14 @@ pub fn visitRangeFromFile(
         const fi = if (reverse) candidates.len - 1 - step else step;
         const fe = candidates[fi];
         if (fe.max_seq <= after_seq or fe.min_seq >= before_seq) continue;
-        if (fe.raw_len > 16 << 20 or fe.comp_len > 32 << 20) return error.HistoryTooLarge;
+        if (fe.raw_len > max_frame_raw or fe.comp_len > 32 << 20) return error.HistoryTooLarge;
 
         const hit = if (cache) |c| c.find(fe.offset) else null;
         const comp_buf = hit orelse try a.alloc(u8, fe.comp_len);
         var borrowed = hit != null;
         defer if (!borrowed) a.free(comp_buf);
         if (!borrowed and try f.readPositionalAll(io, comp_buf, fe.offset) != fe.comp_len) return error.CorruptKarc;
-        const decoded = if (fe.codec == codec_zstd) try c_libs.zstd.decompressAlloc(a, comp_buf, 16 << 20) else null;
+        const decoded = if (fe.codec == codec_zstd) try c_libs.zstd.decompressAlloc(a, comp_buf, max_frame_raw) else null;
         defer if (decoded) |buf| a.free(buf);
         const raw = decoded orelse comp_buf;
         // Cached compressed bytes are immutable and entered this cache only
@@ -672,4 +685,36 @@ test "KARC seekable zstd archive roundtrip with CRC verification" {
     }
     try std.testing.expectEqual(@as(usize, 3), seeked.items.len);
     try std.testing.expectEqualStrings(entries[2], seeked.items[2]);
+    var middle = try readRangeFromFileAlloc(a, full, 1, 3, .{});
+    defer {
+        for (middle.items) |it| a.free(it);
+        middle.deinit(a);
+    }
+    try std.testing.expectEqual(1, middle.items.len);
+    try std.testing.expectEqualStrings(entries[1], middle.items[0]);
+}
+
+test "archive ranges exclude the boundaries even inside the same frame" {
+    const t = std.testing;
+    const a = t.allocator;
+    const entries = [_][]const u8{ "{\"Seq\":1}", "{\"Seq\":4}", "{\"Seq\":9}" };
+    const karc = try encodeArchiveAlloc(a, &entries, &.{ 1, 4, 9 }, false);
+    defer a.free(karc);
+    var decoded = try decodeRangeAlloc(a, karc, 1, 9);
+    defer {
+        for (decoded.items) |item| a.free(item);
+        decoded.deinit(a);
+    }
+    try t.expectEqual(1, decoded.items.len);
+    try t.expectEqualStrings(entries[1], decoded.items[0]);
+}
+
+test "archive writer refuses a row that cannot fit in a readable frame with its newline" {
+    const a = std.testing.allocator;
+    const row = try a.alloc(u8, 16 << 20);
+    defer a.free(row);
+    @memset(row, 'x');
+    var writer = try Writer.init(a, .{});
+    defer writer.deinit();
+    try std.testing.expectError(error.HistoryTooLarge, writer.append(row, 1));
 }

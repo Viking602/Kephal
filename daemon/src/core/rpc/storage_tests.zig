@@ -4,6 +4,50 @@ const actor = @import("../actor.zig");
 const Daemon = actor.Daemon;
 const Subsystems = @import("../router.zig").Subsystems;
 
+test "draft.save runs inside a maintenance pass and invalidates stale session evictions" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    try d.store.upsertProject("p", "/repo", "{\"ID\":\"p\"}");
+    try d.store.upsertThread("old", "p", "/repo/a", 1, "warm", "2026-01-01", "{\"ID\":\"old\",\"Runtime\":\"agy\",\"ProviderID\":\"session-old\"}", "{}");
+    try d.store.upsertThread("new", "p", "/repo/b", 2, "warm", "2026-02-01", "{\"ID\":\"new\",\"Runtime\":\"agy\",\"ProviderID\":\"session-new\"}", "{}");
+    const settings = try a.dupe(u8, "{\"storage\":{\"native_cache_max_sessions\":1}}");
+    a.free(d.settings_json);
+    d.settings_json = settings;
+
+    // Inject foreground writes at the worker's normal cancellation checks,
+    // including between selecting and evicting the oldest session. No sleeps.
+    const Foreground = struct {
+        fn save(ctx: *anyopaque) bool {
+            const daemon: *Daemon = @ptrCast(@alignCast(ctx));
+            if (!daemon.actor_mu.tryLock()) return false;
+            daemon.actor_mu.unlock(t.io);
+            const result = daemon.dispatchRpc("draft.save", "", "{\"ThreadID\":\"old\",\"Text\":\"editing\"}", false) catch return true;
+            result.deinit(daemon.allocator);
+            return false;
+        }
+    };
+    {
+        d.storage_mu.lockUncancelable(t.io);
+        defer d.storage_mu.unlock(t.io);
+        d.actor_mu.lockUncancelable(t.io);
+        defer d.actor_mu.unlock(t.io);
+        var res = try @import("storage.zig").runLocked(d, a, .{ .RunNativeCacheGC = true }, Foreground.save);
+        defer res.deinit(a);
+        try t.expectEqual(0, res.native_sessions_evicted);
+        try t.expect(!d.actor_mu.tryLock());
+    }
+    const old = try threadJson(d, a, "old");
+    defer old.deinit();
+    try t.expectEqualStrings("editing", old.value.object.get("Draft").?.string);
+    try t.expectEqualStrings("session-old", old.value.object.get("ProviderID").?.string);
+}
+
 test "storage.maintain runs a real maintenance pass" {
     const a = std.testing.allocator;
     const io = std.testing.io;
