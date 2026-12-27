@@ -107,8 +107,8 @@ pub const Header = struct {
         buf[0] = v2_magic[0];
         buf[1] = v2_magic[1];
         buf[2] = self.version;
-        buf[3] = @intFromEnum(self.kind);
-        buf[4] = @intFromEnum(self.codec);
+        buf[3] = @backingInt(self.kind);
+        buf[4] = @backingInt(self.codec);
         buf[5] = @bitCast(self.flags);
         std.mem.writeInt(u16, buf[6..8], 0, .little);
         std.mem.writeInt(u32, buf[8..12], self.stream_id, .little);
@@ -194,7 +194,7 @@ pub const V2Request = struct {
         if (meta_end > body.len) return error.TruncatedFrame;
         return .{
             .method = body[8..][0..m_len],
-            .command_id = body[8 + m_len ..][0..c_len],
+            .command_id = body[meta_end - c_len .. meta_end],
             .timeout_ms = timeout_ms,
             .params = body[meta_end..],
         };
@@ -238,14 +238,15 @@ pub const V2Error = struct {
         const head = 6 + @as(usize, c_len) + @as(usize, m_len);
         if (head > body.len) return error.TruncatedFrame;
         var detail: []const u8 = "";
-        if (body.len >= head + 4) {
+        if (body.len > head) {
+            if (body.len - head < 4) return error.TruncatedFrame;
             const d_len = std.mem.readInt(u32, body[head..][0..4], .little);
             if (head + 4 + @as(usize, d_len) > body.len) return error.TruncatedFrame;
             detail = body[head + 4 ..][0..d_len];
         }
         return .{
             .code = body[6..][0..c_len],
-            .message = body[6 + c_len ..][0..m_len],
+            .message = body[head - m_len .. head],
             .detail = detail,
         };
     }
@@ -267,7 +268,7 @@ pub const ShmRef = struct {
         var b: [wire_size]u8 = undefined;
         std.mem.writeInt(u64, b[0..8], self.pool_id, .little);
         std.mem.writeInt(u32, b[8..12], self.slot_id, .little);
-        b[12] = @intFromEnum(self.inner_codec);
+        b[12] = @backingInt(self.inner_codec);
         b[13] = @bitCast(self.flags);
         std.mem.writeInt(u16, b[14..16], 0, .little);
         std.mem.writeInt(u32, b[16..20], self.offset, .little);
@@ -351,9 +352,9 @@ pub const RawSegmentsEncoder = struct {
     }
 
     pub fn addSegment(self: *RawSegmentsEncoder, a: Allocator, seg: Segment) !void {
-        if (seg.bytes.len > std.math.maxInt(u32)) return error.InvalidFrameSize;
+        if (self.count == std.math.maxInt(u16) or seg.bytes.len > std.math.maxInt(u32)) return error.InvalidFrameSize;
         var hdr: [16]u8 = undefined;
-        hdr[0] = @intFromEnum(seg.domain);
+        hdr[0] = @backingInt(seg.domain);
         hdr[1] = @bitCast(seg.flags);
         std.mem.writeInt(u16, hdr[2..4], 0, .little);
         std.mem.writeInt(u64, hdr[4..12], seg.rev, .little);
@@ -361,7 +362,7 @@ pub const RawSegmentsEncoder = struct {
         try self.buf.ensureUnusedCapacity(a, 16 + seg.bytes.len);
         self.buf.appendSliceAssumeCapacity(&hdr);
         self.buf.appendSliceAssumeCapacity(seg.bytes);
-        const bit: u16 = @as(u16, 1) << @intCast(@intFromEnum(seg.domain));
+        const bit: u16 = @as(u16, 1) << @intCast(@backingInt(seg.domain));
         self.mask = DomainMask.fromInt(self.mask.toInt() | bit);
         self.count += 1;
     }
@@ -461,8 +462,8 @@ pub const PushDeltaEncoder = struct {
     }
 
     pub fn addPatch(self: *PushDeltaEncoder, a: Allocator, kind: PatchKind, bytes: []const u8) !void {
-        if (bytes.len > std.math.maxInt(u32)) return error.InvalidFrameSize;
-        var hdr: [8]u8 = .{ @intFromEnum(kind), 0, 0, 0, 0, 0, 0, 0 };
+        if (self.patch_count == std.math.maxInt(u16) or bytes.len > std.math.maxInt(u32)) return error.InvalidFrameSize;
+        var hdr: [8]u8 = .{ @backingInt(kind), 0, 0, 0, 0, 0, 0, 0 };
         std.mem.writeInt(u32, hdr[4..8], @intCast(bytes.len), .little);
         try self.buf.ensureUnusedCapacity(a, 8 + bytes.len);
         self.buf.appendSliceAssumeCapacity(&hdr);
@@ -492,7 +493,7 @@ pub const PushDeltaView = struct {
             .dirty_mask = DomainMask.fromInt(std.mem.readInt(u16, data[8..10], .little)),
             .thread_id = data[16..][0..tid_len],
             .patch_count = std.mem.readInt(u16, data[14..16], .little),
-            .patches_raw = data[16 + tid_len ..],
+            .patches_raw = data[16..][tid_len..],
         };
     }
 
@@ -615,4 +616,47 @@ test "v2 error detail is an optional tail that old decoders ignore" {
     try std.testing.expectEqualSlices(u8, plain, with[0..plain.len]);
     // A cut tail is a truncated frame.
     try std.testing.expectError(error.TruncatedFrame, V2Error.decode(with[0 .. with.len - 1]));
+}
+
+test "v2 error rejects a partial detail length prefix" {
+    const t = std.testing;
+    const encoded = try (V2Error{ .code = "e", .message = "failed", .detail = "more" }).encodeAlloc(t.allocator);
+    defer t.allocator.free(encoded);
+    const head = encoded.len - 8;
+    for (1..4) |n| try t.expectError(error.TruncatedFrame, V2Error.decode(encoded[0 .. head + n]));
+}
+
+test "v2 maximum length names leave the following field intact" {
+    const t = std.testing;
+    const bytes = try t.allocator.alloc(u8, std.math.maxInt(u16));
+    defer t.allocator.free(bytes);
+    @memset(bytes, 'a');
+    const request = try (V2Request{ .method = bytes, .command_id = "cmd" }).encodeAlloc(t.allocator);
+    defer t.allocator.free(request);
+    try t.expectEqualStrings("cmd", (try V2Request.decode(request)).command_id);
+    const failure = try (V2Error{ .code = bytes, .message = "failed" }).encodeAlloc(t.allocator);
+    defer t.allocator.free(failure);
+    try t.expectEqualStrings("failed", (try V2Error.decode(failure)).message);
+    var delta: PushDeltaEncoder = .{};
+    defer delta.deinit(t.allocator);
+    try delta.begin(t.allocator, 1, .{}, bytes);
+    try delta.addPatch(t.allocator, .entry_upsert, "ok");
+    var it = (try PushDeltaView.parse(delta.finish())).iterator();
+    try t.expectEqualStrings("ok", (try it.next()).?.bytes);
+}
+
+test "v2 segment and patch counters cannot overflow or append uncounted data" {
+    const t = std.testing;
+    var segments: RawSegmentsEncoder = .{};
+    defer segments.deinit(t.allocator);
+    try segments.begin(t.allocator, 0, 0);
+    segments.count = std.math.maxInt(u16);
+    try t.expectError(error.InvalidFrameSize, segments.addSegment(t.allocator, .{ .domain = .runs, .rev = 1, .bytes = "" }));
+    try t.expectEqual(20, segments.buf.items.len);
+    var delta: PushDeltaEncoder = .{};
+    defer delta.deinit(t.allocator);
+    try delta.begin(t.allocator, 0, .{}, "t");
+    delta.patch_count = std.math.maxInt(u16);
+    try t.expectError(error.InvalidFrameSize, delta.addPatch(t.allocator, .run_upsert, ""));
+    try t.expectEqual(17, delta.buf.items.len);
 }

@@ -117,6 +117,18 @@ pub const Server = struct {
         return .{ .inner = try self.inner.accept() };
     }
 
+    /// Wake accept() before joining its thread. Keep the path and listener
+    /// storage alive until close() on the thread that owns the server.
+    pub fn stopAccepting(self: *Server) void {
+        if (comptime is_windows) {
+            self.inner.close();
+        } else if (std.c.shutdown(self.inner.fd, 2) != 0) {
+            // Some Unix kernels require a peer to wake a listening socket.
+            var peer = Conn.connect(self.inner.a, self.inner.path) catch return;
+            peer.close();
+        }
+    }
+
     pub fn close(self: *Server) void {
         self.inner.close();
     }
@@ -215,17 +227,27 @@ pub const LineReader = struct {
             if (rem > 0) {
                 std.mem.copyForwards(u8, self.buf.items[0..rem], self.buf.items[self.consumed..]);
             }
-            self.buf.shrinkRetainingCapacity(rem);
+            // Release exceptional one-off replies instead of pinning their
+            // capacity in a long-lived control connection.
+            if (self.buf.capacity > 1024 * 1024)
+                self.buf.shrinkAndFree(self.a, rem)
+            else
+                self.buf.shrinkRetainingCapacity(rem);
             self.consumed = 0;
         }
 
         var tmp: [8192]u8 = undefined;
+        var scanned: usize = 0;
         while (true) {
-            if (std.mem.indexOfScalar(u8, self.buf.items, '\n')) |nl| {
+            // Large CDP replies span many reads. Only scan each byte once.
+            if (std.mem.indexOfScalarPos(u8, self.buf.items, scanned, '\n')) |nl| {
+                if (nl > self.max_line_bytes) return error.StreamTooLong;
                 self.consumed = nl + 1;
                 return self.buf.items[0..nl];
             }
-            if (self.buf.items.len >= self.max_line_bytes) return error.StreamTooLong;
+            scanned = self.buf.items.len;
+            // A line exactly at the limit may have its LF in the next read.
+            if (self.buf.items.len > self.max_line_bytes) return error.StreamTooLong;
             const n = try self.conn.readSome(&tmp);
             if (n == 0) {
                 if (self.buf.items.len > 0) {
@@ -236,6 +258,26 @@ pub const LineReader = struct {
                 return null;
             }
             try self.buf.appendSlice(self.a, tmp[0..n]);
+        }
+    }
+
+    /// Recover after StreamTooLong without buffering the rest of that line.
+    pub fn discardLongLine(self: *LineReader) !void {
+        // A single read can include the oversized line's LF and later
+        // replies. Preserve them and compact on the next nextLine() call.
+        if (std.mem.indexOfScalar(u8, self.buf.items, '\n')) |nl| {
+            self.consumed = nl + 1;
+            return;
+        }
+        self.buf.clearAndFree(self.a);
+        self.consumed = 0;
+        var tmp: [8192]u8 = undefined;
+        while (true) {
+            const n = try self.conn.readSome(&tmp);
+            if (n == 0) return;
+            if (std.mem.indexOfScalar(u8, tmp[0..n], '\n')) |nl| {
+                return self.buf.appendSlice(self.a, tmp[nl + 1 .. n]);
+            }
         }
     }
 };
@@ -282,12 +324,18 @@ test "local_stream server and multiple concurrent clients exchange NDJSON lines"
     for ([_][]const u8{ "{\"type\":\"hello\",\"role\":\"control\"}", "{\"type\":\"hello\",\"role\":\"surface\"}" }) |hello| {
         var client = try Conn.connect(a, path);
         defer client.close();
-        var lr = LineReader.init(a, &client, 64 * 1024);
+        var lr = LineReader.init(a, &client, 8 * 1024);
         defer lr.deinit();
         try client.writeAll(hello);
+        var large: [20000]u8 = undefined;
+        @memset(&large, 'x');
+        try client.writeAll("\n");
+        try client.writeAll(&large);
         try client.writeAll("\nbye\n");
         const first = (try lr.nextLine()) orelse return error.UnexpectedEof;
         try std.testing.expectEqualStrings(hello, first);
+        try std.testing.expectError(error.StreamTooLong, lr.nextLine());
+        try lr.discardLongLine();
         const second = (try lr.nextLine()) orelse return error.UnexpectedEof;
         try std.testing.expectEqualStrings("bye", second);
     }
@@ -343,4 +391,16 @@ test "local_stream shutdown unblocks concurrent reader thread cleanly" {
     var buf: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), try client.readSome(&buf));
     if (is_windows) try std.testing.expectError(error.BrokenPipe, client.writeAll("x"));
+}
+
+test "local_stream enforces the line budget even when the delimiter and next reply arrive in one read" {
+    // Preload one read so the result is independent of OS pipe fragmentation.
+    var conn: Conn = undefined;
+    var reader = LineReader.init(std.testing.allocator, &conn, 3);
+    defer reader.deinit();
+    try reader.buf.appendSlice(reader.a, "abc\nabcd\nok\n");
+    try std.testing.expectEqualStrings("abc", (try reader.nextLine()).?);
+    try std.testing.expectError(error.StreamTooLong, reader.nextLine());
+    try reader.discardLongLine();
+    try std.testing.expectEqualStrings("ok", (try reader.nextLine()).?);
 }
