@@ -419,6 +419,28 @@ pub fn paintArrivalHighlight(f: *b.Frame, key: u64, row_rect: b.R) !void {
     }
 }
 
+// The rail and its arrow keys follow the prompt owning the top row. A
+// later prompt entering at the bottom must not advance the current turn.
+fn activeMarker(s: *b.chat.State) usize {
+    const nav = &s.navigator;
+    const loaded = nav.loaded.items;
+    if (loaded.len == 0) return nav.markers.items.len -| 1;
+    // At the end (including a chat that fits on one screen), the latest
+    // prompt may never reach the top of the viewport.
+    if (s.list.scroll_y >= s.list.maxScroll()) return loaded[loaded.len - 1];
+
+    const first = s.list.visibleRange(s.list.viewport_h, 0).first;
+    const row = @max(first, @as(usize, @intFromBool(s.history_slot)));
+    var lo: usize = 0;
+    var hi = loaded.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (nav.markers.items[loaded[mid]].list_index <= row) lo = mid + 1 else hi = mid;
+    }
+    // A loaded page can start in the reply to an earlier, unloaded prompt.
+    return if (lo == 0) loaded[0] -| 1 else loaded[lo - 1];
+}
+
 pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     const c = f.c;
     const s = &f.s.timeline;
@@ -428,30 +450,7 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         nav.dragging = false;
         return;
     };
-    const range = s.list.visibleRange(s.list.viewport_h, 0);
-    const mid = (range.first + range.last) / 2;
-    var active: usize = 0;
-    var found_visible = false;
-    var found_before = false;
-    var first_loaded: ?usize = null;
-    for (nav.loaded.items) |i| {
-        const m = nav.markers.items[i];
-        if (first_loaded == null) first_loaded = i;
-        if (m.list_index >= range.first and m.list_index < range.last) {
-            active = i;
-            found_visible = true;
-        } else if (!found_visible and m.list_index <= mid) {
-            active = i;
-            found_before = true;
-        }
-    }
-    if (first_loaded) |fl| {
-        if (!found_visible and !found_before) {
-            active = if (fl > 0) fl - 1 else fl;
-        }
-    } else if (nav.markers.items.len > 0) {
-        active = nav.markers.items.len - 1;
-    }
+    const active = activeMarker(s);
     const max_slots: usize = @max(3, 1 + @as(usize, @intFromFloat(@max(@as(f32, 0), (rail.h - 16) / 8.5))));
     const indices = try sampledIndices(c.temp(), nav, max_slots, active);
     const has_unloaded = indices.len > 0 and !nav.markers.items[indices[0]].loaded;
@@ -626,6 +625,71 @@ test "navigator left rail, sparse thresholds and slot pitch" {
     try std.testing.expect(railRect(rect(0, 0, 840, 300), 0, 0, 500) == null);
     try std.testing.expectEqual(@as(f32, 4), railRect(rect(0, 0, 839, 300), 0, 1, 61).?.x);
     try std.testing.expectEqual(@as(f32, 33), railRect(rect(0, 0, 840, 300), 0, 3, 0).?.h);
+}
+
+test "the rail follows the turn at the top even when three prompts fit on screen" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "rail");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    const list = &state.timeline.list;
+    const nav = &state.timeline.navigator;
+    try list.setItemCount(18);
+    list.setViewportHeight(205);
+    for (0..9) |i| {
+        try nav.markers.append(a, .{ .list_index = i * 2, .segment_key = i + 1, .kind = .user, .title = "prompt" });
+        try nav.loaded.append(a, i);
+    }
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    list.scrollTo(0);
+    try t.expectEqual(5, list.visibleRange(list.viewport_h, 0).last);
+    try t.expectEqual(0, activeMarker(&state.timeline));
+
+    // Down from the top must land on the second prompt, not skip to the fourth.
+    try c.beginFrame(1280, 720, 1, 0);
+    c.scheduler.reduce_motion = true;
+    try c.events.append(c.input_arena.allocator(), .{ .target = b.id("chat.nav.rail"), .input = .{ .key = .{ .code = .down } } });
+    try paint(&f, rect(280, 100, 960, 205));
+    try t.expectEqual(list.rowOffset(2), list.scroll_y);
+    try t.expectEqual(2, nav.flash_key.?);
+    _ = try c.finishFrame(false);
+    try t.expectEqual(1, activeMarker(&state.timeline));
+    list.scrollTo(list.rowOffset(4) - 0.5);
+    try t.expectEqual(1, activeMarker(&state.timeline));
+    list.scrollTo(list.rowOffset(4));
+    try t.expectEqual(2, activeMarker(&state.timeline));
+    list.scrollTo(list.maxScroll());
+    try t.expectEqual(8, activeMarker(&state.timeline));
+    list.scrollTo(0);
+    try t.expectEqual(0, activeMarker(&state.timeline));
+}
+
+test "the rail distinguishes a partial reply from the first loaded prompt" {
+    const t = std.testing;
+    const a = t.allocator;
+    var s = try b.chat.State.init(a);
+    defer s.deinit(a);
+    const nav = &s.navigator;
+    try nav.markers.append(a, .{ .list_index = 0, .segment_key = 1, .loaded = false, .kind = .user, .title = "earlier" });
+    try t.expectEqual(0, activeMarker(&s));
+    try nav.markers.append(a, .{ .list_index = 1, .segment_key = 2, .kind = .steer, .title = "steer" });
+    try nav.markers.append(a, .{ .list_index = 3, .segment_key = 3, .kind = .user, .title = "next" });
+    try nav.loaded.appendSlice(a, &.{ 1, 2 });
+    try s.list.setItemCount(8);
+    s.list.setViewportHeight(180);
+    s.list.scrollTo(0);
+    try t.expectEqual(0, activeMarker(&s));
+    s.list.scrollTo(s.list.rowOffset(1));
+    try t.expectEqual(1, activeMarker(&s));
+    s.history_slot = true;
+    s.list.scrollTo(0);
+    try t.expectEqual(1, activeMarker(&s));
+    s.list.setViewportHeight(600);
+    try t.expectEqual(2, activeMarker(&s));
 }
 
 test "a short rail keeps endpoints, the active message and priority ticks in chronological order" {

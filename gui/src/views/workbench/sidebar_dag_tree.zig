@@ -404,29 +404,35 @@ pub fn paintContextMenu(f: *b.Frame, tree: *TreeState) !void {
     if (!tree.menu_open and !w.popoverMounted(f.c, menu_id)) return;
     const run = f.s.dag_runs[tree.menu_run_index];
     const active = isActiveState(run.state);
-    var labels_buf: [5][]const u8 = undefined;
+    const Action = enum { open, cancel, close, clear };
+    var items_buf: [4]w.RichMenuItem = undefined;
+    var acts_buf: [4]Action = undefined;
     var count: usize = 0;
-    labels_buf[count] = f.s.tr("View DAG Canvas", "查看 DAG 画布");
-    count += 1;
-    if (active) {
-        labels_buf[count] = f.s.tr("Cancel Run", "取消运行");
-        count += 1;
-    }
-    labels_buf[count] = f.s.tr("Close & Remove", "关闭并移除");
-    count += 1;
-    labels_buf[count] = f.s.tr("Clear history", "清除已结束运行");
+
+    items_buf[count] = .{ .label = f.s.tr("View DAG Canvas", "查看 DAG 画布"), .icon = .workflow_dag };
+    acts_buf[count] = .open;
     count += 1;
 
-    const choice = try w.contextMenu(f.c, b.id("dag.menu"), tree.menu_anchor, labels_buf[0..count], std.math.maxInt(usize), &tree.menu_open);
-    if (!choice.changed) return;
-    const idx = choice.index;
-    if (idx == 0) {
-        try f.emit(.{ .open_dag_run = .{ .run_id = run.id } });
-    } else if (active and idx == 1) {
-        try f.emit(.{ .cancel_dag_run = run.id });
-    } else if ((!active and idx == 1) or (active and idx == 2)) {
-        try f.emit(.{ .close_dag_run = run.id });
-    } else {
-        try f.emit(.clear_dag_history);
+    if (active) {
+        items_buf[count] = .{ .label = f.s.tr("Cancel Run", "取消运行"), .icon = .circle_stop, .danger = true, .separator_before = true };
+        acts_buf[count] = .cancel;
+        count += 1;
+    }
+
+    items_buf[count] = .{ .label = f.s.tr("Clear history", "清除已结束运行"), .icon = .refresh_cw, .separator_before = true };
+    acts_buf[count] = .clear;
+    count += 1;
+
+    items_buf[count] = .{ .label = f.s.tr("Close & Remove", "关闭并移除"), .icon = .trash_2, .danger = true, .separator_before = true };
+    acts_buf[count] = .close;
+    count += 1;
+
+    const choice = try w.richContextMenu(f.c, menu_id, tree.menu_anchor, items_buf[0..count], &tree.menu_open, .{});
+    if (!choice.changed or choice.index >= count) return;
+    switch (acts_buf[choice.index]) {
+        .open => try f.emit(.{ .open_dag_run = .{ .run_id = run.id } }),
+        .cancel => try f.emit(.{ .cancel_dag_run = run.id }),
+        .close => try f.emit(.{ .close_dag_run = run.id }),
+        .clear => try f.emit(.clear_dag_history),
     }
 }

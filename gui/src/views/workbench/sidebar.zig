@@ -3,6 +3,7 @@ const b = @import("mod.zig");
 const w = b.w;
 const rect = b.rect;
 const dag_tree = @import("sidebar_dag_tree.zig");
+const subagent_tree = @import("sidebar_subagent_tree.zig");
 const Editor = b.core.editor_core.EditorCore;
 const A = std.mem.Allocator;
 
@@ -38,12 +39,14 @@ const Row = union(enum) {
     date_header: DateBucket,
     project_overflow: struct { project_index: usize, hidden_count: usize, expanded: bool },
     dag: dag_tree.DagRow,
+    subagent: subagent_tree.TreeRow,
 };
 
 const RowEntry = struct {
     kind: Row,
     project_key: u64 = 0,
     in_overflow: bool = false,
+    subagent_parent_key: u64 = 0,
 };
 
 const FoldAnim = struct {
@@ -88,6 +91,7 @@ pub const State = struct {
     nav_last_seen_thread: u64 = 0,
     nav_suppress_record: bool = false,
     dag_tree: dag_tree.TreeState = .{},
+    subagent_tree: subagent_tree.TreeState = .{},
     cli_rows: std.ArrayList(CliRow) = .empty,
     search: Editor,
     rename: Editor,
@@ -121,6 +125,8 @@ pub const State = struct {
     sel_last_y: f32 = 0,
     sel_last_h: f32 = 36,
     sel_tracked: bool = false,
+    sel_scrub: w.liquid.ScrubState = .{},
+    sel_lens_start: usize = 0,
     cli_glide_row_index: ?usize = null,
     cli_glide_list_rect: b.R = .{},
     cli_glide_painted: bool = false,
@@ -128,6 +134,8 @@ pub const State = struct {
     cli_glide_last_y: f32 = 0,
     cli_glide_last_h: f32 = 42,
     cli_glide_tracked: bool = false,
+    cli_scrub: w.liquid.ScrubState = .{},
+    cli_lens_start: usize = 0,
     painted_scroll_y: ?f64 = null,
     suppress_row_hover: bool = false,
     painted_cli_scroll_y: ?f64 = null,
@@ -230,6 +238,7 @@ pub const State = struct {
         s.list.deinit();
         s.companions.deinit();
         s.dag_tree.deinit(a);
+        s.subagent_tree.deinit(a);
         for (s.nav_history.items) |*item| item.deinit(a);
         s.nav_history.deinit(a);
         inline for (.{ "rows", "cli_rows", "projects", "threads", "runs", "wait_phases", "seen", "collapsed", "project_folds", "overflow_folds", "project_filter_ids", "expanded_projects" }) |name|
@@ -255,7 +264,7 @@ fn parseDateDays(raw: []const u8) ?i64 {
 }
 
 /// Parses an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS...) into Unix seconds.
-fn parseIsoUnix(raw: []const u8) ?i64 {
+pub fn parseIsoUnix(raw: []const u8) ?i64 {
     const days = parseDateDays(raw) orelse return null;
     var secs: i64 = days * 86400;
     if (raw.len >= 19 and (raw[10] == 'T' or raw[10] == 't' or raw[10] == ' ') and raw[13] == ':' and raw[16] == ':') {
@@ -309,8 +318,9 @@ fn formatRelativeTime(f: *const b.Frame, last_active_at: []const u8) ![]const u8
         std.fmt.allocPrint(f.c.temp(), "{d}月", .{months});
 }
 
-const WaitPhase = enum {
+pub const WaitPhase = enum {
     none,
+    answer,
     approval,
     confirmation,
     tool,
@@ -318,6 +328,7 @@ const WaitPhase = enum {
     fn badge(phase: WaitPhase, s: *const b.WorkbenchState) []const u8 {
         return switch (phase) {
             .none => "",
+            .answer => s.tr("Awaiting answer", "等待回答"),
             .approval => s.tr("Awaiting approval", "等待审批"),
             .confirmation => s.tr("Needs confirmation", "需要确认"),
             .tool => s.tr("Waiting", "等待中"),
@@ -329,7 +340,10 @@ fn waitPhase(f: *const b.Frame, run: b.p.Run) WaitPhase {
     if (b.same(run.State, "needs_reconcile")) return .confirmation;
     for (f.snap.Approvals orelse &.{}) |ap| {
         if (b.same(ap.ThreadID, run.ThreadID) and (ap.RunID.len == 0 or b.same(ap.RunID, run.ID)) and
-            (ap.State.len == 0 or b.same(ap.State, "pending")) and ap.Decision.len == 0 and !b.ask_card.isNonblockingApproval(ap)) return .approval;
+            (ap.State.len == 0 or b.same(ap.State, "pending")) and ap.Decision.len == 0 and !b.ask_card.isNonblockingApproval(ap))
+        {
+            return if (b.ask_card.isQuestion(ap.Method)) .answer else .approval;
+        }
     }
     const entries: []const b.p.Entry = if (b.same(run.ThreadID, f.store.active_thread)) f.store.timeline else if (f.snap.ExtraTimelines) |others| blk: {
         if (others.map.get(run.ThreadID)) |history| break :blk history.Entries orelse &.{};
@@ -349,9 +363,12 @@ fn waitPhase(f: *const b.Frame, run: b.p.Run) WaitPhase {
     return .none;
 }
 
+pub fn currentWaitPhase(f: *const b.Frame, run: b.p.Run) WaitPhase {
+    return f.s.side.wait_phases.get(hash(run.ThreadID)) orelse waitPhase(f, run);
+}
+
 pub fn waitBadge(f: *const b.Frame, run: b.p.Run) []const u8 {
-    const phase = f.s.side.wait_phases.get(hash(run.ThreadID)) orelse waitPhase(f, run);
-    return phase.badge(f.s);
+    return currentWaitPhase(f, run).badge(f.s);
 }
 
 fn elapsedLabel(f: *const b.Frame, run: b.p.Run) ![]const u8 {
@@ -441,13 +458,15 @@ fn naturalRowHeight(kind: Row) f32 {
         .date_header => 26,
         .project_overflow => 28,
         .dag => 36,
+        .subagent => 34,
     };
 }
 
 fn projectHasThreads(f: *const b.Frame, project_id: []const u8) bool {
     for (f.snap.Threads orelse &.{}) |t| {
         if (t.Archived) continue;
-        if (std.ascii.eqlIgnoreCase(t.Role, "dag_node") or std.ascii.eqlIgnoreCase(t.Role, "dag-node") or std.ascii.eqlIgnoreCase(t.Role, "dag")) continue;
+        if (subagent_tree.isDagRole(t.Role)) continue;
+        if (f.s.side.subagent_tree.isNestedChildThread(t.ID)) continue;
         if (b.same(t.ProjectID, project_id)) return true;
     }
     return false;
@@ -507,14 +526,26 @@ fn stepFolds(f: *b.Frame) void {
     const s = &f.s.side;
     const proj_closed = stepFoldMap(f.c, &s.project_folds);
     const ov_closed = stepFoldMap(f.c, &s.overflow_folds);
-    if (proj_closed or ov_closed) s.filter_hash = null;
+    const sub_closed = subagent_tree.stepFolds(f.c, &s.subagent_tree);
+    if (proj_closed or ov_closed or sub_closed) s.filter_hash = null;
 }
 
-fn prepareThreadGlide(f: *b.Frame, list_r: b.R) void {
+fn rowThreadKey(f: *const b.Frame, row_idx: usize) u64 {
     const s = &f.s.side;
+    const threads = f.snap.Threads orelse &.{};
+    if (row_idx < s.rows.items.len) switch (s.rows.items[row_idx].kind) {
+        .thread => |ti| if (ti < threads.len) return hash(threads[ti].ID),
+        else => {},
+    };
+    return hash(f.store.active_thread);
+}
+
+fn prepareThreadGlide(f: *b.Frame, list_r: b.R) !void {
+    const s = &f.s.side;
+    const c = f.c;
+    const threads = f.snap.Threads orelse &.{};
     var active_idx: ?usize = null;
     if (!f.s.bot_active and !f.s.surface.usesSessions() and f.s.mode == .chat and f.store.active_thread.len > 0) {
-        const threads = f.snap.Threads orelse &.{};
         for (s.rows.items, 0..) |item, idx| {
             switch (item.kind) {
                 .thread => |ti| if (ti < threads.len and b.same(threads[ti].ID, f.store.active_thread)) {
@@ -525,9 +556,55 @@ fn prepareThreadGlide(f: *b.Frame, list_r: b.R) void {
             }
         }
     }
+    const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+    const snapped_scroll: f32 = @floatCast(@round(s.list.scroll_y * scale_f64) / scale_f64);
+    var scrub_items: std.ArrayList(w.liquid.ScrubItem) = .empty;
+    if (!s.renaming and !s.menu and !s.archive_confirm_open and !s.delete_confirm_open and !s.scope_open and c.layout.focus_trap == null) {
+        for (s.rows.items, 0..) |item, idx| {
+            switch (item.kind) {
+                .thread => |ti| if (ti < threads.len) {
+                    const row_h: f32 = @floatCast(s.list.rowHeight(idx));
+                    if (row_h <= 2.0) continue;
+                    const full_h = naturalRowHeight(item.kind);
+                    try scrub_items.append(c.temp(), .{
+                        .id = hash(threads[ti].ID),
+                        .key = hash(threads[ti].ID),
+                        .index = idx,
+                        .doc_y = @as(f32, @floatCast(s.list.rowOffset(idx))) + 1.0,
+                        .h = @max(10, full_h - 2.0),
+                    });
+                },
+                else => {},
+            }
+        }
+    }
+    const scrub = try w.liquid.scrubList(c, b.id("sidebar.sel.scrub"), scrub_items.items, .{
+        .viewport = list_r,
+        .scroll_y = snapped_scroll,
+        .max_scroll = @floatCast(s.list.maxScroll()),
+        .active_index = active_idx,
+    });
+    if (scrub.auto_scroll_dy != 0) {
+        const max_s = s.list.maxScroll();
+        s.list.scroll_y = std.math.clamp(s.list.scroll_y + @as(f64, scrub.auto_scroll_dy), 0, max_s);
+    }
+    if (scrub.commit_index) |ci| {
+        if (ci < s.rows.items.len) switch (s.rows.items[ci].kind) {
+            .thread => |ti| if (ti < threads.len) {
+                active_idx = ci;
+                const t = threads[ti];
+                if (f.s.bot_active or !b.same(t.ID, f.store.active_thread)) {
+                    try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
+                }
+            },
+            else => {},
+        };
+    }
+    s.sel_scrub = scrub;
     s.sel_row_index = active_idx;
     s.sel_list_rect = list_r;
     s.sel_pill_painted = false;
+    s.sel_lens_start = 0;
 }
 
 fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
@@ -538,30 +615,56 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
     const list_r = s.sel_list_rect;
     if (list_r.isEmpty()) return;
 
+    const scrub = s.sel_scrub;
     const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
     const snapped_scroll = @round(s.list.scroll_y * scale_f64) / scale_f64;
+    const snapped_f32: f32 = @floatCast(snapped_scroll);
     const scroll_dy = snapped_scroll - s.sel_last_scroll;
     s.sel_last_scroll = snapped_scroll;
     s.sel_last_y -= @floatCast(scroll_dy);
     const y_id = b.id("sidebar.sel.y");
     var lens = w.liquid.Pose{ .bounds = .{} };
-    const has_target = s.sel_row_index != null;
+    const has_target = s.sel_row_index != null or scrub.dragging;
     var alpha_val = try c.tween(b.id("sidebar.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
     var pill_y = s.sel_last_y;
     var pill_h = s.sel_last_h;
     var row_clip: ?b.R = null;
-    if (s.sel_row_index) |idx| {
+    if (scrub.dragging) {
+        const drag_doc_y = scrub.drag_doc_y.?;
+        const target_h = @max(10, scrub.drag_h);
+        const drag_key = if (scrub.preview_index) |pi| rowThreadKey(f, pi) else b.id("sidebar.sel.drag");
+        if (!s.sel_tracked or alpha_val <= 0.01) (try c.memory(y_id)).rect_anim = null;
+        s.sel_tracked = true;
+        lens = try w.liquid.travel(c, y_id, drag_key, rect(0, drag_doc_y, list_r.w, target_h), .{
+            .horizontal = false,
+            .squeeze = 0.05,
+            .keyboard = false,
+            .held = true,
+            .dragging = true,
+            .list_pill = true,
+        });
+        pill_y = list_r.y + (lens.bounds.y - snapped_f32);
+        pill_h = lens.bounds.h;
+        s.sel_last_y = pill_y;
+        s.sel_last_h = pill_h;
+    } else if (s.sel_row_index) |idx| {
         const row_h: f32 = @floatCast(s.list.rowHeight(idx));
         const full_h = naturalRowHeight(s.rows.items[idx].kind);
         const row_top: f32 = list_r.y + @as(f32, @floatCast(s.list.rowOffset(idx) - snapped_scroll));
-        const target_y: f32 = row_top + 1.0;
         const target_h: f32 = @max(10, full_h - 2.0);
-        const active_hash = hash(f.store.active_thread);
+        const active_hash = rowThreadKey(f, idx);
         if (!s.sel_tracked or alpha_val <= 0.01) (try c.memory(y_id)).rect_anim = null;
         s.sel_tracked = true;
-        const local_y: f32 = @floatCast(s.list.rowOffset(idx));
-        lens = try c.liquidPill(y_id, active_hash, rect(0, local_y, list_r.w, target_h), false, 0.05, c.focus_visible);
-        pill_y = target_y + (lens.bounds.y - local_y);
+        const local_y: f32 = @as(f32, @floatCast(s.list.rowOffset(idx))) + 1.0;
+        lens = try w.liquid.travel(c, y_id, active_hash, rect(0, local_y, list_r.w, target_h), .{
+            .horizontal = false,
+            .squeeze = 0.05,
+            .keyboard = c.focus_visible,
+            .held = scrub.held,
+            .dragging = false,
+            .list_pill = true,
+        });
+        pill_y = list_r.y + (lens.bounds.y - snapped_f32);
         pill_h = lens.bounds.h;
         s.sel_last_y = pill_y;
         s.sel_last_h = pill_h;
@@ -576,31 +679,46 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
     } else if (alpha_val <= 0.01) {
         s.sel_tracked = false;
     }
-    if (alpha_val > 0.01 and pill_h > 10) {
-        const rail = list_r.w < 60;
-        const inset_x: f32 = if (rail) 1 else 6;
-        const base_w = @max(0, list_r.w - 2 * inset_x);
+    const rail = list_r.w < 60;
+    const inset_x: f32 = if (rail) 1 else 6;
+    const base_w = @max(0, list_r.w - 2 * inset_x);
+    lens.rest_alpha = scrub.rest_alpha;
+    const has_bud = scrub.bud_amount > 0.01 and scrub.bud_index != null and !scrub.dragging;
+    if (has_bud) {
+        lens.bud_bounds = rect(list_r.x + inset_x, list_r.y + scrub.bud_doc_y - snapped_f32, base_w, scrub.bud_h);
+        lens.bud_amount = scrub.bud_amount;
+    }
+    if ((alpha_val > 0.01 and pill_h > 10) or has_bud) {
         // Apply volume-conserving inward waist compression from `lens.bounds.w` during
-        // vertical glide so the liquid glass capsule visibly flows without ever colliding
+        // vertical glide/drag so the liquid glass capsule visibly flows without ever colliding
         // with the sidebar walls.
-        const waist = if (lens.bounds.w > 0 and list_r.w > 0) std.math.clamp(lens.bounds.w / list_r.w, 0.96, 1.0) else 1.0;
+        const waist = if (lens.bounds.w > 0 and list_r.w > 0) std.math.clamp(lens.bounds.w / list_r.w, 0.94, 1.0) else 1.0;
         const pill_w = base_w * waist;
-        const pill_r = rect(list_r.x + (list_r.w - pill_w) * 0.5, pill_y, pill_w, pill_h);
+        const pill_r = if (alpha_val > 0.01 and pill_h > 10)
+            rect(list_r.x + (list_r.w - pill_w) * 0.5, pill_y, pill_w, pill_h)
+        else
+            rect(list_r.x + inset_x, list_r.y, 0, 0);
+        const visible_main = !pill_r.isEmpty() and !pill_r.intersect(list_r).isEmpty();
+        const visible_bud = if (lens.bud_bounds) |br| !br.intersect(list_r).isEmpty() else false;
         // The list scissor crops the full pill and its shadow as a row scrolls out.
-        if (!pill_r.intersect(list_r).isEmpty()) {
-            if (w.liquid.inFlight(c, y_id)) c.scene.moving_column = .{
+        if (visible_main or visible_bud) {
+            if (w.liquid.inFlight(c, y_id) or scrub.active()) c.scene.moving_column = .{
                 .first = c.scene.items.items.len,
                 .right = @intFromFloat(@ceil(list_r.right() * c.scale)),
             };
+            const paint_op = if (visible_main) alpha_val else 1.0;
+            const paint_r = if (visible_main) pill_r else (lens.bud_bounds orelse pill_r);
+            if (!visible_main) lens.rest_alpha = 0;
             if (row_clip) |rc| {
                 const clipped = c.layer.clip.intersect(rc);
                 if (clipped.isEmpty()) return;
                 try c.scene.pushClip(c.pixels(clipped), 0);
                 defer c.scene.popClip() catch unreachable;
-                try lens.paint(c, pill_r, 8.5, alpha_val);
+                try lens.paint(c, paint_r, 8.5, paint_op);
             } else {
-                try lens.paint(c, pill_r, 8.5, alpha_val);
+                try lens.paint(c, paint_r, 8.5, paint_op);
             }
+            s.sel_lens_start = c.scene.items.items.len;
         }
     }
 }
@@ -614,11 +732,21 @@ fn syncRowHeights(f: *b.Frame) !void {
     const allow_proj_folds = query_empty and !s.running_only;
     const allow_ov_folds = allow_proj_folds and !single_scope;
 
+    const subRowFactor = struct {
+        fn get(st: *const State, item: RowEntry) f32 {
+            if (item.subagent_parent_key == 0) return 1.0;
+            if (st.subagent_tree.folds.get(item.subagent_parent_key)) |anim| {
+                return @floatCast(std.math.clamp(anim.tween.value, 0, 1));
+            }
+            return 1.0;
+        }
+    }.get;
+
     var i: usize = 0;
     while (i < rows.len) {
         const pkey = rows[i].project_key;
         if (pkey == 0) {
-            s.list.updateItemHeight(i, naturalRowHeight(rows[i].kind));
+            s.list.updateItemHeight(i, naturalRowHeight(rows[i].kind) * subRowFactor(s, rows[i]));
             i += 1;
             continue;
         }
@@ -635,13 +763,13 @@ fn syncRowHeights(f: *b.Frame) !void {
 
         if (ov_p >= 0.9999 and proj_p >= 0.9999) {
             for (rows[i..end], i..) |item, k| {
-                s.list.updateItemHeight(k, naturalRowHeight(item.kind));
+                s.list.updateItemHeight(k, naturalRowHeight(item.kind) * subRowFactor(s, item));
             }
         } else {
             var ov_total: f32 = 0;
             var core_total: f32 = 0;
             for (rows[i..end]) |item| {
-                const nat = naturalRowHeight(item.kind);
+                const nat = naturalRowHeight(item.kind) * subRowFactor(s, item);
                 if (item.in_overflow) ov_total += nat else core_total += nat;
             }
             const ov_budget = ov_total * ov_p;
@@ -649,7 +777,7 @@ fn syncRowHeights(f: *b.Frame) !void {
             var cum_ov: f32 = 0;
             var cum_proj: f32 = 0;
             for (rows[i..end], i..) |item, k| {
-                const nat = naturalRowHeight(item.kind);
+                const nat = naturalRowHeight(item.kind) * subRowFactor(s, item);
                 const h_ov: f32 = if (item.in_overflow) blk: {
                     const rem = @max(@as(f32, 0), ov_budget - cum_ov);
                     cum_ov += nat;
@@ -767,6 +895,12 @@ fn filterFingerprint(f: *const b.Frame) u64 {
     }
     const dexp = s.dag_tree.expanded.count();
     h.update(std.mem.asBytes(&dexp));
+    const sub_fp = s.subagent_tree.fingerprint();
+    h.update(std.mem.asBytes(&sub_fp));
+    h.update(std.mem.asBytes(&f.store.dirty_chat));
+    h.update(std.mem.asBytes(&f.store.dirty_sidebar));
+    const runs_len = f.store.active_runs.len;
+    h.update(std.mem.asBytes(&runs_len));
     h.update(std.mem.asBytes(&f.s.now_unix));
     h.update(f.store.active_thread);
     return h.final();
@@ -793,19 +927,23 @@ fn sortThreadsByLastActive(threads: []const b.p.Thread, indices: []usize) void {
 
 fn rebuild(f: *b.Frame) !void {
     const s = &f.s.side;
+    try subagent_tree.syncActiveNativeCache(f, &s.subagent_tree);
     const query = s.search.text();
     const stamp = filterFingerprint(f);
     if (s.filter_hash == stamp) return;
     const a = f.c.temp();
     const alloc = f.s.allocator;
     s.rows.clearRetainingCapacity();
+    try subagent_tree.computeNestedChildThreads(f, &s.subagent_tree);
+    subagent_tree.beginRebuild(&s.subagent_tree, alloc);
     const projects = f.snap.Projects orelse &.{};
     const threads = f.snap.Threads orelse &.{};
     const groups = try a.alloc(std.ArrayList(usize), projects.len + 1);
     @memset(groups, .empty);
     for (threads, 0..) |t, i| {
         if (t.Archived) continue;
-        if (std.ascii.eqlIgnoreCase(t.Role, "dag_node") or std.ascii.eqlIgnoreCase(t.Role, "dag-node") or std.ascii.eqlIgnoreCase(t.Role, "dag")) continue;
+        if (subagent_tree.isDagRole(t.Role)) continue;
+        if (s.subagent_tree.isNestedChildThread(t.ID)) continue;
         const pi = s.projects.get(hash(t.ProjectID)) orelse projects.len;
         if (pi < projects.len and projects[pi].Archived) continue;
         if (!projectMatchesScope(s, t.ProjectID)) continue;
@@ -819,7 +957,7 @@ fn rebuild(f: *b.Frame) !void {
     const placed_dags = try a.alloc(bool, dag_runs.len);
     @memset(placed_dags, false);
 
-    // Emit project groups with optional date headers, collapsible overflow, and nested DAG runs.
+    // Emit project groups with optional date headers, collapsible overflow, nested subagents, and nested DAG runs.
     const single_scope = s.project_filter_ids.count() == 1;
     for ([_]bool{ true, false }) |pinned| for (projects, 0..) |p, i| {
         if (p.Pinned != pinned) continue;
@@ -843,6 +981,16 @@ fn rebuild(f: *b.Frame) !void {
             const is_overflow_row = idx >= s.max_visible_per_project and !is_active and query.len == 0 and !single_scope and !s.running_only;
             try s.rows.append(alloc, .{ .kind = .{ .thread = ti }, .project_key = pkey, .in_overflow = is_overflow_row });
             if (!is_overflow_row) core_emitted += 1;
+            var sub_rows: std.ArrayList(subagent_tree.TreeRow) = .empty;
+            try subagent_tree.appendParentRows(f, &s.subagent_tree, t, a, &sub_rows);
+            for (sub_rows.items) |sr| {
+                try s.rows.append(alloc, .{
+                    .kind = .{ .subagent = sr },
+                    .project_key = pkey,
+                    .in_overflow = is_overflow_row,
+                    .subagent_parent_key = sr.parent_key,
+                });
+            }
             if (!s.dag_tree.hidden and dag_runs.len > 0) {
                 var dag_rows: std.ArrayList(dag_tree.DagRow) = .empty;
                 const ck = try std.fmt.allocPrint(a, "thread:{s}", .{t.ID});
@@ -865,6 +1013,14 @@ fn rebuild(f: *b.Frame) !void {
     for (groups[projects.len].items) |ti| {
         const t = threads[ti];
         try s.rows.append(alloc, .{ .kind = .{ .thread = ti } });
+        var sub_rows: std.ArrayList(subagent_tree.TreeRow) = .empty;
+        try subagent_tree.appendParentRows(f, &s.subagent_tree, t, a, &sub_rows);
+        for (sub_rows.items) |sr| {
+            try s.rows.append(alloc, .{
+                .kind = .{ .subagent = sr },
+                .subagent_parent_key = sr.parent_key,
+            });
+        }
         if (!s.dag_tree.hidden and dag_runs.len > 0) {
             var dag_rows: std.ArrayList(dag_tree.DagRow) = .empty;
             const ck = try std.fmt.allocPrint(a, "thread:{s}", .{t.ID});
@@ -909,8 +1065,9 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
     defer if (b.ui.gpu.tracks_drawables) c.scene.markListRow(first, @floatCast(s.list.rowOffset(index) * c.scale));
     const entry = s.rows.items[index];
     const full_h = naturalRowHeight(entry.kind);
-    const folding_row = entry.project_key != 0 and
-        (s.project_folds.contains(entry.project_key) or (entry.in_overflow and s.overflow_folds.contains(entry.project_key)));
+    const folding_row = (entry.project_key != 0 and
+        (s.project_folds.contains(entry.project_key) or (entry.in_overflow and s.overflow_folds.contains(entry.project_key)))) or
+        (entry.subagent_parent_key != 0 and s.subagent_tree.folds.contains(entry.subagent_parent_key));
     const reveal = std.math.clamp(r.h / full_h, 0.0, 1.0);
     if (folding_row and reveal < 0.999) {
         if (r.h < 1.0) return;
@@ -978,6 +1135,9 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
         },
         .dag => |dag_item| {
             try dag_tree.paintRow(f, &s.dag_tree, dag_item, r);
+        },
+        .subagent => |sub_item| {
+            try subagent_tree.paintRow(f, &s.subagent_tree, sub_item, r);
         },
         .project => |i| {
             const project = f.snap.Projects.?[i];
@@ -1108,7 +1268,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             const runtime = @import("model_catalog.zig").canonical(t.Runtime);
             const key = hash(t.ID);
             const v = try c.control(key, tile, true);
-            if (v.clicked) try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
+            if (v.clicked and !s.sel_scrub.consumed_click) try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
             if (c.contextClick(key)) |pt| {
                 s.target = key;
                 s.anchor = rect(pt.x, pt.y, 1, 1);
@@ -1117,7 +1277,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             const selected = !f.s.bot_active and b.same(t.ID, f.store.active_thread);
             if (selected) {
                 if (!s.sel_pill_painted) try b.ui.glass.paintLiquidActivePill(c, tile, 8.5, 1);
-            } else if (v.hovered) {
+            } else if (v.hovered and !s.sel_scrub.active()) {
                 try c.box(tile, 8.5, c.palette.sidebar_row_hover);
             }
             const run: ?b.p.Run = if (s.runs.get(key)) |run_index| f.store.active_runs[run_index] else null;
@@ -1162,11 +1322,16 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             // reflow the title or move its ellipsis.
             const info_w: f32 = if (trail_ref) |*tr| @ceil(tr.get().metrics.width / c.scale) + 12 else 20;
             const trail_w = if (t.Archived) info_w else @max(48, info_w);
+            const sub_summary = s.subagent_tree.parentSummary(key);
+            const title_right = if (sub_summary.total > 0)
+                try subagent_tree.paintParentToggle(f, &s.subagent_tree, key, sub_summary, tile.right() - trail_w, tile.y, tile.h)
+            else
+                tile.right() - trail_w;
 
             const title_first = c.scene.items.items.len;
             try paintHighlightedLabel(
                 c,
-                rect(tile.x + 38, tile.y, @max(0, tile.w - 38 - trail_w), tile.h),
+                rect(tile.x + 38, tile.y, @max(0, title_right - (tile.x + 38)), tile.h),
                 b.fallback(t.Title, f.s.tr("New thread", "新会话")),
                 query,
                 13.5,
@@ -1244,14 +1409,19 @@ fn archiveConfirmContent(c: *b.C, r: b.R) !void {
         return;
     };
     const t = f.snap.Threads.?[i];
-    try c.icon(.archive, rect(r.x + 12, r.y + 12, 16, 16), c.palette.warning);
-    try c.labelWeight(rect(r.x + 34, r.y + 10, r.w - 46, 20), f.s.tr("Archive this session?", "确认归档此会话？"), 13, .semibold, c.palette.text, false);
-    try c.label(rect(r.x + 12, r.y + 34, r.w - 24, 22), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12, c.palette.text_muted, false);
-    if ((try w.button(c, b.id("archive.cancel"), rect(r.right() - 168, r.bottom() - 38, 76, 28), .{ .label = f.s.tr("Cancel", "取消"), .variant = .ghost })).clicked) {
+    const inner = r.inset(.all(20));
+    const badge = rect(inner.x, inner.y, 28, 28);
+    try c.border(badge, 8, b.ui.theme.withAlpha(c.palette.warning, if (c.palette.dark) 0.18 else 0.12), b.ui.theme.withAlpha(c.palette.warning, 0.34), 1 / c.scale);
+    try c.icon(.archive, rect(badge.x + 6.5, badge.y + 6.5, 15, 15), c.palette.warning);
+    try c.labelWeight(rect(badge.right() + 10, inner.y, @max(0, inner.right() - badge.right() - 10), 28), f.s.tr("Archive this session?", "确认归档此会话？"), 15, b.weight(640), c.palette.text, false);
+    try c.label(rect(inner.x, inner.y + 38, inner.w, 34), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12.5, c.palette.text_muted, false);
+    const actions_y = inner.bottom() - w.ControlMetrics.regular;
+    const half_w = @max(0, (inner.w - 8) / 2);
+    if ((try w.button(c, b.id("archive.cancel"), rect(inner.x, actions_y, half_w, w.ControlMetrics.regular), .{ .label = f.s.tr("Cancel", "取消"), .variant = .secondary })).clicked) {
         s.archive_confirm_open = false;
         c.requestFrame();
     }
-    if ((try w.button(c, b.id("archive.confirm"), rect(r.right() - 86, r.bottom() - 38, 76, 28), .{ .label = f.s.tr("Archive", "归档"), .variant = .primary })).clicked) {
+    if ((try w.button(c, b.id("archive.confirm"), rect(inner.x + half_w + 8, actions_y, half_w, w.ControlMetrics.regular), .{ .leading = .archive, .label = f.s.tr("Archive", "归档"), .variant = .primary })).clicked) {
         try f.emit(.{ .archive_thread = .{ .ThreadID = t.ID } });
         s.archive_confirm_open = false;
         c.requestFrame();
@@ -1271,21 +1441,27 @@ fn deleteConfirmContent(c: *b.C, r: b.R) !void {
     const tr = b.app.i18n.tr;
     const lang = f.s.language;
     const blocked = if (s.runs.get(s.target)) |run_index| runBlocksDelete(f.store.active_runs[run_index].State) else false;
-    try c.icon(.trash, rect(r.x + 12, r.y + 12, 16, 16), if (blocked) c.palette.warning else c.palette.danger);
-    try c.labelWeight(rect(r.x + 34, r.y + 10, r.w - 46, 20), tr(lang, .delete_session_title), 13, .semibold, c.palette.text, false);
-    try c.label(rect(r.x + 12, r.y + 34, r.w - 24, 22), tr(lang, if (blocked) .delete_session_running else .delete_session_body), 12, c.palette.text_muted, false);
+    const inner = r.inset(.all(20));
+    const tone = if (blocked) c.palette.warning else c.palette.danger;
+    const badge = rect(inner.x, inner.y, 28, 28);
+    try c.border(badge, 8, b.ui.theme.withAlpha(tone, if (c.palette.dark) 0.18 else 0.12), b.ui.theme.withAlpha(tone, 0.34), 1 / c.scale);
+    try c.icon(.trash, rect(badge.x + 6.5, badge.y + 6.5, 15, 15), tone);
+    try c.labelWeight(rect(badge.right() + 10, inner.y, @max(0, inner.right() - badge.right() - 10), 28), tr(lang, .delete_session_title), 15, b.weight(640), c.palette.text, false);
+    try c.label(rect(inner.x, inner.y + 38, inner.w, 36), tr(lang, if (blocked) .delete_session_running else .delete_session_body), 12.5, c.palette.text_muted, false);
+    const actions_y = inner.bottom() - w.ControlMetrics.regular;
     if (blocked) {
-        if ((try w.button(c, b.id("delete.close"), rect(r.right() - 86, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .close), .variant = .ghost })).clicked) {
+        if ((try w.button(c, b.id("delete.close"), rect(inner.x, actions_y, inner.w, w.ControlMetrics.regular), .{ .label = tr(lang, .close), .variant = .secondary })).clicked) {
             s.delete_confirm_open = false;
             c.requestFrame();
         }
         return;
     }
-    if ((try w.button(c, b.id("delete.cancel"), rect(r.right() - 168, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .cancel), .variant = .ghost })).clicked) {
+    const half_w = @max(0, (inner.w - 8) / 2);
+    if ((try w.button(c, b.id("delete.cancel"), rect(inner.x, actions_y, half_w, w.ControlMetrics.regular), .{ .label = tr(lang, .cancel), .variant = .secondary })).clicked) {
         s.delete_confirm_open = false;
         c.requestFrame();
     }
-    if ((try w.button(c, b.id("delete.confirm"), rect(r.right() - 86, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .delete), .variant = .danger })).clicked) {
+    if ((try w.button(c, b.id("delete.confirm"), rect(inner.x + half_w + 8, actions_y, half_w, w.ControlMetrics.regular), .{ .leading = .trash, .label = tr(lang, .delete), .variant = .danger })).clicked) {
         try f.emit(.{ .delete_thread = .{ .ThreadID = t.ID } });
         s.delete_confirm_open = false;
         c.requestFrame();
@@ -1366,7 +1542,7 @@ fn scopePopoverContent(c: *b.C, r: b.R) !void {
             if (checked or hit.hovered) try b.ui.glass.paintGlassRowHighlight(c, pr, 8, if (checked) 1 else 0, 1);
             try c.icon(.folder_git, rect(pr.x + 8, pr.y + 8, 14, 14), if (checked) c.palette.accent else c.palette.icon_muted);
             var tcount: usize = 0;
-            for (threads) |th| if (!th.Archived and b.same(th.ProjectID, proj.ID)) {
+            for (threads) |th| if (!th.Archived and !subagent_tree.isDagRole(th.Role) and !s.subagent_tree.isNestedChildThread(th.ID) and b.same(th.ProjectID, proj.ID)) {
                 tcount += 1;
             };
             const cnt_str = try std.fmt.allocPrint(c.temp(), "{d}", .{tcount});
@@ -1410,7 +1586,7 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
 
     var matched: std.ArrayList(usize) = .empty;
     for (threads, 0..) |t, ti| {
-        if (!t.Archived and b.same(t.ProjectID, project.ID)) try matched.append(c.temp(), ti);
+        if (!t.Archived and !subagent_tree.isDagRole(t.Role) and !s.subagent_tree.isNestedChildThread(t.ID) and b.same(t.ProjectID, project.ID)) try matched.append(c.temp(), ti);
     }
     sortThreadsByLastActive(threads, matched.items);
     const max_rows = @min(matched.items.len, 8);
@@ -1452,14 +1628,20 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
     const pkey_idx: usize = @truncate(pkey);
     if (fly_anim.tween == null or fly_anim.index != pkey_idx) {
         fly_anim.index = pkey_idx;
-        fly_anim.tween = .init(0, 1, 0.16, .softEase);
+        fly_anim.tween = .init(0, 1, 0.19, .disclosureOpen);
     } else _ = fly_anim.tween.?.step(c.dt);
     if (fly_snap) fly_anim.tween.?.snap();
     const fly_p: f32 = @floatCast(fly_anim.tween.?.value);
     if (fly_anim.tween.?.active) c.animate();
     defer if (fly_p < 0.999) {
-        const dx = if (c.scheduler.reduce_motion) @as(f32, 0) else -(1 - fly_p) * 6 * c.scale;
-        c.scene.applyPoseAndOpacity(fly_first, fly_clips, dx, 0, 1, 1, 0, 0, fly_p);
+        const op = std.math.clamp(fly_p / 0.62, 0, 1);
+        if (c.scheduler.reduce_motion) {
+            c.scene.applyPoseAndOpacity(fly_first, fly_clips, 0, 0, 1, 1, 0, 0, op);
+        } else {
+            const sc: f32 = 0.935 + 0.065 * fly_p;
+            const dx = -(1 - fly_p) * 4.0 * c.scale;
+            c.scene.applyPoseAndOpacity(fly_first, fly_clips, dx, 0, sc, sc, pop.x * c.scale, (pop.y + pop.h * 0.36) * c.scale, op);
+        }
     };
 
     try c.region(b.id("side.rail.flyout"), pop, false, .default);
@@ -1476,12 +1658,43 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
     if (matched.items.len == 0) {
         try c.label(rect(pop.x + 12, y, pop.w - 24, 26), f.s.tr("No active threads", "暂无活跃会话"), 12, c.palette.text_subtle, false);
     } else {
-        var hover_rel: ?b.R = null;
+        var fly_items: [8]w.liquid.ScrubItem = undefined;
+        var fly_active: ?usize = null;
         for (matched.items[0..max_rows], 0..) |ti, idx| {
             const t = threads[ti];
-            if (!b.same(t.ID, f.store.active_thread) and c.hovered == w.childId(b.id("side.rail.flyout.row"), idx)) {
-                hover_rel = rect(6, 42 + b.num(idx) * 32, pop.w - 12, 30);
-                break;
+            fly_items[idx] = .{
+                .id = w.childId(b.id("side.rail.flyout.row"), idx),
+                .key = hash(t.ID),
+                .index = idx,
+                .doc_y = b.num(idx) * 32,
+                .h = 30,
+            };
+            if (!f.s.bot_active and b.same(t.ID, f.store.active_thread)) fly_active = idx;
+        }
+        const fly_view = rect(pop.x + 6, pop.y + 42, pop.w - 12, b.num(max_rows) * 32);
+        const fly_scrub = try w.liquid.scrubList(c, b.id("side.rail.flyout.scrub"), fly_items[0..max_rows], .{
+            .viewport = fly_view,
+            .active_index = fly_active,
+            .allow_edge_scroll = false,
+            .pad_x = 36,
+            .pad_y = 32,
+        });
+        if (fly_scrub.commit_index) |ci| {
+            if (ci < max_rows) {
+                const t = threads[matched.items[ci]];
+                s.rail_flyout_project = null;
+                try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
+                return;
+            }
+        }
+        var hover_rel: ?b.R = null;
+        if (!fly_scrub.active()) {
+            for (matched.items[0..max_rows], 0..) |ti, idx| {
+                const t = threads[ti];
+                if (!b.same(t.ID, f.store.active_thread) and c.hovered == w.childId(b.id("side.rail.flyout.row"), idx)) {
+                    hover_rel = rect(6, 42 + b.num(idx) * 32, pop.w - 12, 30);
+                    break;
+                }
             }
         }
         const fly_hl = try c.slidingHighlight(b.id("side.rail.flyout.hl"), hover_rel, c.focus_visible);
@@ -1489,28 +1702,57 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
             const hl_r = rect(pop.x + fly_hl.r.x, pop.y + fly_hl.r.y, fly_hl.r.w, fly_hl.r.h);
             try c.box(hl_r, 8, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, c.palette.sidebar_row_hover[3] * fly_hl.alpha));
         }
+        var fly_lens_start: ?usize = null;
+        const fly_has_bud = fly_scrub.bud_amount > 0.01 and fly_scrub.bud_index != null and !fly_scrub.dragging;
+        if (fly_scrub.dragging or fly_active != null or fly_has_bud) {
+            var lens = w.liquid.Pose{ .bounds = .{} };
+            if (fly_scrub.dragging) {
+                const p_idx = fly_scrub.preview_index orelse 0;
+                lens = try w.liquid.travel(c, b.id("side.rail.flyout.selection"), fly_items[p_idx].key, rect(0, fly_scrub.drag_doc_y.?, pop.w - 12, 30), .{
+                    .horizontal = false,
+                    .squeeze = 0.05,
+                    .held = true,
+                    .dragging = true,
+                    .list_pill = true,
+                });
+            } else if (fly_active) |ai| {
+                lens = try w.liquid.travel(c, b.id("side.rail.flyout.selection"), fly_items[ai].key, rect(0, fly_items[ai].doc_y, pop.w - 12, 30), .{
+                    .horizontal = false,
+                    .squeeze = 0.05,
+                    .keyboard = c.focus_visible,
+                    .held = fly_scrub.held,
+                    .dragging = false,
+                    .list_pill = true,
+                });
+            }
+            lens.rest_alpha = fly_scrub.rest_alpha;
+            if (fly_has_bud) {
+                lens.bud_bounds = rect(pop.x + 6, fly_view.y + fly_scrub.bud_doc_y, pop.w - 12, fly_scrub.bud_h);
+                lens.bud_amount = fly_scrub.bud_amount;
+            }
+            const pill_r = if (fly_scrub.dragging or fly_active != null)
+                rect(pop.x + 6 + lens.bounds.x, fly_view.y + lens.bounds.y, lens.bounds.w, lens.bounds.h)
+            else
+                lens.bud_bounds.?;
+            if (!fly_scrub.dragging and fly_active == null) lens.rest_alpha = 0;
+            try lens.paint(c, pill_r, 8, 1);
+            fly_lens_start = c.scene.items.items.len;
+        }
         for (matched.items[0..max_rows], 0..) |ti, idx| {
             const t = threads[ti];
             const tr_r = rect(pop.x + 6, y, pop.w - 12, 30);
             const hit = try c.control(w.childId(b.id("side.rail.flyout.row"), idx), tr_r, true);
-            const selected = !f.s.bot_active and b.same(t.ID, f.store.active_thread);
-            if (selected) {
-                const lens = try c.liquidPill(b.id("side.rail.flyout.selection"), hash(t.ID), rect(0, tr_r.y - pop.y, tr_r.w, tr_r.h), false, 0.05, c.focus_visible);
-                var pill = lens.bounds;
-                pill.x += tr_r.x;
-                pill.y += pop.y;
-                try lens.paint(c, pill, 8, 1);
-            }
             const rt = @import("model_catalog.zig").canonical(t.Runtime);
             if (rt.len > 0) try c.runtimeBrand(rt, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), null) else try c.icon(.message_square, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), c.palette.icon_muted);
             try c.labelWeight(rect(tr_r.x + 28, tr_r.y, tr_r.w - 36, tr_r.h), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12.5, .regular, c.palette.text, false);
-            if (hit.clicked) {
+            if (hit.clicked and !fly_scrub.consumed_click) {
                 s.rail_flyout_project = null;
                 try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
                 return;
             }
             y += 32;
         }
+        if (fly_lens_start) |ls| _ = c.refraction.markInk(c.scene, ls);
     }
 }
 
@@ -1712,15 +1954,18 @@ fn threadList(f: *b.Frame, r: b.R) !void {
                 defer if (suppress_hover) {
                     c.hovered = saved_hover;
                 };
-                b.cli_stage.prepareTabGlide(f, r);
+                try b.cli_stage.prepareTabGlide(f, r);
                 try w.virtualListViewWithOptions(c, list_id, r, &f.s.cli_tab_list, f.s.side.cli_rows.items.len, cliRow, .{
                     .out_rows_end = &rows_end,
                     .out_paint_rect = &paint_rect,
                 });
             }
+            if (f.s.side.cli_lens_start > 0 and rows_end >= f.s.side.cli_lens_start) {
+                _ = c.refraction.markInkAt(c.scene, f.s.side.cli_lens_start, rows_end);
+            }
             const scroll_changed = f.s.side.painted_cli_scroll_y != null and f.s.side.painted_cli_scroll_y.? != f.s.cli_tab_list.scroll_y;
             const scrolling = f.s.cli_tab_list.isActivelyScrolling();
-            const glide_y_active = w.liquid.inFlight(c, b.id("cli.tab.sel.y"));
+            const glide_y_active = w.liquid.inFlight(c, b.id("cli.tab.sel.y")) or f.s.side.cli_scrub.active();
             const glide_a_active = if ((try c.memory(b.id("cli.tab.sel.alpha"))).tween) |tw| tw.active else false;
             if ((scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and c.scene.moving_column == null and !glide_y_active and !glide_a_active) {
                 const eff_hovered: ?u64 = if (suppress_hover) null else c.hovered;
@@ -1779,7 +2024,9 @@ fn threadList(f: *b.Frame, r: b.R) !void {
                 break;
             }
         }
-        const suppress_hover = c.pressed == null and !c.selection.state.dragging and (s.list.isActivelyScrolling() or incoming);
+        try prepareThreadGlide(f, r);
+        const scrub_active = s.sel_scrub.active();
+        const suppress_hover = (c.pressed == null and !c.selection.state.dragging and (s.list.isActivelyScrolling() or incoming)) or scrub_active;
         const saved_hover = c.hovered;
         if (suppress_hover) c.hovered = null;
         const list_first = c.scene.items.items.len;
@@ -1795,12 +2042,14 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             // of the moving texture until the row under the cursor settles.
             s.suppress_row_hover = suppress_hover;
             defer s.suppress_row_hover = false;
-            prepareThreadGlide(f, r);
             try w.virtualListViewWithOptions(c, list_id, r, &s.list, s.rows.items.len, row, .{
                 .out_rows_end = &rows_end,
                 .out_row_clip = &row_clip,
                 .out_paint_rect = &paint_rect,
             });
+        }
+        if (s.sel_lens_start > 0 and rows_end >= s.sel_lens_start) {
+            _ = c.refraction.markInkAt(c.scene, s.sel_lens_start, rows_end);
         }
         // The thumb is painted after the virtual rows. Include it in the
         // floating list when the chat owns the scroll surface. The list's
@@ -1808,10 +2057,10 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         if (b.ui.gpu.tracks_drawables and rows_end > list_first) c.scene.markThreadList(list_first, c.scene.items.items.len);
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
         const scrolling = s.list.isActivelyScrolling();
-        const pill_y_active = w.liquid.inFlight(c, b.id("sidebar.sel.y"));
+        const pill_y_active = w.liquid.inFlight(c, b.id("sidebar.sel.y")) or scrub_active;
         const pill_a_active = if ((try c.memory(b.id("sidebar.sel.alpha"))).tween) |tw| tw.active else false;
         const live_list = s.wait_phases.count() != 0 or c.scene.moving_column != null;
-        if (suppress_hover and (scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and !folding and !s.renaming and (!live_list or b.ui.gpu.tracks_drawables) and !pill_y_active and !pill_a_active) {
+        if (suppress_hover and !scrub_active and (scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and !folding and !s.renaming and (!live_list or b.ui.gpu.tracks_drawables) and !pill_y_active and !pill_a_active) {
             var row_focused: u64 = 0;
             for (c.layer.regions.items[regions_before..]) |region| {
                 const reg = region.hit;
@@ -1860,9 +2109,27 @@ fn themeButton(f: *b.Frame, slot: b.R) !void {
     const c = f.c;
     const key = w.childId(b.id("side.utility"), 3);
     const v = try c.control(key, slot, true);
-    if (v.hovered or v.focused) try c.box(slot, 8.5, c.palette.sidebar_row_hover);
-    if (v.focused and c.focus_visible) try c.border(slot, 8.5, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
-    try c.icon(if (c.palette.dark) .sun else .moon, rect(slot.x + (slot.w - 15.5) / 2, slot.y + (slot.h - 15.5) / 2, 15.5, 15.5), if (v.hovered) c.palette.text else c.palette.icon_muted);
+    {
+        const press = try w.ButtonPress.begin(c, key, v);
+        defer press.apply(c, slot);
+        press.trackPointer(c, slot);
+        try b.ui.glass.paintHoverLiquidButton(
+            c,
+            slot,
+            w.ControlMetrics.radius(slot.h),
+            .subtle,
+            v.hovered,
+            v.pressed,
+            v.focused,
+            false,
+            false,
+            press.hover,
+            press.lean(c, slot),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        try c.icon(if (c.palette.dark) .sun else .moon, rect(slot.x + (slot.w - 15.5) / 2, slot.y + (slot.h - 15.5) / 2, 15.5, 15.5), if (v.hovered or v.pressed) c.palette.text else c.palette.icon_muted);
+    }
     if (v.hovered) {
         const elapsed = c.now - c.hover_since;
         if (elapsed >= 0.5) try w.tooltip(c, slot, f.s.tr("Change theme", "切换主题")) else c.scheduleWake(0.5 - elapsed);
@@ -1882,18 +2149,29 @@ fn themeButton(f: *b.Frame, slot: b.R) !void {
     if (preset.changed) try f.emit(.{ .switch_theme_preset = @fromBackingInt(@intCast(preset.index)) });
 }
 
-fn utilityIconButton(c: *b.C, key: u64, slot: b.R, icon: w.IconId, active: bool, badge_dot: bool, tip: []const u8) !w.Interaction {
+fn utilityIconButton(c: *b.C, key: u64, slot: b.R, icon: w.IconId, active: bool, tip: []const u8) !w.Interaction {
     const v = try c.control(key, slot, true);
-    if (active) {
-        try c.border(slot, 8.5, b.ui.glass.glassActivePillBg(c.palette), b.ui.theme.withAlpha(c.palette.accent_fill, 0.34), 1);
-    } else if (v.hovered) {
-        try c.box(slot, 8.5, b.ui.glass.glassHoverBg(c.palette));
-    }
-    if (v.focused and c.focus_visible) try c.border(slot, 8.5, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
-    const fg = if (active) c.palette.accent else if (v.hovered) c.palette.text else c.palette.icon_muted;
-    try c.icon(icon, rect(slot.x + (slot.w - 15.5) / 2, slot.y + (slot.h - 15.5) / 2, 15.5, 15.5), fg);
-    if (badge_dot) {
-        try c.box(rect(slot.right() - 7.5, slot.y + 4.5, 5, 5), 2.5, c.palette.accent);
+    {
+        const press = try w.ButtonPress.begin(c, key, v);
+        defer press.apply(c, slot);
+        press.trackPointer(c, slot);
+        try b.ui.glass.paintHoverLiquidButton(
+            c,
+            slot,
+            w.ControlMetrics.radius(slot.h),
+            if (active) .accent_subtle else .subtle,
+            v.hovered,
+            v.pressed,
+            v.focused,
+            false,
+            active,
+            press.hover,
+            press.lean(c, slot),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        const fg = if (active) c.palette.accent else if (v.hovered or v.pressed) c.palette.text else c.palette.icon_muted;
+        try c.icon(icon, rect(slot.x + (slot.w - 15.5) / 2, slot.y + (slot.h - 15.5) / 2, 15.5, 15.5), fg);
     }
     if (v.hovered and !v.focused and tip.len > 0) {
         const elapsed = c.now - c.hover_since;
@@ -1902,20 +2180,33 @@ fn utilityIconButton(c: *b.C, key: u64, slot: b.R, icon: w.IconId, active: bool,
     return v;
 }
 
+fn paintRailWell(c: *b.C, r: b.R) !void {
+    const p = c.palette;
+    try c.border(r, 11, b.ui.glass.glassTintColor(p, 0.34, 0.28), b.ui.glass.glassCardBorder(p), 1);
+    if (p.glass_level > 0.005 and !b.ui.theme.system_high_contrast) {
+        const white = b.ui.theme.hex(0xffffff);
+        try b.ui.glass.paintGlassOpticalSheen(
+            c,
+            r,
+            11,
+            b.ui.glass.scaleGlassSheen(b.ui.theme.withAlpha(white, if (p.dark) 0.04 else 0.22), p.glass_level),
+            b.ui.glass.scaleGlassSheen(b.ui.theme.withAlpha(white, if (p.dark) 0.14 else 0.72), p.glass_level),
+        );
+    }
+}
+
 fn paintRail(f: *b.Frame, area: b.R) !void {
     const c = f.c;
     const s = f.s;
     const top = area.y + 7;
     const well_x = area.x + (area.w - 40) / 2;
     const btn_x = area.x + (area.w - 32) / 2;
-    const has_changes = s.changes.files > 0;
-    const has_subagents = b.subagent_card.countForThread(f) > 0;
 
     const icons = [_]w.IconId{ .plus, .message_square, .layers, .terminal, .git_fork, .folder, .sparkles, .bot };
     const keys = [_]u64{ b.id("new.thread"), b.id("sidebar.toggle"), b.id("side.board"), b.id("rail.cli"), b.id("side.dag"), w.childId(b.id("side.utility"), 1), w.childId(b.id("side.utility"), 2), b.id("side.bot") };
     const tips = [_][]const u8{ if (s.surface.usesSessions()) s.tr("New terminal", "新建终端") else s.tr("New session", "新建会话"), s.tr("Show sidebar", "展开侧栏"), s.tr("Task Board", "任务看板"), s.tr("Terminal", "终端"), s.tr("DAG Studio", "DAG 编排"), s.tr("File explorer", "文件浏览器"), s.tr("Subagents", "子智能体"), s.tr("Bots", "Bot 助手") };
     const well_h = 9 + 33 * b.num(icons.len);
-    try c.border(rect(well_x, top, 40, well_h), 11, c.palette.sidebar_control, c.palette.border_subtle, 1);
+    try paintRailWell(c, rect(well_x, top, 40, well_h));
     for (icons, keys, tips, 0..) |icon, key, tip, i| {
         const y = top + 5 + 33 * b.num(i);
         const slot = rect(btn_x, y, 32, 32);
@@ -1929,9 +2220,7 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
             7 => s.bot_active,
             else => false,
         };
-        const dot = (i == 5 and has_changes) or (i == 6 and has_subagents);
-        if (i == 0) try c.border(slot, 8.5, c.palette.surface_raised, c.palette.border_subtle, 1);
-        if ((try utilityIconButton(c, key, slot, icon, active, dot, tip)).clicked) switch (i) {
+        if ((try utilityIconButton(c, key, slot, icon, active, tip)).clicked) switch (i) {
             0 => if (s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project }),
             1 => {
                 if (s.mode != .chat) try f.emit(.{ .switch_studio_mode = .chat });
@@ -1965,10 +2254,10 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
     try c.box(rect(area.x + 12, top + well_h + 6, @max(0, area.w - 24), 1), 0, sidebarSectionDividerColor(c.palette));
     try threadList(f, rect(area.x + 4, top + well_h + 12, @max(0, area.w - 8), @max(0, foot - top - well_h - 16)));
     try c.box(rect(area.x + 12, foot, @max(0, area.w - 24), 1), 0, sidebarSectionDividerColor(c.palette));
-    try c.border(rect(well_x, foot + 5, 40, 104), 11, c.palette.sidebar_control, c.palette.border_subtle, 1);
-    if ((try utilityIconButton(c, w.childId(b.id("side.utility"), 0), rect(btn_x, foot + 8, 32, 32), .search, s.palette_open, false, s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"))).clicked) try f.emit(.open_command_palette);
+    try paintRailWell(c, rect(well_x, foot + 5, 40, 104));
+    if ((try utilityIconButton(c, w.childId(b.id("side.utility"), 0), rect(btn_x, foot + 8, 32, 32), .search, s.palette_open, s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"))).clicked) try f.emit(.open_command_palette);
     try themeButton(f, rect(btn_x, foot + 41, 32, 32));
-    if ((try utilityIconButton(c, b.id("side.settings"), rect(btn_x, foot + 74, 32, 32), .settings, s.settings_open, false, s.tr("Settings (Ctrl+,)", "设置 (Ctrl+,)"))).clicked) try f.emit(.open_settings);
+    if ((try utilityIconButton(c, b.id("side.settings"), rect(btn_x, foot + 74, 32, 32), .settings, s.settings_open, s.tr("Settings (Ctrl+,)", "设置 (Ctrl+,)"))).clicked) try f.emit(.open_settings);
 }
 
 fn scopeTriggerLabel(f: *b.Frame) ![]const u8 {
@@ -1994,44 +2283,73 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     };
     var y = start_y + 4;
 
-    // Shared searchable project scope strip (h=30, r=8, borderless transparent at rest) + Add project button
+    // Shared searchable project scope strip (h=30, r=9, frosted liquid glass) + matching 30×30 Add project button
     if (active_projects > 0) {
-        const trigger_r = rect(area.x + 10, y, @max(0, area.w - 52), 30);
+        const trigger_r = rect(area.x + 10, y, @max(0, area.w - 56), 30);
         s.scope_anchor = trigger_r;
         const hit = try c.control(b.id("side.scope.open"), trigger_r, true);
         const filtered = s.project_filter_ids.count() > 0;
-        if (s.scope_open) {
-            try c.box(trigger_r, 8, c.palette.sidebar_row_hover);
-        } else if (filtered) {
-            try c.border(trigger_r, 8, c.palette.accent_surface, b.ui.theme.withAlpha(c.palette.accent_fill, 0.28), 1);
-        } else if (hit.hovered) {
-            try c.box(trigger_r, 8, c.palette.sidebar_row_hover);
+        {
+            const press = try w.ButtonPress.begin(c, b.id("side.scope.open"), hit);
+            defer press.apply(c, trigger_r);
+            press.trackPointer(c, trigger_r);
+            try b.ui.glass.paintHoverLiquidButton(
+                c,
+                trigger_r,
+                w.ControlMetrics.radius(trigger_r.h),
+                if (filtered) .accent_subtle else .subtle,
+                hit.hovered,
+                hit.pressed,
+                hit.focused,
+                false,
+                filtered or s.scope_open,
+                press.hover,
+                press.lean(c, trigger_r),
+                std.math.clamp(press.amount, 0, 1),
+                press.light,
+            );
+            try c.icon(.folder, rect(trigger_r.x + 10, trigger_r.y + (trigger_r.h - 14) / 2, 14, 14), if (filtered) c.palette.accent else c.palette.text_subtle);
+            const count_str = try std.fmt.allocPrint(c.temp(), "{d}", .{active_projects});
+            var cnt_ref = try c.text.layoutLinesReadOnly(c.temp(), count_str, .{ .px = 11.5 * c.scale, .weight = .regular, .tnum = true }, 0, .none, false);
+            defer cnt_ref.deinit();
+            const cnt_line = cnt_ref.get();
+            const cnt_w = @ceil(cnt_line.metrics.width / c.scale);
+            const chev_x = trigger_r.right() - 10 - 12.5;
+            const cnt_x = chev_x - 5 - cnt_w;
+            const lbl = try scopeTriggerLabel(f);
+            try c.labelWeight(rect(trigger_r.x + 30, trigger_r.y, @max(0, cnt_x - trigger_r.x - 34), trigger_r.h), lbl, 13, .medium, if (filtered or hit.hovered or s.scope_open) c.palette.text else c.palette.text_muted, false);
+            try cnt_line.emitGlyphs(c.scene, cnt_x * c.scale, (trigger_r.y + trigger_r.h / 2) * c.scale - cnt_line.line_height / 2, b.ui.theme.withAlpha(c.palette.text_subtle, 0.78));
+            try c.icon(.chevrons_up_down, rect(chev_x, trigger_r.y + (trigger_r.h - 12.5) / 2, 12.5, 12.5), c.palette.text_subtle);
         }
-        if (hit.focused and c.focus_visible) try c.border(trigger_r, 8, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
-
-        try c.icon(.folder, rect(trigger_r.x + 7, trigger_r.y + (trigger_r.h - 14.5) / 2, 14.5, 14.5), if (filtered) c.palette.accent else c.palette.text_subtle);
-        const count_str = try std.fmt.allocPrint(c.temp(), "{d}", .{active_projects});
-        var cnt_ref = try c.text.layoutLinesReadOnly(c.temp(), count_str, .{ .px = 11.5 * c.scale, .weight = .regular, .tnum = true }, 0, .none, false);
-        defer cnt_ref.deinit();
-        const cnt_line = cnt_ref.get();
-        const cnt_w = @ceil(cnt_line.metrics.width / c.scale);
-        const chev_x = trigger_r.right() - 18.5;
-        const cnt_x = chev_x - 5 - cnt_w;
-        const lbl = try scopeTriggerLabel(f);
-        try c.labelWeight(rect(trigger_r.x + 28, trigger_r.y, @max(0, cnt_x - trigger_r.x - 32), trigger_r.h), lbl, 13, .medium, if (filtered or hit.hovered or s.scope_open) c.palette.text else c.palette.text_muted, false);
-        try cnt_line.emitGlyphs(c.scene, cnt_x * c.scale, (trigger_r.y + trigger_r.h / 2) * c.scale - cnt_line.line_height / 2, b.ui.theme.withAlpha(c.palette.text_subtle, 0.78));
-        try c.icon(.chevrons_up_down, rect(chev_x, trigger_r.y + (trigger_r.h - 12.5) / 2, 12.5, 12.5), c.palette.text_subtle);
         if (hit.clicked) {
             s.scope_open = !s.scope_open;
             if (s.scope_open) try s.scope_search.setText("");
             c.requestFrame();
         }
 
-        const add_r = rect(area.right() - 38, y + 1, 28, 28);
+        const add_r = rect(area.right() - 40, y, 30, 30);
         const add_hit = try c.control(b.id("side.add_project"), add_r, true);
-        if (add_hit.hovered) try c.box(add_r, 7.5, c.palette.sidebar_row_hover);
-        if (add_hit.focused and c.focus_visible) try c.border(add_r, 7.5, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
-        try c.icon(.folder_plus, rect(add_r.x + 6.5, add_r.y + 6.5, 15, 15), if (add_hit.hovered) c.palette.text else c.palette.icon_muted);
+        {
+            const add_press = try w.ButtonPress.begin(c, b.id("side.add_project"), add_hit);
+            defer add_press.apply(c, add_r);
+            add_press.trackPointer(c, add_r);
+            try b.ui.glass.paintHoverLiquidButton(
+                c,
+                add_r,
+                w.ControlMetrics.radius(add_r.h),
+                .subtle,
+                add_hit.hovered,
+                add_hit.pressed,
+                add_hit.focused,
+                false,
+                false,
+                add_press.hover,
+                add_press.lean(c, add_r),
+                std.math.clamp(add_press.amount, 0, 1),
+                add_press.light,
+            );
+            try c.icon(.folder_plus, rect(add_r.x + (add_r.w - 15) / 2, add_r.y + (add_r.h - 15) / 2, 15, 15), if (add_hit.hovered or add_hit.pressed) c.palette.text else c.palette.icon_muted);
+        }
         if (add_hit.hovered) {
             const elapsed = c.now - c.hover_since;
             if (elapsed >= 0.5) try w.tooltip(c, add_r, f.s.tr("Add project", "添加项目")) else c.scheduleWake(0.5 - elapsed);
@@ -2071,17 +2389,36 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     return y;
 }
 
-/// Borderless "Running only" toggle (h=24, r=7) that ends at `right`. Returns its left edge.
+/// Frosted liquid glass "Running only" toggle (h=24, r=6) that ends at `right`. Returns its left edge.
 fn runningOnlyToggle(f: *b.Frame, right: f32, y: f32, max_w: f32) !f32 {
     const c = f.c;
     const s = &f.s.side;
     const toggle_lbl = f.s.tr("Running only", "仅看运行中");
-    const tw = @min(max_w, 18 + try b.textWidth(c, toggle_lbl, 11.5, .medium));
+    const tw = @min(max_w, 20 + @ceil(try b.textWidth(c, toggle_lbl, 11.5, .medium)));
     const toggle_r = rect(right - tw, y, tw, 24);
     const hit = try c.control(b.id("side.running_only"), toggle_r, true);
-    try w.liquid.latch(c, b.id("side.running_only"), toggle_r, 7, s.running_only, hit);
-    const toggle_ink = if (s.running_only) c.palette.accent else if (hit.hovered) c.palette.text else c.palette.text_subtle;
-    try c.labelWeight(toggle_r, toggle_lbl, 11.5, .medium, toggle_ink, true);
+    {
+        const press = try w.ButtonPress.begin(c, b.id("side.running_only"), hit);
+        defer press.apply(c, toggle_r);
+        press.trackPointer(c, toggle_r);
+        try b.ui.glass.paintHoverLiquidButton(
+            c,
+            toggle_r,
+            w.ControlMetrics.radius(toggle_r.h),
+            if (s.running_only) .accent_subtle else .subtle,
+            hit.hovered,
+            hit.pressed,
+            hit.focused,
+            false,
+            s.running_only,
+            press.hover,
+            press.lean(c, toggle_r),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        const toggle_ink = if (s.running_only) c.palette.accent else if (hit.hovered or hit.pressed) c.palette.text else c.palette.text_muted;
+        try c.labelWeight(toggle_r.inset(.symmetric(10, 0)), toggle_lbl, 11.5, .medium, toggle_ink, true);
+    }
     if (hit.clicked) {
         s.running_only = !s.running_only;
         s.filter_hash = null;
@@ -2403,72 +2740,90 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     if (rail and s.rail_flyout_project != null) try paintRailFlyout(f, area);
     _ = try w.popover(c, b.id("side.scope.pop"), s.scope_anchor, .{ .w = 248, .h = 264 }, &s.scope_open, scopePopoverContent);
     try dag_tree.paintContextMenu(f, &s.dag_tree);
+    try subagent_tree.paintContextMenu(f, &s.subagent_tree);
 
     if (s.threads.get(s.target)) |i| {
         const t = f.snap.Threads.?[i];
         const proj = if (s.projects.get(hash(t.ProjectID))) |pi| f.snap.Projects.?[pi] else b.p.Project{};
         const is_filtered = s.project_filter_ids.count() == 1 and s.project_filter_ids.contains(hash(t.ProjectID));
-        const menu_items = [_][]const u8{
-            f.s.tr("Rename", "重命名"),
-            if (t.Archived) f.s.tr("Unarchive", "取消归档") else f.s.tr("Archive", "归档"),
-            f.s.tr("Delete", "删除"),
-            f.s.tr("Generate Title", "生成标题"),
-            if (is_filtered) f.s.tr("Clear project filter", "取消项目筛选") else f.s.tr("Filter by project", "仅看此项目"),
-            f.s.tr("Open project settings", "项目设置"),
-            f.s.tr("Copy branch name", "复制分支名"),
-            f.s.tr("Copy worktree path", "复制工作目录路径"),
-        } ++ f.sessionActions();
-        const choice = try w.contextMenu(c, b.id("thread.menu"), s.anchor, &menu_items, std.math.maxInt(usize), &s.menu);
-        if (choice.changed) switch (choice.index) {
-            0 => {
-                try s.rename.setText(t.Title);
-                s.rename.selectAll();
-                s.renaming = true;
-            },
-            1 => if (t.Archived) {
-                try f.emit(.{ .unarchive_thread = .{ .ThreadID = t.ID } });
-            } else if (s.confirm_archive_from_menu) {
-                s.archive_confirm_open = true;
-            } else {
-                try f.emit(.{ .archive_thread = .{ .ThreadID = t.ID } });
-            },
-            2 => s.delete_confirm_open = true,
-            3 => try f.emit(.{ .generate_thread_title = t.ID }),
-            4 => {
-                const pk = hash(t.ProjectID);
-                if (is_filtered) {
-                    s.project_filter_ids.clearRetainingCapacity();
-                    try f.emit(.{ .filter_by_project = "" });
-                } else {
-                    s.project_filter_ids.clearRetainingCapacity();
-                    try s.project_filter_ids.put(f.s.allocator, pk, {});
-                    try f.emit(.{ .filter_by_project = t.ProjectID });
-                }
-                s.filter_hash = null;
-                c.requestFrame();
-            },
-            5 => try f.emit(.{ .open_project_settings = t.ProjectID }),
-            6 => {
-                const br = if (b.same(t.ID, f.thread.ID)) f.branchHead().name else b.fallback(t.Branch, proj.Branch);
-                if (br.len > 0) try f.emit(.{ .copy_text = br });
-            },
-            7 => {
-                const wt = b.fallback(t.Worktree, proj.Path);
-                if (wt.len > 0) try f.emit(.{ .copy_text = wt });
-            },
-            else => try f.sessionAction(t, choice.index - 8),
+        const br = if (b.same(t.ID, f.thread.ID)) f.branchHead().name else b.fallback(t.Branch, proj.Branch);
+        const wt = b.fallback(t.Worktree, proj.Path);
+        const copy_sub = [_]w.RichMenuItem{
+            .{ .label = f.s.tr("Copy branch name", "复制分支名"), .icon = .git_branch, .enabled = br.len > 0 },
+            .{ .label = f.s.tr("Copy worktree path", "复制工作目录路径"), .icon = .folder_open, .enabled = wt.len > 0 },
+            .{ .label = f.s.tr("Copy session ID", "复制会话 ID"), .icon = .copy, .enabled = t.ID.len > 0 },
         };
-        _ = try w.popover(c, b.id("rename.pop"), s.anchor, .{ .w = 260, .h = 84 }, &s.renaming, renameContent);
-        _ = try w.popover(c, b.id("archive.confirm.pop"), s.anchor, .{ .w = 260, .h = 104 }, &s.archive_confirm_open, archiveConfirmContent);
-        const delete_pop = b.id("delete.confirm.pop");
-        if (s.delete_confirm_open or w.popoverMounted(c, delete_pop)) {
-            const lang = f.s.language;
-            const body_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_body), 12, .regular);
-            const running_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_running), 12, .regular);
-            const title_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_title), 13, .semibold);
-            const pop_w = @max(320, @ceil(@max(body_w, running_w) + 26), @ceil(title_w + 48));
-            _ = try w.popover(c, delete_pop, s.anchor, .{ .w = pop_w, .h = 104 }, &s.delete_confirm_open, deleteConfirmContent);
+        const menu_items = [_]w.RichMenuItem{
+            .{ .label = f.s.tr("Rename", "重命名"), .icon = .pencil },
+            .{ .label = f.s.tr("Generate Title", "生成标题"), .icon = .sparkles },
+            .{ .label = f.s.tr("Branch session", "创建分支会话"), .icon = .git_fork },
+            .{ .label = if (t.Archived) f.s.tr("Unarchive", "取消归档") else f.s.tr("Archive", "归档"), .icon = .archive },
+            .{ .label = if (is_filtered) f.s.tr("Clear project filter", "取消项目筛选") else f.s.tr("Filter by project", "仅看此项目"), .icon = .list_filter, .separator_before = true },
+            .{ .label = f.s.tr("Open project settings", "项目设置"), .icon = .settings },
+            .{ .label = f.s.tr("Copy", "复制"), .icon = .copy, .children = &copy_sub },
+            .{ .label = f.s.tr("Delete", "删除"), .icon = .trash_2, .danger = true, .separator_before = true },
+        };
+        const choice = try w.richContextMenuWithSub(c, b.id("thread.menu"), s.anchor, &menu_items, &s.menu, .{ .min_width = 192 });
+        if (choice.changed) {
+            if (choice.sub_index) |sub_idx| {
+                if (choice.index == 6) switch (sub_idx) {
+                    0 => if (br.len > 0) try f.emit(.{ .copy_text = br }),
+                    1 => if (wt.len > 0) try f.emit(.{ .copy_text = wt }),
+                    2 => if (t.ID.len > 0) try f.emit(.{ .copy_text = t.ID }),
+                    else => {},
+                };
+            } else switch (choice.index) {
+                0 => {
+                    try s.rename.setText(t.Title);
+                    s.rename.selectAll();
+                    s.renaming = true;
+                },
+                1 => try f.emit(.{ .generate_thread_title = t.ID }),
+                2 => try f.sessionAction(t, 0),
+                3 => if (t.Archived) {
+                    try f.emit(.{ .unarchive_thread = .{ .ThreadID = t.ID } });
+                } else if (s.confirm_archive_from_menu) {
+                    s.archive_confirm_open = true;
+                } else {
+                    try f.emit(.{ .archive_thread = .{ .ThreadID = t.ID } });
+                },
+                4 => {
+                    const pk = hash(t.ProjectID);
+                    if (is_filtered) {
+                        s.project_filter_ids.clearRetainingCapacity();
+                        try f.emit(.{ .filter_by_project = "" });
+                    } else {
+                        s.project_filter_ids.clearRetainingCapacity();
+                        try s.project_filter_ids.put(f.s.allocator, pk, {});
+                        try f.emit(.{ .filter_by_project = t.ProjectID });
+                    }
+                    s.filter_hash = null;
+                    c.requestFrame();
+                },
+                5 => try f.emit(.{ .open_project_settings = t.ProjectID }),
+                7 => s.delete_confirm_open = true,
+                else => {},
+            }
         }
+        _ = try w.popover(c, b.id("rename.pop"), s.anchor, .{ .w = 260, .h = 84 }, &s.renaming, renameContent);
+        const arch_w = @min(@as(f32, 412), @max(260, c.viewport.w - 24));
+        const arch_r = rect(c.viewport.x + (c.viewport.w - arch_w) / 2, c.viewport.y + (c.viewport.h - 164) / 2, arch_w, 164);
+        _ = try w.glassModal(c, c.viewport, arch_r, .{
+            .id = b.id("archive.confirm.modal"),
+            .open = &s.archive_confirm_open,
+            .radius = 14,
+            .dialog_material = true,
+            .content = archiveConfirmContent,
+        });
+        const del_w = @min(@as(f32, 424), @max(280, c.viewport.w - 24));
+        const del_r = rect(c.viewport.x + (c.viewport.w - del_w) / 2, c.viewport.y + (c.viewport.h - 166) / 2, del_w, 166);
+        _ = try w.glassModal(c, c.viewport, del_r, .{
+            .id = b.id("delete.confirm.modal"),
+            .open = &s.delete_confirm_open,
+            .radius = 14,
+            .dialog_material = true,
+            .content = deleteConfirmContent,
+        });
     } else {
         s.menu = false;
         s.renaming = false;
@@ -2492,13 +2847,13 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const toggle = rect(right_edge - 32, y + 1, 32, 32);
     // The terminal sidebar opens in the same frame as the title bar "Show sidebar" click, so its
     // collapse button needs its own id: a shared id would read that click as a collapse.
-    if ((try utilityIconButton(c, if (term) b.id("side.collapse") else b.id("sidebar.toggle"), toggle, .panel_left_close, false, false, f.s.tr("Collapse sidebar", "收起侧栏"))).clicked) {
+    if ((try utilityIconButton(c, if (term) b.id("side.collapse") else b.id("sidebar.toggle"), toggle, .panel_left_close, false, f.s.tr("Collapse sidebar", "收起侧栏"))).clicked) {
         if (term) s.terminal_open = false else s.mode = .rail;
         c.requestFrame();
     }
     right_edge = toggle.x - 2;
     if (chrome.thread_list and s.nav_history.items.len > 1 and width >= 220) {
-        const fwd_r = rect(right_edge - 24, y + 5, 24, 24);
+        const fwd_r = rect(right_edge - 28, y + 3, 28, 28);
         if ((try w.iconButton(c, b.id("side.nav.forward"), fwd_r, .arrow_right, .{ .disabled = !s.canGoForward(), .tooltip = f.s.tr("Forward", "前进") })).clicked and s.canGoForward()) {
             s.nav_index += 1;
             const dest = s.nav_history.items[s.nav_index];
@@ -2506,7 +2861,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
             try f.emit(.nav_forward);
             try f.emit(.{ .select_thread = .{ .project = try c.temp().dupe(u8, dest.project), .thread = try c.temp().dupe(u8, dest.thread) } });
         }
-        const back_r = rect(fwd_r.x - 26, y + 5, 24, 24);
+        const back_r = rect(fwd_r.x - 30, y + 3, 28, 28);
         if ((try w.iconButton(c, b.id("side.nav.back"), back_r, .arrow_left, .{ .disabled = !s.canGoBack(), .tooltip = f.s.tr("Back", "后退") })).clicked and s.canGoBack()) {
             s.nav_index -= 1;
             const dest = s.nav_history.items[s.nav_index];
@@ -2593,12 +2948,26 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         if (!term) {
             const ahit = try c.control(b.id("side.running_only"), agent_r, true);
             agent_hovered = ahit.hovered;
-            if (s.running_only) {
-                try c.border(agent_r, 7, b.ui.theme.withAlpha(c.palette.accent_fill, 0.14), b.ui.theme.withAlpha(c.palette.accent_fill, 0.32), 1);
-            } else if (ahit.hovered) {
-                try c.box(agent_r, 7, c.palette.sidebar_row_hover);
+            {
+                const press = try w.ButtonPress.begin(c, b.id("side.running_only"), ahit);
+                defer press.apply(c, agent_r);
+                press.trackPointer(c, agent_r);
+                try b.ui.glass.paintHoverLiquidButton(
+                    c,
+                    agent_r,
+                    w.ControlMetrics.radius(agent_r.h),
+                    if (s.running_only) .accent_subtle else .subtle,
+                    ahit.hovered,
+                    ahit.pressed,
+                    ahit.focused,
+                    false,
+                    s.running_only,
+                    press.hover,
+                    press.lean(c, agent_r),
+                    std.math.clamp(press.amount, 0, 1),
+                    press.light,
+                );
             }
-            if (ahit.focused and c.focus_visible) try c.border(agent_r, 7, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
             if (ahit.hovered and !ahit.focused) {
                 const elapsed = c.now - c.hover_since;
                 if (elapsed >= 0.45) try w.tooltip(c, agent_r, if (s.running_only) f.s.tr("Show all sessions", "显示全部会话") else f.s.tr("Running agents only", "仅看进行中的 Agent")) else c.scheduleWake(0.45 - elapsed);
@@ -2629,7 +2998,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
             if (!term and s.running_only) {
                 const thit = try c.control(b.id("cli.side.show_all"), term_r, true);
                 term_hovered = thit.hovered;
-                if (thit.hovered) try c.box(term_r, 7, c.palette.sidebar_row_hover);
+                if (thit.hovered) try c.box(term_r, term_r.h * 0.5, c.palette.sidebar_row_hover);
                 if (thit.clicked) {
                     s.running_only = false;
                     s.filter_hash = null;
@@ -2655,7 +3024,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const dock_y = area.bottom() - 44;
     try threadList(f, rect(area.x + 3, y, width - 6, @max(0, dock_y - y)));
 
-    // Bottom utility footer: natural-width Settings button + four 32×32 r=8.5 icon buttons
+    // Bottom utility footer: uniform 32px full-capsule frosted Liquid Glass Settings button + four 32×32 circular icon buttons
     try c.box(rect(area.x, dock_y, width, 1), 0, sidebarSectionDividerColor(c.palette));
     const settings_lbl = f.s.tr("Settings", "设置");
     const settings_tw = try b.textWidth(c, settings_lbl, 13, .medium);
@@ -2663,22 +3032,44 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const utility = !term;
     const right_group_w: f32 = if (utility) 4 * 32 + 3 * 2 else 32; // 134px or 32px
     const settings_max_w = @max(36, width - 20 - right_group_w - 6);
-    const settings_w = @min(settings_max_w, 38 + settings_tw);
+    const settings_pad_x: f32 = 12;
+    const settings_icon: f32 = 14.5;
+    const settings_gap: f32 = 6;
+    const settings_w = @min(settings_max_w, @ceil(settings_tw) + settings_icon + settings_gap + settings_pad_x * 2);
     const settings_r = rect(area.x + 10, dock_y + 6, settings_w, 32);
     const sv = try c.control(b.id("side.settings"), settings_r, true);
     {
         const press = try w.ButtonPress.begin(c, b.id("side.settings"), sv);
         defer press.apply(c, settings_r);
         press.trackPointer(c, settings_r);
-        if (f.s.settings_open) {
-            try b.ui.glass.paintLiquidActivePill(c, settings_r, 16, 1);
-        } else if (sv.hovered or sv.pressed) {
-            try c.border(settings_r, 16, b.ui.glass.glassHoverBg(c.palette), b.ui.glass.glassHoverBorder(c.palette), 1 / c.scale);
-            try press.lens(c, settings_r, 16, 0);
+        try b.ui.glass.paintHoverLiquidButton(
+            c,
+            settings_r,
+            w.ControlMetrics.radius(settings_r.h),
+            if (f.s.settings_open) .accent_subtle else .subtle,
+            sv.hovered,
+            sv.pressed,
+            sv.focused,
+            false,
+            f.s.settings_open,
+            press.hover,
+            press.lean(c, settings_r),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        const icon_ink = if (f.s.settings_open) c.palette.accent else if (sv.hovered or sv.pressed) c.palette.text else c.palette.icon_muted;
+        const label_ink = if (f.s.settings_open or sv.hovered or sv.pressed) c.palette.text else c.palette.text_muted;
+        const inner = settings_r.inset(.symmetric(@min(settings_pad_x, settings_r.w * 0.25), 0));
+        if (inner.w < settings_icon + settings_gap + 10) {
+            try c.icon(.settings, rect(settings_r.x + (settings_r.w - settings_icon) / 2, settings_r.y + (settings_r.h - settings_icon) / 2, settings_icon, settings_icon), icon_ink);
+        } else {
+            const avail_tw = @max(0, inner.w - settings_icon - settings_gap);
+            const tw = @min(avail_tw, settings_tw);
+            const content_w = settings_icon + settings_gap + tw;
+            const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
+            try c.icon(.settings, rect(start_x, settings_r.y + (settings_r.h - settings_icon) / 2, settings_icon, settings_icon), icon_ink);
+            try c.labelWeight(rect(start_x + settings_icon + settings_gap, settings_r.y, @min(avail_tw, tw + 1), settings_r.h), settings_lbl, 13, .medium, label_ink, false);
         }
-        if (sv.focused and c.focus_visible) try c.border(settings_r, 16, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
-        try c.icon(.settings, rect(settings_r.x + 9, settings_r.y + 8.5, 15, 15), if (f.s.settings_open) c.palette.accent else if (sv.hovered) c.palette.text else c.palette.icon_muted);
-        try c.labelWeight(rect(settings_r.x + 31.5, settings_r.y, @max(0, settings_r.w - 38), settings_r.h), settings_lbl, 13, .medium, if (f.s.settings_open or sv.hovered) c.palette.text else c.palette.text_muted, false);
     }
     if (sv.hovered and !sv.focused) {
         const elapsed = c.now - c.hover_since;
@@ -2686,8 +3077,6 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     }
     if (sv.clicked) try f.emit(.open_settings);
 
-    const has_changes = f.s.changes.files > 0;
-    const has_subagents = b.subagent_card.countForThread(f) > 0;
     const icons = [_]w.IconId{ .search, .folder, .sparkles };
     const tips = [_][]const u8{ f.s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"), f.s.tr("File explorer", "文件浏览器"), f.s.tr("Subagents", "子智能体") };
     const util_start_x = area.right() - 10 - right_group_w;
@@ -2695,8 +3084,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         const slot = rect(util_start_x + 34 * b.num(i), dock_y + 6, 32, 32);
         const id = w.childId(b.id("side.utility"), i);
         const active = (i == 0 and f.s.palette_open) or (i == 1 and f.s.file_explorer_open) or (i == 2 and f.s.subagent_drawer.open);
-        const dot = (i == 1 and has_changes) or (i == 2 and has_subagents);
-        const v = try utilityIconButton(c, id, slot, icon, active, dot, tips[i]);
+        const v = try utilityIconButton(c, id, slot, icon, active, tips[i]);
         if (v.clicked) switch (i) {
             0 => try f.emit(.open_command_palette),
             1 => try f.emit(.toggle_file_explorer),
@@ -2757,6 +3145,22 @@ test "sidebar activity phases gate wakes and report live duration" {
     f.snap.Approvals = &.{.{ .RunID = "r", .ThreadID = "t", .State = "pending" }};
     try std.testing.expectEqualStrings("Awaiting approval", waitBadge(&f, run));
     try std.testing.expect(!b.isAnimatingRun(&f, run));
+    f.snap.Approvals = &.{.{ .RunID = "r", .ThreadID = "t", .State = "pending", .Method = "item/tool/requestUserInput" }};
+    try std.testing.expectEqualStrings("Awaiting answer", waitBadge(&f, run));
+    state.language = .zh_CN;
+    try std.testing.expectEqualStrings("等待回答", waitBadge(&f, run));
+    try std.testing.expect(!b.isAnimatingRun(&f, run));
+    f.snap.Approvals = &.{
+        .{ .RunID = "r", .ThreadID = "t", .Method = "item/tool/requestUserInput", .Summary = "{\"isBlocking\":false}" },
+        .{ .RunID = "other", .ThreadID = "t", .Method = "item/tool/requestUserInput" },
+        .{ .RunID = "r", .ThreadID = "t", .Method = "item/tool/requestUserInput", .Decision = "answered" },
+        .{ .RunID = "r", .ThreadID = "other", .Method = "item/tool/requestUserInput" },
+    };
+    try std.testing.expectEqualStrings("", waitBadge(&f, run));
+    try std.testing.expect(b.isAnimatingRun(&f, run));
+    f.snap.Approvals = &.{.{ .RunID = "r", .ThreadID = "t", .Method = "item/commandExecution/requestApproval" }};
+    try std.testing.expectEqualStrings("等待审批", waitBadge(&f, run));
+    state.language = .en;
     f.snap.Approvals = null;
     store.timeline = &.{.{ .RunID = "r", .Kind = "tool", .Title = "wait_agent", .Status = "inProgress" }};
     try std.testing.expectEqualStrings("Waiting", waitBadge(&f, run));
@@ -3004,4 +3408,121 @@ test "sidebar CLI session counts separate running agents from plain shells and f
     try t.expect(!isAgentCliTab(tabs[0]));
     try t.expect(isAgentCliTab(tabs[1]));
     try t.expect(isAgentCliTab(tabs[2]));
+}
+
+test "sidebar thread list supports press-hold lift, vertical drag scrub commit, cancel outside, and 0 FPS settle" {
+    const t = std.testing;
+    const a = t.allocator;
+    const projects = [_]b.p.Project{.{ .ID = "p1", .Name = "Akivili", .Path = "D:/code/Akivili" }};
+    const threads = [_]b.p.Thread{
+        .{ .ID = "t1", .ProjectID = "p1", .Title = "排查并优化全局按钮圆角样式", .LastActiveAt = "2026-12-27T08:00:00Z" },
+        .{ .ID = "t2", .ProjectID = "p1", .Title = "构建最新版本", .LastActiveAt = "2026-12-27T07:00:00Z" },
+        .{ .ID = "t3", .ProjectID = "p1", .Title = "查看问题 80、84、85", .LastActiveAt = "2026-12-27T06:00:00Z" },
+    };
+    const snap = b.p.Snapshot{ .Projects = &projects, .Threads = &threads };
+    const area = rect(0, 0, 1280, 720);
+
+    const H = struct {
+        fn tick(c: *b.C, state: *b.WorkbenchState, store: *b.Store, s: b.p.Snapshot, r: b.R, now: f64) ![]const b.WorkbenchAction {
+            try c.beginFrame(1280, 720, 2, now);
+            var frame = b.Frame{ .c = c, .s = state, .store = store, .snap = s };
+            c.user_data = &frame;
+            defer c.user_data = null;
+            try prepare(&frame);
+            _ = try paint(&frame, r);
+            _ = try c.finishFrame(false);
+            return frame.actions.items;
+        }
+        fn regionOf(c: *b.C, target: u64) ?b.R {
+            for (c.layout.regions.items) |reg| {
+                if (reg.id == target) return reg.rect;
+            }
+            return null;
+        }
+        fn crystalLensCount(c: *b.C) usize {
+            var n: usize = 0;
+            for (c.scene.items.items) |it| {
+                if (it.effect == 1 and it.blur == 0 and it.i.border[2] > 0.5 and it.i.border[3] > 0 and it.i.color[3] == 0) n += 1;
+            }
+            return n;
+        }
+    };
+
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "side-scrub");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    store.active_project = try a.dupe(u8, "p1");
+    store.active_thread = try a.dupe(u8, "t1");
+
+    var now: f64 = 1.0;
+    for (0..40) |_| {
+        now += 0.016;
+        _ = try H.tick(c, &state, &store, snap, area, now);
+    }
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+
+    const r1 = H.regionOf(c, hash("t1")) orelse return error.MissingRow1;
+    const r2 = H.regionOf(c, hash("t2")) orelse return error.MissingRow2;
+    const r3 = H.regionOf(c, hash("t3")) orelse return error.MissingRow3;
+
+    // 1. Press & hold on active thread t1 -> immediately lifts crystal glass droplet.
+    try c.feed(.{ .down = .{ .x = r1.x + 60, .y = r1.y + r1.h / 2 } });
+    now += 0.016;
+    _ = try H.tick(c, &state, &store, snap, area, now);
+    now += 0.032;
+    _ = try H.tick(c, &state, &store, snap, area, now);
+    try t.expect(state.side.sel_scrub.held);
+    try t.expect(!state.side.sel_scrub.dragging);
+    try t.expect(H.crystalLensCount(c) >= 1);
+
+    // 2. Drag down across t2 to t3 -> previews without emitting premature select_thread actions.
+    try c.feed(.{ .move = .{ .x = r3.x + 60, .y = r3.y + r3.h / 2 } });
+    now += 0.016;
+    const mid_actions = try H.tick(c, &state, &store, snap, area, now);
+    try t.expect(state.side.sel_scrub.dragging);
+    try t.expectEqual(@as(usize, 0), mid_actions.len);
+    try t.expect(c.scene.scroll_blit == null);
+    try t.expect(H.crystalLensCount(c) >= 1);
+
+    // 3. Release on t3 -> commits select_thread for t3 once.
+    try c.feed(.{ .up = .{ .x = r3.x + 60, .y = r3.y + r3.h / 2 } });
+    now += 0.016;
+    const commit_actions = try H.tick(c, &state, &store, snap, area, now);
+    try t.expectEqual(@as(usize, 1), commit_actions.len);
+    try t.expectEqualStrings("t3", commit_actions[0].select_thread.thread);
+    a.free(store.active_thread);
+    store.active_thread = try a.dupe(u8, "t3");
+
+    for (0..80) |_| {
+        now += 0.016;
+        _ = try H.tick(c, &state, &store, snap, area, now);
+    }
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+    try t.expectEqual(@as(usize, 0), H.crystalLensCount(c));
+
+    // 4. Drag far outside sidebar and release -> cancels with zero emitted actions.
+    try c.feed(.{ .down = .{ .x = r3.x + 60, .y = r3.y + r3.h / 2 } });
+    now += 0.016;
+    _ = try H.tick(c, &state, &store, snap, area, now);
+    try c.feed(.{ .move = .{ .x = 460, .y = r1.y + r1.h / 2 } });
+    now += 0.016;
+    _ = try H.tick(c, &state, &store, snap, area, now);
+    try t.expect(state.side.sel_scrub.dragging);
+    try c.feed(.{ .up = .{ .x = 460, .y = r1.y + r1.h / 2 } });
+    now += 0.016;
+    const cancel_actions = try H.tick(c, &state, &store, snap, area, now);
+    try t.expectEqual(@as(usize, 0), cancel_actions.len);
+
+    // 5. Normal click on t2 still selects immediately.
+    try c.feed(.{ .down = .{ .x = r2.x + 60, .y = r2.y + r2.h / 2 } });
+    now += 0.016;
+    _ = try H.tick(c, &state, &store, snap, area, now);
+    try c.feed(.{ .up = .{ .x = r2.x + 60, .y = r2.y + r2.h / 2 } });
+    now += 0.016;
+    const click_actions = try H.tick(c, &state, &store, snap, area, now);
+    try t.expectEqual(@as(usize, 1), click_actions.len);
+    try t.expectEqualStrings("t2", click_actions[0].select_thread.thread);
 }

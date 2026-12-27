@@ -51,126 +51,161 @@ fn paintMode(c: *w.UiContext, frame: w.Rect, mode: Mode) !void {
 pub fn modes(p: *l.Pane) !void {
     const c = p.f.c;
     const s = p.f.s;
+    const pal = c.palette;
     const frame_w: f32 = if (c.viewport.w < 840) 132 else 152;
     const cols: usize = @intFromFloat(std.math.clamp(@floor((p.body.w + 14) / (frame_w + 14)), 1, 3));
     const mode_list = [_]Mode{ .system, .light, .dark };
     const mode_names = [_]m.Str{ s.local("System", "跟随系统"), s.tr(.light), s.tr(.dark) };
-    var tiles: [3]?w.Rect = @splat(null);
-    var inputs: [3]w.Interaction = @splat(.{});
+    var tiles: [3]w.Rect = undefined;
+    var frames: [3]w.Rect = undefined;
+    var ids: [3]u64 = undefined;
+    var hits: [3]w.Interaction = @splat(.{});
     var row: w.Rect = undefined;
-    for (mode_list, 0..) |mode, i| {
+    for (mode_list, 0..) |_, i| {
         if (i % cols == 0) {
-            row = p.row(108);
+            row = p.row(116);
             row.w = @min(row.w, l.num(cols) * frame_w + l.num(cols - 1) * 14);
         }
         const tile = l.column(row, i % cols, cols, 14);
-        if (tile.w < 16 or tile.intersect(p.view).isEmpty()) continue;
         tiles[i] = tile;
-        inputs[i] = try c.control(w.childId(m.id("appearance.mode"), i), tile, true);
-        if (inputs[i].clicked) {
-            s.prefs.Appearance = @tagName(mode);
-            try p.f.emit(.{ .set_appearance = mode });
-        }
+        frames[i] = rect(tile.x + 4, tile.y + 4, tile.w - 8, 82);
+        ids[i] = w.childId(m.id("appearance.mode"), i);
     }
-    const pal = c.palette;
+    const group_bounds = tiles[0].united(tiles[2]);
+    if (group_bounds.intersect(p.view).isEmpty()) return;
+
     var active_idx: usize = 0;
-    var active_frame: ?w.Rect = null;
     for (mode_list, 0..) |mode, i| {
         if (m.equal(m.fallback(s.prefs.Appearance, "system"), @tagName(mode))) {
             active_idx = i;
-            if (tiles[i]) |tile| active_frame = rect(tile.x, tile.y, tile.w, 84);
             break;
         }
     }
-    var ring_r: ?w.Rect = null;
-    if (active_frame) |af| {
-        const anim_r_motion = try c.liquidPill(m.id("appearance.mode.ring"), active_idx, rect(af.x - p.body.x, af.y - p.start, af.w, af.h), true, 0.04, c.focus_visible);
-        var anim_r = anim_r_motion.bounds;
-        anim_r.x += p.body.x;
-        anim_r.y += p.start;
-        ring_r = anim_r;
-        if (anim_r_motion.lift > 0.005) try anim_r_motion.paint(c, anim_r, 8, anim_r_motion.lift);
-        var shadow = c.pixels(anim_r);
-        shadow[1] += 4 * c.scale;
-        try c.scene.shadow(shadow, 8 * c.scale, alpha(if (pal.dark) hex(0) else pal.accent, if (pal.dark) 0.40 else 0.16), 6 * c.scale, c.pixels(anim_r), false);
+
+    const choice = try ui.liquid.choose(c, m.id("appearance.mode.strip"), &tiles, active_idx, .{ .bar = true, .ids = &ids, .hits = &hits });
+    const selected = choice.index;
+    if (choice.activated and choice.changed) {
+        const next_mode = mode_list[selected];
+        s.prefs.Appearance = @tagName(next_mode);
+        try p.f.emit(.{ .set_appearance = next_mode });
     }
-    for (mode_list, mode_names, 0..) |mode, name, i| {
-        const tile = tiles[i] orelse continue;
-        const input = inputs[i];
-        const active = i == active_idx;
-        const frame = rect(tile.x, tile.y, tile.w, 84);
+
+    const lens = choice.lens;
+    const raised = if (ui.liquid.optics(c)) std.math.clamp(@max(lens.lift, lens.clear), 0, 1) else 0;
+    const rest_k = 1 - raised;
+
+    // Individual frosted card backing for each separated appearance card (fades beneath the active cushion).
+    for (tiles, hits, 0..) |tile, input, i| {
+        if (tile.w < 16 or tile.intersect(p.view).isEmpty()) continue;
+        const face = 1 - lens.coverage(tile) * rest_k;
+        if (face <= 0.005) continue;
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        const ht = try c.tweenInteractive(w.childId(ids[i], 777), if (input.hovered and i != selected and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+        const bg = ui.theme.mix(l.glassTint(pal, 0.56, 0.36), l.glassTint(pal, 0.80, 0.52), ht);
+        const edge = ui.theme.mix(pal.border, pal.border_strong, ht);
+        try c.border(tile, 12, bg, edge, 1 / c.scale);
+        if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
+    }
+
+    // Resting frosted selection cushion behind the active card + caption (fades cleanly during lift).
+    if (rest_k > 0.01) {
+        try ui.glass.paintTabRestPill(c, lens.bounds, 12, rest_k);
+        try c.border(lens.bounds, 12, @splat(0), alpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.34) * rest_k), 1 / c.scale);
+    }
+
+    for (mode_list, mode_names, tiles, frames, hits, 0..) |mode, name, tile, frame, input, i| {
+        if (tile.w < 16 or tile.intersect(p.view).isEmpty()) continue;
+        const active = i == selected;
         try paintMode(c, frame, mode);
-        if (!active) {
-            const edge = if (input.focused and c.focus_visible) pal.focus else if (input.hovered) pal.border_strong else pal.border;
+        if (!active or raised > 0.05) {
+            const edge = if (input.focused and c.focus_visible) pal.focus else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
             try c.border(frame, 8, @splat(0), edge, 1 / c.scale);
+        }
+        if (active and rest_k > 0.01) {
+            const rim_col = if (input.focused and c.focus_visible) pal.focus else pal.accent;
+            try c.border(frame, 8, @splat(0), alpha(rim_col, rim_col[3] * rest_k), 1.5);
         } else if (input.focused and c.focus_visible) {
             try c.border(frame, 8, @splat(0), pal.focus, 1.5);
         }
-        try c.labelWeight(rect(tile.x, frame.bottom() + 7, tile.w, 19), name, 12, .medium, if (active) pal.text else pal.text_muted, true);
+        const weight = if (active) w.numericWeight(600) else w.numericWeight(520);
+        try c.labelWeight(rect(tile.x, frame.bottom() + 6, tile.w, 18), name, 12, weight, if (active or input.hovered) pal.text else pal.text_muted, true);
     }
-    if (ring_r) |rr| {
-        if (!(inputs[active_idx].focused and c.focus_visible)) {
-            try c.border(rr, 8, @splat(0), pal.accent, 1.5);
-        }
+
+    // Real GPU overhanging crystal refraction lens gliding across the separated mini-window cards!
+    if (raised > 0.01) {
+        try ui.glass.paintCardTravelLens(c, lens.bounds, 12, raised, lens.lean);
     }
 }
 
 pub fn themes(p: *l.Pane) !void {
     const c = p.f.c;
     const s = p.f.s;
-    var row = p.row(36);
+    const pal = c.palette;
+    const seg_h: f32 = 32;
+    const chip_rad: f32 = seg_h * 0.5;
+    var row = p.row(seg_h);
     var x = row.x;
-    var chips: [g.presets.len]?w.Rect = @splat(null);
-    var inputs: [g.presets.len]w.Interaction = @splat(.{});
-    for (g.presets, g.theme_names, 0..) |preset, key, i| {
-        const size = try c.text.measure(preset.label(), .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
-        const width = @min(row.w, @ceil(size.width / c.scale) + 45);
+    var tiles: [g.presets.len]w.Rect = undefined;
+    var ids: [g.presets.len]u64 = undefined;
+    var hits: [g.presets.len]w.Interaction = @splat(.{});
+    for (g.presets, 0..) |preset, i| {
+        const size = try c.text.measure(preset.label(), .{ .px = 12 * c.scale, .weight = .medium }, 0);
+        const width = @min(row.w, @ceil(size.width / c.scale) + 38);
         if (i != 0 and x + width > row.right()) {
-            row = p.row(36);
+            row = p.row(seg_h);
             x = row.x;
         }
-        const chip = rect(x, row.y, width, row.h);
+        tiles[i] = rect(x, row.y, width, seg_h);
+        ids[i] = w.childId(m.id("theme"), i);
         x += width + 8;
-        if (chip.intersect(p.view).isEmpty()) continue;
-        chips[i] = chip;
-        const chip_id = w.childId(m.id("theme"), i);
-        inputs[i] = try c.control(chip_id, chip, true);
-        if (inputs[i].clicked) {
-            s.prefs.Theme = key;
-            try p.f.emit(.{ .set_theme_preset = preset });
-        }
     }
+    const all_bounds = tiles[0].united(tiles[g.presets.len - 1]);
+    if (all_bounds.intersect(p.view).isEmpty()) return;
+
     const active_idx = l.selected(&g.theme_names, s.prefs.Theme);
-    for (g.presets, 0..) |_, i| {
-        const chip = chips[i] orelse continue;
-        if (i == active_idx) continue;
-        const chip_id = w.childId(m.id("theme"), i);
-        const ht = try c.tween(w.childId(chip_id, 777), if (inputs[i].hovered) 1.0 else 0.0, 0.15, .softEase);
-        const rest_bg = l.glassTint(c.palette, 0.58, 0.52);
-        const hov_bg = l.glassTint(c.palette, 0.84, 0.64);
-        const bg = ui.theme.mix(rest_bg, hov_bg, ht);
-        const edge = ui.theme.mix(c.palette.border_subtle, c.palette.border_strong, ht);
-        try c.border(chip, 8, bg, edge, 1 / c.scale);
+    const choice = try ui.liquid.choose(c, m.id("theme.strip"), &tiles, active_idx, .{ .bar = true, .ids = &ids, .hits = &hits });
+    const selected = choice.index;
+    if (choice.activated and choice.changed) {
+        s.prefs.Theme = g.theme_names[selected];
+        try p.f.emit(.{ .set_theme_preset = g.presets[selected] });
     }
-    if (chips[active_idx]) |sel_chip| {
-        const pill_motion = try c.liquidPill(m.id("theme.pill"), active_idx, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
-        var pill = pill_motion.bounds;
-        pill.x += p.body.x;
-        pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) try pill_motion.paint(c, pill, 8, 1);
+
+    var lens = choice.lens;
+    lens.track_bounds = null;
+    const raised = lens.raised(c);
+    const rest_k = 1 - raised;
+
+    // Separate frosted pill capsule for each theme (fades cleanly beneath the active capsule).
+    for (tiles, hits, 0..) |chip, input, i| {
+        if (chip.intersect(p.view).isEmpty()) continue;
+        const face = 1 - lens.coverage(chip) * rest_k;
+        if (face <= 0.005) continue;
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        const ht = try c.tweenInteractive(w.childId(ids[i], 777), if (input.hovered and i != selected and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+        const bg = ui.theme.mix(l.glassTint(pal, 0.62, 0.42), l.glassTint(pal, 0.86, 0.58), ht);
+        const edge = ui.theme.mix(pal.border, pal.border_strong, ht);
+        try c.border(chip, chip_rad, bg, edge, 1 / c.scale);
+        if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
     }
-    for (g.presets, 0..) |preset, i| {
-        const chip = chips[i] orelse continue;
-        const input = inputs[i];
-        if (input.focused and c.focus_visible) try c.border(chip, 8, @splat(0), c.palette.focus, 1 / c.scale);
-        const pal = ui.theme.palette(preset, c.palette.dark);
-        const dot = rect(chip.x + 12, chip.y + 11, 14, 14);
-        try c.box(dot, 7, pal.canvas);
-        try c.box(dot, 7, pal.sidebar);
+
+    if (rest_k > 0.01 and !lens.bounds.intersect(p.view).isEmpty()) {
+        try lens.paintRest(c, lens.bounds, chip_rad, 1);
+        try c.border(lens.bounds, chip_rad, @splat(0), alpha(pal.border_strong, (if (pal.dark) @as(f32, 0.65) else 0.55) * rest_k), 1 / c.scale);
+    }
+    for (g.presets, tiles, hits, 0..) |preset, chip, input, i| {
+        if (chip.intersect(p.view).isEmpty()) continue;
+        const active = i == selected;
+        if (input.focused and c.focus_visible) try c.border(chip, chip_rad, @splat(0), pal.focus, 1 / c.scale);
+        const tpal = ui.theme.palette(preset, pal.dark);
+        const dot = rect(chip.x + 10, chip.y + (chip.h - 13) * 0.5, 13, 13);
+        try c.box(dot, 6.5, tpal.canvas);
+        try c.box(dot, 6.5, tpal.sidebar);
         {
-            try c.scene.pushClip(c.pixels(dot.inset(.{ .left = 7 })), 0);
+            try c.scene.pushClip(c.pixels(dot.inset(.{ .left = 6.5 })), 0);
             defer c.scene.popClip() catch unreachable;
-            try c.box(dot, 7, hex(switch (preset) {
+            try c.box(dot, 6.5, hex(switch (preset) {
                 .spring_missive => 0x24b3a2,
                 .nebula => 0x8b5cf6,
                 .graphite => 0x2f2f2f,
@@ -180,8 +215,12 @@ pub fn themes(p: *l.Pane) !void {
                 .aurora_slate => 0x2b8b84,
             }));
         }
-        try c.border(dot, 7, @splat(0), pal.border_strong, 1 / c.scale);
-        try c.labelWeight(chip.inset(.{ .left = 33 }), preset.label(), 12.5, .medium, c.palette.text, false);
+        try c.border(dot, 6.5, @splat(0), tpal.border_strong, 1 / c.scale);
+        const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
+        try c.labelWeight(chip.inset(.{ .left = 29 }), preset.label(), 12, weight, if (active or input.hovered) pal.text else pal.text_muted, false);
+    }
+    if (!lens.bounds.intersect(p.view).isEmpty()) {
+        try lens.paintTravelOverlay(c, lens.bounds, chip_rad, 1);
     }
 }
 
@@ -365,8 +404,11 @@ fn settingsSliderPreview(c: *w.UiContext, s: *m.SettingsState, r: w.Rect, kind: 
         try c.box(rect(r.right() - 19, r.bottom() - 15, 14, 14), 7, orb2);
 
         const tile = r.inset(.symmetric(6, 4));
-        const pill_fill = alpha(if (pal.dark) pal.panel_opaque else hex(0xffffff), 0.96 - 0.78 * fraction);
-        try c.border(tile, 4.5, pill_fill, alpha(hex(0xffffff), if (pal.dark) 0.28 else 0.86), 1 / c.scale);
+        const clear_u = ui.theme.glassClearMix(fraction);
+        const pill_a: f32 = if (fraction <= 0.005) 0.98 else ui.theme.glassTint(if (pal.dark) 0.58 else 0.68, fraction);
+        const pill_fill = alpha(if (pal.dark) pal.panel_opaque else hex(0xffffff), pill_a);
+        const rim_a: f32 = if (pal.dark) 0.28 + 0.16 * clear_u else 0.86 + 0.10 * clear_u;
+        try c.border(tile, 4.5, pill_fill, alpha(hex(0xffffff), rim_a), 1 / c.scale);
         try c.labelWeight(tile, "Aa", 10.5, .semibold, pal.text, true);
     } else {
         const preset = l.selected(&wallpapers, wallpaper_key);
@@ -430,14 +472,18 @@ pub fn sliderRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, kind: PreviewK
     var emitted: ?u8 = if (slid.changed) slid.pct else null;
 
     const is_default = shown_pct == def_val;
-    const rst = try c.control(w.childId(key, 99), reset_r, !is_default);
+    const rst_id = w.childId(key, 99);
+    const rst = try c.control(rst_id, reset_r, !is_default);
     if (rst.clicked and !is_default) {
         shown_pct = def_val;
         emitted = def_val;
     }
-    if (!is_default and (rst.hovered or rst.pressed)) {
-        try c.border(reset_r, 7, if (rst.pressed) pal.surface_pressed else ui.glass.glassHoverBg(pal), ui.glass.glassHoverBorder(pal), 1 / c.scale);
-    } else if (rst.focused and c.focus_visible) {
+    if (!is_default and rst.pressed) {
+        try c.border(reset_r, 7, pal.surface_pressed, ui.glass.glassHoverBorder(pal), 1 / c.scale);
+    } else if (!is_default) {
+        _ = try l.hoverGlassTween(c, w.childId(rst_id, 777), reset_r, 7, rst.hovered and c.pressed == null);
+    }
+    if (rst.focused and c.focus_visible) {
         try c.border(reset_r, 7, @splat(0), pal.focus, 1 / c.scale);
     }
     try c.icon(.rotate_ccw, l.centered(reset_r, 12.5, 12.5), if (is_default) alpha(pal.icon_muted, 0.34) else pal.icon_muted);
@@ -446,7 +492,7 @@ pub fn sliderRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, kind: PreviewK
     try settingsSliderPreview(c, p.f.s, swatch, kind, shown_pct, p.f.s.prefs.Wallpaper);
     if (kind == .glass and shown_pct == 0) {
         const s = p.f.s;
-        const fix_lbl = s.local("Restore 60% glass", "恢复 60% 透明");
+        const fix_lbl = s.local("Restore 60% frost", "恢复 60% 磨砂");
         const fix_w = @min(p.body.w, try l.buttonWidth(c, fix_lbl, .rotate_ccw));
         const fix_row = p.spacedRow(28, 6);
         if (!fix_row.intersect(p.view).isEmpty()) {
@@ -587,8 +633,8 @@ pub fn wallpaperSection(p: *l.Pane) !void {
     p.y += 6;
     const wide = p.body.w >= 440;
     const desc_text = s.local(
-        "Import a local image, paste from clipboard, or drop an image here. Theme gradients and all frosted glass effects are preserved.",
-        "支持导入本地图片、粘贴或拖入图片作为自定义壁纸；所有主题渐变与毛玻璃特效完整保留。",
+        "Import a local image, paste from clipboard, or drop an image here. Theme gradients and all frosted Liquid Glass effects are preserved.",
+        "支持导入本地图片、粘贴或拖入图片作为自定义壁纸；所有主题渐变与磨砂特效完整保留。",
     );
     const preview_w: f32 = if (wide) 146 else @min(200, p.body.w);
     const preview_h: f32 = 90;
@@ -672,6 +718,15 @@ pub fn wallpaperSection(p: *l.Pane) !void {
         s.local("Add", "添加"),
     };
 
+    const sel_count = wallpapers.len + custom_items.len;
+    const sel_tiles = try c.temp().alloc(w.Rect, sel_count);
+    const sel_ids = try c.temp().alloc(u64, sel_count);
+    const sel_hits = try c.temp().alloc(w.Interaction, sel_count);
+    const sel_slots = try c.temp().alloc(usize, sel_count);
+    var sel_idx: usize = 0;
+    var active_wp_idx: usize = 0;
+    var add_frame: ?w.Rect = null;
+
     var grid_row: w.Rect = undefined;
     for (0..total_tiles) |place| {
         const slot = if (place == 0) 0 else if (place <= custom_items.len) place + 4 else place - custom_items.len;
@@ -680,54 +735,55 @@ pub fn wallpaperSection(p: *l.Pane) !void {
         }
         const col_i = place % cols;
         const frame = rect(grid_row.x + l.num(col_i) * (tile_w + tile_gap), grid_row.y, tile_w, tile_h);
-        if (frame.intersect(p.view).isEmpty()) continue;
+        if (slot == wallpapers.len) {
+            add_frame = frame;
+        } else {
+            const val = if (slot < wallpapers.len) wallpapers[slot] else custom_items[slot - 5].ref;
+            if (m.equal(s.prefs.Wallpaper, val)) active_wp_idx = sel_idx;
+            sel_tiles[sel_idx] = frame;
+            sel_ids[sel_idx] = if (slot < wallpapers.len) w.childId(m.id("wallpaper"), slot) else w.childId(m.id("wallpaper.custom"), slot - 5);
+            sel_slots[sel_idx] = slot;
+            sel_idx += 1;
+        }
+    }
 
-        if (slot < 5) {
-            const choose = slot == wallpapers.len;
-            const value = if (slot < wallpapers.len) wallpapers[slot] else "";
-            const active = !choose and m.equal(s.prefs.Wallpaper, value);
-            const input = try c.control(w.childId(m.id("wallpaper"), slot), frame, true);
-            const edge = if (input.focused and c.focus_visible) pal.focus else if (active) pal.accent else if (input.hovered or choose) pal.border_strong else pal.border;
-            if (!choose) {
-                {
-                    try c.scene.pushClip(c.pixels(frame), 8 * c.scale);
-                    defer c.scene.popClip() catch unreachable;
-                    // Preserve the preset artwork's 54-DIP composition inside the taller captioned tile.
-                    const art = rect(frame.x, frame.y, frame.w, 50);
-                    if (slot > 0) {
-                        try scenic(c, s, art, slot - 1, 0);
-                    } else {
-                        const prev_scale = c.scale;
-                        defer c.scale = prev_scale;
-                        const zoom = frame.w / 1200;
-                        c.scale *= zoom;
-                        try ui.glass.paintThemeBackdrop(c, desktopRect(frame, zoom), 0);
-                    }
-                    try wallpaperCaption(c, frame, preset_labels[slot]);
-                }
-                try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(if (active) 2 * c.scale else 1), false);
-                if (active) try w.selectionBadge(c, rect(frame.right() - 18, frame.y + 4, 14, 14));
-            } else {
-                const bg = if (input.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false);
-                try c.box(frame, 8, bg);
-                try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(1), true);
-                try c.icon(.plus, rect(frame.x + (frame.w - 14) / 2, frame.y + 11, 14, 14), if (input.hovered) pal.accent else pal.icon_muted);
-                try c.labelWeight(rect(frame.x + 4, frame.y + 28, frame.w - 8, 16), preset_labels[slot], 10.5, .medium, if (input.hovered) pal.accent else pal.text_muted, true);
-            }
-            if (input.clicked) {
-                if (choose) {
-                    try f.emit(.choose_wallpaper_file);
+    const wp_choice = try ui.liquid.choose(c, m.id("wallpaper.strip"), sel_tiles[0..sel_idx], active_wp_idx, .{ .bar = true, .ids = sel_ids[0..sel_idx], .hits = sel_hits[0..sel_idx] });
+    const wp_selected = wp_choice.index;
+    if (wp_choice.activated and wp_choice.changed) {
+        const slot = sel_slots[wp_selected];
+        const next_val = if (slot < wallpapers.len) wallpapers[slot] else custom_items[slot - 5].ref;
+        s.prefs.Wallpaper = next_val;
+        try f.emit(.{ .set_wallpaper = next_val });
+    }
+    const wp_raised = if (ui.liquid.optics(c)) std.math.clamp(@max(wp_choice.lens.lift, wp_choice.lens.clear), 0, 1) else 0;
+    const wp_rest_k = 1 - wp_raised;
+
+    for (sel_tiles[0..sel_idx], sel_hits[0..sel_idx], sel_slots[0..sel_idx], 0..) |frame, input, slot, i| {
+        if (frame.intersect(p.view).isEmpty()) continue;
+        const active = i == wp_selected;
+        if (slot < wallpapers.len) {
+            const edge = if (input.focused and c.focus_visible) pal.focus else if (active and wp_rest_k > 0.01) pal.accent else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
+            {
+                try c.scene.pushClip(c.pixels(frame), 8 * c.scale);
+                defer c.scene.popClip() catch unreachable;
+                const art = rect(frame.x, frame.y, frame.w, 50);
+                if (slot > 0) {
+                    try scenic(c, s, art, slot - 1, 0);
                 } else {
-                    s.prefs.Wallpaper = value;
-                    try f.emit(.{ .set_wallpaper = value });
+                    const prev_scale = c.scale;
+                    defer c.scale = prev_scale;
+                    const zoom = frame.w / 1200;
+                    c.scale *= zoom;
+                    try ui.glass.paintThemeBackdrop(c, desktopRect(frame, zoom), 0);
                 }
+                try wallpaperCaption(c, frame, preset_labels[slot]);
             }
+            try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(if (active and wp_rest_k > 0.01) 2 * c.scale else 1), false);
+            if (active and wp_rest_k > 0.01) try w.selectionBadge(c, rect(frame.right() - 18, frame.y + 4, 14, 14));
         } else {
             const ci = slot - 5;
             const item = custom_items[ci];
-            const active = m.equal(s.prefs.Wallpaper, item.ref);
             const del_rect = rect(frame.right() - 19, frame.y + 4, 15, 15);
-            const input = try c.control(w.childId(m.id("wallpaper.custom"), ci), frame, true);
             const del_in = try c.control(w.childId(m.id("wallpaper.delete"), ci), del_rect, true);
             {
                 try c.scene.pushClip(c.pixels(frame), 8 * c.scale);
@@ -740,9 +796,9 @@ pub fn wallpaperSection(p: *l.Pane) !void {
                 }
                 try wallpaperCaption(c, frame, m.fallback(item.name, std.fs.path.basename(item.ref)));
             }
-            const edge = if (active) pal.accent else if (input.hovered) pal.border_strong else pal.border;
-            try c.border(frame, 8, @splat(0), edge, if (active) 2 else 1 / c.scale);
-            if (active) try w.selectionBadge(c, rect(frame.x + 4, frame.y + 4, 14, 14));
+            const edge = if (active and wp_rest_k > 0.01) pal.accent else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
+            try c.border(frame, 8, @splat(0), edge, if (active and wp_rest_k > 0.01) 2 else 1 / c.scale);
+            if (active and wp_rest_k > 0.01) try w.selectionBadge(c, rect(frame.x + 4, frame.y + 4, 14, 14));
             if (input.hovered or del_in.hovered or (del_in.focused and c.focus_visible)) {
                 try c.box(del_rect, 7.5, if (del_in.hovered) pal.danger else alpha(hex(0x0f172a), 0.68));
                 try c.icon(.x, l.centered(del_rect, 9.5, 9.5), hex(0xffffff));
@@ -750,51 +806,67 @@ pub fn wallpaperSection(p: *l.Pane) !void {
             if (del_in.clicked) {
                 if (active) s.prefs.Wallpaper = "";
                 try f.emit(.{ .wallpaper_delete = item.ref });
-            } else if (input.clicked) {
-                s.prefs.Wallpaper = item.ref;
-                try f.emit(.{ .set_wallpaper = item.ref });
             }
         }
     }
-
-    // ── Conditional Wallpaper Tuning Rows (only when a wallpaper is active) ──
-    if (!has_wp) return;
-    p.y += 4;
-    const div_r = p.spacedRow(1 / c.scale, 2);
-    if (!div_r.intersect(p.view).isEmpty()) try w.divider(c, div_r, false);
-
-    if (try sliderRow(
-        p,
-        m.id("blur"),
-        s.tr(.wallpaper_blur),
-        s.local("Soften the wallpaper behind the workspace (default 25%).", "柔化工作区背景中的壁纸细节（默认 25%）。"),
-        .blur,
-        s.prefs.WallpaperBlur orelse 25,
-        true,
-    )) |v| {
-        s.prefs.WallpaperBlur = v;
-        try f.emit(.{ .set_wallpaper_blur = v });
+    if (add_frame) |frame| {
+        if (!frame.intersect(p.view).isEmpty()) {
+            const add_id = w.childId(m.id("wallpaper"), wallpapers.len);
+            const input = try c.control(add_id, frame, true);
+            const add_ht = try c.tweenInteractive(w.childId(add_id, 777), if (input.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+            const edge = if (input.focused and c.focus_visible) pal.focus else ui.theme.mix(pal.border_strong, pal.accent, add_ht * 0.45);
+            const bg = ui.theme.mix(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), add_ht);
+            try c.box(frame, 8, bg);
+            try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(1), true);
+            try c.icon(.plus, rect(frame.x + (frame.w - 14) / 2, frame.y + 11, 14, 14), ui.theme.mix(pal.icon_muted, pal.accent, add_ht));
+            try c.labelWeight(rect(frame.x + 4, frame.y + 28, frame.w - 8, 16), preset_labels[wallpapers.len], 10.5, .medium, ui.theme.mix(pal.text_muted, pal.accent, add_ht), true);
+            if (input.clicked) try f.emit(.choose_wallpaper_file);
+        }
     }
-    if (try sliderRow(
-        p,
-        m.id("clarity"),
-        s.local("Text clarity", "文字清晰度"),
-        s.local("Adjust contrast behind foreground text over wallpapers (default 50%).", "增强壁纸上方正文与元数据的对比清晰度（默认 50%）。"),
-        .clarity,
-        s.prefs.WallpaperTextClarity orelse 50,
-        true,
-    )) |v| {
-        s.prefs.WallpaperTextClarity = v;
-        try f.emit(.{ .set_wallpaper_clarity = v });
+    if (wp_raised > 0.01) {
+        try ui.glass.paintCardTravelLens(c, wp_choice.lens.bounds, 8, wp_raised, wp_choice.lens.lean);
     }
-    if (try p.segmentAt(
-        m.id("wallpaper.fit"),
-        try p.flatRow(s.local("Wallpaper fit", "壁纸适配"), s.local("Choose whether the wallpaper fills or fits inside the window.", "选择壁纸铺满窗口或完整适应显示。"), 156, 30, false),
-        &.{ s.local("Cover", "填充"), s.local("Contain", "适应") },
-        @intFromBool(m.equal(s.prefs.WallpaperFit, "contain")),
-    )) |i| {
-        s.prefs.WallpaperFit = if (i == 0) "cover" else "contain";
-        try f.emit(.{ .set_wallpaper_fit = s.prefs.WallpaperFit });
+
+    // ── Conditional Wallpaper Tuning Rows (smooth Liquid Glass disclosure) ──
+    if (try l.Disclosure.begin(p, m.id("wallpaper.tuning.disclosure"), has_wp)) |disc| {
+        p.y += 4;
+        const div_r = p.spacedRow(1 / c.scale, 2);
+        if (!div_r.intersect(p.view).isEmpty()) try w.divider(c, div_r, false);
+
+        if (try sliderRow(
+            p,
+            m.id("blur"),
+            s.tr(.wallpaper_blur),
+            s.local("Soften the wallpaper behind the workspace (default 25%).", "柔化工作区背景中的壁纸细节（默认 25%）。"),
+            .blur,
+            s.prefs.WallpaperBlur orelse 25,
+            true,
+        )) |v| {
+            s.prefs.WallpaperBlur = v;
+            try f.emit(.{ .set_wallpaper_blur = v });
+        }
+        if (try sliderRow(
+            p,
+            m.id("clarity"),
+            s.local("Text clarity", "文字清晰度"),
+            s.local("Adjust contrast behind foreground text over wallpapers (default 50%).", "增强壁纸上方正文与元数据的对比清晰度（默认 50%）。"),
+            .clarity,
+            s.prefs.WallpaperTextClarity orelse 50,
+            true,
+        )) |v| {
+            s.prefs.WallpaperTextClarity = v;
+            try f.emit(.{ .set_wallpaper_clarity = v });
+        }
+        if (try p.segmentAt(
+            m.id("wallpaper.fit"),
+            try p.flatRow(s.local("Wallpaper fit", "壁纸适配"), s.local("Choose whether the wallpaper fills or fits inside the window.", "选择壁纸铺满窗口或完整适应显示。"), 156, 30, false),
+            &.{ s.local("Cover", "填充"), s.local("Contain", "适应") },
+            @intFromBool(m.equal(s.prefs.WallpaperFit, "contain")),
+        )) |i| {
+            s.prefs.WallpaperFit = if (i == 0) "cover" else "contain";
+            try f.emit(.{ .set_wallpaper_fit = s.prefs.WallpaperFit });
+        }
+        try disc.finish();
     }
 }
 
@@ -864,6 +936,8 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     defer c.user_data = old_ud;
     var pane = try l.Pane.begin(f, list_rect, list_rect.w, w.childId(payload.key, 901), &s.font_picker_scroll);
     defer pane.restore();
+    const rows_first = c.scene.items.items.len;
+    var hover_rel: ?w.Rect = null;
     var shown: usize = 0;
     for (payload.fonts, 0..) |family, i| {
         const display = if (family.len == 0) (if (payload.terminal != null) s.local("Use code font", "跟随代码字体") else s.local("System default", "系统默认")) else family;
@@ -881,8 +955,10 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
         const row_id = w.childId(w.childId(payload.key, 902), i);
         const act = try c.control(row_id, row, true);
         const active = std.ascii.eqlIgnoreCase(family, payload.current);
-        if (active or act.hovered) {
-            try ui.glass.paintGlassRowHighlight(c, row, 8, if (active) 1 else 0, 1);
+        if (active) {
+            try ui.glass.paintGlassRowHighlight(c, row, 8, 1, 1);
+        } else if (act.hovered or (act.focused and c.focus_visible)) {
+            hover_rel = rect(row.x - list_rect.x, row.y - list_rect.y, row.w, row.h);
         }
         const text_r = row.inset(.{ .left = 8, .right = 24 });
         const preview = if (payload.terminal != null and family.len == 0) s.prefs.CodeFont else family;
@@ -904,12 +980,22 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
             c.requestFrame();
         }
     }
+    const font_hl = try c.slidingHighlight(w.childId(payload.key, 904), hover_rel, c.focus_visible);
+    if (font_hl.alpha > 0.01 and !font_hl.r.isEmpty()) {
+        const before_hl = c.scene.items.items.len;
+        const hl_r = rect(list_rect.x + font_hl.r.x, list_rect.y + font_hl.r.y, font_hl.r.w, font_hl.r.h);
+        try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 0, font_hl.alpha);
+        const slice = c.scene.items.items[rows_first..];
+        std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - rows_first);
+    }
     if (shown == 0) try pane.note(s.local("No matching fonts", "没有匹配的字体"));
     try pane.finish();
 
     const footer = rect(inner.x, inner.bottom() - 28, inner.w, 28);
-    try c.label(rect(footer.x, footer.y, footer.w - 86, footer.h), try f.fmt("{d} {s}", .{ shown, s.local("fonts", "种字体") }), 11.5, pal.text_subtle, false);
-    if (try l.glassButton(c, w.childId(payload.key, 902), rect(footer.right() - 80, footer.y + 1, 80, 26), s.local("Reset", "重置"), .rotate_ccw, payload.current.len > 0)) {
+    const reset_lbl = s.local("Reset", "重置");
+    const reset_w = @max(76, try l.buttonWidth(c, reset_lbl, .rotate_ccw));
+    try c.label(rect(footer.x, footer.y, @max(0, footer.w - reset_w - 8), footer.h), try f.fmt("{d} {s}", .{ shown, s.local("fonts", "种字体") }), 11.5, pal.text_subtle, false);
+    if (try l.glassButton(c, w.childId(payload.key, 902), rect(footer.right() - reset_w, footer.y, reset_w, 28), reset_lbl, .rotate_ccw, payload.current.len > 0)) {
         if (payload.terminal) |term| {
             term.font = "";
             try f.emit(.{ .set_terminal = term.* });
@@ -942,19 +1028,37 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
     const display = if (current.len == 0) (if (terminal != null) s.local("Use code font", "跟随代码字体") else s.local("System default", "系统默认")) else current;
     const measured = try c.text.measure(display, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
     const pill_w = std.math.clamp(@ceil(measured.width / c.scale) + 38, 138, 248);
-    const area_w = pill_w + (if (has_reset) @as(f32, 34) else 0);
+    const area_w = pill_w + (if (has_reset) @as(f32, 36) else 0);
     const area = try p.flatRow(title, desc, area_w, 30, divider);
     if (area.intersect(p.view).isEmpty()) return;
 
-    const trigger_w = @min(area.w - (if (has_reset) @as(f32, 34) else 0), pill_w);
+    const trigger_w = @min(area.w - (if (has_reset) @as(f32, 36) else 0), pill_w);
     const trigger = rect(area.right() - trigger_w, area.y, trigger_w, 30);
 
     if (has_reset) {
-        const reset_r = rect(trigger.x - 34, area.y + 1, 28, 28);
-        const rst = try c.control(w.childId(key, 999), reset_r, true);
-        const bg = if (rst.pressed) pal.surface_pressed else ui.glass.glassControlBg(pal, rst.hovered);
-        try c.border(reset_r, 8, bg, if (rst.focused and c.focus_visible) pal.focus else if (rst.hovered) pal.border_strong else ui.glass.glassCardBorder(pal), 1 / c.scale);
-        try c.icon(.rotate_ccw, l.centered(reset_r, 13, 13), pal.icon_muted);
+        const reset_r = rect(trigger.x - 36, area.y, 30, 30);
+        const rst_id = w.childId(key, 999);
+        const rst = try c.control(rst_id, reset_r, true);
+        {
+            const rst_press = try w.ButtonPress.begin(c, rst_id, rst);
+            defer rst_press.apply(c, reset_r);
+            rst_press.trackPointer(c, reset_r);
+            try ui.glass.paintLiquidButtonEx(
+                c,
+                reset_r,
+                w.ControlMetrics.radius(reset_r.h),
+                .subtle,
+                rst.hovered,
+                rst.pressed,
+                rst.focused,
+                false,
+                rst_press.hover,
+                rst_press.lean(c, reset_r),
+                std.math.clamp(rst_press.amount, 0, 1),
+                rst_press.light,
+            );
+            try c.icon(.rotate_ccw, l.centered(reset_r, 13.5, 13.5), if (rst.hovered or rst.pressed) pal.text else pal.icon_muted);
+        }
         if (rst.clicked) {
             if (terminal) |term| {
                 term.font = "";
@@ -971,7 +1075,19 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
     }
 
     const trig_in = try c.control(key, trigger, true);
+    if (trig_in.clicked) {
+        if (s.font_picker_open == key) {
+            s.font_picker_open = null;
+        } else {
+            s.font_picker_open = key;
+            s.font_picker_scroll = .{};
+            try (try s.editor(w.childId(key, 900), "", false)).setText("");
+            s.menu = null;
+        }
+        c.requestFrame();
+    }
     const open_now = s.font_picker_open == key;
+    const chev_rot = try c.tweenInteractive(w.childId(key, 949), if (open_now) 1 else 0, if (open_now) 0.18 else 0.14, if (open_now) .disclosureOpen else .softEase);
     {
         const press = try w.ButtonPress.begin(c, key, trig_in);
         defer press.apply(c, trigger);
@@ -988,19 +1104,7 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
             press.light,
         );
         try c.labelWeight(trigger.inset(.{ .left = 14, .right = 28 }), display, 12.5, .medium, pal.text, false);
-        try c.icon(.chevron_down, rect(trigger.right() - 24, trigger.y + 8, 13, 13), alpha(pal.text, 0.56));
-    }
-
-    if (trig_in.clicked) {
-        if (open_now) {
-            s.font_picker_open = null;
-        } else {
-            s.font_picker_open = key;
-            s.font_picker_scroll = .{};
-            try (try s.editor(w.childId(key, 900), "", false)).setText("");
-            s.menu = null;
-        }
-        c.requestFrame();
+        try l.rotatedIcon(c, .chevron_down, rect(trigger.right() - 24, trigger.y + 8, 13, 13), alpha(pal.text, 0.56), chev_rot * std.math.pi);
     }
 
     const pop_id = w.childId(key, 950);
@@ -1134,13 +1238,13 @@ pub fn typographyPreview(p: *l.Pane) !void {
     const has_custom = s.prefs.UIFont.len > 0 or s.prefs.CodeFont.len > 0 or s.prefs.chatFontSize() != ChatFont.default;
 
     p.y += 8;
-    const head = p.spacedRow(22, 6);
+    const head = p.spacedRow(28, 6);
     if (!head.intersect(p.view).isEmpty()) {
         try c.labelWeight(rect(head.x, head.y, head.w - 140, head.h), s.local("Live preview", "实时预览"), 11.5, .medium, pal.text_subtle, false);
         if (has_custom) {
             const rst_lbl = s.local("Reset defaults", "恢复默认");
             const rw = @min(head.w * 0.5, try l.buttonWidth(c, rst_lbl, .rotate_ccw));
-            if (try l.glassButton(c, m.id("fonts.reset_all"), rect(head.right() - rw, head.y - 2, rw, 24), rst_lbl, .rotate_ccw, true)) {
+            if (try l.glassButton(c, m.id("fonts.reset_all"), rect(head.right() - rw, head.y, rw, 28), rst_lbl, .rotate_ccw, true)) {
                 s.prefs.UIFont = "";
                 s.prefs.CodeFont = "";
                 s.prefs.ChatFontSize = ChatFont.default;
@@ -1277,11 +1381,15 @@ fn streamRangeSlider(
 
     try w.paintRange(c, key, v, rect(start, slider_r.y, width, slider_r.h), frac, l.num(default_v - min_v) / span_f);
     const is_default = next_val == default_v;
-    const rst = try c.control(w.childId(key, 99), reset_r, !is_default);
+    const rst_id = w.childId(key, 99);
+    const rst = try c.control(rst_id, reset_r, !is_default);
     if (rst.clicked and !is_default) next_val = default_v;
-    if (!is_default and (rst.hovered or rst.pressed)) {
-        try c.border(reset_r, 7, if (rst.pressed) pal.surface_pressed else ui.glass.glassHoverBg(pal), ui.glass.glassHoverBorder(pal), 1 / c.scale);
-    } else if (rst.focused and c.focus_visible) {
+    if (!is_default and rst.pressed) {
+        try c.border(reset_r, 7, pal.surface_pressed, ui.glass.glassHoverBorder(pal), 1 / c.scale);
+    } else if (!is_default) {
+        _ = try l.hoverGlassTween(c, w.childId(rst_id, 777), reset_r, 7, rst.hovered and c.pressed == null);
+    }
+    if (rst.focused and c.focus_visible) {
         try c.border(reset_r, 7, @splat(0), pal.focus, 1 / c.scale);
     }
     try c.icon(.rotate_ccw, l.centered(reset_r, 12.5, 12.5), if (is_default) alpha(pal.icon_muted, 0.34) else pal.icon_muted);
@@ -1334,9 +1442,9 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
     const is_zh = s.language() != .en;
     const pv = &s.stream_preview;
 
-    // Header row: Live preview + Sample tabs + Bursty toggle + Replay + Reset
+    // Header row: Live preview + Sample tabs + Bursty toggle + Replay + Reset (uniform 28px controls)
     p.y += 6;
-    const head = p.spacedRow(26, 6);
+    const head = p.spacedRow(28, 6);
     if (!head.intersect(p.view).isEmpty()) {
         const title = s.local("Live preview", "实时预览");
         const tw = @ceil((try c.text.measure(title, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
@@ -1348,44 +1456,52 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
             s.local("Prose", "长文"),
             s.local("Code", "代码"),
         };
-        var sx = head.x + tw + 12;
-        const sample_w_limit = head.right() - 220;
+        var sx = head.x + tw + 12 + 2.5;
+        const sample_w_limit = head.right() - 236;
         if (sx + 130 < sample_w_limit) {
             var slots: [sample_labels.len]w.Rect = undefined;
             var count: usize = 0;
             for (sample_labels, 0..) |lbl, idx| {
-                const lw = @ceil((try c.text.measure(lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 14;
-                if (sx + lw > sample_w_limit) break;
-                slots[idx] = rect(sx, head.y + 2, lw, 22);
+                const lw = @ceil((try c.text.measure(lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 18;
+                if (sx + lw + 2.5 > sample_w_limit) break;
+                slots[idx] = rect(sx, head.y + 2.5, lw, 23);
                 count += 1;
-                sx += lw + 4;
+                sx += lw + 2;
             }
             if (count > 0) {
                 const group = m.id("stream.preview.sample");
-                const choice = try ui.liquid.choose(c, group, slots[0..count], pv.sample_mode, .{});
+                const sample_track = slots[0].united(slots[count - 1]).outset(.all(2.5));
+                const choice = try ui.liquid.choose(c, group, slots[0..count], pv.sample_mode, .{ .bar = true });
                 if (choice.activated and choice.changed) {
                     pv.sample_mode = @intCast(choice.index);
                     pv.restart(c.now);
                     c.requestFrame();
                 }
-                if (pv.sample_mode < count) try choice.lens.paint(c, choice.lens.bounds, 11, 1);
+                const pill_rad: f32 = 11.5;
+                try choice.paintTrack(c, sample_track, sample_track.h / 2);
+                if (pv.sample_mode < count) try choice.lens.paint(c, choice.lens.bounds, pill_rad, 1);
+                const hov_bg = ui.theme.withAlpha(pal.text, if (pal.dark) 0.06 else 0.045);
                 for (slots[0..count], 0..) |pill, idx| {
-                    const active = pv.sample_mode == idx;
+                    const active = choice.index == idx;
                     const item = w.childId(group, idx);
-                    if (!active and c.hovered == item) try c.border(pill, 11, pal.surface_hover, pal.border_subtle, 1 / c.scale);
-                    if (c.focus_visible and c.layout.focused == item) try c.border(pill, 11, @splat(0), pal.focus, 1 / c.scale);
-                    try c.labelWeight(pill, sample_labels[idx], 11, .medium, if (active) pal.accent else pal.text_muted, true);
+                    const hovered = c.hovered == item and c.pressed == null;
+                    if (!active and hovered) try c.box(pill, pill_rad, hov_bg);
+                    if (c.focus_visible and c.layout.focused == item) try c.border(pill, pill_rad, @splat(0), pal.focus, 1 / c.scale);
+                    const content_mark = c.scene.items.items.len;
+                    const content_clip = c.scene.clips.items.len;
+                    try c.labelWeight(pill.inset(.symmetric(8, 0)), sample_labels[idx], 11, if (active) w.numericWeight(600) else w.numericWeight(540), if (active or hovered) pal.text else pal.text_muted, true);
+                    choice.lens.magnify(c, pill, content_mark, content_clip);
                 }
             }
         }
 
-        // Right-aligned controls: Reset (if customized), Replay, Bursty toggle
+        // Right-aligned controls: Reset (if customized), Replay, Loop, Bursty (uniform 28px R=8 frosted glass)
         var rx = head.right();
         if (!sp.isDefault()) {
             const rst_lbl = s.local("Reset", "恢复默认");
             const rw = try l.buttonWidth(c, rst_lbl, .rotate_ccw);
             rx -= rw;
-            if (try l.glassButton(c, m.id("stream.reset_all"), rect(rx, head.y + 1, rw, 24), rst_lbl, .rotate_ccw, true)) {
+            if (try l.glassButton(c, m.id("stream.reset_all"), rect(rx, head.y, rw, 28), rst_lbl, .rotate_ccw, true)) {
                 const def = StreamTextPrefs{};
                 s.prefs.applyStreamText(def);
                 try f.emit(.{ .set_stream_config = def });
@@ -1396,20 +1512,25 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
         const rep_lbl = s.local("Replay", "重播");
         const rep_w = try l.buttonWidth(c, rep_lbl, .play);
         rx -= rep_w;
-        if (try l.glassButton(c, m.id("stream.preview.replay"), rect(rx, head.y + 1, rep_w, 24), rep_lbl, .play, true)) {
+        if (try l.glassButton(c, m.id("stream.preview.replay"), rect(rx, head.y, rep_w, 28), rep_lbl, .play, true)) {
             pv.restart(c.now);
             c.requestFrame();
         }
         rx -= 6;
         const loop_lbl = s.local("Loop", "循环");
-        const loop_w = @ceil((try c.text.measure(loop_lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 14;
+        const loop_w = @ceil((try c.text.measure(loop_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 20;
         rx -= loop_w;
         if (rx > sx + 4) {
-            const lr = rect(rx, head.y + 2, loop_w, 22);
-            const lhit = try c.control(m.id("stream.preview.loop"), lr, true);
-            try c.border(lr, 11, pal.surface, pal.border_subtle, 1 / c.scale);
-            try ui.liquid.latch(c, m.id("stream.preview.loop"), lr, 11, pv.loop, lhit);
-            try c.labelWeight(lr, loop_lbl, 11, .medium, if (pv.loop) pal.accent else pal.text_muted, true);
+            const lr = rect(rx, head.y, loop_w, 28);
+            const loop_id = m.id("stream.preview.loop");
+            const lhit = try c.control(loop_id, lr, true);
+            {
+                const lp = try w.ButtonPress.begin(c, loop_id, lhit);
+                defer lp.apply(c, lr);
+                lp.trackPointer(c, lr);
+                try ui.glass.paintLiquidButtonEx(c, lr, w.ControlMetrics.radius(lr.h), if (pv.loop) .accent_subtle else .subtle, lhit.hovered, lhit.pressed, lhit.focused, false, lp.hover, lp.lean(c, lr), std.math.clamp(lp.amount, 0, 1), lp.light);
+                try c.labelWeight(lr.inset(.symmetric(10, 0)), loop_lbl, 11.5, .medium, if (pv.loop) pal.accent else if (lhit.hovered or lhit.pressed) pal.text else pal.text_muted, true);
+            }
             if (lhit.clicked) {
                 pv.loop = !pv.loop;
                 if (pv.loop) pv.restart(c.now);
@@ -1418,14 +1539,19 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
         }
         rx -= 6;
         const burst_lbl = if (pv.bursty) s.local("Bursty", "模拟抖动") else s.local("Steady", "匀速流");
-        const bw = @ceil((try c.text.measure(burst_lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 16;
+        const bw = @ceil((try c.text.measure(burst_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 20;
         rx -= bw;
         if (rx > sx + 4) {
-            const br = rect(rx, head.y + 2, bw, 22);
-            const bhit = try c.control(m.id("stream.preview.bursty"), br, true);
-            try c.border(br, 11, pal.surface, pal.border_subtle, 1 / c.scale);
-            try ui.liquid.latch(c, m.id("stream.preview.bursty"), br, 11, pv.bursty, bhit);
-            try c.labelWeight(br, burst_lbl, 11, .medium, if (pv.bursty) pal.accent else pal.text_muted, true);
+            const br = rect(rx, head.y, bw, 28);
+            const burst_id = m.id("stream.preview.bursty");
+            const bhit = try c.control(burst_id, br, true);
+            {
+                const bp = try w.ButtonPress.begin(c, burst_id, bhit);
+                defer bp.apply(c, br);
+                bp.trackPointer(c, br);
+                try ui.glass.paintLiquidButtonEx(c, br, w.ControlMetrics.radius(br.h), if (pv.bursty) .accent_subtle else .subtle, bhit.hovered, bhit.pressed, bhit.focused, false, bp.hover, bp.lean(c, br), std.math.clamp(bp.amount, 0, 1), bp.light);
+                try c.labelWeight(br.inset(.symmetric(10, 0)), burst_lbl, 11.5, .medium, if (pv.bursty) pal.accent else if (bhit.hovered or bhit.pressed) pal.text else pal.text_muted, true);
+            }
             if (bhit.clicked) {
                 pv.bursty = !pv.bursty;
                 pv.restart(c.now);
@@ -1638,13 +1764,15 @@ pub fn streamingTextSection(p: *l.Pane) !void {
     var sp = s.prefs.streamText();
     var changed = false;
 
-    // 1. Five transition effects as tactile liquid-glass chips (matching Theme picker).
+    // 1. Five transition effects as Liquid Glass traveling-lens chips (matching Theme picker).
     const active_eff = stream.Effect.parse(sp.effect);
+    const pal = c.palette;
     p.pad(14);
     var chip_row = p.row(34);
     var x = chip_row.x;
-    var chips: [stream.Effect.all.len]?w.Rect = @splat(null);
-    var inputs: [stream.Effect.all.len]w.Interaction = @splat(.{});
+    var tiles: [stream.Effect.all.len]w.Rect = undefined;
+    var ids: [stream.Effect.all.len]u64 = undefined;
+    var hits: [stream.Effect.all.len]w.Interaction = @splat(.{});
     for (stream.Effect.all, 0..) |eff, i| {
         const lbl = eff.label(is_zh);
         const sz = try c.text.measure(lbl, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
@@ -1653,38 +1781,50 @@ pub fn streamingTextSection(p: *l.Pane) !void {
             chip_row = p.row(34);
             x = chip_row.x;
         }
-        const chip = rect(x, chip_row.y, width, chip_row.h);
+        tiles[i] = rect(x, chip_row.y, width, chip_row.h);
+        ids[i] = w.childId(m.id("stream.effect"), i);
         x += width + 8;
-        if (chip.intersect(p.view).isEmpty()) continue;
-        chips[i] = chip;
-        const cid = w.childId(m.id("stream.effect"), i);
-        inputs[i] = try c.control(cid, chip, true);
-        if (inputs[i].clicked and eff != active_eff) {
-            sp.effect = eff.key();
+    }
+    const active_idx: usize = @backingInt(active_eff);
+    const all_bounds = tiles[0].united(tiles[stream.Effect.all.len - 1]);
+    if (!all_bounds.intersect(p.view).isEmpty()) {
+        const choice = try ui.liquid.choose(c, m.id("stream.effect.strip"), &tiles, active_idx, .{ .bar = true, .ids = &ids, .hits = &hits });
+        const selected = choice.index;
+        if (choice.activated and choice.changed) {
+            sp.effect = stream.Effect.all[selected].key();
             changed = true;
         }
-    }
-    const active_idx: usize = @backingInt(stream.Effect.parse(sp.effect));
-    for (stream.Effect.all, 0..) |_, i| {
-        const chip = chips[i] orelse continue;
-        if (i == active_idx) continue;
-        const cid = w.childId(m.id("stream.effect"), i);
-        const ht = try c.tween(w.childId(cid, 777), if (inputs[i].hovered) 1.0 else 0.0, 0.15, .softEase);
-        const bg = ui.theme.mix(l.glassTint(c.palette, 0.58, 0.52), l.glassTint(c.palette, 0.84, 0.64), ht);
-        const edge = ui.theme.mix(c.palette.border_subtle, c.palette.border_strong, ht);
-        try c.border(chip, 8, bg, edge, 1 / c.scale);
-    }
-    if (chips[active_idx]) |sel_chip| {
-        const pill_motion = try c.liquidPill(m.id("stream.effect.pill"), active_idx, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
-        var pill = pill_motion.bounds;
-        pill.x += p.body.x;
-        pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) try pill_motion.paint(c, pill, 8, 1);
-    }
-    for (stream.Effect.all, 0..) |eff, i| {
-        const chip = chips[i] orelse continue;
-        if (inputs[i].focused and c.focus_visible) try c.border(chip, 8, @splat(0), c.palette.focus, 1 / c.scale);
-        try c.labelWeight(chip, eff.label(is_zh), 12.5, .medium, if (i == active_idx) c.palette.text else c.palette.text_muted, true);
+        var lens = choice.lens;
+        lens.track_bounds = null;
+        const chip_rad: f32 = 17;
+        const raised = lens.raised(c);
+        const rest_k = 1 - raised;
+        for (tiles, hits, 0..) |chip, input, i| {
+            if (chip.intersect(p.view).isEmpty()) continue;
+            const face = 1 - lens.coverage(chip) * rest_k;
+            if (face <= 0.005) continue;
+            const first = c.scene.items.items.len;
+            const clip = c.scene.clips.items.len;
+            const ht = try c.tweenInteractive(w.childId(ids[i], 777), if (input.hovered and i != selected and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+            const bg = ui.theme.mix(l.glassTint(pal, 0.62, 0.42), l.glassTint(pal, 0.86, 0.58), ht);
+            const edge = ui.theme.mix(pal.border, pal.border_strong, ht);
+            try c.border(chip, chip_rad, bg, edge, 1 / c.scale);
+            if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
+        }
+        if (rest_k > 0.01 and !lens.bounds.intersect(p.view).isEmpty()) {
+            try lens.paintRest(c, lens.bounds, chip_rad, 1);
+            try c.border(lens.bounds, chip_rad, @splat(0), alpha(pal.border_strong, (if (pal.dark) @as(f32, 0.65) else 0.55) * rest_k), 1 / c.scale);
+        }
+        for (stream.Effect.all, tiles, hits, 0..) |eff, chip, input, i| {
+            if (chip.intersect(p.view).isEmpty()) continue;
+            const active = i == selected;
+            if (input.focused and c.focus_visible) try c.border(chip, chip_rad, @splat(0), pal.focus, 1 / c.scale);
+            const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
+            try c.labelWeight(chip, eff.label(is_zh), 12.5, weight, if (active or input.hovered) pal.text else pal.text_muted, true);
+        }
+        if (!lens.bounds.intersect(p.view).isEmpty()) {
+            try lens.paintTravelOverlay(c, lens.bounds, chip_rad, 1);
+        }
     }
 
     // Short caption describing the selected transition effect.
@@ -1715,7 +1855,7 @@ pub fn streamingTextSection(p: *l.Pane) !void {
     const smart_r = try p.flatRow(
         s.local("Smart per-content matching", "按内容智能匹配"),
         s.local("Use Decode / Pixel trail for code & tool output and Rise for titles while prose uses your chosen effect.", "对话正文使用所选动效，代码与工具输出自动采用字符解码/像素尾迹，标题采用轻盈上浮。"),
-        44,
+        w.ControlMetrics.switch_w,
         24,
         true,
     );
@@ -1728,7 +1868,7 @@ pub fn streamingTextSection(p: *l.Pane) !void {
     const wait_r = try p.flatRow(
         s.local("Waiting figure", "等待图形"),
         s.local("Show the Kephal mark where the reply will begin while waiting for the first token.", "等待首个字符时，在回复起始位置显示 Kephal 星环。"),
-        44,
+        w.ControlMetrics.switch_w,
         24,
         true,
     );

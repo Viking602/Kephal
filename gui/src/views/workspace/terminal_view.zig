@@ -1258,8 +1258,25 @@ fn paintBackdrop(c: *w.UiContext, r: w.Rect, appearance: Appearance, on_glass: b
     } else if (on_glass and appearance.bg_color == null) {
         backdrop[3] = ui.theme.glassTint(@min(backdrop[3], 0.78), c.palette.glass_level);
     }
-    if (!on_glass and backdrop[3] < 0.99 and c.palette.glass_level > 0.005)
-        try c.scene.backdropBlur(c.pixels(r), 0, ui.theme.glassBlur(6, c.palette.glass_level) * c.scale);
+    if (!on_glass and backdrop[3] < 0.99 and c.palette.glass_level > 0.005 and !ui.theme.system_high_contrast) {
+        const q = c.pixels(r);
+        var lens = ui.theme.regularGlass(c.palette, @min(q[2], q[3]), c.scale, backdrop, 0.50, @splat(0));
+        const raw_blur = ui.theme.glassBlur(6, c.palette.glass_level) * c.scale;
+        lens.blur = if (raw_blur <= 0.35 * c.scale) 0 else if (c.palette.glass_level <= 0.75) @max(@as(f32, 8.0), raw_blur) else raw_blur;
+        lens.lens[0] = @min(lens.lens[0], 12 * c.scale);
+        lens.lens[1] = lens.lens[0] * 1.45;
+        lens.lens[2] = 0;
+        const clear_u = ui.theme.glassClearMix(c.palette.glass_level);
+        const base_tone: [4]f32 = if (c.palette.dark) .{ 0.02, 0.98, 1.0, 1.12 } else .{ 0.0, 1.0, 1.0, 1.10 };
+        lens.tone = .{
+            std.math.lerp(base_tone[0], 0.0, clear_u),
+            std.math.lerp(base_tone[1], 1.0, clear_u),
+            1.0,
+            std.math.lerp(base_tone[3], 1.0, clear_u),
+        };
+        try c.scene.backdropGlassLens(q, 0, lens);
+        return;
+    }
     try c.box(r, 0, backdrop);
 }
 
@@ -1717,14 +1734,18 @@ fn paneBar(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
         if (pane.active) current = i;
     }
     const choice = try ui.liquid.choose(c, pane_tab_base_id, tiles, current, .{ .hits = hits, .bar = true });
-    try choice.lens.paint(c, choice.lens.bounds, 7, 1);
+    var lens = choice.lens;
+    lens.track_bounds = null;
+    try lens.paintRest(c, lens.bounds, 7, 1);
+    const hov_bg = ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045);
     for (s.panes, tiles, hits, 0..) |pane, tr_r, hit, i| {
         const active = choice.index == i;
-        if (!active and hit.hovered) try c.box(tr_r, 7, ui.glass.glassHoverBg(p));
+        if (!active and hit.hovered and c.pressed == null) try c.box(tr_r, 7, hov_bg);
         if (hit.focused and c.focus_visible) try c.border(tr_r, 7, @splat(0), p.focus, 1 / c.scale);
-        try c.label(tr_r.inset(.symmetric(6, 0)), if (pane.title.len > 0) pane.title else pane.id, 11.5, if (active) p.accent else p.text_muted, true);
+        try c.labelWeight(tr_r.inset(.symmetric(6, 0)), if (pane.title.len > 0) pane.title else pane.id, 11.5, if (active) .semibold else .medium, if (active or hit.hovered) p.text else p.text_muted, true);
         if (active and choice.activated and !pane.active) sink.emit(.{ .terminal_focus_pane = pane.id });
     }
+    try lens.paintTravelOverlay(c, lens.bounds, 7, 1);
 }
 
 fn emptyState(c: *w.UiContext, canvas: w.Rect, s: *State, sink: Sink) !void {
@@ -2076,12 +2097,12 @@ fn contextMenu(c: *w.UiContext, s: *State, sink: Sink) !void {
             const is_mac = builtin.os.tag == .macos;
             const has_sel = CellRange.selected(s) != null;
             const items = [_]w.RichMenuItem{
-                .{ .label = tr(s.language, "Copy", "复制"), .shortcut = if (is_mac) "⌘C" else "Ctrl+C", .enabled = has_sel },
-                .{ .label = tr(s.language, "Paste", "粘贴"), .shortcut = if (is_mac) "⌘V" else "Ctrl+Shift+V" },
-                .{ .label = tr(s.language, "Clear", "清屏"), .separator_before = true },
+                .{ .label = tr(s.language, "Copy", "复制"), .icon = .copy, .shortcut = if (is_mac) "⌘C" else "Ctrl+C", .enabled = has_sel },
+                .{ .label = tr(s.language, "Paste", "粘贴"), .icon = .clipboard, .shortcut = if (is_mac) "⌘V" else "Ctrl+Shift+V" },
+                .{ .label = tr(s.language, "Clear", "清屏"), .icon = .trash_2, .danger = true, .separator_before = true },
             };
             const pick = try w.richContextMenu(c, menu_id, w.rect(ctx_x, ctx_y, 1, 1), &items, &ctx_open, .{
-                .min_width = 160,
+                .min_width = 184,
                 .opened_this_frame = opened_now,
             });
             if (pick.changed) switch (pick.index) {

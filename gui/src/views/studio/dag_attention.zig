@@ -22,7 +22,7 @@ pub const node_cancel_id = g.id("dag.node.timeout.cancel");
 pub const node_field_id = g.id("dag.ed.soft_timeout");
 pub const workflow_field_id = g.id("dag.wf.soft_timeout");
 pub const max_notices = 3;
-pub const notice_h: f32 = 86;
+pub const notice_h: f32 = 96;
 
 /// One run that waits for the user to confirm a possible timeout.
 pub const Notice = struct { run_id: []const u8, attention: p.DAGRunAttention };
@@ -66,30 +66,35 @@ fn confirm(s: *studio.StudioState, run_id: []const u8, node_id: []const u8, canc
 pub fn paintNotices(c: *g.C, v: Rect, s: *studio.StudioState, notices: []const Notice) !void {
     if (notices.len == 0 or v.w < 280 or v.h < notice_h + 28) return;
     const lang = s.language;
+    const pal = c.palette;
     const w = @min(560, v.w - (if (v.w >= 460) @as(f32, 210) else 28));
     var y = v.bottom() - 14;
     for (notices, 0..) |n, i| {
         y -= notice_h;
         if (y < v.y + 56) break;
         const r = rect(v.x + 14, y, w, notice_h);
-        y -= 8;
+        y -= 10;
         try c.region(g.w.childId(notice_region_id, i), r, false, .default);
-        try c.border(r, 10, c.palette.warning_surface, c.palette.warning, 1);
+        try g.w.paintFloatingGlass(c, r, 14, true);
+        try c.border(r, 14, g.theme.withAlpha(pal.warning, if (pal.dark) 0.10 else 0.06), g.theme.withAlpha(pal.warning, 0.45), 1);
+        const badge_r = rect(r.x + 12, r.y + 10, 22, 22);
+        try c.box(badge_r, 11, g.theme.withAlpha(pal.warning, if (pal.dark) 0.20 else 0.14));
+        try c.icon(.alert_triangle, badge_r.inset(.all(4.5)), pal.warning);
         const att = n.attention;
         const run_short = n.run_id[0..@min(10, n.run_id.len)];
         const title = try std.fmt.allocPrint(c.temp(), "{s} · {s} · {s} {s}", .{ tr(lang, "Possible timeout", "可能超时"), att.node_id, tr(lang, "run", "运行"), run_short });
-        try c.labelWeight(rect(r.x + 12, r.y + 8, r.w - 24, 20), title, 12.5, .semibold, c.palette.warning, false);
+        try c.labelWeight(rect(badge_r.right() + 8, r.y + 10, @max(0, r.right() - badge_r.right() - 20), 22), title, 12.5, .semibold, pal.text, false);
         const elapsed_min = @divTrunc(@max(0, att.elapsed_sec), 60);
         const soft_min = @divTrunc(@max(0, att.soft_timeout_sec), 60);
         const detail = if (lang == .zh_CN)
             try std.fmt.allocPrint(c.temp(), "已运行 {d} 分钟，超过 {d} 分钟软超时。该轮次仍在运行。", .{ elapsed_min, soft_min })
         else
             try std.fmt.allocPrint(c.temp(), "Running {d} min, past the {d} min soft timeout. The turn still runs.", .{ elapsed_min, soft_min });
-        try c.label(rect(r.x + 12, r.y + 28, r.w - 24, 18), detail, 11.5, c.palette.text, false);
-        const bw = @min(150, (r.w - 30) / 2);
-        if (try g.button(c, g.w.childId(notice_continue_id, i), rect(r.x + 12, r.y + 50, bw, 28), tr(lang, "Continue waiting", "继续等待"), .primary))
+        try c.labelStyled(rect(r.x + 14, r.y + 36, r.w - 28, 18), detail, .{ .px = 11.5, .color = pal.text_muted, .tnum = true });
+        const bw = @min(150, (r.w - 36) / 2);
+        if (try g.button(c, g.w.childId(notice_continue_id, i), rect(r.x + 14, r.y + 58, bw, 28), tr(lang, "Continue waiting", "继续等待"), .primary))
             confirm(s, n.run_id, att.node_id, false);
-        if (try g.button(c, g.w.childId(notice_cancel_id, i), rect(r.x + 18 + bw, r.y + 50, bw, 28), tr(lang, "Cancel turn", "取消轮次"), .danger))
+        if (try g.button(c, g.w.childId(notice_cancel_id, i), rect(r.x + 22 + bw, r.y + 58, bw, 28), tr(lang, "Cancel turn", "取消轮次"), .danger))
             confirm(s, n.run_id, att.node_id, true);
     }
 }

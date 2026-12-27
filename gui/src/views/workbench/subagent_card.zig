@@ -387,19 +387,30 @@ fn workerData(f: *const b.Frame, task: b.p.Task) SubagentData {
 }
 
 pub const BrandList = struct {
-    ids: [3][]const u8 = @splat(""),
-    len: usize = 0,
+    ids: [3]b.p.RuntimeBrand = @splat(.unknown),
+    len: u8 = 0,
 
-    pub fn add(list: *BrandList, runtime: []const u8, unique: bool) void {
-        const id = b.p.canonicalRuntimeId(runtime);
+    pub fn add(list: *BrandList, brand: b.p.RuntimeBrand, unique: bool) void {
         if (unique) for (list.ids[0..list.len]) |other| {
-            if (b.same(other, id)) return;
+            if (other == brand) return;
         };
         if (list.len == list.ids.len) return;
-        list.ids[list.len] = id;
+        list.ids[list.len] = brand;
         list.len += 1;
     }
 };
+
+test "compact brands preserve alias deduplication, duplicates in avatars and the unknown icon" {
+    var brands: BrandList = .{};
+    for ([_][]const u8{ "openai", "Codex", "other", "OC", "pi" }) |name|
+        brands.add(b.p.RuntimeBrand.parse(name), true);
+    try std.testing.expectEqualSlices(b.p.RuntimeBrand, &.{ .codex, .unknown, .opencode }, brands.ids[0..brands.len]);
+    try std.testing.expectEqualStrings("", brands.ids[1].id());
+    var avatars: BrandList = .{};
+    avatars.add(.agy, false);
+    avatars.add(.agy, false);
+    try std.testing.expectEqualSlices(b.p.RuntimeBrand, &.{ .agy, .agy }, avatars.ids[0..avatars.len]);
+}
 
 pub fn paintBrand(c: *b.C, runtime: []const u8, area: b.R) !void {
     if (area.intersect(c.layer.clip).isEmpty()) return;
@@ -457,6 +468,30 @@ pub fn identity(a: A, data: SubagentData, s: *const b.WorkbenchState) !Identity 
 
 pub const DrawerState = struct {
     open: bool = false,
+    /// Floating Liquid Glass status & progress modal opened by clicking a subagent
+    /// node in the sidebar tree (or a delegation row in chat).
+    modal_open: bool = false,
+    modal_key: u64 = 0,
+    modal_parent_buf: [160]u8 = undefined,
+    modal_parent_len: usize = 0,
+    modal_child_buf: [160]u8 = undefined,
+    modal_child_len: usize = 0,
+    modal_native_run_buf: [160]u8 = undefined,
+    modal_native_run_len: usize = 0,
+    modal_label_buf: [192]u8 = undefined,
+    modal_label_len: usize = 0,
+    modal_runtime_buf: [48]u8 = undefined,
+    modal_runtime_len: usize = 0,
+    modal_model_buf: [128]u8 = undefined,
+    modal_model_len: usize = 0,
+    modal_effort_buf: [32]u8 = undefined,
+    modal_effort_len: usize = 0,
+    modal_parent_title_buf: [160]u8 = undefined,
+    modal_parent_title_len: usize = 0,
+    modal_scroll_y: f32 = 0,
+    modal_content_h: f32 = 0,
+    modal_following_bottom: bool = true,
+    modal_last_key: u64 = 0,
     /// Zero means the directory, including when only one child exists.
     selected_key: u64 = 0,
     highlighted_key: u64 = 0,
@@ -493,6 +528,35 @@ pub const DrawerState = struct {
 
     pub fn wantedChildThread(self: *const DrawerState) []const u8 {
         return self.wanted_child_thread_buf[0..self.wanted_child_thread_len];
+    }
+
+    pub fn modalParentThread(self: *const DrawerState) []const u8 {
+        return self.modal_parent_buf[0..self.modal_parent_len];
+    }
+
+    pub fn modalChildThread(self: *const DrawerState) []const u8 {
+        return self.modal_child_buf[0..self.modal_child_len];
+    }
+
+    pub fn modalNativeRun(self: *const DrawerState) []const u8 {
+        return self.modal_native_run_buf[0..self.modal_native_run_len];
+    }
+
+    pub fn isInspecting(self: *const DrawerState, key: u64, child_thread_id: []const u8) bool {
+        if (!self.modal_open) return false;
+        if (key != 0 and self.modal_key == key) return true;
+        return child_thread_id.len > 0 and b.same(self.modalChildThread(), child_thread_id);
+    }
+
+    pub fn closeModal(self: *DrawerState) void {
+        self.modal_open = false;
+        if (!self.open) self.setWantedChildThread("");
+    }
+
+    fn copyBuf(dst: []u8, len_out: *usize, src: []const u8) void {
+        const n = @min(src.len, dst.len);
+        if (n > 0) @memcpy(dst[0..n], src[0..n]);
+        len_out.* = n;
     }
 
     pub fn setWantedChildThread(self: *DrawerState, id: []const u8) void {
@@ -550,7 +614,9 @@ pub const DrawerState = struct {
 
     pub fn setOpen(self: *DrawerState, open: bool) void {
         if (!open) {
-            self.showList();
+            if (self.selected_key != 0) self.highlighted_key = self.selected_key;
+            self.selected_key = 0;
+            if (!self.modal_open) self.setWantedChildThread("");
             self.highlighted_key = 0;
             self.preferred_run_hash = 0;
             self.reveal_row = false;
@@ -560,6 +626,15 @@ pub const DrawerState = struct {
     }
 
     pub fn resetForThreadSwitch(self: *DrawerState) void {
+        self.modal_open = false;
+        self.modal_key = 0;
+        self.modal_parent_len = 0;
+        self.modal_child_len = 0;
+        self.modal_native_run_len = 0;
+        self.modal_scroll_y = 0;
+        self.modal_content_h = 0;
+        self.modal_last_key = 0;
+        self.modal_following_bottom = true;
         self.setOpen(false);
         self.stats_generation = null;
         self.clearDrafts(self.followup_input.allocator);
@@ -1212,7 +1287,7 @@ fn paintFollowupComposer(f: *b.Frame, box: b.R, child: b.p.Thread, active_run: ?
 pub fn paintPanel(f: *b.Frame, panel: b.R) !void {
     const c = f.c;
     const d = &f.s.subagent_drawer;
-    d.setWantedChildThread("");
+    if (!d.modal_open) d.setWantedChildThread("");
     if (panel.isEmpty()) return;
 
     const prev_clip = c.layer.clip;
@@ -1277,8 +1352,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
 
     try c.region(b.id("subagent.drawer.bg"), panel, false, .default);
     if (layout.bottom) {
-        try c.box(panel, 0, p.panel_opaque);
-        try c.box(rect(panel.x, panel.y, panel.w, 1), 0, b.ui.theme.withAlpha(b.ui.glass.liquidGlassBorder(p), 0.75));
+        try b.ui.glass.paintOverlayGlass(c, panel, 14, .popover);
     } else {
         try b.ui.glass.paintIslandGlass(c, panel, 14, .right_island);
     }
@@ -1500,6 +1574,580 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
             const note = f.s.tr("Read-only · No linked chat", "只读记录 · 未关联独立会话");
             try c.label(rect(panel.x + 12, panel.bottom() - 34, panel.w - 24, 26), note, 11.5, p.text_subtle, true);
         }
+    }
+}
+
+/// Opens the live Subagent Status & Progress Modal directly for a sidebar tree node
+/// (works for both active and non-active parent sessions without switching threads).
+pub fn openModalForNode(f: *b.Frame, node: b.sidebar_subagent_tree.Node) void {
+    const d = &f.s.subagent_drawer;
+    const changing = d.modal_key != node.key or !b.same(d.modalChildThread(), node.child_thread_id);
+    d.modal_open = true;
+    d.modal_key = node.key;
+    DrawerState.copyBuf(&d.modal_parent_buf, &d.modal_parent_len, node.parent_thread_id);
+    DrawerState.copyBuf(&d.modal_child_buf, &d.modal_child_len, node.child_thread_id);
+    DrawerState.copyBuf(&d.modal_native_run_buf, &d.modal_native_run_len, node.native_run_id);
+    DrawerState.copyBuf(&d.modal_label_buf, &d.modal_label_len, node.label);
+    DrawerState.copyBuf(&d.modal_runtime_buf, &d.modal_runtime_len, node.runtime);
+    DrawerState.copyBuf(&d.modal_model_buf, &d.modal_model_len, node.model);
+    DrawerState.copyBuf(&d.modal_effort_buf, &d.modal_effort_len, node.effort);
+    DrawerState.copyBuf(&d.modal_parent_title_buf, &d.modal_parent_title_len, node.parent_title);
+    if (changing) {
+        d.modal_scroll_y = 0;
+        d.modal_content_h = 0;
+        d.modal_following_bottom = true;
+        d.modal_last_key = 0;
+    }
+    armModalWantedThread(f, node.child_thread_id, node.native_run_id, node.status == .running or node.status == .waiting);
+}
+
+/// Opens the live Subagent Status & Progress Modal for a delegation item key in the active chat.
+pub fn openModalForKey(f: *b.Frame, key: u64) void {
+    if (f.s.side.subagent_tree.findNode(key, "")) |node| {
+        openModalForNode(f, node);
+        return;
+    }
+    const items = collectItems(f, f.c.temp()) catch return;
+    for (items) |it| {
+        if (it.key != key) continue;
+        const is_codex_native = if (it.entry_index) |ei|
+            (t.nameIs(f.store.timeline[ei].Title, "subAgentActivity") or t.nameIs(f.store.timeline[ei].Title, "collab:spawnAgent"))
+        else
+            false;
+        openModalForNode(f, .{
+            .key = it.key,
+            .parent_thread_id = f.store.active_thread,
+            .parent_title = b.fallback(f.thread.Title, f.s.tr("New thread", "新会话")),
+            .child_thread_id = it.data.thread_id,
+            .native_run_id = if (is_codex_native and childThread(f, it.data.thread_id) == null) it.parent_run_id else "",
+            .entry_index = it.entry_index,
+            .runtime = b.fallback(it.data.runtime, f.thread.Runtime),
+            .label = it.label,
+            .role = it.data.role,
+            .model = it.data.model,
+            .effort = it.data.effort,
+            .prompt = it.data.prompt,
+            .summary = it.data.summary,
+            .started_at = it.data.started_at,
+            .ended_at = it.data.ended_at,
+            .run_id = it.data.run_id,
+            .step_count = it.data.step_count,
+            .status = it.data.status,
+        });
+        return;
+    }
+}
+
+fn findThreadAny(f: *const b.Frame, id: []const u8) ?b.p.Thread {
+    if (id.len == 0) return null;
+    for (f.snap.Threads orelse &.{}) |th| {
+        if (b.same(th.ID, id)) return th;
+    }
+    return null;
+}
+
+fn armModalWantedThread(f: *const b.Frame, child_id: []const u8, native_run_id: []const u8, running: bool) void {
+    const d = &f.s.subagent_drawer;
+    if (child_id.len == 0 or b.same(child_id, f.store.active_thread)) {
+        d.setWantedChildThread("");
+        return;
+    }
+    if (findThreadAny(f, child_id) != null) {
+        d.setWantedChildThread(child_id);
+        return;
+    }
+    if (native_run_id.len > 0 and native_run_id.len <= d.native_run_buf.len) {
+        d.setWantedChildThread(child_id);
+        @memcpy(d.native_run_buf[0..native_run_id.len], native_run_id);
+        d.native_run_len = native_run_id.len;
+        d.native_running = running;
+    } else {
+        d.setWantedChildThread("");
+    }
+}
+
+fn formatModalDuration(f: *const b.Frame, started_at: []const u8, ended_at: []const u8, running: bool) ![]const u8 {
+    const start_sec = b.sidebar.parseIsoUnix(started_at) orelse return "";
+    const end_sec: i64 = if (running)
+        f.s.now_unix
+    else if (ended_at.len >= 10)
+        (b.sidebar.parseIsoUnix(ended_at) orelse f.s.now_unix)
+    else
+        return "";
+    if (end_sec <= 0 or end_sec < start_sec) return "";
+    const secs: u64 = @intCast(end_sec - start_sec);
+    const en = f.s.language == .en;
+    if (secs < 60) return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}s", .{secs})
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d} 秒", .{secs});
+    const mins = secs / 60;
+    const rem = secs % 60;
+    if (mins < 60) return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}m {d:0>2}s", .{ mins, rem })
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d} 分 {d:0>2} 秒", .{ mins, rem });
+    return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}h {d:0>2}m", .{ mins / 60, mins % 60 })
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d} 小时 {d:0>2} 分", .{ mins / 60, mins % 60 });
+}
+
+fn countConversationSteps(entries: []const b.p.Entry) usize {
+    var count: usize = 0;
+    for (entries) |e| {
+        if (b.same(e.Kind, "tool") or b.same(e.Kind, "subagent") or b.same(e.Kind, "reasoning") or b.same(e.Kind, "thinking")) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn latestProgressPhrase(f: *const b.Frame, entries: []const b.p.Entry, status: Status, summary: []const u8) ![]const u8 {
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const e = entries[i];
+        if (status == .running) {
+            if (b.same(e.Kind, "tool") or b.same(e.Kind, "subagent")) {
+                const info = t.classifyIn(f.c.temp(), e) catch continue;
+                const verb = if (f.s.language == .en) info.verb_en else info.verb_zh;
+                const detail = if (verb.len > 0 and info.target.len > 0)
+                    try std.fmt.allocPrint(f.c.temp(), "{s} {s}", .{ verb, t.firstLine(info.target) })
+                else
+                    b.fallback(t.firstLine(info.target), b.fallback(verb, e.Title));
+                if (detail.len > 0) {
+                    return if (f.s.language == .en)
+                        std.fmt.allocPrint(f.c.temp(), "Working · {s}", .{detail})
+                    else
+                        std.fmt.allocPrint(f.c.temp(), "正在执行 · {s}", .{detail});
+                }
+            } else if (b.same(e.Kind, "reasoning") or b.same(e.Kind, "thinking")) {
+                return f.s.tr("Thinking through the next step…", "正在思考下一步…");
+            }
+        }
+    }
+    return switch (status) {
+        .running => f.s.tr("Subagent is running live…", "子代理正在实时执行…"),
+        .waiting => f.s.tr("Waiting for input or sub-task…", "等待输入或子任务返回…"),
+        .completed => f.s.tr("Completed cleanly · slot released", "已完成 · 运行槽位已释放"),
+        .failed => blk: {
+            const detail = t.firstLine(summary);
+            break :blk if (detail.len > 0) detail else f.s.tr("Subagent execution failed", "子代理执行失败");
+        },
+        .interrupted => f.s.tr("Stopped before completion", "已停止执行"),
+    };
+}
+
+const modal_id = b.id("subagent.live.modal");
+
+/// Paints the floating Liquid Glass modal window showing real-time status, progress,
+/// step stream, and follow-up controls for the clicked subagent.
+pub fn paintModal(f: *b.Frame, viewport: b.R) !void {
+    const c = f.c;
+    const d = &f.s.subagent_drawer;
+    const margin_x: f32 = if (viewport.w < 540) 14 else 32;
+    const margin_y: f32 = if (viewport.h < 460) 14 else 34;
+    const mw = std.math.clamp(viewport.w - margin_x * 2, @min(380, @max(0, viewport.w - 20)), 780);
+    const mh = std.math.clamp(viewport.h - margin_y * 2, @min(340, @max(0, viewport.h - 20)), 660);
+    const modal_r = rect(viewport.x + (viewport.w - mw) * 0.5, viewport.y + (viewport.h - mh) * 0.5, mw, mh);
+
+    const res = try b.w.glassModal(c, viewport, modal_r, .{
+        .id = modal_id,
+        .open = &d.modal_open,
+        .radius = 14,
+        .motion = .dialog,
+        .dialog_material = true,
+        .dismiss_outside = true,
+        .content = paintModalContent,
+    });
+    if (res.dismissed or (!d.modal_open and !d.open)) {
+        if (!d.open) d.setWantedChildThread("");
+    }
+}
+
+fn paintModalContent(c: *b.C, panel: b.R) !void {
+    const f = b.Frame.get(c);
+    const d = &f.s.subagent_drawer;
+    const p = c.palette;
+    if (panel.isEmpty()) return;
+
+    // Resolve live node from sidebar tree (works across ALL sessions!) and active-chat SideItem if present.
+    const live_node = f.s.side.subagent_tree.findNode(d.modal_key, d.modalChildThread());
+    const active_items = if (b.same(d.modalParentThread(), f.store.active_thread) or d.modalParentThread().len == 0)
+        (collectItems(f, c.temp()) catch &.{})
+    else
+        &.{};
+    var matched_side: ?SideItem = null;
+    for (active_items) |it| {
+        if (it.key == d.modal_key or (d.modalChildThread().len > 0 and b.same(it.data.thread_id, d.modalChildThread()))) {
+            matched_side = it;
+            break;
+        }
+    }
+
+    const child_id = if (live_node) |n|
+        b.fallback(n.child_thread_id, d.modalChildThread())
+    else if (matched_side) |si|
+        b.fallback(si.data.thread_id, d.modalChildThread())
+    else
+        d.modalChildThread();
+    const native_run = if (live_node) |n|
+        b.fallback(n.native_run_id, d.modalNativeRun())
+    else
+        d.modalNativeRun();
+    const child_th = findThreadAny(f, child_id);
+    const child_run = if (child_th) |th| activeChildRun(f, th.ID) else null;
+
+    var data = SubagentData{
+        .runtime = if (live_node) |n| b.fallback(n.runtime, d.modal_runtime_buf[0..d.modal_runtime_len]) else if (matched_side) |si| si.data.runtime else d.modal_runtime_buf[0..d.modal_runtime_len],
+        .name = if (live_node) |n| b.fallback(n.label, d.modal_label_buf[0..d.modal_label_len]) else if (matched_side) |si| si.label else d.modal_label_buf[0..d.modal_label_len],
+        .role = if (live_node) |n| n.role else if (matched_side) |si| si.data.role else "",
+        .model = if (live_node) |n| b.fallback(n.model, d.modal_model_buf[0..d.modal_model_len]) else if (matched_side) |si| si.data.model else d.modal_model_buf[0..d.modal_model_len],
+        .effort = if (live_node) |n| b.fallback(n.effort, d.modal_effort_buf[0..d.modal_effort_len]) else if (matched_side) |si| si.data.effort else d.modal_effort_buf[0..d.modal_effort_len],
+        .status = if (child_run != null) .running else if (matched_side) |si| si.data.status else if (live_node) |n| n.status else .completed,
+        .step_count = if (matched_side) |si| si.data.step_count else if (live_node) |n| n.step_count else 0,
+        .steps = if (matched_side) |si| si.data.steps else &.{},
+        .prompt = if (matched_side) |si| si.data.prompt else if (live_node) |n| n.prompt else "",
+        .summary = if (matched_side) |si| si.data.summary else if (live_node) |n| n.summary else "",
+        .started_at = if (child_run) |run| b.fallback(run.StartedAt, run.CreatedAt) else if (matched_side) |si| si.data.started_at else if (live_node) |n| n.started_at else "",
+        .ended_at = if (child_run != null) "" else if (matched_side) |si| si.data.ended_at else if (live_node) |n| n.ended_at else "",
+        .thread_id = child_id,
+        .run_id = if (child_run) |run| run.ID else if (live_node) |n| n.run_id else "",
+    };
+    if (child_th) |th| {
+        if (th.Runtime.len > 0) data.runtime = th.Runtime;
+        if (th.Model.len > 0) data.model = th.Model;
+        if (th.Effort.len > 0) data.effort = th.Effort;
+        if (data.name.len == 0) data.name = usableName(th.Title);
+    }
+
+    const rt = b.fallback(data.runtime, f.thread.Runtime);
+    const is_running = data.status == .running or child_run != null;
+    if (d.modal_open) armModalWantedThread(f, child_id, native_run, is_running or data.status == .waiting);
+
+    const synthetic_item = SideItem{
+        .key = if (d.modal_key != 0) d.modal_key else b.id("subagent.modal.anon"),
+        .data = data,
+        .label = b.fallback(data.name, b.chat.assistantName(b.p.canonicalRuntimeId(rt)) orelse f.s.tr("Subagent", "子代理")),
+        .entry_index = if (matched_side) |si| si.entry_index else if (live_node) |n| n.entry_index else null,
+        .parent_run_id = native_run,
+    };
+
+    try c.scene.pushClip(c.pixels(panel.inset(.all(1))), 13 * c.scale);
+    defer c.scene.popClip() catch unreachable;
+
+    // ── Header Bar (58 DIP) ──────────────────────────────────────────────────
+    const hdr_h: f32 = 58;
+    const head = rect(panel.x + 18, panel.y, @max(0, panel.w - 36), hdr_h);
+    var actions_left = head.right();
+
+    // Trailing 28×28 hover-only icon-only Close button (matching Atelier Settings chrome, no "Esc" label).
+    const close_r = rect(actions_left - 28, head.y + (hdr_h - 28) * 0.5, 28, 28);
+    {
+        const cid = b.id("subagent.modal.close");
+        const hit = try c.control(cid, close_r, true);
+        const press = try b.w.ButtonPress.begin(c, cid, hit);
+        defer press.apply(c, close_r);
+        press.trackPointer(c, close_r);
+        try b.ui.glass.paintHoverLiquidButton(c, close_r, b.w.ControlMetrics.radius(close_r.h), .subtle, hit.hovered, hit.pressed, hit.focused, false, false, press.hover, press.lean(c, close_r), std.math.clamp(press.amount, 0, 1), press.light);
+        try c.icon(.x, b.live_shimmer.centered(close_r, 15), if (hit.hovered or hit.pressed) p.text else p.text_muted);
+        if (hit.hovered) try b.w.tooltip(c, close_r, f.s.tr("Close", "关闭"));
+        if (hit.clicked) {
+            d.closeModal();
+            c.requestFrame();
+            return;
+        }
+    }
+    actions_left = close_r.x - 6;
+
+    // Open in main view button when backed by a persisted child thread.
+    if (child_th) |th| {
+        const open_r = rect(actions_left - 28, head.y + (hdr_h - 28) * 0.5, 28, 28);
+        const oid = b.id("subagent.modal.open_main");
+        const hit = try c.control(oid, open_r, true);
+        const press = try b.w.ButtonPress.begin(c, oid, hit);
+        defer press.apply(c, open_r);
+        press.trackPointer(c, open_r);
+        try b.ui.glass.paintHoverLiquidButton(c, open_r, b.w.ControlMetrics.radius(open_r.h), .subtle, hit.hovered, hit.pressed, hit.focused, false, false, press.hover, press.lean(c, open_r), std.math.clamp(press.amount, 0, 1), press.light);
+        try c.icon(.external_link, b.live_shimmer.centered(open_r, 14), if (hit.hovered or hit.pressed) p.text else p.text_muted);
+        if (hit.hovered) try b.w.tooltip(c, open_r, f.s.tr("Open as full session", "作为完整会话打开"));
+        if (hit.clicked) {
+            try f.emit(.{ .select_thread = .{ .project = th.ProjectID, .thread = th.ID } });
+            d.closeModal();
+            c.requestFrame();
+            return;
+        }
+        actions_left = open_r.x - 6;
+    }
+
+    // Locate in parent chat when viewing the active thread's subagent.
+    if (synthetic_item.entry_index) |ei| {
+        if (b.same(d.modalParentThread(), f.store.active_thread) or d.modalParentThread().len == 0) {
+            const loc_r = rect(actions_left - 28, head.y + (hdr_h - 28) * 0.5, 28, 28);
+            const lid = b.id("subagent.modal.jump");
+            const hit = try c.control(lid, loc_r, true);
+            const press = try b.w.ButtonPress.begin(c, lid, hit);
+            defer press.apply(c, loc_r);
+            press.trackPointer(c, loc_r);
+            try b.ui.glass.paintHoverLiquidButton(c, loc_r, b.w.ControlMetrics.radius(loc_r.h), .subtle, hit.hovered, hit.pressed, hit.focused, false, false, press.hover, press.lean(c, loc_r), std.math.clamp(press.amount, 0, 1), press.light);
+            try c.icon(.locate_fixed, b.live_shimmer.centered(loc_r, 14), if (hit.hovered or hit.pressed) p.text else p.text_muted);
+            if (hit.hovered) try b.w.tooltip(c, loc_r, f.s.tr("Locate in parent session", "定位到主会话"));
+            if (hit.clicked) {
+                jumpToEntry(f, ei);
+                d.closeModal();
+                c.requestFrame();
+                return;
+            }
+            actions_left = loc_r.x - 6;
+        }
+    }
+
+    // Stop button when a live child run is active.
+    if (child_run) |run| {
+        const stop_lbl = f.s.tr("Stop", "停止");
+        const sw = 28 + try b.textWidth(c, stop_lbl, 12, .medium);
+        const stop_r = rect(actions_left - sw, head.y + (hdr_h - 28) * 0.5, sw, 28);
+        const sid = b.id("subagent.modal.stop");
+        const hit = try c.control(sid, stop_r, true);
+        const bg = if (hit.hovered) b.ui.theme.withAlpha(p.fail_accent, 0.22) else b.ui.theme.withAlpha(p.fail_accent, 0.13);
+        try c.border(stop_r, 8, bg, b.ui.theme.withAlpha(p.fail_accent, 0.42), 1);
+        try c.icon(.square, rect(stop_r.x + 9, stop_r.y + 9, 10, 10), p.fail_accent);
+        try c.labelWeight(rect(stop_r.x + 22, stop_r.y, sw - 28, stop_r.h), stop_lbl, 12, .medium, p.fail_accent, false);
+        if (hit.clicked) {
+            try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
+            c.requestFrame();
+        }
+        actions_left = stop_r.x - 8;
+    }
+
+    // Left avatar + title + inline status pill + model/parent subtitle.
+    const avatar_r = rect(head.x, head.y + (hdr_h - 32) * 0.5, 32, 32);
+    if (is_running) {
+        try paintSubagentAvatar(f, avatar_r, rt, !c.scheduler.reduce_motion);
+    } else {
+        try c.border(avatar_r, 10, b.ui.glass.glassControlBg(p, false), p.border_subtle, 1);
+        try paintBrand(c, rt, b.live_shimmer.centered(avatar_r, 17));
+    }
+
+    const sm = statusMeta(f, if (is_running) .running else data.status);
+    const pill_w = 22 + try b.textWidth(c, sm.label, 11, .medium);
+    const text_x = avatar_r.right() + 12;
+    const text_avail = @max(0, actions_left - text_x - 8);
+    const title_max_w = @max(40, text_avail - pill_w - 8);
+    const title_nat_w = try b.textWidth(c, synthetic_item.label, 14.5, .semibold);
+    const title_w = @min(title_max_w, title_nat_w + 2);
+    try c.labelStyled(rect(text_x, head.y + 10, title_w, 20), synthetic_item.label, .{
+        .px = 14.5,
+        .weight = .semibold,
+        .color = p.text,
+        .ellipsis = true,
+    });
+    if (text_x + title_w + 8 + pill_w <= actions_left) {
+        const pill_r = rect(text_x + title_w + 8, head.y + 10, pill_w, 20);
+        try c.border(
+            pill_r,
+            10,
+            b.ui.theme.withAlpha(sm.color, if (p.dark) 0.16 else 0.11),
+            b.ui.theme.withAlpha(sm.color, if (p.dark) 0.36 else 0.28),
+            1,
+        );
+        try c.box(rect(pill_r.x + 7, pill_r.y + 7, 6, 6), 3, sm.color);
+        try c.labelWeight(rect(pill_r.x + 16, pill_r.y, pill_w - 20, pill_r.h), sm.label, 11, .medium, sm.color, false);
+    }
+
+    const model_label = try runtimeLabel(f, data);
+    const parent_title = if (live_node) |n| n.parent_title else d.modal_parent_title_buf[0..d.modal_parent_title_len];
+    const sub_line = if (model_label.len > 0 and parent_title.len > 0)
+        try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ model_label, parent_title })
+    else
+        b.fallback(model_label, parent_title);
+    if (sub_line.len > 0) {
+        try c.labelStyled(rect(text_x, head.y + 32, text_avail, 17), sub_line, .{
+            .px = 11.5,
+            .color = p.text_muted,
+            .ellipsis = true,
+        });
+    }
+
+    var y = head.bottom();
+    try c.box(rect(panel.x + 14, y, @max(0, panel.w - 28), 1), 0, p.border_subtle);
+    y += 1;
+
+    // Resolve live entries first so the real-time status & progress strip shows accurate step count and active phase.
+    const side_entries = try resolveSideEntries(f, c.temp(), synthetic_item);
+    const step_count = @max(data.step_count, countConversationSteps(side_entries));
+
+    // ── Real-Time Status & Progress Strip (36 DIP) ───────────────────────────
+    const strip_h: f32 = 36;
+    const strip = rect(panel.x + 1, y, @max(0, panel.w - 2), strip_h);
+    try c.box(strip, 0, b.ui.theme.withAlpha(p.text, if (p.dark) 0.025 else 0.018));
+
+    const dur_str = try formatModalDuration(f, data.started_at, data.ended_at, is_running);
+    if (is_running and f.store.connected) c.scheduleRefresh(1.0);
+    const step_str = if (step_count > 0)
+        (if (f.s.language == .en)
+            try std.fmt.allocPrint(c.temp(), "{d} step{s}", .{ step_count, if (step_count == 1) "" else "s" })
+        else
+            try std.fmt.allocPrint(c.temp(), "{d} 步", .{step_count}))
+    else
+        "";
+    var metrics_right = strip.right() - 18;
+    if (dur_str.len > 0) {
+        const dw = try b.tnumWidth(c, dur_str, 11.5, .medium);
+        try b.composer.drawTnumLabel(c, rect(metrics_right - dw - 2, strip.y, dw + 2, strip_h - 2), dur_str, 11.5, .medium, false, if (is_running) p.run_accent else p.text_muted);
+        metrics_right -= dw + 14;
+    }
+    if (step_str.len > 0) {
+        const sw = try b.tnumWidth(c, step_str, 11.5, .medium);
+        const badge_r = rect(metrics_right - sw - 14, strip.y + 7, sw + 14, 20);
+        try c.border(badge_r, 6, b.ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045), b.ui.theme.withAlpha(p.border_subtle, 0.7), 1);
+        try b.composer.drawTnumLabel(c, badge_r, step_str, 11, .medium, true, p.text_muted);
+        metrics_right = badge_r.x - 10;
+    }
+
+    const phase_dot_x = strip.x + 22;
+    const phase_dot_y = strip.y + (strip_h - 2) * 0.5;
+    try b.live_shimmer.paintPulseDot(f, phase_dot_x, phase_dot_y, 3.25, sm.color, is_running and f.store.connected);
+    const phase_text = try latestProgressPhrase(f, side_entries, if (is_running) .running else data.status, data.summary);
+    try c.labelStyled(rect(phase_dot_x + 11, strip.y, @max(0, metrics_right - (phase_dot_x + 11)), strip_h - 2), phase_text, .{
+        .px = 12,
+        .weight = .medium,
+        .color = if (is_running or data.status == .failed) p.text else p.text_muted,
+        .ellipsis = true,
+    });
+
+    // 2px bottom progress accent rail (indeterminate crystal glide while running; settled hairline when done).
+    const rail_r = rect(strip.x, strip.bottom() - 2, strip.w, 2);
+    try c.box(rail_r, 0, b.ui.theme.withAlpha(p.border_subtle, 0.55));
+    if (is_running and f.store.connected) {
+        if (c.scheduler.reduce_motion or c.paused()) {
+            try c.box(rail_r, 0, b.ui.theme.withAlpha(p.run_accent, 0.55));
+        } else {
+            c.animateSubtle();
+            const cycle: f32 = @floatCast(@mod(b.live_shimmer.indicatorTime(f, c.workbench_time), 1.45) / 1.45);
+            const seg_w = rail_r.w * 0.34;
+            const travel = rail_r.w + seg_w;
+            const seg_x = rail_r.x - seg_w + travel * cycle;
+            const vis_x = @max(rail_r.x, seg_x);
+            const vis_r = @min(rail_r.right(), seg_x + seg_w);
+            if (vis_r > vis_x) {
+                try c.box(rect(vis_x, rail_r.y, vis_r - vis_x, rail_r.h), 1, p.run_accent);
+            }
+        }
+    } else if (data.status == .completed) {
+        try c.box(rail_r, 0, b.ui.theme.withAlpha(p.ok_text, 0.50));
+    } else if (data.status == .failed) {
+        try c.box(rail_r, 0, b.ui.theme.withAlpha(p.fail_accent, 0.65));
+    } else if (data.status == .waiting) {
+        try c.box(rect(rail_r.x, rail_r.y, rail_r.w * 0.5, rail_r.h), 0, b.ui.theme.withAlpha(p.wait_accent, 0.55));
+    }
+    y = strip.bottom();
+
+    // ── Bottom Composer / Footer Space ───────────────────────────────────────
+    const has_composer = child_th != null;
+    if (child_th) |th| try d.bindDraft(f.s.allocator, th.ID);
+    const composer_h: f32 = if (has_composer) blk: {
+        const inner_w = composerTextRect(panel.inset(.{ .left = 14, .right = 14 })).w - 16;
+        const mh = b.w.measureEditorHeight(c, &d.followup_input, composer_editor, inner_w, 1, 4);
+        break :blk @max(@as(f32, 44), mh + 24);
+    } else 0;
+    const footer_gap: f32 = if (has_composer) composer_h + 20 else 36;
+
+    // ── Live Scrollable Transcript & Steps Body ──────────────────────────────
+    const body = rect(panel.x, y, panel.w, @max(0, panel.bottom() - y - footer_gap));
+    if (d.modal_last_key != synthetic_item.key) {
+        d.modal_last_key = synthetic_item.key;
+        d.modal_scroll_y = 0;
+        d.modal_content_h = 0;
+        if (c.smooth_scrolls.getPtr(b.id("subagent.modal.scroll"))) |sc| sc.reset(0);
+        d.modal_following_bottom = true;
+    }
+
+    if (!body.isEmpty()) {
+        const scroll_id = b.id("subagent.modal.scroll");
+        const previous_wheel = c.layer.wheel;
+        c.layer.wheel = scroll_id;
+        defer c.layer.wheel = previous_wheel;
+        try c.region(scroll_id, body, false, .default);
+        const prev_max: f32 = @max(0, d.modal_content_h - body.h);
+        const max_opt: ?f32 = if (d.modal_content_h > 0) prev_max else null;
+        const sres = try c.smoothScroll(scroll_id, &d.modal_scroll_y, max_opt, .{});
+        const painted_scroll = sres.snapped;
+        if (sres.had_trackpad or sres.had_wheel or sres.active) {
+            const target = c.smooth_scrolls.get(scroll_id).?.target_y;
+            d.modal_following_bottom = target >= prev_max - 0.5 and d.modal_scroll_y >= prev_max - 0.5;
+        }
+
+        try c.scene.pushClip(c.pixels(body), 0);
+        defer c.scene.popClip() catch unreachable;
+        const old_clip = c.layer.clip;
+        c.layer.clip = old_clip.intersect(body);
+        defer c.layer.clip = old_clip;
+        const first_item = c.scene.items.items.len;
+        const first_clip = c.scene.clips.items.len;
+
+        const pad_x: f32 = 20;
+        const content_w = @max(40, body.w - pad_x * 2);
+        const start_y = body.y + 14 - painted_scroll;
+        const waiting_history = child_id.len > 0 and !b.same(d.child_thread_id, child_id) and (child_th != null or native_run.len > 0);
+        const empty_hint = if (!f.store.connected and side_entries.len == 0)
+            f.s.tr("Reconnect to load live subagent activity.", "重新连接后可加载子代理实时活动。")
+        else if (d.child_unavailable and b.same(d.child_thread_id, child_id))
+            f.s.tr("The local runtime conversation is unavailable.", "本地运行时子会话记录不可用。")
+        else if (waiting_history and side_entries.len == 0)
+            f.s.tr("Loading real-time subagent progress…", "正在加载子代理实时进度…")
+        else if (side_entries.len == 0)
+            f.s.tr("No detailed steps recorded yet.", "暂未记录详细执行步骤。")
+        else
+            "";
+        const conv_h = try b.chat.paintSideConversation(f, b.w.childId(b.id("subagent.modal.conv"), synthetic_item.key), rect(body.x + pad_x, start_y, content_w, 0), .{
+            .entries = side_entries,
+            .empty_hint = empty_hint,
+            .runtime = rt,
+            .running = is_running,
+            .started_at = data.started_at,
+            .ended_at = data.ended_at,
+            .step_count_hint = step_count,
+            .child_run = child_run,
+        });
+
+        const total_h = conv_h + 24;
+        d.modal_content_h = total_h;
+        const max_scroll = @max(@as(f32, 0), total_h - body.h);
+        if (d.modal_following_bottom and max_scroll > d.modal_scroll_y + 1) {
+            d.modal_scroll_y = max_scroll;
+            c.requestFrame();
+        } else if (d.modal_scroll_y > max_scroll) {
+            const dy = (painted_scroll - max_scroll) * c.scale;
+            if (@abs(dy) > 0.01) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, 1);
+            d.modal_scroll_y = max_scroll;
+            c.requestFrame();
+        }
+
+        if (max_scroll - d.modal_scroll_y > 48) {
+            const jb = rect(body.right() - 42, body.bottom() - 40, 28, 28);
+            const jhit = try c.control(b.id("subagent.modal.bottom"), jb, true);
+            try b.ui.glass.paintFloatingGlass(c, jb, 14, jhit.hovered);
+            try c.icon(.chevron_down, b.live_shimmer.centered(jb, 14), if (jhit.hovered) p.text else p.text_muted);
+            if (jhit.clicked) {
+                d.modal_scroll_y = max_scroll;
+                d.modal_following_bottom = true;
+                c.requestFrame();
+            }
+        }
+    }
+
+    if (child_th) |th| {
+        const comp_r = rect(panel.x + 14, panel.bottom() - composer_h - 10, @max(40, panel.w - 28), composer_h);
+        try paintFollowupComposer(f, comp_r, th, child_run);
+    } else {
+        try c.box(rect(panel.x + 14, panel.bottom() - 36, @max(0, panel.w - 28), 1), 0, p.border_subtle);
+        const note = if (is_running)
+            f.s.tr("Live monitor · Main agent will close this subagent slot upon completion", "实时监控中 · 完成后将由主代理主动关闭此子代理以释放槽位")
+        else
+            f.s.tr("Read-only snapshot · Runtime slot released", "只读记录 · 运行槽位已释放");
+        try c.label(rect(panel.x + 18, panel.bottom() - 34, @max(0, panel.w - 36), 30), note, 11.5, p.text_subtle, true);
     }
 }
 

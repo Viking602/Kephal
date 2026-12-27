@@ -246,6 +246,7 @@ pub fn build(b: *std.Build) void {
     }
     const shared = b.dependency("shared", .{ .target = target, .optimize = view_opt });
     app_ipc_mod.addImport("shared", shared.module("shared"));
+    rich_mod.addImport("shared", shared.module("shared"));
     const tp = b.dependency("third_party", .{ .target = target, .optimize = .ReleaseFast });
     app_ipc_mod.linkLibrary(tp.artifact("kephal_zstd"));
     if (os_tag == .macos) app_ipc_mod.linkSystemLibrary("z", .{});

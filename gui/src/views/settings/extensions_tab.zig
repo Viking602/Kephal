@@ -276,11 +276,16 @@ const PillRow = struct {
     }
 };
 
-fn pillSurface(c: *w.UiContext, r: w.Rect, hit: w.Interaction, active: bool) !void {
+fn pillSurfaceRadius(c: *w.UiContext, key: u64, r: w.Rect, radius: f32, hit: w.Interaction, active: bool) !void {
     const pal = c.palette;
-    const fill = if (active) pal.accent_surface else if (hit.hovered) ui.glass.glassHoverBg(pal) else l.glassTint(pal, 0.44, 0.34);
-    const edge = if (hit.focused and c.focus_visible) pal.focus else if (active) ui.theme.withAlpha(pal.accent, 0.38) else if (hit.hovered) ui.glass.glassHoverBorder(pal) else pal.border_subtle;
-    try c.border(r, 8, fill, edge, 1 / c.scale);
+    const ht = try c.tweenInteractive(w.childId(key, 777), if (!active and hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+    const fill = if (active) pal.accent_surface else ui.theme.mix(l.glassTint(pal, 0.44, 0.34), ui.glass.glassHoverBg(pal), ht);
+    const edge = if (hit.focused and c.focus_visible) pal.focus else if (active) ui.theme.withAlpha(pal.accent, 0.38) else ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
+    try c.border(r, radius, fill, edge, 1 / c.scale);
+}
+
+fn pillSurface(c: *w.UiContext, key: u64, r: w.Rect, hit: w.Interaction, active: bool) !void {
+    return pillSurfaceRadius(c, key, r, 8, hit, active);
 }
 
 fn greenToggle(p: *Pane, key: u64, r: w.Rect, on: bool) !?bool {
@@ -293,7 +298,7 @@ fn greenToggle(p: *Pane, key: u64, r: w.Rect, on: bool) !?bool {
 
 fn policyRow(p: *Pane, comptime field: []const u8, title: m.Str, subtitle: m.Str) !void {
     const c = p.f.c;
-    const tw = @max(1, p.body.w - 56);
+    const tw = @max(1, p.body.w - (w.ControlMetrics.switch_w + 18));
     var lines = try c.text.layoutLines(c.temp(), subtitle, .{ .px = 12 * c.scale }, tw * c.scale, .word, false);
     defer lines.deinit();
     lines.line_height = 12 * 1.45 * c.scale;
@@ -331,17 +336,19 @@ fn cleanStartupCard(p: *Pane, counts: Counts) !void {
     try divider(p);
     p.y += 10;
     var flow = PillRow.begin(p, 28);
-    var lens = s.ext_agent_filter;
-    const LensItem = struct { key: u64, rid: ?m.Str, label: m.Str, count: ?i64, r: w.Rect, hit: w.Interaction, visible: bool };
+    var lens_sel = s.ext_agent_filter;
+    const LensItem = struct { key: u64, rid: ?m.Str, label: m.Str, count: ?i64, r: w.Rect, visible: bool };
     var items: [1 + agents.len]LensItem = undefined;
+    var lens_tiles: [1 + agents.len]w.Rect = undefined;
+    var lens_ids: [1 + agents.len]u64 = undefined;
+    var lens_hits: [1 + agents.len]w.Interaction = @splat(.{});
     {
         const lbl = s.local("All agents", "全部 Agent");
         const lw = try widthOfWeight(c, lbl, 12, w.numericWeight(540));
         const r = flow.take(20 + 12.5 + 5 + lw);
-        const vis = !r.intersect(p.view).isEmpty();
-        const hit = if (vis) try c.control(id("ext.lens.all"), r, true) else w.Interaction{};
-        if (hit.clicked) lens = 0;
-        items[0] = .{ .key = id("ext.lens.all"), .rid = null, .label = lbl, .count = null, .r = r, .hit = hit, .visible = vis };
+        items[0] = .{ .key = id("ext.lens.all"), .rid = null, .label = lbl, .count = null, .r = r, .visible = !r.intersect(p.view).isEmpty() };
+        lens_tiles[0] = r;
+        lens_ids[0] = id("ext.lens.all");
     }
     for (agents, counts.enabled, 1..) |agent, totals, i| {
         const total = totals[0] + totals[1] + totals[2] + totals[3];
@@ -349,38 +356,58 @@ fn cleanStartupCard(p: *Pane, counts: Counts) !void {
         const digits = try f.fmt("{d}", .{total});
         const nw = 5 + try widthOfNumeric(c, digits, 11);
         const r = flow.take(18 + 14 + 5 + lw + nw);
-        const vis = !r.intersect(p.view).isEmpty();
         const key = m.keyed(id("ext.lens"), agent.rid);
-        const hit = if (vis) try c.control(key, r, true) else w.Interaction{};
-        if (hit.clicked) lens = if (lens == i) 0 else i;
-        items[i] = .{ .key = key, .rid = agent.rid, .label = agent.label, .count = total, .r = r, .hit = hit, .visible = vis };
+        items[i] = .{ .key = key, .rid = agent.rid, .label = agent.label, .count = total, .r = r, .visible = !r.intersect(p.view).isEmpty() };
+        lens_tiles[i] = r;
+        lens_ids[i] = key;
     }
-    const active_idx = @min(lens, agents.len);
-    for (items, 0..) |it, i| {
-        if (!it.visible or i == active_idx) continue;
-        try pillSurface(c, it.r, it.hit, false);
-    }
-    if (items[active_idx].visible) {
-        const sel_r = items[active_idx].r;
-        const pill_motion = try c.liquidPill(id("ext.lens.pill"), active_idx, rect(sel_r.x - p.body.x, sel_r.y - p.start, sel_r.w, sel_r.h), true, 0.08, c.focus_visible);
-        var pill = pill_motion.bounds;
-        pill.x += p.body.x;
-        pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) {
-            try pill_motion.paint(c, pill, 8, 1);
-            try c.border(pill, 8, c.palette.accent_surface, ui.theme.withAlpha(c.palette.accent, 0.36), 1 / c.scale);
+    const prev_idx = @min(lens_sel, agents.len);
+    const choice = try ui.liquid.choose(c, id("ext.lens.strip"), &lens_tiles, prev_idx, .{
+        .bar = true,
+        .ids = &lens_ids,
+        .hits = &lens_hits,
+    });
+    if (choice.activated) {
+        if (choice.changed) {
+            lens_sel = choice.index;
+        } else if (prev_idx > 0 and lens_hits[prev_idx].clicked) {
+            lens_sel = 0;
         }
     }
-    for (items, 0..) |it, i| {
+    const active_idx = if (choice.activated) @min(lens_sel, agents.len) else choice.index;
+    const chip_rad: f32 = 14;
+    var glass_lens = choice.lens;
+    glass_lens.track_bounds = null;
+    const raised = glass_lens.raised(c);
+    const rest_k = 1 - raised;
+    for (items, lens_hits) |it, hit| {
+        if (!it.visible) continue;
+        const face = 1 - glass_lens.coverage(it.r) * rest_k;
+        if (face <= 0.005) continue;
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        try pillSurfaceRadius(c, it.key, it.r, chip_rad, if (c.pressed == null) hit else .{}, false);
+        if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
+    }
+    if (rest_k > 0.01 and !glass_lens.bounds.intersect(p.view).isEmpty()) {
+        try glass_lens.paintRest(c, glass_lens.bounds, chip_rad, 1);
+        if (active_idx > 0) {
+            try c.border(glass_lens.bounds, chip_rad, ui.theme.withAlpha(c.palette.accent, (if (c.palette.dark) @as(f32, 0.14) else 0.09) * rest_k), ui.theme.withAlpha(c.palette.accent, 0.36 * rest_k), 1 / c.scale);
+        } else {
+            try c.border(glass_lens.bounds, chip_rad, @splat(0), ui.theme.withAlpha(c.palette.border_strong, (if (c.palette.dark) @as(f32, 0.65) else 0.55) * rest_k), 1 / c.scale);
+        }
+    }
+    for (items, lens_hits, 0..) |it, hit, i| {
         if (!it.visible) continue;
         const active = i == active_idx;
-        if (active and it.hit.focused and c.focus_visible) try c.border(it.r, 8, @splat(0), c.palette.focus, 1 / c.scale);
-        const ink = if (active) c.palette.accent else if (it.rid == null) c.palette.text_muted else c.palette.text;
-        const lw = try widthOfWeight(c, it.label, 12, w.numericWeight(540));
+        if (active and hit.focused and c.focus_visible) try c.border(it.r, chip_rad, @splat(0), c.palette.focus, 1 / c.scale);
+        const ink = if (active) (if (active_idx > 0) c.palette.accent else c.palette.text) else if (hit.hovered) c.palette.text else if (it.rid == null) c.palette.text_muted else c.palette.text;
+        const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
+        const lw = try widthOfWeight(c, it.label, 12, weight);
         if (it.rid) |runtime| {
             const icon = rect(it.r.x + 9, it.r.y + (it.r.h - 14) / 2, 14, 14);
             try c.runtimeBrand(runtime, icon, null);
-            try c.labelWeight(rect(icon.right() + 5, it.r.y, lw, it.r.h), it.label, 12, w.numericWeight(540), ink, false);
+            try c.labelWeight(rect(icon.right() + 5, it.r.y, lw, it.r.h), it.label, 12, weight, ink, false);
             if (it.count) |n| {
                 const digits = try f.fmt("{d}", .{n});
                 const dw = try widthOfNumeric(c, digits, 11);
@@ -389,9 +416,13 @@ fn cleanStartupCard(p: *Pane, counts: Counts) !void {
         } else {
             const icon = rect(it.r.x + 10, it.r.y + (it.r.h - 12.5) / 2, 12.5, 12.5);
             try c.icon(.globe, icon, ink);
-            try c.labelWeight(rect(icon.right() + 5, it.r.y, lw, it.r.h), it.label, 12, w.numericWeight(540), ink, false);
+            try c.labelWeight(rect(icon.right() + 5, it.r.y, lw, it.r.h), it.label, 12, weight, ink, false);
         }
     }
+    if (!glass_lens.bounds.intersect(p.view).isEmpty()) {
+        try glass_lens.paintTravelOverlay(c, glass_lens.bounds, chip_rad, 1);
+    }
+    var lens = lens_sel;
     if (lens > 0) {
         p.y += 8;
         const agent = agents[lens - 1];
@@ -746,17 +777,54 @@ pub fn marketSection(p: *Pane) !void {
     const categories = [_]m.Str{ s.local("All", "全部"), s.local("Tools & Search", "工具与检索"), s.local("Skills & Guides", "技能与规范"), s.local("Workflow & Agents", "工作流与安全"), s.local("UI & Themes", "界面与主题") };
     const category_keys = [_]m.Str{ "all", "tools", "skills", "workflow", "ui" };
     var flow = PillRow.begin(p, 26);
+    var cat_tiles: [categories.len]w.Rect = undefined;
+    var cat_ids: [categories.len]u64 = undefined;
+    var cat_hits: [categories.len]w.Interaction = @splat(.{});
     for (categories, 0..) |cat, idx| {
-        const chip = flow.take(20 + try widthOf(c, cat, 11.5));
-        const active = s.market_category == idx;
-        const hit = try c.control(w.childId(id("market.category"), idx), chip, !s.data.market_loading);
-        try pillSurface(c, chip, hit, active);
-        try c.labelWeight(chip, cat, 11.5, w.numericWeight(520), if (active) c.palette.accent else c.palette.text_muted, true);
-        if (hit.clicked) s.market_category = idx;
+        cat_tiles[idx] = flow.take(20 + try widthOf(c, cat, 11.5));
+        cat_ids[idx] = w.childId(id("market.category"), idx);
+    }
+    const cat_choice = try ui.liquid.choose(c, id("market.category.strip"), &cat_tiles, @min(s.market_category, categories.len - 1), .{
+        .bar = true,
+        .ids = &cat_ids,
+        .hits = &cat_hits,
+    });
+    if (!s.data.market_loading and cat_choice.activated and cat_choice.changed) {
+        s.market_category = cat_choice.index;
+        c.requestFrame();
+    }
+    const cat_sel = if (s.data.market_loading) @min(s.market_category, categories.len - 1) else cat_choice.index;
+    const cat_rad: f32 = 13;
+    var cat_lens = cat_choice.lens;
+    cat_lens.track_bounds = null;
+    const cat_raised = cat_lens.raised(c);
+    const cat_rest_k = 1 - cat_raised;
+    for (cat_tiles, cat_ids, cat_hits) |chip, cid, hit| {
+        if (chip.intersect(p.view).isEmpty()) continue;
+        const face = 1 - cat_lens.coverage(chip) * cat_rest_k;
+        if (face <= 0.005) continue;
+        const surf_first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        try pillSurfaceRadius(c, cid, chip, cat_rad, if (c.pressed == null) hit else .{}, false);
+        if (face < 1) c.scene.applyPoseAndOpacity(surf_first, clip, 0, 0, 1, 1, 0, 0, face);
+    }
+    if (cat_rest_k > 0.01 and !cat_lens.bounds.intersect(p.view).isEmpty()) {
+        try cat_lens.paintRest(c, cat_lens.bounds, cat_rad, 1);
+        try c.border(cat_lens.bounds, cat_rad, @splat(0), ui.theme.withAlpha(c.palette.border_strong, (if (c.palette.dark) @as(f32, 0.65) else 0.55) * cat_rest_k), 1 / c.scale);
+    }
+    for (categories, cat_tiles, cat_hits, 0..) |cat, chip, hit, idx| {
+        if (chip.intersect(p.view).isEmpty()) continue;
+        const active = cat_sel == idx;
+        if (hit.focused and c.focus_visible) try c.border(chip, cat_rad, @splat(0), c.palette.focus, 1 / c.scale);
+        try c.labelWeight(chip, cat, 11.5, if (active) w.numericWeight(600) else w.numericWeight(520), if (active or hit.hovered) c.palette.text else c.palette.text_muted, true);
+    }
+    if (!cat_lens.bounds.intersect(p.view).isEmpty()) {
+        try cat_lens.paintTravelOverlay(c, cat_lens.bounds, cat_rad, 1);
     }
     const label = s.local("Compatible only", "仅看兼容");
-    const filter = flow.take(38 + try widthOf(c, label, 11.5));
-    try c.label(filter.inset(.{ .right = 38 }), label, 11.5, c.palette.text_muted, false);
+    const sw_pad = w.ControlMetrics.switch_w + 8;
+    const filter = flow.take(sw_pad + try widthOf(c, label, 11.5));
+    try c.label(filter.inset(.{ .right = sw_pad }), label, 11.5, c.palette.text_muted, false);
     if (try p.toggleAt(id("market.compat.only"), filter, s.market_compatible)) |next| s.market_compatible = next;
     p.y += 6;
     if (s.data.pi_compat) |rep| try compatPanel(p, s.data.pi_compat_target, rep);
@@ -930,8 +998,9 @@ fn ScopePanel(comptime kind: Kind) type {
                 inner = inner.inset(.{ .top = 32 });
             }
             const all = rect(inner.x, inner.y, inner.w, 30);
-            const target = try c.control(w.childId(self.key, id("scope.all")), all, true);
-            if (target.hovered) try ui.glass.paintGlassRowHighlight(c, all, 7, 0, 1);
+            const all_id = w.childId(self.key, id("scope.all"));
+            const target = try c.control(all_id, all, true);
+            _ = try l.hoverGlassTween(c, w.childId(all_id, 777), all, 7, target.hovered and c.pressed == null);
             try c.icon(.globe, l.centered(rect(all.x, all.y, 28, 30), 13, 13), c.palette.icon_muted);
             try c.labelWeight(all.inset(.{ .left = 30 }), s.local("Apply to all agents", "应用到所有 Agent"), 12.5, w.numericWeight(540), c.palette.text, false);
             if (target.clicked) {
@@ -996,17 +1065,20 @@ fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item) 
     if (!row.intersect(p.view).isEmpty()) {
         if (show_scope) {
             const trigger = rect(row.x, row.y, scope_w, 26);
-            const hit = try c.control(w.childId(key, 8), trigger, true);
+            const scope_id = w.childId(key, 8);
+            const hit = try c.control(scope_id, trigger, true);
             if (hit.clicked) {
                 s.ext_scope_menu = if (s.ext_scope_menu == key) null else key;
                 c.requestFrame();
             }
-            const scope_highlighted = s.ext_scope_menu == key or !scope.all;
-            try pillSurface(c, trigger, hit, scope_highlighted);
+            const scope_open = s.ext_scope_menu == key;
+            const scope_highlighted = scope_open or !scope.all;
+            try pillSurface(c, scope_id, trigger, hit, scope_highlighted);
             const scope_ink = if (scope_highlighted) c.palette.accent else c.palette.text_muted;
             if (scope.all) try c.icon(.globe, rect(trigger.x + 8.5, trigger.y + 7, 12, 12), if (scope_highlighted) c.palette.accent else c.palette.icon_muted);
             try c.labelWeight(trigger.inset(.{ .left = if (scope.all) 25.5 else 8.5, .right = 19 }), scope.label, 11.5, w.numericWeight(520), scope_ink, false);
-            try c.icon(.chevron_down, rect(trigger.right() - 16, trigger.y + 8, 10, 10), if (scope_highlighted) c.palette.accent else c.palette.icon_muted);
+            const chev_rot = try c.tweenInteractive(w.childId(key, 9), if (scope_open) 1.0 else 0.0, if (scope_open) 0.18 else 0.14, if (scope_open) .disclosureOpen else .softEase);
+            try l.rotatedIcon(c, .chevron_down, rect(trigger.right() - 16, trigger.y + 8, 10, 10), if (scope_highlighted) c.palette.accent else c.palette.icon_muted, chev_rot * std.math.pi);
             const menu_id = w.childId(key, id("scope.panel"));
             var open = s.ext_scope_menu == key;
             if (open or w.popoverMounted(c, menu_id)) {

@@ -439,22 +439,31 @@ pub fn headerPill(f: *b.Frame, right: f32, y: f32) !b.R {
             s.quota_list.scrollTo(0);
         }
     }
-    const highlighted = hit.hovered or s.quota_open;
     const cols = pillColors(c.palette);
-    const bg = if (highlighted) cols.hov else cols.bg;
-    const border_col: Color = if (hit.focused and c.focus_visible)
-        c.palette.focus
-    else if (highlighted)
-        c.palette.border
-    else
-        .{ 0, 0, 0, 0 };
-    try c.border(r, 14, bg, border_col, 1);
-    try c.icon(.puzzle, rect(r.x + 10, y + 8, 12, 12), c.palette.text_muted);
-    try c.labelWeight(rect(r.x + 28, y, tw + 1, 28), label, 11.5, .medium, c.palette.text, false);
-    if (pct) |value| {
-        const ink = if (value <= 20) health(c, value) else cols.bar;
-        try fuel(c, rect(r.x + 35 + tw, y + 11.75, 36, 4.5), try headerFuel(c, value), ink, cols.track);
-        try percent(c, rect(r.right() - 44, y, 34, 28), value, if (value <= 20) ink else c.palette.text);
+    {
+        const press = try b.w.ButtonPress.begin(c, b.id("hud.open"), hit);
+        defer press.apply(c, r);
+        press.trackPointer(c, r);
+        try b.ui.glass.paintSoftCapsule(
+            c,
+            r,
+            hit.hovered,
+            hit.pressed,
+            hit.focused,
+            false,
+            s.quota_open,
+            press.hover,
+            press.lean(c, r),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        try c.icon(.puzzle, rect(r.x + 10, y + 8, 12, 12), if (s.quota_open) c.palette.accent else c.palette.text_muted);
+        try c.labelWeight(rect(r.x + 28, y, tw + 1, 28), label, 11.5, .medium, c.palette.text, false);
+        if (pct) |value| {
+            const ink = if (value <= 20) health(c, value) else cols.bar;
+            try fuel(c, rect(r.x + 35 + tw, y + 11.75, 36, 4.5), try headerFuel(c, value), ink, cols.track);
+            try percent(c, rect(r.right() - 44, y, 34, 28), value, if (value <= 20) ink else c.palette.text);
+        }
     }
     if (hit.hovered and !s.quota_open and !hit.focused) {
         const tip = try summaryTooltip(f, pct);
@@ -782,7 +791,7 @@ fn section(c: *b.C, index: usize, area: b.R) !void {
             try c.label(rect(r.x, y, @max(0, r.w - cw - 8), 22), detail(s, q), 11, status.ink, false);
             const btn_r = rect(r.right() - cw, y, cw, 22);
             const btn = try c.control(b.keyId(b.id("quota.check"), q.provider_id), btn_r, true);
-            try c.border(btn_r, 6, b.ui.glass.glassControlBg(c.palette, btn.hovered), if (btn.hovered) c.palette.border_strong else b.ui.glass.glassCardBorder(c.palette), 1);
+            try c.border(btn_r, btn_r.h * 0.5, b.ui.glass.glassControlBg(c.palette, btn.hovered), if (btn.hovered) c.palette.border_strong else b.ui.glass.glassCardBorder(c.palette), 1);
             try c.icon(.refresh_cw, rect(btn_r.x + 7, btn_r.y + 5.5, 11, 11), if (btn.hovered) c.palette.accent else c.palette.icon_muted);
             try c.labelWeight(rect(btn_r.x + 21, btn_r.y, @max(0, btn_r.w - 26), btn_r.h), check_lbl, 11, .medium, c.palette.text, false);
             if (btn.clicked) try f.emit(.{ .refresh_quotas = true });

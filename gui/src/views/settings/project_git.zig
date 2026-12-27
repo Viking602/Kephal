@@ -127,7 +127,7 @@ pub fn paint(p: *l.Pane, pr: Project) !void {
                 next.index = 0;
                 c.requestFrame();
             }
-            const progress = try c.tweenInteractive(w.childId(key, 1), if (expanded) 1 else 0, 0.16, .softEase);
+            const progress = try c.tweenInteractive(w.childId(key, 1), if (expanded) 1 else 0, if (expanded) 0.22 else 0.16, if (expanded) .disclosureOpen else .softEase);
             try l.rotatedIcon(c, .chevron_down, rect(trees.right() - 14, trees.y + 14, 14, 14), pal.accent, progress * std.math.pi);
         }
         const count = try heading(c, trees.inset(.{ .right = if (pages != 0) 16 else 0 }), .folder_tree, s.local("Worktrees", "独立工作树"));
@@ -136,22 +136,25 @@ pub fn paint(p: *l.Pane, pr: Project) !void {
     if (pr.GitRoot.len > 0 and !m.equal(try pathKey(c.temp(), pr.GitRoot), try pathKey(c.temp(), pr.Path))) {
         try pathRow(p, w.childId(key, 2), s.local("Git root", "Git 根目录"), pr.GitRoot);
     }
-    if (!expanded) return;
-    const start = page * page_size;
-    for (items[start..@min(start + page_size, items.len)]) |th| {
-        try pathRow(p, m.keyed(key, th.Worktree), m.fallback(th.Branch, m.fallback(th.Title, std.fs.path.basename(th.Worktree))), th.Worktree);
-    }
-    if (pages > 1) {
-        const r = p.spacedRow(40, 0);
-        if (r.intersect(p.view).isEmpty()) return;
-        try c.box(rect(r.x, r.y, r.w, 1 / c.scale), 0, pal.border_subtle);
-        const prev = try w.iconButton(c, w.childId(key, 3), rect(r.right() - 116, r.y + 6, 28, 28), .chevron_left, .{ .disabled = page == 0, .tooltip = s.local("Previous", "上一页") });
-        const next = try w.iconButton(c, w.childId(key, 4), rect(r.right() - 28, r.y + 6, 28, 28), .chevron_right, .{ .disabled = page + 1 == pages, .tooltip = s.local("Next", "下一页") });
-        try l.numericLabel(c, rect(r.right() - 88, r.y, 60, 40), try f.fmt("{d} / {d}", .{ page + 1, pages }), 11.5, pal.text_muted);
-        if (prev.clicked or next.clicked) {
-            (try c.memory(key)).index = if (prev.clicked) page -| 1 else page + 1;
-            c.requestFrame();
+    if (try l.Disclosure.begin(p, w.childId(key, 7), expanded)) |disc| {
+        const start = page * page_size;
+        for (items[start..@min(start + page_size, items.len)]) |th| {
+            try pathRow(p, m.keyed(key, th.Worktree), m.fallback(th.Branch, m.fallback(th.Title, std.fs.path.basename(th.Worktree))), th.Worktree);
         }
+        if (pages > 1) {
+            const r = p.spacedRow(40, 0);
+            if (!r.intersect(p.view).isEmpty()) {
+                try c.box(rect(r.x, r.y, r.w, 1 / c.scale), 0, pal.border_subtle);
+                const prev = try w.iconButton(c, w.childId(key, 3), rect(r.right() - 116, r.y + 6, 28, 28), .chevron_left, .{ .disabled = page == 0, .tooltip = s.local("Previous", "上一页") });
+                const next = try w.iconButton(c, w.childId(key, 4), rect(r.right() - 28, r.y + 6, 28, 28), .chevron_right, .{ .disabled = page + 1 == pages, .tooltip = s.local("Next", "下一页") });
+                try l.numericLabel(c, rect(r.right() - 88, r.y, 60, 40), try f.fmt("{d} / {d}", .{ page + 1, pages }), 11.5, pal.text_muted);
+                if (prev.clicked or next.clicked) {
+                    (try c.memory(key)).index = if (prev.clicked) page -| 1 else page + 1;
+                    c.requestFrame();
+                }
+            }
+        }
+        try disc.finish();
     }
 }
 

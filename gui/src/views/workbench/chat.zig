@@ -8,10 +8,42 @@ const plans = @import("plan_card.zig");
 const tools = @import("tool_classify.zig");
 const diffs = @import("inline_diff.zig");
 const read_card = @import("read_card.zig");
+const cua_card = @import("cua_card.zig");
 const agents = @import("subagent_card.zig");
 const rect = b.rect;
 const w = b.w;
-const Document = struct { doc: md.Document, touched: u64 = 0, revision: ?u64 = null };
+const Document = struct {
+    content: union(enum) { owned: md.Document, index: md.StaticIndex },
+    touched: u64 = 0,
+    revision: ?u64 = null,
+
+    fn retainedBytes(self: *const Document) usize {
+        return switch (self.content) {
+            .owned => |*doc| doc.retainedBytes(),
+            .index => |*index| index.data.retainedBytes(),
+        };
+    }
+
+    fn deinit(self: *Document) void {
+        switch (self.content) {
+            inline else => |*item| item.deinit(),
+        }
+    }
+
+    fn extendOwned(self: *Document, text: []const u8) !void {
+        const doc = &self.content.owned;
+        if (text.len == doc.source.len) return;
+        // feed can accept the bytes before an allocation for a block fails.
+        // Never let a length match publish that partial parse on the retry.
+        errdefer {
+            const a = doc.allocator;
+            doc.deinit();
+            doc.* = .init(a);
+            self.revision = null;
+        }
+        try doc.feed(text[doc.source.len..]);
+    }
+};
 const SizeChange = struct { index: usize, height: f32, anchor: f32 = 0 };
 // Grow only the live prose, leaving the status and any queued rows at their
 // measured positions. Retargeting the same spring keeps consecutive wraps smooth.
@@ -53,7 +85,7 @@ const ReplyWrap = struct {
 
     fn advance(wrap: *ReplyWrap, f: *b.Frame) f32 {
         const c = f.c;
-        if (c.scheduler.reduce_motion or !motionAllowed(f)) wrap.height.snap();
+        if (!canAnimate(f, .stream)) wrap.height.snap();
         // The last delta can introduce a new line. The previous frame interval
         // elapsed before it arrived, often at the slower streaming cadence.
         if (f.s.timeline.reply_finish) |finish| {
@@ -136,7 +168,7 @@ const ReplyIntro = struct {
     fn layout(f: *b.Frame, start: usize, total: usize, hist_off: usize) ?ReplyIntro {
         const s = &f.s.timeline;
         const c = f.c;
-        if (total < 2 or s.arrival_times.count() == 0 or c.scheduler.reduce_motion or !motionAllowed(f)) return null;
+        if (total < 2 or s.arrival_times.count() == 0 or !canAnimate(f, .stream)) return null;
         var hidden: f32 = 0;
         var source: ?u64 = null;
         var opacity: f32 = 1;
@@ -217,18 +249,19 @@ const ReplyMeasure = struct {
 const Set = std.AutoHashMapUnmanaged(u64, void);
 const Kind = enum { entry, reasoning, tools, plan, turn };
 const AgentSummary = struct {
-    total: usize = 0,
-    running: usize = 0,
-    failed: usize = 0,
+    total: u32 = 0,
+    running: u32 = 0,
+    failed: u32 = 0,
     brands: agents.BrandList = .{},
     avatars: agents.BrandList = .{},
 
     fn add(summary: *AgentSummary, runtime: []const u8, status: agents.Status) void {
+        const brand = b.p.RuntimeBrand.parse(runtime);
         summary.total += 1;
-        summary.brands.add(runtime, true);
+        summary.brands.add(brand, true);
         if (status == .running) {
             summary.running += 1;
-            summary.avatars.add(runtime, false);
+            summary.avatars.add(brand, false);
         }
         if (status == .failed) summary.failed += 1;
     }
@@ -245,12 +278,13 @@ const Segment = struct {
     end: usize,
     key: u64,
     parent_turn: u64 = 0,
-    /// Canonical built-in runtime ID (static literal) of the agent that executed this turn.
-    runtime: []const u8 = "",
-    calls: usize = 0,
-    edits: usize = 0,
+    runtime: b.p.RuntimeBrand = .unknown,
+    calls: u32 = 0,
+    /// Number of merged visual rows inside a `.tools` segment (consecutive same-kind tools collapse to 1 row).
+    rows: u32 = 0,
+    edits: u32 = 0,
     subagents: AgentSummary = .{},
-    notes: usize = 0,
+    notes: u32 = 0,
     duration_us: i64 = 0,
     started_at_us: ?i64 = null,
     live: bool = false,
@@ -576,6 +610,9 @@ pub const State = struct {
     /// Steps that a later item of their live turn followed. They stay superseded after
     /// the turn completes, so a reopened turn shows the same fold state as the run.
     superseded_steps: Set = .empty,
+    /// Superseded live steps kept open while the reader is scrolled up, so folding
+    /// never shrinks maxScroll() into the viewport or collapses what is in view.
+    deferred_folds: Set = .empty,
     show_now: bool = false,
     queued_runs: std.ArrayList(usize) = .empty,
     queued_revision: ?u64 = null,
@@ -653,6 +690,8 @@ pub const State = struct {
         paint_above: f32 = 0,
         paint_below: f32 = 0,
         total: usize = 0,
+        reveal_first: usize = 0,
+        reveal_last: usize = 0,
     } = .{},
     live_row_painted: bool = false,
     suppress_row_hover: bool = false,
@@ -680,6 +719,7 @@ pub const State = struct {
     known_entries: Set = .empty,
     arrival_times: std.AutoHashMapUnmanaged(u64, f64) = .empty,
     tool_arrivals: std.array_hash_map.Auto(u64, ToolArrival) = .empty,
+    tool_flips: std.array_hash_map.Auto(u64, ToolFlip) = .empty,
     disclosure_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     reasoning_heights: std.AutoHashMapUnmanaged(u64, struct { height: f32, layout_sig: u64, src_len: usize, width_q: i32 }) = .empty,
     read_cards: read_card.Cache = .{},
@@ -693,7 +733,7 @@ pub const State = struct {
 
     pub fn isCompletionAnimating(s: *const State, now: f64) bool {
         if (s.reply_finish != null or s.reply_wrap != null or s.reply_intro != null or
-            s.turn_folds.count() > 0 or s.live_row_painted) return true;
+            s.turn_folds.count() > 0 or s.tool_arrivals.count() > 0 or s.tool_flips.count() > 0 or s.live_row_painted) return true;
         var it = s.streams.valueIterator();
         while (it.next()) |p| {
             if (p.active(now)) return true;
@@ -734,6 +774,27 @@ pub const State = struct {
         }
         s.top_pad = 0;
     }
+    fn resetHistoryRows(s: *State, a: std.mem.Allocator) void {
+        // A long thread can leave several MiB in these parallel tables. Keep
+        // the common short-thread path allocation-free across switches.
+        const retain_rows = 2048;
+        const large = s.segments.capacity > retain_rows or s.row_keys.capacity > retain_rows or
+            s.navigator.markers.capacity > retain_rows or s.known_entries.capacity() > 4 * retain_rows;
+        s.list.clear(retain_rows);
+        inline for (.{
+            &s.segments,          &s.row_keys,         &s.row_heights,
+            &s.navigator.markers, &s.navigator.loaded, &s.known_entries,
+            &s.history_arrivals,  &s.arrival_times,    &s.disclosure_heights,
+            &s.reasoning_heights, &s.step_choice,      &s.superseded_steps,
+            &s.deferred_folds,    &s.usage,            &s.turn_folds,
+            &s.tool_arrivals,     &s.tool_flips,       &s.agent_reports.sources,
+            &s.expanded,          &s.inspected,        &s.ask_replies,
+            &s.changes_expanded,  &s.plan_expanded,    &s.diff_files_expanded,
+            &s.live_collapsed,    &s.hooks_expanded,
+        }) |table| {
+            if (large) table.clearAndFree(a) else table.clearRetainingCapacity();
+        }
+    }
     fn clearDiffLists(s: *State) void {
         var it = s.diff_lists.valueIterator();
         while (it.next()) |list| list.deinit();
@@ -755,6 +816,15 @@ pub const State = struct {
         while (it.next()) |source| a.free(source.bytes);
         s.reasoning_sources.clearRetainingCapacity();
     }
+    pub fn finishAsyncAnswer(s: *State, thread_id: []const u8, reply: b.p.QuestionReply, ok: bool) void {
+        const event = b.p.Entry{ .ID = reply.QuestionID, .Seq = reply.QuestionSeq };
+        s.ask.finishAnswer(thread_id, ask_card.asyncDraftId(event), ok);
+        if (!ok) {
+            _ = s.dismissed_async_asks.remove(asyncDismissKey(thread_id, event));
+            s.revision = null;
+        }
+    }
+
     pub fn trimDocuments(s: *State, a: std.mem.Allocator, serial: u64, budget: usize) void {
         // A count alone lets hundreds of multi-megabyte responses survive a
         // scroll. Current-frame documents may still be used by selection.
@@ -770,14 +840,14 @@ pub const State = struct {
             }
             const victim = oldest_key orelse break;
             var gone = s.docs.fetchRemove(victim).?;
-            s.doc_bytes -= gone.value.doc.retainedBytes();
-            gone.value.doc.deinit();
+            s.doc_bytes -= gone.value.retainedBytes();
+            gone.value.deinit();
             if (s.reasoning_sources.fetchRemove(victim)) |source| a.free(source.value.bytes);
         }
     }
     // Invalidation or replacement of the selected prefix must also prune
     // cached controls and heights belonging to the previous history.
-    fn pruneHistoryCaches(s: *State, f: *b.Frame, raw: []const Segment) !void {
+    fn pruneHistoryCaches(s: *State, f: *b.Frame, raw_keys: []const u64) !void {
         const version = if (f.store.history_cache != null) f.store.history_version +| 1 else 0;
         const advanced = s.live_floor > 0 and f.store.oldest_seq > s.live_floor;
         s.live_floor = f.store.oldest_seq;
@@ -791,9 +861,9 @@ pub const State = struct {
                 if (isFoldableWorkRow(e)) try keep.put(tmp, toolStepKey(f, e), {});
             }
             for (s.segments.items) |seg| try keep.put(tmp, seg.key, {});
-            for (raw) |seg| try keep.put(tmp, seg.key, {});
+            for (raw_keys) |key| try keep.put(tmp, key, {});
             var stale: std.ArrayList(u64) = .empty;
-            inline for (.{ &s.known_entries, &s.row_heights, &s.disclosure_heights, &s.superseded_steps, &s.tool_cache }) |cache| {
+            inline for (.{ &s.known_entries, &s.row_heights, &s.disclosure_heights, &s.superseded_steps, &s.deferred_folds, &s.tool_cache }) |cache| {
                 stale.clearRetainingCapacity();
                 var keys = cache.keyIterator();
                 while (keys.next()) |key| {
@@ -803,7 +873,9 @@ pub const State = struct {
                     if (comptime @TypeOf(cache) == @TypeOf(&s.tool_cache)) {
                         // Only remove primary timeline steps. Drawer
                         // inspections use a separate key space.
-                        _ = s.inspected.remove(w.childId(key, b.id("trace.step")));
+                        const step = w.childId(key, b.id("trace.step"));
+                        _ = s.inspected.remove(step);
+                        _ = s.inspected.remove(b.keyId(step, "tool.calls"));
                         var tm = cache.fetchRemove(key).?.value;
                         f.s.allocator.free(tm.storage);
                         tm.motion.deinit(f.s.allocator);
@@ -832,7 +904,7 @@ pub const State = struct {
         s.streams.deinit(a);
         s.reasoning_sources.deinit(a);
         var iter = s.docs.valueIterator();
-        while (iter.next()) |d| d.doc.deinit();
+        while (iter.next()) |d| d.deinit();
         s.docs.deinit(a);
         s.clearToolCache(a);
         s.agent_reports.sources.deinit(a);
@@ -840,6 +912,7 @@ pub const State = struct {
         s.inspected.deinit(a);
         s.step_choice.deinit(a);
         s.superseded_steps.deinit(a);
+        s.deferred_folds.deinit(a);
         s.usage.deinit(a);
         s.list.deinit();
         s.ask.deinit();
@@ -865,6 +938,7 @@ pub const State = struct {
         s.history_arrivals.deinit(a);
         s.arrival_times.deinit(a);
         s.tool_arrivals.deinit(a);
+        s.tool_flips.deinit(a);
         s.disclosure_heights.deinit(a);
         s.reasoning_heights.deinit(a);
         s.read_cards.deinit(a);
@@ -875,25 +949,60 @@ pub fn entryKey(thread: []const u8, e: b.p.Entry) u64 {
     const parent = b.keyId(b.id("timeline.entry"), thread);
     return if (e.ID.len > 0) b.keyId(parent, e.ID) else b.keyId(parent, std.mem.asBytes(&e.Seq));
 }
-fn document(f: *b.Frame, key: u64, text: []const u8) !*md.Document {
-    const slot = try f.s.timeline.docs.getOrPut(f.s.allocator, key);
-    if (!slot.found_existing) slot.value_ptr.* = .{ .doc = md.Document.init(f.s.allocator) };
+fn document(f: *b.Frame, key: u64, text: []const u8) !*const md.Document {
+    return cachedDocument(f, key, text, false);
+}
+
+// Only complete, large messages warrant a frame-local view. Keep incremental
+// parsing and the exact previous prefix available during a streamed edit.
+fn cachedDocument(f: *b.Frame, key: u64, text: []const u8, settled: bool) !*const md.Document {
+    const a = f.s.allocator;
+    const s = &f.s.timeline;
+    const slot = try s.docs.getOrPut(a, key);
+    if (!slot.found_existing) slot.value_ptr.* = .{ .content = .{ .owned = .init(a) } };
     const cached = slot.value_ptr;
     cached.touched = f.c.serial;
-    if (cached.revision != f.store.dirty_chat or cached.doc.source.len != text.len) {
-        f.s.timeline.doc_bytes -= cached.doc.retainedBytes();
-        defer f.s.timeline.doc_bytes += cached.doc.retainedBytes();
-        if (std.mem.startsWith(u8, text, cached.doc.source)) {
-            if (text.len > cached.doc.source.len) try cached.doc.feed(text[cached.doc.source.len..]);
-        } else {
-            const next = try md.parse(f.s.allocator, text);
-            cached.doc.deinit();
-            cached.doc = next;
+    const revision = f.store.dirty_chat;
+    const indexed = settled and text.len >= 64 << 10 and key != s.markdown.streaming_key;
+    if (cached.revision == revision) switch (cached.content) {
+        .index => |*index| if (indexed and index.len == text.len) return index.view(f.c.temp(), text),
+        .owned => |*doc| if (!indexed and doc.source.len == text.len) return doc,
+    };
+
+    s.doc_bytes -= cached.retainedBytes();
+    defer s.doc_bytes += cached.retainedBytes();
+    if (indexed) {
+        switch (cached.content) {
+            .index => |*index| if (!index.matches(text)) {
+                const next = try md.StaticIndex.init(a, text);
+                index.deinit();
+                index.* = next;
+            },
+            .owned => |*doc| {
+                if (doc.source.len != 0 and std.mem.startsWith(u8, text, doc.source)) {
+                    try cached.extendOwned(text);
+                    const next = md.StaticIndex.take(doc);
+                    cached.content = .{ .index = next };
+                } else {
+                    const next = try md.StaticIndex.init(a, text);
+                    doc.deinit();
+                    cached.content = .{ .index = next };
+                }
+            },
         }
-        if (key != f.s.timeline.markdown.streaming_key) cached.doc.releaseScratch();
-        cached.revision = f.store.dirty_chat;
+        cached.revision = revision;
+        return cached.content.index.view(f.c.temp(), text);
     }
-    return &cached.doc;
+    if (cached.content == .owned and std.mem.startsWith(u8, text, cached.content.owned.source)) {
+        try cached.extendOwned(text);
+    } else {
+        const next = try md.parse(a, text);
+        cached.deinit();
+        cached.content = .{ .owned = next };
+    }
+    if (key != s.markdown.streaming_key) cached.content.owned.releaseScratch();
+    cached.revision = revision;
+    return &cached.content.owned;
 }
 const BubbleText = struct {
     layout: b.ui.text.Layout,
@@ -1121,12 +1230,12 @@ pub fn botError(f: *b.Frame, code: []const u8) []const u8 {
     if (b.same(code, "Declined")) return s.tr("Change declined. The file was left untouched.", "已拒绝这次修改，文件保持原样。");
     if (b.same(code, "Canceled")) return s.tr("Stopped.", "已停止。");
     if (b.same(code, "Forbidden")) return s.tr("That request is outside my project scope.", "这项操作超出了我能访问的项目范围。");
-    if (b.same(code, "BotInterrupted")) return s.tr("This turn was interrupted. Check activity before retrying.", "本轮对话已中断，重试前请先查看动态。");
+    if (b.same(code, "BotInterrupted")) return s.tr("Work was interrupted. Check activity before retrying.", "任务已中断，重试前请先查看动态。");
     if (b.same(code, "BotModelChanged") or b.same(code, "BotUnauthorized") or b.same(code, "ModelUnavailable") or
         b.same(code, "BotModelRequired") or b.same(code, "OAuthNotSignedIn") or b.same(code, "CodexOAuthNotSignedIn") or b.same(code, "MissingProviderKey"))
         return s.tr("Check the model and authorization in Bot settings.", "请检查 Bot 设置中的模型和授权。");
     if (b.same(code, "BotProjectRemoved")) return s.tr("Select an available project in Bot settings.", "请在 Bot 设置里重新选择项目。");
-    return std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ s.tr("Could not finish this turn", "本轮未完成"), code }) catch code;
+    return std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ s.tr("Could not finish the request", "请求未完成"), code }) catch code;
 }
 
 const imessage_padx: f32 = 13;
@@ -1304,9 +1413,7 @@ fn botUserBubble(f: *b.Frame, key: u64, area: b.R, cap: f32, entry: b.p.Entry, c
     if (op > 0.01) {
         const press = try w.ButtonPress.begin(c, copy_id, copy);
         defer press.apply(c, copy_r);
-        if (copy.hovered or copy.focused) {
-            try c.box(copy_r, copy_r.h * 0.5, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
-        }
+        try paintHoverActionGlass(c, copy_r, copy, press, op);
         try w.liquid.iconMorph(c, copy_id, copy_r.inset(.all(6)), .copy, .check, copied, p.icon_muted, p.ok_text, op);
     }
     return bubble.h;
@@ -1357,7 +1464,7 @@ fn botTypingBubble(f: *b.Frame, r: b.R) !f32 {
             b.ui.theme.withAlpha(base_dot, alpha),
         );
     }
-    if (!f.s.timeline.suppress_row_hover and pill.contains(c.pointer)) {
+    if (!f.s.timeline.suppress_row_hover and c.layout.focus_trap == null and pill.contains(c.pointer)) {
         const hover_age = c.now - c.hover_since;
         if (hover_age >= 0.45) {
             try w.tooltip(c, pill, f.s.tr("Typing…", "正在输入…"));
@@ -1385,7 +1492,7 @@ fn botBubble(f: *b.Frame, g: Segment, seg_idx: usize, area: b.R, draw: bool) !f3
             try c.border(pill, 14, p.surface_raised, p.border_subtle, 1);
             try c.icon(.clock, rect(pill.x + 11, pill.y + 7, 14, 14), p.text_muted);
             try c.labelWeight(rect(pill.x + 31, pill.y, width - 40, pill.h), label, 12, .medium, p.text_muted, false);
-            if (pill.contains(c.pointer)) try w.tooltip(c, pill, e.Text);
+            if (c.layout.focus_trap == null and pill.contains(c.pointer)) try w.tooltip(c, pill, e.Text);
             return 36;
         }
         const separate = botHasTimestampBreak(timeline, g.start);
@@ -1451,13 +1558,13 @@ fn botBubble(f: *b.Frame, g: Segment, seg_idx: usize, area: b.R, draw: bool) !f3
     const hit = try c.control(key, ctrl, true);
     if (hit.clicked) try f.emit(.{ .copy_text = text });
     const copied = try render.copyFeedback(c, md_state, key, hit.clicked);
-    const show = copied or (hit.focused and c.focus_visible) or (!f.s.timeline.suppress_row_hover and rect(area.x, area.y, (ctrl.right() - area.x) + 6, h).contains(c.pointer));
+    const show = copied or (hit.focused and c.focus_visible) or (!f.s.timeline.suppress_row_hover and c.layout.focus_trap == null and rect(area.x, area.y, (ctrl.right() - area.x) + 6, h).contains(c.pointer));
     const op = try c.tween(b.keyId(key, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if ((show and op < 0.999) or (!show and op > 0.001)) f.s.timeline.live_row_painted = true;
     if (op > 0.01) {
         const press = try w.ButtonPress.begin(c, key, hit);
         defer press.apply(c, ctrl);
-        if (hit.hovered or hit.focused) try c.box(ctrl, ctrl.h * 0.5, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
+        try paintHoverActionGlass(c, ctrl, hit, press, op);
         try w.liquid.iconMorph(c, key, ctrl.inset(.all(6)), .copy, .check, copied, p.icon_muted, p.ok_text, op);
     }
     return h;
@@ -1556,7 +1663,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
         try w.paintProjectedTokenIcons(c, data.layout, data.proj, body.x * c.scale, body.y * c.scale, 1);
     }
     if (!delegated) _ = paintLaunch(f, key, entry, bubble, first, clip);
-    const pointer_in_hover = hover_zone.contains(c.pointer) and c.layer.hitClip().contains(c.pointer);
+    const pointer_in_hover = c.layout.focus_trap == null and hover_zone.contains(c.pointer) and c.layer.hitClip().contains(c.pointer);
     const sent_us = if (!f.s.bot_active) entrySentTimeUs(f, entry) else null;
     if (bytes.len == 0) {
         if (sent_us) |us| {
@@ -1599,13 +1706,11 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
         {
             const press = try w.ButtonPress.begin(c, copy_id, copy);
             defer press.apply(c, copy_r);
-            if (copy.hovered or copy.focused) {
-                try c.box(copy_r, copy_r.h * 0.5, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
-            }
-            try w.liquid.iconMorph(c, copy_id, rect(copy_r.x + 5.5, copy_r.y + 5.5, 13, 13), .copy, .check, copied, p.icon_muted, p.ok_text, op);
+            try paintHoverActionGlass(c, copy_r, copy, press, op);
+            try w.liquid.iconMorph(c, copy_id, rect(copy_r.x + (copy_r.w - 13) / 2, copy_r.y + (copy_r.h - 13) / 2, 13, 13), .copy, .check, copied, p.icon_muted, p.ok_text, op);
         }
-        if (branch) |h| try paintMessageAction(f, h, branch_r, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), op);
-        if (edit) |h| try paintMessageAction(f, h, edit_r, .pencil, f.s.tr("Edit and resend in a new branch", "编辑并在新分支中重新发送"), op);
+        if (branch) |h| try paintMessageAction(f, w.childId(key, b.id("user.branch")), h, branch_r, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), op);
+        if (edit) |h| try paintMessageAction(f, w.childId(key, b.id("user.edit")), h, edit_r, .pencil, f.s.tr("Edit and resend in a new branch", "编辑并在新分支中重新发送"), op);
         if (sent_us) |us| {
             const sent_label = try formatLocalTimestamp(c.temp(), us);
             if (sent_label.len > 0) {
@@ -1623,12 +1728,39 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     return bubble.h;
 }
 
-/// One hover-revealed 24x24 icon button under a message, drawn like the copy button.
-fn paintMessageAction(f: *b.Frame, hit: anytype, r: b.R, icon: anytype, tip: []const u8, op: f32) !void {
+fn paintHoverActionGlass(c: *b.C, r: b.R, hit: w.Interaction, press: w.ButtonPress, op: f32) !void {
+    press.trackPointer(c, r);
+    const first = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    try b.ui.glass.paintHoverLiquidButton(
+        c,
+        r,
+        w.ControlMetrics.radius(r.h),
+        .subtle,
+        hit.hovered,
+        hit.pressed,
+        hit.focused,
+        false,
+        false,
+        press.hover,
+        press.lean(c, r),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
+    if (op < 0.999 and first < c.scene.items.items.len) c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, op);
+}
+
+/// One hover-revealed 24x24 frosted liquid glass icon button under a message.
+fn paintMessageAction(f: *b.Frame, key: u64, hit: w.Interaction, r: b.R, icon: anytype, tip: []const u8, op: f32) !void {
     const c = f.c;
     const p = c.palette;
-    if (hit.hovered or hit.focused) try c.box(r, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
-    try c.icon(icon, rect(r.x + 5.5, r.y + 5.5, 13, 13), b.ui.theme.withAlpha(p.icon_muted, p.icon_muted[3] * op));
+    {
+        const press = try w.ButtonPress.begin(c, key, hit);
+        defer press.apply(c, r);
+        try paintHoverActionGlass(c, r, hit, press, op);
+        const fg = if (hit.hovered or hit.pressed) p.text else p.icon_muted;
+        try c.icon(icon, rect(r.x + (r.w - 13) / 2, r.y + (r.h - 13) / 2, 13, 13), b.ui.theme.withAlpha(fg, fg[3] * op));
+    }
     if (hit.hovered) {
         const hover_age = c.now - c.hover_since;
         if (hover_age >= 0.4) try w.tooltip(c, r, tip) else c.scheduleWake(0.4 - hover_age);
@@ -1682,28 +1814,28 @@ fn entryRuntime(f: *const b.Frame, e: b.p.Entry) []const u8 {
     return assistantRuntime(f, "");
 }
 
-fn turnRuntimeFor(f: *const b.Frame, rows: []const Segment, run_id: []const u8) []const u8 {
+fn turnRuntimeFor(f: *const b.Frame, rows: []const Segment, run_id: []const u8) b.p.RuntimeBrand {
     const entries = f.store.timeline;
     for (rows) |seg| {
         const end = @min(seg.end, entries.len);
         if (seg.start >= end) continue;
         for (entries[seg.start..end]) |entry| {
-            const rt = b.p.canonicalRuntimeId(entry.Runtime);
-            if (rt.len > 0) return rt;
+            const rt = b.p.RuntimeBrand.parse(entry.Runtime);
+            if (rt != .unknown) return rt;
         }
     }
     const from_run = runRuntime(f, run_id);
-    if (from_run.len > 0) return from_run;
+    if (from_run.len > 0) return b.p.RuntimeBrand.parse(from_run);
     for (rows) |seg| {
         const end = @min(seg.end, entries.len);
         if (seg.start >= end) continue;
         for (entries[seg.start..end]) |entry| {
             if (!b.same(entry.Kind, "assistant")) continue;
-            const rt = b.p.canonicalRuntimeId(entry.Title);
-            if (rt.len > 0) return rt;
+            const rt = b.p.RuntimeBrand.parse(entry.Title);
+            if (rt != .unknown) return rt;
         }
     }
-    return assistantRuntime(f, "");
+    return b.p.RuntimeBrand.parse(assistantRuntime(f, ""));
 }
 const Status = enum {
     complete,
@@ -1922,6 +2054,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
                 (tail.live or !blocking_approval);
             s.show_now = collapsed or (!tail.live and !tail.activity_footer);
         } else s.show_now = true;
+        var fold_budget: f64 = 0;
         for (body[0..body.len -| 1]) |g| {
             const first = entries[g.start];
             const is_streaming_reply = g.kind == .entry and b.same(first.Kind, "assistant") and Status.from(first, true) == .running and timestamp(first.EndedAt) == null;
@@ -1929,8 +2062,18 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             const old = try s.superseded_steps.getOrPut(a, g.key);
             // A step that the person saw open folds with the turn fold animation.
             const was_reply = g.kind == .entry and b.same(first.Kind, "assistant");
-            if (!old.found_existing and (f.s.auto_fold or was_reply) and s.known_entries.contains(g.key) and !s.step_choice.contains(g.key))
-                try startTurnFold(f, g.key, false);
+            if (!old.found_existing and (f.s.auto_fold or was_reply) and s.known_entries.contains(g.key) and !s.step_choice.contains(g.key)) {
+                if (s.list.following_bottom) {
+                    try startTurnFold(f, g.key, false);
+                } else if (was_reply) {
+                    _ = s.row_heights.remove(g.key);
+                    _ = s.streams.remove(g.key);
+                } else if (canFoldStepSilently(s, g.key, &fold_budget)) {
+                    _ = s.row_heights.remove(g.key);
+                } else {
+                    try s.deferred_folds.put(a, g.key, {});
+                }
+            }
         }
         const want_open = !s.live_collapsed.contains(header.key);
         if (header.expandable and want_open) {
@@ -2010,11 +2153,34 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     var show_work = false;
     if (has_receipt) {
         try s.segments.append(a, header);
-        const want_open = s.expanded.contains(header.key);
+        var want_open = s.expanded.contains(header.key);
         if (s.live_turn_key == header.key) {
             s.live_turn_key = null;
-            if (!want_open and header.expandable and !s.turn_folds.contains(header.key) and motionAllowed(f)) {
-                try startTurnFold(f, header.key, false);
+            if (!want_open and header.expandable) {
+                if (s.list.following_bottom) {
+                    if (!s.turn_folds.contains(header.key) and motionAllowed(f)) {
+                        try startTurnFold(f, header.key, false);
+                    }
+                } else if (!canCollapseCompletedTurnSilently(s, body, header.key)) {
+                    // Keep the turn expanded when the reader is viewing its steps or
+                    // collapsing it would shrink maxScroll() into the current viewport.
+                    try s.expanded.put(a, header.key, {});
+                    want_open = true;
+                    var fold_budget: f64 = 0;
+                    for (body) |*g| {
+                        if (g.parent_turn != header.key or (g.kind != .tools and g.kind != .reasoning)) continue;
+                        if (g.superseded or s.step_choice.contains(g.key) or !s.known_entries.contains(g.key)) continue;
+                        if (f.s.auto_fold) {
+                            try s.superseded_steps.put(a, g.key, {});
+                            g.superseded = true;
+                            if (canFoldStepSilently(s, g.key, &fold_budget)) {
+                                _ = s.row_heights.remove(g.key);
+                            } else {
+                                try s.deferred_folds.put(a, g.key, {});
+                            }
+                        }
+                    }
+                }
             }
         }
         show_work = want_open or s.turnFoldProgress(header.key, want_open) > 0.001;
@@ -2097,6 +2263,7 @@ fn segments(f: *b.Frame) !usize {
     var last_work: usize = entries.len;
     var reply: ?usize = null;
     var replies: std.StringHashMapUnmanaged(usize) = .empty;
+    var indexed_until = start.entry;
     for (entries[start.entry..], start.entry..) |e, i| {
         if (!hiddenEntry(e)) last_work = i;
         if (f.run) |run| {
@@ -2106,17 +2273,26 @@ fn segments(f: *b.Frame) !usize {
             turn_start = i;
             reply = null;
         }
-        if (b.same(e.Kind, "assistant") and !hiddenEntry(e)) {
-            reply = i;
-            try replies.put(f.c.temp(), e.RunID, i);
+        if (b.same(e.Kind, "assistant") and !hiddenEntry(e)) reply = i;
+        if (b.same(e.Kind, "usage")) {
+            // Most receipts belong to the preceding reply. Index only the
+            // prefix needed by a delayed receipt from a different run.
+            var owner = reply;
+            if (e.RunID.len != 0 and (reply == null or !b.same(entries[reply.?].RunID, e.RunID))) {
+                for (entries[indexed_until..i], indexed_until..) |prev, j| {
+                    if (b.same(prev.Kind, "assistant") and !hiddenEntry(prev)) try replies.put(f.c.temp(), prev.RunID, j);
+                }
+                indexed_until = i;
+                owner = replies.get(e.RunID);
+            }
+            if (owner) |j| try s.usage.put(f.s.allocator, j, i);
         }
-        if (b.same(e.Kind, "usage")) if (if (e.RunID.len > 0) replies.get(e.RunID) else reply) |j| try s.usage.put(f.s.allocator, j, i);
     }
     // Older snapshots omit RunID. Limit inference to the current turn or the
     // first identifiable active item when history starts midway through a turn.
     s.active_turn_start = turn_start orelse first_active orelse last_work;
     const oldest = s.first_seq;
-    const animate_tools = s.known_seeded and f.run != null and !f.c.scheduler.reduce_motion and motionAllowed(f) and
+    const animate_tools = s.known_seeded and f.run != null and s.list.following_bottom and !f.c.scheduler.reduce_motion and motionAllowed(f) and
         !s.live_collapsed.contains(turnKey(f.store.active_thread, f.run.?.ID));
     var new_calls: usize = 0;
     var raw: std.ArrayList(Segment) = .empty;
@@ -2129,10 +2305,16 @@ fn segments(f: *b.Frame) !usize {
             try run_timings.put(f.c.temp(), run.ID, .{ .duration_us = duration, .started_at_us = started_at_us });
         }
     }
-    var group_start: usize = 0;
+    // appendTurn copies the displayed rows. Only the keys (including hidden
+    // steps) survive a group for arrival detection and history pruning.
+    var raw_keys: std.ArrayList(u64) = .empty;
     var group_run: []const u8 = "";
     var group_live = false;
     var emitted_live = false;
+    var run_meta_key: ?u64 = null;
+    var run_slot_key: u64 = 0;
+    var run_slot_was_known = false;
+    var run_last_key: u64 = 0;
     var scratch = std.heap.ArenaAllocator.init(f.c.temp());
     defer scratch.deinit();
     for (entries[start.entry..], start.entry..) |e, i| {
@@ -2144,12 +2326,16 @@ fn segments(f: *b.Frame) !usize {
         const run_id = if (active) f.run.?.ID else e.RunID;
         if (!b.same(run_id, group_run) or active != group_live) {
             if (group_run.len > 0) {
-                try appendTurn(f, raw.items[group_start..], group_run, group_live, run_timings.get(group_run) orelse .{});
+                try appendTurn(f, raw.items, group_run, group_live, run_timings.get(group_run) orelse .{});
                 emitted_live = emitted_live or group_live;
-            } else try s.segments.appendSlice(f.s.allocator, raw.items[group_start..]);
-            group_start = raw.items.len;
+            } else try s.segments.appendSlice(f.s.allocator, raw.items);
+            raw.clearRetainingCapacity();
             group_run = run_id;
             group_live = active;
+            run_meta_key = null;
+            run_slot_key = 0;
+            run_slot_was_known = false;
+            run_last_key = 0;
         }
         if (active) s.latest = i;
         _ = scratch.reset(.retain_capacity);
@@ -2160,26 +2346,69 @@ fn segments(f: *b.Frame) !usize {
             null;
         const kind: Kind = if (b.same(e.Kind, "plan") or parsed_plan != null) .plan else if (tool_meta != null) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
         if (kind == .plan and parsed_plan != null) s.latest_plan = i;
-        const merge = (kind == .tools or kind == .reasoning) and raw.items.len > group_start and raw.items[raw.items.len - 1].kind == kind;
+        const merge = (kind == .tools or kind == .reasoning) and raw.items.len != 0 and raw.items[raw.items.len - 1].kind == kind;
         if (!merge) {
-            const continued = run_id.len == 0 and raw.items.len > group_start and b.same(entries[raw.items[raw.items.len - 1].start].Kind, "assistant");
-            try raw.append(f.c.temp(), .{ .kind = kind, .key = entryKey(f.store.active_thread, e), .start = i, .end = i + 1, .omit_avatar = b.same(e.Kind, "assistant") and (active or continued) });
+            const continued = run_id.len == 0 and raw.items.len != 0 and b.same(entries[raw.items[raw.items.len - 1].start].Kind, "assistant");
+            // Legacy history without run IDs has no turn header. Only the
+            // trailing segment can still absorb another tool or thought.
+            if (run_id.len == 0 and raw.items.len != 0) {
+                try s.segments.appendSlice(f.s.allocator, raw.items);
+                raw.clearRetainingCapacity();
+            }
+            const key = entryKey(f.store.active_thread, e);
+            try raw_keys.append(f.c.temp(), key);
+            try raw.append(f.c.temp(), .{ .kind = kind, .key = key, .start = i, .end = i + 1, .omit_avatar = b.same(e.Kind, "assistant") and (active or continued) });
+            run_meta_key = null;
+            run_slot_key = 0;
+            run_slot_was_known = false;
+            run_last_key = 0;
         }
         const g = &raw.items[raw.items.len - 1];
         g.end = i + 1;
         if (kind == .tools) {
             // The group keeps its first entry's key as more calls stream in.
-            // Seed closed and historical rows too, so expanding never replays them.
+            // Consecutive same-kind tool calls merge onto one stable visual row
+            // (`run_slot_key`) and trigger an in-place flip transition showing only
+            // the latest invocation, while `g.calls` still reports total invocations.
             const step = toolStepKey(f, e);
             const known = try s.known_entries.getOrPut(f.s.allocator, step);
-            if (!known.found_existing and animate_tools and active and (oldest == null or e.Seq >= oldest.?) and
-                (s.step_choice.get(g.key) orelse f.s.auto_fold))
-            {
-                const stagger = @as(f64, @floatFromInt(@min(new_calls, 3))) * 0.035;
-                try s.tool_arrivals.put(f.s.allocator, step, .{ .group = g.key, .at = f.c.now + stagger });
-                new_calls += 1;
-            }
             const tm = tool_meta.?;
+            const prev_meta = if (run_meta_key) |rk| s.tool_cache.getPtr(rk) else null;
+            const merged_into_run = prev_meta != null and sameToolRun(prev_meta.?, tm);
+            const allow_anim = animate_tools and active and (oldest == null or e.Seq >= oldest.?) and
+                (s.step_choice.get(g.key) orelse f.s.auto_fold);
+            const can_animate = !known.found_existing and allow_anim;
+            if (merged_into_run) {
+                const had_arrival = s.tool_arrivals.swapRemove(step);
+                if ((can_animate or (had_arrival and allow_anim)) and run_slot_was_known) {
+                    const prev_flip = s.tool_flips.get(run_slot_key);
+                    const from_key = if (prev_flip) |pf| blk: {
+                        const elapsed_s = f.c.now - pf.at;
+                        break :blk if (elapsed_s < ToolFlip.duration * 0.35 and pf.from_key != step) pf.from_key else run_last_key;
+                    } else run_last_key;
+                    if (from_key != step) {
+                        try s.tool_flips.put(f.s.allocator, run_slot_key, .{
+                            .group = g.key,
+                            .from_key = from_key,
+                            .to_key = step,
+                            .at = f.c.now,
+                        });
+                    }
+                }
+                run_meta_key = entryKey(f.store.active_thread, e);
+                run_last_key = step;
+            } else {
+                g.rows += 1;
+                run_meta_key = entryKey(f.store.active_thread, e);
+                run_slot_key = step;
+                run_slot_was_known = known.found_existing;
+                run_last_key = step;
+                if (can_animate) {
+                    const stagger = @as(f64, @floatFromInt(@min(new_calls, 4))) * 0.040;
+                    try s.tool_arrivals.put(f.s.allocator, step, .{ .group = g.key, .at = f.c.now + stagger });
+                    new_calls += 1;
+                }
+            }
             g.calls += 1;
             if (tm.category == .edit) g.edits += 1;
             if (tm.is_subagent) {
@@ -2192,15 +2421,18 @@ fn segments(f: *b.Frame) !usize {
             // Keep the execution label between calls until the model starts a new step.
             if (active) s.latest_tool = i;
         } else if (kind == .reasoning) {
+            run_meta_key = null;
             g.notes += 1;
             g.duration_us += elapsed(e.StartedAt, e.EndedAt);
+        } else {
+            run_meta_key = null;
         }
         if (active and (kind == .reasoning or b.same(e.Kind, "assistant"))) s.latest_tool = null;
     }
     if (group_run.len > 0) {
-        try appendTurn(f, raw.items[group_start..], group_run, group_live, run_timings.get(group_run) orelse .{});
+        try appendTurn(f, raw.items, group_run, group_live, run_timings.get(group_run) orelse .{});
         emitted_live = emitted_live or group_live;
-    } else try s.segments.appendSlice(f.s.allocator, raw.items[group_start..]);
+    } else try s.segments.appendSlice(f.s.allocator, raw.items);
     // Runs are global. A new selection can already have a live run and
     // queued messages even though its conversation has not arrived yet.
     if (f.run != null and !emitted_live and !f.store.timeline_pending) try appendTurn(f, &.{}, f.run.?.ID, true, run_timings.get(f.run.?.ID) orelse .{});
@@ -2217,6 +2449,7 @@ fn segments(f: *b.Frame) !usize {
                     if (s.expanded.remove(key)) try s.expanded.put(f.s.allocator, group.key, {});
                     if (s.step_choice.fetchRemove(key)) |kv| try s.step_choice.put(f.s.allocator, group.key, kv.value);
                     if (s.superseded_steps.remove(key)) try s.superseded_steps.put(f.s.allocator, group.key, {});
+                    if (s.deferred_folds.remove(key)) try s.deferred_folds.put(f.s.allocator, group.key, {});
                 };
                 break;
             }
@@ -2233,6 +2466,9 @@ fn segments(f: *b.Frame) !usize {
             if (motionAllowed(f)) s.reveal_start = f.c.now;
             s.reveal_on_load = false;
         }
+        // Reserve the initial set once. Repeated rehashing otherwise adds a
+        // second peak just after publishing a large, mostly textual history.
+        try s.known_entries.ensureTotalCapacity(f.s.allocator, @intCast(raw_keys.items.len));
         for (s.segments.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
         if (f.store.bootstrap_hydrated) {
             s.bootstrap_seen = true;
@@ -2251,21 +2487,24 @@ fn segments(f: *b.Frame) !usize {
         const older = if (oldest) |prev| entries.len != 0 and entries[0].Seq < prev else false;
         if (older) s.history_arrivals.clearRetainingCapacity();
         const animate = motionAllowed(f);
+        const animate_text = !animate and canAnimate(f, .stream);
         for (s.segments.items) |seg| {
             if (f.store.history_cache != null and seg.start < entries.len and entries[seg.start].Seq < f.store.oldest_seq) continue;
             if (!s.known_entries.contains(seg.key)) {
                 try s.known_entries.put(f.s.allocator, seg.key, {});
-                if (!animate or (seg.parent_turn != 0 and s.turn_folds.contains(seg.parent_turn))) continue;
+                if (seg.parent_turn != 0 and s.turn_folds.contains(seg.parent_turn)) continue;
+                if (!animate and !(animate_text and (seg.kind == .reasoning or
+                    (seg.kind == .entry and seg.start < entries.len and b.same(entries[seg.start].Kind, "assistant"))))) continue;
                 if (older and seg.start < seg.end and entries[seg.end - 1].Seq < oldest.?) {
                     if (!f.s.bot_active) try s.history_arrivals.put(f.s.allocator, seg.key, null);
                 } else if (oldest == null or seg.start >= entries.len or entries[seg.start].Seq >= oldest.?) {
-                    try s.arrival_times.put(f.s.allocator, seg.key, f.c.now);
+                    if (s.list.following_bottom and !(seg.kind == .tools and seg.live)) try s.arrival_times.put(f.s.allocator, seg.key, f.c.now);
                 }
             }
         }
     }
-    for (raw.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
-    try s.pruneHistoryCaches(f, raw.items);
+    for (raw_keys.items) |key| try s.known_entries.put(f.s.allocator, key, {});
+    try s.pruneHistoryCaches(f, raw_keys.items);
     return prepended;
 }
 
@@ -2278,6 +2517,70 @@ fn toggle(set: *Set, f: *b.Frame, key: u64) !void {
     f.c.requestFrame();
 }
 
+fn findRowIndex(s: *const State, key: u64) ?usize {
+    if (s.row_keys.items.len != s.list.itemCount()) return null;
+    var idx = s.row_keys.items.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (s.row_keys.items[idx] == key) return idx;
+    }
+    return null;
+}
+
+fn canFoldStepSilently(s: *const State, key: u64, budget_used: *f64) bool {
+    if (s.list.following_bottom) return false;
+    if (s.row_keys.items.len != s.list.itemCount()) return false;
+    const idx = findRowIndex(s, key) orelse return true;
+    const old_h = s.list.rowHeight(idx);
+    if (old_h <= 48) return true;
+    const row_top = s.list.rowOffset(idx);
+    const paint_below = @max(s.paint_window_ctx.paint_below, 220);
+    const far_edge = @max(s.list.scroll_y, s.list.target_y) + s.list.viewport_h + paint_below + chat_overscan;
+    if (row_top <= far_edge) return false;
+    const slack = s.list.maxScroll() - @max(s.list.scroll_y, s.list.target_y) - budget_used.*;
+    if (slack <= old_h + 64) return false;
+    budget_used.* += old_h;
+    return true;
+}
+
+fn canCollapseCompletedTurnSilently(s: *const State, body: []const Segment, header_key: u64) bool {
+    if (s.list.following_bottom) return false;
+    if (s.row_keys.items.len != s.list.itemCount()) return false;
+    var first_child_idx: ?usize = null;
+    var collapse_h: f64 = 0;
+    for (body) |g| {
+        if (g.parent_turn != header_key) continue;
+        if (findRowIndex(s, g.key)) |idx| {
+            first_child_idx = if (first_child_idx) |prev| @min(prev, idx) else idx;
+            collapse_h += s.list.rowHeight(idx);
+        }
+    }
+    const first_idx = first_child_idx orelse return true;
+    const paint_below = @max(s.paint_window_ctx.paint_below, 220);
+    const far_edge = @max(s.list.scroll_y, s.list.target_y) + s.list.viewport_h + paint_below + chat_overscan;
+    if (s.list.rowOffset(first_idx) <= far_edge) return false;
+    const slack = s.list.maxScroll() - @max(s.list.scroll_y, s.list.target_y);
+    return slack > collapse_h + 64;
+}
+
+fn drainDeferredFolds(f: *b.Frame) !void {
+    const s = &f.s.timeline;
+    if (!s.list.following_bottom or s.deferred_folds.count() == 0) return;
+    const vis = s.list.visibleRange(s.list.viewport_h, 0);
+    var it = s.deferred_folds.keyIterator();
+    while (it.next()) |key_ptr| {
+        const key = key_ptr.*;
+        if (s.step_choice.contains(key)) continue;
+        _ = s.row_heights.remove(key);
+        const visible = if (findRowIndex(s, key)) |idx| idx >= vis.first and idx < vis.last else false;
+        if (visible and f.s.auto_fold and motionAllowed(f) and !f.c.scheduler.reduce_motion) {
+            try startTurnFold(f, key, false);
+        }
+    }
+    s.deferred_folds.clearRetainingCapacity();
+    s.segment_keys_dirty = true;
+}
+
 /// Open state of a reasoning or tool step. A click of the person always wins.
 /// Without a click and with auto fold on, a step of a live turn folds when a later
 /// item of that turn exists, and the step that runs now stays open.
@@ -2286,7 +2589,7 @@ fn toggle(set: *Set, f: *b.Frame, key: u64) !void {
 pub fn stepOpen(f: *b.Frame, g: Segment) bool {
     if (f.s.timeline.step_choice.get(g.key)) |open| return open;
     if (f.s.auto_fold) {
-        if (g.superseded) return false;
+        if (g.superseded) return f.s.timeline.deferred_folds.contains(g.key);
         if (g.live) return true;
     }
     return g.kind == .reasoning;
@@ -2294,6 +2597,7 @@ pub fn stepOpen(f: *b.Frame, g: Segment) bool {
 
 fn chooseStep(f: *b.Frame, g: Segment) !void {
     const open = !stepOpen(f, g);
+    _ = f.s.timeline.deferred_folds.remove(g.key);
     try f.s.timeline.step_choice.put(f.s.allocator, g.key, open);
     f.s.timeline.content_version +%= 1;
     try beginFold(f, g.key, open, .header);
@@ -2345,7 +2649,7 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
                 const step_key = toolStepKey(f, e);
                 const tool_arrived = if (f.s.timeline.tool_arrivals.get(step_key)) |ta| c.now - ta.at < 1.5 else false;
                 const seed_existing = !slot.found_existing and f.s.timeline.known_entries.contains(step_key) and !tool_arrived and raw_output.len > 0;
-                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !motionAllowed(f) or seed_existing, f.s.stream_config, .code, false);
+                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !canAnimate(f, .stream) or seed_existing, f.s.stream_config, .code, false);
                 p.stepped_serial = c.serial;
             }
             display = raw_output[0..p.shown];
@@ -2358,6 +2662,11 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
             .exit_code = e.ExitCode,
             .live = tool_live,
         }, display, read_res.truncated, reveal);
+        return height + card_h + bottom_pad;
+    }
+    if (files.len == 0 and info.category == .computer) {
+        const tool_live = f.run != null and e.EndedAt.len == 0 and Status.from(e, true) == .running;
+        const card_h = try cua_card.paint(f, key, rect(r.x, r.y + height, r.w, 0), e, tool_live);
         return height + card_h + bottom_pad;
     }
     if (files.len == 0) {
@@ -2374,7 +2683,7 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
                 const step_key = toolStepKey(f, e);
                 const tool_arrived = if (f.s.timeline.tool_arrivals.get(step_key)) |ta| c.now - ta.at < 1.5 else false;
                 const seed_existing = !slot.found_existing and f.s.timeline.known_entries.contains(step_key) and !tool_arrived and raw_output.len > 0;
-                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !motionAllowed(f) or seed_existing, f.s.stream_config, .code, false);
+                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !canAnimate(f, .stream) or seed_existing, f.s.stream_config, .code, false);
                 p.stepped_serial = c.serial;
             }
             display = raw_output[0..p.shown];
@@ -2463,7 +2772,7 @@ fn tailActivity(f: *b.Frame) !Activity {
     for (s.approvals.items) |i| {
         const approval = f.snap.Approvals.?[i];
         if (approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval) and (approval.RunID.len == 0 or b.same(approval.RunID, f.run.?.ID))) {
-            const is_ask = b.same(approval.Method, "item/tool/requestUserInput") or ask_card.isAsyncUserInput(approval.Method);
+            const is_ask = ask_card.isQuestion(approval.Method);
             const verb = if (is_ask) f.s.tr("Waiting for your answer", "等待你回答") else f.s.tr("Waiting for your approval", "等待你批准");
             const detail = if (is_ask) b.fallback(try ask_card.firstQuestionPreview(f.c.temp(), approval.Summary), tools.firstLine(approval.Summary)) else tools.firstLine(approval.Summary);
             return .{ .phase = .approval, .verb = verb, .detail = detail };
@@ -2548,7 +2857,7 @@ fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary, run_id:
     for (summary.brands.ids[0..n], 0..) |runtime, i| {
         const tile = rect(pill.x + 5 + 11 * b.num(i), pill.y + 3.5, 15, 15);
         try c.border(tile, 7.5, p.panel_opaque, p.border_subtle, 1);
-        try agents.paintBrand(c, runtime, b.live_shimmer.centered(tile, 10));
+        try agents.paintBrand(c, runtime.id(), b.live_shimmer.centered(tile, 10));
     }
     if (width == full_w) {
         const x = pill.x + 5 + logos + 5;
@@ -2613,7 +2922,7 @@ fn avatarStrip(f: *b.Frame, x: *f32, area: b.R, item: Activity, moving: bool) !v
     for (avatars.ids[0..avatars.len]) |runtime| {
         if (x.* + 21 > area.right()) break;
         x.* += 3;
-        try agents.paintSubagentAvatar(f, rect(x.*, area.y + (area.h - 18) / 2, 18, 18), runtime, moving);
+        try agents.paintSubagentAvatar(f, rect(x.*, area.y + (area.h - 18) / 2, 18, 18), runtime.id(), moving);
         x.* += 18;
     }
 }
@@ -2742,34 +3051,53 @@ const ToolArrival = struct {
     group: u64,
     at: f64,
     const duration = 0.24;
-    const pulse_duration = 0.60;
 
     fn finished(self: ToolArrival, now: f64) bool {
-        return now - self.at >= pulse_duration;
+        return now - self.at >= duration;
     }
 
     fn progress(self: ToolArrival, now: f64) f32 {
-        return @floatCast(b.core.motion.Easing.sample(.softEase, std.math.clamp((now - self.at) / duration, 0, 1)));
-    }
-
-    // Keep a brief pulse even when start and completion arrive in one snapshot.
-    fn paintPulse(self: ToolArrival, c: *b.C, tile: b.R, failed: bool) !void {
-        const t: f32 = @floatCast(std.math.clamp((c.now - self.at) / pulse_duration, 0, 1));
-        if (t >= 1) return;
-        c.animateSubtle();
-        const ink = if (failed) c.palette.fail_accent else c.palette.run_accent;
-        const radius = 7 + 6 * t;
-        const ring = rect(tile.x + 12 - radius, tile.y + 14 - radius, radius * 2, radius * 2);
-        try c.border(ring, radius, b.ui.theme.withAlpha(ink, 0.16 * (1 - t)), b.ui.theme.withAlpha(ink, 0.50 * (1 - t)), 1);
+        return @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp((now - self.at) / duration, 0, 1)));
     }
 };
+
+const ToolFlip = struct {
+    group: u64,
+    from_key: u64,
+    to_key: u64,
+    at: f64,
+    const duration = 0.28;
+
+    fn finished(self: ToolFlip, now: f64) bool {
+        return now - self.at >= duration;
+    }
+
+    fn progress(self: ToolFlip, now: f64) f32 {
+        return @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp((now - self.at) / duration, 0, 1)));
+    }
+};
+
+fn sameToolRunInfo(a: tools.ToolInfo, a_sub: bool, b_info: tools.ToolInfo, b_sub: bool) bool {
+    if (a_sub or b_sub) return false;
+    if (a.category != b_info.category) return false;
+    return switch (a.category) {
+        .search => a.listing == b_info.listing,
+        .web, .mcp, .other => b.same(a.verb_en, b_info.verb_en),
+        else => true,
+    };
+}
+
+fn sameToolRun(a: *const CachedToolMeta, b_tm: *const CachedToolMeta) bool {
+    return sameToolRunInfo(a.asToolInfo(), a.is_subagent, b_tm.asToolInfo(), b_tm.is_subagent);
+}
 
 fn toolStepKey(f: *b.Frame, e: b.p.Entry) u64 {
     return w.childId(entryKey(f.store.active_thread, e), b.id("trace.step"));
 }
 
 fn toolRowsHeight(f: *b.Frame, g: Segment) f32 {
-    var h = 28 * b.num(g.calls);
+    const rows = if (g.rows > 0) g.rows else g.calls;
+    var h = 28 * b.num(rows);
     for (f.s.timeline.tool_arrivals.values()) |arrival| {
         if (arrival.group == g.key) h -= 28 * (1 - arrival.progress(f.c.now));
     }
@@ -2788,8 +3116,11 @@ fn statusProgress(f: *b.Frame, group: ?Segment) f32 {
     const c = f.c;
     const s = &f.s.timeline;
     const bot_typing = f.s.bot_active and group == null;
-    const raw = std.math.clamp((c.now - s.tail_at) / @as(f64, if (bot_typing) 0.26 else 0.24), 0, 1);
-    if (raw >= 1 or c.scheduler.reduce_motion or !motionAllowed(f) or (group != null and (s.step_choice.get(group.?.key) orelse false))) return 1;
+    // The active run owns the status strip entrance (`s.tail_at`), so handing off from
+    // `show_now`, an assistant `activity_footer`, or a reasoning block into a new tool
+    // group keeps the 26 DIP header solid without a 1-frame collapse/blink.
+    const raw = std.math.clamp((c.now - s.tail_at) / @as(f64, 0.26), 0, 1);
+    if (raw >= 1 or c.scheduler.reduce_motion or !motionAllowed(f) or !s.list.following_bottom or (group != null and (s.step_choice.get(group.?.key) orelse false))) return 1;
     return @floatCast(b.core.motion.Easing.sample(if (bot_typing) .easeOutCubic else .disclosureOpen, raw));
 }
 
@@ -2802,7 +3133,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
     const s = &f.s.timeline;
     if (f.s.bot_active and group == null) {
         const raw = std.math.clamp((c.now - s.tail_at) / 0.26, 0, 1);
-        if (raw >= 1 or c.paused() or c.instant_transition or c.scheduler.reduce_motion or !motionAllowed(f)) {
+        if (raw >= 1 or c.paused() or c.instant_transition or c.scheduler.reduce_motion or !motionAllowed(f) or !s.list.following_bottom) {
             return botTypingBubble(f, r);
         }
         const height = bot_typing_height * @as(f32, @floatCast(b.core.motion.Easing.sample(.easeOutCubic, raw)));
@@ -2823,15 +3154,15 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
     defer c.layer.clip = clip;
-    if (!c.paused()) c.animateAmbient();
+    if (!c.paused()) c.animate();
     if (c.layer.clip.isEmpty()) return height;
     try c.scene.pushClip(c.pixels(c.layer.clip), 0);
     defer c.scene.popClip() catch unreachable;
     const first = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
     _ = if (group) |g| try toolSegment(f, g, r) else try nowLine(f, r);
-    const opacity = @min(1, u * 1.15);
-    c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, opacity);
+    const opacity = @min(1, u * 1.25);
+    c.scene.applyPoseAndOpacity(first, first_clip, 0, (1 - u) * 10 * c.scale, 1, 1, 0, 0, opacity);
     return height;
 }
 
@@ -2994,8 +3325,10 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
         seconds = s.displayed_seconds;
     }
     const open = if (g.live) !f.s.timeline.live_collapsed.contains(g.key) else f.s.timeline.expanded.contains(g.key);
-    try turnLine(f, g, head, if (g.runtime.len > 0) g.runtime else assistantRuntime(f, ""), if (g.live or g.duration_us > 0) seconds else null, f.s.timeline.turnFoldProgress(g.key, open));
-    const age = c.workbench_time - f.s.timeline.header_start;
+    try turnLine(f, g, head, if (g.runtime != .unknown) g.runtime.id() else assistantRuntime(f, ""), if (g.live or g.duration_us > 0) seconds else null, f.s.timeline.turnFoldProgress(g.key, open));
+    // The shell clock is frozen behind Settings. The live heading must
+    // still finish its entrance and release its frame request.
+    const age = c.now - f.s.timeline.header_start;
     if (g.live and age >= 0 and age < 0.22 and !c.instant_transition and !c.paused() and b.isAnimatingRun(f, f.run)) {
         const u: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, age / 0.22));
         c.scene.applyPoseAndOpacity(first, clip, 0, 6 * (1 - u) * c.scale, 1, 1, 0, 0, u);
@@ -3102,7 +3435,7 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const reveal = try ToolReveal.begin(c, body, progress);
     defer reveal.end(c);
     const extra = try steps(f, g, body, open);
-    // Only cache the extra space taken by inspected output. Live row heights
+    // Cache only the extra space taken by call lists and output. Live row heights
     // change every frame, including before the bottom anchor is measured.
     try s.disclosure_heights.put(f.s.allocator, g.key, extra);
     return head.h + reveal.height(c, toolRowsHeight(f, g) + extra);
@@ -3143,7 +3476,7 @@ const ToolReveal = struct {
         const r = self.body;
         c.scene.updateClipRect(self.clip, c.pixels(rect(r.x, r.y, r.w, h)));
         const slide = offset * (1 - self.progress) * c.scale;
-        c.scene.applyPoseAndOpacity(self.first_item, self.clip + 1, 0, slide, 1, 1, 0, 0, @min(1, self.progress * 1.15));
+        c.scene.applyPoseAndOpacity(self.first_item, self.clip + 1, 0, slide, 1, 1, 0, 0, std.math.clamp(self.progress * 1.25, 0, 1));
         return h;
     }
 
@@ -3202,7 +3535,8 @@ fn inspectDeferred(f: *b.Frame, key: u64, area: b.R, cache: anytype, read_path: 
     const count = try std.fmt.allocPrint(c.temp(), "{s}   {d} / {d}", .{ field, cache.output_index + 1, page.count });
     const avail = left.x - area.x - tw - 8;
     if (avail > 12) try c.labelStyled(rect(area.x + tw + 4, area.y + 2, avail, 24), count, .{ .px = 11.5, .tnum = true, .color = pal.text_muted, .align_x = .right });
-    var layout = try c.text.wrapLines(c.temp(), page.bytes, .{ .px = 12.5 * c.scale, .mono = true }, @max(1, (body.w - 22) * c.scale), .word, false);
+    const safe_original = try tools.redactBase64Images(c.temp(), page.bytes);
+    var layout = try c.text.wrapLines(c.temp(), safe_original, .{ .px = 12.5 * c.scale, .mono = true }, @max(1, (body.w - 22) * c.scale), .word, false);
     defer layout.deinit();
     const height = 16 + layout.metrics.height / c.scale;
     try c.border(rect(body.x, body.y + 4, body.w, height), 10, toolOutputBg(pal), b.ui.theme.withAlpha(pal.code_border, 0.85), 1);
@@ -3210,7 +3544,7 @@ fn inspectDeferred(f: *b.Frame, key: u64, area: b.R, cache: anytype, read_path: 
     return 28 + 4 + height + 6;
 }
 
-fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, read_path: []const u8, clicked: bool) !f32 {
+fn inspectionProgress(f: *b.Frame, key: u64, clicked: bool) !f32 {
     const c = f.c;
     const inspected = &f.s.timeline.inspected;
     if (clicked) try toggleInspection(f, key);
@@ -3223,11 +3557,18 @@ fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tool
         _ = inspected.remove(key);
         return 0;
     }
+    return @floatCast(tw.value);
+}
+
+fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, read_path: []const u8, clicked: bool) !f32 {
+    const c = f.c;
+    const progress = try inspectionProgress(f, key, clicked);
+    const tw = f.s.timeline.inspected.get(key) orelse return 0;
     if (e.DetailDeferred == true and (tw.to > 0 or f.store.details.get(e) == .ready)) {
         try f.s.timeline.wanted_details.append(c.temp(), .{ .seq = e.Seq, .id = e.ID });
     }
-    if (tw.value <= 0) return 0;
-    const reveal = try ToolReveal.begin(c, detail, @floatCast(tw.value));
+    if (progress <= 0) return 0;
+    const reveal = try ToolReveal.begin(c, detail, progress);
     defer reveal.end(c);
     if (e.DetailDeferred == true) {
         const result = f.store.details.get(e);
@@ -3265,7 +3606,7 @@ const ToolMotion = struct {
     start: f64 = 0,
     reversed: bool = false,
 
-    const duration = 0.20;
+    const duration = 0.22;
 
     const Phase = struct {
         status: Status = .unknown,
@@ -3328,8 +3669,8 @@ const ToolMotion = struct {
             self.from = self.to;
             return 1;
         }
-        c.animateAmbient();
-        return @floatCast(t * t * (3 - 2 * t));
+        c.animate();
+        return @floatCast(b.core.motion.Easing.sample(.disclosureOpen, t));
     }
 };
 
@@ -3503,12 +3844,262 @@ fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: 
 }
 
 fn liveDelta(c: *b.C, key: u64, count: usize) !usize {
-    if (c.scheduler.isPaused(.workbench) or count == 0) return count;
+    if (c.paused() or count == 0) return count;
     const memory = try c.memory(key);
     if (memory.spring == null) memory.spring = .init(0);
     const value = try c.spring(key, @floatFromInt(count));
     // Convert only a value strictly below the limit (large counts can round up in f32).
     return if (value >= b.num(count)) count else @intFromFloat(@round(@max(0, value)));
+}
+
+// A merged row keeps the first call's control and flip identity. Its list
+// has a separate fold, so each output stays attached to its own entry even
+// when a newer call arrives or the list is closed and reopened.
+const ToolRun = struct {
+    entries: []const b.p.Entry,
+    start: usize,
+    last: usize,
+    live: bool,
+    side: ?struct {
+        work_key: u64,
+        offset: usize,
+        infos: []const tools.ToolInfo,
+        running: bool,
+    } = null,
+    count: usize = 1,
+    failures: usize = 0,
+
+    fn append(self: *ToolRun, idx: usize) void {
+        if (self.count == 1) self.failures = @intFromBool(Status.from(self.entries[self.start], false) == .failed);
+        self.failures += @intFromBool(Status.from(self.entries[idx], false) == .failed);
+        self.last = idx;
+        self.count += 1;
+    }
+
+    fn stepKey(self: ToolRun, f: *b.Frame, idx: usize) u64 {
+        const e = self.entries[idx];
+        if (self.side) |side| return sideEntryKey(side.work_key, e, side.offset + idx);
+        return toolStepKey(f, e);
+    }
+
+    const Call = struct {
+        entry: *const b.p.Entry,
+        info: tools.ToolInfo,
+        read_path: []const u8,
+        status: Status,
+        live: bool,
+        motion: *ToolMotion,
+
+        fn paint(self: Call, f: *b.Frame, key: u64, tile: b.R) !void {
+            try paintToolStatus(f, key, tile, self.motion, self.info, self.status, self.entry.*, self.live);
+        }
+    };
+
+    fn call(self: ToolRun, f: *b.Frame, idx: usize) !Call {
+        const e = &self.entries[idx];
+        const s = &f.s.timeline;
+        if (self.side) |side| {
+            const last_step = idx + 1 == self.entries.len;
+            const live = self.live and e.EndedAt.len == 0 and (Status.from(e.*, last_step) == .running or last_step);
+            var status = Status.from(e.*, live);
+            if (status == .running and !live) status = if (!side.running or e.EndedAt.len > 0) .complete else .stopped;
+            const info = side.infos[idx];
+            return .{
+                .entry = e,
+                .info = info,
+                .read_path = if (info.read_paths.len > 0) info.read_paths[0] else read_card.stripRangeSuffix(info.target),
+                .status = status,
+                .live = live,
+                .motion = (try s.child_tools.getOrPutValue(f.s.allocator, self.stepKey(f, idx), .{})).value_ptr,
+            };
+        }
+        // The grouping pass already classified every visible call in this run.
+        const tm = s.tool_cache.getPtr(entryKey(f.store.active_thread, e.*)).?;
+        var status = Status.from(e.*, self.live and s.latest == idx);
+        if (status == .running and e.EndedAt.len > 0) status = .complete;
+        return .{ .entry = e, .info = tm.asToolInfo(), .read_path = tm.read_path, .status = status, .live = self.live, .motion = &tm.motion };
+    }
+
+    fn paintLatest(self: ToolRun, f: *b.Frame, key: u64, tile: b.R) !void {
+        const flip = f.s.timeline.tool_flips.get(key);
+        var outgoing: ?Call = null;
+        if (flip) |fl| {
+            // Both calls may have been offscreen. Keep their motion pointers
+            // valid even if inserting either one would otherwise grow the map.
+            if (self.side != null) try f.s.timeline.child_tools.ensureUnusedCapacity(f.s.allocator, 2);
+            for (self.start..self.last) |i| {
+                if (hiddenEntry(self.entries[i]) or self.stepKey(f, i) != fl.from_key) continue;
+                outgoing = try self.call(f, i);
+                break;
+            }
+        }
+        try paintFlippedToolRow(f, key, tile, flip, outgoing, try self.call(f, self.last));
+    }
+
+    fn paintCount(self: ToolRun, f: *b.Frame, tile: b.R, fold: f32) !b.R {
+        const c = f.c;
+        const count = try std.fmt.allocPrint(c.temp(), "{d}{s}", .{ self.count, f.s.tr(" calls", " 次调用") });
+        const label = if (self.failures == 0) count else try std.fmt.allocPrint(c.temp(), "{s} · {d}{s}", .{ count, self.failures, f.s.tr(" failed", " 次失败") });
+        const width = 2 + try b.tnumWidth(c, label, 11.5, .medium);
+        const x = tile.right() - 22 - width;
+        try b.composer.drawTnumLabel(c, rect(x, tile.y, width, tile.h), label, 11.5, .medium, false, if (self.failures > 0) c.palette.fail_accent else c.palette.text_muted);
+        try b.live_shimmer.paintChevron(c, rect(tile.right() - 17, tile.y + 8, 12, 12), fold);
+        return rect(tile.x, tile.y, @max(1, x - tile.x - 4), tile.h);
+    }
+
+    fn paintCalls(self: ToolRun, f: *b.Frame, body: b.R, fold: f32, interactive: bool) !f32 {
+        const c = f.c;
+        const reveal = try ToolReveal.begin(c, body, fold);
+        defer reveal.end(c);
+        var height: f32 = 0;
+        var ordinal: usize = 0;
+        const gutter: f32 = if (self.count < 100) 26 else 38;
+        for (self.start..self.last + 1) |i| {
+            if (hiddenEntry(self.entries[i])) continue;
+            ordinal += 1;
+            const key = self.stepKey(f, i);
+            const area = rect(body.x, body.y + height, body.w, 28);
+            height += area.h;
+            const visible = !area.intersect(c.layer.clip).isEmpty();
+            const inspected = f.s.timeline.inspected.contains(key);
+            if (!visible and !inspected) continue;
+            const item = try self.call(f, i);
+            const tile = area.inset(.{ .left = gutter });
+            const id = b.keyId(key, "call.row");
+            const hit = visible and try toolRowControl(f, id, area, interactive and fold >= 1, inspected, false);
+            if (visible) {
+                const number = try std.fmt.allocPrint(c.temp(), "{d}", .{ordinal});
+                const width = 1 + try b.tnumWidth(c, number, 11, .regular);
+                try b.composer.drawTnumLabel(c, rect(tile.x - width - 5, area.y, width, area.h), number, 11, .regular, false, c.palette.text_subtle);
+                try item.paint(f, id, tile);
+            }
+            if (inspected or hit) height += try inspectionHeight(f, key, rect(tile.x + 26, body.y + height, @max(1, tile.w - 31), 0), item.entry.*, item.info, item.read_path, hit);
+        }
+        return reveal.height(c, height);
+    }
+
+    // The caller already accounts for the single summary row's arrival.
+    fn paint(self: ToolRun, f: *b.Frame, slot: u64, tile: b.R, arrival: f32, interactive: bool) !f32 {
+        const c = f.c;
+        const s = &f.s.timeline;
+        const merged = self.count > 1;
+        const fold_key = if (merged) b.keyId(slot, "tool.calls") else slot;
+        const inspected = s.inspected.contains(fold_key);
+        const visible = !tile.intersect(c.layer.clip).isEmpty();
+        if (arrival <= 0 or (!visible and !inspected)) return 0;
+        const e = self.entries[self.last];
+        const delegation = self.side == null and e.isSubagentEntry();
+        const drawer = &f.s.subagent_drawer;
+        const side_key = if (delegation) w.childId(b.id("subagent.drawer.item"), entryKey(f.store.active_thread, e)) else 0;
+        const side_active = delegation and ((drawer.open and drawer.selected_key == side_key) or (drawer.modal_open and drawer.modal_key == side_key));
+        const clicked = visible and try toolRowControl(f, slot, tile, interactive and arrival >= 1, inspected, side_active);
+        const fold = if (merged and (clicked or inspected)) try inspectionProgress(f, fold_key, clicked) else 0;
+        const y = tile.y + tile.h * arrival;
+        if (visible) {
+            const reveal = try ToolReveal.begin(c, tile, arrival);
+            defer reveal.end(c);
+            if (delegation) {
+                const tm = s.tool_cache.getPtr(entryKey(f.store.active_thread, e)).?;
+                try agentHeading(f, slot, tile, agentIdentity(tm), side_active);
+            } else {
+                const content = if (merged) try self.paintCount(f, tile, fold) else tile;
+                if (fold > 0) {
+                    // The full list includes the newest call. Use a group label in
+                    // the open header instead of showing that invocation twice.
+                    const info = (try self.call(f, self.last)).info;
+                    const title = switch (info.category) {
+                        .computer => f.s.tr("Computer", "电脑操作"),
+                        .browser => f.s.tr("Browser", "浏览器操作"),
+                        else => f.s.tr(info.verb_en, info.verb_zh),
+                    };
+                    try b.live_shimmer.paintGlyph(c, info.icon, rect(content.x + 5, tile.y + 7, 14, 14), c.palette.icon_muted);
+                    try c.labelWeight(content.inset(.{ .left = 26 }), title, 12.5, .medium, c.palette.text, false);
+                } else try self.paintLatest(f, slot, content);
+            }
+            _ = reveal.heightWithSlide(c, tile.h, -10);
+        }
+        if (delegation) {
+            if (clicked) {
+                agents.openModalForKey(f, side_key);
+                c.requestFrame();
+            }
+            return 0;
+        }
+        if (merged) {
+            if (fold <= 0) return 0;
+            return self.paintCalls(f, rect(tile.x, y, tile.w, 0), fold, interactive and arrival >= 1);
+        }
+        if (!inspected and !clicked) return 0;
+        const item = try self.call(f, self.last);
+        const indent: f32 = if (self.side == null) 26 else 22;
+        return inspectionHeight(f, slot, rect(tile.x + indent, y, @max(1, tile.w - indent - 5), 0), e, item.info, item.read_path, clicked);
+    }
+};
+
+fn toolRowControl(f: *b.Frame, id: u64, tile: b.R, interactive: bool, inspected: bool, side_active: bool) !bool {
+    const c = f.c;
+    const hit: w.Interaction = if (interactive) try c.control(id, tile, true) else .{};
+    const hov_t = try c.tweenInteractive(w.childId(id, 777), if (!side_active and !inspected and (hit.hovered or hit.focused) and c.pressed == null) 1.0 else 0.0, 0.12, .disclosureOpen);
+    if (side_active) {
+        try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.accent, if (c.palette.dark) 0.14 else 0.10), b.ui.theme.withAlpha(c.palette.accent, 0.38), 1);
+    } else if (inspected) {
+        try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
+    } else if (hov_t > 0.005) {
+        try c.box(tile, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * hov_t));
+    }
+    return hit.clicked;
+}
+
+/// Paint a single merged tool row with an in-place vertical split-flap / flip-roll
+/// transition when a newer consecutive invocation of the same tool replaces the previous one.
+fn paintFlippedToolRow(
+    f: *b.Frame,
+    slot_key: u64,
+    tile: b.R,
+    flip_opt: ?ToolFlip,
+    outgoing: ?ToolRun.Call,
+    incoming: ToolRun.Call,
+) !void {
+    const c = f.c;
+    const flip = flip_opt orelse {
+        return incoming.paint(f, slot_key, tile);
+    };
+    const p = flip.progress(c.now);
+    if (p >= 1.0 or outgoing == null or c.scheduler.reduce_motion or !motionAllowed(f)) {
+        return incoming.paint(f, slot_key, tile);
+    }
+
+    c.animate();
+    f.s.timeline.live_row_painted = true;
+    const cx = (tile.x + tile.w * 0.5) * c.scale;
+    const cy = (tile.y + tile.h * 0.5) * c.scale;
+    try c.scene.pushClip(c.pixels(tile), 8 * c.scale);
+    defer c.scene.popClip() catch unreachable;
+
+    // Outgoing previous call flips upward and foreshortens cleanly before midpoint.
+    if (p < 0.72) {
+        const out_t = std.math.clamp(p / 0.68, 0, 1);
+        const dy_out = -13.0 * out_t * c.scale;
+        const sy_out = 1.0 - 0.52 * out_t * out_t;
+        const alpha_out = (1.0 - out_t) * (1.0 - out_t);
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        try outgoing.?.paint(f, b.keyId(slot_key, "flip.out"), tile);
+        c.scene.applyPoseAndOpacity(first, clip, 0, dy_out, 1, sy_out, cx, cy, alpha_out);
+    }
+
+    // Incoming latest call unfolds upward from the lower edge into crisp 1:1 rest.
+    if (p > 0.14) {
+        const in_raw = std.math.clamp((p - 0.14) / 0.86, 0, 1);
+        const in_e: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, in_raw));
+        const dy_in = 13.0 * (1.0 - in_e) * c.scale;
+        const sy_in = 0.48 + 0.52 * in_e;
+        const alpha_in = std.math.clamp(in_e * 1.25, 0, 1);
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        try incoming.paint(f, slot_key, tile);
+        c.scene.applyPoseAndOpacity(first, clip, 0, dy_in, 1, sy_in, cx, cy, alpha_in);
+    }
 }
 
 // Return only the additional height of opened details. Subtracting two screen
@@ -3521,64 +4112,50 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
     var previous: ?b.p.Entry = null;
     var next = g.start;
     while (next < g.end) {
-        const index = next;
-        const e = f.store.timeline[index];
+        if (hiddenEntry(f.store.timeline[next])) {
+            next += 1;
+            continue;
+        }
+        const run_start = next;
+        const first_e = f.store.timeline[run_start];
+        _ = try cachedToolMeta(f, c.temp(), first_e, activeEntry(f, first_e, run_start));
+        var run = ToolRun{ .entries = f.store.timeline, .start = run_start, .last = run_start, .live = g.live };
+        var display_key = entryKey(f.store.active_thread, first_e);
+        var internal_parallel = false;
+        var prev_in_run = first_e;
         next += 1;
-        while (next < g.end and hiddenEntry(f.store.timeline[next])) next += 1;
-        const key = toolStepKey(f, e);
-        const arrival = s.tool_arrivals.get(key);
+        while (next < g.end) {
+            if (hiddenEntry(f.store.timeline[next])) {
+                next += 1;
+                continue;
+            }
+            const cand = f.store.timeline[next];
+            const cand_tm = try cachedToolMeta(f, c.temp(), cand, activeEntry(f, cand, next));
+            const cur_tm = s.tool_cache.getPtr(display_key).?;
+            if (!sameToolRun(cur_tm, cand_tm)) break;
+            if (overlaps(prev_in_run, cand, g.live)) internal_parallel = true;
+            prev_in_run = cand;
+            run.append(next);
+            display_key = entryKey(f.store.active_thread, cand);
+            next += 1;
+        }
+        const e = f.store.timeline[run.last];
+        const slot_key = toolStepKey(f, first_e);
+        const arrival = s.tool_arrivals.get(slot_key);
         const progress = if (arrival) |a| a.progress(c.now) else 1;
         const tile = rect(r.x + 18, y, r.w - 20, 28);
-        const inspected = s.inspected.contains(key);
         const visible = !tile.intersect(c.layer.clip).isEmpty();
         const prior = previous;
         previous = e;
-        if (!visible and !inspected) {
-            y += tile.h * progress;
-            continue;
+        if (progress < 1 and (visible or (tile.y >= c.layer.clip.y - 48 and tile.y <= c.layer.clip.bottom() + 48))) {
+            c.animate();
+            s.live_row_painted = true;
         }
-        if (progress < 1) c.animateAmbient();
-        if (progress <= 0) continue;
-        const reveal = try ToolReveal.begin(c, rect(r.x, y, r.w, tile.h), progress);
-        defer reveal.end(c);
-        const parallel = (prior != null and overlaps(prior.?, e, g.live)) or (next < g.end and overlaps(e, f.store.timeline[next], g.live));
-        // A delegated run can continue after the parent starts another
-        // step. Only the last group is live, but the whole turn is active.
-        const active = activeEntry(f, e, index);
-        const tm = try cachedToolMeta(f, c.temp(), e, active);
-        const info = tm.asToolInfo();
-        const delegation = tm.is_subagent;
-        var status = Status.from(e, g.live and s.latest == index);
-        if (status == .running and e.EndedAt.len > 0) status = .complete;
-        const side_key = if (delegation) b.w.childId(b.id("subagent.drawer.item"), entryKey(f.store.active_thread, e)) else 0;
-        const side_active = delegation and f.s.subagent_drawer.open and f.s.subagent_drawer.selected_key == side_key;
-        const v: w.Interaction = if (visible and interactive and progress >= 1) try c.control(key, tile, true) else .{};
-        if (visible) {
-            if (side_active) {
-                try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.accent, if (c.palette.dark) 0.14 else 0.10), b.ui.theme.withAlpha(c.palette.accent, 0.38), 1);
-            } else if (v.hovered or v.focused) {
-                try c.box(tile, 8, c.palette.surface_hover);
-            } else if (inspected) {
-                try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
-            }
-            if (arrival) |a| try a.paintPulse(c, tile, status == .failed);
-            if (delegation) {
-                try agentHeading(f, key, tile, agentIdentity(tm), side_active);
-            } else try paintToolStatus(f, key, tile, &tm.motion, info, status, e, g.live);
-        }
-        y += reveal.heightWithSlide(c, tile.h, 6);
-        if (delegation) {
-            if (v.clicked) {
-                agents.focusItem(f, side_key);
-                try f.emit(.{ .set_subagents_pane = true });
-                c.requestFrame();
-            }
-        } else if (inspected or v.clicked) {
-            const details = try inspectionHeight(f, key, rect(tile.x + 26, y, @max(1, tile.w - 31), 0), e, info, tm.read_path, v.clicked);
-            y += details;
-            extra += details;
-        }
-        if (parallel) try c.box(rect(r.x + 9, tile.y, 2, y - tile.y), 0, b.ui.theme.withAlpha(c.palette.run_accent, 0.45));
+        const details = try run.paint(f, slot_key, tile, progress, interactive);
+        y += tile.h * progress + details;
+        extra += details;
+        const parallel = internal_parallel or (prior != null and overlaps(prior.?, e, g.live)) or (next < g.end and overlaps(e, f.store.timeline[next], g.live));
+        if (parallel and (visible or details > 0)) try c.box(rect(r.x + 9, tile.y, 2, y - tile.y), 0, b.ui.theme.withAlpha(c.palette.run_accent, 0.45));
     }
     return extra;
 }
@@ -3817,7 +4394,7 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
                 .end = slice.len,
                 .live = conv.running and run_end == entries.len,
                 .expandable = slice.len > 0,
-                .runtime = rt,
+                .runtime = .parse(rt),
             };
             var first_ts: ?i64 = null;
             var last_ts: ?i64 = null;
@@ -3878,74 +4455,94 @@ pub fn paintSideConversation(f: *b.Frame, key: u64, r: b.R, conv: SideConversati
                 var inner_h: f32 = 4;
                 var prev_tool: ?b.p.Entry = null;
 
-                for (slice, 0..) |se, si| {
-                    const abs_idx = run_start + si;
-                    const step_id = sideEntryKey(work_key, se, abs_idx);
-                    const is_last_step = si + 1 == slice.len;
-                    const step_live = g.live and se.EndedAt.len == 0 and (Status.from(se, is_last_step) == .running or is_last_step);
+                var si: usize = 0;
+                while (si < slice.len) {
+                    const se_first = slice[si];
+                    const first_abs_idx = run_start + si;
+                    const first_step_id = sideEntryKey(work_key, se_first, first_abs_idx);
 
-                    if (b.same(se.Kind, "reasoning")) {
+                    if (b.same(se_first.Kind, "reasoning")) {
+                        const is_last_step = si + 1 == slice.len;
+                        const step_live = g.live and se_first.EndedAt.len == 0 and (Status.from(se_first, is_last_step) == .running or is_last_step);
                         prev_tool = null;
                         const rh = rect(body.x, body.y + inner_h, body.w, 24);
-                        const rhit = try c.control(step_id, rh, true);
-                        const rfold = try childDisclosure(f, step_id, step_live or !f.s.auto_fold, rhit.clicked);
+                        const rhit = try c.control(first_step_id, rh, true);
+                        const rfold = try childDisclosure(f, first_step_id, step_live or !f.s.auto_fold, rhit.clicked);
                         const rg = Segment{
-                            .key = step_id,
+                            .key = first_step_id,
                             .start = 0,
                             .end = 1,
                             .kind = .reasoning,
                             .notes = 1,
                             .live = step_live,
-                            .duration_us = elapsed(se.StartedAt, se.EndedAt),
+                            .duration_us = elapsed(se_first.StartedAt, se_first.EndedAt),
                         };
-                        inner_h += try reasoningBody(f, rg, rh, rh, rhit, rfold.open, rfold.progress, se);
+                        inner_h += try reasoningBody(f, rg, rh, rh, rhit, rfold.open, rfold.progress, se_first);
                         inner_h += 6;
+                        si += 1;
                         continue;
                     }
 
-                    // Tool / trace / nested subagent step row — identical to main chat `steps()`.
+                    // Merge consecutive same-kind tool rows into one slot and flip in place to the latest call.
+                    var run = ToolRun{
+                        .entries = slice,
+                        .start = si,
+                        .last = si,
+                        .live = g.live,
+                        .side = .{ .work_key = work_key, .offset = run_start, .infos = infos, .running = conv.running },
+                    };
+                    var side_internal_parallel = false;
+                    var side_prev = se_first;
+                    si += 1;
+                    while (si < slice.len and !b.same(slice[si].Kind, "reasoning")) {
+                        if (!sameToolRunInfo(infos[run.last], slice[run.last].isSubagentEntry(), infos[si], slice[si].isSubagentEntry())) break;
+                        if (overlaps(side_prev, slice[si], g.live)) side_internal_parallel = true;
+                        side_prev = slice[si];
+                        run.append(si);
+                        si += 1;
+                    }
+                    const se = slice[run.last];
+                    const disp_step_id = run.stepKey(f, run.last);
                     const row_r = rect(body.x + 14, body.y + inner_h, @max(1, body.w - 16), 28);
                     const visible = !row_r.intersect(c.layer.clip).isEmpty();
-                    const inspected = s.inspected.contains(step_id);
-                    const next_tool: ?b.p.Entry = if (si + 1 < slice.len and !b.same(slice[si + 1].Kind, "reasoning")) slice[si + 1] else null;
-                    const parallel = (prev_tool != null and overlaps(prev_tool.?, se, g.live)) or (next_tool != null and overlaps(se, next_tool.?, g.live));
+                    const next_tool: ?b.p.Entry = if (si < slice.len and !b.same(slice[si].Kind, "reasoning")) slice[si] else null;
+                    const parallel = side_internal_parallel or (prev_tool != null and overlaps(prev_tool.?, se, g.live)) or (next_tool != null and overlaps(se, next_tool.?, g.live));
                     prev_tool = se;
-                    if (!visible and !inspected) {
-                        inner_h += row_r.h;
-                        continue;
+                    const slot_motion = (try s.child_tools.getOrPutValue(f.s.allocator, first_step_id, .{})).value_ptr;
+                    if (continuing and conv.running and first_abs_idx >= previous_len and slot_motion.seen == 0 and motionAllowed(f) and !c.scheduler.reduce_motion)
+                        slot_motion.arrival = .{ .group = work_key, .at = c.now };
+                    if (slot_motion.arrival) |a| {
+                        if (a.finished(c.now) or c.scheduler.reduce_motion or !motionAllowed(f)) slot_motion.arrival = null;
                     }
-                    const motion = (try s.child_tools.getOrPutValue(f.s.allocator, step_id, .{})).value_ptr;
-                    if (continuing and conv.running and abs_idx >= previous_len and motion.seen == 0 and motionAllowed(f) and !c.scheduler.reduce_motion)
-                        motion.arrival = .{ .group = work_key, .at = c.now };
-                    if (motion.arrival) |a| {
-                        if (a.finished(c.now) or c.scheduler.reduce_motion or !motionAllowed(f)) motion.arrival = null;
-                    }
-                    const progress = if (motion.arrival) |a| a.progress(c.now) else 1;
-                    if (progress < 1) c.animateAmbient();
-                    const hit: w.Interaction = if (visible and progress >= 1) try c.control(step_id, row_r, true) else .{};
-                    const row_start_y = inner_h;
-                    {
-                        const srev = try ToolReveal.begin(c, row_r, progress);
-                        defer srev.end(c);
-                        if (visible) {
-                            if (hit.hovered or hit.focused) {
-                                try c.box(row_r, 8, c.palette.surface_hover);
-                            } else if (inspected) {
-                                try c.border(row_r, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
-                            }
-                            var status = Status.from(se, step_live);
-                            if (status == .running and !step_live) status = if (!conv.running or se.EndedAt.len > 0) .complete else .stopped;
-                            if (motion.arrival) |a| try a.paintPulse(c, row_r, status == .failed);
-                            try paintToolStatus(f, step_id, row_r, motion, infos[si], status, se, step_live);
+                    // Detect in-place flip when a newer consecutive same-kind entry arrives on an existing slot.
+                    const flip_mem = try c.memory(b.keyId(first_step_id, "side.flip.last"));
+                    const prev_disp_id: u64 = flip_mem.index;
+                    const prev_disp_seen: u64 = flip_mem.first;
+                    if (prev_disp_id != 0 and prev_disp_id != disp_step_id and continuing and conv.running and prev_disp_seen != 0 and c.serial -% prev_disp_seen <= 1 and motionAllowed(f) and !c.scheduler.reduce_motion) {
+                        const prev_flip = s.tool_flips.get(first_step_id);
+                        const from_key = if (prev_flip) |pf| blk: {
+                            const elapsed_s = c.now - pf.at;
+                            break :blk if (elapsed_s < ToolFlip.duration * 0.35 and pf.from_key != disp_step_id) pf.from_key else prev_disp_id;
+                        } else prev_disp_id;
+                        if (from_key != disp_step_id) {
+                            try s.tool_flips.put(f.s.allocator, first_step_id, .{
+                                .group = work_key,
+                                .from_key = from_key,
+                                .to_key = disp_step_id,
+                                .at = c.now,
+                            });
                         }
-                        inner_h += srev.heightWithSlide(c, row_r.h, 6);
                     }
-                    if (inspected or hit.clicked) {
-                        const child_read_path = if (infos[si].read_paths.len > 0) infos[si].read_paths[0] else read_card.stripRangeSuffix(infos[si].target);
-                        inner_h += try inspectionHeight(f, step_id, rect(row_r.x + 22, body.y + inner_h, @max(1, row_r.w - 26), 0), se, infos[si], child_read_path, hit.clicked);
-                    }
-                    if (parallel) {
-                        try c.box(rect(body.x + 6, body.y + row_start_y, 2, inner_h - row_start_y), 0, b.ui.theme.withAlpha(c.palette.run_accent, 0.45));
+                    flip_mem.index = disp_step_id;
+                    flip_mem.first = c.serial;
+
+                    const progress = if (slot_motion.arrival) |a| a.progress(c.now) else 1;
+                    if (progress < 1 and (visible or (row_r.y >= c.layer.clip.y - 48 and row_r.y <= c.layer.clip.bottom() + 48))) c.animate();
+                    const details = try run.paint(f, first_step_id, row_r, progress, fold.open);
+                    const row_height = row_r.h * progress + details;
+                    inner_h += row_height;
+                    if (parallel and (visible or details > 0)) {
+                        try c.box(rect(body.x + 6, row_r.y, 2, row_height), 0, b.ui.theme.withAlpha(c.palette.run_accent, 0.45));
                     }
                 }
                 height += reveal.height(c, inner_h);
@@ -3984,16 +4581,14 @@ fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final
     const copy = try c.control(id, area, true);
     if (copy.clicked) try f.emit(.{ .copy_text = text });
     const copied = try render.copyFeedback(c, &s.markdown, id, copy.clicked);
-    const show = copied or (!s.suppress_row_hover and rect(r.x, r.y, r.w, height + 26).contains(c.pointer)) or (c.focus_visible and copy.focused);
+    const show = copied or (!s.suppress_row_hover and c.layout.focus_trap == null and rect(r.x, r.y, r.w, height + 26).contains(c.pointer)) or (c.focus_visible and copy.focused);
     const opacity = try c.tween(b.keyId(id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if ((show and opacity < 0.999) or (!show and opacity > 0.001)) s.live_row_painted = true;
     if (opacity > 0.01) {
         const press = try w.ButtonPress.begin(c, id, copy);
         defer press.apply(c, area);
-        if (copy.hovered or copy.focused) {
-            try c.box(area, area.h * 0.5, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * opacity));
-        }
-        try w.liquid.iconMorph(c, id, rect(area.x + 5.5, area.y + 5.5, 13, 13), .copy, .check, copied, c.palette.icon_muted, c.palette.ok_text, opacity);
+        try paintHoverActionGlass(c, area, copy, press, opacity);
+        try w.liquid.iconMorph(c, id, rect(area.x + (area.w - 13) / 2, area.y + (area.h - 13) / 2, 13, 13), .copy, .check, copied, c.palette.icon_muted, c.palette.ok_text, opacity);
     }
     return height + 26;
 }
@@ -4144,7 +4739,45 @@ const ChatTestView = struct {
         }
         return false;
     }
+
+    fn click(t: *b.ui.tester.Tester, key: u64) !void {
+        for (t.ctx.layout.hitRegions()) |hit| {
+            if (hit.id != key) continue;
+            const area = hit.rect.intersect(hit.clip);
+            const x = area.x + area.w / 2;
+            const y = area.y + area.h / 2;
+            try std.testing.expectEqual(key, t.hitIdAt(x, y).?);
+            try t.click(x, y);
+            try t.frame();
+            return;
+        }
+        return error.MissingRegion;
+    }
 };
+
+test "thread switch frees large parallel row caches and reuses short ones" {
+    const a = std.testing.allocator;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const s = &work.timeline;
+    try s.segments.ensureTotalCapacity(a, 4096);
+    try s.known_entries.put(a, 42, {});
+    try s.row_heights.put(a, 42, 100);
+    try s.navigator.markers.ensureTotalCapacity(a, 4000);
+    try s.list.setItemCount(4096);
+    s.resetHistoryRows(a);
+    try std.testing.expectEqual(0, s.segments.capacity);
+    try std.testing.expectEqual(0, s.known_entries.capacity());
+    try std.testing.expectEqual(0, s.row_heights.capacity());
+    try std.testing.expectEqual(0, s.navigator.markers.capacity);
+    try std.testing.expectEqual(0, s.list.itemCount());
+    try s.segments.ensureTotalCapacity(a, 16);
+    try s.row_heights.put(a, 77, 50);
+    const capacity = s.segments.capacity;
+    s.resetHistoryRows(a);
+    try std.testing.expectEqual(capacity, s.segments.capacity);
+    try std.testing.expect(s.row_heights.capacity() > 0 and s.row_heights.count() == 0);
+}
 
 test "a complete prefix merges a tool-heavy turn without a pager before or after publication" {
     const a = std.testing.allocator;
@@ -4370,6 +5003,113 @@ test "a steer in legacy history keeps the trailing reply together and earlier wo
     try std.testing.expectEqual(2, s.segments.items[2].start);
 }
 
+test "legacy rows without run IDs retain reply continuation and merged tools" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    try store.select("p", "a");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Timeline":[
+        \\{"Seq":1,"ID":"a","Kind":"input","Text":"Check"},
+        \\{"Seq":2,"ID":"b","Kind":"assistant","Text":"First"},
+        \\{"Seq":3,"ID":"c","Kind":"assistant","Text":"Second"},
+        \\{"Seq":4,"ID":"d","Kind":"tool","Title":"Shell","Text":"pwd","Status":"completed"},
+        \\{"Seq":5,"ID":"e","Kind":"tool","Title":"Shell","Text":"ls","Status":"completed"},
+        \\{"Seq":6,"ID":"f","Kind":"assistant","Text":"Done."}]}
+    ), "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 740, 560, false);
+    defer t.deinit();
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    try t.frame();
+    const rows = work.timeline.segments.items;
+    try std.testing.expectEqual(5, rows.len);
+    try std.testing.expect(!rows[1].omit_avatar and rows[2].omit_avatar);
+    try std.testing.expectEqual(Kind.tools, rows[3].kind);
+    try std.testing.expectEqual(2, rows[3].calls);
+    try std.testing.expect(!rows[4].omit_avatar);
+}
+
+test "delayed usage is attached to the latest reply in the matching run" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    try store.select("p", "a");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Timeline":[
+        \\{"Seq":1,"ID":"a","Kind":"assistant","RunID":"one","Text":"first"},
+        \\{"Seq":2,"ID":"b","Kind":"assistant","RunID":"two","Text":"second"},
+        \\{"Seq":3,"ID":"a-tokens","Kind":"usage","RunID":"one"},
+        \\{"Seq":4,"ID":"c","Kind":"assistant","RunID":"three","Text":"third"},
+        \\{"Seq":5,"ID":"b-tokens","Kind":"usage","RunID":"two"},
+        \\{"Seq":6,"ID":"c-tokens","Kind":"usage","RunID":"three"}]}
+    ), "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 740, 560, false);
+    defer t.deinit();
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    try t.frame();
+    const usage = &work.timeline.usage;
+    try std.testing.expectEqual(3, usage.count());
+    try std.testing.expectEqual(2, usage.get(0).?);
+    try std.testing.expectEqual(4, usage.get(1).?);
+    try std.testing.expectEqual(5, usage.get(3).?);
+}
+
+test "an interrupted Markdown cache fill can retry the same bytes" {
+    const t = std.testing;
+    var limited = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    var cached = Document{ .content = .{ .owned = .init(limited.allocator()) }, .revision = 1 };
+    defer cached.deinit();
+    const src = "## Header\n\n**body**";
+    try t.expectError(error.OutOfMemory, cached.extendOwned(src));
+    try t.expect(cached.revision == null and cached.content.owned.source.len == 0);
+    limited.fail_index = std.math.maxInt(usize);
+    try cached.extendOwned(src);
+    try t.expectEqual(2, cached.content.owned.blocks.len);
+}
+
+test "settled Markdown binds current bytes, handles same-size replacement and resumes owned streaming" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 740, 560, false);
+    defer tester.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    const s = &work.timeline;
+    const text = try a.alloc(u8, 70 << 10);
+    defer a.free(text);
+    @memset(text, 'a');
+    const replacement = try a.dupe(u8, text);
+    defer a.free(replacement);
+    const doc = try cachedDocument(&f, 7, text, true);
+    try t.expect(doc.source.ptr == text.ptr);
+    try t.expect(s.docs.getPtr(7).?.content.index.data.source.len == 0);
+    try t.expect(s.doc_bytes < text.len);
+    const moved = try cachedDocument(&f, 7, replacement, true);
+    try t.expect(moved.source.ptr == replacement.ptr);
+    try t.expect(moved.blocks.ptr == doc.blocks.ptr);
+    store.dirty_chat += 1;
+    @memcpy(replacement[0..2], "# ");
+    const changed = try cachedDocument(&f, 7, replacement, true);
+    try t.expectEqual(md.BlockKind.heading, changed.blocks[0].kind);
+    const owned = try document(&f, 7, replacement[0 .. replacement.len - 1]);
+    try t.expect(owned.source.ptr != replacement.ptr);
+    try t.expect(s.doc_bytes >= replacement.len - 1);
+    const done = try cachedDocument(&f, 7, replacement, true);
+    try t.expectEqualStrings(replacement, done.source);
+    try t.expectEqual(md.BlockKind.heading, done.blocks[0].kind);
+    try t.expectEqual(done.retainedBytes(), s.doc_bytes);
+    try t.expect(s.doc_bytes < text.len);
+}
+
 test "progress stays live until the turn ends and never claims a reply receipt" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "test");
@@ -4550,7 +5290,7 @@ test "tool refresh owns provider labels and document eviction keeps the current 
     const bytes = current.retainedBytes();
     work.timeline.trimDocuments(a, tester.ctx.serial, 0);
     try t.expect(!work.timeline.docs.contains(10));
-    try t.expectEqualStrings("current reply", work.timeline.docs.get(11).?.doc.source);
+    try t.expectEqualStrings("current reply", work.timeline.docs.get(11).?.content.owned.source);
     try t.expectEqual(bytes, work.timeline.doc_bytes);
     work.timeline.trimDocuments(a, tester.ctx.serial + 1, 0);
     try t.expectEqual(0, work.timeline.doc_bytes);
@@ -4679,14 +5419,15 @@ test "tool bursts keep the execution label and animate each new call once" {
     try std.testing.expectEqualStrings("执行中", activity.verb);
     try std.testing.expectEqualStrings("", activity.detail);
     try std.testing.expectEqual(2, arrivals.count());
+    try std.testing.expect(t.ctx.animationRate() >= 60);
     const quick = arrivals.get(toolStepKey(&f, store.timeline[2])).?;
     const live = arrivals.get(toolStepKey(&f, store.timeline[3])).?;
     try std.testing.expect(quick.at < live.at);
-    try t.advance(300);
-    try std.testing.expect(quick.progress(t.ctx.now) == 1 and !quick.finished(t.ctx.now));
-    try std.testing.expect(ChatTestView.visible(t, toolStepKey(&f, store.timeline[3])));
-    try t.advance(400);
+    try t.advance(32);
+    try std.testing.expect(quick.progress(t.ctx.now) > 0.0 and quick.progress(t.ctx.now) < 1.0);
+    try t.advance(270);
     try std.testing.expectEqual(0, arrivals.count());
+    try std.testing.expect(ChatTestView.visible(t, toolStepKey(&f, store.timeline[3])));
     const thinking = first ++
         \\,{"Seq":3,"ID":"read","Kind":"tool","RunID":"r","Title":"read","Status":"completed"}
         \\,{"Seq":4,"ID":"mcp","Kind":"tool","RunID":"r","Title":"MCP","Status":"completed"}
@@ -4704,6 +5445,246 @@ test "tool bursts keep the execution label and animate each new call once" {
     try t.advance(16);
     try std.testing.expectEqualStrings("执行中", (try tailActivity(&f)).verb);
     try std.testing.expectEqual(0, arrivals.count());
+}
+
+test "consecutive identical tool calls merge onto one row with in-place flip transition and settle to 0 FPS" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    const t = try b.ui.tester.Tester.init(a, 860, 480, true);
+    defer t.deinit();
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+
+    const head =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","State":"running"}],
+        \\"Timeline":[{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Check repo"}
+        \\,{"Seq":2,"ID":"w1","Kind":"tool","RunID":"r","Title":"web_search","Text":"{\"query\":\"site:github.com/vercel-labs/agent-browser\"}","Status":"completed"}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, head ++ "]}"), "a");
+    try t.frame();
+
+    const slot0 = toolStepKey(&f, store.timeline[1]);
+    try std.testing.expect(ChatTestView.visible(t, slot0));
+    try std.testing.expectEqual(@as(usize, 0), work.timeline.tool_flips.count());
+
+    // Stream a second consecutive web_search -> merges into slot0 with an in-place flip, NOT a new row.
+    const merged = head ++
+        \\,{"Seq":3,"ID":"w2","Kind":"tool","RunID":"r","Title":"web_search","Text":"{\"url\":\"https://raw.githubusercontent.com/vercel-labs/agent-browser/main/README.md\"}","Status":"running"}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, merged ++ "]}"), "a");
+    try t.advance(16);
+
+    const tool_seg = for (work.timeline.segments.items) |seg| {
+        if (seg.kind == .tools) break seg;
+    } else return error.MissingToolSegment;
+    try std.testing.expectEqual(@as(usize, 2), tool_seg.calls);
+    try std.testing.expectEqual(@as(usize, 1), tool_seg.rows);
+    try std.testing.expectApproxEqAbs(@as(f32, 28), toolRowsHeight(&f, tool_seg), 0.01);
+    try std.testing.expectEqual(@as(usize, 0), work.timeline.tool_arrivals.count());
+    try std.testing.expectEqual(@as(usize, 1), work.timeline.tool_flips.count());
+    const flip = work.timeline.tool_flips.get(slot0).?;
+    try std.testing.expectEqual(slot0, flip.from_key);
+    try std.testing.expectEqual(toolStepKey(&f, store.timeline[2]), flip.to_key);
+    try std.testing.expect(t.ctx.animationRate() >= 60);
+
+    // Mid-flip: flip progress is between 0 and 1, row remains single 28px slot.
+    try t.advance(96);
+    try std.testing.expect(flip.progress(t.ctx.now) > 0.1 and flip.progress(t.ctx.now) < 1.0);
+    try std.testing.expect(ChatTestView.visible(t, slot0));
+    try std.testing.expect(!ChatTestView.visible(t, toolStepKey(&f, store.timeline[2])));
+
+    // After flip + pulse settle (> 440ms), flip entry retires cleanly.
+    try t.advance(420);
+    try std.testing.expectEqual(@as(usize, 0), work.timeline.tool_flips.count());
+
+    // A different tool (shell) + another web_search start distinct rows (rows = 3, calls = 4).
+    const mixed = merged ++
+        \\,{"Seq":4,"ID":"sh1","Kind":"tool","RunID":"r","Title":"shell","Text":"gh api repos/x","Status":"failed"}
+        \\,{"Seq":5,"ID":"w3","Kind":"tool","RunID":"r","Title":"web_search","Text":"{\"url\":\"https://github.com/vercel-labs/agent-browser/releases/tag/v0.45.1\"}","Status":"completed"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, mixed), "a");
+    try t.advance(16);
+    const tool_seg2 = for (work.timeline.segments.items) |seg| {
+        if (seg.kind == .tools) break seg;
+    } else return error.MissingToolSegment;
+    try std.testing.expectEqual(@as(usize, 4), tool_seg2.calls);
+    try std.testing.expectEqual(@as(usize, 3), tool_seg2.rows);
+    try std.testing.expectEqual(@as(usize, 2), work.timeline.tool_arrivals.count());
+    try std.testing.expectEqual(@as(usize, 0), work.timeline.tool_flips.count());
+}
+
+test "merged tools reveal calls in order and fetch only the selected output as the run grows" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 860, 640, true);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    const head =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","State":"running"}],
+        \\"Timeline":[{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Check repo"},
+        \\{"Seq":2,"ID":"one","Kind":"tool","RunID":"r","Title":"shell","Text":"zig build","ExitCode":1,"DetailDeferred":true},
+        \\{"Seq":3,"ID":"usage","Kind":"usage","RunID":"r","Text":"{}"},
+        \\{"Seq":4,"ID":"two","Kind":"tool","RunID":"r","Title":"shell","Text":"zig version","Status":"completed","DetailDeferred":true}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, head ++ "]}"), "a");
+    try t.frame();
+    const s = &work.timeline;
+    const group = entryKey("a", store.timeline[1]);
+    const one = toolStepKey(&f, store.timeline[1]);
+    const two = toolStepKey(&f, store.timeline[3]);
+    const first = b.keyId(one, "call.row");
+    const second = b.keyId(two, "call.row");
+    try std.testing.expect(ChatTestView.visible(t, one) and !ChatTestView.visible(t, first));
+    try ChatTestView.click(t, one);
+    try t.frame();
+    try std.testing.expectEqual(@as(f32, 56), s.disclosure_heights.get(group).?);
+    try std.testing.expect(ChatTestView.visible(t, first) and ChatTestView.visible(t, second));
+    try std.testing.expectEqual(0, s.wanted_details.items.len);
+    try ChatTestView.click(t, first);
+    try std.testing.expectEqual(1, s.wanted_details.items.len);
+    try std.testing.expectEqualStrings("one", s.wanted_details.items[0].id);
+
+    const more = head ++
+        \\,{"Seq":5,"ID":"three","Kind":"tool","RunID":"r","Title":"shell","Text":"zig env","Status":"completed"},
+        \\{"Seq":6,"ID":"four","Kind":"tool","RunID":"r","Title":"web_search","Text":"zig","Status":"completed"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, more), "a");
+    try t.advance(16);
+    try t.frame();
+    const three = toolStepKey(&f, store.timeline[4]);
+    const four = toolStepKey(&f, store.timeline[5]);
+    try std.testing.expect(ChatTestView.visible(t, b.keyId(three, "call.row")));
+    try std.testing.expectEqual(1, s.wanted_details.items.len);
+    try std.testing.expectEqualStrings("one", s.wanted_details.items[0].id);
+    try ChatTestView.click(t, second);
+    try std.testing.expectEqual(2, s.wanted_details.items.len);
+    try std.testing.expectEqualStrings("one", s.wanted_details.items[0].id);
+    try std.testing.expectEqualStrings("two", s.wanted_details.items[1].id);
+    try ChatTestView.click(t, one);
+    try std.testing.expectEqual(0, s.wanted_details.items.len);
+    try std.testing.expectEqual(@as(f32, 0), s.disclosure_heights.get(group).?);
+    try std.testing.expect(!ChatTestView.visible(t, first) and !ChatTestView.visible(t, second));
+    try t.frame();
+    try ChatTestView.click(t, four);
+    try std.testing.expect(s.inspected.contains(four));
+    try std.testing.expect(!ChatTestView.visible(t, b.keyId(four, "call.row")));
+}
+
+test "subagent tool runs fold independently and keep per-call controls inside the reveal" {
+    const View = struct {
+        const entries = [_]b.p.Entry{
+            .{ .Seq = 1, .ID = "one", .Kind = "tool", .Title = "shell", .Text = "zig version", .Status = "completed" },
+            .{ .Seq = 2, .Kind = "usage" },
+            .{ .Seq = 3, .ID = "two", .Kind = "tool", .Title = "shell", .Text = "zig build", .Status = "failed", .OutputTail = "build failed" },
+            .{ .Seq = 4, .ID = "three", .Kind = "tool", .Title = "shell", .Text = "zig env", .Status = "running" },
+        };
+        fn draw(c: *b.C, area: b.R) !void {
+            const f = b.Frame.get(c);
+            _ = try paintSideConversation(f, b.id("child"), area, .{ .entries = f.store.timeline, .runtime = "codex", .running = true });
+        }
+    };
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .en;
+    const t = try b.ui.tester.Tester.init(a, 360, 460, true);
+    defer t.deinit();
+    store.connected = true;
+    store.timeline = View.entries[0..3];
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(View.draw, &f);
+    const group = w.childId(b.keyId(b.id("child"), "side.work"), 0);
+    const slot = sideEntryKey(group, View.entries[0], 0);
+    const last = sideEntryKey(group, View.entries[2], 1);
+    const child = b.keyId(last, "call.row");
+    try t.frame();
+    try std.testing.expect(ChatTestView.visible(t, slot) and !ChatTestView.visible(t, child));
+    try ChatTestView.click(t, slot);
+    try t.advance(60);
+    try std.testing.expect(!ChatTestView.visible(t, child));
+    for (0..6) |_| try t.advance(60);
+    try ChatTestView.click(t, child);
+    for (0..6) |_| try t.advance(60);
+    try std.testing.expect(work.timeline.inspected.contains(last) and !work.timeline.inspected.contains(slot));
+    try ChatTestView.click(t, slot);
+    for (0..6) |_| try t.advance(60);
+    try std.testing.expect(!ChatTestView.visible(t, child));
+    try std.testing.expect(!work.timeline.inspected.contains(b.keyId(slot, "tool.calls")));
+
+    // A new call still flips in place and leaves the list folded.
+    store.timeline = &View.entries;
+    try t.advance(16);
+    const flip = work.timeline.tool_flips.get(slot) orelse return error.MissingToolFlip;
+    try std.testing.expectEqual(last, flip.from_key);
+    try std.testing.expectEqual(sideEntryKey(group, View.entries[3], 2), flip.to_key);
+    try t.advance(90);
+    try std.testing.expect(ChatTestView.visible(t, slot) and !ChatTestView.visible(t, child));
+}
+
+test "opening a blocking question drains the visible reply and paces later deltas, then rests" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "waiting-answer");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 900, 620, true);
+    defer tester.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(ChatTestView.draw, &f);
+    const head =
+        \\{"CutoffSeq":1,"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ThreadID":"a","ID":"r","State":"running"}],
+    ;
+    const pending =
+        \\"Approvals":[{"ID":"q","ThreadID":"a","RunID":"r","State":"pending","Method":"item/tool/requestUserInput","Summary":"{\"questions\":[{\"question\":\"Proceed?\"}]}"}],
+    ;
+    const body =
+        \\"Timeline":[{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Question"},{"Seq":2,"ID":"answer","Kind":"assistant","RunID":"r","Text":"Checking
+    ;
+    const first = " the separate directories for every agent. This text is still being displayed when the question opens.";
+    const final = first ++ " 这是卡片弹出后到达的最后一段文字，应该逐字显示。";
+    const live = "\",\"Status\":\"running\"}]}";
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, head ++ body ++ live), "a");
+    try tester.frame();
+    try tester.advance(300);
+    const key = entryKey("a", store.timeline[1]);
+    const streams = &work.timeline.streams;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, head ++ body ++ first ++ live), "a");
+    try tester.advance(17);
+    const before = streams.get(key).?.shown;
+    try t.expect(before < store.timeline[1].Text.len);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, head ++ pending ++ body ++ first ++ live), "a");
+    try tester.advance(17);
+    const opening = streams.get(key).?.shown;
+    try t.expect(opening >= before and opening < store.timeline[1].Text.len);
+    try t.expect(!b.isAnimatingRun(&f, f.run));
+    for (0..4) |_| try tester.advance(32);
+    try t.expect(streams.get(key).?.shown > opening);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, head ++ pending ++ body ++ final ++ "\",\"Status\":\"completed\"}]}"), "a");
+    try tester.advance(18);
+    try t.expect(streams.get(key).?.shown < store.timeline[1].Text.len);
+    try t.expect(tester.frameRequested());
+    for (0..100) |_| try tester.advance(32);
+    try t.expectEqual(store.timeline[1].Text.len, streams.get(key).?.shown);
+    try t.expect(!streams.get(key).?.active(tester.ctx.now));
+    try t.expectEqual(0, tester.ctx.animationRate());
 }
 
 test "reply completion keeps the footer until the last glyph and eases the list to its final height" {
@@ -5021,7 +6002,7 @@ test "switching current session agent does not change historically executed turn
     var turn_n: usize = 0;
     for (work.timeline.segments.items) |seg| {
         if (seg.kind == .turn and turn_n < turn_runtimes.len) {
-            turn_runtimes[turn_n] = seg.runtime;
+            turn_runtimes[turn_n] = seg.runtime.id();
             turn_n += 1;
         }
     }
@@ -5037,10 +6018,17 @@ test "switching current session agent does not change historically executed turn
 }
 
 fn motionAllowed(f: *b.Frame) bool {
+    return canAnimate(f, .activity);
+}
+
+fn canAnimate(f: *b.Frame, kind: b.RunMotion) bool {
     if (f.c.paused() or f.c.instant_transition or !f.store.connected or f.s.needs_reconcile) return false;
-    if (f.run != null) return b.isAnimatingRun(f, f.run);
+    if (kind == .stream and f.c.scheduler.reduce_motion) return false;
+    if (f.run != null) return b.runAllowsMotion(f, f.run, kind);
     for (f.snap.Approvals orelse &.{}) |approval| {
-        if (b.same(approval.ThreadID, f.store.active_thread) and (approval.State.len == 0 or b.same(approval.State, "pending")) and approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval)) return false;
+        if (!b.same(approval.ThreadID, f.store.active_thread) or (approval.State.len != 0 and !b.same(approval.State, "pending")) or
+            approval.Decision.len != 0 or ask_card.isNonblockingApproval(approval)) continue;
+        if (kind != .stream or !ask_card.isQuestion(approval.Method)) return false;
     }
     return true;
 }
@@ -5068,10 +6056,12 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !PacedText {
     // which would otherwise advance p.shown a second time when p.carry >= 1.
     if (slot.found_existing and f.c.serial != 0 and p.stepped_serial == f.c.serial) return .{ .shown = p.shown, .pacer = p };
     if (s.docs.getPtr(g.key)) |cached| {
-        if (cached.revision != f.store.dirty_chat and p.shown > 0 and !std.mem.startsWith(u8, src, cached.doc.source)) {
-            const common = @min(src.len, cached.doc.source.len, p.shown);
+        if (cached.revision != f.store.dirty_chat and p.shown > 0 and cached.content == .owned and
+            !std.mem.startsWith(u8, src, cached.content.owned.source))
+        {
+            const common = @min(src.len, cached.content.owned.source.len, p.shown);
             var cut: usize = 0;
-            while (cut < common and src[cut] == cached.doc.source[cut]) cut += 1;
+            while (cut < common and src[cut] == cached.content.owned.source[cut]) cut += 1;
             while (cut > 0 and cut < src.len and src[cut] & 0xc0 == 0x80) cut -= 1;
             p.shown = cut;
             p.reveal.len = 0;
@@ -5088,7 +6078,7 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !PacedText {
     const ctx: stream.Context = if (g.kind == .reasoning) .reasoning else .prose;
     // Keep glyph births and fade samples on the same clock during a scroll.
     const now = @max(p.last_at orelse 0, b.live_shimmer.indicatorTime(f, f.c.now));
-    p.stepWithConfig(now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded or seed_existing, f.s.stream_config, ctx, true);
+    p.stepWithConfig(now, src, f.store.dirty_chat, g.live, arrived, !canAnimate(f, .stream) or is_superseded or seed_existing, f.s.stream_config, ctx, true);
     p.stepped_serial = f.c.serial;
     return .{ .shown = p.shown, .pacer = p };
 }
@@ -5286,10 +6276,10 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     }
     if (s.arrival_times.get(g.key)) |at| {
         const age = c.now - at;
-        if (motionAllowed(f) and age < 0.24) {
-            const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp(age / 0.24, 0, 1)));
-            c.scene.applyPoseAndOpacity(first_body_item, first_body_clip, 0, 4 * (1 - u) * c.scale, 1, 1, 0, 0, u);
-            if (!c.paused()) c.animateAmbient();
+        if (motionAllowed(f) and age < 0.26) {
+            const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp(age / 0.26, 0, 1)));
+            c.scene.applyPoseAndOpacity(first_body_item, first_body_clip, 0, 10 * (1 - u) * c.scale, 1, 1, 0, 0, std.math.clamp(u * 1.25, 0, 1));
+            if (!c.paused()) c.animate();
         }
     }
     return head.h + body_gap + height;
@@ -6585,23 +7575,34 @@ fn blockRangeMeta(c: *const b.C, before: usize) struct { first: u64 = 0, last: u
     return .{ .first = first, .last = last, .has_sel = has_sel };
 }
 
-fn checkAnnotationContextClick(f: *b.Frame, key: u64, row_rect: b.R, e: b.p.Entry, full_text: []const u8, blocks_before: usize) !void {
+fn isChatRowTarget(c: *const b.C, tid: u64, regions_before: usize) bool {
+    if (tid == b.id("chat.list")) return true;
+    const regs = c.layer.regions.items;
+    if (regions_before < regs.len) {
+        for (regs[regions_before..]) |reg| {
+            if (reg.hit.id == tid) return true;
+        }
+    }
+    return false;
+}
+
+fn checkAnnotationContextClick(f: *b.Frame, key: u64, row_rect: b.R, e: b.p.Entry, full_text: []const u8, blocks_before: usize, regions_before: usize) !void {
     const c = f.c;
     const range_meta = blockRangeMeta(c, blocks_before);
     if (range_meta.has_sel) {
         try f.s.timeline.annotations.recordSelectionOwner(f.s.allocator, c.serial, e.ID, key, row_rect);
     }
-    if (c.has_modal) return;
+    if (c.hasModal()) return;
     const visible_row = row_rect.intersect(c.layer.hitClip());
     if (visible_row.isEmpty()) return;
     const dock_r = f.s.compose.dock_rect;
     for (c.events.items) |ev| {
         if (ev.input != .context) continue;
-        // Skip trap-dismiss synthetic events; only accept secondary clicks targeting the chat list/text.
-        if (ev.target) |tid| {
-            if (tid == c.layout.focus_trap) continue;
-            if (tid == b.id("composer.editor") or tid == b.id("composer.dock")) continue;
-        }
+        // Strictly require the hit-tested target to belong to the chat list or this row's
+        // regions so right-clicks on modals (e.g. Settings), popovers, context menus, drawers,
+        // or the composer/header can never penetrate to messages underneath.
+        const tid = ev.target orelse continue;
+        if (!isChatRowTarget(c, tid, regions_before)) continue;
         const pt = ev.input.context;
         if (!visible_row.contains(pt)) continue;
         if (!dock_r.isEmpty() and dock_r.contains(pt)) continue;
@@ -6664,7 +7665,7 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
             // The old tail had a 14 DIP margin. Fold it with the body instead
             // of moving everything above it as soon as the next event arrives.
             if (cur.superseded and cur.parent_turn == s.live_turn_key) {
-                const open = s.step_choice.get(cur.key) orelse (!f.s.auto_fold and cur.kind == .reasoning);
+                const open = s.step_choice.get(cur.key) orelse (s.deferred_folds.contains(cur.key) or (!f.s.auto_fold and cur.kind == .reasoning));
                 const progress = s.turnFoldProgress(cur.key, open);
                 return if (progress <= 0.001) gap else gap + (14 - gap) * progress;
             }
@@ -6679,6 +7680,24 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     return 14;
 }
 
+const reveal_row_duration: f64 = 0.23;
+const reveal_stagger: f64 = 0.020;
+const reveal_max_rank: usize = 6;
+
+fn revealTotalDuration(first: usize, last: usize) f64 {
+    const span: usize = if (last > first) @min(reveal_max_rank, last - first - 1) else 0;
+    return reveal_row_duration + @as(f64, @floatFromInt(span)) * reveal_stagger;
+}
+
+fn rowFocalPivotRatio(s: *const State, entries: []const b.p.Entry, i: usize, total: usize) f32 {
+    if (i < total) {
+        const seg = s.segments.items[i];
+        if (seg.kind == .entry and seg.start < entries.len and inputEntry(entries[seg.start])) return 0.86;
+        return 0.16;
+    }
+    return 0.50;
+}
+
 fn showHistoryRetry(f: *b.Frame) bool {
     return !f.s.bot_active and f.store.has_older and f.store.history_failed;
 }
@@ -6686,7 +7705,7 @@ fn showHistoryRetry(f: *b.Frame) bool {
 fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const f = b.Frame.get(c);
     const was_instant = c.instant_transition;
-    if (!motionAllowed(f)) c.instant_transition = true;
+    if (!motionAllowed(f) and !canAnimate(f, .stream)) c.instant_transition = true;
     defer c.instant_transition = was_instant;
     const s = &f.s.timeline;
     const p = c.palette;
@@ -6775,8 +7794,9 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             arrival_key = null;
             _ = s.arrival_times.remove(key);
             const blocks_before = c.selection.state.blocks.items.len;
+            const regions_before = c.layer.regions.items.len;
             h = try userBubble(f, key, r, e, false);
-            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, e.Text, blocks_before);
+            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, e.Text, blocks_before, regions_before);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         } else if (segment.kind == .plan) {
             if (try plans.parsePlan(c.temp(), planEntry(e))) |parsed_plan| {
@@ -6806,19 +7826,22 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             // paintReasoning animates the body separately from its action strip.
             if (segment.live and intro != null) arrival_key = null;
             const blocks_before = c.selection.state.blocks.items.len;
+            const regions_before = c.layer.regions.items.len;
             h = try paintReasoning(f, segment, r);
             const src = try reasoningSource(f, segment);
-            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, src, blocks_before);
+            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, src, blocks_before, regions_before);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         } else if (segment.kind == .tools) {
             if (segment.live) arrival_key = null;
             h = if (segment.live) try unfoldStatus(f, r, segment) else try toolSegment(f, segment, r);
         } else if (!inputEntry(e)) {
             const blocks_before = c.selection.state.blocks.items.len;
+            const regions_before = c.layer.regions.items.len;
             const assistant = b.same(e.Kind, "assistant");
             const pstream = if (assistant) try paced(f, segment, e.Text) else null;
             const revealing = if (pstream) |pacer| pacer.active(c.now) else false;
-            const doc = try document(f, key, if (pstream) |pacer| e.Text[0..pacer.shown] else b.fallback(e.Text, e.Title));
+            const text = if (pstream) |pacer| e.Text[0..pacer.shown] else b.fallback(e.Text, e.Title);
+            const doc = try cachedDocument(f, key, text, !segment.live and !revealing and text.len >= e.Text.len);
             if (!segment.omit_avatar) {
                 const avatar = rect(r.x, r.y, 22, 22);
                 try c.border(avatar, 7, p.surface_raised, p.border, 1);
@@ -6914,15 +7937,13 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                     {
                         const press = try w.ButtonPress.begin(c, copy_id, copy);
                         defer press.apply(c, copy_rect);
-                        if (copy.hovered or copy.focused) {
-                            try c.box(copy_rect, copy_rect.h * 0.5, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * copy_op));
-                        }
-                        try w.liquid.iconMorph(c, copy_id, rect(copy_rect.x + 5.5, copy_rect.y + 5.5, 13, 13), .copy, .check, copied, p.icon_muted, p.ok_text, copy_op);
+                        try paintHoverActionGlass(c, copy_rect, copy, press, copy_op);
+                        try w.liquid.iconMorph(c, copy_id, rect(copy_rect.x + (copy_rect.w - 13) / 2, copy_rect.y + (copy_rect.h - 13) / 2, 13, 13), .copy, .check, copied, p.icon_muted, p.ok_text, copy_op);
                     }
-                    if (branch) |bh| try paintMessageAction(f, bh, branch_rect, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), copy_op);
+                    if (branch) |bh| try paintMessageAction(f, w.childId(key, b.id("message.branch")), bh, branch_rect, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), copy_op);
                 }
             }
-            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, b.fallback(e.Text, e.Title), blocks_before);
+            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, b.fallback(e.Text, e.Title), blocks_before, regions_before);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         }
         if (segment.kind != .turn and !inputEntry(e)) if (e.Attachments) |files| {
@@ -6954,8 +7975,8 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         }
     }
 
-    // Older messages enter from the top. Transform only their drawing, never
-    // the measured heights, scroll position or neighboring messages.
+    // Older messages enter from the top with subtle optical depth settle.
+    // Transform only their drawing, never measured heights or scroll offsets.
     if (i < total and s.history_arrivals.count() != 0) {
         const key = s.segments.items[i].key;
         if (s.history_arrivals.getPtr(key)) |clock| {
@@ -6964,28 +7985,74 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             } else if (r.y < c.layer.clip.bottom() and r.y + h > c.layer.clip.y and row_first_item < c.scene.items.items.len) {
                 if (clock.* == null) clock.* = c.now;
                 const age = c.now - clock.*.?;
-                if (age < 0.21) {
-                    const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(age / 0.21, 0, 1)));
-                    c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (u - 1) * 6 * c.scale, 1, 1, 0, 0, 0.32 + 0.68 * u);
+                if (age < 0.22) {
+                    const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp(age / 0.22, 0, 1)));
+                    const op = std.math.clamp(0.28 + 0.72 * (u / 0.65), 0, 1);
+                    if (c.scheduler.reduce_motion) {
+                        c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, 0, 1, 1, 0, 0, op);
+                    } else {
+                        const sc: f32 = 0.980 + 0.020 * u;
+                        const px = (r.x + r.w * rowFocalPivotRatio(s, entries, i, total)) * c.scale;
+                        const py = (r.y + @min(@max(h, 24), 220) * 0.45) * c.scale;
+                        c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (u - 1) * 4.5 * c.scale, sc, sc, px, py, op);
+                    }
                     s.history_moving = true;
-                    c.animateAmbient();
+                    c.animate();
                 } else _ = s.history_arrivals.remove(key);
             }
         }
     }
 
-    // Incoming rows rise four DIP while fading in.
+    // Incoming live rows bloom into spatial focus around their natural focal side.
     if (!folding_turn) if (arrival_key) |ak| {
         if (s.arrival_times.get(ak)) |started| {
             const dt_arr = c.now - started;
-            if (dt_arr < 0.18 and motionAllowed(f)) {
-                const op: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, std.math.clamp(dt_arr / 0.18, 0, 1)));
-                c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (1 - op) * 4 * c.scale, 1, 1, 0, 0, op);
-                if (!c.paused()) c.animateAmbient();
+            if (dt_arr < 0.24 and motionAllowed(f)) {
+                const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp(dt_arr / 0.24, 0, 1)));
+                const op = std.math.clamp(u / 0.58, 0, 1);
+                if (c.scheduler.reduce_motion) {
+                    c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, 0, 1, 1, 0, 0, op);
+                } else {
+                    const sc: f32 = 0.972 + 0.028 * u;
+                    const px = (r.x + r.w * rowFocalPivotRatio(s, entries, i, total)) * c.scale;
+                    const py = (r.y + @min(@max(h, 24), 220) * 0.54) * c.scale;
+                    c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (1 - u) * 6.0 * c.scale, sc, sc, px, py, op);
+                }
+                s.live_row_painted = true;
+                if (!c.paused()) c.animate();
             } else if (!(s.reply_intro != null and i < total and betweenSteps(s, s.segments.items[i])) and
                 (i >= total or s.segments.items[i].kind != .reasoning or dt_arr >= 0.24 or !motionAllowed(f)))
             {
                 _ = s.arrival_times.remove(ak);
+            }
+        }
+    };
+
+    // Thread-switch choreographed reveal: per-row staggered optical depth focus
+    // (bottom-up wave when anchored at latest message, top-down when reading history).
+    if (!folding_turn and row_first_item < c.scene.items.items.len) if (s.reveal_start) |start| {
+        if (motionAllowed(f)) {
+            const total_dur = revealTotalDuration(s.paint_window_ctx.reveal_first, s.paint_window_ctx.reveal_last);
+            const dt_rev = @max(@as(f64, 0), c.now - start) + 0.016;
+            if (dt_rev < total_dur) {
+                const vis_first = s.paint_window_ctx.reveal_first;
+                const vis_last = s.paint_window_ctx.reveal_last;
+                const rank: usize = if (s.list.following_bottom) blk: {
+                    if (vis_last > index) break :blk @min(reveal_max_rank, vis_last - 1 - index);
+                    break :blk 0;
+                } else blk: {
+                    if (index >= vis_first) break :blk @min(reveal_max_rank, index - vis_first);
+                    break :blk 0;
+                };
+                const delay = @as(f64, @floatFromInt(rank)) * reveal_stagger;
+                const local_t = std.math.clamp((dt_rev - delay) / reveal_row_duration, 0.0, 1.0);
+                const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, local_t));
+                const op = std.math.clamp(u / 0.52, 0.0, 1.0);
+                const sc: f32 = 0.968 + 0.032 * u;
+                const dy = (1.0 - u) * 5.0 * c.scale;
+                const px = (r.x + r.w * rowFocalPivotRatio(s, entries, i, total)) * c.scale;
+                const py = (r.y + @min(@max(h, 24), 220) * 0.52) * c.scale;
+                c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, dy, sc, sc, px, py, op);
             }
         }
     };
@@ -7091,15 +8158,16 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
         const press = try w.ButtonPress.begin(c, b.id("empty.primary"), hit);
         defer press.apply(c, button);
         if (f.store.connected) press.trackPointer(c, button);
-        try b.ui.glass.paintLiquidButton(
+        try b.ui.glass.paintLiquidButtonEx(
             c,
             button,
-            button.h * 0.5,
+            w.ControlMetrics.radius(button.h),
             .accent,
             hit.hovered,
             hit.pressed,
             hit.focused,
             !f.store.connected,
+            press.hover,
             press.lean(c, button),
             std.math.clamp(press.amount, 0, 1),
             press.light,
@@ -7115,15 +8183,16 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
         const press = try w.ButtonPress.begin(c, b.id("empty.terminal"), thit);
         defer press.apply(c, term_btn);
         press.trackPointer(c, term_btn);
-        try b.ui.glass.paintLiquidButton(
+        try b.ui.glass.paintLiquidButtonEx(
             c,
             term_btn,
-            term_btn.h * 0.5,
+            w.ControlMetrics.radius(term_btn.h),
             .glass,
             thit.hovered,
             thit.pressed,
             thit.focused,
             false,
+            press.hover,
             press.lean(c, term_btn),
             std.math.clamp(press.amount, 0, 1),
             press.light,
@@ -7196,7 +8265,7 @@ fn starters(f: *const b.Frame, existing: bool) [3]Starter {
     };
 }
 
-fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool) !f32 {
+fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool, stagger_age: ?f64) !f32 {
     const c = f.c;
     const p = c.palette;
     const items = starters(f, existing);
@@ -7221,6 +8290,8 @@ fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool) !f32 {
         if (draw) for (items[i..][0..row_len], 0..) |item, j| {
             const left = area.x + (area.w - (width + 10) * b.num(row_len) + 10) / 2;
             const card = rect(left + b.num(j) * (width + 10), area.y + height, width, row_h);
+            const card_first = c.scene.items.items.len;
+            const card_clips = c.scene.clips.items.len;
             const hit = try c.control(w.childId(b.id("starter"), i + j), card, true);
             const white = b.ui.theme.hex(0xFFFFFF);
             const base = if (p.dark) (if (p.surface[3] >= 0.78) p.surface else b.ui.theme.mix(p.panel_opaque, white, 0.06)) else (if (p.surface_raised[3] >= 0.78) p.surface_raised else white);
@@ -7237,6 +8308,25 @@ fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool) !f32 {
             try c.icon(item.icon, badge.inset(.all(5)), p.accent);
             try c.labelWeight(rect(badge.right() + 8, badge.y, @max(0, width - 57), 23), item.title, 12.5, .medium, p.text, false);
             try layouts[j].emitGlyphs(c.scene, (card.x + 13) * c.scale, (badge.bottom() + 7) * c.scale, p.text_muted);
+            if (stagger_age) |age| {
+                const delay = 0.036 + @as(f64, @floatFromInt(i + j)) * 0.036;
+                const cu: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp((age - delay) / 0.23, 0.0, 1.0)));
+                if (cu < 0.999) {
+                    const op = std.math.clamp(cu / 0.58, 0.0, 1.0);
+                    const sc: f32 = 0.935 + 0.065 * cu;
+                    c.scene.applyPoseAndOpacity(
+                        card_first,
+                        card_clips,
+                        0,
+                        (1 - cu) * 8.0 * c.scale,
+                        sc,
+                        sc,
+                        (card.x + card.w * 0.5) * c.scale,
+                        (card.y + card.h * 0.55) * c.scale,
+                        op,
+                    );
+                }
+            }
             if (hit.clicked) {
                 const e = &f.s.compose.draft().editor;
                 try e.setText(item.prompt);
@@ -7266,21 +8356,34 @@ fn welcomeNewSession(f: *b.Frame, pane: b.R) !void {
     if (f.s.compose.dock_transition) |tr| if (tr.to_new_session) {
         const age = c.now - tr.start;
         if (tr.project_only) {
-            const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(age / 0.22, 0.0, 1.0)));
-            c.scene.applyPoseAndOpacity(hero_first_item, hero_first_clip, 0, (1 - u) * 10.0 * c.scale, 1, 1, 0, 0, 0.15 + 0.85 * u);
-        } else {
-            const hu: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(age / 0.26, 0.0, 1.0)));
-            const sc: f32 = 0.965 + 0.035 * hu;
+            const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp(age / 0.22, 0.0, 1.0)));
+            const sc: f32 = 0.972 + 0.028 * u;
+            const op = std.math.clamp(0.16 + (u / 0.60) * 0.84, 0.0, 1.0);
             c.scene.applyPoseAndOpacity(
                 hero_first_item,
                 hero_first_clip,
                 0,
-                (1 - hu) * 18.0 * c.scale,
+                (1 - u) * 5.0 * c.scale,
                 sc,
                 sc,
                 cx * c.scale,
                 (start_y + hero_top * 0.45) * c.scale,
-                hu,
+                op,
+            );
+        } else {
+            const hu: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, std.math.clamp(age / 0.26, 0.0, 1.0)));
+            const sc: f32 = 0.945 + 0.055 * hu;
+            const op = std.math.clamp(hu / 0.58, 0.0, 1.0);
+            c.scene.applyPoseAndOpacity(
+                hero_first_item,
+                hero_first_clip,
+                0,
+                (1 - hu) * 8.0 * c.scale,
+                sc,
+                sc,
+                cx * c.scale,
+                (start_y + hero_top * 0.45) * c.scale,
+                op,
             );
         }
     };
@@ -7288,14 +8391,11 @@ fn welcomeNewSession(f: *b.Frame, pane: b.R) !void {
     // 3 starter cards directly below the composer card + below-card workspace/branch strip.
     const starter_y = dock.bottom() + 8 + 24 + 18;
     if (installerHeight(f) == 0 and nebulaPalette(f.c.palette)) {
-        const cards_first_item = c.scene.items.items.len;
-        const cards_first_clip = c.scene.clips.items.len;
-        _ = try starterCards(f, rect(cx - col_w / 2, starter_y, col_w, 0), false, true);
-        if (f.s.compose.dock_transition) |tr| if (tr.to_new_session and !tr.project_only) {
-            const age = c.now - tr.start;
-            const cu: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp((age - 0.055) / 0.245, 0.0, 1.0)));
-            c.scene.applyPoseAndOpacity(cards_first_item, cards_first_clip, 0, (1 - cu) * 20.0 * c.scale, 1, 1, 0, 0, cu);
-        };
+        const stagger_age: ?f64 = if (f.s.compose.dock_transition) |tr|
+            (if (tr.to_new_session and !tr.project_only) c.now - tr.start else null)
+        else
+            null;
+        _ = try starterCards(f, rect(cx - col_w / 2, starter_y, col_w, 0), false, true, stagger_age);
     }
 }
 
@@ -7381,7 +8481,7 @@ fn welcome(f: *b.Frame, r: b.R) !void {
     var area = rect(cx - width / 2, 0, width, 0);
     const tags_h = try welcomeTags(f, area, false);
     const has_cards = f.thread.TaskID.len == 0;
-    const height = 56 + 16 + 30 + 6 + 18 + 16 + tags_h + (if (has_cards) 22 + try starterCards(f, area, true, false) else 0);
+    const height = 56 + 16 + 30 + 6 + 18 + 16 + tags_h + (if (has_cards) 22 + try starterCards(f, area, true, false, null) else 0);
     const y = r.y + 24 + @max(0, r.h - 44 - height) / 2;
     const badge = rect(cx - 61, y + 9, 38, 38);
     try b.cli_stage.projectBadge(c, badge, f.project);
@@ -7403,7 +8503,7 @@ fn welcome(f: *b.Frame, r: b.R) !void {
     _ = try welcomeTags(f, area, true);
     if (has_cards) {
         area.y += tags_h + 22;
-        _ = try starterCards(f, area, true, true);
+        _ = try starterCards(f, area, true, true, null);
     }
 }
 
@@ -7417,11 +8517,26 @@ const Anchor = struct {
     // Restore the viewport against the finished layout, before input and paint.
     fn restore(anchor: Anchor, list: *b.core.virtual_list.VirtualList) void {
         const limit = list.maxScroll();
-        list.scroll_y = std.math.clamp(list.rowOffset(anchor.index) - anchor.offset, 0, limit);
-        list.target_y = std.math.clamp(list.scroll_y + anchor.pending_scroll, 0, limit);
+        const desired = list.rowOffset(anchor.index) - anchor.offset;
+        list.scroll_y = std.math.clamp(desired, 0, limit);
+        list.target_y = std.math.clamp(desired + anchor.pending_scroll, 0, limit);
     }
 };
+// Keep the same motion policy for preparation, pre-measurement and paint.
+// A final delta may outlive its run while the glyphs and footer settle.
+fn liveBackdrop(f: *b.Frame) bool {
+    const c = f.c;
+    if (!f.s.settings_open or !c.scheduler.modal_occludes_workbench or
+        c.scheduler.isPaused(.overlay) or c.instant_transition or
+        !f.store.connected or f.store.timeline_pending or f.s.needs_reconcile) return false;
+    const s = &f.s.timeline;
+    return if (f.run != null) b.runAllowsMotion(f, f.run, .stream) else s.run_key != null or s.isCompletionAnimating(c.now);
+}
+
 pub fn prepare(f: *b.Frame) !?Anchor {
+    const layer = f.c.layer;
+    layer.live_backdrop = liveBackdrop(f);
+    defer layer.live_backdrop = false;
     const s = &f.s.timeline;
     const compose = &f.s.compose;
     const composer_has_escape = compose.picker_open or compose.effort_open or compose.perm_open or compose.tier_open or compose.orch_open or compose.worktree_open or (f.c.layout.focused == b.id("composer.editor") and (compose.draft().editor.composition() != null or (compose.trigger_key != null and compose.hidden_trigger != compose.trigger_key)));
@@ -7439,12 +8554,11 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         // outgoing first message own its composer-to-bubble transition.
         s.reveal_on_load = (s.thread != null or f.run == null) and
             (s.launch == null or f.c.now - s.launch.?.submitted > 1.5);
-        try s.list.setItemCount(0);
+        s.resetHistoryRows(f.s.allocator);
         s.list.setStickToBottom(true);
         s.thread = key;
         s.loading_since = null;
         s.reveal_start = null;
-        s.history_arrivals.clearRetainingCapacity();
         s.tail_at = -10;
         s.reply_intro = null;
         s.reply_wrap = null;
@@ -7452,27 +8566,19 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.clearStreams(f.s.allocator);
         s.known_seeded = false;
         s.bootstrap_seen = false;
-        s.known_entries.clearRetainingCapacity();
-        s.arrival_times.clearRetainingCapacity();
-        s.tool_arrivals.clearRetainingCapacity();
-        s.disclosure_heights.clearRetainingCapacity();
-        s.reasoning_heights.clearRetainingCapacity();
         s.read_cards.clear();
         s.content_version +%= 1;
-        s.turn_folds.clearRetainingCapacity();
         s.live_turn_key = null;
         s.layout_sig = 0;
         s.revision = null;
         s.first_seq = null;
         s.measured_tail = @splat(null);
-        s.row_keys.clearRetainingCapacity();
-        s.row_heights.clearRetainingCapacity();
         s.history_slot = false;
         s.top_pad = 0;
         s.ask.deinit();
         s.ask = .init(f.s.allocator);
         var doc_it = s.docs.valueIterator();
-        while (doc_it.next()) |d| d.doc.deinit();
+        while (doc_it.next()) |d| d.deinit();
         s.docs.clearAndFree(f.s.allocator);
         s.doc_bytes = 0;
         s.clearToolCache(f.s.allocator);
@@ -7483,17 +8589,9 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.navigator.pending_jump_seq = 0;
         s.navigator.hovered = null;
         s.navigator.dragging = false;
-        s.navigator.markers.clearRetainingCapacity();
-        s.navigator.loaded.clearRetainingCapacity();
-        inline for (.{ "changes_expanded", "diff_files_expanded", "plan_expanded", "live_collapsed", "hooks_expanded" }) |name| @field(s, name).clearRetainingCapacity();
         s.dock_expanded = false;
-        s.expanded.clearRetainingCapacity();
-        s.inspected.clearRetainingCapacity();
         s.clearDiffLists();
-        s.step_choice.clearRetainingCapacity();
-        s.superseded_steps.clearRetainingCapacity();
         s.dock_drag = null;
-        s.segments.clearRetainingCapacity();
         s.async_asks.clearRetainingCapacity();
         s.ask.clearTransient();
         s.ask_dock_scroll = 0;
@@ -7518,8 +8616,8 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     if (s.run_key != active_key) {
         // The run owns the status animation. Replacing its standalone line
         // with a tool header or reply footer must not replay the entrance.
-        s.tail_at = if (s.known_seeded and motionAllowed(f) and !f.c.scheduler.reduce_motion) f.c.now else -10;
-        s.header_start = f.c.workbench_time;
+        s.tail_at = if (s.known_seeded and s.list.following_bottom and motionAllowed(f) and !f.c.scheduler.reduce_motion) f.c.now else -10;
+        s.header_start = f.c.now;
         s.observed_start = f.c.now;
         s.displayed_seconds = 0;
         if (f.run) |run| if (timestamp(b.fallback(run.StartedAt, run.CreatedAt))) |us| {
@@ -7528,6 +8626,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.run_key = active_key;
         s.revision = null;
     }
+    try drainDeferredFolds(f);
     stepTurnFolds(f);
     if (s.tool_arrivals.count() != 0) {
         const snap = f.c.scheduler.reduce_motion or !motionAllowed(f);
@@ -7537,8 +8636,16 @@ pub fn prepare(f: *b.Frame) !?Anchor {
             if (snap or s.tool_arrivals.values()[i].finished(f.c.now)) s.tool_arrivals.swapRemoveAt(i);
         }
     }
+    if (s.tool_flips.count() != 0) {
+        const snap = f.c.scheduler.reduce_motion or !motionAllowed(f);
+        var i = s.tool_flips.count();
+        while (i > 0) {
+            i -= 1;
+            if (snap or s.tool_flips.values()[i].finished(f.c.now)) s.tool_flips.swapRemoveAt(i);
+        }
+    }
     if (s.arrival_times.count() != 0) {
-        if (f.c.scheduler.reduce_motion or !motionAllowed(f)) {
+        if (!canAnimate(f, .stream)) {
             s.arrival_times.clearRetainingCapacity();
         } else {
             // Prune offscreen entries whose arrival animation & stream-pace window expired,
@@ -8527,6 +9634,26 @@ fn syncRowHeights(f: *b.Frame, width: f32, force_estimate: bool, failed_run: ?b.
             } else {
                 s.list.updateItemHeight(0, @max(0, s.list.rowHeight(0) - old_top_pad) + top_pad);
             }
+        } else if (s.segment_keys_dirty and i < total) {
+            const g = s.segments.items[i];
+            if (!s.row_heights.contains(k)) {
+                if (s.list.following_bottom or
+                    s.list.rowOffset(idx) > @max(s.list.scroll_y, s.list.target_y) + s.list.viewport_h + chat_overscan)
+                {
+                    const est = snapHeight(sc, estimateSegmentContentHeight(f, width, i, total)) + row_top;
+                    s.list.updateItemHeight(idx, est);
+                }
+            } else if (!s.list.following_bottom and g.live) {
+                const est = snapHeight(sc, estimateSegmentContentHeight(f, width, i, total)) + row_top;
+                if (g.kind == .tools) {
+                    if (est > s.list.rowHeight(idx) + 0.1) {
+                        _ = s.row_heights.remove(k);
+                        s.list.updateItemHeight(idx, est);
+                    }
+                } else if (s.list.rowOffset(idx) > @max(s.list.scroll_y, s.list.target_y) + s.list.viewport_h + chat_overscan) {
+                    if (est > s.list.rowHeight(idx) + 0.1) s.list.updateItemHeight(idx, est);
+                }
+            }
         }
         if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
     }
@@ -8718,8 +9845,8 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
         } else if (b.same(entry.Kind, "result") and (b.contains(entry.Status, "fail") or b.contains(entry.Status, "err") or b.contains(entry.Status, "interrupt") or b.contains(entry.Status, "cancel"))) {
             h = try measureRecoveryBarHeight(f, width, entry.RunID, entry.Runtime, entry.Status, entry.Text);
         } else {
-            if (g.live or g.activity_footer or s.streams.contains(g.key)) return null;
-            const doc = try document(f, g.key, b.fallback(entry.Text, entry.Title));
+            if (!g.superseded and (g.live or g.activity_footer or s.streams.contains(g.key))) return null;
+            const doc = try cachedDocument(f, g.key, b.fallback(entry.Text, entry.Title), !g.live);
             h = if (!g.omit_avatar) 28 else 0;
             h += try measureReply(f, g.key, doc, area);
             h += try receiptHeight(f, g, area, false);
@@ -8744,12 +9871,13 @@ fn advanceHiddenReply(f: *b.Frame, width: f32, tail: Segment) !void {
     const entry = f.store.timeline[tail.start];
     if (!b.same(entry.Kind, "assistant")) return;
     const cached = s.docs.getPtr(tail.key) orelse return;
-    const prev = cached.doc.source.len;
+    if (cached.content != .owned) return;
+    const prev = cached.content.owned.source.len;
     const shown = (try paced(f, tail, entry.Text)).shown;
     // A replacement, a cold document or a large discontinuity belongs to
     // the visible pass. Avoid speculative reflow of an entire document.
     if (prev == 0 or shown <= prev or shown - prev > 4096 or
-        !std.mem.startsWith(u8, entry.Text, cached.doc.source)) return;
+        !std.mem.startsWith(u8, entry.Text, cached.content.owned.source)) return;
     const doc = try document(f, tail.key, entry.Text[0..shown]);
     _ = try measureReply(f, tail.key, doc, rect(0, 0, width, 0));
 }
@@ -8974,6 +10102,22 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
             const gap = semanticGap(f, s, seg_idx, total);
 
             if (is_tools) {
+                var tools_animating = false;
+                for (s.tool_arrivals.values()) |arrival| {
+                    if (arrival.group == g.key and !arrival.finished(c.now)) {
+                        tools_animating = true;
+                        break;
+                    }
+                }
+                if (!tools_animating) {
+                    for (s.tool_flips.values()) |flip| {
+                        if (flip.group == g.key and !flip.finished(c.now)) {
+                            tools_animating = true;
+                            break;
+                        }
+                    }
+                }
+                if (tools_animating and !c.paused()) c.animate();
                 const th = toolHeight(f, g);
                 const content_h = snapHeight(c.scale, th + gap);
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
@@ -9061,7 +10205,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     if (!wrap.height.active and !stamp.finishing) continue;
                     break :blk wrap.advance(f) + finish.height(wrap.footer);
                 } else blk: {
-                    const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
+                    const doc = try cachedDocument(f, g.key, entry.Text[0..pacer.shown], !g.live and !revealing and pacer.shown == entry.Text.len);
                     const area = rect(0, 0, width, 0);
                     const awaiting_prose = pacer.shown == 0 and g.live and f.s.stream_config.wait_figure;
                     const prose = if (awaiting_prose) stream.waitFigureSide(f.s.chat_font_size) + 4 else try measureReply(f, g.key, doc, area);
@@ -9253,6 +10397,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
 
 pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32, plan_visible: bool, history_anchor: ?Anchor) !void {
     const c = f.c;
+    const layer = c.layer;
+    layer.live_backdrop = liveBackdrop(f);
+    defer layer.live_backdrop = false;
     const s = &f.s.timeline;
     s.releaseBubbleLayouts();
     s.wanted_details = .empty;
@@ -9345,7 +10492,6 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         if (active_anchor) |anchor| anchor.restore(&s.list);
         b.chat_navigator.resolvePendingJump(f);
         const list_first_item = c.scene.items.items.len;
-        const list_first_clip = c.scene.clips.items.len;
         b.chat_navigator.advance(f);
         s.history_moving = false;
         s.live_row_painted = false;
@@ -9372,7 +10518,17 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         if (suppress_row_hover) c.hovered = null;
         const regions_before = c.layer.regions.items.len;
         const paint_above = if (archived_h == 0) top_inset else 0;
-        s.paint_window_ctx = .{ .top_pad = top_pad, .paint_above = paint_above, .paint_below = bottom_inset, .total = total };
+        const rev_vis = if (s.reveal_start != null) s.list.visibleRange(r.h, 0) else b.core.virtual_list.VisibleWindow{ .first = 0, .last = 0, .first_y = 0, .total_height = 0 };
+        const rev_first = @max(rev_vis.first, @as(usize, @intFromBool(s.history_slot and !showHistoryRetry(f))));
+        const rev_last = @min(rev_vis.last, tail);
+        s.paint_window_ctx = .{
+            .top_pad = top_pad,
+            .paint_above = paint_above,
+            .paint_below = bottom_inset,
+            .total = total,
+            .reveal_first = rev_first,
+            .reveal_last = rev_last,
+        };
         {
             defer if (suppress_row_hover) {
                 c.hovered = saved_hovered;
@@ -9396,7 +10552,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
         const actively_scrolling = s.list.isActivelyScrolling() or s.navigator.scroll != null;
         const arrivals = blk: {
-            if (s.history_arrivals.count() != 0) break :blk true;
+            if (s.history_arrivals.count() != 0 or s.tool_arrivals.count() != 0 or s.tool_flips.count() != 0) break :blk true;
             var ait = s.arrival_times.valueIterator();
             while (ait.next()) |started| {
                 if (c.now - started.* < 0.35) break :blk true;
@@ -9524,16 +10680,15 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             }
         }
         s.painted_scroll_y = s.list.scroll_y;
-        // Thread switch reveal: 260ms easeOutCubic, opacity 0->1 + Y:+14->0.
+        // Thread switch reveal: per-row staggered spatial depth cascade runs inside row()
+        // at full display refresh rate (ProMotion/60Hz+) and settles strictly to 0 FPS.
         if (s.reveal_start) |start| {
-            const dt_rev = c.now - start;
-            if (dt_rev < 0.26 and motionAllowed(f)) {
-                const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(dt_rev / 0.26, 0, 1)));
-                // The rows move even when the scroll offset stays fixed.
-                // Restore the chrome first, then repaint the rows and glass.
+            const total_dur = revealTotalDuration(s.paint_window_ctx.reveal_first, s.paint_window_ctx.reveal_last);
+            const dt_rev = @max(@as(f64, 0), c.now - start) + 0.016;
+            if (dt_rev < total_dur and motionAllowed(f)) {
+                // Keep stationary chrome frozen while rows settle into focus.
                 c.scene.scroll_base = list_first_item;
-                c.scene.applyPoseAndOpacity(list_first_item, list_first_clip, 0, (1 - u) * 14 * c.scale, 1, 1, 0, 0, u);
-                if (!c.paused()) c.animateAmbient();
+                if (!c.paused()) c.animate();
             } else {
                 s.reveal_start = null;
             }
@@ -9542,7 +10697,9 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
     }
     for (s.measurements.items) |m| measurePaintedRow(s, m);
     if (c.scene.scroll_blit == null) s.scroll_cache_origin = 0;
-    if (s.measurements.items.len > 0 and !c.scheduler.isPaused(.workbench)) c.requestFrame();
+    if (s.measurements.items.len > 0) {
+        if (layer.live_backdrop) c.animateAmbient() else if (!c.scheduler.isPaused(.workbench)) c.requestFrame();
+    }
     const remaining = s.list.maxScroll() - s.list.scroll_y;
     const want_bottom = !s.list.following_bottom and remaining > 40 and r.h >= 38;
     const show_bottom = if (want_bottom or c.state.contains(b.id("chat.bottom.show")))
@@ -9550,10 +10707,14 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
     else
         0;
     if (show_bottom > 0.01 and r.h >= 38) {
-        // Centered "Scroll to bottom" / "回到底部" sculpted Liquid Glass floating pill (h=32, r=16).
+        // Centered "Scroll to bottom" / "回到底部" real frosted Liquid Glass floating pill (h=32, r=16).
         const lbl = f.s.tr("Scroll to bottom", "回到底部");
         const tw = try b.textWidth(c, lbl, 12, .medium);
-        const pill_w = @min(@max(96, r.w - 32), 46 + tw);
+        const icon_s: f32 = 13;
+        const gap: f32 = 6;
+        const pad_x: f32 = 14;
+        const content_w = icon_s + gap + tw;
+        const pill_w = @min(@max(96, r.w - 32), pad_x * 2 + content_w);
         const pill = rect(r.x + (r.w - pill_w) / 2, r.bottom() - 40, pill_w, 32);
         const hit = if (want_bottom) try c.control(b.id("chat.bottom"), pill, true) else w.Interaction{};
         const pill_first = c.scene.items.items.len;
@@ -9562,15 +10723,31 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             const press = try w.ButtonPress.begin(c, b.id("chat.bottom"), hit);
             defer press.apply(c, pill);
             if (want_bottom) press.trackPointer(c, pill);
-            try b.ui.glass.paintLiquidButton(c, pill, pill.h * 0.5, .glass, hit.hovered, hit.pressed, hit.focused, false, press.lean(c, pill), std.math.clamp(press.amount, 0, 1), press.light);
-            try c.icon(.chevron_down, rect(pill.x + 12, pill.y + 9.5, 13, 13), p.accent);
-            try c.labelStyled(rect(pill.x + 29, pill.y, @max(0, pill.w - 38), pill.h), lbl, .{ .px = 12, .weight = .medium, .color = p.text, .ellipsis = false });
+            try b.ui.glass.paintFloatingLiquidPill(
+                c,
+                pill,
+                pill.h * 0.5,
+                hit.hovered,
+                hit.pressed,
+                hit.focused,
+                press.hover,
+                press.lean(c, pill),
+                std.math.clamp(press.amount, 0, 1),
+                press.light,
+            );
+            const start_x = pill.x + @max(pad_x * 0.6, (pill.w - content_w) * 0.5);
+            try c.icon(.chevron_down, rect(start_x, pill.y + (pill.h - icon_s) * 0.5, icon_s, icon_s), p.accent);
+            try c.labelStyled(rect(start_x + icon_s + gap, pill.y, @max(0, pill.right() - pad_x * 0.6 - (start_x + icon_s + gap)), pill.h), lbl, .{ .px = 12, .weight = .medium, .color = p.text, .ellipsis = false });
         }
         if (show_bottom < 0.998) {
             const vis = std.math.clamp(show_bottom, 0, 1);
-            const sc = 0.86 + 0.14 * show_bottom;
-            const dy = (1 - show_bottom) * 14 * c.scale;
-            c.scene.applyPoseAndOpacity(pill_first, pill_clip, 0, dy, sc, sc, (pill.x + pill.w * 0.5) * c.scale, (pill.y + pill.h * 0.5) * c.scale, vis);
+            if (c.scheduler.reduce_motion) {
+                c.scene.applyPoseAndOpacity(pill_first, pill_clip, 0, 0, 1, 1, 0, 0, vis);
+            } else {
+                const sc = 0.86 + 0.14 * show_bottom;
+                const dy = (1 - show_bottom) * 7.0 * c.scale;
+                c.scene.applyPoseAndOpacity(pill_first, pill_clip, 0, dy, sc, sc, (pill.x + pill.w * 0.5) * c.scale, pill.bottom() * c.scale, vis);
+            }
         }
         if (hit.clicked) {
             if (c.scheduler.reduce_motion or remaining <= 40) s.list.setStickToBottom(true) else s.list.onScroll(.wheel, s.list.maxScroll(), c.dt);
@@ -9610,6 +10787,31 @@ fn syncAskDockMotion(f: *b.Frame) !void {
     try s.ask.stepDockMotion(c, live_ids.items);
 }
 
+fn countDockItems(f: *b.Frame) usize {
+    const s = &f.s.timeline;
+    const c = f.c;
+    var total: usize = 0;
+    if (f.snap.Approvals) |all_approvals| {
+        for (s.approvals.items) |idx| {
+            if (idx >= all_approvals.len) continue;
+            const ap = all_approvals[idx];
+            const id = b.keyId(b.id("ask"), ap.ID);
+            const key = b.keyId(id, ap.Digest);
+            if (s.ask.isOptimisticallyHidden(id, key, c.now)) continue;
+            total += 1;
+        }
+    }
+    const entries = f.store.timeline;
+    for (s.async_asks.items) |ei| {
+        if (ei >= entries.len) continue;
+        total += 1;
+    }
+    for (s.ask.exiting.items) |*ex| {
+        if (ex.reservedHeight() > 0) total += 1;
+    }
+    return total;
+}
+
 fn measureAskDock(f: *b.Frame, width: f32, max_h: f32) !AskDockMetrics {
     const s = &f.s.timeline;
     const c = f.c;
@@ -9617,6 +10819,9 @@ fn measureAskDock(f: *b.Frame, width: f32, max_h: f32) !AskDockMetrics {
     if ((s.approvals.items.len == 0 and s.async_asks.items.len == 0 and !s.ask.hasExiting()) or width <= 1 or max_h <= 1) {
         return .{};
     }
+    // When a single live card occupies the dock, pass max_h directly into the card
+    // so its header/tabs and submit/approve footer stay pinned while its body scrolls.
+    const single_budget: f32 = if (countDockItems(f) == 1) max_h else 0;
     var m: AskDockMetrics = .{};
     const rm = c.scheduler.reduce_motion;
     if (f.snap.Approvals) |all_approvals| {
@@ -9626,7 +10831,7 @@ fn measureAskDock(f: *b.Frame, width: f32, max_h: f32) !AskDockMetrics {
             const id = b.keyId(b.id("ask"), ap.ID);
             const key = b.keyId(id, ap.Digest);
             if (s.ask.isOptimisticallyHidden(id, key, c.now)) continue;
-            const ch = try ask_card.measureApproval(f, &s.ask, width, ap);
+            const ch = try ask_card.measureApprovalBounded(f, &s.ask, width, single_budget, ap);
             if (ch > 0) {
                 const ep = s.ask.enterProgress(id);
                 const reveal: f32 = if (rm) 1.0 else (0.08 + 0.92 * ep);
@@ -9645,7 +10850,7 @@ fn measureAskDock(f: *b.Frame, width: f32, max_h: f32) !AskDockMetrics {
     for (s.async_asks.items) |ei| {
         if (ei >= entries.len) continue;
         const ae = entries[ei];
-        const ch = try ask_card.measureAsyncEvent(f, &s.ask, width, ae);
+        const ch = try ask_card.measureAsyncEventBounded(f, &s.ask, width, single_budget, ae);
         if (ch > 0) {
             const ep = s.ask.enterProgress(ask_card.asyncDraftId(ae));
             const reveal: f32 = if (rm) 1.0 else (0.08 + 0.92 * ep);
@@ -9706,34 +10911,38 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
         s.ask_dock_scroll = 0;
         return;
     }
+    const single_budget: f32 = if (m.count == 1) max_h else 0;
     const natural_rect = rect(dock_rect.x, dock_rect.bottom() - m.natural_h, dock_rect.w, m.natural_h);
     s.ask_dock_rect = if (m.has_live) natural_rect else .{};
 
     const dock_id = b.id("chat.ask_dock");
     if (m.has_live) try c.region(dock_id, natural_rect, false, .default);
     const max_scroll = if (m.has_live) @max(@as(f32, 0), m.content_h - m.natural_h) else 0;
+    var dock_scroll: f32 = 0;
     if (max_scroll > 0.5) {
-        _ = try c.smoothScroll(dock_id, &s.ask_dock_scroll, max_scroll, .{ .hit_rect = natural_rect });
+        const sres = try c.smoothScroll(dock_id, &s.ask_dock_scroll, max_scroll, .{
+            .hit_rect = natural_rect,
+            .keyboard_page = natural_rect.h,
+            .keyboard_line = 48,
+        });
+        dock_scroll = sres.snapped;
     } else {
         s.ask_dock_scroll = 0;
     }
 
     const clipped = max_scroll > 0.5;
+    const old_wheel = c.layer.wheel;
     const old_clip = c.layer.clip;
     const old_hit_clip = c.layer.hit_clip;
     if (clipped) {
+        c.layer.wheel = dock_id;
         c.layer.clip = old_clip.intersect(natural_rect);
         c.layer.hit_clip = c.layer.hitClip().intersect(natural_rect);
         try c.scene.pushClip(c.pixels(natural_rect), 14 * c.scale);
     }
-    defer if (clipped) {
-        c.scene.popClip() catch unreachable;
-        c.layer.clip = old_clip;
-        c.layer.hit_clip = old_hit_clip;
-    };
 
     const exiting_count = s.ask.exiting.items.len;
-    var y = if (clipped) natural_rect.y - s.ask_dock_scroll else dock_rect.bottom() - m.content_h;
+    var y = if (clipped) natural_rect.y - dock_scroll else dock_rect.bottom() - m.content_h;
     var painted: usize = 0;
     if (f.snap.Approvals) |all_approvals| {
         for (s.approvals.items) |idx| {
@@ -9745,7 +10954,7 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
             if (painted > 0) y += 8;
             const card_first = c.scene.items.items.len;
             const card_clip = c.scene.clips.items.len;
-            const h = try ask_card.paintApproval(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, 0), ap);
+            const h = try ask_card.paintApproval(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, single_budget), ap);
             ask_card.applyCardEntrance(c, rect(dock_rect.x, y, dock_rect.w, h), s.ask.enterProgress(id), card_first, card_clip);
             y += h;
             painted += 1;
@@ -9758,7 +10967,7 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
         if (painted > 0) y += 8;
         const card_first = c.scene.items.items.len;
         const card_clip = c.scene.clips.items.len;
-        const res = try ask_card.paintAsyncEvent(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, 0), ae);
+        const res = try ask_card.paintAsyncEvent(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, single_budget), ae);
         ask_card.applyCardEntrance(c, rect(dock_rect.x, y, dock_rect.w, res.height), s.ask.enterProgress(ask_card.asyncDraftId(ae)), card_first, card_clip);
         y += res.height;
         painted += 1;
@@ -9775,6 +10984,14 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
         try ask_card.paintExitingCard(f, rect(dock_rect.x, y, dock_rect.w, eh), ex);
         y += eh;
         painted += 1;
+    }
+
+    if (clipped) {
+        try c.scene.popClip();
+        c.layer.wheel = old_wheel;
+        c.layer.clip = old_clip;
+        c.layer.hit_clip = old_hit_clip;
+        try ask_card.paintThinScrollbar(c, natural_rect, dock_scroll, m.content_h);
     }
 }
 
@@ -10274,4 +11491,722 @@ test "history_cache prepend estimates all older rows immediately so fast upward 
     const fully_measured_total = s.list.totalHeight();
     const rel_err = @abs(fully_measured_total - after_prepend_total) / @max(1.0, fully_measured_total);
     try t.expect(rel_err < 0.15);
+}
+
+test "right-clicking inside modals, popovers, or open context menus never penetrates to chat messages" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "context-pass-through");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"t1","ProjectID":"p1","Runtime":"agy"}],"Timeline":[
+        \\  {"Seq":1,"ID":"u1","RunID":"r1","Kind":"input","Text":"Hello from user message"},
+        \\  {"Seq":2,"ID":"a1","RunID":"r1","Kind":"assistant","Status":"completed","Text":"Detailed assistant reply paragraph spanning the middle of the chat viewport."}
+        \\]}
+    ), "t1");
+
+    const Host = struct {
+        frame: b.Frame,
+        modal_open: bool = false,
+        popover_open: bool = false,
+        fn paintModalBody(c: *b.C, r: b.R) !void {
+            try c.region(b.id("test.settings.page"), r, true, .default);
+        }
+        fn paintPopoverBody(c: *b.C, r: b.R) !void {
+            try c.region(b.id("test.popover.body"), r, false, .default);
+        }
+        fn draw(c: *b.C, view: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            self.frame.c = c;
+            self.frame.snap = if (self.frame.store.snapshot) |snap| snap.value else .{};
+            const prev = c.user_data;
+            c.user_data = &self.frame;
+            defer c.user_data = prev;
+            const anchor = try prepare(&self.frame);
+            try paintWithHeader(&self.frame, view, 0, 0, false, anchor);
+            try b.chat_annotations.paintContextMenu(&self.frame);
+            if (self.popover_open) {
+                _ = try w.popover(c, b.id("test.popover"), rect(160, 20, 40, 20), .{ .w = 420, .h = 260 }, &self.popover_open, paintPopoverBody);
+            }
+            if (self.modal_open) {
+                _ = try w.glassModal(c, view, rect(60, 20, 680, 420), .{
+                    .id = b.id("test.settings.modal"),
+                    .open = &self.modal_open,
+                    .motion = .none,
+                    .content = paintModalBody,
+                });
+            }
+        }
+    };
+
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 800, 480, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var host = Host{ .frame = .{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} } };
+    tester.setView(Host.draw, &host);
+    try tester.frame();
+
+    // 1. Direct right-click over the assistant message opens the chat context menu.
+    const msg_pt = b.Point{ .x = 320, .y = 120 };
+    try tester.ctx.feed(.{ .context = msg_pt });
+    try tester.frame();
+    try t.expect(work.timeline.annotations.context_open);
+    const opened_serial = work.timeline.annotations.context_opened_serial;
+
+    // 2. Right-clicking INSIDE the open context menu must NOT penetrate to re-open/move it.
+    const menu_pt = b.Point{ .x = msg_pt.x + 24, .y = msg_pt.y + 20 };
+    try tester.ctx.feed(.{ .context = menu_pt });
+    try tester.frame();
+    try t.expect(work.timeline.annotations.context_open);
+    try t.expectEqual(opened_serial, work.timeline.annotations.context_opened_serial);
+
+    // 3. Opening a modal (Settings) clears any lingering chat menu and blocks right-clicks inside the modal.
+    host.modal_open = true;
+    try tester.frame();
+    try t.expect(tester.ctx.has_modal);
+    try tester.ctx.feed(.{ .context = msg_pt });
+    try tester.frame();
+    try t.expect(host.modal_open);
+    try t.expect(!work.timeline.annotations.context_open);
+    host.modal_open = false;
+    try tester.frame();
+    try tester.frame();
+
+    // 4. Right-clicking INSIDE a non-modal popover over the chat message must NOT penetrate.
+    host.popover_open = true;
+    try tester.frame();
+    try tester.ctx.feed(.{ .context = msg_pt });
+    try tester.frame();
+    try t.expect(host.popover_open);
+    try t.expect(!work.timeline.annotations.context_open);
+}
+
+test "scrolled-up live turn receives new messages silently without nudging viewport or scroll trajectory" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const Fixture = struct {
+        fn buildSnap(alloc: std.mem.Allocator, cutoff: i64, state: []const u8, extra_entries: []const u8) !std.json.Parsed(b.p.Snapshot) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(alloc);
+            try buf.print(alloc,
+                \\{{"CutoffSeq":{d},"Threads":[{{"ID":"t1","ProjectID":"p1","Runtime":"codex"}}],
+                \\"Runs":[{{"ID":"r1","ThreadID":"t1","State":"{s}","Runtime":"codex","StartedAt":"2026-12-26T10:00:00Z"}}],
+                \\"Timeline":[{{"Seq":1,"ID":"u1","RunID":"r1","Kind":"input","Text":"持续优化，确保达到目标"}}
+            , .{ cutoff, state });
+            var seq: usize = 2;
+            for (0..35) |step| {
+                try buf.print(alloc,
+                    \\,{{"Seq":{d},"ID":"t{d}_1","RunID":"r1","Kind":"tool","Title":"shell","Text":"zig build test","Status":"completed","StartedAt":"2026-12-26T10:00:01Z","EndedAt":"2026-12-26T10:00:02Z"}}
+                    \\,{{"Seq":{d},"ID":"t{d}_2","RunID":"r1","Kind":"tool","Title":"read","Text":"{{\"path\":\"chat.zig\"}}","Status":"completed","StartedAt":"2026-12-26T10:00:02Z","EndedAt":"2026-12-26T10:00:03Z"}}
+                    \\,{{"Seq":{d},"ID":"a{d}","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"第 {d} 轮验证已通过，检查了多选框、本地 CEF 回归以及实时输出节奏。接下来继续验证下一组场景。"}}
+                , .{ seq, step, seq + 1, step, seq + 2, step, step + 1 });
+                seq += 3;
+            }
+            const live_tools = [_][]const u8{ "shell", "read", "search", "edit", "web_search", "mcp", "computer", "grep" };
+            for (live_tools, 0..) |title, ti| {
+                const st_str = if (ti + 1 == live_tools.len and extra_entries.len == 0) "running" else "completed";
+                try buf.print(alloc,
+                    \\,{{"Seq":{d},"ID":"lt{d}","RunID":"r1","Kind":"tool","Title":"{s}","Text":"arg {d}","Status":"{s}","StartedAt":"2026-12-26T10:01:00Z"}}
+                , .{ seq, ti, title, ti, st_str });
+                seq += 1;
+            }
+            if (extra_entries.len > 0) try buf.appendSlice(alloc, extra_entries);
+            try buf.appendSlice(alloc, "]}");
+            return b.p.parse(b.p.Snapshot, alloc, buf.items);
+        }
+
+        const Host = struct {
+            frame: b.Frame,
+            fn draw(c: *b.C, area: b.R) !void {
+                const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+                self.frame.c = c;
+                self.frame.snap = self.frame.store.snapshot.?.value;
+                self.frame.run = null;
+                try b.sidebar.prepare(&self.frame);
+                try self.frame.s.compose.bind(&self.frame);
+                const prev = c.user_data;
+                c.user_data = &self.frame;
+                defer c.user_data = prev;
+                const anchor = try prepare(&self.frame);
+                try paintWithHeader(&self.frame, area, 43, 170, false, anchor);
+            }
+        };
+    };
+
+    var store = try b.Store.init(a, "scrolled-live-silent");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+    try store.applySnapshot(try Fixture.buildSnap(a, 1, "running", ""), "t1");
+
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 960, 760, true);
+    defer tester.deinit();
+    var host = Fixture.Host{ .frame = .{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} } };
+    tester.setView(Fixture.Host.draw, &host);
+    try tester.frame();
+    try tester.advance(400);
+    const s = &work.timeline;
+
+    // 1. Near-bottom scrolled up (~100 DIP, "回到底部" visible): superseding an 8-row live tool
+    //    group with a short new assistant reply must defer folding so maxScroll() never shrinks
+    //    into scroll_y and anchor Y / scroll_y stay locked at 0.00 DIP drift.
+    try tester.wheel(480, 360, -100);
+    for (0..40) |_| try tester.advance(16);
+    try t.expect(!s.list.following_bottom);
+    try t.expect(s.list.maxScroll() - s.list.scroll_y > 40);
+    const near_anchor = s.list.visibleRange(s.list.viewport_h, 0).first;
+    const near_anchor_y = s.list.rowOffset(near_anchor) - s.list.scroll_y;
+    const near_scroll = s.list.scroll_y;
+
+    try store.applySnapshot(try Fixture.buildSnap(a, 2, "running",
+        \\,{"Seq":200,"ID":"new_a1","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"inProgress","Text":"新消息开始输出。"}
+    ), "t1");
+    for (0..30) |_| {
+        try tester.advance(16);
+        try t.expectApproxEqAbs(near_anchor_y, s.list.rowOffset(near_anchor) - s.list.scroll_y, 0.01);
+        try t.expectApproxEqAbs(near_scroll, s.list.scroll_y, 0.01);
+        try t.expectEqual(@as(usize, 0), s.turn_folds.count());
+        try t.expectEqual(@as(usize, 0), s.arrival_times.count());
+        try t.expectEqual(@as(usize, 0), s.measurements.items.len);
+    }
+    try t.expect(s.deferred_folds.count() > 0);
+
+    // 2. Mid-history stationary: new tool bursts & assistant replies arrive silently at 0 FPS
+    //    without offscreen fold/arrival animations, and new offscreen tool rows immediately
+    //    receive full height instead of being stuck at 14 DIP.
+    s.list.scrollTo(@max(0, s.list.maxScroll() - 1500));
+    try tester.advance(16);
+    try tester.advance(16);
+    try t.expect(!s.list.following_bottom);
+    const mid_anchor = s.list.visibleRange(s.list.viewport_h, 0).first;
+    const mid_anchor_y = s.list.rowOffset(mid_anchor) - s.list.scroll_y;
+    const mid_scroll = s.list.scroll_y;
+
+    try store.applySnapshot(try Fixture.buildSnap(a, 3, "running",
+        \\,{"Seq":200,"ID":"new_a1","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"新消息开始输出，并且已经完成了这一小段总结。"}
+        \\,{"Seq":201,"ID":"new_t1","RunID":"r1","Kind":"tool","Title":"shell","Text":"echo 1","Status":"running"}
+    ), "t1");
+    for (0..30) |_| {
+        try tester.advance(16);
+        try t.expectApproxEqAbs(mid_anchor_y, s.list.rowOffset(mid_anchor) - s.list.scroll_y, 0.01);
+        try t.expectApproxEqAbs(mid_scroll, s.list.scroll_y, 0.01);
+        try t.expectEqual(@as(usize, 0), s.turn_folds.count());
+        try t.expectEqual(@as(usize, 0), s.tool_arrivals.count());
+        try t.expectEqual(@as(usize, 0), s.tool_flips.count());
+        try t.expectEqual(@as(usize, 0), s.arrival_times.count());
+        try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+    }
+    const tail_idx = s.segments.items.len - 1 + @as(usize, @intFromBool(s.history_slot));
+    try t.expect(s.list.rowHeight(tail_idx) >= 60.0);
+
+    // 3. Active wheel scroll trajectory comparison (live messages arriving mid-scroll vs
+    //    undisturbed control): scroll_y, target_y, velocity, motion match identically and
+    //    hardware scroll_blit stays enabled.
+    var ctrl_store = try b.Store.init(a, "scrolled-live-control");
+    defer ctrl_store.deinit();
+    ctrl_store.connected = true;
+    try ctrl_store.select("p1", "t1");
+    try ctrl_store.applySnapshot(try Fixture.buildSnap(a, 3, "running",
+        \\,{"Seq":200,"ID":"new_a1","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"新消息开始输出，并且已经完成了这一小段总结。"}
+        \\,{"Seq":201,"ID":"new_t1","RunID":"r1","Kind":"tool","Title":"shell","Text":"echo 1","Status":"running"}
+    ), "t1");
+    var ctrl_work = try b.WorkbenchState.init(a);
+    defer ctrl_work.deinit();
+    const ctrl_tester = try b.ui.tester.Tester.init(a, 960, 760, true);
+    defer ctrl_tester.deinit();
+    var ctrl_host = Fixture.Host{ .frame = .{ .c = ctrl_tester.ctx, .s = &ctrl_work, .store = &ctrl_store, .snap = .{} } };
+    ctrl_tester.setView(Fixture.Host.draw, &ctrl_host);
+    try ctrl_tester.frame();
+    try ctrl_tester.advance(400);
+    const cs = &ctrl_work.timeline;
+
+    const start_y = @max(0, cs.list.maxScroll() - 1200);
+    s.list.scrollTo(start_y);
+    cs.list.scrollTo(start_y);
+    try tester.advance(16);
+    try ctrl_tester.advance(16);
+
+    try tester.wheel(480, 360, -300);
+    try ctrl_tester.wheel(480, 360, -300);
+    try tester.advance(16);
+    try ctrl_tester.advance(16);
+
+    try store.applySnapshot(try Fixture.buildSnap(a, 4, "running",
+        \\,{"Seq":200,"ID":"new_a1","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"新消息开始输出，并且已经完成了这一小段总结。"}
+        \\,{"Seq":201,"ID":"new_t1","RunID":"r1","Kind":"tool","Title":"shell","Text":"echo 1","Status":"completed"}
+        \\,{"Seq":202,"ID":"new_t2","RunID":"r1","Kind":"tool","Title":"read","Text":"{\"path\":\"mod.zig\"}","Status":"completed"}
+        \\,{"Seq":203,"ID":"new_a2","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"inProgress","Text":"又一条新消息开始流式输出，确保滚动轨迹不受任何干扰。"}
+    ), "t1");
+
+    for (0..12) |_| {
+        try tester.advance(16);
+        try ctrl_tester.advance(16);
+        try t.expectApproxEqAbs(cs.list.scroll_y, s.list.scroll_y, 0.01);
+        try t.expectApproxEqAbs(cs.list.target_y, s.list.target_y, 0.01);
+        try t.expectApproxEqAbs(cs.list.velocity, s.list.velocity, 0.1);
+        try t.expectEqual(cs.list.motion, s.list.motion);
+        try t.expectEqual(@as(usize, 0), s.turn_folds.count());
+        if (ctrl_tester.ctx.scene.scroll_blit != null) {
+            try t.expect(tester.ctx.scene.scroll_blit != null);
+        }
+    }
+
+    // 4. Downward wheel scroll while not at bottom: new message arriving mid-trajectory
+    //    must keep scroll_y, target_y, velocity, and motion identical to control too.
+    for (0..30) |_| {
+        try tester.advance(16);
+        try ctrl_tester.advance(16);
+    }
+    try tester.wheel(480, 360, 260);
+    try ctrl_tester.wheel(480, 360, 260);
+    try tester.advance(16);
+    try ctrl_tester.advance(16);
+    try store.applySnapshot(try Fixture.buildSnap(a, 5, "running",
+        \\,{"Seq":200,"ID":"new_a1","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"新消息开始输出，并且已经完成了这一小段总结。"}
+        \\,{"Seq":201,"ID":"new_t1","RunID":"r1","Kind":"tool","Title":"shell","Text":"echo 1","Status":"completed"}
+        \\,{"Seq":202,"ID":"new_t2","RunID":"r1","Kind":"tool","Title":"read","Text":"{\"path\":\"mod.zig\"}","Status":"completed"}
+        \\,{"Seq":203,"ID":"new_a2","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"又一条新消息开始流式输出，确保滚动轨迹不受任何干扰。"}
+        \\,{"Seq":204,"ID":"new_t3","RunID":"r1","Kind":"tool","Title":"grep","Text":"scroll","Status":"running"}
+    ), "t1");
+    for (0..10) |_| {
+        try tester.advance(16);
+        try ctrl_tester.advance(16);
+        try t.expectApproxEqAbs(cs.list.scroll_y, s.list.scroll_y, 0.01);
+        try t.expectApproxEqAbs(cs.list.target_y, s.list.target_y, 0.01);
+        try t.expectApproxEqAbs(cs.list.velocity, s.list.velocity, 0.1);
+        try t.expectEqual(cs.list.motion, s.list.motion);
+    }
+
+    // 5. Live turn completing while the reader is scrolled up inside it keeps the turn
+    //    expanded and preserves the exact reading position with 0.00 DIP drift.
+    for (0..30) |_| try tester.advance(16);
+    const comp_anchor = s.list.visibleRange(s.list.viewport_h, 0).first;
+    const comp_anchor_y = s.list.rowOffset(comp_anchor) - s.list.scroll_y;
+    const comp_scroll = s.list.scroll_y;
+    try store.applySnapshot(try Fixture.buildSnap(a, 6, "completed",
+        \\,{"Seq":200,"ID":"new_a1","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"新消息开始输出，并且已经完成了这一小段总结。"}
+        \\,{"Seq":201,"ID":"new_t1","RunID":"r1","Kind":"tool","Title":"shell","Text":"echo 1","Status":"completed"}
+        \\,{"Seq":202,"ID":"new_t2","RunID":"r1","Kind":"tool","Title":"read","Text":"{\"path\":\"mod.zig\"}","Status":"completed"}
+        \\,{"Seq":203,"ID":"new_a2","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"又一条新消息开始流式输出，确保滚动轨迹不受任何干扰。"}
+        \\,{"Seq":204,"ID":"new_t3","RunID":"r1","Kind":"tool","Title":"grep","Text":"scroll","Status":"completed"}
+        \\,{"Seq":205,"ID":"final_a","RunID":"r1","Kind":"assistant","Phase":"final_answer","Status":"completed","Text":"全部完成。"}
+    ), "t1");
+    for (0..25) |_| {
+        try tester.advance(16);
+        try t.expectApproxEqAbs(comp_anchor_y, s.list.rowOffset(comp_anchor) - s.list.scroll_y, 0.01);
+        try t.expectApproxEqAbs(comp_scroll, s.list.scroll_y, 0.01);
+    }
+    try t.expect(s.expanded.contains(turnKey("t1", "r1")));
+
+    // 6. Returning to bottom drains deferred folds cleanly and sticks to maxScroll().
+    s.list.setStickToBottom(true);
+    try tester.advance(16);
+    try t.expectEqual(@as(usize, 0), s.deferred_folds.count());
+    try t.expect(s.list.following_bottom);
+    try t.expectApproxEqAbs(s.list.maxScroll(), s.list.scroll_y, 0.01);
+}
+
+test "live turn completing near bottom keeps final open tool block deferred until returning to bottom" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "near-bottom-turn-complete");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+
+    const makeSnap = struct {
+        fn build(alloc: std.mem.Allocator, cutoff: i64, state: []const u8, done_answer: bool) !std.json.Parsed(b.p.Snapshot) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(alloc);
+            try buf.print(alloc,
+                \\{{"CutoffSeq":{d},"Threads":[{{"ID":"t1","ProjectID":"p1","Runtime":"codex"}}],
+                \\"Runs":[{{"ID":"r1","ThreadID":"t1","State":"{s}","Runtime":"codex","StartedAt":"2026-12-26T10:00:00Z"}}],
+                \\"Timeline":[{{"Seq":1,"ID":"u1","RunID":"r1","Kind":"input","Text":"检查列表"}}
+            , .{ cutoff, state });
+            var seq: usize = 2;
+            for (0..18) |i| {
+                try buf.print(alloc,
+                    \\,{{"Seq":{d},"ID":"a{d}","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"历史步骤 {d} 输出内容，确保对话高度超过多屏视口。"}}
+                , .{ seq, i, i });
+                seq += 1;
+            }
+            const kinds = [_][]const u8{ "shell", "read", "search", "edit", "web_search", "mcp", "computer", "grep" };
+            for (kinds, 0..) |k, ti| {
+                const st_str = if (!done_answer and ti + 1 == kinds.len) "running" else "completed";
+                try buf.print(alloc,
+                    \\,{{"Seq":{d},"ID":"lt{d}","RunID":"r1","Kind":"tool","Title":"{s}","Text":"item {d}","Status":"{s}"}}
+                , .{ seq, ti, k, ti, st_str });
+                seq += 1;
+            }
+            if (done_answer) {
+                try buf.print(alloc,
+                    \\,{{"Seq":{d},"ID":"final","RunID":"r1","Kind":"assistant","Phase":"final_answer","Status":"completed","Text":"已完成。"}}
+                , .{seq});
+            }
+            try buf.appendSlice(alloc, "]}");
+            return b.p.parse(b.p.Snapshot, alloc, buf.items);
+        }
+    }.build;
+
+    const Host = struct {
+        frame: b.Frame,
+        fn draw(c: *b.C, area: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            self.frame.c = c;
+            self.frame.snap = self.frame.store.snapshot.?.value;
+            self.frame.run = null;
+            try b.sidebar.prepare(&self.frame);
+            try self.frame.s.compose.bind(&self.frame);
+            const prev = c.user_data;
+            c.user_data = &self.frame;
+            defer c.user_data = prev;
+            const anchor = try prepare(&self.frame);
+            try paintWithHeader(&self.frame, area, 43, 170, false, anchor);
+        }
+    };
+
+    try store.applySnapshot(try makeSnap(a, 1, "running", false), "t1");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 960, 760, true);
+    defer tester.deinit();
+    var host = Host{ .frame = .{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} } };
+    tester.setView(Host.draw, &host);
+    try tester.frame();
+    try tester.advance(400);
+
+    const s = &work.timeline;
+    try tester.wheel(480, 360, -100);
+    for (0..40) |_| try tester.advance(16);
+    try t.expect(!s.list.following_bottom);
+    const anchor_idx = s.list.visibleRange(s.list.viewport_h, 0).first;
+    const anchor_y = s.list.rowOffset(anchor_idx) - s.list.scroll_y;
+    const scroll_before = s.list.scroll_y;
+
+    try store.applySnapshot(try makeSnap(a, 2, "completed", true), "t1");
+    for (0..25) |_| {
+        try tester.advance(16);
+        try t.expectApproxEqAbs(anchor_y, s.list.rowOffset(anchor_idx) - s.list.scroll_y, 0.01);
+        try t.expectApproxEqAbs(scroll_before, s.list.scroll_y, 0.01);
+    }
+    try t.expect(s.deferred_folds.count() > 0);
+}
+
+test "tool and CUA handoffs keep live status visible and heights monotonic without Frame-0 flicker" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "cua-tool-handoff-no-flicker");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+
+    const buildSnap = struct {
+        fn make(alloc: std.mem.Allocator, cutoff: i64, tail_entries: []const u8) !std.json.Parsed(b.p.Snapshot) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(alloc);
+            try buf.print(alloc,
+                \\{{"CutoffSeq":{d},"Threads":[{{"ID":"t1","ProjectID":"p1","Runtime":"codex"}}],
+                \\"Runs":[
+                \\  {{"ID":"q1","ThreadID":"t1","State":"queued","Runtime":"codex","Input":"交还的样式重新设计一下 UI展示层向ego-lite靠近 特效也是 你可以启动ego-lite去截图复刻","CreatedAt":"2026-12-26T11:34:00Z"}},
+                \\  {{"ID":"r1","ThreadID":"t1","State":"running","Runtime":"codex","StartedAt":"2026-12-26T11:30:00Z"}}
+                \\],
+                \\"Timeline":[{{"Seq":1,"ID":"u1","RunID":"r1","Kind":"input","Text":"开始验证交接"}}
+            , .{cutoff});
+            var seq: usize = 2;
+            for (0..12) |step| {
+                try buf.print(alloc,
+                    \\,{{"Seq":{d},"ID":"p_t{d}","RunID":"r1","Kind":"tool","Title":"shell","Text":"echo {d}","Status":"completed","StartedAt":"2026-12-26T11:30:01Z","EndedAt":"2026-12-26T11:30:02Z"}}
+                    \\,{{"Seq":{d},"ID":"p_a{d}","RunID":"r1","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"第 {d} 轮验证完成：跨标签测试里，代理从标签 5 发起交接，旧引用被拒绝。"}}
+                , .{ seq, step, step, seq + 1, step, step });
+                seq += 2;
+            }
+            try buf.appendSlice(alloc, tail_entries);
+            try buf.appendSlice(alloc, "]}");
+            return b.p.parse(b.p.Snapshot, alloc, buf.items);
+        }
+    }.make;
+
+    const Host = struct {
+        frame: b.Frame,
+        fn draw(c: *b.C, area: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            self.frame.c = c;
+            self.frame.snap = self.frame.store.snapshot.?.value;
+            self.frame.run = null;
+            try b.sidebar.prepare(&self.frame);
+            try self.frame.s.compose.bind(&self.frame);
+            const prev = c.user_data;
+            c.user_data = &self.frame;
+            defer c.user_data = prev;
+            const anchor = try prepare(&self.frame);
+            try paintWithHeader(&self.frame, area, 43, 170, false, anchor);
+        }
+    };
+
+    try store.applySnapshot(try buildSnap(a, 1, ""), "t1");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    const tester = try b.ui.tester.Tester.init(a, 960, 760, true);
+    defer tester.deinit();
+    var host = Host{ .frame = .{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} } };
+    tester.setView(Host.draw, &host);
+    try tester.frame();
+    try tester.advance(400);
+
+    const s = &work.timeline;
+    const q_cancel = b.keyId(b.keyId(b.id("queued.run"), "q1"), "cancel");
+    const stop_id = b.id("trace.stop");
+    const hitY = struct {
+        fn get(tst: *b.ui.tester.Tester, id: u64) ?f32 {
+            for (tst.ctx.layout.hitRegions()) |hit| {
+                if (hit.id == id and !hit.rect.intersect(hit.clip).isEmpty()) return hit.rect.y;
+            }
+            return null;
+        }
+    }.get;
+
+    // 1. assistant commentary -> first tool group with a queued bubble below:
+    //    totalHeight and scroll_y must never dip on Frame 0, and `[Esc] 中断` must stay
+    //    continuously painted without a 1-frame vanish/flash.
+    const before_h = s.list.totalHeight();
+    const before_scroll = s.list.scroll_y;
+    const before_stop_y = hitY(tester, stop_id) orelse return error.MissingStop;
+    const before_queue_y = hitY(tester, q_cancel) orelse return error.MissingQueue;
+
+    const t1 =
+        \\,{"Seq":100,"ID":"ed1","RunID":"r1","Kind":"tool","Title":"edit","Text":"{\"path\":\"invoke.cjs\"}","Status":"inProgress","StartedAt":"2026-12-26T11:34:10Z"}
+    ;
+    try store.applySnapshot(try buildSnap(a, 2, t1), "t1");
+    var prev_h = before_h;
+    var prev_scroll = before_scroll;
+    for (0..8) |fi| {
+        try tester.advance(16);
+        try t.expect(s.list.totalHeight() >= prev_h - 0.01);
+        try t.expect(s.list.scroll_y >= prev_scroll - 0.01);
+        const sy = hitY(tester, stop_id) orelse return error.StopBlinkedOut;
+        if (fi == 0) try t.expectApproxEqAbs(before_stop_y, sy, 1.0);
+        try t.expectApproxEqAbs(before_queue_y, hitY(tester, q_cancel) orelse return error.MissingQueue, 0.5);
+        try t.expectEqual(@as(usize, 0), s.measurements.items.len);
+        try t.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.01);
+        prev_h = s.list.totalHeight();
+        prev_scroll = s.list.scroll_y;
+    }
+    try tester.advance(400);
+
+    // 2. edit -> CUA (get_window_state) -> consecutive CUA (zoom failed -> click):
+    //    distinct category arrives smoothly without measurements/paint_offset; consecutive
+    //    CUA calls merge onto one row with in-place flip and zero height/scroll drift.
+    const t2 =
+        \\,{"Seq":100,"ID":"ed1","RunID":"r1","Kind":"tool","Title":"edit","Text":"{\"path\":\"invoke.cjs\"}","Status":"completed","StartedAt":"2026-12-26T11:34:10Z","EndedAt":"2026-12-26T11:34:11Z"}
+        \\,{"Seq":101,"ID":"cua1","RunID":"r1","Kind":"tool","Title":"kephal_computer / get_window_state","Text":"{\"window_id\":123}","Status":"inProgress","StartedAt":"2026-12-26T11:34:12Z"}
+    ;
+    prev_h = s.list.totalHeight();
+    try store.applySnapshot(try buildSnap(a, 3, t2), "t1");
+    for (0..8) |_| {
+        try tester.advance(16);
+        try t.expect(s.list.totalHeight() >= prev_h - 0.01);
+        try t.expect(hitY(tester, stop_id) != null);
+        try t.expectEqual(@as(usize, 0), s.measurements.items.len);
+        try t.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.01);
+        prev_h = s.list.totalHeight();
+    }
+    try tester.advance(400);
+
+    const t3 =
+        \\,{"Seq":100,"ID":"ed1","RunID":"r1","Kind":"tool","Title":"edit","Text":"{\"path\":\"invoke.cjs\"}","Status":"completed","StartedAt":"2026-12-26T11:34:10Z","EndedAt":"2026-12-26T11:34:11Z"}
+        \\,{"Seq":101,"ID":"cua1","RunID":"r1","Kind":"tool","Title":"kephal_computer / get_window_state","Text":"{\"window_id\":123}","Status":"completed","StartedAt":"2026-12-26T11:34:12Z","EndedAt":"2026-12-26T11:34:13Z"}
+        \\,{"Seq":102,"ID":"cua2","RunID":"r1","Kind":"tool","Title":"kephal_computer / zoom","Text":"{}","Status":"failed","StartedAt":"2026-12-26T11:34:13Z","EndedAt":"2026-12-26T11:34:14Z"}
+    ;
+    const pre_flip_h = s.list.totalHeight();
+    const pre_flip_scroll = s.list.scroll_y;
+    try store.applySnapshot(try buildSnap(a, 4, t3), "t1");
+    for (0..8) |_| {
+        try tester.advance(16);
+        try t.expectApproxEqAbs(pre_flip_h, s.list.totalHeight(), 0.01);
+        try t.expectApproxEqAbs(pre_flip_scroll, s.list.scroll_y, 0.01);
+        try t.expectEqual(@as(usize, 0), s.measurements.items.len);
+        try t.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.01);
+    }
+    try tester.advance(400);
+
+    // 3. Tool initially classified as MCP, then updated to kephal_computer (merges into
+    //    preceding CUA slot): stale tool_arrivals must be pruned immediately so toolRowsHeight
+    //    never collapses below 2 * 28 = 56 DIP.
+    const t4a = t3 ++
+        \\,{"Seq":103,"ID":"re1","RunID":"r1","Kind":"tool","Title":"MCP","Text":"{}","Status":"inProgress","StartedAt":"2026-12-26T11:34:15Z"}
+    ;
+    try store.applySnapshot(try buildSnap(a, 5, t4a), "t1");
+    try tester.advance(16);
+    try t.expectEqual(@as(usize, 1), s.tool_arrivals.count());
+
+    const t4b = t3 ++
+        \\,{"Seq":103,"ID":"re1","RunID":"r1","Kind":"tool","Title":"kephal_computer / click","Text":"{\"x\":10,\"y\":20}","Status":"inProgress","StartedAt":"2026-12-26T11:34:15Z"}
+    ;
+    try store.applySnapshot(try buildSnap(a, 6, t4b), "t1");
+    for (0..6) |_| {
+        try tester.advance(16);
+        try t.expectEqual(@as(usize, 0), s.tool_arrivals.count());
+        try t.expectApproxEqAbs(pre_flip_h, s.list.totalHeight(), 0.01);
+        try t.expectApproxEqAbs(@as(f32, 56.0), toolRowsHeight(&host.frame, s.segments.getLast()), 0.01);
+        try t.expectEqual(@as(usize, 0), s.measurements.items.len);
+        try t.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.01);
+    }
+
+    // 4. Slightly scrolled up (rem = 25 DIP, below the 40 DIP "回到底部" pill threshold):
+    //    incoming tool must not move scroll_y or trigger post-paint measurement jolts.
+    try tester.advance(400);
+    try tester.wheel(480, 360, -25);
+    for (0..30) |_| try tester.advance(16);
+    try t.expect(!s.list.following_bottom);
+    const nudged_scroll = s.list.scroll_y;
+    const nudged_stop_y = hitY(tester, stop_id) orelse return error.MissingStop;
+    const t5 = t4b ++
+        \\,{"Seq":104,"ID":"sh1","RunID":"r1","Kind":"tool","Title":"shell","Text":"echo ok","Status":"inProgress","StartedAt":"2026-12-26T11:34:16Z"}
+    ;
+    try store.applySnapshot(try buildSnap(a, 7, t5), "t1");
+    for (0..6) |_| {
+        try tester.advance(16);
+        try t.expectApproxEqAbs(nudged_scroll, s.list.scroll_y, 0.01);
+        try t.expectApproxEqAbs(nudged_stop_y, hitY(tester, stop_id) orelse return error.MissingStop, 0.5);
+        try t.expectEqual(@as(usize, 0), s.measurements.items.len);
+        try t.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.01);
+    }
+
+    // 5. reasoning -> .tools handoff also keeps `[Esc] 中断` visible on Frame 0.
+    s.list.setStickToBottom(true);
+    try tester.advance(16);
+    const t6 = t5 ++
+        \\,{"Seq":105,"ID":"rs1","RunID":"r1","Kind":"reasoning","Text":"检查窗口句柄并准备点击。","Status":"inProgress"}
+    ;
+    try store.applySnapshot(try buildSnap(a, 8, t6), "t1");
+    try tester.advance(400);
+    const t7 = t5 ++
+        \\,{"Seq":105,"ID":"rs1","RunID":"r1","Kind":"reasoning","Text":"检查窗口句柄并准备点击。","Status":"completed"}
+        \\,{"Seq":106,"ID":"cua3","RunID":"r1","Kind":"tool","Title":"kephal_computer / click","Text":"{\"x\":42,\"y\":84}","Status":"inProgress"}
+    ;
+    try store.applySnapshot(try buildSnap(a, 9, t7), "t1");
+    for (0..4) |_| {
+        try tester.advance(16);
+        try t.expect(hitY(tester, stop_id) != null);
+        try t.expectEqual(@as(usize, 0), s.measurements.items.len);
+    }
+}
+
+test "session switch uses staggered spatial depth reveal and settles to idle" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Tester = b.ui.tester.Tester;
+    const tester = try Tester.init(a, 960, 720, false);
+    defer tester.deinit();
+
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var store = try b.Store.init(a, "reveal-stagger");
+    defer store.deinit();
+    store.connected = true;
+
+    const snap_t1_json =
+        \\{"CutoffSeq":2,"Projects":[{"ID":"p1","Name":"Proj"}],"Threads":[
+        \\  {"ID":"t1","ProjectID":"p1","Runtime":"agy","Title":"First"},
+        \\  {"ID":"t2","ProjectID":"p1","Runtime":"agy","Title":"Second"}
+        \\],"Runs":[],"Timeline":[
+        \\  {"Seq":1,"ID":"a1","Kind":"input","Text":"Thread one question"},
+        \\  {"Seq":2,"ID":"a2","Kind":"assistant","Status":"completed","Text":"Thread one reply"}
+        \\]}
+    ;
+    const snap_t2_json =
+        \\{"CutoffSeq":4,"Projects":[{"ID":"p1","Name":"Proj"}],"Threads":[
+        \\  {"ID":"t1","ProjectID":"p1","Runtime":"agy","Title":"First"},
+        \\  {"ID":"t2","ProjectID":"p1","Runtime":"agy","Title":"Second"}
+        \\],"Runs":[],"Timeline":[
+        \\  {"Seq":1,"ID":"b1","Kind":"input","Text":"First question in second thread"},
+        \\  {"Seq":2,"ID":"b2","Kind":"assistant","Status":"completed","Text":"First answer in second thread"},
+        \\  {"Seq":3,"ID":"b3","Kind":"input","Text":"Follow up question in second thread"},
+        \\  {"Seq":4,"ID":"b4","Kind":"assistant","Status":"completed","Text":"Latest answer in second thread"}
+        \\]}
+    ;
+
+    const Host = struct {
+        state: *b.WorkbenchState,
+        store: *b.Store,
+        fn draw(c: *b.C, view: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const snap = self.store.snapshot.?.value;
+            const thread = blk: {
+                for (snap.Threads orelse &.{}) |th| if (b.same(th.ID, self.store.active_thread)) break :blk th;
+                break :blk b.p.Thread{};
+            };
+            var frame = b.Frame{ .c = c, .s = self.state, .store = self.store, .snap = snap, .thread = thread };
+            const prev = c.user_data;
+            c.user_data = &frame;
+            defer c.user_data = prev;
+            const anchor = try prepare(&frame);
+            try paintWithHeader(&frame, view, 0, 120, false, anchor);
+        }
+    };
+    var host = Host{ .state = &state, .store = &store };
+    tester.setView(Host.draw, &host);
+
+    // 1. Mount thread t1 and settle.
+    try store.select("p1", "t1");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
+    try tester.frame();
+    try tester.advance(420);
+    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+
+    // 2. Switch to thread t2 (4 rows): staggered spatial depth reveal must animate at full cadence
+    //    with distinct spatial scales (< 1.0) across rows on early frames.
+    try store.select("p1", "t2");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t2_json), "t2");
+    tester.ctx.instant_transition = false;
+    tester.ctx.requestFrame();
+    try tester.advance(16);
+    try t.expect(state.timeline.reveal_start != null);
+    var min_sx: f32 = 1.0;
+    var max_sx: f32 = 0.0;
+    var scaled_items: usize = 0;
+    for (tester.ctx.scene.items.items) |it| {
+        const sx = it.i.transform0[0];
+        if (sx < 0.999) {
+            scaled_items += 1;
+            min_sx = @min(min_sx, sx);
+            max_sx = @max(max_sx, sx);
+        }
+    }
+    try t.expect(scaled_items > 0);
+    try t.expect(min_sx >= 0.967 and min_sx < 0.998);
+    // Stagger produces distinct progress across rows (newest row further along than oldest row).
+    try t.expect(max_sx - min_sx > 0.002);
+
+    // 3. After full cascade settles, reveal_start clears, every item rests at 1:1 scale,
+    //    and subsequent idle frames produce .unchanged (strictly 0 FPS at rest).
+    try tester.advance(420);
+    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+    for (tester.ctx.scene.items.items) |it| {
+        try t.expectApproxEqAbs(@as(f32, 1.0), it.i.transform0[0], 0.0001);
+    }
+    try tester.advance(16);
+    try tester.advance(16);
+    try t.expect(tester.mode == .unchanged);
+
+    // 4. Under ReduceMotion, switching threads snaps cleanly with zero spatial scale and
+    //    no pending reveal timer.
+    tester.ctx.scheduler.reduce_motion = true;
+    try store.select("p1", "t1");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
+    tester.ctx.instant_transition = false;
+    tester.ctx.requestFrame();
+    try tester.advance(16);
+    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+    for (tester.ctx.scene.items.items) |it| {
+        try t.expectApproxEqAbs(@as(f32, 1.0), it.i.transform0[0], 0.0001);
+    }
 }

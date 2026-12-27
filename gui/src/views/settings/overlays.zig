@@ -145,46 +145,33 @@ fn submitKeyButtonWidth(c: *w.UiContext, label: m.Str, shortcut: m.Str) !f32 {
 fn paintSubmitKeyButton(c: *w.UiContext, key: u64, r: w.Rect, label: m.Str, shortcut: m.Str, enabled: bool) !bool {
     const pal = c.palette;
     const hit = if (enabled) try c.control(key, r, true) else w.Interaction{};
+    const press = try w.ButtonPress.begin(c, key, hit);
+    defer press.apply(c, r);
+    if (enabled) press.trackPointer(c, r);
     const sw = try monoWidth(c, shortcut, 10.5, w.numericWeight(540)) + 10;
     const badge_r = rect(r.right() - 7 - sw, r.y + (r.h - 20) / 2, sw, 20);
-    const label_r = rect(r.x + 11, r.y, @max(0, badge_r.x - r.x - 15), r.h);
+    const label_r = rect(r.x + 12, r.y, @max(0, badge_r.x - r.x - 16), r.h);
+    const rad = w.ControlMetrics.radius(r.h);
 
-    if (!enabled) {
-        const off_bg = if (pal.dark) ui.theme.rgba(255, 255, 255, 0.08) else ui.theme.rgba(35, 41, 53, 0.08);
-        try c.border(r, 8, off_bg, @splat(0), 1 / c.scale);
-        try c.labelWeight(label_r, label, 12.5, w.numericWeight(580), pal.text_subtle, false);
-        try c.border(badge_r, 5, l.glassTint(pal, 0.36, 0.26), pal.border_subtle, 1 / c.scale);
-        try c.labelStyled(badge_r, shortcut, .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540), .align_x = .center, .color = pal.text_subtle });
-        return false;
-    }
-
-    const q = c.pixels(r);
-    var sh = q;
-    sh[1] += 3 * c.scale;
-    try c.scene.shadow(sh, 8 * c.scale, alpha(pal.accent_fill, 0.34), 6 * c.scale, q, false);
-    var c0 = pal.send_grad[0];
-    var c1 = pal.send_grad[1];
-    if (hit.pressed) {
-        c0 = ui.theme.mix(c0, ui.theme.hex(0x000000), 0.14);
-        c1 = ui.theme.mix(c1, ui.theme.hex(0x000000), 0.14);
-    } else if (hit.hovered) {
-        c0 = ui.theme.mix(c0, white, 0.08);
-        c1 = ui.theme.mix(c1, white, 0.08);
-    }
-    try c.scene.gradient(q, 8 * c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] + q[3] }, &.{
-        .{ .at = 0, .color = c0 },
-        .{ .at = 1, .color = c1 },
-    });
-    if (pal.glass_level > 0.005) {
-        try ui.glass.paintGlassOpticalSheen(c, r, 8, alpha(white, 0.12), alpha(white, 0.34));
-    }
-    if (hit.focused and c.focus_visible) {
-        try c.border(r, 8, @splat(0), pal.focus, 1.5);
-    }
-    try c.labelWeight(label_r, label, 12.5, w.numericWeight(580), white, false);
-    try c.border(badge_r, 5, alpha(white, 0.16), alpha(white, 0.30), 1 / c.scale);
-    try c.labelStyled(badge_r, shortcut, .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540), .align_x = .center, .color = white });
-    return hit.clicked;
+    try ui.glass.paintLiquidButtonEx(
+        c,
+        r,
+        rad,
+        .accent,
+        enabled and hit.hovered,
+        enabled and hit.pressed,
+        hit.focused,
+        !enabled,
+        press.hover,
+        press.lean(c, r),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
+    const ink = if (enabled) white else alpha(white, 0.48);
+    try c.labelWeight(label_r, label, 12.5, w.numericWeight(600), ink, false);
+    try c.border(badge_r, badge_r.h * 0.5, if (enabled) alpha(white, 0.16) else l.glassTint(pal, 0.32, 0.24), if (enabled) alpha(white, 0.28) else pal.border_subtle, 1 / c.scale);
+    try c.labelStyled(badge_r, shortcut, .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540), .align_x = .center, .color = if (enabled) white else pal.text_subtle });
+    return enabled and hit.clicked;
 }
 
 // ============================================================================
@@ -810,7 +797,7 @@ fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState
         var rows: std.ArrayList(Entry) = .empty;
         try commands(&f, &rows, std.mem.trim(u8, q.text(), " \t"));
         const target = 88 + @min(360, @max(54, resultHeight(rows.items)));
-        content_height = try c.tween(m.id("palette.height"), target, 0.18, .easeOutCubic);
+        content_height = try c.tweenInteractive(m.id("palette.height"), target, 0.18, .disclosureOpen);
     } else switch (s.picker_tab) {
         0 => {
             const srcs = try sources(&f, std.mem.trim(u8, q.text(), " \t"));
@@ -1726,16 +1713,18 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
         }
     }
     const age = c.now - s.palette_filtered_at;
-    if (s.palette_exit_count > 0 and age < 0.065 and !c.paused() and !c.instant_transition) {
+    if (s.palette_exit_count > 0 and age < 0.11 and !c.paused() and !c.instant_transition and !c.scheduler.reduce_motion) {
         var all: std.ArrayList(Entry) = .empty;
         try commands(f, &all, "");
+        const u: f32 = @floatCast(std.math.clamp(age / 0.11, 0, 1));
+        const eased = 1 - (1 - u) * (1 - u) * (1 - u);
         for (s.palette_exits[0..s.palette_exit_count]) |old| {
             for (all.items) |entry| if (entry.key == old.key) {
                 const r0 = rect(pane.body.x, area.y + old.y, pane.body.w, 34);
                 const first = c.scene.items.items.len;
                 const clips = c.scene.clips.items.len;
                 try commandRow(c, entry, r0, false, false);
-                c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, @floatCast(1 - age / 0.065));
+                c.scene.applyPoseAndOpacity(first, clips, 0, -4 * eased * c.scale, 1, 1, 0, 0, 1 - eased);
                 break;
             };
         }
@@ -1759,10 +1748,11 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
             const prior = for (previous[0..prior_count]) |old| {
                 if (old.key == item.key) break area.y + old.y - row.y;
             } else @as(f32, 6);
-            mem.tween = .init(prior, 0, 0.18, .easeOutCubic);
+            mem.tween = .init(prior, 0, 0.18, .disclosureOpen);
         }
         if (mem.tween) |*tw| {
-            if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(c.dt)) c.animate();
+            const row_dt: f64 = if (changed) @min(c.dt, 1.0 / 60.0) else c.dt;
+            if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(row_dt)) c.animate();
             row.y += @floatCast(tw.value);
         }
         if (s.palette_row_count < s.palette_rows.len) {

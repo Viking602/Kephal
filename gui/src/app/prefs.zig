@@ -71,6 +71,8 @@ fn terminalString(obj: std.json.ObjectMap, key: []const u8, legacy: []const u8, 
     return if (v == .string) v.string else fallback;
 }
 
+/// Workspace panel kinds. `.runs` is deprecated (removed from the UI) and kept
+/// solely to preserve JSON/ordinal compatibility when restoring older prefs.
 pub const WorkspaceTab = enum { files, changes, git_log, github, terminal, browser, runs, handoffs, subagents };
 
 pub const WorkspacePanel = struct {

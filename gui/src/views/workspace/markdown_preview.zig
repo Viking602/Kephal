@@ -482,6 +482,19 @@ const PreviewImage = struct {
     key: u64,
 };
 
+fn isLocalImageRef(url: []const u8) bool {
+    const trimmed = std.mem.trim(u8, url, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (std.mem.indexOf(u8, trimmed, "://") != null and !std.ascii.startsWithIgnoreCase(trimmed, "file://")) return false;
+    var path = if (std.ascii.startsWithIgnoreCase(trimmed, "file://")) trimmed["file://".len..] else trimmed;
+    if (std.mem.indexOfAny(u8, path, "?#")) |q| path = path[0..q];
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg" }) |cand| {
+        if (std.ascii.eqlIgnoreCase(ext, cand)) return true;
+    }
+    return false;
+}
+
 fn parseImageSpan(doc: *const md.Document, span: md.InlineSpan, key: u64) ?PreviewImage {
     if (span.kind == .image) {
         const url = doc.text(span.url orelse return null);
@@ -501,8 +514,29 @@ fn parseImageSpan(doc: *const md.Document, span: md.InlineSpan, key: u64) ?Previ
                 .key = key,
             };
         }
+        const url = doc.text(span.url orelse return null);
+        if (isLocalImageRef(url)) {
+            return .{ .url = url, .alt = alt_raw, .key = key };
+        }
     }
     return null;
+}
+
+fn collectPreviewImages(c: *C, doc: *const md.Document, range: md.Range, block_key: u64) ![]const PreviewImage {
+    var imgs: std.ArrayList(PreviewImage) = .empty;
+    var prev_url: ?md.Text = null;
+    for (range.slice(doc.spans), 0..) |span, si| {
+        if (span.url) |ref| {
+            if (prev_url != null and std.meta.eql(prev_url.?, ref)) continue;
+            prev_url = ref;
+            if (parseImageSpan(doc, span, w.childId(block_key, si))) |img| {
+                try imgs.append(c.temp(), img);
+            }
+        } else {
+            prev_url = null;
+        }
+    }
+    return imgs.items;
 }
 
 fn emitCachedParagraph(c: *C, cp: *const CachedParagraph, area: Rect, top: f32, clip: ?Rect) !f32 {
@@ -1075,20 +1109,15 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                 y += h + 8;
             },
             .paragraph => {
-                var imgs: std.ArrayList(PreviewImage) = .empty;
                 const block_key = w.childId(image_base_id, block_index);
-                for (block.spans.slice(doc.spans), 0..) |span, si| {
-                    if (parseImageSpan(doc, span, w.childId(block_key, si))) |img| {
-                        try imgs.append(c.temp(), img);
-                    }
-                }
+                const imgs = try collectPreviewImages(c, doc, block.spans, block_key);
                 const text_h = try renderSpansCached(c, cache, (@as(u64, block_index) << 16), doc, block.spans, rect(area.x, y, area.w, 0), cull, body_px, .regular, p.text);
                 y += text_h;
-                if (imgs.items.len > 0) {
+                if (imgs.len > 0) {
                     if (text_h > 0) y += 6;
-                    y += try paintImageRow(c, area, y, cull, imgs.items, doc_path, images);
+                    y += try paintImageRow(c, area, y, cull, imgs, doc_path, images);
                 }
-                if (text_h > 0 or imgs.items.len > 0) y += 8;
+                if (text_h > 0 or imgs.len > 0) y += 8;
             },
             .blockquote, .alert => {
                 const accent = if (block.alert) |a| alertColor(p, a) else p.border_strong;
@@ -1098,8 +1127,11 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                 const inner = rect(inner_x, y + 6 + header_h, inner_w, 0);
                 const ink = if (block.alert != null) p.text else p.text_muted;
                 const bq_key = (@as(u64, block_index) << 16);
+                const block_key = w.childId(image_base_id, block_index);
+                const imgs = try collectPreviewImages(c, doc, block.spans, block_key);
                 const text_h = try renderSpansCached(c, cache, bq_key, doc, block.spans, inner, null, body_px, .regular, ink);
-                const box_h = header_h + text_h + 12;
+                const img_h = if (imgs.len > 0) try paintImageRow(c, rect(inner_x, inner.y + text_h + (if (text_h > 0) @as(f32, 6) else 0), inner_w, 0), inner.y + text_h + (if (text_h > 0) @as(f32, 6) else 0), null, imgs, doc_path, images) else 0;
+                const box_h = header_h + text_h + (if (img_h > 0 and text_h > 0) @as(f32, 6) else 0) + img_h + 12;
                 if (y + box_h >= cull.y and y <= cull.bottom()) {
                     try c.box(rect(area.x, y, area.w, box_h), 7, ui.theme.withAlpha(accent, if (block.alert != null) 0.10 else 0.06));
                     try c.box(rect(area.x, y + 2, 3, box_h - 4), 1.5, accent);
@@ -1107,6 +1139,10 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                         try c.labelWeight(rect(inner_x, y + 4, inner_w, 18), alertLabel(lang, a), 11.5, .semibold, accent, false);
                     }
                     _ = try renderSpansCached(c, cache, bq_key, doc, block.spans, inner, cull, body_px, .regular, ink);
+                    if (imgs.len > 0) {
+                        const img_y = inner.y + text_h + (if (text_h > 0) @as(f32, 6) else 0);
+                        _ = try paintImageRow(c, rect(inner_x, img_y, inner_w, 0), img_y, cull, imgs, doc_path, images);
+                    }
                 }
                 y += box_h + 8;
             },
@@ -1115,6 +1151,8 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                 const bx = area.x + indent;
                 const tx = bx + 20;
                 const tw = @max(10, area.right() - tx);
+                const block_key = w.childId(image_base_id, block_index);
+                const imgs = try collectPreviewImages(c, doc, block.spans, block_key);
                 const h = try renderSpansCached(c, cache, (@as(u64, block_index) << 16), doc, block.spans, rect(tx, y, tw, 0), cull, body_px, .regular, p.text);
                 if (y + h >= cull.y and y <= cull.bottom()) {
                     switch (block.task) {
@@ -1136,7 +1174,13 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                         },
                     }
                 }
-                y += @max(18, h) + 8;
+                var item_h = @max(18, h);
+                if (imgs.len > 0) {
+                    const img_y = y + item_h + 6;
+                    const ih = try paintImageRow(c, rect(tx, img_y, tw, 0), img_y, cull, imgs, doc_path, images);
+                    if (ih > 0) item_h += 6 + ih;
+                }
+                y += item_h + 8;
             },
             .code_block => {
                 const code = doc.text(block.raw_code);
@@ -1162,13 +1206,20 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                         if (track_w >= 64) {
                             const seg_w = (track_w - 4) / 2;
                             const tiles = [_]w.Rect{ rect(track.x + 2, track.y + 2, seg_w, 20), rect(track.x + 2 + seg_w, track.y + 2, seg_w, 20) };
-                            const choice = try ui.liquid.choose(c, key, &tiles, @intFromBool(source), .{});
+                            const choice = try ui.liquid.choose(c, key, &tiles, @intFromBool(source), .{ .bar = true });
+                            try choice.paintTrack(c, track, track.h / 2);
                             try choice.lens.paint(c, choice.lens.bounds, 10, 1);
+                            const hov_bg = ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045);
                             for ([_][]const u8{ tr(lang, "Diagram", "图表"), tr(lang, "Code", "源码") }, tiles, 0..) |label, segment, i| {
                                 const item = w.childId(key, i);
-                                if (i != choice.index and c.hovered == item) try c.box(segment, 10, ui.glass.glassHoverBg(p));
+                                const active = i == choice.index;
+                                const hovered = c.hovered == item and c.pressed == null;
+                                if (!active and hovered) try c.box(segment, 10, hov_bg);
                                 if (c.focus_visible and c.layout.focused == item) try c.border(segment, 10, @splat(0), p.focus, 1 / c.scale);
-                                try c.labelWeight(segment, label, 11, .medium, if (i == choice.index) p.text else p.text_muted, true);
+                                const content_mark = c.scene.items.items.len;
+                                const content_clip = c.scene.clips.items.len;
+                                try c.labelWeight(segment, label, 11, if (active) w.numericWeight(600) else w.numericWeight(540), if (active or hovered) p.text else p.text_muted, true);
+                                choice.lens.magnify(c, segment, content_mark, content_clip);
                             }
                             if (choice.changed) {
                                 (try c.memory(key)).flag = choice.index == 1;

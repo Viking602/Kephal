@@ -124,7 +124,7 @@ fn systemAppearance() Appearance {
 pub const Message = struct { project: Str, params: app.protocol.TextParams };
 pub const Desktop = struct {
     messages: std.AutoHashMapUnmanaged(u64, std.json.Parsed(Message)) = .empty,
-    async_ask_steers: std.AutoHashMapUnmanaged(u64, std.json.Parsed(app.protocol.TextParams)) = .empty,
+    async_answers: std.AutoHashMapUnmanaged(u64, std.json.Parsed(app.protocol.TextParams)) = .empty,
     a: std.mem.Allocator,
     io: std.Io,
     config: Config,
@@ -133,6 +133,7 @@ pub const Desktop = struct {
     prefs_dirty: bool = false,
     worker: ?*app.worker.AsyncWorker = null,
     starter: ?std.Thread = null,
+    external_opener: actions.ExternalOpener = .{},
     early_start: ?*EarlyStart = null,
     start_done: std.atomic.Value(bool) = .init(false),
     start_error: ?anyerror = null,
@@ -223,12 +224,13 @@ pub const Desktop = struct {
     request_id: u64 = 0,
     // Incremented when changing workspace context, used to reject old replies.
     scope_start: u64 = 0,
+    navigation_ticket: u64 = 0,
     files_refresh_ticket: u64 = 0,
     files_loaded_live: bool = false,
     pane_reload_pending: bool = false,
     pane_reload_retries: u8 = 0,
     pane_reload_after_ms: i64 = 0,
-    citation: ?struct { ticket: u64, first: usize, last: usize } = null,
+    file_request: ?struct { ticket: u64, first: usize = 0, last: usize = 0, reload: bool = false, discard_version: ?u64 = null } = null,
     refresh_change_summary: bool = true,
     // Pending new-session composer selections before the first message creates the thread (matches Go MyGo UI).
     new_perm_mode: Str = "",
@@ -486,6 +488,7 @@ pub const Desktop = struct {
         };
     }
     pub fn deinit(d: *Desktop) void {
+        d.external_opener.jobs.cancel(d.io);
         d.clearWave();
         _ = d.dock_icon.finish(null);
         if (d.window != null) platform.setNotificationHandlers(null, null, null, null);
@@ -523,9 +526,9 @@ pub const Desktop = struct {
         var messages = d.messages.valueIterator();
         while (messages.next()) |msg| msg.deinit();
         d.messages.deinit(d.a);
-        var async_steers = d.async_ask_steers.valueIterator();
-        while (async_steers.next()) |st| st.deinit();
-        d.async_ask_steers.deinit(d.a);
+        var answers = d.async_answers.valueIterator();
+        while (answers.next()) |st| st.deinit();
+        d.async_answers.deinit(d.a);
         d.store.deinit();
         d.prefs.deinit();
         if (d.wallpaper != 0) if (d.c.renderer) |r| r.resources.drop(d.wallpaper) catch {};
@@ -583,10 +586,15 @@ pub const Desktop = struct {
         if (trimmed.len == 0) return null;
         if (std.ascii.startsWithIgnoreCase(trimmed, "https://")) return trimmed;
         if (std.mem.indexOf(u8, trimmed, "://") != null and !std.ascii.startsWithIgnoreCase(trimmed, "file://")) return null;
-        var clean = if (std.ascii.startsWithIgnoreCase(trimmed, "file://")) trimmed["file://".len..] else trimmed;
+        const projects = if (d.store.snapshot) |snap| snap.value.Projects orelse &.{} else &.{};
+        if (std.ascii.startsWithIgnoreCase(trimmed, "file://") or std.mem.startsWith(u8, trimmed, "~/") or std.fs.path.isAbsolute(trimmed)) {
+            const ext = wb.markdown_view.externalFile(a, d.activeWorkspaceRoot(), projects, trimmed) catch return null;
+            return ext.path;
+        }
+        var clean = trimmed;
         if (std.mem.indexOfAny(u8, clean, "?#")) |q| clean = clean[0..q];
         if (clean.len == 0) return null;
-        if (std.fs.path.isAbsolute(clean)) return clean;
+        const decoded = std.Uri.percentDecodeInPlace(try a.dupe(u8, clean));
         const root = d.activeWorkspaceRoot();
         if (root.len == 0) return null;
         // Support multi-folder workspace aliases if `doc_path` starts with `<alias>/...`.
@@ -610,9 +618,9 @@ pub const Desktop = struct {
         }
         const doc_dir = std.fs.path.dirname(rel_doc) orelse "";
         const joined = if (doc_dir.len > 0)
-            try std.fs.path.resolveAlloc(a, &.{ base_root, doc_dir, clean })
+            try std.fs.path.resolveAlloc(a, &.{ base_root, doc_dir, decoded })
         else
-            try std.fs.path.resolveAlloc(a, &.{ base_root, clean });
+            try std.fs.path.resolveAlloc(a, &.{ base_root, decoded });
         return joined;
     }
     fn resolveWorkspaceImage(ctx: ?*anyopaque, c: *w.UiContext, doc_path: Str, raw_url: Str) anyerror!?workspace.markdown_preview.ImageTex {
@@ -849,6 +857,7 @@ pub const Desktop = struct {
     }
     pub fn drain(d: *Desktop) !void {
         d.awakened = false;
+        if (d.external_opener.takeError()) |err| d.noticeError(err);
         if (@import("builtin").os.tag == .macos and d.dock_icon.thread != null and d.dock_icon.ready.load(.acquire)) {
             if (d.window) |wnd| d.syncAppIcon(wnd, d.c.palette);
         }
@@ -936,6 +945,7 @@ pub const Desktop = struct {
             load.* = .{ .ticket = ticket, .status = .loading, .started = d.c.now, .filter = d.pane.git.hub_state };
             d.c.requestFrame();
         }
+        if (data.selectsOnReply(method)) d.navigation_ticket = ticket;
         if (wb.same(method, "providers.quotas")) data.quotaSubmitted(d);
     }
     pub fn generateTitle(d: *Desktop, thread_id: Str, first: ?struct { prompt: Str, title: Str }) !void {
@@ -1100,26 +1110,28 @@ pub const Desktop = struct {
         if (msg.ThreadID.len == 0) try d.createThreadForMessage(project, msg) else try d.rpc(if (steer) "run.steer" else "run.send", msg);
         d.messages.putAssumeCapacity(d.worker.?.next_ticket - 1, saved);
     }
-    /// Deliver an async-ask card reply via `run.steer` while a run is active (falling back to
-    /// `run.send` if the run finishes in flight) or `run.send` when idle, without touching the
-    /// user's composer draft.
+    /// Track both delivery modes so an error can reopen just this question.
     pub fn sendAsyncAskAnswer(d: *Desktop, answer: app.protocol.TextParams) anyerror!void {
         var params = answer;
         params.ThreadID = wb.fallback(answer.ThreadID, d.store.active_thread);
         params.Text = std.mem.trim(u8, answer.Text, " \t\r\n");
-        if (params.ThreadID.len == 0 or params.Text.len == 0) return;
-        if (params.RunID.len > 0) {
-            const bytes = try std.json.Stringify.valueAlloc(d.a, params, .{});
-            defer d.a.free(bytes);
-            const saved = try app.protocol.parse(app.protocol.TextParams, d.a, bytes);
-            errdefer saved.deinit();
-            try d.async_ask_steers.ensureUnusedCapacity(d.a, 1);
-            const ticket = try d.submit("run.steer", params);
-            d.async_ask_steers.putAssumeCapacity(ticket, saved);
-            return;
-        }
-        try d.rpc("run.send", params);
+        errdefer d.finishAsyncAnswer(params, false);
+        if (params.ThreadID.len == 0 or params.Text.len == 0) return error.InvalidParams;
+        const bytes = try std.json.Stringify.valueAlloc(d.a, params, .{});
+        defer d.a.free(bytes);
+        const saved = try app.protocol.parse(app.protocol.TextParams, d.a, bytes);
+        errdefer saved.deinit();
+        try d.async_answers.ensureUnusedCapacity(d.a, 1);
+        const ticket = try d.submit(if (params.RunID.len > 0) "run.steer" else "run.send", params);
+        d.async_answers.putAssumeCapacity(ticket, saved);
     }
+
+    pub fn finishAsyncAnswer(d: *Desktop, params: app.protocol.TextParams, ok: bool) void {
+        const reply = params.AskReply orelse return;
+        d.work.timeline.finishAsyncAnswer(params.ThreadID, reply, ok);
+        d.c.requestFrame();
+    }
+
     /// Edit and resend must always select a specific history entry.
     pub fn branchThread(d: *Desktop, thread_id: Str, entry_id: Str, title: Str, text: ?Str, attachments: ?[]const app.protocol.Attachment) !void {
         const tid = wb.fallback(thread_id, d.store.active_thread);
@@ -1130,7 +1142,7 @@ pub const Desktop = struct {
         }
         const params = .{ .ThreadID = tid, .EntryID = entry_id, .Before = text != null, .Title = title };
         const body = text orelse return d.rpc("thread.fork", params);
-        const msg = app.protocol.TextParams{ .Text = body, .Attachments = attachments };
+        const msg = app.protocol.TextParams{ .ThreadID = tid, .Text = body, .Attachments = attachments };
         const bytes = try std.json.Stringify.valueAlloc(d.a, Message{ .project = d.store.active_project, .params = msg }, .{});
         defer d.a.free(bytes);
         const saved = try app.protocol.parse(Message, d.a, bytes);
@@ -1195,7 +1207,10 @@ pub const Desktop = struct {
     }
     fn selectImpl(d: *Desktop, project: Str, thread: Str, adopt_legacy: bool) !void {
         bots.leave(d);
-        if (wb.same(d.store.active_project, project) and wb.same(d.store.active_thread, thread)) return;
+        if (wb.same(d.store.active_project, project) and wb.same(d.store.active_thread, thread)) {
+            if (d.worker) |q| d.navigation_ticket = q.next_ticket;
+            return;
+        }
         d.terminal_focus_ticket = null;
         const same_workspace = d.store.sharesWorkspace(project, thread);
         const project_changed = !wb.same(d.store.active_project, project);
@@ -1204,7 +1219,11 @@ pub const Desktop = struct {
         const next_project = try d.own(project);
         const next_thread = try d.own(thread);
         if (project_changed) try d.project_drafts.change(d, next_project);
-        try d.store.select(next_project, next_thread);
+        if (!same_workspace) try d.project_drafts.parkDocument(d);
+        d.store.select(next_project, next_thread) catch |err| {
+            if (!same_workspace) d.project_drafts.restoreDocument(d);
+            return err;
+        };
         prefs.Project = next_project;
         prefs.Thread = next_thread;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
@@ -1315,7 +1334,7 @@ pub const Desktop = struct {
         d.last_app_icon_key = key;
     }
     pub fn overlay(d: *Desktop) bool {
-        return d.work.lightbox.open or d.modal.open or d.modal.palette.open or d.modal.picker.open or d.bots.view.open;
+        return d.work.lightbox.open or d.work.subagent_drawer.modal_open or d.modal.open or d.modal.palette.open or d.modal.picker.open or d.bots.view.open;
     }
     fn loadOsFontsWorker(d: *Desktop) void {
         d.os_fonts_pending = platform.enumerateFontFamilies(d.a) catch &.{};
@@ -1548,6 +1567,9 @@ pub const Desktop = struct {
     }
     pub fn subagentPanelOpen(d: *const Desktop) bool {
         return d.work.workspace_open and d.pane.tab == .subagents and !d.pane.launcher_open;
+    }
+    pub fn subagentInspecting(d: *const Desktop) bool {
+        return d.subagentPanelOpen() or d.work.subagent_drawer.modal_open;
     }
     pub fn fileExplorerOpen(d: *const Desktop) bool {
         return !d.work.bot_active and d.work.workspace_open and d.pane.tab == .files and !d.pane.launcher_open;
@@ -2017,6 +2039,7 @@ pub const Desktop = struct {
         }
         d.c.text.trimIdle();
         d.work.timeline.markdown.trimStaleFlows(d.c.serial, 1);
+        d.work.timeline.markdown.trimColdLayouts(d.a, d.c.serial, 2 << 20);
         d.work.timeline.trimDocuments(d.a, d.c.serial, 2 << 20);
         d.maybeFlushBootstrapAsync(true);
         platform.reclaimAllocatorMemory();
@@ -2033,6 +2056,8 @@ pub const Desktop = struct {
         d.c.clearIslands();
         d.c.text.trimShapeCache();
         d.work.timeline.markdown.clearFlowCache();
+        d.work.timeline.markdown.trimColdLayouts(d.a, d.c.serial, 0);
+        d.work.timeline.trimDocuments(d.a, d.c.serial, 0);
         d.c.releaseFrameArenas();
         // Selection has detached from the recorded frame, so it is safe to
         // release its last references to evicted glyph runs and text flows.
@@ -2131,6 +2156,7 @@ pub const Desktop = struct {
         data.refreshBranchesIfNeeded(d) catch |err| d.notice(@errorName(err));
         data.syncFileWatcher(d);
         data.project(d);
+        data.pollAgentJobs(d) catch |err| d.noticeError(err);
         data.pollComputerInstall(d) catch |err| d.noticeError(err);
         c.endLap(.project, proj_t0);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {
@@ -2416,6 +2442,127 @@ test "composited theme waves wait for one cleanup deadline while retaining a sta
         }
         _ = try c.finishFrame(false);
     }
+}
+
+test "settings keeps live replies streaming behind the sheet and parks once output settles" {
+    const t = std.testing;
+    const Snapshot = app.protocol.Snapshot;
+    const renderer = draw.gpu.Renderer.open(null, 1280, 800, 1) catch null;
+    defer if (renderer) |r| r.close();
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, renderer);
+    defer d.deinit();
+    d.bind(null);
+    d.system_reduce_motion = false;
+    d.prefs.value.ReduceMotion = false;
+    d.store.connected = true;
+    try d.store.select("p", "thread");
+    const head =
+        \\{"Projects":[{"ID":"p","Name":"Project"}],"Threads":[{"ID":"thread","ProjectID":"p","Title":"Test"}],
+        \\"Runs":[{"ThreadID":"thread","ID":"run","State":"
+    ;
+    const body =
+        \\"}],"Timeline":[{"Seq":1,"ID":"input","Kind":"input","RunID":"run","Text":"Check the project"},
+        \\{"Seq":2,"ID":"reply","Kind":"assistant","RunID":"run","Text":"
+    ;
+    const prefix = head ++ "running" ++ body;
+    const tail = "\"}]}";
+    const seed = "Checking ";
+    const reply = seed ++ "the project files and the current branch. I found three files that changed during the latest build.";
+    try d.store.applySnapshot(try app.protocol.parse(Snapshot, t.allocator, prefix ++ seed ++ tail), "thread");
+    var now: f64 = 1;
+    _ = try d.frame(1280, 800, 1, now, false);
+    const key = wb.chat.entryKey("thread", d.store.timeline[1]);
+    d.modal.show(.agents);
+    for (0..24) |_| {
+        now += 0.04;
+        _ = try d.frame(1280, 800, 1, now, false);
+    }
+    try t.expect(d.c.scheduler.isPaused(.workbench) and d.c.layout.focus_trap != null);
+    try t.expectEqual(seed.len, d.work.timeline.streams.get(key).?.shown);
+    try t.expectEqual(0, d.c.animationRate());
+
+    // One IPC update must drive several visible frames without mouse input.
+    try d.store.applySnapshot(try app.protocol.parse(Snapshot, t.allocator, prefix ++ reply ++ tail), "thread");
+    now += 0.04;
+    _ = try d.frame(1280, 800, 1, now, false);
+    const first = d.work.timeline.streams.get(key).?.shown;
+    try t.expect(first < reply.len);
+    try t.expect(d.c.animationRate() > 0 and d.c.animationRate() <= 30);
+    try t.expect(d.c.scheduler.isPaused(.workbench) and d.c.layout.focus_trap != null);
+    const stride = 1280 * 4;
+    const start_pixels = if (renderer) |r| blk: {
+        const pixels = try t.allocator.alloc(u8, stride * 800);
+        errdefer t.allocator.free(pixels);
+        try r.readback(pixels, stride);
+        break :blk pixels;
+    } else null;
+    defer if (start_pixels) |pixels| t.allocator.free(pixels);
+    for (0..4) |_| {
+        now += 0.04;
+        _ = try d.frame(1280, 800, 1, now, false);
+    }
+    try t.expect(d.work.timeline.streams.get(key).?.shown > first);
+    // The sheet must sample the changes to the underlying scene.
+    if (renderer) |r| {
+        const pixels = try t.allocator.alloc(u8, stride * 800);
+        defer t.allocator.free(pixels);
+        try r.readback(pixels, stride);
+        try t.expect(!std.mem.eql(u8, start_pixels.?[100 * stride .. 500 * stride], pixels[100 * stride .. 500 * stride]));
+    }
+
+    try d.store.applySnapshot(try app.protocol.parse(Snapshot, t.allocator, head ++ "completed" ++ body ++ reply ++ tail), "thread");
+    for (0..100) |i| {
+        now += 0.04;
+        _ = try d.frame(1280, 800, 1, now, false);
+        if (i > 0 and !d.frameRequested()) break;
+    }
+    try t.expect(d.modal.open and d.c.layout.focus_trap != null);
+    try t.expectEqual(reply.len, d.work.timeline.streams.get(key).?.shown);
+    try t.expect(!d.frameRequested());
+}
+
+test "settings preserves consecutive tool flips and respects Reduce Motion" {
+    const t = std.testing;
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.system_reduce_motion = false;
+    d.prefs.value.ReduceMotion = false;
+    d.prefs.value.AutoFoldSteps = true;
+    d.store.connected = true;
+    try d.store.select("p", "thread");
+    const head =
+        \\{"Projects":[{"ID":"p","Name":"Project"}],"Threads":[{"ID":"thread","ProjectID":"p"}],
+        \\"Runs":[{"ThreadID":"thread","ID":"run","State":"running"}],"Timeline":[
+        \\{"Seq":1,"ID":"input","Kind":"input","RunID":"run","Text":"Check the project"},
+        \\{"Seq":2,"ID":"one","Kind":"tool","RunID":"run","Title":"shell","Text":"zig version","Status":"completed"}
+    ;
+    const next = head ++
+        \\,{"Seq":3,"ID":"two","Kind":"tool","RunID":"run","Title":"shell","Text":"zig env","Status":"completed"}
+    ;
+    const last = next ++
+        \\,{"Seq":4,"ID":"three","Kind":"tool","RunID":"run","Title":"shell","Text":"zig build","Status":"running"}
+    ;
+    try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, t.allocator, head ++ "]}"), "thread");
+    _ = try d.frame(1280, 800, 1, 1, false);
+    d.modal.show(.agents);
+    for (0..24) |i| _ = try d.frame(1280, 800, 1, 1.04 + @as(f64, @floatFromInt(i)) * 0.04, false);
+    const shell_time = d.c.workbench_time;
+    try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, t.allocator, next ++ "]}"), "thread");
+    _ = try d.frame(1280, 800, 1, 2.04, false);
+    try t.expectEqual(1, d.work.timeline.tool_flips.count());
+    try t.expect(d.c.animationRate() > 0 and d.c.animationRate() <= 30);
+    _ = try d.frame(1280, 800, 1, 2.13, false);
+    try t.expect(d.c.animationRate() > 0);
+    _ = try d.frame(1280, 800, 1, 2.55, false);
+    try t.expectEqual(0, d.work.timeline.tool_flips.count());
+    try t.expectEqual(shell_time, d.c.workbench_time);
+    try t.expect(d.c.paused() and !d.c.layer.live_backdrop);
+    d.prefs.value.ReduceMotion = true;
+    try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, t.allocator, last ++ "]}"), "thread");
+    _ = try d.frame(1280, 800, 1, 2.6, false);
+    try t.expectEqual(0, d.work.timeline.tool_flips.count());
+    try t.expectEqual(0, d.c.animationRate());
 }
 
 test "first terminal transition animates and settles after a delayed paint" {

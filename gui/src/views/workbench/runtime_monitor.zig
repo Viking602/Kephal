@@ -123,32 +123,41 @@ fn roleLabel(f: *b.Frame, proc: pm.ProcessInfo) []const u8 {
 
 /// Compact 26x26 titlebar icon button opening the on-demand Runtime Monitor popover.
 pub fn headerButton(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
-    if (edge.* - 26 - 6 < min_x) {
+    if (edge.* - 28 - 6 < min_x) {
         f.s.monitor.anchor = .{};
         return;
     }
     const c = f.c;
     const s = f.s;
     const p = c.palette;
-    const r = s.chrome.hit(rect(edge.* - 26, bar_y + 7, 26, 26));
+    const r = s.chrome.hit(rect(edge.* - 28, bar_y + 6, 28, 28));
     s.monitor.anchor = r;
 
     const v = try c.control(button_id, r, true);
     const first = c.scene.items.items.len;
     const active = s.monitor.open;
-    const bg: Color = if (active)
-        b.ui.theme.withAlpha(p.accent, if (p.dark) 0.18 else 0.12)
-    else if (v.hovered)
-        (if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(255, 255, 255, 0.44))
-    else
-        @splat(0);
-    if (bg[3] > 0) {
-        const rim: Color = if (active) b.ui.theme.withAlpha(p.accent, 0.34) else @splat(0);
-        try c.border(r, 8, bg, rim, 1);
+    {
+        const press = try w.ButtonPress.begin(c, button_id, v);
+        defer press.apply(c, r);
+        press.trackPointer(c, r);
+        try b.ui.glass.paintHoverLiquidButton(
+            c,
+            r,
+            w.ControlMetrics.radius(r.h),
+            if (active) .accent_subtle else .subtle,
+            v.hovered,
+            v.pressed,
+            v.focused,
+            false,
+            active,
+            press.hover,
+            press.lean(c, r),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
+        const fg = if (active) p.accent else if (v.hovered or v.pressed) p.text else p.text_muted;
+        try c.icon(.cpu, rect(r.x + (r.w - 14.5) / 2, r.y + (r.h - 14.5) / 2, 14.5, 14.5), fg);
     }
-    if (v.focused and c.focus_visible) try c.border(r, 8, @splat(0), p.focus, 1.5);
-    const fg = if (active) p.accent else if (v.hovered) p.text else p.text_muted;
-    try c.icon(.cpu, rect(r.x + (r.w - 14.5) / 2, r.y + (r.h - 14.5) / 2, 14.5, 14.5), fg);
 
     if (b.ui.gpu.tracks_drawables) c.scene.markTitleControl(first);
     if (v.hovered and !active and !v.focused) {
@@ -199,6 +208,7 @@ fn metricTile(c: *b.C, r: b.R, label: []const u8, value: []const u8, ink: Color)
 }
 
 const panel_w: f32 = 444;
+const panel_h: f32 = 408;
 const gpu_col_w: f32 = 54;
 const mem_col_w: f32 = 74;
 const cpu_col_w: f32 = 54;
@@ -451,14 +461,10 @@ pub fn popover(f: *b.Frame) !void {
     }
 
     if (mon.open and (mon.refresh_requested or f.c.now >= mon.nextSampleAt())) refreshNow(f);
-    const snap = mon.snapshot orelse pm.Snapshot{};
-    const has_gpu_line = hasDeviceLine(snap);
-    const list_h = std.math.clamp(b.num(@max(1, snap.processes.len)) * proc_row_h, 44.0, 248.0);
-    const h: f32 = 26 + 29 + 52 + 9 + (if (has_gpu_line) @as(f32, 21) else 0) + 1 + 7 + 22 + list_h;
 
     _ = try w.popover(f.c, popover_id, mon.anchor, .{
         .w = panel_w,
-        .h = h,
+        .h = panel_h,
         .align_end = true,
         .radius = 16,
     }, &mon.open, paintPopoverContent);
@@ -594,6 +600,7 @@ test "runtime monitor samples on demand when opened and frees state on close wit
     try std.testing.expect(tester.ctx.next_wake_at > tester.ctx.now);
     const pop = try Host.region(tester.ctx, popover_id);
     try std.testing.expectEqual(panel_w, pop.w);
+    try std.testing.expectEqual(panel_h, pop.h);
     const ref_btn = try Host.region(tester.ctx, b.id("monitor.refresh"));
     try tester.click(ref_btn.x + ref_btn.w / 2, ref_btn.y + ref_btn.h / 2);
     try tester.frame();
@@ -696,4 +703,14 @@ test "runtime monitor process list scrolls when wheel or trackpad events target 
     try std.testing.expect(state.monitor.list.?.scroll_y > 100);
     // Row 9 is now visible inside the popover after scrolling!
     _ = try Host.region(tester.ctx, w.childId(b.id("monitor.row"), 1009));
+
+    // Popover height stays fixed at `panel_h` regardless of process count or GPU hardware line.
+    const pop_many = try Host.region(tester.ctx, popover_id);
+    try std.testing.expectEqual(panel_h, pop_many.h);
+    state.monitor.snapshot.?.processes = procs[0..1];
+    state.monitor.snapshot.?.device_gpu_percent = 18;
+    try tester.frame();
+    const pop_one = try Host.region(tester.ctx, popover_id);
+    try std.testing.expectEqual(panel_h, pop_one.h);
+    state.monitor.snapshot.?.processes = procs;
 }

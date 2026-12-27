@@ -594,6 +594,13 @@ pub const ImageCache = struct {
     fn cachedPreview(self: *ImageCache, c: *b.C, path: []const u8) !?Texture {
         if (c.renderer) |r| try self.drainDecoded(c, r);
         const entry = self.entries.getPtr(path) orelse return null;
+        if (std.mem.startsWith(u8, path, "mem://")) {
+            const full_idx = ImageSize.full.slot();
+            if (entry.textures[full_idx]) |tex| {
+                self.touch(c, entry, full_idx);
+                return tex;
+            }
+        }
         for ([_]ImageSize{ .thumbnail, .inline_view }) |size| {
             const idx = size.slot();
             if (entry.textures[idx]) |tex| {
@@ -607,6 +614,17 @@ pub const ImageCache = struct {
     pub fn getScoped(self: *ImageCache, c: *b.C, path: []const u8, size: ImageSize, root_len: usize) !?Texture {
         const r = c.renderer orelse return null;
         if (path.len == 0) return null;
+        if (std.mem.startsWith(u8, path, "mem://")) {
+            const entry = self.entries.getPtr(path) orelse return null;
+            for ([_]ImageSize{ .full, .inline_view, .thumbnail }) |slot_size| {
+                const slot_idx = slot_size.slot();
+                if (entry.textures[slot_idx]) |tex| {
+                    self.touch(c, entry, slot_idx);
+                    return tex;
+                }
+            }
+            return null;
+        }
         try self.drainDecoded(c, r);
         const entry = self.entries.getPtr(path) orelse fresh: {
             const key = try self.allocator.dupe(u8, path);
@@ -737,6 +755,64 @@ pub const ImageCache = struct {
             .size_bytes = @intCast(bytes.len),
         };
         self.storeTexture(c, r, entry, @backingInt(ImageSize.thumbnail), tex);
+        return tex;
+    }
+
+    /// Look up an already-uploaded in-memory screenshot texture (`mem://...`) without decoding.
+    pub fn getMemoryImage(self: *ImageCache, c: *b.C, key: []const u8) ?Texture {
+        if (key.len == 0 or c.renderer == null) return null;
+        const entry = self.entries.getPtr(key) orelse return null;
+        const idx = ImageSize.full.slot();
+        if (entry.textures[idx]) |tex| {
+            self.touch(c, entry, idx);
+            return tex;
+        }
+        return null;
+    }
+
+    /// Decode raw PNG/JPEG/WebP bytes from memory and cache under a `mem://...` key so
+    /// both inline tool previews and the full-screen lightbox share one GPU texture.
+    pub fn putMemoryImageBytes(self: *ImageCache, c: *b.C, key: []const u8, bytes: []const u8) !?Texture {
+        const r = c.renderer orelse return null;
+        if (key.len == 0 or bytes.len == 0) return null;
+        if (self.getMemoryImage(c, key)) |existing| return existing;
+        const entry = self.entries.getPtr(key) orelse fresh: {
+            const duped = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(duped);
+            const kv = try self.entries.getOrPut(self.allocator, duped);
+            kv.value_ptr.* = .{};
+            break :fresh kv.value_ptr;
+        };
+        if (c.now < entry.retry_after) return null;
+        const dpi = quantizedDpiScale(c.scale);
+        const img = decodeFileBytes(self.allocator, key, bytes, .full, dpi) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                entry.retry_after = c.now + 10;
+                return null;
+            },
+        };
+        defer self.allocator.free(img.pixels);
+        defer b.rich.svg.freeTextRuns(self.allocator, img.svg_texts);
+        if (img.width == 0 or img.height == 0) {
+            entry.retry_after = c.now + 10;
+            return null;
+        }
+        if (img.svg_texts.len > 0) compositeSvgTexts(self.allocator, c, img.pixels, img.width, img.height, img.svg_texts);
+        if (r.cb == null) try r.begin();
+        const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
+        const tex = Texture{
+            .handle = handle,
+            .width = img.width,
+            .height = img.height,
+            .original_width = img.original_width,
+            .original_height = img.original_height,
+            .is_svg = img.is_svg,
+            .svg_scale = img.svg_scale,
+            .size_bytes = @intCast(bytes.len),
+        };
+        entry.retry_after = 0;
+        self.storeTexture(c, r, entry, ImageSize.full.slot(), tex);
         return tex;
     }
 };
@@ -1193,7 +1269,24 @@ fn toggleActual(lb: *LightboxState) void {
 
 fn glassPill(c: *b.C, key: u64, r: b.R) !void {
     try c.region(key, r, false, .default);
-    try c.border(r, r.h / 2, b.ui.theme.hex(0x14102c), b.ui.theme.rgba(186, 178, 245, 0.24), 1);
+    const rad = r.h * 0.5;
+    if (c.palette.glass_level <= 0.005 or b.ui.theme.system_high_contrast) {
+        try c.border(r, rad, b.ui.theme.hex(0x14102c), b.ui.theme.rgba(186, 178, 245, if (b.ui.theme.system_high_contrast) 0.85 else 0.24), 1);
+        return;
+    }
+    const q = c.pixels(r);
+    var sh = q;
+    sh[1] += 6 * c.scale;
+    try c.scene.shadow(sh, rad * c.scale, b.ui.theme.rgba(0, 0, 0, 0.36), 14 * c.scale, q, false);
+    var dark_pal = c.palette;
+    dark_pal.dark = true;
+    const fill = b.ui.theme.withAlpha(b.ui.theme.hex(0x14102c), b.ui.theme.glassTint(0.56, c.palette.glass_level));
+    var lens = b.ui.theme.regularGlass(dark_pal, @min(q[2], q[3]), c.scale, fill, 0.52, @splat(0));
+    const raw_blur = b.ui.theme.glassBlur(8.0, c.palette.glass_level) * c.scale;
+    lens.blur = if (raw_blur <= 0.35 * c.scale) 0 else if (c.palette.glass_level <= 0.75) @max(@as(f32, 8.0), raw_blur) else raw_blur;
+    b.ui.glass.shapeLens(&lens, rad, c.scale, 1.75);
+    try c.scene.backdropGlassLens(q, rad * c.scale, lens);
+    try b.ui.glass.paintDarkFrostedLiquidRim(c, r, rad, true);
 }
 
 fn chromeButton(c: *b.C, lb: *const LightboxState, key: u64, r: b.R, icon: ?b.w.IconId, label: []const u8) !bool {
@@ -1238,9 +1331,10 @@ fn metadata(c: *b.C, image: ?Texture, size: i64) ![]const u8 {
 }
 
 fn paintChrome(c: *b.C, lb: *LightboxState, vp: b.R, image: ?Texture, path: []const u8, title: []const u8, cy: f32) !void {
-    const file = path.len > 0;
+    const is_mem = std.mem.startsWith(u8, path, "mem://");
+    const file = path.len > 0 and !is_mem;
     const is_remote = std.ascii.startsWithIgnoreCase(path, "https://");
-    const has_mermaid = !file and lb.mermaid_len > 0;
+    const has_mermaid = !file and !is_mem and lb.mermaid_len > 0;
     const top_w: f32 = if (is_remote) 119 else if (file) 153 else if (has_mermaid) 85 else 42;
     const insets = if (c.window) |win| win.titlebarInsets() else b.ui.platform.TitlebarInsets{};
     const info_x = vp.x + @max(20, insets.left + 16);
@@ -1279,18 +1373,18 @@ fn paintChrome(c: *b.C, lb: *LightboxState, vp: b.R, image: ?Texture, path: []co
     if (info.w >= 40) {
         try glassPill(c, b.id("lightbox.info"), info);
         const mark = rect(info.x + 14, info.y + 11.75, 14.5, 14.5);
-        if (file) try c.fileIcon(path, mark) else try c.icon(.workflow_dag, mark, .{ 1, 1, 1, 1 });
+        if (is_mem) try c.icon(.camera, mark, .{ 1, 1, 1, 1 }) else if (file) try c.fileIcon(path, mark) else try c.icon(.workflow_dag, mark, .{ 1, 1, 1, 1 });
         const mw = @min(meta_w, @max(0, info.w - 58.5 - @min(title_w, 60)));
         try c.labelWeight(rect(info.x + 36.5, info.y, @max(0, info.w - 58.5 - mw), 38), title, 12.5, b.weight(580), b.ui.theme.hex(0xf4f6fa), false);
         try b.composer.drawTnumLabel(c, rect(info.right() - mw - 14, info.y, mw, 38), details, 11.5, .regular, true, b.ui.theme.rgba(226, 232, 240, 0.72));
     }
     if (image != null or lb.mermaid_len != 0) {
-        const width: f32 = if (file) 245 else 172;
+        const width: f32 = if (file or is_mem) 245 else 172;
         const bar = rect(vp.x + (vp.w - width) / 2, vp.bottom() - 62, width, 42);
         try glassPill(c, b.id("lightbox.tools"), bar);
         x = bar.x + 4;
         const by = bar.y + 5;
-        if (file) {
+        if (file or is_mem) {
             if (try chromeButton(c, lb, b.id("lightbox.rotate_ccw"), rect(x, by, 32, 32), .rotate_ccw, "")) {
                 lb.rotation -%= 1;
                 lb.fit();

@@ -190,22 +190,8 @@ pub fn paint(p: *l.Pane) !void {
     var cfg = try configWithDrafts(f);
     cfg.host = selection(hosts, m.fallback(cfg.host, "builtin"), &s.pending_host);
     cfg.shell = selection(shells, m.fallback(cfg.shell, "auto"), &s.pending_shell);
-    const sub_mem = try f.c.memory(m.id("cli.subpage.fade"));
-    const sub_sel: usize = @intFromBool(s.terminal_appearance_open);
-    if (!sub_mem.flag) {
-        sub_mem.flag = true;
-        sub_mem.index = sub_sel;
-        sub_mem.tween = .init(1, 1, 0, .softEase);
-    } else if (sub_mem.index != sub_sel) {
-        sub_mem.index = sub_sel;
-        sub_mem.tween = .init(0, 1, 0.20, .softEase);
-    }
-    const sub_tw = &sub_mem.tween.?;
-    if (f.c.scheduler.reduce_motion or f.c.instant_transition) sub_tw.snap() else if (!f.c.paused() and sub_tw.step(f.c.dt)) f.c.animate();
-    const sub_op: f32 = @floatCast(sub_tw.value);
-    const sub_first = f.c.scene.items.items.len;
-    const sub_clips = f.c.scene.clips.items.len;
-    defer if (sub_op < 0.999) f.c.scene.applyPoseAndOpacity(sub_first, sub_clips, 0, 0, 1, 1, 0, 0, sub_op);
+    const sub_slide = try l.PageSlide.begin(f.c, m.id("cli.subpage.slide"), @intFromBool(s.terminal_appearance_open), 16, 0.22);
+    defer sub_slide.finish(f.c);
     if (s.terminal_appearance_open) return terminal.paint(p);
     try p.section(s.local("Managed terminal program", "托管启动终端程序"));
     p.pad(12);
@@ -216,63 +202,80 @@ pub fn paint(p: *l.Pane) !void {
     var host_name = cfg.host;
     const host_rects = try c.temp().alloc(w.Rect, hosts.len);
     const host_inputs = try c.temp().alloc(w.Interaction, hosts.len);
+    @memset(host_inputs, .{});
+    const host_en_tiles = try c.temp().alloc(w.Rect, hosts.len);
+    const host_en_ids = try c.temp().alloc(u64, hosts.len);
+    const host_en_hits = try c.temp().alloc(w.Interaction, hosts.len);
+    const host_en_map = try c.temp().alloc(usize, hosts.len);
+    var host_en_len: usize = 0;
+    var active_host_en: usize = 0;
     for (hosts, 0..) |opt, i| {
         if (i % hc == 0) row = p.spacedRow(94, 10);
         const r = l.column(row, i % hc, hc, 10);
         host_rects[i] = r;
         const enabled = hostEnabled(opt);
-        if (!r.intersect(p.view).isEmpty()) {
-            host_inputs[i] = try c.control(m.keyed(m.id("cli.host"), opt.id), r, enabled);
-            if (host_inputs[i].clicked and enabled) {
-                cfg.host = opt.id;
-                s.pending_host = m.id(opt.id);
-                if (!m.equal(opt.id, "custom") or std.mem.trim(u8, cfg.custom_host_path, " \t").len > 0) {
-                    try f.emit(.{ .save_cli_terminal = cfg });
-                } else {
-                    c.requestFrame();
-                }
-            }
-        } else {
-            host_inputs[i] = .{};
+        if (enabled) {
+            if (m.equal(opt.id, cfg.host)) active_host_en = host_en_len;
+            host_en_tiles[host_en_len] = r;
+            host_en_ids[host_en_len] = m.keyed(m.id("cli.host"), opt.id);
+            host_en_map[host_en_len] = i;
+            host_en_len += 1;
+        } else if (!r.intersect(p.view).isEmpty()) {
+            host_inputs[i] = try c.control(m.keyed(m.id("cli.host"), opt.id), r, false);
         }
     }
-    var active_host_rel: ?w.Rect = null;
-    var active_host_key: u64 = m.id(cfg.host);
-    for (hosts, host_rects, host_inputs) |opt, r, input| {
-        const is_sel = m.equal(opt.id, cfg.host);
-        if (is_sel) {
-            host_name = name(s, opt);
-            active_host_rel = rect(r.x - p.body.x, r.y - p.start, r.w, r.h);
-            active_host_key = m.id(opt.id);
-            continue;
+    const host_choice = try ui.liquid.choose(c, m.id("cli.host.strip"), host_en_tiles[0..host_en_len], active_host_en, .{
+        .bar = true,
+        .ids = host_en_ids[0..host_en_len],
+        .hits = host_en_hits[0..host_en_len],
+    });
+    for (0..host_en_len) |ei| host_inputs[host_en_map[ei]] = host_en_hits[ei];
+    if (host_choice.activated and host_choice.changed and host_en_len > 0) {
+        const opt = hosts[host_en_map[host_choice.index]];
+        cfg.host = opt.id;
+        s.pending_host = m.id(opt.id);
+        if (!m.equal(opt.id, "custom") or std.mem.trim(u8, cfg.custom_host_path, " \t").len > 0) {
+            try f.emit(.{ .save_cli_terminal = cfg });
+        } else {
+            c.requestFrame();
         }
+    }
+    const sel_host_idx: ?usize = if (host_en_len > 0) host_en_map[host_choice.index] else null;
+    if (sel_host_idx) |si| host_name = name(s, hosts[si]);
+    var host_lens = host_choice.lens;
+    host_lens.track_bounds = null;
+    const host_raised = host_lens.raised(c);
+    const host_rest_k = 1 - host_raised;
+    for (hosts, host_rects, host_inputs, 0..) |opt, r, input, i| {
         if (r.intersect(p.view).isEmpty()) continue;
+        const is_sel = sel_host_idx == i or (sel_host_idx == null and m.equal(opt.id, cfg.host));
+        const face = if (host_en_len > 0) 1 - host_lens.coverage(r) * host_rest_k else @as(f32, 1);
+        if (face <= 0.005) continue;
+        const bg_first = c.scene.items.items.len;
+        const bg_clips = c.scene.clips.items.len;
         if (!hostEnabled(opt)) {
-            const bg_first = c.scene.items.items.len;
-            const bg_clips = c.scene.clips.items.len;
-            try c.border(r, 12, l.glassTint(pal, 0.34, 0.28), pal.border_subtle, 1 / c.scale);
-            c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56);
+            try c.border(r, 12, l.glassTint(pal, 0.34, 0.28), pal.border, 1 / c.scale);
+            c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56 * face);
         } else {
-            const ht = try c.tween(w.childId(m.keyed(m.id("cli.host"), opt.id), 777), if (input.hovered) 1.0 else 0.0, 0.15, .softEase);
+            const ht = try c.tweenInteractive(w.childId(m.keyed(m.id("cli.host"), opt.id), 777), if (input.hovered and !is_sel and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
             const bg = ui.theme.mix(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
-            const edge = ui.theme.mix(pal.border_subtle, ui.glass.glassHoverBorder(pal), ht);
+            const edge = ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
             try c.border(r, 12, bg, edge, 1 / c.scale);
+            if (face < 1) c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, face);
         }
     }
-    if (active_host_rel) |rel| {
-        const pill_motion = try c.liquidPill(m.id("cli.host.pill"), active_host_key, rel, true, 0.05, c.focus_visible);
-        var pill = pill_motion.bounds;
-        pill.x += p.body.x;
-        pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) {
-            try pill_motion.paint(c, pill, 12, 1);
-        }
+    if (host_en_len > 0 and host_rest_k > 0.01 and !host_lens.bounds.intersect(p.view).isEmpty()) {
+        try host_lens.paintRest(c, host_lens.bounds, 12, 1);
+        try c.border(host_lens.bounds, 12, ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.10) else 0.06) * host_rest_k), ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.32) * host_rest_k), 1 / c.scale);
     }
-    for (hosts, host_rects, host_inputs) |opt, r, input| {
+    for (hosts, host_rects, host_inputs, 0..) |opt, r, input, i| {
         if (r.intersect(p.view).isEmpty()) continue;
-        const is_sel = m.equal(opt.id, cfg.host);
+        const is_sel = sel_host_idx == i or (sel_host_idx == null and m.equal(opt.id, cfg.host));
         const dimmed = !hostEnabled(opt) and !is_sel;
         try hostTileContent(f, r, opt, is_sel, dimmed, input.focused, scanned_hosts.len != 0);
+    }
+    if (host_en_len > 0 and !host_lens.bounds.intersect(p.view).isEmpty()) {
+        try host_lens.paintTravelOverlay(c, host_lens.bounds, 12, 1);
     }
     if (m.equal(cfg.host, "custom")) try customFields(p, &cfg, true) else p.pad(2);
     try p.section(s.local("Terminal shell", "终端启动 Shell"));
@@ -283,64 +286,83 @@ pub fn paint(p: *l.Pane) !void {
     var path: m.Str = "";
     const shell_rects = try c.temp().alloc(w.Rect, shells.len);
     const shell_inputs = try c.temp().alloc(w.Interaction, shells.len);
+    @memset(shell_inputs, .{});
+    const shell_en_tiles = try c.temp().alloc(w.Rect, shells.len);
+    const shell_en_ids = try c.temp().alloc(u64, shells.len);
+    const shell_en_hits = try c.temp().alloc(w.Interaction, shells.len);
+    const shell_en_map = try c.temp().alloc(usize, shells.len);
+    var shell_en_len: usize = 0;
+    var active_shell_en: usize = 0;
     for (shells, 0..) |opt, i| {
         if (i % sc == 0) row = p.row(38);
         const r = l.column(row, i % sc, sc, 8);
         shell_rects[i] = r;
         const enabled = shellEnabled(opt);
-        if (!r.intersect(p.view).isEmpty()) {
-            shell_inputs[i] = try c.control(m.keyed(m.id("cli.shell"), opt.id), r, enabled);
-            if (shell_inputs[i].clicked and enabled) {
-                cfg.shell = opt.id;
-                s.pending_shell = m.id(opt.id);
-                if (!m.equal(opt.id, "custom") or std.mem.trim(u8, cfg.custom_shell_path, " \t").len > 0) {
-                    try f.emit(.{ .save_cli_terminal = cfg });
-                } else {
-                    c.requestFrame();
-                }
-            }
-        } else {
-            shell_inputs[i] = .{};
+        if (enabled) {
+            if (m.equal(opt.id, cfg.shell)) active_shell_en = shell_en_len;
+            shell_en_tiles[shell_en_len] = r;
+            shell_en_ids[shell_en_len] = m.keyed(m.id("cli.shell"), opt.id);
+            shell_en_map[shell_en_len] = i;
+            shell_en_len += 1;
+        } else if (!r.intersect(p.view).isEmpty()) {
+            shell_inputs[i] = try c.control(m.keyed(m.id("cli.shell"), opt.id), r, false);
         }
     }
-    var active_shell_rel: ?w.Rect = null;
-    var active_shell_key: u64 = m.id(cfg.shell);
-    for (shells, shell_rects, shell_inputs) |opt, r, input| {
-        const is_sel = m.equal(opt.id, cfg.shell);
-        if (is_sel) {
-            shell_name = name(s, opt);
-            path = opt.path;
-            active_shell_rel = rect(r.x - p.body.x, r.y - p.start, r.w, r.h);
-            active_shell_key = m.id(opt.id);
-            continue;
+    const shell_choice = try ui.liquid.choose(c, m.id("cli.shell.strip"), shell_en_tiles[0..shell_en_len], active_shell_en, .{
+        .bar = true,
+        .ids = shell_en_ids[0..shell_en_len],
+        .hits = shell_en_hits[0..shell_en_len],
+    });
+    for (0..shell_en_len) |ei| shell_inputs[shell_en_map[ei]] = shell_en_hits[ei];
+    if (shell_choice.activated and shell_choice.changed and shell_en_len > 0) {
+        const opt = shells[shell_en_map[shell_choice.index]];
+        cfg.shell = opt.id;
+        s.pending_shell = m.id(opt.id);
+        if (!m.equal(opt.id, "custom") or std.mem.trim(u8, cfg.custom_shell_path, " \t").len > 0) {
+            try f.emit(.{ .save_cli_terminal = cfg });
+        } else {
+            c.requestFrame();
         }
+    }
+    const sel_shell_idx: ?usize = if (shell_en_len > 0) shell_en_map[shell_choice.index] else null;
+    if (sel_shell_idx) |si| {
+        shell_name = name(s, shells[si]);
+        path = shells[si].path;
+    }
+    var shell_lens = shell_choice.lens;
+    shell_lens.track_bounds = null;
+    const shell_raised = shell_lens.raised(c);
+    const shell_rest_k = 1 - shell_raised;
+    for (shells, shell_rects, shell_inputs, 0..) |opt, r, input, i| {
         if (r.intersect(p.view).isEmpty()) continue;
+        const is_sel = sel_shell_idx == i or (sel_shell_idx == null and m.equal(opt.id, cfg.shell));
+        const face = if (shell_en_len > 0) 1 - shell_lens.coverage(r) * shell_rest_k else @as(f32, 1);
+        if (face <= 0.005) continue;
+        const bg_first = c.scene.items.items.len;
+        const bg_clips = c.scene.clips.items.len;
         if (!shellEnabled(opt)) {
-            const bg_first = c.scene.items.items.len;
-            const bg_clips = c.scene.clips.items.len;
-            try c.border(r, 8, l.glassTint(pal, 0.34, 0.28), pal.border_subtle, 1 / c.scale);
-            c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56);
+            try c.border(r, 8, l.glassTint(pal, 0.34, 0.28), pal.border, 1 / c.scale);
+            c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56 * face);
         } else {
-            const ht = try c.tween(w.childId(m.keyed(m.id("cli.shell"), opt.id), 777), if (input.hovered) 1.0 else 0.0, 0.15, .softEase);
+            const ht = try c.tweenInteractive(w.childId(m.keyed(m.id("cli.shell"), opt.id), 777), if (input.hovered and !is_sel and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
             const bg = ui.theme.mix(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
-            const edge = ui.theme.mix(pal.border_subtle, ui.glass.glassHoverBorder(pal), ht);
+            const edge = ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
             try c.border(r, 8, bg, edge, 1 / c.scale);
+            if (face < 1) c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, face);
         }
     }
-    if (active_shell_rel) |rel| {
-        const pill_motion = try c.liquidPill(m.id("cli.shell.pill"), active_shell_key, rel, true, 0.06, c.focus_visible);
-        var pill = pill_motion.bounds;
-        pill.x += p.body.x;
-        pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) {
-            try pill_motion.paint(c, pill, 8, 1);
-        }
+    if (shell_en_len > 0 and shell_rest_k > 0.01 and !shell_lens.bounds.intersect(p.view).isEmpty()) {
+        try shell_lens.paintRest(c, shell_lens.bounds, 8, 1);
+        try c.border(shell_lens.bounds, 8, ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.10) else 0.06) * shell_rest_k), ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.32) * shell_rest_k), 1 / c.scale);
     }
-    for (shells, shell_rects, shell_inputs) |opt, r, input| {
+    for (shells, shell_rects, shell_inputs, 0..) |opt, r, input, i| {
         if (r.intersect(p.view).isEmpty()) continue;
-        const is_sel = m.equal(opt.id, cfg.shell);
+        const is_sel = sel_shell_idx == i or (sel_shell_idx == null and m.equal(opt.id, cfg.shell));
         const dimmed = !shellEnabled(opt) and !is_sel;
         try shellTileContent(f, r, opt, is_sel, dimmed, input.focused, scanned_shells.len != 0);
+    }
+    if (shell_en_len > 0 and !shell_lens.bounds.intersect(p.view).isEmpty()) {
+        try shell_lens.paintTravelOverlay(c, shell_lens.bounds, 8, 1);
     }
     if (m.equal(cfg.shell, "custom")) {
         try customFields(p, &cfg, false);

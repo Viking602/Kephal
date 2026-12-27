@@ -96,7 +96,7 @@ const catalog = .{
     .auto_fold_steps = Pair{ .en = "Fold finished steps", .zh_CN = "自动折叠已完成步骤" },
     .auto_fold_steps_note = Pair{ .en = "While a turn runs, fold each reasoning or tool step when the next item starts. Steps you open or fold stay as you set them.", .zh_CN = "回合进行中，下一项开始时折叠上一个思考或工具步骤。您手动展开或折叠的步骤保持您的选择。" },
     .reduce_motion = Pair{ .en = "Reduce motion", .zh_CN = "减少动态效果" },
-    .glass_transparency = Pair{ .en = "Glass transparency", .zh_CN = "玻璃透明度" },
+    .glass_transparency = Pair{ .en = "Frosted effect", .zh_CN = "磨砂效果" },
     .wallpaper = Pair{ .en = "Wallpaper", .zh_CN = "壁纸" },
     .wallpaper_blur = Pair{ .en = "Wallpaper blur", .zh_CN = "壁纸模糊" },
     .wallpaper_text_clarity = Pair{ .en = "Wallpaper text clarity", .zh_CN = "壁纸文字清晰度" },

@@ -54,8 +54,20 @@ fn select(f: *b.Frame, tab: b.CliTab) !void {
     f.c.requestFrame();
 }
 
-pub fn prepareTabGlide(f: *b.Frame, list_r: b.R) void {
+fn cliRowKey(f: *const b.Frame, row_idx: usize) u64 {
     const s = &f.s.side;
+    const y_id = b.id("cli.tab.sel.y");
+    if (row_idx < s.cli_rows.items.len) switch (s.cli_rows.items[row_idx]) {
+        .tab => |ti| if (ti < f.s.cli_tabs.len) return b.keyId(y_id, f.s.cli_tabs[ti].block_id),
+        else => {},
+    };
+    return b.keyId(y_id, f.s.active_cli_block);
+}
+
+pub fn prepareTabGlide(f: *b.Frame, list_r: b.R) !void {
+    const s = &f.s.side;
+    const c = f.c;
+    const list = &f.s.cli_tab_list;
     var active_idx: ?usize = null;
     if (!f.s.cli_composing and f.s.mode == .chat and f.s.active_cli_block.len > 0) {
         for (s.cli_rows.items, 0..) |item, idx| {
@@ -68,9 +80,51 @@ pub fn prepareTabGlide(f: *b.Frame, list_r: b.R) void {
             }
         }
     }
+    const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+    const snapped_scroll: f32 = @floatCast(@round(list.scroll_y * scale_f64) / scale_f64);
+    const y_id = b.id("cli.tab.sel.y");
+    var scrub_items: std.ArrayList(w.liquid.ScrubItem) = .empty;
+    if (c.layout.focus_trap == null) {
+        for (s.cli_rows.items, 0..) |item, idx| {
+            switch (item) {
+                .tab => |ti| if (ti < f.s.cli_tabs.len) {
+                    const tab = f.s.cli_tabs[ti];
+                    try scrub_items.append(c.temp(), .{
+                        .id = b.keyId(b.id("cli.tab"), tab.block_id),
+                        .key = b.keyId(y_id, tab.block_id),
+                        .index = idx,
+                        .doc_y = @as(f32, @floatCast(list.rowOffset(idx))) + 2.0,
+                        .h = @max(10, @as(f32, @floatCast(list.rowHeight(idx))) - 4.0),
+                    });
+                },
+                else => {},
+            }
+        }
+    }
+    const scrub = try w.liquid.scrubList(c, b.id("cli.tab.sel.scrub"), scrub_items.items, .{
+        .viewport = list_r,
+        .scroll_y = snapped_scroll,
+        .max_scroll = @floatCast(list.maxScroll()),
+        .active_index = active_idx,
+    });
+    if (scrub.auto_scroll_dy != 0) {
+        const max_s = list.maxScroll();
+        list.scroll_y = std.math.clamp(list.scroll_y + @as(f64, scrub.auto_scroll_dy), 0, max_s);
+    }
+    if (scrub.commit_index) |ci| {
+        if (ci < s.cli_rows.items.len) switch (s.cli_rows.items[ci]) {
+            .tab => |ti| if (ti < f.s.cli_tabs.len) {
+                active_idx = ci;
+                try select(f, f.s.cli_tabs[ti]);
+            },
+            else => {},
+        };
+    }
+    s.cli_scrub = scrub;
     s.cli_glide_row_index = active_idx;
     s.cli_glide_list_rect = list_r;
     s.cli_glide_painted = false;
+    s.cli_lens_start = 0;
 }
 
 pub fn paintTabGlideIfNeeded(f: *b.Frame) !void {
@@ -82,36 +136,76 @@ pub fn paintTabGlideIfNeeded(f: *b.Frame) !void {
     const list_r = s.cli_glide_list_rect;
     if (list_r.isEmpty()) return;
 
+    const scrub = s.cli_scrub;
     const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
     const snapped_scroll = @round(list.scroll_y * scale_f64) / scale_f64;
+    const snapped_f32: f32 = @floatCast(snapped_scroll);
     const scroll_dy = snapped_scroll - s.cli_glide_last_scroll;
     s.cli_glide_last_scroll = snapped_scroll;
     const y_id = b.id("cli.tab.sel.y");
     var lens = w.liquid.Pose{ .bounds = .{} };
     s.cli_glide_last_y -= @floatCast(scroll_dy);
-    const has_target = s.cli_glide_row_index != null;
+    const has_target = s.cli_glide_row_index != null or scrub.dragging;
     const alpha_val = try c.tween(b.id("cli.tab.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
     var pill_y = s.cli_glide_last_y;
     var pill_h = s.cli_glide_last_h;
-    if (s.cli_glide_row_index) |idx| {
-        const target_y: f32 = list_r.y + @as(f32, @floatCast(list.rowOffset(idx) - snapped_scroll)) + 2.0;
+    if (scrub.dragging) {
+        const drag_doc_y = scrub.drag_doc_y.?;
+        const target_h = @max(10, scrub.drag_h);
+        const drag_key = if (scrub.preview_index) |pi| cliRowKey(f, pi) else b.id("cli.tab.sel.drag");
+        if (!s.cli_glide_tracked or alpha_val <= 0.01) (try c.memory(y_id)).rect_anim = null;
+        s.cli_glide_tracked = true;
+        lens = try w.liquid.travel(c, y_id, drag_key, rect(0, drag_doc_y, list_r.w, target_h), .{
+            .horizontal = false,
+            .squeeze = 0.05,
+            .held = true,
+            .dragging = true,
+            .list_pill = true,
+        });
+        pill_y = list_r.y + (lens.bounds.y - snapped_f32);
+        pill_h = lens.bounds.h;
+        s.cli_glide_last_y = pill_y;
+        s.cli_glide_last_h = pill_h;
+    } else if (s.cli_glide_row_index) |idx| {
         const target_h: f32 = @max(10, @as(f32, @floatCast(list.rowHeight(idx))) - 4.0);
         if (!s.cli_glide_tracked or alpha_val <= 0.01) (try c.memory(y_id)).rect_anim = null;
         s.cli_glide_tracked = true;
-        const local_y: f32 = @floatCast(list.rowOffset(idx));
-        lens = try c.liquidPill(y_id, b.keyId(y_id, f.s.active_cli_block), rect(0, local_y, list_r.w, target_h), false, 0.05, c.focus_visible);
-        pill_y = target_y + (lens.bounds.y - local_y);
+        const local_y: f32 = @as(f32, @floatCast(list.rowOffset(idx))) + 2.0;
+        lens = try w.liquid.travel(c, y_id, cliRowKey(f, idx), rect(0, local_y, list_r.w, target_h), .{
+            .horizontal = false,
+            .squeeze = 0.05,
+            .keyboard = c.focus_visible,
+            .held = scrub.held,
+            .dragging = false,
+            .list_pill = true,
+        });
+        pill_y = list_r.y + (lens.bounds.y - snapped_f32);
         pill_h = lens.bounds.h;
         s.cli_glide_last_y = pill_y;
         s.cli_glide_last_h = pill_h;
     } else if (alpha_val <= 0.01) {
         s.cli_glide_tracked = false;
     }
-    if (alpha_val > 0.01 and pill_h > 10) {
-        const inset_x: f32 = if (list_r.w < 60) 1 else 5;
-        const pill_r = rect(list_r.x + inset_x, pill_y, @max(0, list_r.w - 2 * inset_x), pill_h);
-        if (pill_r.bottom() >= list_r.y and pill_r.y <= list_r.bottom()) {
-            try lens.paint(c, pill_r, 8.5, alpha_val);
+    const inset_x: f32 = if (list_r.w < 60) 1 else 5;
+    const base_w = @max(0, list_r.w - 2 * inset_x);
+    lens.rest_alpha = scrub.rest_alpha;
+    const has_bud = scrub.bud_amount > 0.01 and scrub.bud_index != null and !scrub.dragging;
+    if (has_bud) {
+        lens.bud_bounds = rect(list_r.x + inset_x, list_r.y + scrub.bud_doc_y - snapped_f32, base_w, scrub.bud_h);
+        lens.bud_amount = scrub.bud_amount;
+    }
+    if ((alpha_val > 0.01 and pill_h > 10) or has_bud) {
+        const waist = if (lens.bounds.w > 0 and list_r.w > 0) std.math.clamp(lens.bounds.w / list_r.w, 0.94, 1.0) else 1.0;
+        const pill_w = base_w * waist;
+        const pill_r = rect(list_r.x + (list_r.w - pill_w) * 0.5, pill_y, pill_w, pill_h);
+        const visible_main = alpha_val > 0.01 and pill_h > 10 and pill_r.bottom() >= list_r.y and pill_r.y <= list_r.bottom();
+        const visible_bud = if (lens.bud_bounds) |br| !br.intersect(list_r).isEmpty() else false;
+        if (visible_main or visible_bud) {
+            const paint_op = if (visible_main) alpha_val else 1.0;
+            const paint_r = if (visible_main) pill_r else lens.bud_bounds.?;
+            if (!visible_main) lens.rest_alpha = 0;
+            try lens.paint(c, paint_r, 8.5, paint_op);
+            s.cli_lens_start = c.scene.items.items.len;
         }
     }
 }
@@ -122,11 +216,11 @@ pub fn tabRow(c: *b.C, i: usize, r: b.R) !void {
     const area = r.inset(.symmetric(if (r.w < 60) 1 else 5, 2));
     const key = b.keyId(b.id("cli.tab"), tab.block_id);
     const hit = try c.control(key, area, true);
-    if (hit.clicked) try select(f, tab);
+    if (hit.clicked and !f.s.side.cli_scrub.consumed_click) try select(f, tab);
     const selected = b.same(tab.block_id, f.s.active_cli_block) and !f.s.cli_composing and f.s.mode == .chat;
     if (selected) {
         if (!f.s.side.cli_glide_painted) try b.ui.glass.paintLiquidActivePill(c, area, 8.5, 1);
-    } else if (hit.hovered or hit.focused) {
+    } else if ((hit.hovered or hit.focused) and !f.s.side.cli_scrub.active()) {
         try c.box(area, 8.5, c.palette.sidebar_row_hover);
     }
     const icon_kind = effectiveAgentKind(tab);
@@ -140,7 +234,7 @@ pub fn tabRow(c: *b.C, i: usize, r: b.R) !void {
     try c.label(rect(area.x + 38, area.y + 22, area.w - 69, 17), tab.cwd, 11, c.palette.text_subtle, false);
     const close = rect(area.right() - 26, area.y + 9, 24, 24);
     const close_key = b.keyId(key, "close");
-    if ((area.contains(c.pointer) and c.layout.focus_trap == null) or hit.focused or c.layout.focused == close_key) {
+    if ((!f.s.side.cli_scrub.active() and area.contains(c.pointer) and c.layout.focus_trap == null) or hit.focused or c.layout.focused == close_key) {
         if ((try w.iconButton(c, close_key, close, .x, .{ .tooltip = f.s.tr("Close", "关闭") })).clicked) try f.emit(.{ .cli_close_tab = tab.block_id });
     } else try c.box(rect(close.x + 9, close.y + 9, 6, 6), 3, dot);
 }

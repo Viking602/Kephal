@@ -555,6 +555,7 @@ pub const ids = struct {
     pub const op_input = id("log.op.input");
     pub const op_confirm = id("log.op.confirm");
     pub const op_cancel = id("log.op.cancel");
+    pub const op_modal = id("log.op.modal");
     pub const restore_file = id("log.restore_file");
     // New GitHub Workflow IDs
     pub const hub_state = id("hub.state");
@@ -1180,23 +1181,6 @@ fn commitRow(c: *C, index: usize, row: Rect) !void {
     }
 }
 
-const repo_ops = [_]ws.GitOpKind{
-    .create_branch,
-    .rename_branch,
-    .delete_branch,
-    .merge,
-    .rebase,
-    .cherry_pick,
-    .revert,
-    .reset_soft,
-    .reset_mixed,
-    .reset_hard,
-    .amend,
-    .create_tag,
-    .delete_tag,
-    .restore_file,
-};
-
 fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     const bar_r = rect(r.x, r.y, r.w, 38);
@@ -1382,26 +1366,39 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
 }
 
-fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
+const PendingGitOpCtx = struct {
+    s: *State,
+    sink: Sink,
+};
+
+fn paintPendingGitOpContent(c: *C, r: Rect) !void {
+    const ctx: *PendingGitOpCtx = @ptrCast(@alignCast(c.user_data.?));
+    const s = ctx.s;
+    const sink = ctx.sink;
     const op = s.pending_op orelse return;
     const p = c.palette;
-    const bg = if (op.destructive) p.danger_surface else p.accent_surface;
-    const bd = if (op.destructive) ui.theme.withAlpha(p.danger, 0.40) else ui.theme.withAlpha(p.accent, 0.35);
-    try c.border(bar.inset(.symmetric(6, 2)), 8, bg, bd, 1);
-    const inner = bar.inset(.symmetric(12, 6));
+    const inner = r.inset(.all(20));
+    const badge_col = if (op.destructive) p.danger else p.accent;
+    const badge = rect(inner.x, inner.y, 28, 28);
+    try c.border(badge, 8, ui.theme.withAlpha(badge_col, if (p.dark) 0.18 else 0.12), ui.theme.withAlpha(badge_col, 0.34), 1 / c.scale);
+    try c.icon(if (op.destructive) .alert_triangle else .git_branch, rect(badge.x + 6.5, badge.y + 6.5, 15, 15), badge_col);
     const title_txt = if (op.target.len > 0)
         try std.fmt.allocPrint(c.temp(), "{s} ({s})", .{ opLabel(s.language, op.op), op.target[0..@min(12, op.target.len)] })
     else
         opLabel(s.language, op.op);
-    const cancel_w: f32 = 64;
-    const confirm_w: f32 = 82;
-    const cancel_r = rect(inner.right() - cancel_w, inner.y, cancel_w, inner.h);
-    const confirm_r = rect(cancel_r.x - confirm_w - 4, inner.y, confirm_w, inner.h);
+    try c.labelWeight(rect(badge.right() + 10, inner.y, @max(0, inner.right() - badge.right() - 10), 28), title_txt, 15, w.numericWeight(640), p.text, false);
+
     var submitted = false;
     if (op.needs_input) {
-        const label_w = @min(150, inner.w * 0.30);
-        try c.labelWeight(rect(inner.x, inner.y, label_w, inner.h), title_txt, 12, .medium, p.text, false);
-        const input_r = rect(inner.x + label_w + 6, inner.y, @max(60, confirm_r.x - inner.x - label_w - 12), inner.h);
+        const prompt_txt = switch (op.op) {
+            .create_branch, .rename_branch => tr(s.language, "Enter the target branch name.", "请输入目标分支名称。"),
+            .create_tag, .delete_tag => tr(s.language, "Enter the target tag name.", "请输入目标标签名称。"),
+            .amend => tr(s.language, "Enter the updated commit message.", "请输入新的提交说明。"),
+            .restore_file => tr(s.language, "Enter the file path to restore.", "请输入要恢复的文件路径。"),
+            else => tr(s.language, "Enter the target value to continue.", "请输入目标参数以继续。"),
+        };
+        try c.label(rect(inner.x, inner.y + 36, inner.w, 22), prompt_txt, 12.5, p.text_muted, false);
+        const input_r = rect(inner.x, inner.y + 64, inner.w, w.ControlMetrics.regular);
         const res = try w.textInput(c, ids.op_input, input_r, &s.op_input, .{
             .placeholder = switch (op.op) {
                 .create_branch, .rename_branch => tr(s.language, "Branch name…", "分支名称…"),
@@ -1410,15 +1407,23 @@ fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
                 .restore_file => tr(s.language, "File path…", "文件路径…"),
                 else => tr(s.language, "Target…", "目标…"),
             },
-            .font = .{ .px = 12 },
+            .font = .{ .px = 12.5 },
         });
         submitted = res.submitted;
     } else {
+        const warn_r = rect(inner.x, inner.y + 40, inner.w, 40);
+        try c.border(warn_r, 9, p.danger_surface, ui.theme.withAlpha(p.danger, 0.34), 1 / c.scale);
         const msg = try std.fmt.allocPrint(c.temp(), "{s}: {s}?", .{ tr(s.language, "Confirm destructive action", "确认危险操作"), title_txt });
-        try c.labelWeight(rect(inner.x, inner.y, @max(0, confirm_r.x - inner.x - 8), inner.h), msg, 12, .medium, p.danger, false);
+        try c.labelWeight(warn_r.inset(.symmetric(12, 0)), msg, 12, .medium, p.danger, false);
     }
+
     const val = std.mem.trim(u8, s.op_input.text(), " \t\r\n");
     const can_confirm = !op.needs_input or val.len > 0;
+    const actions_y = inner.bottom() - w.ControlMetrics.regular;
+    const half_w = @max(0, (inner.w - 8) / 2);
+    const cancel_r = rect(inner.x, actions_y, half_w, w.ControlMetrics.regular);
+    const confirm_r = rect(inner.x + half_w + 8, actions_y, half_w, w.ControlMetrics.regular);
+    const cancel = (try w.button(c, ids.op_cancel, cancel_r, .{ .variant = .secondary, .label = tr(s.language, "Cancel", "取消") })).clicked;
     const confirm = try w.button(c, ids.op_confirm, confirm_r, .{
         .variant = if (op.destructive) .danger else .primary,
         .label = tr(s.language, "Confirm", "确认"),
@@ -1431,9 +1436,34 @@ fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
         s.clearPendingOp();
         sink.emit(.{ .git_op = .{ .op = kind, .target = target_copy, .name = name_copy } });
         c.requestFrame();
-    } else if ((try w.button(c, ids.op_cancel, cancel_r, .{ .variant = .ghost, .label = tr(s.language, "Cancel", "取消") })).clicked) {
+    } else if (cancel) {
         s.clearPendingOp();
         c.requestFrame();
+    }
+}
+
+fn paintPendingGitOpModal(c: *C, s: *State, sink: Sink) !void {
+    var open = s.pending_op != null;
+    const needs_input = if (s.pending_op) |op| op.needs_input else false;
+    const mw = @min(@as(f32, 460), @max(280, c.viewport.w - 24));
+    const mh: f32 = if (needs_input) 186 else 174;
+    const modal_r = rect(c.viewport.x + (c.viewport.w - mw) / 2, c.viewport.y + (c.viewport.h - mh) / 2, mw, mh);
+    var ctx = PendingGitOpCtx{ .s = s, .sink = sink };
+    const old_ud = c.user_data;
+    c.user_data = &ctx;
+    defer c.user_data = old_ud;
+    const res = try w.glassModal(c, c.viewport, modal_r, .{
+        .id = ids.op_modal,
+        .open = &open,
+        .radius = 14,
+        .dialog_material = true,
+        .content = paintPendingGitOpContent,
+    });
+    if (res.dismissed or !open) {
+        if (s.pending_op != null) {
+            s.clearPendingOp();
+            c.requestFrame();
+        }
     }
 }
 
@@ -1777,16 +1807,86 @@ fn paintCommitDetailsPane(c: *C, panel: Rect, s: *State, commits: []const protoc
             ax = am_r.right() + 5;
         }
 
-        // Second row: [...] operations dropdown (`ids.git_ops_menu`) + right-aligned parent jump pill
+        // Second row: compact "More" action button + cascading frosted Liquid Glass menu (`ids.git_ops_menu`)
+        // and right-aligned parent jump pill.
         y += 28;
-        const ops_r = rect(inner_x, y, 42, 24);
-        var op_labels: [repo_ops.len]str = undefined;
-        for (repo_ops, &op_labels) |op, *lbl| lbl.* = opLabel(s.language, op);
-        const ops_options = try std.mem.concat(c.temp(), str, &.{ &op_labels, &.{"…"} });
-        const picked_op = try w.dropdown(c, ids.git_ops_menu, ops_r, ops_options, repo_ops.len, &s.git_ops_open);
-        if (picked_op.changed and picked_op.index < repo_ops.len) {
-            try s.beginGitOp(repo_ops[picked_op.index], det.hash, "", sink);
+        const ops_lbl = tr(s.language, "More", "更多");
+        const ops_m = try c.text.measure(ops_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
+        const ops_w = @min(@max(@as(f32, 56), inner_w - 86), @ceil(ops_m.width / c.scale) + 34);
+        const ops_r = rect(inner_x, y, ops_w, 24);
+        const ops_hit = try w.button(c, ids.git_ops_menu, ops_r, .{
+            .variant = .subtle,
+            .leading = .ellipsis,
+            .label = ops_lbl,
+        });
+        const ops_opened = ops_hit.clicked and !s.git_ops_open;
+        if (ops_hit.clicked) {
+            s.git_ops_open = !s.git_ops_open;
             c.requestFrame();
+        }
+        const ops_menu_id = w.childId(ids.git_ops_menu, 1);
+        if (s.git_ops_open or w.popoverMounted(c, ops_menu_id)) {
+            const branch_sub = [_]w.RichMenuItem{
+                .{ .label = opLabel(s.language, .create_branch), .icon = .git_branch },
+                .{ .label = opLabel(s.language, .rename_branch), .icon = .pencil },
+                .{ .label = opLabel(s.language, .delete_branch), .icon = .trash, .danger = true, .separator_before = true },
+            };
+            const tag_sub = [_]w.RichMenuItem{
+                .{ .label = opLabel(s.language, .create_tag), .icon = .pin },
+                .{ .label = opLabel(s.language, .delete_tag), .icon = .trash, .danger = true },
+            };
+            const reset_sub = [_]w.RichMenuItem{
+                .{ .label = opLabel(s.language, .reset_soft), .icon = .rotate_ccw },
+                .{ .label = opLabel(s.language, .reset_mixed), .icon = .rotate_ccw, .danger = true },
+                .{ .label = opLabel(s.language, .reset_hard), .icon = .alert_triangle, .danger = true, .separator_before = true },
+            };
+            const ops_items = [_]w.RichMenuItem{
+                .{ .label = tr(s.language, "Branch", "分支"), .icon = .git_branch, .children = &branch_sub },
+                .{ .label = tr(s.language, "Tag", "标签"), .icon = .pin, .children = &tag_sub },
+                .{ .label = opLabel(s.language, .cherry_pick), .icon = .git_commit, .separator_before = true },
+                .{ .label = opLabel(s.language, .revert), .icon = .undo_2 },
+                .{ .label = opLabel(s.language, .amend), .icon = .pencil },
+                .{ .label = opLabel(s.language, .merge), .icon = .git_fork, .separator_before = true },
+                .{ .label = opLabel(s.language, .rebase), .icon = .git_compare, .danger = true },
+                .{ .label = tr(s.language, "Reset", "重置"), .icon = .rotate_ccw, .danger = true, .children = &reset_sub },
+                .{ .label = opLabel(s.language, .restore_file), .icon = .file_text, .danger = true, .separator_before = true },
+            };
+            const picked = try w.richContextMenuWithSub(c, ops_menu_id, ops_r, &ops_items, &s.git_ops_open, .{
+                .min_width = 176,
+                .opened_this_frame = ops_opened,
+            });
+            if (picked.changed) {
+                const op: ?ws.GitOpKind = switch (picked.index) {
+                    0 => if (picked.sub_index) |si| switch (si) {
+                        0 => .create_branch,
+                        1 => .rename_branch,
+                        2 => .delete_branch,
+                        else => null,
+                    } else null,
+                    1 => if (picked.sub_index) |si| switch (si) {
+                        0 => .create_tag,
+                        1 => .delete_tag,
+                        else => null,
+                    } else null,
+                    2 => .cherry_pick,
+                    3 => .revert,
+                    4 => .amend,
+                    5 => .merge,
+                    6 => .rebase,
+                    7 => if (picked.sub_index) |si| switch (si) {
+                        0 => .reset_soft,
+                        1 => .reset_mixed,
+                        2 => .reset_hard,
+                        else => null,
+                    } else null,
+                    8 => .restore_file,
+                    else => null,
+                };
+                if (op) |kind| {
+                    try s.beginGitOp(kind, det.hash, if (kind == .amend) det.subject else "", sink);
+                    c.requestFrame();
+                }
+            }
         }
 
         const parents = det.parents orelse &.{};
@@ -2013,13 +2113,8 @@ const LogSplit = enum {
 
 pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     try syncButtons(c, r, s, sink);
-    var top = r.y + 38;
-
-    if (s.pending_op != null) {
-        const op_bar = rect(r.x, top, r.w, 40);
-        try paintPendingGitOpBar(c, op_bar, s, sink);
-        top += 42;
-    }
+    const top = r.y + 38;
+    try paintPendingGitOpModal(c, s, sink);
 
     const avail_h = @max(0, r.bottom() - top);
     const commits = s.log.commits orelse &.{};
@@ -2073,7 +2168,7 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try c.labelStyled(rect(hdr_r.right() - 146, hdr_r.y, 66, hdr_h), tr(s.language, "Date", "时间"), .{ .px = 11, .weight = .medium, .align_x = .right, .color = c.palette.text_subtle });
     }
 
-    const load_more_h: f32 = if (s.log.has_more) 32 else 0;
+    const load_more_h: f32 = if (s.log.has_more) 38 else 0;
     const bottom_details = show_details and !side_details;
     const total_list_area = @max(0, body.h - hdr_h);
     const gap_h: f32 = if (bottom_details) @min(split_gap, total_list_area) else 0;
@@ -2142,8 +2237,34 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     s.painted_commit_scroll = s.commit_list.scroll_y;
 
     if (s.log.has_more and height >= load_more_h) {
-        const more_r = rect(body.x + 10, body.y + hdr_h + list_h + 2, @max(0, body.w - 20), 26);
-        if ((try w.button(c, ids.load_more, more_r, .{ .variant = .subtle, .label = tr(s.language, "Load more commits", "加载更多提交") })).clicked) {
+        const bar_r = rect(body.x, body.y + hdr_h + list_h, body.w, load_more_h);
+        try c.box(bar_r, 0, ui.theme.withAlpha(c.palette.toolbar, ui.theme.glassTint(0.28, c.palette.glass_level)));
+        try c.box(rect(bar_r.x, bar_r.y, bar_r.w, 1), 0, c.palette.border_subtle);
+
+        const more_lbl = tr(s.language, "Load more commits", "加载更多提交");
+        const more_m = try c.text.measure(more_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
+        const btn_h: f32 = 26;
+        const btn_w = @min(@max(0, bar_r.w - 24), @max(@as(f32, 112), @ceil(more_m.width / c.scale) + 42));
+        const show_count = bar_r.w >= btn_w + 136;
+        const btn_x = if (show_count) bar_r.right() - 12 - btn_w else bar_r.x + (bar_r.w - btn_w) * 0.5;
+        const more_r = rect(btn_x, bar_r.y + (bar_r.h - btn_h) * 0.5, btn_w, btn_h);
+        if (show_count) {
+            var cnt_buf: [48]u8 = undefined;
+            const cnt_lbl = if (s.language == .zh_CN)
+                std.fmt.bufPrint(&cnt_buf, "已加载 {d} 条提交", .{commits.len}) catch ""
+            else
+                std.fmt.bufPrint(&cnt_buf, "{d} commits loaded", .{commits.len}) catch "";
+            try c.labelStyled(rect(bar_r.x + 12, bar_r.y, @max(0, more_r.x - bar_r.x - 20), bar_r.h), cnt_lbl, .{
+                .px = 11.5,
+                .color = c.palette.text_subtle,
+                .tnum = true,
+            });
+        }
+        if ((try w.button(c, ids.load_more, more_r, .{
+            .variant = .subtle,
+            .label = more_lbl,
+            .leading = .chevron_down,
+        })).clicked) {
             sink.emit(.{ .git_log_query = .{
                 .branch = s.log.branch_filter,
                 .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"),
@@ -2154,15 +2275,44 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
 
     // Right-click commit context menu
-    if (s.ctx_commit_open) {
-        const ctx_ops = [_]ws.GitOpKind{ .cherry_pick, .revert, .reset_soft, .reset_mixed, .reset_hard, .create_branch, .create_tag, .merge, .rebase, .amend };
-        var ctx_labels: [ctx_ops.len]str = undefined;
-        for (ctx_ops, &ctx_labels) |op, *lbl| lbl.* = opLabel(s.language, op);
-        const pick = try w.contextMenu(c, ids.commit_ctx_menu, s.ctx_commit_anchor, &ctx_labels, ctx_ops.len, &s.ctx_commit_open);
-        if (pick.changed and pick.index < ctx_ops.len) {
+    if (s.ctx_commit_open or w.popoverMounted(c, ids.commit_ctx_menu)) {
+        const reset_sub = [_]w.RichMenuItem{
+            .{ .label = opLabel(s.language, .reset_soft), .icon = .rotate_ccw },
+            .{ .label = opLabel(s.language, .reset_mixed), .icon = .rotate_ccw },
+            .{ .label = opLabel(s.language, .reset_hard), .icon = .alert_triangle, .danger = true, .separator_before = true },
+        };
+        const commit_items = [_]w.RichMenuItem{
+            .{ .label = opLabel(s.language, .cherry_pick), .icon = .git_commit },
+            .{ .label = opLabel(s.language, .revert), .icon = .undo_2 },
+            .{ .label = opLabel(s.language, .amend), .icon = .pencil },
+            .{ .label = opLabel(s.language, .create_branch), .icon = .git_branch, .separator_before = true },
+            .{ .label = opLabel(s.language, .create_tag), .icon = .pin },
+            .{ .label = opLabel(s.language, .merge), .icon = .git_fork, .separator_before = true },
+            .{ .label = opLabel(s.language, .rebase), .icon = .git_compare },
+            .{ .label = tr(s.language, "Reset", "重置"), .icon = .rotate_ccw, .danger = true, .separator_before = true, .children = &reset_sub },
+        };
+        const pick = try w.richContextMenuWithSub(c, ids.commit_ctx_menu, s.ctx_commit_anchor, &commit_items, &s.ctx_commit_open, .{ .min_width = 192 });
+        if (pick.changed) {
             const target = s.ctx_commit_hash orelse "";
-            try s.beginGitOp(ctx_ops[pick.index], target, "", sink);
-            c.requestFrame();
+            const chosen_op: ?ws.GitOpKind = if (pick.sub_index) |sub_idx| switch (sub_idx) {
+                0 => .reset_soft,
+                1 => .reset_mixed,
+                2 => .reset_hard,
+                else => null,
+            } else switch (pick.index) {
+                0 => .cherry_pick,
+                1 => .revert,
+                2 => .amend,
+                3 => .create_branch,
+                4 => .create_tag,
+                5 => .merge,
+                6 => .rebase,
+                else => null,
+            };
+            if (chosen_op) |op| {
+                try s.beginGitOp(op, target, "", sink);
+                c.requestFrame();
+            }
         }
     }
 
@@ -2749,10 +2899,17 @@ fn detailNav(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !R
     if (key.kind == .issues) {
         x -= 28;
         const more = rect(x, nav.y, 28, 28);
-        if ((try w.iconButton(c, ids.issue_more, more, .ellipsis, .{ .tooltip = tr(lang, "More", "更多") })).clicked) s.issue_more = !s.issue_more;
-        if (s.issue_more) {
-            const labels = [_]str{if (item.status == .closed) tr(lang, "Reopen Issue", "重新打开") else tr(lang, "Close issue", "关闭议题")};
-            const pick = try w.contextMenu(c, ids.issue_menu, rect(x, more.bottom(), 24, 1), &labels, 1, &s.issue_more);
+        const more_hit = try w.iconButton(c, ids.issue_more, more, .ellipsis, .{ .tooltip = tr(lang, "More", "更多") });
+        if (more_hit.clicked) s.issue_more = !s.issue_more;
+        if (s.issue_more or w.popoverMounted(c, ids.issue_menu)) {
+            const items = [_]w.RichMenuItem{.{
+                .label = if (item.status == .closed) tr(lang, "Reopen Issue", "重新打开") else tr(lang, "Close issue", "关闭议题"),
+                .icon = if (item.status == .closed) .refresh_cw else .circle_slash,
+                .danger = item.status != .closed,
+            }};
+            const pick = try w.richContextMenu(c, ids.issue_menu, rect(x, more.bottom(), 24, 1), &items, &s.issue_more, .{
+                .opened_this_frame = more_hit.clicked,
+            });
             if (pick.changed) {
                 if (item.status == .closed) {
                     if (s.reopen_issue) |dispatch| dispatch(sink.context, key.number);
@@ -2908,6 +3065,7 @@ fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, availab
         x += tw;
     }
     const enabled: usize = if (available) tiles.len else 1;
+    const tab_track = tiles[0].united(tiles[tiles.len - 1]).outset(.all(2.5));
     const choice = try ui.liquid.choose(c, ids.pr_detail_tabs, tiles[0..enabled], @backingInt(s.pr_detail_tab), .{ .bar = true, .hits = hits[0..enabled] });
     if (choice.activated and choice.changed) {
         s.pr_detail_tab = @fromBackingInt(@intCast(choice.index));
@@ -2915,13 +3073,19 @@ fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, availab
         s.detail_height = 0;
         c.requestFrame();
     }
-    try choice.lens.paint(c, choice.lens.bounds, 10, 1);
+    try choice.paintTrack(c, tab_track, tab_track.h / 2);
+    try choice.lens.paint(c, choice.lens.bounds, choice.lens.bounds.h / 2, 1);
+    const hov_bg = ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045);
     for (labels, tiles, hits, 0..) |text, tab, hit, i| {
         if (i >= enabled) _ = try c.control(w.childId(ids.pr_detail_tabs, i), tab, false);
         const active = choice.index == i;
-        if (hit.focused and c.focus_visible) try c.border(tab, 10, @splat(0), p.focus, 1 / c.scale);
-        const color = if (active) p.accent else if (hit.hovered) p.text else p.text_muted;
+        if (!active and hit.hovered and c.pressed == null) try c.box(tab, tab.h / 2, hov_bg);
+        if (hit.focused and c.focus_visible) try c.border(tab, tab.h / 2, @splat(0), p.focus, 1 / c.scale);
+        const content_mark = c.scene.items.items.len;
+        const content_clip = c.scene.clips.items.len;
+        const color = if (active or hit.hovered) p.text else p.text_muted;
         try c.labelWeight(tab, text, 12.5, if (active) .semibold else .medium, color, true);
+        choice.lens.magnify(c, tab, content_mark, content_clip);
     }
     var end = area.right();
     for (pr.Reviewers orelse &.{}) |user| {

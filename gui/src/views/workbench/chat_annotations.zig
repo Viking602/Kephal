@@ -259,7 +259,7 @@ pub fn paintMessagePins(f: *b.Frame, entry_key: u64, row_rect: b.R) !void {
             const trap = b.keyId(pin_key, "backdrop");
             var dismiss = false;
             for (c.events.items) |ev| {
-                if ((ev.target == trap and ev.input == .down) or
+                if ((ev.target == trap and (ev.input == .down or ev.input == .context)) or
                     (c.layout.focus_trap == trap and ev.input == .key and ev.input.key.code == .escape))
                 {
                     dismiss = true;
@@ -484,17 +484,16 @@ pub fn paintSelectionPill(f: *b.Frame) !void {
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
 
-    // Soft elevated Liquid Glass capsule (radius 12, Y=6 Blur=20 shadow) matching MyGo selection pill.
-    const q = c.pixels(pill);
-    try c.scene.shadow(.{ q[0], q[1] + 6 * c.scale, q[2], q[3] }, 12 * c.scale, b.ui.glass.liquidGlassShadow(c.palette), 10 * c.scale, q, false);
-    try b.ui.glass.paintOverlayGlass(c, pill, 12, .popover);
+    // Frosted Liquid Glass selection capsule (full pill radius = h/2) matching GlassMenu & floating pills.
+    const pill_rad = pill.h * 0.5;
+    try b.ui.glass.paintOverlayGlass(c, pill, pill_rad, .dropdown);
 
     var x = pill.x + pad;
     if (can_add) {
         const add_r = rect(x, pill.y + pad, add_w, 28);
         const add_hit = try c.control(b.id("chat.sel.pill.add"), add_r, show);
         if (add_hit.hovered or (add_hit.focused and c.focus_visible)) {
-            try c.box(add_r, 8, c.palette.surface_hover);
+            try b.ui.glass.paintLiquidMenuHighlight(c, add_r, add_r.h * 0.5, 0, 1);
         }
         try c.labelWeight(add_r, add_lbl, 12.5, b.weight(540), c.palette.text, true);
         if (add_hit.clicked) {
@@ -514,14 +513,14 @@ pub fn paintSelectionPill(f: *b.Frame) !void {
             c.requestFrame();
         }
         x += add_w;
-        try c.box(rect(x + 2, pill.y + 9, 1, 16), 0, c.palette.border_subtle);
+        try c.box(rect(x + 2, pill.y + 9, 1, 16), 0.5, b.ui.theme.withAlpha(c.palette.text, if (c.palette.dark) 0.14 else 0.11));
         x += sep_w;
     }
 
     const copy_r = rect(x, pill.y + pad, copy_w, 28);
     const copy_hit = try c.control(b.id("chat.sel.pill.copy"), copy_r, show);
     if (copy_hit.hovered or (copy_hit.focused and c.focus_visible)) {
-        try c.box(copy_r, 8, c.palette.surface_hover);
+        try b.ui.glass.paintLiquidMenuHighlight(c, copy_r, copy_r.h * 0.5, 0, 1);
     }
     try c.labelWeight(copy_r, copy_lbl, 12.5, b.weight(540), c.palette.text, true);
     if (copy_hit.clicked) {
@@ -546,6 +545,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
     const c = f.c;
     const st = &f.s.timeline.annotations;
     const menu_id = b.id("chat.ann.menu");
+    if (c.hasModal()) st.context_open = false;
     if (!st.context_open and !w.popoverMounted(c, menu_id)) return;
 
     const Action = enum { open_external, reveal, add_to_chat, copy_sel, select_all, copy_full };
@@ -576,12 +576,13 @@ pub fn paintContextMenu(f: *b.Frame) !void {
 
     if (st.context_has_selection) {
         if (can_add) {
-            items_buf[count] = .{ .label = f.s.tr("Add to conversation", "添加到对话"), .separator_before = count > 0 };
+            items_buf[count] = .{ .label = f.s.tr("Add to conversation", "添加到对话"), .icon = .message_square, .separator_before = count > 0 };
             actions_buf[count] = .add_to_chat;
             count += 1;
         }
         items_buf[count] = .{
             .label = f.s.tr("Copy", "复制"),
+            .icon = .copy,
             .shortcut = copy_shortcut,
             .separator_before = count > 0,
         };
@@ -591,6 +592,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
         if (has_full and !b.same(st.context_full_text.items, st.context_quote.items)) {
             items_buf[count] = .{
                 .label = f.s.tr("Copy full text", "复制全文"),
+                .icon = .file_text,
                 .separator_before = true,
             };
             actions_buf[count] = .copy_full;
@@ -599,6 +601,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
     } else {
         items_buf[count] = .{
             .label = f.s.tr("Copy", "复制"),
+            .icon = .copy,
             .shortcut = copy_shortcut,
             .enabled = false,
             .separator_before = count > 0,
@@ -608,6 +611,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
 
         items_buf[count] = .{
             .label = f.s.tr("Select all", "全选"),
+            .icon = .list_checks,
             .enabled = st.context_first_block_id != 0 and st.context_last_block_id != 0,
         };
         actions_buf[count] = .select_all;
@@ -616,6 +620,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
         if (has_full) {
             items_buf[count] = .{
                 .label = f.s.tr("Copy full text", "复制全文"),
+                .icon = .file_text,
                 .separator_before = true,
             };
             actions_buf[count] = .copy_full;
@@ -624,7 +629,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
     }
 
     const choice = try w.richContextMenu(c, menu_id, st.context_anchor, items_buf[0..count], &st.context_open, .{
-        .min_width = 160,
+        .min_width = 184,
         .keep_selection = true,
         .opened_this_frame = st.context_opened_serial == c.serial,
     });

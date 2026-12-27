@@ -473,6 +473,136 @@ fn largeDiff(c: *Counter) !void {
     report("Diff, maximum after a scroll frame", max_live);
 }
 
+// Page through the real history collector so deduplication, arena growth and
+// joining the live tail have the same ownership as an IPC history response.
+const ShortReplies = struct {
+    allocator: std.mem.Allocator,
+    const Cache = @typeInfo(@typeInfo(@FieldType(app.AppStore, "history_cache")).optional.child).pointer.child;
+    const count = 30_000;
+
+    fn collect(a: std.mem.Allocator) !*Cache {
+        return Cache.collect(a, count + 1, ShortReplies{ .allocator = a }, .{});
+    }
+
+    fn select(store: *app.AppStore, thread: []const u8) !void {
+        try store.select("p", thread);
+        const a = store.allocator;
+        const snap = try std.json.Stringify.valueAlloc(a, .{
+            .CutoffSeq = count + 1,
+            .Projects = .{.{ .ID = "p", .Name = "Lab" }},
+            .Threads = .{.{ .ID = thread, .ProjectID = "p", .Title = "Dense short replies", .Runtime = "codex" }},
+            .Timeline = .{.{ .ID = "end", .Seq = count + 1, .Kind = "assistant", .Text = "Done.", .Status = "completed" }},
+        }, .{});
+        defer a.free(snap);
+        try store.applySnapshot(try p.parse(p.Snapshot, a, snap), thread);
+    }
+
+    const Page = struct {
+        arena: std.heap.ArenaAllocator,
+        value: p.History,
+
+        pub fn deinit(page: Page) void {
+            page.arena.deinit();
+        }
+    };
+
+    pub fn read(source: ShortReplies, before: i64) !Page {
+        var arena = std.heap.ArenaAllocator.init(source.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const first = @max(1, before - 240);
+        const rows = try a.alloc(p.Entry, @intCast(before - first));
+        for (rows, 0..) |*row, i| {
+            const seq = first + @as(i64, @intCast(i));
+            row.* = .{
+                .Seq = seq,
+                .ID = try std.fmt.allocPrint(a, "msg-{d}", .{seq}),
+                .RunID = try std.fmt.allocPrint(a, "run-{d}", .{@divTrunc(seq - 1, 2)}),
+                .Kind = if (@mod(seq, 2) == 1) "user" else "assistant",
+                .Runtime = "codex",
+                .Text = try std.fmt.allocPrint(a, "This is a short conversation message number {d}.", .{seq}),
+                .Status = "completed",
+            };
+        }
+        return .{ .arena = arena, .value = .{ .Before = before, .Entries = rows, .HasOlder = first > 1 } };
+    }
+};
+
+fn denseHistory(c: *Counter) !void {
+    const a = c.allocator();
+    const ctx = try ui.widgets.UiContext.init(a, null);
+    defer ctx.deinit();
+    var work = try wb.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try app.AppStore.init(a, "bench");
+    defer store.deinit();
+    store.connected = true;
+    try ShortReplies.select(&store, "t");
+    store.history_cache = try ShortReplies.collect(a);
+    store.history_version += 1;
+    report("30k history before layout", live(c));
+    for (0..10) |i| {
+        try ctx.beginFrame(2560, 1392, 1.25, 1 + @as(f64, @floatFromInt(i)) / 60);
+        _ = try wb.paintOnBackdrop(ctx, &work, &store, ctx.viewport);
+        _ = try ctx.finishFrame(false);
+    }
+    if (work.timeline.rows_painted == 0 or work.timeline.segments.items.len != ShortReplies.count + 1) return error.IncorrectHistory;
+    report("30k history frame 10", live(c));
+    try store.select("p", "next");
+    for (0..5) |i| {
+        try ctx.beginFrame(2560, 1392, 1.25, 3 + @as(f64, @floatFromInt(i)) / 60);
+        _ = try wb.paintOnBackdrop(ctx, &work, &store, ctx.viewport);
+        _ = try ctx.finishFrame(false);
+    }
+    if (store.history_cache != null or work.timeline.segments.items.len != 0) return error.StaleRows;
+    report("After switch to empty thread", live(c));
+}
+
+// Keep the two published prefixes outside the timed operation. Include the
+// actual selection, snapshot adoption, layout and first frame of the new tab.
+fn historySwitches(c: *Counter, io: std.Io) !void {
+    const a = c.allocator();
+    const ctx = try ui.widgets.UiContext.init(a, null);
+    defer ctx.deinit();
+    var work = try wb.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try app.AppStore.init(a, "bench");
+    defer store.deinit();
+    store.connected = true;
+    const left = try ShortReplies.collect(a);
+    defer left.release();
+    const right = try ShortReplies.collect(a);
+    defer right.release();
+    var samples: [20]u64 = undefined;
+    for (0..samples.len + 2) |i| {
+        const start = std.Io.Clock.awake.now(io);
+        try ShortReplies.select(&store, if (i % 2 == 0) "a" else "b");
+        store.history_cache = (if (i % 2 == 0) left else right).retain();
+        store.history_version += 1;
+        try ctx.beginFrame(2560, 1392, 1.25, 1 + @as(f64, @floatFromInt(i)));
+        _ = try wb.paintOnBackdrop(ctx, &work, &store, ctx.viewport);
+        _ = try ctx.finishFrame(false);
+        const end = std.Io.Clock.awake.now(io);
+        if (i >= 2) samples[i - 2] = @intCast(end.nanoseconds - start.nanoseconds);
+        if (work.timeline.rows_painted == 0 or work.timeline.segments.items.len != ShortReplies.count + 1) return error.IncorrectHistory;
+    }
+    std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+    std.debug.print("30k history switch | p50 {d} us, p95 {d} us\n", .{ samples[9] / 1000, samples[18] / 1000 });
+}
+
+fn glyphSizes(c: *Counter) !void {
+    var engine = try ui.text.Engine.init(c.allocator());
+    defer engine.deinit();
+    const base = live(c);
+    for ([_]f32{ 16, 20, 24, 28, 32 }) |px| {
+        for (0..3000) |i| _ = try engine.glyph(@intCast(0x4e00 + i), .{ .px = px });
+        engine.trimIdle();
+        std.debug.print("CJK {d}px | {d} glyphs, {d} mask bytes, {d} net live bytes\n", .{
+            px, engine.cache.count(), engine.mask.pixels.len, live(c) -| base,
+        });
+    }
+}
+
 fn scroll4K(c: *Counter) !void {
     const a = c.allocator();
     const width = 3840;
@@ -570,7 +700,7 @@ pub fn main(init: std.process.Init) !void {
         if (live(&c) != 0) return error.AllocationLeak;
         return;
     }
-    inline for (.{ timeline, textLayouts, markdown, codeBlock, tableReport, preview, terminals, largeDiff, runningWorkbench }, .{ "Timeline", "Text", "Markdown", "Code", "Table", "Screenshot", "Terminal", "Diff", "Workbench" }) |run, name| {
+    inline for (.{ timeline, textLayouts, markdown, codeBlock, tableReport, preview, terminals, largeDiff, runningWorkbench, denseHistory, glyphSizes }, .{ "Timeline", "Text", "Markdown", "Code", "Table", "Screenshot", "Terminal", "Diff", "Workbench", "Dense", "Glyphs" }) |run, name| {
         var c = Counter{};
         try run(&c);
         std.debug.print("{s} | {d} peak bytes including setup and scratch\n", .{ name, c.peak });
@@ -579,4 +709,7 @@ pub fn main(init: std.process.Init) !void {
             return error.AllocationLeak;
         }
     }
+    var counter = Counter{};
+    try historySwitches(&counter, init.io);
+    if (live(&counter) != 0) return error.AllocationLeak;
 }

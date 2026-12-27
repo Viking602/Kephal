@@ -97,9 +97,8 @@ fn paintPasswordField(
     const eye_hit = try c.control(toggle_id, eye_r, true);
     if (visible.*) {
         try c.box(eye_r, 6, alpha(c.palette.accent, if (c.palette.dark) 0.18 else 0.12));
-    } else if (eye_hit.hovered) {
-        try l.hoverGlass(c, eye_r, 6);
     }
+    _ = try l.hoverGlassTween(c, w.childId(toggle_id, 777), eye_r, 6, !visible.* and eye_hit.hovered and c.pressed == null);
     try c.icon(
         .eye,
         rect(eye_r.x + 3.5, eye_r.y + 3.5, 13, 13),
@@ -135,15 +134,17 @@ pub fn paint(p: *Pane) !void {
     );
     const en_val = s.relay_enabled_override orelse cfg.enabled;
     const status_pw = try pillWidth(c, status_lbl, 11);
+    const sw_w = w.ControlMetrics.switch_w;
+    const sw_gap = w.ControlMetrics.switch_gap;
     const en_r = try p.flatRow(
         s.local("Enable Relay Host", "启用中继主机"),
         status_desc,
-        status_pw + 10 + 32,
+        status_pw + sw_gap + sw_w,
         24,
         true,
     );
     if (!en_r.intersect(p.view).isEmpty()) {
-        try statusPill(c, rect(en_r.right() - 32 - 10 - status_pw, en_r.y + (en_r.h - 22) / 2, status_pw, 22), status_lbl, badge_tone, 11);
+        try statusPill(c, rect(en_r.right() - sw_w - sw_gap - status_pw, en_r.y + (en_r.h - 22) / 2, status_pw, 22), status_lbl, badge_tone, 11);
         if (try p.toggleAt(id("relay.enabled"), en_r, en_val)) |v| {
             s.relay_enabled_override = v;
             try f.emit(.{ .relay_save_config = .{

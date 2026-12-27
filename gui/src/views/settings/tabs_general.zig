@@ -3,6 +3,7 @@ const ui = @import("ui");
 const w = ui.widgets;
 const m = @import("mod.zig");
 const l = @import("controls.zig");
+const ops = m.runtime_ops;
 const usage_tab = @import("usage_tab.zig");
 const Pane = l.Pane;
 const rect = w.rect;
@@ -56,8 +57,8 @@ fn appearance(p: *Pane) !void {
     if (try previews.sliderRow(
         p,
         id("glass"),
-        s.local("Glass transparency", "毛玻璃透明度"),
-        s.local("Adjust translucency of topbar, sidebar, canvas, floating composer, and dialogs (0% solid, 60% default, 100% ultra clear).", "调节顶栏、侧栏、主画布、悬浮输入框与弹窗的毛玻璃通透度（0% 纯实心隐藏壁纸，默认 60%，100% 极致通透）。"),
+        s.local("Frosted effect", "磨砂效果"),
+        s.local("Adjust transparency of topbar, sidebar, canvas, floating composer, popovers, and dialogs (0% solid, 60% frosted default, 100% clear Liquid Glass).", "调节顶栏、侧栏、主画布、悬浮输入框与弹窗的磨砂透明度（0% 纯实心，默认 60% 磨砂，100% 完全透明液态玻璃）。"),
         .glass,
         pref.GlassTransparency orelse 60,
         true,
@@ -66,7 +67,7 @@ fn appearance(p: *Pane) !void {
         try f.emit(.{ .set_glass_transparency = v });
     }
     if (s.system_reduce_transparency or s.data.system_reduce_transparency) {
-        const note = s.local("System Reduce Transparency is active and currently overrides glass effects.", "系统已开启降低透明度，毛玻璃表面将显示为实心。");
+        const note = s.local("System Reduce Transparency is active and currently overrides frosted glass effects.", "系统已开启降低透明度，磨砂表面将显示为实心。");
         var lines = try c.text.layoutLines(c.temp(), note, .{ .px = 11.5 * c.scale }, p.body.w * c.scale, .word, false);
         defer lines.deinit();
         lines.line_height = 11.5 * 1.4 * c.scale;
@@ -76,7 +77,7 @@ fn appearance(p: *Pane) !void {
     const motion = try p.flatRow(
         s.local("Reduce motion", "减少动效"),
         s.local("Disable shimmer, animated status icons, and spring animations (follows system Reduce Motion).", "关闭流光、动态状态图标与面板弹性动画（跟随系统「减少动态效果」）。"),
-        44,
+        w.ControlMetrics.switch_w,
         24,
         false,
     );
@@ -106,7 +107,7 @@ fn appearance(p: *Pane) !void {
         true,
     );
     try previews.chatFontSizeRow(p);
-    const fold = try p.flatRow(s.tr(.auto_fold_steps), s.tr(.auto_fold_steps_note), 44, 24, false);
+    const fold = try p.flatRow(s.tr(.auto_fold_steps), s.tr(.auto_fold_steps_note), w.ControlMetrics.switch_w, 24, false);
     if (try p.toggleAt(id("chat.auto_fold"), fold, pref.AutoFoldSteps)) |v| {
         pref.AutoFoldSteps = v;
         try f.emit(.{ .set_auto_fold = v });
@@ -127,7 +128,7 @@ fn appearance(p: *Pane) !void {
                 "Keep Kephal running in the background tray when closing the window. Exits directly if no StatusNotifier tray host is active.",
                 "关闭主窗口时最小化到系统托盘并在后台保持运行；若当前桌面没有 StatusNotifier 托盘宿主，将直接退出。",
             ),
-            44,
+            w.ControlMetrics.switch_w,
             24,
             false,
         );
@@ -155,7 +156,7 @@ fn titleGeneration(p: *Pane) !void {
     const s = f.s;
     const cfg = &s.data.settings.title_generator;
     try p.section(s.local("Session title generation", "会话标题生成"));
-    const enabled = try p.flatRow(s.local("Auto-generate session title", "自动生成任务标题"), s.local("Automatically summarize the first message into a concise session title.", "根据首条消息自动生成简洁的任务标题。"), 44, 24, true);
+    const enabled = try p.flatRow(s.local("Auto-generate session title", "自动生成任务标题"), s.local("Automatically summarize the first message into a concise session title.", "根据首条消息自动生成简洁的任务标题。"), w.ControlMetrics.switch_w, 24, true);
     if (try p.toggleAt(id("title.enabled"), enabled, !cfg.disabled)) |v| {
         cfg.disabled = !v;
         try f.emit(.{ .set_title_generator = cfg.* });
@@ -180,43 +181,35 @@ fn notifications(p: *Pane) !void {
     const s = f.s;
     const cfg = &s.data.notifications;
     try p.section(s.local("Desktop notifications", "桌面通知"));
+    const test_lbl = s.local("Send test", "发送测试");
+    const test_w = try l.buttonWidth(f.c, test_lbl, .bell_ring);
+    const sw_w = w.ControlMetrics.switch_w;
+    const sw_gap = w.ControlMetrics.switch_gap;
     const row = try p.flatRow(
         s.local("Enable desktop notifications", "启用桌面通知"),
         s.local("Notify via system notifications when Agent tasks complete, wait for input, or hit errors while Kephal is in the background or on another session.", "当 Kephal 处于后台或正在查看其他会话时，通过系统通知提醒 Agent 任务完成、等待输入或执行出错。"),
-        if (cfg.disable_all) 44 else 188,
+        if (cfg.disable_all) sw_w else test_w + sw_gap + sw_w,
         28,
         !cfg.disable_all or s.data.notification_permission_denied,
     );
-    if (!cfg.disable_all and try l.settingsGlassButton(f.c, id("notify.test"), row.inset(.{ .right = 56 }), s.local("Send test", "发送测试"), .bell_ring, true)) try f.emit(.test_notification);
+    if (!cfg.disable_all and try l.settingsGlassButton(f.c, id("notify.test"), row.inset(.{ .right = sw_w + sw_gap }), test_lbl, .bell_ring, true)) try f.emit(.test_notification);
     if (try p.toggleAt(id("notify.enabled"), row, !cfg.disable_all)) |v| {
         cfg.disable_all = !v;
         try f.emit(.{ .set_notifications = cfg.* });
     }
     if (s.data.notification_permission_denied) try l.banner(p, s.local("System notifications are disabled for Kephal in OS settings. Task status still displays normally inside Kephal.", "操作系统已禁用 Kephal 的系统通知权限，任务状态仍会在 Kephal 界面中正常显示。"), .warning);
-    const fraction = try f.c.tween(id("notify.disclosure"), if (cfg.disable_all) 0 else 1, if (cfg.disable_all) 0.19 else 0.24, if (cfg.disable_all) .easeInOut else .disclosureOpen);
-    if (fraction <= 0) return;
-    const start = p.y;
-    const mem = try f.c.memory(id("notify.height"));
-    const old_clip = f.c.layer.clip;
-    const clip = rect(p.body.x, start, p.body.w, if (fraction >= 1) 2000 else @max(1, mem.scalar) * fraction);
-    f.c.layer.clip = old_clip.intersect(clip);
-    try f.c.scene.pushClip(f.c.pixels(clip), 0);
-    defer {
-        f.c.scene.popClip() catch unreachable;
-        f.c.layer.clip = old_clip;
-    }
-    const descriptions = [_]m.Str{ s.local("Notify when an agent completes a task.", "智能体完成任务时通知。"), s.local("Notify when an agent pauses for approval, confirmation, or additional input.", "智能体等待审批、确认或输入时通知。"), s.local("Notify when an agent run fails, is blocked, or needs attention.", "智能体出错、受阻或需要关注时通知。"), s.local("Play the system alert sound when a desktop notification arrives.", "收到桌面通知时播放系统提示音。") };
+    if (try l.Disclosure.begin(p, id("notify.disclosure"), !cfg.disable_all)) |disc| {
+        const descriptions = [_]m.Str{ s.local("Notify when an agent completes a task.", "智能体完成任务时通知。"), s.local("Notify when an agent pauses for approval, confirmation, or additional input.", "智能体等待审批、确认或输入时通知。"), s.local("Notify when an agent run fails, is blocked, or needs attention.", "智能体出错、受阻或需要关注时通知。"), s.local("Play the system alert sound when a desktop notification arrives.", "收到桌面通知时播放系统提示音。") };
 
-    const labels = [_]m.Str{ s.local("Task completed", "任务完成"), s.local("Waiting for input", "等待输入"), s.local("Errors and failures", "错误与失败"), s.local("Notification sound", "通知声音") };
-    for (labels, [_]*bool{ &cfg.disable_completed, &cfg.disable_waiting_input, &cfg.disable_error, &cfg.mute_sound }, 0..) |label, disabled, i| {
-        if (try p.toggleAt(w.childId(id("notifications"), i), try p.flatRow(label, descriptions[i], 32, 18, i + 1 < labels.len), !disabled.*)) |v| {
-            disabled.* = !v;
-            try f.emit(.{ .set_notifications = cfg.* });
+        const labels = [_]m.Str{ s.local("Task completed", "任务完成"), s.local("Waiting for input", "等待输入"), s.local("Errors and failures", "错误与失败"), s.local("Notification sound", "通知声音") };
+        for (labels, [_]*bool{ &cfg.disable_completed, &cfg.disable_waiting_input, &cfg.disable_error, &cfg.mute_sound }, 0..) |label, disabled, i| {
+            if (try p.toggleAt(w.childId(id("notifications"), i), try p.flatRow(label, descriptions[i], w.ControlMetrics.switch_w, 24, i + 1 < labels.len), !disabled.*)) |v| {
+                disabled.* = !v;
+                try f.emit(.{ .set_notifications = cfg.* });
+            }
         }
+        try disc.finish();
     }
-    const height = p.y - start;
-    (try f.c.memory(id("notify.height"))).scalar = height;
-    p.y = start + height * fraction;
 }
 fn shortVersion(raw: m.Str) m.Str {
     var words = std.mem.tokenizeAny(u8, raw, " ()\t\r\n");
@@ -361,36 +354,41 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
         x = tile.right() + gap;
     }
 
-    const choice = try ui.liquid.choose(c, key, tiles, active, .{});
+    const choice = try ui.liquid.choose(c, key, tiles, active, .{ .bar = true });
     const next = choice.index;
     const pill = choice.lens.bounds;
-    try ui.liquid.track(c, track, track.h / 2);
+    try choice.paintTrack(c, track, track.h / 2);
     try choice.lens.paint(c, pill, inner.h / 2, 1);
-    if (items[next].tint_fill != null or items[next].tint_rim != null) {
-        try c.border(pill, inner.h / 2, items[next].tint_fill orelse @as(w.Color, @splat(0)), items[next].tint_rim orelse @as(w.Color, @splat(0)), 1);
+    const rest_k = 1 - std.math.clamp(@max(choice.lens.lift, choice.lens.clear), 0, 1);
+    if (rest_k > 0.01 and (items[next].tint_fill != null or items[next].tint_rim != null)) {
+        const tf = if (items[next].tint_fill) |col| ui.theme.withAlpha(col, col[3] * rest_k) else @as(w.Color, @splat(0));
+        const tr = if (items[next].tint_rim) |col| ui.theme.withAlpha(col, col[3] * rest_k) else @as(w.Color, @splat(0));
+        try c.border(pill, inner.h / 2, tf, tr, 1);
     }
 
+    const hov_bg = ui.theme.withAlpha(pal.text, if (pal.dark) 0.06 else 0.045);
     for (items, tiles, 0..) |item, tile, i| {
         const seg_id = w.childId(key, i);
         const sel_i = i == next;
-        const hovered = c.hovered == seg_id;
+        const hovered = c.hovered == seg_id and c.pressed == null;
         if (!sel_i and hovered) {
-            try c.box(tile, tile.h / 2, ui.glass.glassHoverBg(pal));
+            try c.box(tile, tile.h / 2, hov_bg);
         }
         if (c.layout.focused == seg_id and c.focus_visible) try c.border(tile, tile.h / 2, @splat(0), pal.focus, 1 / c.scale);
         const content_mark = c.scene.items.items.len;
         const content_clip = c.scene.clips.items.len;
         const text_ink = if (sel_i) (item.icon_color orelse pal.text) else if (hovered) pal.text else pal.text_muted;
         const icon_ink = if (sel_i) (item.icon_color orelse pal.text) else if (item.icon_color) |col| ui.theme.withAlpha(col, 0.75) else pal.icon_muted;
+        const weight = if (sel_i) w.numericWeight(600) else w.numericWeight(540);
         if (item.icon) |ic| {
-            const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
+            const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = weight }, 0);
             const lbl_w = @min(@max(0, tile.w - 22), @ceil(m_sz.width / c.scale));
             const content_w = 13 + 5 + lbl_w;
             const cx = tile.x + @max(4, (tile.w - content_w) / 2);
             try c.icon(ic, rect(cx, tile.y + (tile.h - 13) / 2, 13, 13), icon_ink);
-            try c.labelWeight(rect(cx + 18, tile.y, @max(0, tile.right() - (cx + 18) - 3), tile.h), item.label, 12, w.numericWeight(540), text_ink, false);
+            try c.labelWeight(rect(cx + 18, tile.y, @max(0, tile.right() - (cx + 18) - 3), tile.h), item.label, 12, weight, text_ink, false);
         } else {
-            try c.labelWeight(tile.inset(.symmetric(6, 0)), item.label, 12, w.numericWeight(540), text_ink, true);
+            try c.labelWeight(tile.inset(.symmetric(6, 0)), item.label, 12, weight, text_ink, true);
         }
         choice.lens.magnify(c, tile, content_mark, content_clip);
     }
@@ -451,7 +449,73 @@ const default_opencode_oauth_providers = blk: {
     break :blk list;
 };
 
-fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.AccountInfo, auth_job: ?m.protocol.AuthJob) !void {
+fn isExternalKey(op: m.protocol.OAuthProviderEntry) bool {
+    return std.ascii.eqlIgnoreCase(op.auth_type, "env") or std.ascii.eqlIgnoreCase(op.auth_type, "api_key");
+}
+
+const OAuthSummary = struct {
+    first: m.Str = "",
+    count: usize = 0,
+
+    pub fn text(self: OAuthSummary, f: *m.Frame) !m.Str {
+        if (self.count == 0) return "";
+        const first = m.fallback(self.first, f.s.local("Signed in · Account unavailable", "已登录 · 未提供账号"));
+        if (self.count == 1) return first;
+        return f.fmt("{s}  +{d}", .{ first, self.count - 1 });
+    }
+};
+
+// Pick a readable account for compact surfaces. Each connection keeps its
+// own identity and logout target in the full list, including duplicates.
+pub fn oauthSummary(account: m.protocol.AccountInfo) OAuthSummary {
+    var summary: OAuthSummary = .{};
+    if (!account.isUsable()) return summary;
+    const list = account.oauth_providers orelse return summary;
+    for (list) |op| {
+        if (!op.isUsable() or isExternalKey(op)) continue;
+        summary.count += 1;
+        if (summary.first.len == 0) summary.first = std.mem.trim(u8, op.email, " \t\r\n");
+    }
+    return summary;
+}
+
+pub fn partiallyExpired(account: m.protocol.AccountInfo) bool {
+    return account.hasExpiredOAuthProvider() and oauthSummary(account).count != 0;
+}
+
+fn oauthBusy(feedback: *const ops.Feedback, op: m.protocol.OAuthProviderEntry) bool {
+    if (!feedback.busy() or !feedback.action.auth()) return false;
+    if (feedback.action == .login and op.isUsable()) return false;
+    const target = if (feedback.action == .logout) m.fallback(op.credential_id, op.id) else op.id;
+    return feedback.provider == m.id(target);
+}
+
+test "OAuth summaries ignore keys, expired and signed-out records and target one OpenCode login" {
+    const list = [_]m.protocol.OAuthProviderEntry{
+        .{ .id = "env", .connected = true, .auth_type = "env", .email = "key" },
+        .{ .id = "expired", .connected = true, .status = "expired", .email = "old" },
+        .{ .id = "signed-out", .email = "stale" },
+        .{ .id = "openai", .credential_id = "cred_a", .connected = true },
+        .{ .id = "openai", .credential_id = "cred_b", .connected = true, .email = "alice@example.test" },
+        .{ .id = "xai", .connected = true, .email = "小明" },
+    };
+    const summary = oauthSummary(.{ .logged_in = true, .oauth_providers = &list });
+    try std.testing.expectEqualStrings("alice@example.test", summary.first);
+    try std.testing.expect(partiallyExpired(.{ .logged_in = true, .oauth_providers = &list }));
+    try std.testing.expect(!partiallyExpired(.{ .logged_in = true, .oauth_providers = list[0..3] }));
+    try std.testing.expect(!partiallyExpired(.{ .logged_in = true, .oauth_providers = list[3..] }));
+    try std.testing.expectEqual(@as(usize, 3), summary.count);
+    try std.testing.expectEqual(@as(usize, 0), oauthSummary(.{ .oauth_providers = &list }).count);
+    try std.testing.expectEqual(@as(usize, 0), oauthSummary(.{ .logged_in = true, .oauth_providers = list[0..3] }).count);
+    var feedback: ops.Feedback = .{};
+    feedback.begin(.logout, "cred_b", 0);
+    try std.testing.expect(!oauthBusy(&feedback, list[3]));
+    try std.testing.expect(oauthBusy(&feedback, list[4]));
+    feedback.begin(.logout, "xai", 0);
+    try std.testing.expect(oauthBusy(&feedback, list[5]));
+}
+
+fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.AccountInfo, feedback: *const ops.Feedback) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
@@ -463,91 +527,111 @@ fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.
     try p.section(s.local("OAuth accounts", "OAuth 供应商账号"));
     p.y += 12;
 
-    const active_running = if (auth_job) |j| m.equal(j.state, "running") else false;
-    const active_prov = if (auth_job) |j| j.provider else "";
-    const active_is_logout = if (auth_job) |j| m.equal(j.action, "logout") else false;
+    const active_running = feedback.busy();
+    const active_is_logout = feedback.action == .logout;
 
     const cols: usize = if (p.body.w >= 480) 2 else 1;
     var row_r: w.Rect = undefined;
-    for (providers, 0..) |op, idx| {
-        if (idx % cols == 0) row_r = p.spacedRow(52, 8);
-        const cell = l.column(row_r, idx % cols, cols, 10);
-        if (cell.intersect(p.view).isEmpty()) continue;
+    // Keep working accounts in view even when the provider catalog is long.
+    var next: usize = 0;
+    for (0..3) |group| {
+        for (providers) |op| {
+            const order: usize = if (op.isUsable()) 0 else if (op.isExpired()) 1 else 2;
+            if (order != group) continue;
+            const idx = next;
+            next += 1;
+            if (idx % cols == 0) row_r = p.spacedRow(52, 8);
+            const cell = l.column(row_r, idx % cols, cols, 10);
+            if (cell.intersect(p.view).isEmpty()) continue;
 
-        const is_busy = active_running and active_prov.len > 0 and std.ascii.eqlIgnoreCase(active_prov, op.id);
-        const is_expired = op.isExpired();
-        const is_connected = op.isUsable();
-        const is_env = is_connected and std.ascii.eqlIgnoreCase(op.auth_type, "env");
-        const border_col = if (is_busy)
-            ui.theme.withAlpha(pal.accent, 0.45)
-        else if (is_expired)
-            ui.theme.withAlpha(pal.danger, 0.48)
-        else if (is_connected)
-            ui.theme.withAlpha(pal.success, 0.30)
-        else
-            ui.glass.glassCardBorder(pal);
-        try c.border(cell, 10, if (is_expired) ui.theme.withAlpha(pal.danger, if (pal.dark) 0.08 else 0.05) else l.glassTint(pal, 0.42, 0.34), border_col, 1 / c.scale);
-
-        const ci = cell.inset(.symmetric(11, 8));
-        const dot_col = if (is_busy) pal.accent else if (is_expired) pal.danger else if (is_connected) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.38);
-        try c.box(rect(ci.x, ci.y + 5, 7, 7), 3.5, dot_col);
-
-        const action_lbl = if (is_busy)
-            (if (active_is_logout) s.local("Signing out…", "退出中…") else s.local("Signing in…", "登录中…"))
-        else if (is_env)
-            "ENV"
-        else if (is_expired)
-            s.local("Re-login", "重新登录")
-        else if (is_connected)
-            s.local("Sign out", "退出")
-        else
-            s.local("Sign in", "登录");
-        const btn_w: f32 = if (is_env) 44 else @min(96, @max(58, try l.buttonWidth(c, action_lbl, null)));
-        const btn_r = rect(ci.right() - btn_w, ci.y + (ci.h - 26) / 2, btn_w, 26);
-
-        const tx = ci.x + 14;
-        const tw = @max(40, btn_r.x - tx - 8);
-        const title = m.fallback(op.name, oauthDisplayName(key, op.id));
-        const sub = if (!available)
-            s.local("Install OpenCode 2 to sign in", "安装 OpenCode 2 后可登录")
-        else if (is_busy)
-            (if (active_is_logout) s.local("Signing out…", "正在退出…") else s.local("Complete sign-in below…", "请在下方完成授权…"))
-        else if (is_expired)
-            m.fallback(op.status_message, s.local("Expired — sign in again", "登录已失效，请重新登录"))
-        else if (is_connected)
-            (if (op.email.len > 0)
-                op.email
-            else if (is_env)
-                s.local("Environment", "环境变量")
+            const is_busy = oauthBusy(feedback, op);
+            const is_expired = op.isExpired();
+            const is_connected = op.isUsable();
+            const is_env = is_connected and isExternalKey(op);
+            const is_api_key = std.ascii.eqlIgnoreCase(op.auth_type, "api_key");
+            const border_col = if (is_busy)
+                ui.theme.withAlpha(pal.accent, 0.45)
+            else if (is_expired)
+                ui.theme.withAlpha(pal.danger, 0.48)
+            else if (is_connected)
+                ui.theme.withAlpha(pal.success, 0.30)
             else
-                s.local("Connected", "已连接"))
-        else
-            s.local("Not connected", "未连接");
+                ui.glass.glassCardBorder(pal);
+            try c.border(cell, 10, if (is_expired) ui.theme.withAlpha(pal.danger, if (pal.dark) 0.08 else 0.05) else l.glassTint(pal, 0.42, 0.34), border_col, 1 / c.scale);
 
-        try c.labelWeight(rect(tx, ci.y, tw, 17), title, 12.5, w.numericWeight(580), pal.text, false);
-        try c.labelStyled(rect(tx, ci.y + 18, tw, 15), sub, .{
-            .px = 11,
-            .color = if (is_busy) pal.accent else if (is_expired) pal.danger else if (is_connected) pal.success else pal.text_subtle,
-            .ellipsis = true,
-        });
+            const ci = cell.inset(.symmetric(11, 8));
+            const dot_col = if (is_busy) pal.accent else if (is_expired) pal.danger else if (is_connected) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.38);
+            try c.box(rect(ci.x, ci.y + 5, 7, 7), 3.5, dot_col);
 
-        if (is_env) {
-            const pill = rect(btn_r.x, btn_r.y + 4, btn_r.w, 18);
-            try c.border(pill, 5, pal.surface, pal.border, 1 / c.scale);
-            try c.labelStyled(pill, "ENV", .{ .px = 10.5, .mono = true, .weight = .medium, .align_x = .center, .color = pal.text_muted });
-        } else if (is_busy) {
-            try w.badge(c, rect(btn_r.x, btn_r.y + 3, btn_r.w, 20), action_lbl, .accent);
-        } else if (is_connected) {
-            if (try l.glassButton(c, m.keyed(if (is_pi) id("pi.oauth.logout") else id("opencode.oauth.logout"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
-                try f.emit(.{ .runtime_oauth_logout = .{ .runtime = key, .provider = op.id, .credential_id = op.credential_id } });
+            const action_lbl = if (is_busy)
+                (if (active_is_logout) s.local("Signing out…", "退出中…") else s.local("Signing in…", "登录中…"))
+            else if (is_env)
+                (if (is_api_key) "API" else "ENV")
+            else if (is_expired)
+                s.local("Re-login", "重新登录")
+            else if (is_connected)
+                s.local("Sign out", "退出")
+            else
+                s.local("Sign in", "登录");
+            const btn_w: f32 = if (is_env) 44 else if (is_busy) try l.buttonWidth(c, action_lbl, .loader_circle) else @min(96, @max(58, try l.buttonWidth(c, action_lbl, null)));
+            const btn_r = rect(ci.right() - btn_w, ci.y + (ci.h - 26) / 2, btn_w, 26);
+
+            const tx = ci.x + 14;
+            const tw = @max(40, btn_r.x - tx - 8);
+            const title = m.fallback(op.name, oauthDisplayName(key, op.id));
+            const identity = std.mem.trim(u8, op.email, " \t\r\n");
+            const show_identity = (is_connected or is_expired) and !is_env and identity.len > 0;
+            const sub = if (show_identity)
+                identity
+            else if (!available)
+                s.local("Install OpenCode 2 to sign in", "安装 OpenCode 2 后可登录")
+            else if (is_busy)
+                (if (active_is_logout) s.local("Signing out…", "正在退出…") else s.local("Complete sign-in above…", "请在上方完成授权…"))
+            else if (is_expired)
+                m.fallback(op.status_message, s.local("Expired · Sign in again", "登录已失效，请重新登录"))
+            else if (is_env)
+                (if (is_api_key) s.local("API key", "API 密钥") else s.local("Environment", "环境变量"))
+            else if (is_connected)
+                s.local("Signed in · Account unavailable", "已登录 · 未提供账号")
+            else
+                s.local("Not connected", "未连接");
+
+            if (show_identity) {
+                const hover_key = m.keyed(id("runtime.provider.identity"), m.fallback(op.credential_id, op.id));
+                const area = rect(tx, ci.y, tw, ci.h);
+                try c.region(hover_key, area, false, .default);
+                if (c.hovered == hover_key and c.pressed == null) {
+                    const age = c.now - c.hover_since;
+                    const tip = if (is_expired) try f.fmt("{s} · {s}", .{ identity, m.fallback(op.status_message, s.local("Expired", "登录已失效")) }) else identity;
+                    if (age >= 0.45) try w.tooltip(c, area, tip) else c.scheduleWake(0.45 - age);
+                }
             }
-        } else if (is_expired) {
-            if (try l.accentButton(c, m.keyed(if (is_pi) id("pi.oauth.relogin") else id("opencode.oauth.relogin"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
-                try f.emit(.{ .runtime_oauth_login = .{ .runtime = key, .provider = op.id } });
-            }
-        } else {
-            if (try l.glassButton(c, m.keyed(if (is_pi) id("pi.oauth.login") else id("opencode.oauth.login"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
-                try f.emit(.{ .runtime_oauth_login = .{ .runtime = key, .provider = op.id } });
+
+            try c.labelWeight(rect(tx, ci.y, tw, 17), title, 12.5, w.numericWeight(580), pal.text, false);
+            try c.labelStyled(rect(tx, ci.y + 18, tw, 15), sub, .{
+                .px = 11,
+                .color = if (is_busy) pal.accent else if (is_expired) pal.danger else if (is_connected) pal.success else pal.text_subtle,
+                .ellipsis = true,
+            });
+
+            if (is_env) {
+                const pill = rect(btn_r.x, btn_r.y + 4, btn_r.w, 18);
+                try c.border(pill, 5, pal.surface, pal.border, 1 / c.scale);
+                try c.labelStyled(pill, action_lbl, .{ .px = 10.5, .mono = true, .weight = .medium, .align_x = .center, .color = pal.text_muted });
+            } else if (is_busy) {
+                _ = try l.glassButtonState(c, m.keyed(id("runtime.provider.busy"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, false, true);
+            } else if (is_connected) {
+                if (try l.glassButton(c, m.keyed(if (is_pi) id("pi.oauth.logout") else id("opencode.oauth.logout"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
+                    try f.emit(.{ .runtime_oauth_logout = .{ .runtime = key, .provider = op.id, .credential_id = op.credential_id } });
+                }
+            } else if (is_expired) {
+                if (try l.accentButton(c, m.keyed(if (is_pi) id("pi.oauth.relogin") else id("opencode.oauth.relogin"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
+                    try f.emit(.{ .runtime_oauth_login = .{ .runtime = key, .provider = op.id } });
+                }
+            } else {
+                if (try l.glassButton(c, m.keyed(if (is_pi) id("pi.oauth.login") else id("opencode.oauth.login"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
+                    try f.emit(.{ .runtime_oauth_login = .{ .runtime = key, .provider = op.id } });
+                }
             }
         }
     }
@@ -555,42 +639,13 @@ fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.
     try p.endSection();
 }
 
-fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
+fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob, feedback: *const ops.Feedback) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
-    const running = m.equal(job.state, "running");
-    const succeeded = m.equal(job.state, "succeeded");
-    const failed = m.equal(job.state, "failed");
-    const tone: w.Tone = if (running) .accent else if (succeeded) .success else if (failed) .danger else .neutral;
-    const state_lbl = if (running)
-        (if (m.equal(job.action, "logout")) s.local("Signing out…", "正在退出…") else s.local("Signing in…", "正在登录…"))
-    else if (succeeded)
-        s.local("Authenticated", "已完成认证")
-    else if (failed)
-        s.local("Failed", "失败")
-    else
-        m.fallback(job.state, s.local("Pending", "等待中"));
-    const title_lbl = if (job.provider.len > 0)
-        try f.fmt("{s} · {s}", .{ s.local("Interactive OAuth", "交互式 OAuth 登录"), oauthDisplayName(key, job.provider) })
-    else
-        s.local("Interactive OAuth", "交互式 OAuth 登录");
-
-    const message = if (failed and m.equal(job.message, "Could not sync the Codex login. Check file permissions and retry."))
-        s.local(job.message, "无法同步 Codex 登录状态。请检查文件权限后重试。")
-    else
-        m.fallback(job.message, s.local("Follow the browser login prompt or paste callback below.", "请在浏览器中完成授权，或在下方粘贴回调码。"));
-    const head = try p.flatRow(title_lbl, message, if (running or failed) 172 else 92, 28, running);
-    if (!head.intersect(p.view).isEmpty()) {
-        try w.badge(c, rect(head.x, head.y + 4, 86, 20), state_lbl, tone);
-        if (running and try l.settingsGlassButton(c, m.keyed(id("runtime.auth.cancel"), key), head, s.tr(.cancel), .x, true)) {
-            try f.emit(.{ .runtime_auth_cancel = key });
-        } else if (failed and try l.settingsGlassButton(c, m.keyed(id("runtime.auth.cancel"), key), head, s.local("Dismiss", "关闭"), .x, true)) {
-            try f.emit(.{ .runtime_auth_cancel = key });
-        }
-    }
-    if (running and job.auth_url.len > 0) {
-        const url_row = try p.flatRow(s.local("Authorization URL", "授权链接"), job.auth_url, 174, 28, true);
+    try p.beginSection();
+    if (job.auth_url.len > 0) {
+        const url_row = try p.flatRow(s.local("Authorization URL", "授权链接"), if (job.provider.len > 0) oauthDisplayName(key, job.provider) else "", 174, 28, true);
         if (!url_row.intersect(p.view).isEmpty()) {
             const half = (url_row.w - 6) / 2;
             if (try l.glassButton(c, m.keyed(id("runtime.auth.open"), key), rect(url_row.x, url_row.y, half, 28), s.local("Open", "打开"), .external_link, true)) {
@@ -601,7 +656,7 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
             }
         }
     }
-    if (running and job.user_code.len > 0) {
+    if (job.user_code.len > 0) {
         const code_row = try p.flatRow(s.local("Device code", "设备验证码"), s.local("Enter this one-time code in the browser.", "在浏览器页面中输入此一次性验证码。"), 186, 28, true);
         if (!code_row.intersect(p.view).isEmpty()) {
             const pill = rect(code_row.x, code_row.y, code_row.w - 76, 28);
@@ -612,7 +667,9 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
             }
         }
     }
-    if (running) {
+    {
+        p.pad(8);
+        const sending = feedback.request == .input;
         const input_key = m.keyed(id("runtime.auth.input"), key);
         const draft = try s.editor(input_key, "", false);
         const r = p.row(32);
@@ -623,41 +680,29 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
                 .font = .{ .px = 12.5 },
             });
             const trimmed = std.mem.trim(u8, draft.text(), " \t\r\n");
-            const clicked = try l.glassButton(c, m.keyed(id("runtime.auth.submit"), key), rect(r.right() - btn_w, r.y, btn_w, 32), s.local("Submit", "提交"), .arrow_right, trimmed.len > 0);
-            if ((res.submitted or clicked) and trimmed.len > 0) {
+            const clicked = try l.glassButtonState(c, m.keyed(id("runtime.auth.submit"), key), rect(r.right() - btn_w, r.y, btn_w, 32), s.local("Submit", "提交"), .arrow_right, !sending and trimmed.len > 0, sending);
+            if (!sending and (res.submitted or clicked) and trimmed.len > 0) {
                 const payload = try c.temp().dupe(u8, trimmed);
                 try draft.setText("");
                 try f.emit(.{ .runtime_auth_input = .{ .runtime = key, .text = payload } });
             }
         }
     }
+    try p.endSection();
 }
 
-fn installUpgradeCard(p: *Pane, key: m.Str, idx: usize, rt: m.protocol.RuntimeInfo) !void {
+fn installOptions(data: *const m.SettingsData, key: m.Str) []const m.protocol.InstallOption {
+    const status = data.install_status orelse return &.{};
+    const options = status.options orelse return &.{};
+    return (options.map.get(key) orelse null) orelse &.{};
+}
+
+fn installMethodPicker(p: *Pane, key: m.Str, idx: usize, options: []const m.protocol.InstallOption) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
-    const status = s.data.install_status orelse return;
-    const job: ?m.protocol.InstallJob = if (status.jobs) |map| map.map.get(key) else null;
-    const options: []const m.protocol.InstallOption = if (status.options) |map| (map.map.get(key) orelse null) orelse &.{} else &.{};
-    const job_active = if (job) |j| (j.state.len > 0 and !m.equal(j.state, "idle")) else false;
-    if (!job_active and (options.len == 0 or (rt.Available and !rt.UpdateAvailable))) return;
-    if (job) |j| {
-        if (m.equal(j.state, "succeeded")) {
-            const label = if (m.equal(j.action, "update")) s.local("Updated", "已更新") else s.local("Installed", "已安装");
-            try l.wrapNote(p, try f.fmt("{s}  {s}", .{ label, j.version }), c.palette.success);
-            return;
-        }
-        if (m.equal(j.state, "cancelled")) {
-            try l.wrapNote(p, s.local("Cancelled", "已取消"), c.palette.text_muted);
-            return;
-        }
-    }
-
-    try p.section(s.local("Install & upgrade", "安装与升级"));
-    const running = if (job) |j| m.equal(j.state, "running") else false;
-    var chosen_method: m.Str = "";
     if (options.len > 0) {
+        try p.beginSection();
         const labels = try c.temp().alloc(m.Str, options.len);
         for (options, labels) |opt, *lbl| {
             lbl.* = if (opt.recommended)
@@ -666,79 +711,11 @@ fn installUpgradeCard(p: *Pane, key: m.Str, idx: usize, rt: m.protocol.RuntimeIn
                 m.fallback(opt.label, opt.id);
         }
         const cur = @min(s.runtime_install_method[idx], options.len - 1);
-        chosen_method = options[cur].id;
         if (try l.choice(f, m.keyed(id("runtime.install.opt"), key), try p.flatRow(s.local("Install method", "安装方式"), "", 220, 30, true), labels, cur)) |next| {
             s.runtime_install_method[idx] = next;
-            chosen_method = options[next].id;
         }
+        try p.endSection();
     }
-
-    const failed = if (job) |j| m.equal(j.state, "failed") else false;
-    const ver_desc = if (failed)
-        s.local("Command failed. Check the details below.", "执行失败，请查看下方原因。")
-    else if (running)
-        s.local("Installing or upgrading CLI…", "正在安装或升级 CLI…")
-    else if (rt.UpdateAvailable and rt.LatestVersion.len > 0)
-        try f.fmt("{s} v{s}", .{ s.local("Update available:", "发现新版本:"), std.mem.trimStart(u8, rt.LatestVersion, "vV") })
-    else if (rt.Available)
-        s.local("Installed and ready.", "已安装并就绪。")
-    else
-        s.local("Not installed on this machine.", "本机尚未安装该运行时。");
-    const btn_label = if (failed) s.local("Retry", "重试") else if (rt.Available) s.local("Upgrade", "升级") else s.local("Install", "安装");
-    const row = try p.flatRow(s.local("CLI binary", "CLI 程序"), ver_desc, if (running) 96 else 112, 28, job != null and job.?.output.len > 0);
-    if (!row.intersect(p.view).isEmpty()) {
-        if (running) {
-            if (try l.dangerGlassButton(c, m.keyed(id("runtime.install.cancel"), key), row, s.tr(.cancel), .x, true)) {
-                try f.emit(.{ .runtime_install_cancel = key });
-            }
-        } else if (try l.settingsGlassButton(c, m.keyed(id("runtime.install.method"), key), row, btn_label, .download, true)) {
-            try f.emit(.{ .runtime_install_method = .{ .runtime = key, .method = chosen_method, .upgrade = rt.Available } });
-        }
-    }
-    if (job) |j| {
-        if (j.message.len > 0) {
-            const message = if (m.equal(j.message, "VersionUnchanged"))
-                s.local("The CLI version did not change. Check the installation path and update channel.", "CLI 版本未变化，请检查安装路径和更新渠道。")
-            else if (m.equal(j.message, "RuntimeNotFound"))
-                s.local("Could not find the CLI. Check its executable path.", "找不到 CLI，请检查可执行文件路径。")
-            else if (m.equal(j.message, "VerificationFailed"))
-                s.local("Could not verify the installed version.", "无法验证安装后的版本。")
-            else if (m.equal(j.message, "OpenCode2Required"))
-                s.local("Select an OpenCode 2 executable or clear the custom path and install again.", "请选择 OpenCode 2 程序，或清空自定义路径后重新安装。")
-            else if (m.equal(j.message, "CustomExecutable"))
-                s.local("Clear the custom executable path to use the native installer.", "请先清空自定义程序路径，再使用原生安装。")
-            else if (m.equal(j.message, "InvalidChecksum"))
-                s.local("The package checksum could not be verified. Installation stopped.", "安装包校验未通过，已停止安装。")
-            else if (m.equal(j.message, "NoSupportedInstaller"))
-                s.local("No native package is available for this platform.", "当前平台没有可用的原生安装包。")
-            else if (m.equal(j.message, "ProxyAuthFailed"))
-                s.local("Proxy authentication failed. Check your proxy credentials.", "代理认证失败，请检查代理账号和密码。")
-            else if (std.mem.startsWith(u8, j.message, "Proxy"))
-                s.local("Could not connect to the proxy. Check your proxy settings.", "无法连接代理，请检查代理设置。")
-            else if (m.equal(j.message, "ReleaseUnavailable") or m.equal(j.message, "DownloadFailed") or std.mem.startsWith(u8, j.message, "Http"))
-                s.local("Could not download the official release. Check the network and retry.", "无法下载官方版本，请检查网络后重试。")
-            else if (m.equal(j.message, "Timeout"))
-                s.local("Command timed out. Check your network connection.", "命令超时，请检查网络连接。")
-            else if (m.equal(j.message, "NpmNotFound"))
-                s.local("Install Node.js and npm first.", "请先安装 Node.js 和 npm。")
-            else
-                j.message;
-            try l.wrapNote(p, message, if (failed) c.palette.danger else c.palette.text_muted);
-        }
-        if (j.output.len > 0) {
-            const log_r = p.row(96);
-            if (!log_r.intersect(p.view).isEmpty()) {
-                try c.border(log_r, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
-                const inner = log_r.inset(.all(8));
-                var lines = try c.text.layoutLines(c.temp(), j.output, .{ .px = 11 * c.scale, .mono = true }, @max(1, inner.w * c.scale), .word, false);
-                defer lines.deinit();
-                try c.scene.pushClip(c.pixels(inner), 0);
-                try lines.emitGlyphs(c.scene, inner.x * c.scale, inner.y * c.scale, c.palette.text_muted);
-                try c.scene.popClip();
-            }
-        }
-    }
-    try p.endSection();
 }
 
 fn piSubtabContent(p: *Pane, subtab: usize) !void {
@@ -836,94 +813,115 @@ fn localizedSpeedDesc(s: *const m.SettingsState, tier_id: m.Str, raw_desc: m.Str
     };
 }
 
-fn agents(p: *Pane) !void {
+/// Keep visual slots separate from runtime indices: the lens and detail slide
+/// travel in display order while focus IDs and configuration stay runtime-keyed.
+fn agentTabs(p: *Pane) !usize {
     const f = p.f;
     const s = f.s;
     const c = f.c;
     const pal = c.palette;
-
-    // ── 1. Top 5-Card Horizontal Runtime Selector ──
-    const cols: usize = if (c.viewport.w < 840) @min(2, runtime_ids.len) else runtime_ids.len;
-    var strip_row: w.Rect = undefined;
-    const Card = struct { ridx: usize, tile: w.Rect, input: w.Interaction };
-    var cards: [runtime_ids.len]?Card = @splat(null);
+    const count = agent_display_order.len;
+    const active = std.mem.indexOfScalar(usize, &agent_display_order, s.runtime_index) orelse 0;
+    const cols: usize = if (c.viewport.w < 840) @min(2, count) else count;
+    const gap: f32 = 8;
+    const stacked = l.column(p.body, 0, cols, gap).w < 135;
+    var row: w.Rect = undefined;
+    var tiles: [count]w.Rect = undefined;
+    var ids: [count]u64 = undefined;
+    var hits: [count]w.Interaction = undefined;
     for (agent_display_order, 0..) |ridx, slot| {
-        if (slot % cols == 0) strip_row = p.row(56);
-        const tile = l.column(strip_row, slot % cols, cols, 8);
+        if (slot % cols == 0) row = p.row(if (stacked) 80 else 56);
+        tiles[slot] = l.column(row, slot % cols, cols, gap);
+        ids[slot] = w.childId(id("agents"), ridx);
+    }
+    if (tiles[0].united(tiles[count - 1]).intersect(p.view).isEmpty()) return active;
+
+    const choice = try ui.liquid.choose(c, id("agents.strip"), &tiles, active, .{ .bar = true, .ids = &ids, .hits = &hits });
+    if (choice.activated) {
+        if (choice.changed) {
+            s.runtime_index = agent_display_order[choice.index];
+            s.runtime_subtab = 0;
+        }
+        s.menu = null;
+        c.requestFrame();
+    }
+    // Only the crystal GPU lens travels. Keep every separated card face, border,
+    // 8px gap, brand square, and hit target intact so card splits refract cleanly
+    // through the lens instead of being erased by an opaque CPU label slab.
+    var lens = choice.lens;
+    lens.track_bounds = null;
+    const raised = lens.raised(c);
+    const rest_k = 1 - raised;
+    for (tiles, hits, ids, 0..) |tile, input, card_id, slot| {
         if (tile.intersect(p.view).isEmpty()) continue;
-        const input = try c.control(w.childId(id("agents"), ridx), tile, true);
-        cards[slot] = .{ .ridx = ridx, .tile = tile, .input = input };
-        if (input.clicked) {
-            if (s.runtime_index != ridx) {
-                s.runtime_index = ridx;
-                s.runtime_subtab = 0;
-            }
-            s.menu = null;
-            c.requestFrame();
-        }
+        const hover = try c.tweenInteractive(w.childId(card_id, 777), if (input.hovered and slot != choice.index and c.pressed == null) 1 else 0, 0.13, .disclosureOpen);
+        const face = 1 - lens.coverage(tile) * rest_k;
+        if (face <= 0.005) continue;
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        try l.glassCard(c, tile);
+        if (hover > 0.005) try l.hoverGlassAlpha(c, tile, 12, hover);
+        if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
     }
-    var active_card_tile: ?w.Rect = null;
-    for (cards) |maybe_card| {
-        const card = maybe_card orelse continue;
-        const selected = s.runtime_index == card.ridx;
-        if (selected) {
-            active_card_tile = card.tile;
-        } else {
-            const card_id = w.childId(id("agents"), card.ridx);
-            const ht = try c.tween(w.childId(card_id, 777), if (card.input.hovered) 1.0 else 0.0, 0.15, .softEase);
-            try l.glassCard(c, card.tile);
-            if (ht > 0.005) try l.hoverGlassAlpha(c, card.tile, 12, ht);
-        }
+    if (rest_k > 0.01 and !lens.bounds.intersect(p.view).isEmpty()) {
+        try lens.paintRest(c, lens.bounds, 12, 1);
+        const tint = rest_k * @as(f32, if (pal.dark) 0.10 else 0.06);
+        const edge = rest_k * @as(f32, if (pal.dark) 0.42 else 0.32);
+        try c.border(lens.bounds, 12, ui.theme.withAlpha(pal.accent, tint), ui.theme.withAlpha(pal.accent, edge), 1 / c.scale);
     }
-    if (active_card_tile) |sel_tile| {
-        const rel = rect(sel_tile.x - p.body.x, sel_tile.y - p.start, sel_tile.w, sel_tile.h);
-        const pill_r_motion = try c.liquidPill(id("agents.strip.pill"), s.runtime_index, rel, true, 0.06, c.focus_visible);
-        var pill_r = pill_r_motion.bounds;
-        pill_r.x += p.body.x;
-        pill_r.y += p.start;
-        if (!pill_r.intersect(p.view).isEmpty()) {
-            try pill_r_motion.paint(c, pill_r, 12, 1);
-            try c.border(pill_r, 12, ui.theme.withAlpha(pal.accent, if (pal.dark) 0.10 else 0.06), ui.theme.withAlpha(pal.accent, if (pal.dark) 0.42 else 0.32), 1 / c.scale);
-        }
-    }
-    for (cards) |maybe_card| {
-        const card = maybe_card orelse continue;
-        const ridx = card.ridx;
+
+    for (agent_display_order, tiles, hits, 0..) |ridx, tile, input, slot| {
+        if (tile.intersect(p.view).isEmpty()) continue;
+        const selected = slot == choice.index;
+        if (c.focus_visible and c.layout.focused == ids[slot]) try c.border(tile, 12, @splat(0), pal.focus, 1 / c.scale);
+
+        const coverage = lens.coverage(tile);
         const key = runtime_ids[ridx];
         const name = agentDisplayName(ridx);
-        const tile = card.tile;
-        const input = card.input;
         const rt = runtime(&s.data, key) orelse m.protocol.RuntimeInfo{};
-        const job = findInstallJob(&s.data, key);
-        const job_running = if (job) |j| m.equal(j.state, "running") else false;
-        const selected = s.runtime_index == ridx;
-        if (input.focused and c.focus_visible) try c.border(tile, 12, @splat(0), pal.focus, 1 / c.scale);
-
-        // Brand rounded square tile (26x26)
-        try c.agentTile(key, rect(tile.x + 9, tile.y + 15, 26, 26), selected);
-
-        const detail = tile.inset(.{ .left = 42, .right = 8 });
+        const op = &s.runtime_feedback[ridx];
+        const job_running = op.busy();
+        const failed = op.phase == .failed;
         const card_acct = rt.Account orelse m.protocol.AccountInfo{};
         const card_is_multi = m.equal(key, "pi") or m.equal(key, "opencode");
         const card_expired = rt.Available and (card_acct.isExpired() or (card_is_multi and card_acct.hasExpiredOAuthProvider()));
+        const partial = card_expired and card_is_multi and partiallyExpired(card_acct);
         // Top-right status indicator: expired dot, circled up-arrow badge when update available, else status dot
-        const show_upd = rt.Available and rt.UpdateAvailable and !job_running and !card_expired;
-        const ind_w: f32 = if (show_upd) 19 else 10;
-        try c.labelWeight(rect(detail.x, tile.y + 10, @max(20, detail.w - ind_w), 18), name, 13, if (selected) .semibold else .medium, if (selected) pal.text else pal.text_muted, false);
+        const show_upd = rt.Available and rt.UpdateAvailable and !job_running and !failed and !card_expired;
+        const small = tile.w < 150;
+        const side: f32 = if (small) 22 else 26;
+        const brand = if (stacked)
+            rect(tile.x + (tile.w - side) / 2, tile.y + 7, side, side)
+        else
+            rect(tile.x + 9, tile.y + (tile.h - side) / 2, side, side);
+        try c.agentTile(key, brand, coverage >= 0.5);
+        const x = brand.right() + 7;
+        const status_x = if (stacked) brand.right() + 11 else tile.right() - @as(f32, if (show_upd) 14.5 else 10);
+        const status_y = tile.y + @as(f32, if (show_upd) 18.5 else 19.5);
+        const title = if (stacked)
+            rect(tile.x + 5, tile.y + 30, tile.w - 10, 18)
+        else
+            rect(x, tile.y + 10, tile.right() - x - @as(f32, if (show_upd) 27 else 18), 18);
+        const ink = ui.theme.mix(pal.text_muted, pal.text, coverage);
+        try c.labelWeight(title, name, if (small) 12 else 13, if (selected) .semibold else .medium, ink, stacked);
         if (show_upd) {
-            const up_r = rect(tile.right() - 22, tile.y + 11, 15, 15);
+            const up_r = rect(status_x - 7.5, status_y - 7.5, 15, 15);
             try c.border(up_r, 7.5, pal.accent_surface, ui.theme.withAlpha(pal.accent, 0.30), 1 / c.scale);
             try c.icon(.arrow_up, l.centered(up_r, 9, 9), pal.accent);
+        } else if (job_running) {
+            try ops.spinner(c, rect(status_x - 6, status_y - 6, 12, 12));
         } else {
-            const dot_col = if (job_running) pal.accent else if (card_expired) pal.danger else if (rt.Available) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.42);
-            try c.box(rect(tile.right() - 13, tile.y + 16.5, 6, 6), 3, dot_col);
+            const dot_col = if (failed) pal.danger else if (partial) pal.warning else if (card_expired) pal.danger else if (rt.Available) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.42);
+            try c.box(rect(status_x - 3, status_y - 3, 6, 6), 3, dot_col);
         }
 
         // Second line: `{version} · {plan or permission label}`, expired notice, or `未安装`
-        const sub_text = if (job_running)
-            (if (m.equal(job.?.action, "update")) s.local("Updating…", "更新中…") else s.local("Installing…", "安装中…"))
+        const sub_text = if (job_running or failed)
+            op.title(s)
         else if (!rt.Available)
             unavailableLabel(s, key, rt)
+        else if (partial)
+            s.local("Some expired", "部分账号失效")
         else if (card_expired)
             (if (card_acct.isVerificationRequired()) s.local("Verify account", "需验证账号") else s.local("Sign in again", "登录已失效"))
         else blk: {
@@ -935,31 +933,154 @@ fn agents(p: *Pane) !void {
             const ver = shortVersion(rt.Version);
             break :blk if (ver.len > 0) try f.fmt("{s} · {s}", .{ ver, meta }) else meta;
         };
-        try c.labelStyled(rect(detail.x, tile.y + 30, detail.w, 16), sub_text, .{
+        const detail = if (stacked)
+            rect(tile.x + 5, tile.y + 49, tile.w - 10, 16)
+        else
+            rect(x, tile.y + 30, tile.right() - x - 8, 16);
+        try c.labelStyled(detail, sub_text, .{
             .px = 11.5,
-            .color = if (job_running) pal.accent else if (card_expired) pal.danger else pal.text_subtle,
-            .ellipsis = true,
+            .tnum = true,
+            .align_x = if (stacked) .center else .left,
+            .color = if (job_running) pal.accent else if (failed) pal.danger else if (partial) pal.warning else if (card_expired) pal.danger else pal.text_subtle,
         });
+        if (input.hovered and c.pressed == null) {
+            const label = try c.text.measure(sub_text, .{ .px = 11.5 * c.scale, .tnum = true }, 0);
+            if (label.width > detail.w * c.scale) {
+                const age = c.now - c.hover_since;
+                if (age >= 0.45) try w.tooltip(c, tile, sub_text) else c.scheduleWake(0.45 - age);
+            }
+        }
     }
-    const slide = try l.PageSlide.begin(c, id("agents.detail.slide"), s.runtime_index, 16, 0.21);
-    defer slide.finish(c);
+    if (!lens.bounds.intersect(p.view).isEmpty()) {
+        try lens.paintTravelOverlay(c, lens.bounds, 12, 1);
+    }
+    return choice.index;
+}
 
-    // Preserve a clean gap below the 5 runtime cards
-    p.y += 4;
+test "agent cards keep their gaps and commit runtime IDs in visual order" {
+    const t = std.testing;
+    const Tester = ui.tester.Tester;
+    const Fixture = struct {
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const state: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            _ = try m.paintSettingsModal(c, view, state);
+        }
+
+        fn tab(tester: *Tester, ridx: usize) !w.Rect {
+            const key = w.childId(id("agents"), ridx);
+            for (tester.ctx.layout.regions.items) |region| {
+                if (region.id == key) return region.rect;
+            }
+            return error.MissingAgentTab;
+        }
+    };
+
+    for ([_]u32{ 740, 840, 1440 }) |width| {
+        const tester = try Tester.init(t.allocator, width, 820, false);
+        defer tester.deinit();
+        var state = m.SettingsState.init(t.allocator);
+        defer state.deinit();
+        state.show(.agents);
+        state.runtime_index = 4; // Pi is fourth on screen.
+        state.runtime_subtab = 1;
+        state.data.runtimes = &.{
+            .{ .ID = "codex", .Available = true, .Version = "0.180.0" },
+            .{ .ID = "claude", .Available = true, .Version = "2.1.346", .UpdateAvailable = true, .LatestVersion = "2.2.0" },
+        };
+        tester.setView(Fixture.draw, &state);
+        try tester.frame();
+        try tester.advance(250);
+        const first = try Fixture.tab(tester, 0);
+        const cols: usize = if (width < 840) 2 else agent_display_order.len;
+        for (agent_display_order, 0..) |ridx, i| {
+            const card = try Fixture.tab(tester, ridx);
+            try t.expectApproxEqAbs(first.x + (first.w + 8) * l.num(i % cols), card.x, 0.01);
+            try t.expectApproxEqAbs(first.y + (first.h + 8) * l.num(i / cols), card.y, 0.01);
+            try t.expectEqual(w.childId(id("agents"), ridx), tester.hitIdAt(card.x + card.w / 2, card.y + card.h / 2).?);
+        }
+        const y = first.y + first.h / 2;
+        try tester.click(first.right() + 4, y);
+        try tester.advance(16);
+        try t.expectEqual(4, state.runtime_index);
+        const pi = try Fixture.tab(tester, 4);
+        const pi_x = pi.x + pi.w / 2;
+        const pi_y = pi.y + pi.h / 2;
+        const claude_x = first.right() + 8 + first.w / 2;
+        try tester.mouseDown(pi_x, pi_y);
+        try tester.advance(16);
+        try tester.moveMouse(claude_x, y);
+        for (0..6) |_| try tester.advance(16);
+        try t.expectEqual(4, state.runtime_index);
+        try t.expectEqual(1, state.runtime_subtab);
+        try t.expectEqual(first, try Fixture.tab(tester, 0));
+        // During drag across separated agent cards, the traveling lens must use transparent
+        // GPU `backdropGlassLens` (`effect == 1`) over intact cards/gaps, never opaque CPU `labelLensEx`.
+        try t.expectEqual(@as(usize, 0), tester.ctx.refraction.count);
+        var travel_lenses: usize = 0;
+        for (tester.ctx.scene.items.items) |it| {
+            if (it.effect == 1 and it.blur == 0) travel_lenses += 1;
+        }
+        try t.expect(travel_lenses >= 1);
+        try tester.mouseUp(claude_x, y - first.h);
+        try tester.advance(16);
+        try t.expectEqual(4, state.runtime_index);
+        try t.expectEqual(1, state.runtime_subtab);
+        for (0..45) |_| try tester.advance(16);
+        var settled_lenses: usize = 0;
+        for (tester.ctx.scene.items.items) |it| {
+            if (it.effect == 1 and it.blur == 0) settled_lenses += 1;
+        }
+        try t.expectEqual(@as(usize, 0), settled_lenses);
+
+        try tester.mouseDown(pi_x, pi_y);
+        try tester.moveMouse(claude_x, y);
+        try tester.advance(16);
+        try tester.mouseUp(claude_x, y);
+        try tester.advance(16);
+        try t.expectEqual(2, state.runtime_index);
+        try t.expectEqual(0, state.runtime_subtab);
+        try tester.keyDown(.right, .{});
+        try tester.advance(16);
+        try t.expectEqual(1, state.runtime_index); // Claude Code -> AGY, rightwards despite 2 -> 1.
+        try t.expect(tester.ctx.state.getPtr(id("agents.detail.slide")).?.scalar > 0);
+        tester.ctx.scheduler.reduce_motion = true;
+        try tester.keyDown(.end, .{});
+        try tester.advance(16);
+        try t.expectEqual(5, state.runtime_index);
+        try tester.click(first.x + first.w / 2, y);
+        try tester.advance(16);
+        try t.expectEqual(0, state.runtime_index);
+    }
+}
+
+fn agents(p: *Pane) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const pal = c.palette;
+
+    const slot = try agentTabs(p);
+    const slide = try l.PageSlide.begin(c, id("agents.detail.slide"), slot, 16, 0.21);
+    defer slide.finish(c);
 
     const ridx = s.runtime_index;
     const key = runtime_ids[ridx];
     const display_name = agentDisplayName(ridx);
     const rt = runtime(&s.data, key) orelse m.protocol.RuntimeInfo{};
     const auth_job = findAuthJob(&s.data, key);
-    const has_auth_flow = if (auth_job) |j| (m.equal(j.state, "running") or m.equal(j.state, "failed")) else false;
     const inst_job = findInstallJob(&s.data, key);
-    const inst_running = if (inst_job) |j| m.equal(j.state, "running") else false;
+    const op = &s.runtime_feedback[ridx];
+    const busy = op.busy();
+    const inst_running = busy and op.action.installer();
+    const auth_running = busy and op.action.auth();
+    const options = installOptions(&s.data, key);
+    const method = if (options.len > 0) options[@min(s.runtime_install_method[ridx], options.len - 1)].id else "";
     const account = rt.Account orelse m.protocol.AccountInfo{};
     const expired = account.isExpired();
     const logged = account.isUsable();
     const multi_oauth = m.equal(key, "pi") or m.equal(key, "opencode");
     const multi_has_expired = multi_oauth and account.hasExpiredOAuthProvider();
+    const partial = multi_has_expired and partiallyExpired(account);
     const supports_oauth_card = rt.Available and !multi_oauth and (rt.Account != null or rt.Quota != null or m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy") or m.equal(key, "dim"));
     const is_default_rt = m.equal(s.data.selected_model.provider, key);
 
@@ -995,7 +1116,9 @@ fn agents(p: *Pane) !void {
         }
         if (multi_oauth and rt.Available) {
             const chk_r = rect(right_edge - 28, btn_y, 28, 28);
-            if ((try w.iconButton(c, m.keyed(id("runtime.acct.check"), key), chk_r, .refresh_cw, .{
+            if (busy and op.action == .check) {
+                try ops.spinner(c, l.centered(chk_r, 15, 15));
+            } else if (!busy and (try w.iconButton(c, m.keyed(id("runtime.acct.check"), key), chk_r, .refresh_cw, .{
                 .tooltip = s.local("Check account status", "检查账号状态"),
             })).clicked) {
                 try f.emit(.{ .runtime_check_status = key });
@@ -1004,24 +1127,25 @@ fn agents(p: *Pane) !void {
         }
 
         if (inst_running) {
-            const label = if (m.equal(inst_job.?.action, "update")) s.local("Updating…", "更新中…") else s.local("Installing…", "安装中…");
-            const btn = rect(right_edge - 112, btn_y, 112, 28);
-            _ = try l.accentButton(c, m.keyed(id("runtime.busy"), key), btn, label, null, false);
+            const label = op.title(s);
+            const width = try l.buttonWidth(c, label, .loader_circle);
+            const btn = rect(right_edge - width, btn_y, width, 28);
+            _ = try l.accentButtonState(c, m.keyed(id("runtime.busy"), key), btn, label, null, false, true);
             right_edge = btn.x - 8;
         } else if (!rt.Available) {
             const inst_lbl = s.local("Install", "安装");
             const inst_w = @min(96, try l.buttonWidth(c, inst_lbl, .download));
             const inst_r = rect(right_edge - inst_w, btn_y, inst_w, 28);
-            if (try l.accentButton(c, id("runtime.install"), inst_r, inst_lbl, .download, true)) {
-                try f.emit(.{ .runtime_install = key });
+            if (try l.accentButton(c, id("runtime.install"), inst_r, inst_lbl, .download, !busy)) {
+                try f.emit(.{ .runtime_install_method = .{ .runtime = key, .method = method, .upgrade = false } });
             }
             right_edge = inst_r.x - 8;
         } else if (rt.UpdateAvailable and rt.LatestVersion.len > 0) {
             const upd_lbl = try f.fmt("{s} v{s}", .{ s.local("Update to", "更新至"), std.mem.trimStart(u8, rt.LatestVersion, "vV") });
             const upd_w = @min(160, try l.buttonWidth(c, upd_lbl, .arrow_up_circle));
             const upd_r = rect(right_edge - upd_w, btn_y, upd_w, 28);
-            if (try l.accentButton(c, m.keyed(id("runtime.upgrade"), key), upd_r, upd_lbl, .arrow_up_circle, true)) {
-                try f.emit(.{ .runtime_install_method = .{ .runtime = key, .method = "", .upgrade = true } });
+            if (try l.accentButton(c, m.keyed(id("runtime.upgrade"), key), upd_r, upd_lbl, .arrow_up_circle, !busy)) {
+                try f.emit(.{ .runtime_install_method = .{ .runtime = key, .method = method, .upgrade = true } });
             }
             right_edge = upd_r.x - 8;
         }
@@ -1032,7 +1156,7 @@ fn agents(p: *Pane) !void {
             const auth_lbl = if (logged) s.local("Log out", "退出登录") else s.local("Log in", "登录");
             const auth_w = @min(108, try l.buttonWidth(c, auth_lbl, null));
             const auth_r = rect(right_edge - auth_w, btn_y, auth_w, 28);
-            if (try l.glassButton(c, id("runtime.auth"), auth_r, auth_lbl, null, true)) {
+            if (try l.glassButton(c, id("runtime.auth"), auth_r, auth_lbl, null, !busy)) {
                 try f.emit(if (logged) .{ .runtime_logout = key } else .{ .runtime_login = key });
             }
             right_edge = auth_r.x - 8;
@@ -1063,22 +1187,24 @@ fn agents(p: *Pane) !void {
             unavailableLabel(s, key, rt)
         else if (expired)
             (if (account.isVerificationRequired()) s.local("Verify required", "需要验证") else s.local("Auth expired", "登录已失效"))
+        else if (partial)
+            s.local("Some accounts expired", "部分账号失效")
         else if (multi_has_expired)
             s.local("Auth expired", "账号已失效")
         else
             s.local("Ready", "已就绪");
         const st_m = try c.text.measure(state_str, .{ .px = 11 * c.scale, .weight = .medium }, 0);
         const st_w = @min(@max(0, max_x - cx), @ceil(st_m.width / c.scale) + 14);
-        if (st_w >= 26) {
+        if (!busy and st_w >= 26) {
             const st_r = rect(cx, inner.y + 2, st_w, 18);
-            const st_bg = if (!rt.Available) pal.surface else if (expired or multi_has_expired) pal.danger_surface else pal.success_surface;
-            const st_fg = if (!rt.Available) pal.text_subtle else if (expired or multi_has_expired) pal.danger else pal.success;
+            const st_bg = if (!rt.Available) pal.surface else if (partial) pal.warning_surface else if (expired or multi_has_expired) pal.danger_surface else pal.success_surface;
+            const st_fg = if (!rt.Available) pal.text_subtle else if (partial) pal.warning else if (expired or multi_has_expired) pal.danger else pal.success;
             try c.box(st_r, 9, st_bg);
             try c.labelWeight(st_r, state_str, 11, .medium, st_fg, true);
             cx += st_w + 8;
         }
 
-        if (rt.Available and !rt.UpdateAvailable and !inst_running and rt.LatestVersion.len > 0 and cx + 60 < max_x) {
+        if (rt.Available and !rt.UpdateAvailable and !busy and rt.LatestVersion.len > 0 and cx + 60 < max_x) {
             try c.icon(.check, rect(cx, inner.y + 5.5, 11, 11), pal.text_subtle);
             cx += 14;
             const utd_str = s.local("Up to date", "已是最新");
@@ -1087,16 +1213,23 @@ fn agents(p: *Pane) !void {
             try c.label(rect(cx, inner.y + 2, utd_w, 18), utd_str, 11.5, pal.text_subtle, false);
         }
 
-        // Line 2: Monospace binary path
         const path_text = if (rt.Path.len > 0)
             rt.Path
         else
             s.local("Not detected on PATH — install or pick an executable below.", "未在 PATH 中检测到 — 可直接安装或在下方指定可执行文件路径。");
-        try c.labelStyled(rect(tx, inner.y + 25, max_x - tx, 18), path_text, .{ .px = 12, .mono = true, .color = pal.text_subtle, .ellipsis = true });
+        const identity = if (multi_oauth and rt.Available) try oauthSummary(account).text(f) else "";
+        const detail = if (identity.len > 0 and rt.Path.len > 0) try f.fmt("{s}   ·   {s}", .{ identity, rt.Path }) else m.fallback(identity, path_text);
+        try c.labelStyled(rect(tx, inner.y + 25, max_x - tx, 18), detail, .{ .px = 12, .mono = identity.len == 0, .color = if (identity.len == 0) pal.text_subtle else pal.text_muted, .ellipsis = true });
     }
 
     // Keep the result and cancellation control next to the button that started the job.
-    try installUpgradeCard(p, key, ridx, rt);
+    try ops.panel(p, key, op, inst_job, auth_job);
+    if (!busy and (!rt.Available or rt.UpdateAvailable)) try installMethodPicker(p, key, ridx, options);
+    if (auth_running and op.action == .login and op.request != .start and op.request != .cancel and !op.cancelling) {
+        if (auth_job) |job| {
+            if (m.equal(job.state, "running") and m.equal(job.action, "login")) try authFlowCard(p, key, job, op);
+        }
+    }
 
     if (supports_oauth_card) {
         try p.section(s.local("Account & quota", "账户与配额"));
@@ -1110,15 +1243,15 @@ fn agents(p: *Pane) !void {
             try c.icon(if (expired) .alert_triangle else if (logged) .user_check else .user_x, l.centered(tile, 15, 15), ink);
 
             const check_btn_w: f32 = 28;
-            const act_lbl = if (expired)
+            const act_lbl = if (auth_running) op.title(s) else if (expired)
                 s.local("Sign in again", "重新登录")
             else if (logged)
                 s.local("Sign out", "退出登录")
             else
                 s.local("Sign in", "登录账号");
-            const act_w = try l.buttonWidth(c, act_lbl, null);
+            const act_w = try l.buttonWidth(c, act_lbl, if (auth_running) .loader_circle else null);
             const sec_lbl = if (expired) s.local("Sign out", "退出登录") else s.local("Switch", "切换账号");
-            const show_sec = logged or expired;
+            const show_sec = !auth_running and (logged or expired);
             const sec_w = if (show_sec) try l.buttonWidth(c, sec_lbl, null) else @as(f32, 0);
             const right_w = check_btn_w + 6 + act_w + (if (sec_w > 0) sec_w + 8 else 0);
 
@@ -1173,24 +1306,28 @@ fn agents(p: *Pane) !void {
                 var rx = arow.right();
                 const act_r = rect(rx - act_w, arow.y + 2, act_w, 28);
                 rx = act_r.x - 8;
-                if (expired) {
-                    if (try l.accentButton(c, m.keyed(id("runtime.acct.relogin"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_login = key });
+                if (auth_running) {
+                    _ = try l.glassButtonState(c, m.keyed(id("runtime.acct.busy"), key), act_r, act_lbl, null, false, true);
+                } else if (expired) {
+                    if (try l.accentButton(c, m.keyed(id("runtime.acct.relogin"), key), act_r, act_lbl, null, !busy)) try f.emit(.{ .runtime_login = key });
                 } else if (logged) {
-                    if (try l.glassButton(c, m.keyed(id("runtime.acct.logout"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_logout = key });
+                    if (try l.glassButton(c, m.keyed(id("runtime.acct.logout"), key), act_r, act_lbl, null, !busy)) try f.emit(.{ .runtime_logout = key });
                 } else {
-                    if (try l.accentButton(c, m.keyed(id("runtime.acct.login"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_login = key });
+                    if (try l.accentButton(c, m.keyed(id("runtime.acct.login"), key), act_r, act_lbl, null, !busy)) try f.emit(.{ .runtime_login = key });
                 }
                 if (sec_w > 0) {
                     const sec_r = rect(rx - sec_w, arow.y + 2, sec_w, 28);
                     rx = sec_r.x - 6;
                     if (expired) {
-                        if (try l.glassButton(c, m.keyed(id("runtime.acct.logout"), key), sec_r, sec_lbl, null, true)) try f.emit(.{ .runtime_logout = key });
+                        if (try l.glassButton(c, m.keyed(id("runtime.acct.logout"), key), sec_r, sec_lbl, null, !busy)) try f.emit(.{ .runtime_logout = key });
                     } else {
-                        if (try l.glassButton(c, m.keyed(id("runtime.acct.switch"), key), sec_r, sec_lbl, null, true)) try f.emit(.{ .runtime_login = key });
+                        if (try l.glassButton(c, m.keyed(id("runtime.acct.switch"), key), sec_r, sec_lbl, null, !busy)) try f.emit(.{ .runtime_login = key });
                     }
                 }
                 const chk_r = rect(rx - check_btn_w, arow.y + 2, check_btn_w, 28);
-                if ((try w.iconButton(c, m.keyed(id("runtime.acct.check"), key), chk_r, .refresh_cw, .{
+                if (busy and op.action == .check) {
+                    try ops.spinner(c, l.centered(chk_r, 15, 15));
+                } else if (!busy and (try w.iconButton(c, m.keyed(id("runtime.acct.check"), key), chk_r, .refresh_cw, .{
                     .tooltip = s.local("Check account status", "检查账号状态"),
                 })).clicked) {
                     try f.emit(.{ .runtime_check_status = key });
@@ -1260,14 +1397,7 @@ fn agents(p: *Pane) !void {
     }
 
     if (multi_oauth and (rt.Available or m.equal(key, "opencode"))) {
-        try oauthAccountsCard(p, key, rt.Available, account, auth_job);
-    }
-
-    // Interactive OAuth Flow Card (when running/present)
-    if (has_auth_flow) {
-        try p.beginSection();
-        try authFlowCard(p, key, auth_job.?);
-        try p.endSection();
+        try oauthAccountsCard(p, key, rt.Available, account, op);
     }
 
     // ── 3. Pi Sub-tabs Pill Bar (Overview & config | Plugins (N) | Plugin Market) ──
@@ -1507,7 +1637,7 @@ fn agents(p: *Pane) !void {
         try f.fmt("{d} {s}", .{ s.runtime_env_rows[ridx], s.local("variables", "项") })
     else
         s.local("Optional", "可选");
-    const env_row = try p.flatRow(s.local("Custom environment variables", "自定义环境变量"), env_desc, 44, 24, false);
+    const env_row = try p.flatRow(s.local("Custom environment variables", "自定义环境变量"), env_desc, w.ControlMetrics.switch_w, 24, false);
     if (try p.toggleAt(m.keyed(id("runtime.env.toggle"), key), env_row, env_open)) |next_open| {
         s.runtime_env_expanded[ridx] = next_open;
         if (next_open and s.runtime_env_rows[ridx] == 0) s.runtime_env_rows[ridx] = 1;
@@ -1707,12 +1837,8 @@ fn storage(p: *Pane) !void {
     }
     try proxySettings(p);
     try p.section(s.local("Backend daemon", "后端服务"));
-    const daemon = data.daemon orelse m.protocol.ConnectInfo{};
-    const active_runs = @max(@as(i64, @intCast(data.snapshot_active_runs)), daemon.ActiveRuns) +| @max(0, daemon.ActiveDAGRuns);
-    const active_terms = @max(0, daemon.ActiveTerminals);
-    const active_jobs = @max(0, data.active_jobs);
     const row = try p.flatRow(s.local("Daemon updates", "后端服务更新"), s.local("Restart the daemon to apply runtime updates.", "重启后端服务以应用运行时更新。"), @min(p.body.w, 260), 30, false);
-    try restartControls(p, row, active_runs, active_terms, active_jobs);
+    try restartControls(p, row);
 
     try p.section(s.tr(.storage_used));
     const stats = data.storage orelse m.protocol.StorageStats{};
@@ -1833,40 +1959,16 @@ fn proxySettings(p: *Pane) !void {
     }
 }
 
-fn restartControls(p: *Pane, area: w.Rect, active_runs: i64, active_terms: i64, active_jobs: i64) !void {
+fn restartControls(p: *Pane, area: w.Rect) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    const busy = active_runs > 0 or active_terms > 0 or active_jobs > 0;
     if (try l.settingsGlassButtonState(c, id("daemon.restart"), area, if (s.data.restarting) s.tr(.restarting) else s.tr(.restart_backend), .refresh, !s.data.restarting, s.data.restarting)) {
-        if (busy) {
-            s.confirm_restart = true;
-            c.requestFrame();
-        } else try f.emit(.restart_backend_daemon);
+        s.confirm_restart = true;
+        c.requestFrame();
     }
     if (s.data.restarting) {
         try l.indeterminateBar(c, p.spacedRow(3, 6), c.palette.accent);
-    }
-    if (s.confirm_restart) {
-        const msg = try f.fmt("{s} ({s}: {d}, {s}: {d}, {s}: {d})", .{
-            s.local("Restarting interrupts active work.", "重启会中断运行中的任务和终端。"),
-            s.local("Runs", "任务"),
-            active_runs,
-            s.local("Terminals", "终端"),
-            active_terms,
-            s.local("Jobs", "作业"),
-            active_jobs,
-        });
-        try l.banner(p, msg, .warning);
-        const action = p.row(32);
-        if (try l.dangerGlassButton(c, id("restart.confirm"), l.column(action, 0, 2, 8), s.tr(.restart_now), null, true)) {
-            try f.emit(.restart_backend_daemon);
-            s.confirm_restart = false;
-        }
-        if (try l.glassButton(c, id("restart.cancel"), l.column(action, 1, 2, 8), s.tr(.cancel), null, true)) {
-            s.confirm_restart = false;
-            c.requestFrame();
-        }
     }
 }
 
@@ -1958,44 +2060,16 @@ fn about(p: *Pane) !void {
     }
     try c.label(rect(body.x, body.y + 26, body.w, 18), try f.fmt("{s} · {s}", .{ m.fallback(check_info.channel, "stable"), m.fallback(check_info.platform, @tagName(@import("builtin").os.tag)) }), 11.5, c.palette.text_muted, false);
 
-    const active_runs = @max(@as(i64, @intCast(s.data.snapshot_active_runs)), d.ActiveRuns) +| @max(0, d.ActiveDAGRuns);
-    const active_terms = @max(0, d.ActiveTerminals);
-    const active_jobs = @max(0, s.data.active_jobs);
     if (inline_actions) {
         if (try l.settingsGlassButton(c, id("about.check"), rect(hero.right() - inline_actions_w, hero.y, check_width, hero.h), check_lbl, .refresh, !downloading)) try f.emit(.check_updates);
         if (show_restart_hero) {
-            const busy = active_runs > 0 or active_terms > 0 or active_jobs > 0;
             if (try l.settingsGlassButtonState(c, id("daemon.restart"), rect(hero.right() - restart_width, hero.y, restart_width, hero.h), restart_lbl, .refresh, !s.data.restarting, s.data.restarting)) {
-                if (busy) {
-                    s.confirm_restart = true;
-                    c.requestFrame();
-                } else try f.emit(.restart_backend_daemon);
+                s.confirm_restart = true;
+                c.requestFrame();
             }
         }
         if (s.data.restarting) {
             try l.indeterminateBar(c, p.spacedRow(3, 8), c.palette.accent);
-        }
-        if (s.confirm_restart) {
-            _ = p.spacedRow(10, 0);
-            const msg = try f.fmt("{s} ({s}: {d}, {s}: {d}, {s}: {d})", .{
-                s.local("Restarting interrupts active work.", "重启会中断运行中的任务和终端。"),
-                s.local("Runs", "任务"),
-                active_runs,
-                s.local("Terminals", "终端"),
-                active_terms,
-                s.local("Jobs", "作业"),
-                active_jobs,
-            });
-            try l.banner(p, msg, .warning);
-            const confirm_row = p.spacedRow(30, 0);
-            if (try l.dangerGlassButton(c, id("restart.confirm"), l.column(confirm_row, 0, 2, 8), s.tr(.restart_now), null, true)) {
-                try f.emit(.restart_backend_daemon);
-                s.confirm_restart = false;
-            }
-            if (try l.glassButton(c, id("restart.cancel"), l.column(confirm_row, 1, 2, 8), s.tr(.cancel), null, true)) {
-                s.confirm_restart = false;
-                c.requestFrame();
-            }
         }
     }
 
@@ -2049,7 +2123,7 @@ fn about(p: *Pane) !void {
         const stacked = p.body.w < restart_width + 8 + check_width;
         const actions = p.spacedRow(30, if (stacked or has_update_actions) @as(f32, 8) else 0);
         if (try l.settingsGlassButton(c, id("about.check"), if (stacked) actions else actions.inset(.{ .right = restart_width + 8 }), check_lbl, .refresh, !downloading)) try f.emit(.check_updates);
-        try restartControls(p, if (stacked) p.spacedRow(30, if (has_update_actions) @as(f32, 8) else 0) else actions, active_runs, active_terms, active_jobs);
+        try restartControls(p, if (stacked) p.spacedRow(30, if (has_update_actions) @as(f32, 8) else 0) else actions);
     }
 
     // Download / Cancel / Open / Reveal / Restart & Install row
@@ -2107,7 +2181,7 @@ fn about(p: *Pane) !void {
     try p.section(s.local("Update preferences", "更新偏好"));
     var ucfg = s.data.settings.updater;
     const is_dev_build = std.ascii.findIgnoreCase(version, "dev") != null;
-    const auto_row = try p.flatRow(s.local("Check for updates on startup", "启动时自动检查更新"), s.local("Automatically query GitHub Releases in the background.", "在后台自动检查 GitHub Releases 更新。"), 44, 24, true);
+    const auto_row = try p.flatRow(s.local("Check for updates on startup", "启动时自动检查更新"), s.local("Automatically query GitHub Releases in the background.", "在后台自动检查 GitHub Releases 更新。"), w.ControlMetrics.switch_w, 24, true);
     if (try p.toggleAt(id("updater.auto_check"), auto_row, !ucfg.disable_auto_check)) |v| {
         ucfg.disable_auto_check = !v;
         s.data.settings.updater = ucfg;
@@ -2117,7 +2191,7 @@ fn about(p: *Pane) !void {
         s.local("Locked on development builds.", "开发构建中默认锁定。")
     else
         s.local("Receive beta and release candidate builds.", "接收测试版与候选发布版本。");
-    const pre_row = try p.flatRow(s.local("Include pre-releases", "包含预发布版本"), pre_desc, 44, 24, check_info.releases_url.len > 0);
+    const pre_row = try p.flatRow(s.local("Include pre-releases", "包含预发布版本"), pre_desc, w.ControlMetrics.switch_w, 24, check_info.releases_url.len > 0);
     if (!is_dev_build) {
         if (try p.toggleAt(id("updater.prerelease"), pre_row, ucfg.include_prerelease)) |v| {
             ucfg.include_prerelease = v;

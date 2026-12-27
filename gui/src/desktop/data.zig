@@ -108,6 +108,7 @@ pub const Models = struct {
     // and expose only records owned by this project to the dock and input path.
     browser_tabs: []const shm.BrowserTabRecord = &.{},
     project_tabs: std.ArrayList(shm.BrowserTabRecord) = .empty,
+    revealed_handoff: ?u64 = null,
     /// Memory of the browser.site_data reply in d.pane.browser.site_data.
     site_data_arena: ?std.heap.ArenaAllocator = null,
     arenas: [@typeInfo(Slot).@"enum".field_names.len]?std.heap.ArenaAllocator = @splat(null),
@@ -168,6 +169,10 @@ pub const Models = struct {
     auth_ticket: u64 = 0,
     install_status: ?p.InstallStatusResponse = null,
     install_ticket: u64 = 0,
+    install_poll: ?u64 = null,
+    install_poll_at: f64 = 0,
+    auth_poll: ?u64 = null,
+    auth_poll_at: f64 = 0,
     probe_ticket: u64 = 0,
     missing_models_probe: ?u64 = null,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
@@ -499,6 +504,7 @@ pub fn project(d: *D) void {
     d.work.branch_head = m.branch_head;
     d.work.branches_loading = m.branches_loading;
     d.work.now_unix = @intCast(std.Io.Clock.real.now(d.io).toSeconds());
+    d.pane.browser.now_unix = d.work.now_unix;
     if (store_changed) if (d.store.snapshot) |snap| {
         m.thread_runs.clearRetainingCapacity();
         for (snap.value.Runs orelse &.{}) |run| {
@@ -507,10 +513,7 @@ pub fn project(d: *D) void {
             }
         }
         d.pane.runs = m.thread_runs.items;
-        d.pane.check_session = d.store.active_thread.len > 0;
-        d.pane.check_task_session = for (snap.value.Threads orelse &.{}) |th| {
-            if (same(th.ID, d.store.active_thread)) break th.TaskID.len > 0;
-        } else false;
+        d.pane.browser_threads = snap.value.Threads orelse &.{};
         d.pane.tasks = snap.value.Tasks orelse &.{};
         d.studio.board.tasks = snap.value.Tasks orelse &.{};
         var needs_reconcile = false;
@@ -740,6 +743,193 @@ pub fn extensionsQuery(d: *D) struct { worktree: Str = "", project_path: Str = "
     }
     return .{ .worktree = wt, .project_path = pp, .include_host = true };
 }
+const ops = root.settings.runtime_ops;
+
+fn agentNotice(d: *D, i: usize) void {
+    const op = &d.modal.runtime_feedback[i];
+    var buf: [240]u8 = undefined;
+    const text = op.title(&d.modal);
+    const formatted = std.fmt.bufPrint(&buf, "{s} · {s}", .{ ops.names[i], text }) catch text;
+    d.noticeKind(switch (op.phase) {
+        .failed => .err,
+        .succeeded => .success,
+        else => .info,
+    }, formatted);
+}
+
+pub fn agentRequest(d: *D, key: Str, action: ops.Action, provider: Str, request: ops.Request, method: Str, payload: anytype) !void {
+    const i = ops.index(key) orelse return error.InvalidRuntime;
+    const op = &d.modal.runtime_feedback[i];
+    if (request == .start) {
+        if (action.auth() and d.modal.tab != .agents) {
+            d.modal.runtime_index = i;
+            try d.settingsTab(.agents);
+        }
+        d.modal.pages[@backingInt(root.settings.SettingsTab.agents)].offset = 0;
+        if (op.busy()) {
+            agentNotice(d, i);
+            return;
+        }
+        if (action.auth()) clearAuthDraft(d, i);
+        op.begin(action, provider, d.c.now);
+    } else if (!op.busy() or op.ticket != 0 or op.cancelling) return;
+    op.request = request;
+    op.ticket = d.submit(method, payload) catch |err| {
+        failAgentRequest(d, i, @errorName(err));
+        return;
+    };
+    d.c.requestFrame();
+}
+
+fn failAgentRequest(d: *D, i: usize, code: Str) void {
+    const op = &d.modal.runtime_feedback[i];
+    d.c.requestFrame();
+    // A failed input/cancellation request does not end the underlying job.
+    if (op.request == .cancel or op.request == .input) {
+        op.request = .none;
+        op.ticket = 0;
+        d.notice(ops.reason(&d.modal, code, 0, ""));
+        return;
+    }
+    op.fail(code);
+    agentNotice(d, i);
+}
+
+pub fn refreshAgents(d: *D) !void {
+    if (d.modal.runtime_refresh_ticket != null) return;
+    d.modal.runtime_refresh_ticket = try d.submit("probe", p.ProbeParams{ .Force = true });
+    d.c.requestFrame();
+}
+
+fn requestAuthStatus(d: *D) !void {
+    try d.rpc("runtime.auth.status", p.RuntimeAuthStatusParams{ .IncludeFinished = true });
+}
+
+// Retain the initiating runtime through response parsing. Acknowledging
+// a request clears its ticket before passive-response deduplication.
+fn agentTarget(d: *D, ticket: u64) ?usize {
+    if (ticket == 0) return null;
+    for (&d.modal.runtime_feedback, 0..) |*op, i| {
+        if (op.ticket == ticket) return i;
+    }
+    return null;
+}
+
+fn agentAck(d: *D, node: *const Item, target: ?usize) !bool {
+    if (node.ticket == 0) return false;
+    const refresh = d.modal.runtime_refresh_ticket == node.ticket;
+    if (!refresh and target == null) return false;
+    const failure: ?Str = if (node.outcome.rpc) |v|
+        (if (v.response.value.@"error") |err| fallback(err.message, err.code) else null)
+    else |err|
+        @errorName(err);
+    if (refresh) {
+        d.modal.runtime_refresh_ticket = null;
+        d.c.requestFrame();
+        if (failure == null) d.noticeKind(.success, d.modal.local("Agent status refreshed", "已刷新 Agent 状态"));
+        return false;
+    }
+    const i = target.?;
+    const op = &d.modal.runtime_feedback[i];
+    if (failure) |code| {
+        failAgentRequest(d, i, code);
+        return true;
+    }
+    op.ticket = 0;
+    op.cancelling = op.request == .cancel;
+    op.submitted = op.request == .input;
+    op.request = .none;
+    d.c.requestFrame();
+    if (op.action == .check) {
+        op.phase = .succeeded;
+        agentNotice(d, i);
+    } else if (op.action.auth()) {
+        // Legacy mutation replies omit jobs that finished before the response.
+        // Always reconcile with the authoritative status including outcomes.
+        d.catalog.status_bytes[@backingInt(Slot.auth_jobs)] = null;
+        try requestAuthStatus(d);
+        if (op.submitted) d.noticeKind(.info, d.modal.local("Code submitted. Waiting for confirmation…", "已提交验证码，正在等待确认…"));
+    } else if (node.ticket < d.catalog.install_ticket) {
+        d.catalog.status_bytes[@backingInt(Slot.install_status)] = null;
+        try d.rpc("runtime.install.status", null);
+    }
+    return false;
+}
+
+fn clearAuthDraft(d: *D, i: usize) void {
+    const editor = d.modal.editor(root.settings.keyed(root.settings.id("runtime.auth.input"), ops.ids[i]), "", false) catch return;
+    editor.setText("") catch {};
+}
+
+fn syncAuth(d: *D, jobs: []const p.AuthJob, authoritative: bool) void {
+    for (&d.modal.runtime_feedback, 0..) |*op, i| {
+        for (jobs) |job| {
+            if (ops.index(job.runtime) != i) continue;
+            if (op.receive(if (same(job.action, "logout")) .logout else .login, job.provider, job.state, d.c.now)) {
+                clearAuthDraft(d, i);
+                agentNotice(d, i);
+            }
+            break;
+        } else if (authoritative and op.busy() and op.action.auth() and op.ticket == 0) {
+            clearAuthDraft(d, i);
+            // Servers predating IncludeFinished drop the job on completion.
+            if (op.cancelling) {
+                op.phase = .cancelled;
+                agentNotice(d, i);
+            } else {
+                op.phase = .idle;
+                d.noticeKind(.info, d.modal.local("Sign-in flow ended. Refresh account status to confirm.", "认证流程已结束，请刷新账号状态确认结果。"));
+            }
+        }
+    }
+}
+
+fn syncInstall(d: *D, status: p.InstallStatusResponse, authoritative: bool) void {
+    const jobs = status.jobs orelse std.json.ArrayHashMap(p.InstallJob){};
+    for (jobs.map.values()) |job| {
+        const i = ops.index(job.runtime) orelse continue;
+        const op = &d.modal.runtime_feedback[i];
+        if (op.receive(if (same(job.action, "update")) .upgrade else .install, "", job.state, d.c.now)) agentNotice(d, i);
+        if (op.ticket == 0 and op.busy() and op.action.installer() and same(job.stage, "cancelling")) op.cancelling = true;
+    }
+    if (!authoritative) return;
+    // The daemon keeps the last result for each runtime. If a restart erased
+    // the active job, stop polling and offer a recovery path.
+    for (&d.modal.runtime_feedback, 0..) |*op, i| {
+        if (op.ticket != 0 or !op.busy() or !op.action.installer() or jobs.map.contains(ops.ids[i])) continue;
+        op.fail("InstallInterrupted");
+        agentNotice(d, i);
+    }
+}
+
+// Events normally finish auth immediately. A slow fallback also reconciles a
+// missed event after reconnect. Nothing runs when the agent sheet is hidden.
+pub fn pollAgentJobs(d: *D) !void {
+    if (!d.modal.open or d.modal.tab != .agents or d.worker == null or !d.c.scheduler.window_visible) return;
+    var installing = false;
+    var authenticating = false;
+    for (&d.modal.runtime_feedback) |*op| {
+        if (!op.busy() or op.ticket != 0) continue;
+        installing = installing or op.action.installer();
+        authenticating = authenticating or op.action.auth();
+    }
+    const m = &d.catalog;
+    if (installing) {
+        if (m.install_poll == null and d.c.now >= m.install_poll_at) {
+            m.install_poll_at = d.c.now + 0.5;
+            m.install_poll = try d.submit("runtime.install.status", null);
+        }
+        d.c.scheduleRefresh(if (m.install_poll_at > d.c.now) m.install_poll_at - d.c.now else 0.5);
+    }
+    if (authenticating) {
+        if (m.auth_poll == null and d.c.now >= m.auth_poll_at) {
+            m.auth_poll_at = d.c.now + 2;
+            m.auth_poll = try d.submit("runtime.auth.status", p.RuntimeAuthStatusParams{ .IncludeFinished = true });
+        }
+        d.c.scheduleRefresh(if (m.auth_poll_at > d.c.now) m.auth_poll_at - d.c.now else 2);
+    }
+}
+
 /// Only the visible log needs progress. Run at most one in-memory request
 /// at a time, with no frame timer left behind after completion or tab exit.
 pub fn pollComputerInstall(d: *D) !void {
@@ -762,7 +952,7 @@ pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
     switch (tab) {
         .agents => {
             try d.rpc("probe", .{ .CachedOnly = true });
-            try d.rpc("runtime.auth.status", null);
+            try requestAuthStatus(d);
             try d.rpc("runtime.install.status", null);
         },
         .data_storage => try d.rpc("storage.stats", null),
@@ -834,6 +1024,31 @@ pub fn browserOwner(d: *const D) Str {
     return fallback(d.store.active_thread, d.store.active_project);
 }
 
+/// Reveal a new request once, without stealing focus from a tab selected
+/// during login or switching the user away from another conversation.
+fn revealBrowserHandoff(d: *D) !void {
+    if (d.store.active_thread.len == 0 or d.work.bot_active or !d.work.surface.chrome().workspace_pane) return;
+    const b = &d.pane.browser;
+    for (b.tabs) |tab| {
+        const request = tab.handoff orelse continue;
+        if (!same(tab.thread_id, d.store.active_thread) or tab.snapshot.tab_id != request.tab_id) continue;
+        const key = std.hash.Wyhash.hash(request.tab_id, request.id);
+        if (d.catalog.revealed_handoff == key) return;
+        d.catalog.revealed_handoff = key;
+        b.select(d.c, request.tab_id, .{});
+        b.drawer = null;
+        d.pane.launcher_open = false;
+        if (!d.work.workspace_open or d.pane.tab != .browser) {
+            d.pane.tab = .browser;
+            d.work.workspace_open = true;
+            try loadPane(d);
+        }
+        d.c.requestFrame();
+        return;
+    }
+    d.catalog.revealed_handoff = null;
+}
+
 fn belongsToProject(d: *const D, owner: Str) bool {
     const project_id = d.store.active_project;
     if (owner.len == 0) return project_id.len == 0;
@@ -857,6 +1072,8 @@ fn projectBrowserTabs(d: *D, tabs: []const shm.BrowserTabRecord) !void {
 
 pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
     try projectBrowserTabs(d, d.catalog.browser_tabs);
+    d.catalog.revealed_handoff = null;
+    try checkHiddenHandoff(d);
     if (project_changed) {
         // The old project may have been a multi-repository workspace.
         d.pane.git.workspace_folders = &.{};
@@ -874,7 +1091,7 @@ pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
         d.pane.git.issue_more = false;
     }
     d.pane.closeExternalPreview();
-    // HEAD and pending Git operations belong to the worktree, not to the chat.
+    // HEAD, working-tree change summary, and pending Git operations belong to the worktree, not to the chat.
     if (!same_workspace) {
         d.catalog.branch_scope_start = d.scope_start;
         d.catalog.branches = &.{};
@@ -882,11 +1099,11 @@ pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
         d.catalog.branch_ticket = 0;
         d.catalog.branches_loading = false;
         d.catalog.branches_dirty = true;
+        d.work.changes = .{};
     }
     d.work.chrome.branch_open = false;
     d.work.subagent_drawer.resetForThreadSwitch();
     clearSubagentTimeline(d);
-    d.work.changes = .{};
     d.refresh_change_summary = true;
     d.catalog.clearDiffs(d.a);
     d.catalog.clearCommitDiffs(d.a);
@@ -904,8 +1121,12 @@ pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
     d.pane.files.resetTree();
     d.pane.files.changes = &.{};
     d.work.mention_files = &.{};
-    d.citation = null;
-    try d.pane.files.loadDocument(.{});
+    d.file_request = null;
+    d.pane.files.clearPendingOpen();
+    if (!same_workspace or (!d.pane.files.dirty() and d.pane.files.save_ticket == null)) {
+        try d.pane.files.loadDocument(.{});
+        if (!same_workspace) d.project_drafts.restoreDocument(d);
+    }
     try d.pane.files.diff.setPatch("");
     d.pane.git.log = .{};
     d.pane.git.commit_detail = null;
@@ -956,7 +1177,7 @@ fn clearSubagentTimeline(d: *D) void {
 pub fn syncSubagentTimeline(d: *D) !void {
     const m = &d.catalog;
     const wanted = d.work.subagent_drawer.wantedChildThread();
-    if (!d.subagentPanelOpen() or wanted.len == 0 or same(wanted, d.store.active_thread)) {
+    if (!d.subagentInspecting() or wanted.len == 0 or same(wanted, d.store.active_thread)) {
         if (m.subagent_timeline_thread.len > 0 or d.work.subagent_drawer.child_thread_id.len > 0) {
             clearSubagentTimeline(d);
         }
@@ -1200,7 +1421,12 @@ pub fn loadPane(d: *D) !void {
     }
 }
 fn browserStatus(d: *D) !void {
-    try d.rpc("browser.status", .{ .thread_id = d.store.active_thread });
+    try d.rpc("browser.status", p.BrowserStatusParams{ .thread_id = d.store.active_thread });
+}
+
+fn checkHiddenHandoff(d: *D) !void {
+    if (d.worker == null or d.store.active_thread.len == 0 or (d.work.workspace_open and d.pane.tab == .browser)) return;
+    try d.rpc("browser.status", p.BrowserStatusParams{ .thread_id = d.store.active_thread, .handoff_only = true });
 }
 pub fn gitHubLoad(d: *D, method: Str) ?*hub.HubLoad {
     if (!std.mem.startsWith(u8, method, "github.")) return null;
@@ -1972,54 +2198,88 @@ pub fn applyCachedProbe(d: *D, bytes: Str) void {
     d.studio.dag.runtimes = runtimes;
 }
 
+fn createsThread(method: Str) bool {
+    return same(method, "thread.create") or same(method, "thread.fork");
+}
+
+pub fn selectsOnReply(method: Str) bool {
+    return createsThread(method) or same(method, "project.import") or same(method, "project.create") or same(method, "project.clone");
+}
+
+fn maySelect(d: *D, ticket: u64) bool {
+    return ticket >= d.scope_start and ticket >= d.navigation_ticket and !d.work.bot_active;
+}
+
+// The user can navigate away while a new thread is being created. Deliver
+// the message to its own thread, but never steal a later selection.
+fn threadCreated(d: *D, node: *const Item, bytes: Str, message: ?root.Message) !void {
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    defer arena.deinit();
+    const thread = try parse(p.Thread, arena.allocator(), bytes);
+    if (thread.ID.len == 0 or thread.ProjectID.len == 0) return error.InvalidThreadReply;
+    const select = maySelect(d, node.ticket);
+    if (message) |msg| {
+        if (!same(thread.ProjectID, msg.project) or same(thread.ID, msg.params.ThreadID)) return error.InvalidThreadReply;
+        const create = same(node.method, "thread.create");
+        if (create and select) {
+            d.new_perm_mode = "";
+            d.new_service_tier = "";
+            d.new_orchestrator = null;
+        }
+        var body = msg.params;
+        body.ThreadID = thread.ID;
+        // send() itself restores the newly created thread's draft on failure.
+        if (d.send(thread.ProjectID, body, false)) |_| {
+            if (create and !d.modal.data.settings.title_generator.disabled and std.mem.trim(u8, body.Text, " \t\r\n").len > 0) {
+                d.generateTitle(thread.ID, .{ .prompt = body.Text, .title = thread.Title }) catch {};
+            }
+        } else |err| d.notice(@errorName(err));
+    }
+    d.store.refresh_snapshot = true;
+    if (select) d.select(thread.ProjectID, thread.ID) catch |err| d.notice(@errorName(err));
+}
+
+fn restoreMessage(d: *D, msg: root.Message) void {
+    d.work.compose.restore(d.a, msg.project, msg.params) catch |err| d.notice(@errorName(err));
+    d.c.requestFrame();
+}
+
+fn answerUnconfirmed(d: *D, params: p.TextParams) void {
+    d.finishAsyncAnswer(params, false);
+    d.notice(d.work.tr("Delivery unconfirmed. Check the conversation before retrying.", "未确认回答是否送达，请先检查会话再重试。"));
+}
+
 pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
     const d: *D = @ptrCast(@alignCast(ctx.?));
     if (d.work.title_jobs.remove(node.ticket)) d.c.requestFrame();
     d.catalog.catalog_refresh = d.catalog.catalog_refresh or d.store.refresh_catalog;
-    if (d.async_ask_steers.fetchRemove(node.ticket)) |entry| {
+    if (d.async_answers.fetchRemove(node.ticket)) |entry| {
         var params = entry.value.value;
         defer entry.value.deinit();
-        const result = node.outcome.rpc catch null;
-        if (result == null or result.?.response.value.@"error" != null) {
-            params.RunID = "";
-            d.rpc("run.send", params) catch |err| d.notice(@errorName(err));
-            return;
+        // A transport failure does not mean the agent rejected the answer.
+        const result = node.outcome.rpc catch return answerUnconfirmed(d, params);
+        if (result.response.value.@"error") |err| {
+            if (same(node.method, "run.steer") and same(err.code, "conflict")) {
+                params.RunID = "";
+                d.sendAsyncAskAnswer(params) catch |failure| d.notice(@errorName(failure));
+                return;
+            }
+            if (same(err.message, "SteerDeliveryUnknown")) return answerUnconfirmed(d, params);
         }
+        d.finishAsyncAnswer(params, result.response.value.@"error" == null);
     }
     if (d.messages.fetchRemove(node.ticket)) |entry| {
         const msg = entry.value.value;
         defer entry.value.deinit();
         const result = node.outcome.rpc catch null;
         if (result == null or result.?.response.value.@"error" != null) {
-            d.work.compose.restore(d.a, msg.project, msg.params) catch |err| d.notice(@errorName(err));
-        } else if (same(node.method, "thread.create")) {
-            const thread = result.?.decode(p.Thread, d.a) catch |err| {
-                d.notice(@errorName(err));
-                return;
+            restoreMessage(d, msg);
+        } else if (createsThread(node.method)) {
+            threadCreated(d, node, result.?.response.value.result.bytes, msg) catch {
+                restoreMessage(d, msg);
+                d.notice(d.work.tr("Invalid session response. Your draft has been restored.", "会话返回异常，已恢复草稿。"));
             };
-            defer thread.deinit();
-            d.new_perm_mode = "";
-            d.new_service_tier = "";
-            d.new_orchestrator = null;
-            var body = msg.params;
-            body.ThreadID = thread.value.ID;
-            d.send(msg.project, body, false) catch |err| d.notice(@errorName(err));
-            // Matches Go MyGo UI (`5a69be4:internal/ui/actions_session.go:1318-1320`):
-            // trigger non-blocking AI title generation on the first message when enabled!
-            const trimmed_text = std.mem.trim(u8, body.Text, " \t\r\n");
-            if (!d.modal.data.settings.title_generator.disabled and trimmed_text.len > 0) {
-                d.generateTitle(thread.value.ID, .{ .prompt = body.Text, .title = thread.value.Title }) catch {};
-            }
-        } else if (same(node.method, "thread.fork")) {
-            // Edit and resend: the edited message goes to the new branch only.
-            const thread = result.?.decode(p.Thread, d.a) catch |err| {
-                d.notice(@errorName(err));
-                return;
-            };
-            defer thread.deinit();
-            var body = msg.params;
-            body.ThreadID = thread.value.ID;
-            d.send(thread.value.ProjectID, body, false) catch |err| d.notice(@errorName(err));
+            return;
         }
     }
     consume(d, node) catch |err| d.notice(@errorName(err));
@@ -2279,6 +2539,40 @@ fn setSandboxStatusError(d: *D, msg: Str) void {
     d.c.requestFrame();
 }
 
+fn fileSaved(d: *D, node: *const Item) !void {
+    const active = d.pane.files.save_ticket == node.ticket;
+    const files = if (active) &d.pane.files else d.project_drafts.pendingSave(node.ticket) orelse return;
+    const open_next = active and files.switch_after_save;
+    files.save_ticket = null;
+    files.switch_after_save = false;
+    defer d.c.requestFrame();
+    const result = node.outcome.rpc catch |err| {
+        d.notice(d.work.tr("Could not confirm the save. Your edits are still here.", "未确认保存结果，已保留编辑内容。"));
+        if (!isTransientDaemonError(err)) d.noticeError(err);
+        return;
+    };
+    if (result.response.value.@"error") |err| {
+        if (same(err.message, "DigestMismatch")) {
+            d.notice(d.work.tr("The file changed on disk. Your edits are still here.", "磁盘上的文件已变化，保存失败，已保留编辑内容。"));
+        } else {
+            var buf: [384]u8 = undefined;
+            d.notice(err.noticeText(&buf));
+        }
+        return;
+    }
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = try parse(p.File, a, node.params_json);
+    const saved = try parse(p.File, a, result.response.value.result.bytes);
+    if (saved.Digest.len == 0 or !same(request.Path, saved.Path) or !same(request.Text, saved.Text) or
+        !try files.acceptSave(request.Digest, saved)) return error.InvalidSaveReply;
+    if (open_next and !files.dirty()) {
+        const path = files.pending_open_path orelse return;
+        try @import("actions.zig").openDocument(d, path, files.pending_first, files.pending_last, false);
+    }
+}
+
 fn consume(d: *D, node: *const Item) !void {
     switch (node.outcome) {
         .events => |batch| {
@@ -2289,6 +2583,7 @@ fn consume(d: *D, node: *const Item) !void {
             var dag_runs_dirty = false;
             var cli_dirty = false;
             var browser_dirty = false;
+            var browser_handoff = false;
             var quota_dirty = false;
             var auth_dirty = false;
             var auth_finished = false;
@@ -2299,7 +2594,8 @@ fn consume(d: *D, node: *const Item) !void {
                     (same(ev.kind, "RunFinished") and d.bots.chatView().state.bots.len > 0) or
                     ((d.work.bot_active or d.bots.view.open) and bots.affectsState(ev.kind))) bot_dirty = true;
                 quota_dirty = quota_dirty or same(ev.kind, "QuotaUpdated");
-                browser_dirty = browser_dirty or same(ev.kind, "browser.updated");
+                browser_dirty = browser_dirty or same(ev.kind, "browser.updated") or same(ev.kind, "browser.handoff");
+                browser_handoff = browser_handoff or (same(ev.kind, "browser.handoff") and same(ev.thread_id, d.store.active_thread));
                 const dag_run_event = std.ascii.startsWithIgnoreCase(ev.kind, "dagrun");
                 dag_runs_dirty = dag_runs_dirty or dag_run_event;
                 studio_dirty = studio_dirty or (!dag_run_event and std.ascii.startsWithIgnoreCase(ev.kind, "dag")) or std.ascii.startsWithIgnoreCase(ev.kind, "board");
@@ -2308,7 +2604,7 @@ fn consume(d: *D, node: *const Item) !void {
                 if (finished) d.catalog.branches_dirty = true;
                 workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "FileDeleted") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
-                if (d.subagentPanelOpen() and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
+                if (d.subagentInspecting() and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
                     d.catalog.subagent_timeline_dirty = true;
                 }
                 if (same(ev.kind, "RuntimeInstallFinished")) {
@@ -2338,7 +2634,7 @@ fn consume(d: *D, node: *const Item) !void {
                 }
             }
             if (bot_dirty) try bots.refresh(d);
-            if (auth_dirty) try d.rpc("runtime.auth.status", null);
+            if (auth_dirty) try requestAuthStatus(d);
             if (pi_auth_finished) {
                 // The daemon has already re-read auth.json. Show it on the fast
                 // query lane, then refresh Pi's model list in the background.
@@ -2361,7 +2657,7 @@ fn consume(d: *D, node: *const Item) !void {
                 try d.rpc("probe", p.ProbeParams{ .CachedOnly = true });
                 try d.rpc("providers.quotas", p.ProviderQuotasParams{ .cached_only = true });
             }
-            if (browser_dirty and d.work.workspace_open and d.pane.tab == .browser) try browserStatus(d);
+            if (browser_handoff or (browser_dirty and d.work.workspace_open and d.pane.tab == .browser)) try browserStatus(d);
             if (workspace_dirty and d.work.workspace_open and d.pane.tab != .terminal and d.pane.tab != .browser) try loadPane(d);
             if (workspace_dirty) d.refresh_change_summary = !(d.work.workspace_open and d.pane.tab == .changes);
             if (cli_dirty) try refreshCli(d);
@@ -2383,12 +2679,22 @@ fn consume(d: *D, node: *const Item) !void {
         .rpc => {},
     }
     const method = node.method;
+    if (same(method, "file.save")) return fileSaved(d, node);
+    const document = if (same(method, "file")) d.file_request else null;
+    if (same(method, "file")) {
+        if (document == null or document.?.ticket != node.ticket or node.ticket < d.scope_start) return;
+        d.file_request = null;
+    }
     if (std.mem.startsWith(u8, method, "bot.")) return bots.complete(d, node);
     const m = &d.catalog;
     const settings_patch = same(method, "settings.patch") or same(method, "runtimes.save") or
         same(method, "providers.save") or same(method, "providers.delete");
     const project_patch = same(method, "project.settings.save") or same(method, "project.settings.reset");
     if (m.computer_poll == node.ticket) m.computer_poll = null;
+    if (m.install_poll == node.ticket) m.install_poll = null;
+    if (m.auth_poll == node.ticket) m.auth_poll = null;
+    const agent_target = agentTarget(d, node.ticket);
+    if (try agentAck(d, node, agent_target)) return;
     if (m.missing_models_probe == node.ticket) m.missing_models_probe = null;
     const github_load = gitHubLoad(d, method);
     if (github_load) |load| {
@@ -2641,6 +2947,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     const bytes = result.response.value.result.bytes;
+    if (same(method, "browser.status") and same(bytes, "null")) return;
     if ((d.work.bot_active or d.bots.view.open) and (settings_patch or same(method, "probe") or same(method, "providers.oauth.logout") or same(method, "providers.oauth.start"))) try bots.refresh(d);
     if (settings_patch) {
         // A compact acknowledgement avoids putting a full, potentially
@@ -2688,6 +2995,7 @@ fn consume(d: *D, node: *const Item) !void {
         try projectBrowserTabs(d, m.browser_tabs);
         if (m.first_snapshot and d.store.snapshot != null) {
             m.first_snapshot = false;
+            try checkHiddenHandoff(d);
             if (d.work.surface.usesSessions()) try refreshCli(d);
             const snap = if (d.store.snapshot) |s| s.value else return;
             const projects = snap.Projects orelse &.{};
@@ -2735,10 +3043,7 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(params.ThreadID, d.store.active_thread)) try @import("actions.zig").projectSelect(d, d.store.active_project);
         return;
     }
-    if (same(method, "thread.create") or same(method, "thread.fork")) {
-        const t = try parse(p.Thread, a, bytes);
-        return d.select(t.ProjectID, t.ID);
-    }
+    if (createsThread(method)) return threadCreated(d, node, bytes, null);
     if (same(method, "history")) {
         // The same child can be reselected while an earlier response is pending.
         if (m.subagent_ticket != node.ticket or same(m.subagent_timeline_thread, d.store.active_thread)) return;
@@ -2761,9 +3066,10 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (same(method, "thread.markers") or same(method, "thread.generate_title")) return;
-    if (same(method, "project.import") or same(method, "project.create") or same(method, "project.clone")) {
+    if (selectsOnReply(method)) {
         const proj = try parse(p.Project, a, bytes);
-        if (proj.ID.len != 0) try d.select(proj.ID, "");
+        d.store.refresh_snapshot = true;
+        if (proj.ID.len != 0 and maySelect(d, node.ticket)) try d.select(proj.ID, "");
         return;
     }
     // These results belong to the daemon, even when startup selects a different thread.
@@ -2783,6 +3089,10 @@ fn consume(d: *D, node: *const Item) !void {
         // even when its body is identical to the preceding idle poll.
         if (node.ticket < m.auth_ticket) return;
         m.auth_ticket = node.ticket;
+    }
+    if (std.mem.startsWith(u8, method, "runtime.install")) {
+        if (node.ticket < m.install_ticket) return;
+        m.install_ticket = node.ticket;
     }
     const job_reply = same(method, "computer.install") or same(method, "computer.update") or same(method, "computer.install.cancel") or same(method, "computer.install.status");
     const driver_reply = same(method, "computer.status") or same(method, "computer.check_update") or same(method, "computer.set_enabled") or same(method, "computer.set_config") or same(method, "computer.grant_permissions");
@@ -2846,6 +3156,7 @@ fn consume(d: *D, node: *const Item) !void {
             if (same(method, "runtime.auth.status")) {
                 var v = try parse(p.AuthStatusResponse, a, bytes);
                 m.auth_jobs = if (v.jobs) |*map| map.map.values() else &.{};
+                syncAuth(d, m.auth_jobs, true);
                 break :out .auth_jobs;
             }
             // Update auth_jobs immediately when the action RPC itself returns an AuthStatusResponse.
@@ -2853,21 +3164,22 @@ fn consume(d: *D, node: *const Item) !void {
                 var v = parsed_resp;
                 if (v.jobs) |*map| {
                     m.auth_jobs = map.map.values();
+                    syncAuth(d, m.auth_jobs, false);
                     break :out .auth_jobs;
                 }
             } else |_| {}
-            try d.rpc("runtime.auth.status", null);
+            try requestAuthStatus(d);
             return;
         }
         if (same(method, "runtime.install.status") or same(method, "runtime.install") or same(method, "runtime.install.cancel")) {
-            if (node.ticket < m.install_ticket) return;
             const status = try parse(p.InstallStatusResponse, a, bytes);
             if (same(method, "runtime.install") and (status.jobs == null or status.jobs.?.map.count() == 0)) {
+                if (agent_target) |i| d.modal.runtime_feedback[i].fail("MethodNotFound");
                 d.notice(d.modal.local("Restart the backend to enable CLI updates.", "请重启后台服务以启用 CLI 更新。"));
                 return;
             }
             m.install_status = status;
-            m.install_ticket = node.ticket;
+            syncInstall(d, status, same(method, "runtime.install.status"));
             break :out .install_status;
         }
         if (same(method, "providers.oauth.status") or same(method, "providers.oauth.start") or same(method, "providers.oauth.cancel") or same(method, "providers.oauth.logout")) {
@@ -3091,6 +3403,10 @@ fn consume(d: *D, node: *const Item) !void {
             for (nodes) |file| if (!file.Directory and file.Path.len > 0) try paths.append(a, file.Path);
             d.pane.files.nodes = nodes;
             d.pane.files.pruneDirStates(nodes);
+            if (d.pane.files.locate_target != null) {
+                d.pane.files.ensureLocateAncestorsExpanded() catch {};
+                d.c.requestFrame();
+            }
             d.work.mention_files = paths.items;
             if (req.Path.len == 0) {
                 d.files_loaded_live = true;
@@ -3100,27 +3416,32 @@ fn consume(d: *D, node: *const Item) !void {
             }
             break :out .files;
         }
-        if (same(method, "file")) {
-            if (node.ticket < d.scope_start) return;
-            if (d.citation) |citation| if (node.ticket < citation.ticket) return;
+        if (document) |request| {
             const incoming_file = try parse(p.File, a, bytes);
-            const same_doc = same(d.pane.files.path, incoming_file.Path);
-            // Never overwrite unsaved user edits during background live-reload.
-            if (same_doc and d.pane.files.dirty()) return;
-            const changed = if (same_doc)
-                try d.pane.files.reloadDocumentPreservingScroll(incoming_file)
-            else blk: {
-                try d.pane.files.loadDocument(incoming_file);
-                break :blk true;
-            };
-            if (d.citation) |citation| if (node.ticket == citation.ticket) d.pane.files.revealLines(citation.first, citation.last);
-            d.citation = null;
-            if (changed) d.c.requestFrame();
-            return;
-        }
-        if (same(method, "file.save")) {
-            const request = try parse(struct { Digest: Str = "" }, a, node.params_json);
-            if (try d.pane.files.acceptSave(request.Digest, try parse(p.File, a, bytes))) d.c.requestFrame();
+            if (incoming_file.Path.len == 0) return error.InvalidFilePath;
+            const files = &d.pane.files;
+            const same_doc = same(files.path, incoming_file.Path);
+            if (request.reload and !same_doc) return;
+            if (files.dirty() and (same_doc or request.discard_version != files.editor_version)) {
+                if (!same_doc) {
+                    try files.setPendingOpen(incoming_file.Path);
+                    files.pending_first = request.first;
+                    files.pending_last = request.last;
+                    files.file_list_visible = false;
+                    d.c.requestFrame();
+                }
+                return;
+            }
+            if (same_doc) {
+                if (try files.reloadDocumentPreservingScroll(incoming_file)) d.c.requestFrame();
+            } else {
+                try files.loadDocument(incoming_file);
+                d.c.requestFrame();
+            }
+            if (request.first > 0) {
+                files.revealLines(request.first, request.last);
+                d.c.requestFrame();
+            }
             return;
         }
         if (same(method, "file.delete")) {
@@ -3528,7 +3849,9 @@ fn consume(d: *D, node: *const Item) !void {
             return refreshOpenedCli(d, focus_terminal and same(req.block_id, d.work.active_cli_block));
         }
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
-        if (same(method, "browser.status") or same(method, "browser.ensure") or same(method, "browser.open")) {
+        if (same(method, "browser.status") or same(method, "browser.ensure") or same(method, "browser.open") or
+            same(method, "browser.return_control") or same(method, "browser.take_control") or same(method, "browser.stop_task"))
+        {
             const v = try parse(shm.BrowserState, a, bytes);
             try projectBrowserTabs(d, v.tabs orelse &.{});
             d.pane.browser.engine = v.engine;
@@ -3556,15 +3879,15 @@ fn consume(d: *D, node: *const Item) !void {
             }
             break :out .browser;
         }
-        if (same(method, "browser.bookmarks")) {
+        if (same(method, "browser.bookmarks") or same(method, "browser.set_bookmark")) {
             d.pane.browser.bookmarks = (try parse(?[]const shm.BrowserBookmark, a, bytes)) orelse &.{};
             break :out .bookmarks;
         }
-        if (same(method, "browser.history")) {
+        if (same(method, "browser.history") or same(method, "browser.remove_history")) {
             d.pane.browser.history = (try parse(?[]const shm.BrowserHistoryEntry, a, bytes)) orelse &.{};
             break :out .history;
         }
-        if (same(method, "browser.downloads")) {
+        if (same(method, "browser.downloads") or same(method, "browser.download_action")) {
             d.pane.browser.downloads = (try parse(?[]const shm.BrowserDownload, a, bytes)) orelse &.{};
             break :out .downloads;
         }
@@ -3675,7 +3998,7 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (std.mem.startsWith(u8, method, "board.") or std.mem.startsWith(u8, method, "dag.")) return loadStudio(d);
-        if (std.mem.startsWith(u8, method, "git") or same(method, "file.save")) return loadPane(d);
+        if (std.mem.startsWith(u8, method, "git")) return loadPane(d);
         if (std.mem.startsWith(u8, method, "browser.") and !same(method, "browser.ensure")) return browserStatus(d);
         return;
     };
@@ -3685,6 +4008,7 @@ fn consume(d: *D, node: *const Item) !void {
     if (dest.*) |*old| old.deinit();
     dest.* = arena;
     arena = .init(d.a);
+    if (slot == .browser) try revealBrowserHandoff(d);
     if (github_load) |load| {
         load.status = .ready;
         load.completed = d.c.now;
@@ -4021,9 +4345,10 @@ pub fn drainFileWatcher(d: *D) !void {
             if (to_strip.items.len > 0) try stripDirsFromTree(d, to_strip.items);
         }
         // Live-reload the currently open document when modified on disk and clean in editor.
-        if (d.pane.files.path.len > 0 and !d.pane.files.dirty() and !d.pane.files.file_list_visible) {
+        if ((d.file_request == null or d.file_request.?.reload) and d.pane.files.path.len > 0 and !d.pane.files.dirty() and !d.pane.files.file_list_visible) {
             if (batch.tree_overflow or batch.containsModifiedFile(d.pane.files.path)) {
-                try d.rpc("file", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = d.pane.files.path });
+                const ticket = try d.submit("file", p.FileParams{ .ProjectID = pid, .ThreadID = tid, .Path = d.pane.files.path });
+                d.file_request = .{ .ticket = ticket, .reload = true };
             }
         }
     } else if (d.pane.tab == .changes and (batch.content_changed or batch.tree_overflow)) {
@@ -4099,6 +4424,64 @@ test "replaying cached catalogs with missing models schedules one live probe and
     cached.ticket += 1;
     try consume(&d, &cached);
     try t.expectEqual(2, d.request_id);
+}
+
+test "agent operations correlate acknowledgements, reject stale replies and keep other runtimes independent" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.modal.show(.agents);
+    const codex = &d.modal.runtime_feedback[ops.index("codex").?];
+    const pi = &d.modal.runtime_feedback[ops.index("pi").?];
+    try agentRequest(&d, "codex", .install, "", .start, "runtime.install", .{});
+    try t.expectEqual(.failed, codex.phase);
+    try t.expectEqualStrings("DaemonOffline", codex.code());
+    codex.begin(.upgrade, "", 1);
+    codex.ticket = 5;
+    codex.request = .start;
+    pi.begin(.logout, "example", 1);
+    pi.ticket = 4;
+    pi.request = .start;
+    const decode = root.app.ipc_client.framing.decodeResponse;
+    const running = try decode(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"jobs":{"codex":{"runtime":"codex","state":"running","action":"update","stage":"downloading","downloaded_bytes":1024}}}}
+    , "a");
+    defer running.deinit();
+    const done = try decode(t.allocator,
+        \\{"version":1,"request_id":"b","result":{"jobs":{"codex":{"runtime":"codex","state":"failed","action":"update","stage":"downloading","http_status":429}}}}
+    , "b");
+    defer done.deinit();
+    const early = Item{ .allocator = t.allocator, .ticket = 3, .method = "runtime.install.status", .outcome = .{ .rpc = done } };
+    try consume(&d, &early);
+    try t.expect(codex.busy());
+    const pending = Item{ .allocator = t.allocator, .ticket = 5, .method = "runtime.install", .outcome = .{ .rpc = running } };
+    try consume(&d, &pending);
+    try t.expectEqual(0, codex.ticket);
+    try t.expectEqual(1024, d.catalog.install_status.?.jobs.?.map.get("codex").?.downloaded_bytes);
+    const late = Item{ .allocator = t.allocator, .ticket = 6, .method = "runtime.install.status", .outcome = .{ .rpc = running } };
+    const failure = Item{ .allocator = t.allocator, .ticket = 7, .method = "runtime.install.status", .outcome = .{ .rpc = done } };
+    try consume(&d, &failure);
+    try consume(&d, &late);
+    try t.expectEqual(.failed, codex.phase);
+    try t.expectEqual(429, d.catalog.install_status.?.jobs.?.map.get("codex").?.http_status);
+    try t.expect(pi.busy());
+    const failed = Item{ .allocator = t.allocator, .method = "runtime.auth.logout", .ticket = 4, .outcome = .{ .rpc = error.Timeout } };
+    try consume(&d, &failed);
+    try t.expectEqual(.failed, pi.phase);
+    try t.expectEqualStrings("Timeout", pi.code());
+    pi.begin(.login, "example", 2);
+    pi.request = .input;
+    pi.ticket = 8;
+    const input = Item{ .allocator = t.allocator, .method = "runtime.auth.input", .ticket = 8, .outcome = .{ .rpc = error.Timeout } };
+    try consume(&d, &input);
+    try t.expect(pi.busy() and pi.request == .none and pi.ticket == 0);
+    syncAuth(&d, &.{.{ .runtime = "pi", .action = "login", .state = "succeeded" }}, true);
+    try t.expectEqual(.succeeded, pi.phase);
+    try t.expectEqual(.failed, codex.phase);
+    codex.begin(.install, "", 4);
+    syncInstall(&d, .{ .jobs = .{} }, true);
+    try t.expectEqual(.failed, codex.phase);
+    try t.expectEqualStrings("InstallInterrupted", codex.code());
 }
 
 test "an unchanged driver status supersedes older installation progress" {
@@ -4425,27 +4808,353 @@ test "browser replies project only sibling tabs and never focus another project'
     try t.expect(b.record(21) == null);
 }
 
-test "equal PR numbers in two projects keep separate draft editors and check commands" {
+test "browser handoff opens the current thread once and keeps the human's selected tab" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("project", "one");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a,
+        \\{"Projects":[{"ID":"project"}],"Threads":[{"ID":"one","ProjectID":"project"},{"ID":"two","ProjectID":"project"}]}
+    ), "one");
+    d.work.workspace_open = false;
+    d.pane.tab = .files;
+    const other = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"tabs":[{"thread_id":"two","snapshot":{"tab_id":3},"handoff":{"id":"background","tab_id":3,"reason":"Sign in"}}]}}
+    , "a");
+    defer other.deinit();
+    var job = Item{ .allocator = t.allocator, .ticket = 3, .method = "browser.status", .outcome = .{ .rpc = other } };
+    try consume(&d, &job);
+    try t.expect(!d.work.workspace_open and d.pane.tab == .files);
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"b","result":{"tabs":[
+        \\{"thread_id":"two","snapshot":{"tab_id":3},"handoff":{"id":"background","tab_id":3,"reason":"Sign in"}},
+        \\{"thread_id":"one","snapshot":{"tab_id":4},"handoff":{"id":"wait","tab_id":5,"reason":"Verify"}},
+        \\{"thread_id":"one","snapshot":{"tab_id":5},"handoff":{"id":"wait","tab_id":5,"reason":"Verify"}}]}}
+    , "b");
+    defer reply.deinit();
+    job.outcome = .{ .rpc = reply };
+    job.ticket += 1;
+    try consume(&d, &job);
+    const b = &d.pane.browser;
+    try t.expect(d.work.workspace_open and d.pane.tab == .browser);
+    try t.expectEqual(5, b.active_tab);
+    b.select(d.c, 4, .{});
+    job.ticket += 1;
+    try consume(&d, &job);
+    try t.expectEqual(4, b.active_tab);
+    try t.expectEqualStrings("one", browserOwner(&d));
+    try t.expectEqualStrings("wait", b.active().handoff.?.id);
+    b.select(d.c, 3, .{});
+    try t.expectEqualStrings("one", browserOwner(&d));
+    d.work.workspace_open = false;
+    job.ticket += 1;
+    try consume(&d, &job);
+    try t.expect(!d.work.workspace_open);
+}
+
+test "equal PR numbers in two projects keep separate draft editors and file filters" {
     const t = std.testing;
     var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
     defer d.deinit();
     try d.select("alpha", "first");
     const key = hub.ItemKey{ .kind = .pull_requests, .number = 70 };
-    const Editor = @TypeOf(d.pane.check_input);
+    const Editor = @TypeOf(d.pane.files.filter);
     try d.pane.git.drafts.put(d.a, key, try Editor.init(d.a, .{}));
     try d.pane.git.drafts.getPtr(key).?.setText("alpha review");
-    try d.pane.check_input.setText("make alpha");
+    try d.pane.files.filter.setText("alpha.zig");
     try d.pane.git.pr_title.setText("alpha draft");
     try d.select("beta", "second");
     try t.expect(!d.pane.git.drafts.contains(key));
-    try t.expectEqualStrings("", d.pane.check_input.text());
+    try t.expectEqualStrings("", d.pane.files.filter.text());
     try t.expectEqualStrings("", d.pane.git.pr_title.text());
     try d.pane.git.drafts.put(d.a, key, try Editor.init(d.a, .{}));
     try d.pane.git.drafts.getPtr(key).?.setText("beta review");
     try d.select("alpha", "third");
     try t.expectEqualStrings("alpha review", d.pane.git.drafts.getPtr(key).?.text());
-    try t.expectEqualStrings("make alpha", d.pane.check_input.text());
+    try t.expectEqualStrings("alpha.zig", d.pane.files.filter.text());
     try t.expectEqualStrings("alpha draft", d.pane.git.pr_title.text());
     try d.select("beta", "fourth");
     try t.expectEqualStrings("beta review", d.pane.git.drafts.getPtr(key).?.text());
+}
+
+test "empty installer acknowledgements affect only the initiating runtime and empty polls finish orphaned jobs" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.modal.show(.agents);
+    const codex = &d.modal.runtime_feedback[ops.index("codex").?];
+    const pi = &d.modal.runtime_feedback[ops.index("pi").?];
+    codex.begin(.upgrade, "", 1);
+    pi.begin(.install, "", 2);
+    pi.ticket = 7;
+    pi.request = .start;
+    const empty = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{}}
+    , "a");
+    defer empty.deinit();
+    const ack = Item{ .allocator = t.allocator, .ticket = 7, .method = "runtime.install", .outcome = .{ .rpc = empty } };
+    try consume(&d, &ack);
+    try t.expectEqualStrings("MethodNotFound", pi.code());
+    try t.expect(codex.busy());
+    const poll = Item{ .allocator = t.allocator, .ticket = 8, .method = "runtime.install.status", .outcome = .{ .rpc = empty } };
+    try consume(&d, &poll);
+    try t.expectEqualStrings("InstallInterrupted", codex.code());
+    try t.expectEqualStrings("MethodNotFound", pi.code());
+}
+
+test "late create, fork and project replies leave a later selection alone" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("beta", "current");
+    d.scope_start = 12;
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"ID":"older","ProjectID":"alpha"}}
+    , "a");
+    defer reply.deinit();
+    for ([_]Str{ "thread.create", "thread.fork", "project.clone", "project.create", "project.import" }) |method| {
+        try consume(&d, &.{ .allocator = t.allocator, .method = method, .ticket = 11, .outcome = .{ .rpc = reply } });
+        try t.expectEqualStrings("current", d.store.active_thread);
+        try t.expectEqualStrings("beta", d.store.active_project);
+    }
+    try consume(&d, &.{ .allocator = t.allocator, .method = "thread.fork", .ticket = 13, .outcome = .{ .rpc = reply } });
+    try t.expectEqualStrings("older", d.store.active_thread);
+}
+
+test "empty create response restores the draft instead of submitting a second create" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("alpha", "");
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "missing-test-daemon" }, null, null);
+    try d.send("alpha", .{ .Text = "retain this message" }, false);
+    const ticket = d.worker.?.next_ticket - 1;
+    try d.work.compose.restore(d.a, "alpha", .{ .Text = "typed later" });
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{}}
+    , "a");
+    defer reply.deinit();
+    completion(&d, &.{ .allocator = t.allocator, .method = "thread.create", .ticket = ticket, .outcome = .{ .rpc = reply } });
+    try t.expectEqual(1, d.request_id);
+    try t.expectEqual(0, d.messages.count());
+    try t.expectEqualStrings("alpha", d.store.active_project);
+    var it = d.work.compose.drafts.valueIterator();
+    try t.expectEqualStrings("retain this message\ntyped later", it.next().?.editor.text());
+}
+
+test "async question answers fall back only on an explicit steer conflict" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "missing-test-daemon" }, null, null);
+    const answer = p.TextParams{ .ThreadID = "a", .RunID = "r", .Text = "continue", .AskReply = .{ .QuestionID = "q", .QuestionSeq = 3 } };
+    try d.sendAsyncAskAnswer(answer);
+    completion(&d, &.{ .allocator = t.allocator, .method = "run.steer", .ticket = d.worker.?.next_ticket - 1, .outcome = .{ .rpc = error.Timeout } });
+    try t.expectEqual(1, d.request_id);
+    const rejected = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","error":{"code":"invalid_params","message":"InvalidParams"}}
+    , "a");
+    defer rejected.deinit();
+    try d.sendAsyncAskAnswer(answer);
+    completion(&d, &.{ .allocator = t.allocator, .method = "run.steer", .ticket = d.worker.?.next_ticket - 1, .outcome = .{ .rpc = rejected } });
+    try t.expectEqual(2, d.request_id);
+    const done = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","error":{"code":"conflict","message":"Conflict"}}
+    , "a");
+    defer done.deinit();
+    try d.sendAsyncAskAnswer(answer);
+    completion(&d, &.{ .allocator = t.allocator, .method = "run.steer", .ticket = d.worker.?.next_ticket - 1, .outcome = .{ .rpc = done } });
+    try t.expectEqual(4, d.request_id);
+    try t.expectEqual(0, d.work.compose.drafts.count());
+}
+
+test "late file responses cannot discard newer edits" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    const files = &d.pane.files;
+    try files.loadDocument(.{ .Path = "a.txt", .Text = "original", .Digest = "d1" });
+    d.file_request = .{ .ticket = 9, .first = 3, .last = 4 };
+    try files.editor.setText("typing");
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"Path":"b.txt","Text":"another file","Digest":"d2"}}
+    , "a");
+    defer reply.deinit();
+    try consume(&d, &.{ .allocator = t.allocator, .method = "file", .ticket = 9, .params_json = "{\"Path\":\"b.txt\"}", .outcome = .{ .rpc = reply } });
+    try t.expectEqualStrings("a.txt", files.path);
+    try t.expectEqualStrings("typing", files.editor.text());
+    try t.expectEqualStrings("b.txt", files.pending_open_path.?);
+    try t.expectEqual(3, files.pending_first);
+    try t.expect(files.dirty());
+}
+
+test "returning to a project restores unsaved editor text without leaking it to the other project" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    const files = &d.pane.files;
+    try d.select("alpha", "a1");
+    try files.loadDocument(.{ .Path = "same.txt", .Text = "first", .Digest = "a" });
+    try files.editor.setText("alpha draft");
+    try d.select("beta", "b1");
+    try t.expectEqualStrings("", files.path);
+    try files.loadDocument(.{ .Path = "same.txt", .Text = "second", .Digest = "b" });
+    try files.editor.setText("beta draft");
+    try d.select("alpha", "a1");
+    try t.expectEqualStrings("alpha draft", files.editor.text());
+    try t.expectEqualStrings("first", files.baseline);
+    try t.expectEqualStrings("a", files.digest);
+    try t.expect(files.dirty());
+    try d.select("beta", "b1");
+    try t.expectEqualStrings("beta draft", files.editor.text());
+    try t.expectEqualStrings("b", files.digest);
+}
+
+test "save and switch waits for the matching acknowledgement and retains edits on failure or further input" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("p", "t");
+    const files = &d.pane.files;
+    try files.loadDocument(.{ .Path = "a.txt", .Text = "first", .Digest = "d1" });
+    try files.editor.setText("second");
+    try @import("actions.zig").openDocument(&d, "b.txt", 4, 6, false);
+    try t.expectEqualStrings("b.txt", files.pending_open_path.?);
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "missing-test-daemon" }, null, null);
+    const save = root.workspace.WorkspaceAction{ .save_file = .{ .path = "a.txt", .text = "second", .digest = "d1", .switch_after = true } };
+    try @import("actions.zig").workspaceAction(&d, save);
+    try @import("actions.zig").workspaceAction(&d, save);
+    try t.expectEqual(1, d.request_id);
+    const failed = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","error":{"code":"operation_failed","message":"DigestMismatch"}}
+    , "a");
+    defer failed.deinit();
+    try consume(&d, &.{ .allocator = t.allocator, .method = "file.save", .ticket = files.save_ticket.?, .outcome = .{ .rpc = failed } });
+    try t.expectEqual(1, d.request_id);
+    try t.expect(files.save_ticket == null and files.dirty() and d.file_request == null);
+    try t.expectEqualStrings("second", files.editor.text());
+    try t.expectEqualStrings("b.txt", files.pending_open_path.?);
+
+    const ack = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"Path":"a.txt","Text":"second","Digest":"d2"}}
+    , "a");
+    defer ack.deinit();
+    try @import("actions.zig").workspaceAction(&d, save);
+    var node = Item{ .allocator = t.allocator, .method = "file.save", .ticket = files.save_ticket.?, .params_json =
+        \\{"Path":"a.txt","Text":"second","Digest":"d1"}
+    , .outcome = .{ .rpc = ack } };
+    try files.editor.setText("typed while saving");
+    try consume(&d, &node);
+    try t.expectEqual(2, d.request_id);
+    try t.expect(files.dirty() and d.file_request == null);
+    try t.expectEqualStrings("typed while saving", files.editor.text());
+    try t.expectEqualStrings("d2", files.digest);
+
+    try files.loadDocument(.{ .Path = "a.txt", .Text = "first", .Digest = "d1" });
+    try files.editor.setText("second");
+    try @import("actions.zig").openDocument(&d, "b.txt", 4, 6, false);
+    try @import("actions.zig").workspaceAction(&d, save);
+    try consume(&d, &node);
+    try t.expect(d.file_request == null and files.dirty());
+    node.ticket = files.save_ticket.?;
+    try consume(&d, &node);
+    try t.expectEqual(4, d.request_id);
+    try t.expect(!files.dirty() and files.pending_open_path == null);
+    try t.expectEqual(4, d.file_request.?.first);
+    try t.expectEqual(6, d.file_request.?.last);
+}
+
+test "a late save belongs to its worktree even when the open file has the same path and digest" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("p", "one");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+        \\{"Projects":[{"ID":"p","Path":"repo"}],"Threads":[{"ID":"one","ProjectID":"p"},{"ID":"two","ProjectID":"p","Worktree":"other"},{"ID":"three","ProjectID":"p"}]}
+    ), "one");
+    const files = &d.pane.files;
+    const file = p.File{ .Path = "a.txt", .Text = "first", .Digest = "d1" };
+    try files.loadDocument(file);
+    try files.editor.setText("second");
+    try d.select("p", "three");
+    try t.expectEqualStrings("second", files.editor.text());
+    try files.setPendingOpen("next.txt");
+    files.save_ticket = 41;
+    files.switch_after_save = true;
+    try files.editor.setText("third");
+    try d.select("p", "two");
+    try t.expectEqualStrings("", files.path);
+    try files.loadDocument(file);
+    try files.editor.setText("unrelated");
+    const ack = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"Path":"a.txt","Text":"second","Digest":"d2"}}
+    , "a");
+    defer ack.deinit();
+    d.scope_start = 42;
+    try consume(&d, &.{ .allocator = t.allocator, .method = "file.save", .ticket = 41, .params_json =
+        \\{"Path":"a.txt","Text":"second","Digest":"d1"}
+    , .outcome = .{ .rpc = ack } });
+    try t.expectEqualStrings("unrelated", files.editor.text());
+    try t.expectEqualStrings("d1", files.digest);
+    try d.select("p", "one");
+    try t.expectEqualStrings("third", files.editor.text());
+    try t.expectEqualStrings("second", files.baseline);
+    try t.expectEqualStrings("d2", files.digest);
+    try t.expect(files.dirty() and files.save_ticket == null and files.pending_open_path == null and d.file_request == null);
+}
+
+test "a discard confirmation covers only the exact editor revision and navigation request" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    const files = &d.pane.files;
+    try files.loadDocument(.{ .Path = "a.txt", .Text = "original", .Digest = "d1" });
+    try files.editor.setText("dirty");
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"Path":"b.txt","Text":"other","Digest":"d2"}}
+    , "a");
+    defer reply.deinit();
+    var node = Item{ .allocator = t.allocator, .method = "file", .ticket = 4, .params_json = "{\"Path\":\"b.txt\"}", .outcome = .{ .rpc = reply } };
+    d.file_request = .{ .ticket = 5, .discard_version = files.editor_version };
+    try consume(&d, &node);
+    try t.expectEqual(5, d.file_request.?.ticket);
+    try t.expectEqualStrings("dirty", files.editor.text());
+    try files.editor.setText("new edit");
+    files.editor_version += 1;
+    node.ticket = 5;
+    try consume(&d, &node);
+    try t.expectEqualStrings("new edit", files.editor.text());
+    try t.expectEqualStrings("b.txt", files.pending_open_path.?);
+    files.clearPendingOpen();
+    d.file_request = .{ .ticket = 6, .discard_version = files.editor_version };
+    node.ticket = 6;
+    try consume(&d, &node);
+    try t.expectEqualStrings("b.txt", files.path);
+    try t.expectEqualStrings("other", files.editor.text());
+    try t.expect(!files.dirty());
+}
+
+test "late thread creation still sends the first message, preserving the new selection and preferences" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("alpha", "");
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "missing-test-daemon" }, null, null);
+    d.modal.data.settings.title_generator.disabled = true;
+    try d.send("alpha", .{ .Text = "belongs to alpha" }, false);
+    const ticket = d.worker.?.next_ticket - 1;
+    try d.select("beta", "newer");
+    d.new_perm_mode = "restricted";
+    const created = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"ID":"new","ProjectID":"alpha"}}
+    , "a");
+    defer created.deinit();
+    completion(&d, &.{ .allocator = t.allocator, .method = "thread.create", .ticket = ticket, .outcome = .{ .rpc = created } });
+    try t.expectEqualStrings("newer", d.store.active_thread);
+    try t.expectEqualStrings("restricted", d.new_perm_mode);
+    try t.expectEqual(1, d.messages.count());
+    const sent = d.messages.get(d.worker.?.next_ticket - 1).?.value;
+    try t.expectEqualStrings("new", sent.params.ThreadID);
+    try t.expectEqualStrings("alpha", sent.project);
+    try t.expectEqualStrings("belongs to alpha", sent.params.Text);
 }

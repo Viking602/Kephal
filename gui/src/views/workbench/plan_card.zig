@@ -228,14 +228,37 @@ fn planProgressBadges(f: *b.Frame, r: b.R, plan: PlanData, prefix: ?[]const u8) 
     return r.x + w;
 }
 
-fn planExpandTogglePill(f: *b.Frame, r: b.R, open: bool, progress: f32) !f32 {
+fn planExpandTogglePill(f: *b.Frame, key: u64, r: b.R, open: bool, progress: f32, header_hit: b.w.Interaction) !f32 {
     const c = f.c;
+    const p = c.palette;
     const label = if (open) f.s.tr("Collapse", "收起") else f.s.tr("Expand", "展开");
     const width = 30 + try b.textWidth(c, label, 11, .medium);
-    const box = rect(r.right() - width, r.y + (r.h - 23) / 2, width, 23);
-    try c.border(box, 11.5, alpha(c.palette.surface_raised, 0.5), c.palette.border_subtle, 1);
-    try c.labelWeight(rect(box.x + 8, box.y, box.w - 22, 23), label, 11, .medium, c.palette.text_muted, false);
-    try b.live_shimmer.paintDownChevron(c, rect(box.right() - 19, box.y + 5.5, 12, 12), progress, c.palette.icon_muted);
+    const box = rect(r.right() - width, r.y + (r.h - 24) / 2, width, 24);
+    const hovered = header_hit.hovered and box.contains(c.pointer);
+    const pressed = header_hit.pressed and box.contains(c.pointer);
+    const focused = header_hit.focused and c.focus_visible;
+    const toggle_hit: b.w.Interaction = .{ .hovered = hovered, .pressed = pressed, .focused = focused };
+    const press = try b.w.ButtonPress.begin(c, key, toggle_hit);
+    defer press.apply(c, box);
+    press.trackPointer(c, box);
+    try b.ui.glass.paintHoverLiquidButton(
+        c,
+        box,
+        box.h / 2,
+        .subtle,
+        hovered,
+        pressed,
+        focused,
+        false,
+        false,
+        press.hover,
+        press.lean(c, box),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
+    const active = hovered or pressed;
+    try c.labelWeight(rect(box.x + 8, box.y, box.w - 22, box.h), label, 11, .medium, if (active) p.text else p.text_muted, false);
+    try b.live_shimmer.paintDownChevron(c, rect(box.right() - 19, box.y + (box.h - 12) / 2, 12, 12), progress, if (active) p.text else p.icon_muted);
     return box.x;
 }
 
@@ -277,23 +300,21 @@ fn inlineHeaderContent(f: *b.Frame, r: b.R, plan: PlanData, open: bool) !void {
 
 fn header(f: *b.Frame, key: u64, r: b.R, plan: PlanData, open: *bool, progress: f32, shade: bool) !void {
     const c = f.c;
-    if ((try c.control(key, r, true)).clicked) {
+    const hit = try c.control(key, r, true);
+    if (hit.clicked) {
         open.* = !open.*;
         c.requestFrame();
     }
     const padding: f32 = if (shade) 12 else 11;
-    const toggle_x = try planExpandTogglePill(f, r.inset(.symmetric(padding, 0)), open.*, progress);
+    const toggle_x = try planExpandTogglePill(f, b.keyId(key, "toggle"), r.inset(.symmetric(padding, 0)), open.*, progress, hit);
     if (shade) {
         try orbit(f, rect(r.x + 12, r.y + 11, 16, 16), plan);
-        const cap = rect(toggle_x - 34, r.y + 9, 28, 20);
-        try c.border(cap, 6, alpha(c.palette.surface_raised, 0.55), c.palette.border_subtle, 1);
-        try c.labelStyled(cap, "Esc", .{ .px = 9.5, .mono = true, .weight = .medium, .color = c.palette.text_subtle, .align_x = .center });
-        _ = try planProgressBadges(f, rect(r.x + 36, r.y + 8, cap.x - r.x - 42, 22), plan, f.s.tr("Task progress", "任务进度"));
+        _ = try planProgressBadges(f, rect(r.x + 36, r.y + 8, @max(0, toggle_x - r.x - 44), 22), plan, f.s.tr("Task progress", "任务进度"));
     } else {
         const left = r.x + padding;
         try inlineHeaderContent(f, rect(left, r.y, toggle_x - 8 - left, r.h), plan, open.*);
     }
-    if (shade or progress > 0) try c.box(rect(r.x, r.bottom() - 1, r.w, 1), 0, alpha(c.palette.border_subtle, 0.65));
+    if (shade or progress > 0) try c.box(rect(r.x, r.bottom() - 1, r.w, 1), 0, alpha(c.palette.border_subtle, if (shade) 0.45 else 0.65));
 }
 
 fn renderPlanStepRail(f: *b.Frame, area: b.R, plan: PlanData, clip: b.R) !void {
@@ -420,10 +441,38 @@ fn hangingGlass(c: *b.C, r: b.R, radius: f32, is_sheet: bool, elevated: bool) !v
     defer c.scene.popClip() catch unreachable;
     const surface = rect(r.x, r.y - radius, r.w, r.h + radius);
     if (is_sheet) {
-        // Veil high-contrast chat glyphs before sampling the sheet's glass.
-        try c.box(surface, radius, alpha(c.palette.panel_opaque, 0.78));
-        try b.ui.glass.paintOverlayGlass(c, surface, radius, .dropdown);
-    } else try b.ui.glass.paintFloatingGlass(c, surface, radius, elevated);
+        // True frosted Liquid Glass pulldown sheet (matching floating composer & interactive docks):
+        // real GPU Gaussian frost + curved edge bezel refraction + sculpted bevel + floating shadows,
+        // without any opaque pre-veil blocking backdrop translucency.
+        const p = c.palette;
+        const theme = b.ui.theme;
+        const white = theme.hex(0xffffff);
+        const q = c.pixels(surface);
+        const rad_px = radius * c.scale;
+        var sh_far = q;
+        sh_far[1] += 11 * c.scale;
+        try c.scene.shadow(sh_far, rad_px, b.ui.glass.floatingDockGlassShadow(p), 34 * c.scale, q, false);
+        var sh_near = q;
+        sh_near[1] += 2.5 * c.scale;
+        try c.scene.shadow(sh_near, rad_px, if (p.dark) theme.rgba(0, 0, 0, 0.24) else theme.rgba(15, 23, 42, 0.05), 8 * c.scale, q, false);
+        if (theme.system_high_contrast or p.glass_level <= 0.005) {
+            const solid_bg = if (p.dark) theme.mix(p.panel_opaque, white, 0.04) else if (p.surface_raised[3] >= 200.0 / 255.0) p.surface_raised else white;
+            return c.border(surface, radius, alpha(solid_bg, 1), if (theme.system_high_contrast) p.border_strong else b.ui.glass.floatingDockGlassBorder(p), 1);
+        }
+        const tint = b.ui.glass.floatingDockGlassTint(p, true);
+        const base_a: f32 = if (p.preset == .graphite)
+            (if (p.dark) @as(f32, 0.52) else 0.58)
+        else if (p.dark)
+            0.40
+        else
+            0.36;
+        const fill = alpha(tint, theme.glassTint(base_a, p.glass_level));
+        var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.54, @splat(0));
+        lens.blur = theme.glassBlur(8.5, p.glass_level) * c.scale;
+        b.ui.glass.shapeLens(&lens, radius, c.scale, 1.72);
+        try c.scene.backdropGlassLens(q, rad_px, lens);
+        try b.ui.glass.paintFrostedLiquidRimWithBorder(c, surface, radius, true, b.ui.glass.floatingDockGlassBorder(p));
+    } else try b.ui.glass.paintFloatingSurface(c, surface, radius, elevated, .liquid);
 }
 
 fn scrollBody(c: *b.C, key: u64, r: b.R, limit: f32) !f32 {
@@ -538,4 +587,61 @@ pub fn paintTopPulldown(f: *b.Frame, pane: b.R, plan: PlanData, expanded: *bool)
     try line.emit(c.scene, (tab.x + 27.5) * c.scale, (tab.y + 12) * c.scale + (line.ascent - line.descent) / 2, ink);
     try b.live_shimmer.paintDownChevron(c, rect(tab.right() - 21.5, tab.y + 6.25, 11.5, 11.5), progress, if (elevated) c.palette.text else c.palette.icon_muted);
     return edge - pane.y + tab.h;
+}
+
+test "top pulldown uses frosted liquid glass without Esc badge and keeps Collapse as a borderless ghost button" {
+    const testing = std.testing;
+    const c = try b.C.init(testing.allocator, null);
+    defer c.deinit();
+    var state = try b.WorkbenchState.init(testing.allocator);
+    defer state.deinit();
+    var store = try b.Store.init(testing.allocator, "");
+    defer store.deinit();
+    state.language = .zh_CN;
+    const steps = [_]Step{
+        .{ .text = "Audit interactive prompts", .status = .completed },
+        .{ .text = "Polish frosted pulldown", .status = .completed },
+    };
+    const plan: PlanData = .{ .steps = &steps, .completed = 2 };
+    var expanded = true;
+    const pane = rect(0, 0, 760, 480);
+
+    // Frame 0 + settle spring to fully open (progress = 1) with pointer away from Collapse button.
+    try c.beginFrame(1520, 960, 2, 1.0);
+    c.instant_transition = true;
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    _ = try paintTopPulldown(&f, pane, plan, &expanded);
+    var glass_lenses: usize = 0;
+    var opaque_preveil: usize = 0;
+    var toggle_glass: usize = 0;
+    for (c.scene.items.items) |it| {
+        if (it.effect == 1 and it.blur > 0) glass_lenses += 1;
+        if (it.i.params[0] == 0 and it.i.rect[2] >= 500 * 2 and it.i.color[3] >= 0.70) opaque_preveil += 1;
+        if (it.i.params[0] == 7) toggle_glass += 1;
+    }
+    try testing.expect(glass_lenses >= 2); // frosted Liquid Glass sheet + hanging tab handle
+    try testing.expectEqual(@as(usize, 0), opaque_preveil); // no 0.78 opaque pre-veil blocking blur
+    try testing.expectEqual(@as(usize, 0), toggle_glass); // Collapse button is invisible/borderless at rest
+    _ = try c.finishFrame(false);
+
+    // Hover directly over the top-right Collapse ghost button -> blooms subtle frosted hover button.
+    try c.feed(.{ .move = .{ .x = 610, .y = 19 } });
+    try c.beginFrame(1520, 960, 2, 1.05);
+    c.instant_transition = false;
+    var f2 = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    _ = try paintTopPulldown(&f2, pane, plan, &expanded);
+    var hovered_toggle_glass: usize = 0;
+    for (c.scene.items.items) |it| {
+        if (it.i.params[0] == 7) hovered_toggle_glass += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), hovered_toggle_glass);
+    _ = try c.finishFrame(false);
+
+    // Keyboard Escape still collapses the pulldown even without a visible Esc badge.
+    try c.feed(.{ .key = .{ .code = .escape, .mods = .{} } });
+    try c.beginFrame(1520, 960, 2, 1.10);
+    var f3 = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    _ = try paintTopPulldown(&f3, pane, plan, &expanded);
+    try testing.expect(!expanded);
+    _ = try c.finishFrame(false);
 }

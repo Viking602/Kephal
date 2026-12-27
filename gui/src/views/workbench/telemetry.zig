@@ -1229,8 +1229,16 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
         s.stats_pop_open = !s.stats_pop_open;
         c.requestFrame();
     }
-    if (hit.hovered or s.stats_pop_open or (hit.focused and c.focus_visible))
-        try c.border(pill, 8, b.ui.glass.glassHoverBg(p), if (hit.focused and c.focus_visible) p.focus else b.ui.glass.glassHoverBorder(p), 1);
+    const press = try w.ButtonPress.begin(c, b.id("header.telemetry"), hit);
+    defer press.apply(c, pill);
+    press.trackPointer(c, pill);
+    const pill_ht = try c.tweenInteractive(b.id("header.telemetry.hover"), if (hit.hovered or s.stats_pop_open or (hit.focused and c.focus_visible)) 1.0 else 0.0, 0.13, .disclosureOpen);
+    if (pill_ht > 0.005) {
+        const bg = b.ui.glass.glassHoverBg(p);
+        const bd = if (hit.focused and c.focus_visible) p.focus else b.ui.glass.glassHoverBorder(p);
+        try c.border(pill, pill.h * 0.5, b.ui.theme.withAlpha(bg, bg[3] * pill_ht), b.ui.theme.withAlpha(bd, bd[3] * pill_ht), 1);
+    }
+    if (press.light.active() and b.ui.liquid.optics(c)) try b.ui.glass.paintPressLight(c, pill, pill.h * 0.5, press.light);
     const mark = rect(pill.x + 7, pill.y + 5, 14, 14);
     const orb_rt = if (f.run) |run| b.fallback(run.Runtime, f.thread_model.runtime) else f.thread_model.runtime;
     if (st.running and b.isAnimatingRun(f, f.run)) try b.thinking_orb.paint(f, mark, orb_rt, true) else try c.icon(.activity, mark, p.icon_muted);
@@ -1241,7 +1249,7 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
         if (green_dot) try c.box(rect(x + 8, pill.y + 9.75, 4.5, 4.5), 2.25, p.success);
         try b.composer.drawTnumLabel(c, rect(x + cache_gap - 2, pill.y, cache_w - cache_gap + 1, pill.h), hit_label, 11, .medium, false, if (green_dot) p.ok_text else p.text_muted);
     }
-    try b.live_shimmer.paintDownChevron(c, rect(pill.right() - 14, pill.y + 7, 10, 10), try c.tween(b.id("header.telemetry.chevron"), if (s.stats_pop_open) 1 else 0, 0.16, .easeOut), p.icon_muted);
+    try b.live_shimmer.paintDownChevron(c, rect(pill.right() - 14, pill.y + 7, 10, 10), try c.tweenInteractive(b.id("header.telemetry.chevron"), if (s.stats_pop_open) 1 else 0, if (s.stats_pop_open) 0.18 else 0.14, if (s.stats_pop_open) .disclosureOpen else .softEase), p.icon_muted);
     return pill.x - 6;
 }
 

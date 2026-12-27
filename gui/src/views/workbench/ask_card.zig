@@ -48,6 +48,7 @@ const Answer = struct {
 const Draft = struct {
     digest: u64,
     active: usize = 0,
+    body_scroll: f32 = 0,
     step_dir: f32 = 1,
     step_tween: b.core.motion.Tween = .init(1, 1, 0, .disclosureOpen),
     step_started: bool = false,
@@ -65,6 +66,7 @@ const Draft = struct {
         if (next == self.active) return;
         self.step_dir = if (next > self.active) 1 else -1;
         self.active = next;
+        self.body_scroll = 0;
         if (c.instant_transition or fadePaused(c)) {
             self.step_tween = .init(1, 1, 0, .disclosureOpen);
             self.step_started = true;
@@ -220,6 +222,8 @@ fn copyTruncated(buf: []u8, raw: []const u8) usize {
 pub const AskState = struct {
     allocator: A,
     drafts: std.AutoHashMapUnmanaged(u64, Draft) = .empty,
+    // Keep submitted answers out of the live draft pruning pass until the RPC completes.
+    submitted: std.AutoHashMapUnmanaged(u64, Draft) = .empty,
     enters: std.AutoHashMapUnmanaged(u64, EnterAnim) = .empty,
     known_cards: std.AutoHashMapUnmanaged(u64, void) = .empty,
     exiting: std.ArrayList(ExitingCard) = .empty,
@@ -234,6 +238,9 @@ pub const AskState = struct {
         var it = self.drafts.valueIterator();
         while (it.next()) |draft| draft.deinit(self.allocator);
         self.drafts.deinit(self.allocator);
+        var pending = self.submitted.valueIterator();
+        while (pending.next()) |draft| draft.deinit(self.allocator);
+        self.submitted.deinit(self.allocator);
         self.enters.deinit(self.allocator);
         self.known_cards.deinit(self.allocator);
         self.exiting.deinit(self.allocator);
@@ -383,6 +390,35 @@ pub const AskState = struct {
         if (self.enters.get(id)) |ent| return @floatCast(ent.tween.value);
         return 1.0;
     }
+    pub fn finishAnswer(self: *AskState, thread_id: []const u8, id: u64, ok: bool) void {
+        if (!ok) {
+            for (self.exiting.items, 0..) |ex, i| {
+                if (ex.id == id) {
+                    _ = self.exiting.orderedRemove(i);
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            const removed = self.submitted.fetchRemove(b.keyId(id, thread_id)) orelse return;
+            var draft = removed.value;
+            draft.deinit(self.allocator);
+        }
+    }
+
+    // A failed submission can complete while another thread is showing. Its
+    // draft belongs to the original card and is reclaimed when that card returns.
+    fn restoreAnswer(self: *AskState, thread_id: []const u8, id: u64) !void {
+        const key = b.keyId(id, thread_id);
+        if (!self.submitted.contains(key)) return;
+        try self.drafts.ensureUnusedCapacity(self.allocator, 1);
+        const draft = self.submitted.fetchRemove(key).?.value;
+        if (self.drafts.fetchPutAssumeCapacity(id, draft)) |prev| {
+            var old = prev.value;
+            old.deinit(self.allocator);
+        }
+    }
+
     pub fn forget(self: *AskState, id: []const u8) void {
         self.forgetKey(b.keyId(b.id("ask"), id));
     }
@@ -461,6 +497,10 @@ pub fn optionLabel(raw: []const u8) OptionLabel {
 
 pub fn isPermissionApproval(method: []const u8) bool {
     return b.contains(method, "permissions/requestApproval") or b.contains(method, "requestPermission") or b.contains(method, "permissions");
+}
+
+pub fn isQuestion(method: []const u8) bool {
+    return b.same(method, "item/tool/requestUserInput") or isAsyncUserInput(method);
 }
 
 pub fn isAsyncUserInput(method: []const u8) bool {
@@ -1171,151 +1211,221 @@ pub fn paintExitingCard(f: *b.Frame, r: b.R, card: *const ExitingCard) !void {
     }
 }
 
-fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64, key: u64) !f32 {
-    const c = f.c;
-    const is_perm = isPermissionApproval(a.Method);
-    const foreground = b.same(a.Method, "computer.foreground");
-    const doc = try t.payload(c.temp(), a.Summary);
-    const content = if (foreground) try std.fmt.allocPrint(c.temp(), "{s}\n{s}", .{
-        a.Summary,
-        if (std.mem.startsWith(u8, a.Summary, "bring_to_front"))
-            f.s.tr("This window will stay in front and receive your keyboard input.", "目标窗口会保留在前台，并接收你的键盘输入。")
-        else if (b.same(a.Summary, "replay_trajectory"))
-            f.s.tr("Replaying the entire recording may take over your keyboard and pointer.", "将回放整段操作记录，可能占用你的键盘和鼠标。")
-        else
-            f.s.tr("This action may switch windows or move your pointer.", "本次操作可能切换窗口或移动你的鼠标。"),
-    }) else b.fallback(
+fn localizeForegroundSummary(a: A, lang: b.app.i18n.Language, summary: []const u8) ![]const u8 {
+    const raw = t.trim(summary);
+    if (raw.len == 0) return "";
+    const sep = std.mem.indexOf(u8, raw, "·");
+    const head = t.trim(if (sep) |i| raw[0..i] else raw);
+    if (t.computerToolMeta(head)) |meta| {
+        const name = if (lang == .en) meta.verb_en else meta.verb_zh;
+        if (sep) |i| {
+            const tail = t.trim(raw[i + "·".len ..]);
+            if (tail.len > 0) return std.fmt.allocPrint(a, "{s}  ·  {s}", .{ name, tail });
+        }
+        return name;
+    }
+    return raw;
+}
+
+fn approvalMethodLabel(lang: b.app.i18n.Language, method: []const u8) []const u8 {
+    if (method.len == 0) return "";
+    if (b.same(method, "computer.foreground")) return if (lang == .en) "Desktop control" else "桌面控制";
+    if (b.same(method, "bot.edit_file")) return if (lang == .en) "File change" else "文件修改";
+    const leaf = b.p.agent_events.leaf(method);
+    if (t.computerToolMeta(leaf)) |m| return if (lang == .en) m.verb_en else m.verb_zh;
+    if (t.browserToolMeta(leaf)) |m| return if (lang == .en) m.verb_en else m.verb_zh;
+    if (t.kephalToolMeta(leaf)) |m| return if (lang == .en) m.verb_en else m.verb_zh;
+    if (t.builtinToolMeta(leaf)) |m| return if (lang == .en) m.verb_en else m.verb_zh;
+    if (t.oneOf(leaf, &.{ "shell", "bash", "run_command", "commandExecution", "exec_command" })) return if (lang == .en) "Run command" else "执行命令";
+    if (t.oneOf(leaf, &.{ "edit", "edit_file", "write_file", "apply_patch", "fileChange" })) return if (lang == .en) "Edit file" else "编辑文件";
+    if (t.oneOf(leaf, &.{ "read", "read_file" })) return if (lang == .en) "Read file" else "读取文件";
+    return method;
+}
+
+fn toolApprovalContent(f: *b.Frame, a: b.p.Approval, doc: t.Payload) ![]const u8 {
+    if (b.same(a.Method, "computer.foreground")) {
+        const localized = try localizeForegroundSummary(f.c.temp(), f.s.language, a.Summary);
+        return std.fmt.allocPrint(f.c.temp(), "{s}\n{s}", .{
+            localized,
+            if (std.mem.startsWith(u8, a.Summary, "bring_to_front"))
+                f.s.tr("This window will stay in front and receive your keyboard input.", "目标窗口会保留在前台，并接收你的键盘输入。")
+            else if (b.same(a.Summary, "replay_trajectory"))
+                f.s.tr("Replaying the entire recording may take over your keyboard and pointer.", "将回放整段操作记录，可能占用你的键盘和鼠标。")
+            else
+                f.s.tr("This action may switch windows or move your pointer.", "本次操作可能切换窗口或移动你的鼠标。"),
+        });
+    }
+    return b.fallback(
         t.string(doc.args, &.{ "command", "cmd", "commandLine", "reason", "description", "summary", "path" }),
         b.fallback(doc.trailing, b.fallback(a.Summary, a.Method)),
     );
+}
+
+pub fn paintThinScrollbar(c: *b.C, area: b.R, scroll: f32, content_h: f32) !void {
+    if (content_h <= area.h + 0.5 or area.h < 24) return;
+    const track_h = @max(1, area.h - 10);
+    const thumb_h = std.math.clamp(track_h * (area.h / content_h), 20, track_h);
+    const max_scroll = @max(1, content_h - area.h);
+    const frac = std.math.clamp(scroll / max_scroll, 0, 1);
+    const thumb_y = area.y + 5 + (track_h - thumb_h) * frac;
+    const ink = b.ui.theme.withAlpha(c.palette.text_subtle, if (c.palette.dark) 0.42 else 0.34);
+    try c.box(rect(area.right() - 5.5, thumb_y, 3.5, thumb_h), 1.75, ink);
+}
+
+const tool_footer_h: f32 = 60; // 10 gap + 1 divider + 7 gap + 30 button + 12 bottom pad
+const tool_header_h: f32 = 46; // 12 top pad + 24 icon row + 10 gap
+const tool_max_cmd_h: f32 = 180;
+
+fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64, key: u64) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const theme = b.ui.theme;
+    const is_perm = isPermissionApproval(a.Method);
+    const foreground = b.same(a.Method, "computer.foreground");
+    const doc = try t.payload(c.temp(), a.Summary);
+    const content = try toolApprovalContent(f, a, doc);
     const scopes = if (is_perm) try extractPermissionScopes(c.temp(), doc.args) else &.{};
     const edit_files = try diffs.stepFiles(c.temp(), .{ .Kind = "tool", .Title = a.Method, .Text = a.Summary }, t.string(doc.args, &.{ "file_path", "path" }));
     const expiry = try formatExpiry(c.temp(), f.s, a.ExpiresAt, f.s.now_unix);
 
-    var lines = try wrapped(c, content, r.w - 44, 12, .regular, !is_perm);
+    const x = r.x + 14;
+    const width = @max(1, r.w - 28);
+    var lines = try wrapped(c, content, @max(1, width - 22), 12, .regular, !is_perm);
     defer lines.deinit();
 
     const scope_h: f32 = if (scopes.len > 0) 28 else 0;
-    const box_y = r.y + 40 + scope_h;
-    const box_h = if (edit_files.len == 0) lines.metrics.height / c.scale + 18 else 0;
+    const box_y = r.y + tool_header_h + scope_h;
+    const natural_box_h = if (edit_files.len == 0) lines.metrics.height / c.scale + 20 else 0;
+    const max_cmd_h: f32 = if (r.h > 0)
+        @min(tool_max_cmd_h, @max(@as(f32, 48), r.h - tool_header_h - scope_h - tool_footer_h))
+    else
+        tool_max_cmd_h;
+    const box_h = @min(natural_box_h, max_cmd_h);
     var body_bottom = box_y + box_h;
 
-    // Reserve exact height matching paintInlineDiffForPath (header 34 + lines*22 + pad) to prevent overflow.
-    var diff_h: f32 = 0;
     if (edit_files.len > 0) {
         const first = edit_files[0];
-        const line_count = @min(std.mem.count(u8, first.diff, "\n") + 1, 12);
-        diff_h = 20 + @as(f32, @floatFromInt(line_count)) * 22 + 48;
-        body_bottom = box_y + diff_h;
+        const diff_h = try diffs.measureInlineDiffForPath(c.temp(), first.diff, 12);
+        body_bottom = box_y + 22 + diff_h;
     }
 
-    const card_first = c.scene.items.items.len;
-    const h = body_bottom - r.y + 49;
-    const card = rect(r.x, r.y, r.w, h);
-    try approvalGlass(c, card, 14, b.ui.theme.withAlpha(c.palette.warning, if (is_perm) 0.42 else 0.45));
+    const total_h = body_bottom - r.y + tool_footer_h;
+    const card = rect(r.x, r.y, r.w, total_h);
+    try approvalGlass(c, card, 14, theme.withAlpha(p.warning, if (is_perm) 0.42 else 0.46));
 
-    // Header icon + title + expiry countdown + method badge (Go: KeyRound 15px for perm, ShieldAlert 16px for tool)
-    if (is_perm) {
-        try c.icon(.key_round, rect(r.x + 12, r.y + 11.5, 15, 15), c.palette.warning);
-    } else {
-        try c.icon(.shield_alert, rect(r.x + 12, r.y + 11, 16, 16), c.palette.warning);
-    }
+    // Header: 24x24 circular warning icon badge matching ExitingCard + title + expiry/method badges
+    const badge_r = rect(x, r.y + 12, 24, 24);
+    try c.box(badge_r, 12, theme.withAlpha(p.warning, if (p.dark) 0.18 else 0.14));
+    try c.icon(if (is_perm) .key_round else .shield_alert, badge_r.inset(.all(5)), p.warning);
 
-    var badge_edge = r.right() - 12;
+    var badge_edge = x + width;
     const bot_edit = b.same(a.Method, "bot.edit_file");
     if (a.Method.len > 0 and !bot_edit) {
-        const badge_w = @min(r.w * 0.36, try b.textWidth(c, a.Method, 11, .regular) + 16);
-        try b.w.badge(c, rect(badge_edge - badge_w, r.y + 9, badge_w, 20), a.Method, if (is_perm) .accent else .warning);
+        const method_lbl = approvalMethodLabel(f.s.language, a.Method);
+        const badge_w = @min(width * 0.36, try b.textWidth(c, method_lbl, 10.5, .medium) + 16);
+        try b.w.badge(c, rect(badge_edge - badge_w, r.y + 14, badge_w, 20), method_lbl, if (is_perm) .accent else .warning);
         badge_edge -= badge_w + 6;
     }
     if (expiry) |exp| {
-        const ew = @min(r.w * 0.28, try b.textWidth(c, exp.label, 10.5, .medium) + 14);
-        if (badge_edge - ew > r.x + 130) {
-            try b.w.badge(c, rect(badge_edge - ew, r.y + 9, ew, 20), exp.label, exp.tone);
+        const ew = @min(width * 0.28, try b.textWidth(c, exp.label, 10.5, .medium) + 14);
+        if (badge_edge - ew > x + 120) {
+            try b.w.badge(c, rect(badge_edge - ew, r.y + 14, ew, 20), exp.label, exp.tone);
             badge_edge -= ew + 6;
         }
     }
 
     const heading = if (foreground) f.s.tr("Allow foreground control?", "允许前台操作？") else if (bot_edit) f.s.tr("Review file change", "确认文件修改") else if (is_perm) f.s.tr("Permission request", "权限请求") else f.s.tr("Approval required", "请求批准执行");
-    try c.labelWeight(rect(r.x + 36, r.y, @max(0, badge_edge - r.x - 40), 38), heading, 14, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(badge_r.right() + 9, r.y + 12, @max(0, badge_edge - badge_r.right() - 13), 24), heading, 13.5, b.weight(620), p.text, false);
 
     // Permission scope pills
     if (scopes.len > 0) {
-        var sx = r.x + 12;
+        var sx = x;
         for (scopes) |sc| {
-            const sw = @min(r.right() - sx - 12, 16 + try b.textWidth(c, sc, 11, .medium));
+            const sw = @min(x + width - sx, 16 + try b.textWidth(c, sc, 11, .medium));
             if (sw < 24) break;
-            try b.w.badge(c, rect(sx, r.y + 39, sw, 20), sc, .info);
+            try b.w.badge(c, rect(sx, r.y + tool_header_h, sw, 20), sc, .info);
             sx += sw + 6;
         }
     }
 
-    // Body: either colored inline diff preview or bordered command/description box
+    // Body: either colored inline diff preview or concentric bordered (and scrollable if tall) command/description box
     if (edit_files.len > 0) {
         const first = edit_files[0];
-        try c.labelStyled(rect(r.x + 14, box_y, r.w - 28, 18), b.fallback(first.path, f.s.tr("File edit", "文件修改")), .{ .px = 11.5, .mono = true, .color = c.palette.text_muted });
-        const painted_diff_h = try diffs.paintInlineDiffForPath(f, b.keyId(key, "diff"), rect(r.x + 12, box_y + 20, r.w - 24, 0), first.path, first.diff, 12);
-        body_bottom = box_y + 20 + painted_diff_h;
-        // Adjust painted card backdrop rect height to match actual rendered diff height without clipping buttons.
-        const actual_h = body_bottom - r.y + 49;
-        if (@abs(actual_h - h) > 0.5 and card_first < c.scene.items.items.len) {
-            const dh_px = (actual_h - h) * c.scale;
-            for (c.scene.items.items[card_first..@min(card_first + 8, c.scene.items.items.len)]) |*it| {
-                if (@abs(it.i.rect[3] - h * c.scale) < 4 * c.scale) it.i.rect[3] += dh_px;
-            }
-        }
+        try c.labelStyled(rect(x + 2, box_y, width - 4, 18), b.fallback(first.path, f.s.tr("File edit", "文件修改")), .{ .px = 11.5, .mono = true, .color = p.text_muted });
+        _ = try diffs.paintInlineDiffForPath(f, b.keyId(key, "diff"), rect(x, box_y + 22, width, 0), first.path, first.diff, 12);
     } else {
-        const box = rect(r.x + 12, box_y, r.w - 24, box_h);
-        try c.border(box, 8, c.palette.code_bg, c.palette.code_border, 1);
-        try lines.emitGlyphs(c.scene, (box.x + 10) * c.scale, (box.y + 9) * c.scale, c.palette.text);
-        body_bottom = box.bottom();
+        const box = rect(x, box_y, width, box_h);
+        try c.border(box, 10, p.code_bg, p.code_border, 1);
+        const cmd_max_scroll = @max(@as(f32, 0), natural_box_h - box_h);
+        var cmd_scroll: f32 = 0;
+        if (cmd_max_scroll > 0.5) {
+            const scroll_id = b.keyId(key, "cmd.scroll");
+            const mem = try c.memory(scroll_id);
+            const old_wheel = c.layer.wheel;
+            c.layer.wheel = scroll_id;
+            defer c.layer.wheel = old_wheel;
+            try c.region(scroll_id, box, false, .default);
+            const sres = try c.smoothScroll(scroll_id, &mem.scroll_x, cmd_max_scroll, .{ .hit_rect = box, .keyboard_page = box.h, .keyboard_line = 28 });
+            cmd_scroll = sres.snapped;
+        }
+        const inner_box = box.inset(.all(1));
+        try c.scene.pushClip(c.pixels(inner_box), 9 * c.scale);
+        try lines.emitGlyphs(c.scene, (box.x + 11) * c.scale, (box.y + 10 - cmd_scroll) * c.scale, p.text);
+        try c.scene.popClip();
+        if (cmd_max_scroll > 0.5) try paintThinScrollbar(c, inner_box, cmd_scroll, natural_box_h);
     }
 
-    // Action buttons (Go parity): [Check] Allow once (SendGrad h=30) + [ShieldCheck] Allow for session + right-aligned soft-danger [X] Decline
-    const btn_y = body_bottom + 8;
-    const btn_h: f32 = if (is_perm) 28 else 30;
-    const total_h = body_bottom - r.y + 49;
+    // Footer separator + full-capsule action buttons (h=30, R=15)
+    try c.box(rect(x, body_bottom + 10, width, 1), 0, theme.withAlpha(p.border_subtle, 0.72));
+    const btn_h: f32 = 30;
+    const btn_y = body_bottom + 18;
     const summary_detail = firstLineCompact(content);
-    var bx = r.x + 12;
+    var bx = x;
     const allow_lbl = if (is_perm) f.s.tr("Allow for turn", "本轮允许") else f.s.tr("Allow once", "允许一次");
-    const approve_w = @min(r.w * 0.42, if (bot_edit) 48 + try b.textWidth(c, allow_lbl, 13, .semibold) else 34 + try b.textWidth(c, allow_lbl, 12, b.weight(600)));
+    const approve_w = @min(width * 0.44, if (bot_edit) 48 + try b.textWidth(c, allow_lbl, 12.5, .semibold) else 38 + try b.textWidth(c, allow_lbl, 12.5, b.weight(600)));
     if ((try b.w.button(c, b.keyId(key, "submit"), rect(bx, btn_y, approve_w, btn_h), .{ .label = allow_lbl, .leading = .check, .variant = .primary })).clicked) {
         try decision(f, a, "accept");
         try state.markDecided(id, key, c.now);
         try state.beginExit(c, id, .approved, total_h, if (is_perm) f.s.tr("Allowed for turn", "本轮已允许") else f.s.tr("Approved", "已允许执行"), summary_detail);
     }
-    bx += approve_w + 6;
+    bx += approve_w + 8;
 
     const decline_lbl = f.s.tr("Decline", "拒绝");
-    const decline_w = @min(r.w * 0.30, 34 + try b.textWidth(c, decline_lbl, 12, b.weight(560)));
-    const decline_r = rect(r.right() - 12 - decline_w, btn_y, decline_w, btn_h);
+    const decline_w = @min(width * 0.32, 38 + try b.textWidth(c, decline_lbl, 12, b.weight(580)));
+    const decline_r = rect(x + width - decline_w, btn_y, decline_w, btn_h);
 
     const session_lbl = f.s.tr("Allow for session", "本会话允许");
-    const session_w = @min(@max(0, decline_r.x - bx - 8), 34 + try b.textWidth(c, session_lbl, 12, b.weight(560)));
-    if (!bot_edit and !foreground and session_w >= 80) {
+    const session_w = @min(@max(0, decline_r.x - bx - 8), 38 + try b.textWidth(c, session_lbl, 12, b.weight(560)));
+    if (!bot_edit and !foreground and session_w >= 84) {
         if ((try b.w.button(c, b.keyId(key, "session"), rect(bx, btn_y, session_w, btn_h), .{ .label = session_lbl, .leading = .shield_check, .variant = .secondary })).clicked) {
             try decision(f, a, "acceptForSession");
             try state.markDecided(id, key, c.now);
             try state.beginExit(c, id, .session_approved, total_h, f.s.tr("Allowed for session", "本会话已允许"), summary_detail);
         }
     }
-    // Right-aligned soft-danger Decline button matching Go runtime_events.go:1716
+    // Right-aligned soft-danger full-capsule Decline button with unified ButtonPress optics
     const dec_key = b.keyId(key, "decline");
     const dec_hit = try c.control(dec_key, decline_r, true);
-    const dec_hov = try c.tween(b.keyId(dec_key, "hov"), if (dec_hit.hovered and !dec_hit.pressed) 1.0 else 0.0, 0.11, .easeOut);
-    const dec_prs = try c.tweenInteractive(b.keyId(dec_key, "prs"), if (dec_hit.pressed) 1.0 else 0.0, 0.09, .easeOut);
-    const dec_first = c.scene.items.items.len;
-    const dec_clip = c.scene.clips.items.len;
-    const dec_bg_a = 0.12 + 0.06 * dec_hov + 0.12 * dec_prs;
-    const dec_rim_a = 0.38 + 0.14 * @max(dec_hov, dec_prs);
-    const dec_bg = b.ui.theme.withAlpha(c.palette.danger, dec_bg_a);
-    const dec_rim = if (dec_hit.focused and c.focus_visible) c.palette.focus else b.ui.theme.withAlpha(c.palette.danger, dec_rim_a);
-    try c.border(decline_r, 8, dec_bg, dec_rim, 1);
-    try c.icon(.x, rect(decline_r.x + 9, decline_r.y + (btn_h - 13) / 2, 13, 13), c.palette.danger);
-    try c.labelWeight(rect(decline_r.x + 25, decline_r.y, @max(0, decline_r.w - 32), btn_h), decline_lbl, 12, b.weight(560), c.palette.danger, false);
-    if (dec_prs > 0.01 and !c.scheduler.reduce_motion) {
-        const sc = 1.0 - 0.022 * dec_prs;
-        c.scene.applyPoseAndOpacity(dec_first, dec_clip, 0, 0, sc, sc, (decline_r.x + decline_r.w * 0.5) * c.scale, (decline_r.y + decline_r.h * 0.5) * c.scale, 1);
+    {
+        const dec_press = try b.w.ButtonPress.begin(c, dec_key, dec_hit);
+        defer dec_press.apply(c, decline_r);
+        dec_press.trackPointer(c, decline_r);
+        const dec_rad = b.w.ControlMetrics.radius(decline_r.h);
+        const dec_hov = dec_press.hover;
+        const dec_prs = std.math.clamp(dec_press.amount, 0, 1);
+        const dec_bg_a = (if (p.dark) @as(f32, 0.14) else 0.10) + 0.06 * dec_hov + 0.09 * dec_prs;
+        const dec_rim_a = (if (p.dark) @as(f32, 0.36) else 0.32) + 0.16 * @max(dec_hov, dec_prs);
+        const dec_bg = theme.withAlpha(p.danger, dec_bg_a);
+        const dec_rim = if (dec_hit.focused and c.focus_visible) p.focus else theme.withAlpha(p.danger, dec_rim_a);
+        try c.border(decline_r, dec_rad, dec_bg, dec_rim, 1);
+        try b.ui.glass.paintLiquidGlassBevel(c, decline_r, dec_rad, false);
+        try b.ui.glass.paintPressLight(c, decline_r, dec_rad, dec_press.light);
+        const icon_s: f32 = 13;
+        const gap: f32 = 5;
+        const tw = @min(@max(0, decline_r.w - 20 - icon_s - gap), try b.textWidth(c, decline_lbl, 12, b.weight(580)));
+        const start_x = decline_r.x + @max(10, (decline_r.w - (icon_s + gap + tw)) * 0.5);
+        try c.icon(.x, rect(start_x, decline_r.y + (btn_h - icon_s) * 0.5, icon_s, icon_s), p.danger);
+        try c.labelWeight(rect(start_x + icon_s + gap, decline_r.y, tw + 2, btn_h), decline_lbl, 12, b.weight(580), p.danger, false);
     }
     if (dec_hit.clicked) {
         try decision(f, a, "decline");
@@ -1325,31 +1435,53 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
     return total_h;
 }
 
-fn choiceHeight(f: *b.Frame, width: f32, label: []const u8, description: []const u8, recommended: bool) !f32 {
+const ChoiceLayout = struct {
+    badge_label: []const u8,
+    badge_w: f32,
+    title_w: f32,
+    desc_w: f32,
+};
+
+fn choiceLayout(f: *b.Frame, width: f32, recommended: bool) !ChoiceLayout {
     const c = f.c;
     const badge_label = f.s.tr("Recommended", "推荐");
-    const badge_w = if (recommended) 14 + try b.textWidth(c, badge_label, 11, .regular) else 0;
-    var title = try wrapped(c, label, width - 48 - badge_w, 13, .medium, false);
+    const raw_badge_w = if (recommended) 16 + try b.textWidth(c, badge_label, 10.5, .medium) else 0;
+    const badge_w = if (recommended and width >= 150) @min(raw_badge_w, width * 0.36) else 0;
+    const right_pad: f32 = if (badge_w > 0) badge_w + 18 else 12;
+    return .{
+        .badge_label = badge_label,
+        .badge_w = badge_w,
+        .title_w = @max(48, width - 36 - right_pad),
+        .desc_w = @max(48, width - 36 - 12),
+    };
+}
+
+fn choiceHeight(f: *b.Frame, width: f32, label: []const u8, description: []const u8, recommended: bool) !f32 {
+    const c = f.c;
+    const m = try choiceLayout(f, width, recommended);
+    var title = try wrapped(c, label, m.title_w, 13, .medium, false);
     defer title.deinit();
-    var desc = try wrapped(c, description, width - 42, 12, .regular, false);
+    var desc = try wrapped(c, description, m.desc_w, 12, .regular, false);
     defer desc.deinit();
     const th = title.metrics.height / c.scale;
     const dh = if (description.len > 0) desc.metrics.height / c.scale + 3 else 0;
-    return @max(34, th + dh + 14);
+    return @max(38, th + dh + 16);
 }
 
 fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const u8, recommended: bool, is_multi: bool, selected: bool) !struct { height: f32, clicked: bool } {
     const c = f.c;
     const theme = b.ui.theme;
-    const badge_label = f.s.tr("Recommended", "推荐");
-    const badge_w = if (recommended) 14 + try b.textWidth(c, badge_label, 11, .regular) else 0;
-    var title = try wrapped(c, label, r.w - 48 - badge_w, 13, .medium, false);
+    const m = try choiceLayout(f, r.w, recommended);
+    var title = try wrapped(c, label, m.title_w, 13, .medium, false);
     defer title.deinit();
-    var desc = try wrapped(c, description, r.w - 42, 12, .regular, false);
+    var desc = try wrapped(c, description, m.desc_w, 12, .regular, false);
     defer desc.deinit();
     const th = title.metrics.height / c.scale;
+    const first_line_h = @min(th, title.line_height / c.scale);
     const dh = if (description.len > 0) desc.metrics.height / c.scale + 3 else 0;
-    const h = @max(34, th + dh + 14);
+    const content_h = th + dh;
+    const h = @max(38, content_h + 16);
+    const top_y = r.y + (h - content_h) * 0.5;
     const row = rect(r.x, r.y, r.w, h);
     const v = try c.control(key, row, true);
     const p = c.palette;
@@ -1365,48 +1497,56 @@ fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const
 
     const base_bg = theme.mix(b.ui.glass.glassControlBg(p, false), b.ui.glass.glassHoverBg(p), hov_p);
     const sel_bg = theme.mix(base_bg, p.accent_surface, sel_p);
-    const row_bg = theme.mix(sel_bg, p.surface_pressed, prs_p * 0.72);
+    const row_bg = theme.mix(sel_bg, p.surface_pressed, prs_p * 0.65);
     const base_bd = theme.mix(b.ui.glass.glassCardBorder(p), b.ui.glass.glassHoverBorder(p), hov_p);
-    const sel_bd = theme.mix(base_bd, theme.withAlpha(p.accent, 0.58), sel_p);
+    const sel_bd = theme.mix(base_bd, theme.withAlpha(p.accent, 0.62), sel_p);
     const row_bd = if (v.focused and c.focus_visible) p.focus else sel_bd;
-    try c.border(row, 8, row_bg, row_bd, 1);
+    try c.border(row, 10, row_bg, row_bd, 1);
 
-    if (pulse > 0.004) {
-        try c.box(row.inset(.all(1)), 7, theme.withAlpha(p.accent, 0.14 * pulse));
+    if (sel_p > 0.01 or hov_p > 0.01) {
+        const sheen_a = @max(sel_p * (if (p.dark) @as(f32, 0.08) else 0.36), hov_p * (if (p.dark) @as(f32, 0.05) else 0.22));
+        try b.ui.glass.paintGlassOpticalSheen(c, row, 10, theme.withAlpha(theme.hex(0xffffff), sheen_a), @splat(0));
     }
 
-    const mark = rect(r.x + 10, r.y + 7 + (th - 15) / 2, 15, 15);
+    if (pulse > 0.004) {
+        try c.box(row.inset(.all(1)), 9, theme.withAlpha(p.accent, 0.14 * pulse));
+    }
+
+    const mark = rect(r.x + 12, top_y + (first_line_h - 16) * 0.5, 16, 16);
     const mark_cx = (mark.x + mark.w * 0.5) * c.scale;
     const mark_cy = (mark.y + mark.h * 0.5) * c.scale;
     if (is_multi) {
         if (sel_p < 0.98) {
-            try c.border(mark, 4, @splat(0), theme.mix(p.icon_muted, p.accent_fill, sel_p), 1.4);
+            try c.border(mark, 5, @splat(0), theme.mix(p.icon_muted, p.accent_fill, sel_p), 1.4);
         }
         if (sel_p > 0.01) {
             const mk_first = c.scene.items.items.len;
             const mk_clip = c.scene.clips.items.len;
             const mq = c.pixels(mark);
-            try c.scene.linearOklab(mq, 4 * c.scale, .{ mq[0], mq[1], mq[0] + mq[2], mq[1] + mq[3] }, &.{
+            try c.scene.linearOklab(mq, 5 * c.scale, .{ mq[0], mq[1], mq[0] + mq[2], mq[1] + mq[3] }, &.{
                 .{ .at = 0, .color = p.send_grad[0] },
                 .{ .at = 1, .color = p.send_grad[1] },
             });
-            try c.icon(.check, mark.inset(.all(2.5)), theme.hex(0xffffff));
+            try c.icon(.check, mark.inset(.all(3)), theme.hex(0xffffff));
             const sc: f32 = if (c.scheduler.reduce_motion) 1.0 else std.math.clamp(0.55 + 0.45 * mark_pop, 0.55, 1.14);
             c.scene.applyPoseAndOpacity(mk_first, mk_clip, 0, 0, sc, sc, mark_cx, mark_cy, std.math.clamp(sel_p, 0, 1));
         }
     } else {
-        try c.border(mark, 7.5, @splat(0), theme.mix(p.icon_muted, p.accent_fill, sel_p), 1.4);
+        try c.border(mark, 8, @splat(0), theme.mix(p.icon_muted, p.accent_fill, sel_p), 1.4);
         if (sel_p > 0.01) {
             const dot_first = c.scene.items.items.len;
             const dot_clip = c.scene.clips.items.len;
-            try c.box(mark.inset(.all(3.75)), 4, p.accent_fill);
+            try c.box(mark.inset(.all(4.25)), 3.75, p.accent_fill);
             const sc: f32 = if (c.scheduler.reduce_motion) 1.0 else std.math.clamp(0.25 + 0.75 * mark_pop, 0.25, 1.16);
             c.scene.applyPoseAndOpacity(dot_first, dot_clip, 0, 0, sc, sc, mark_cx, mark_cy, std.math.clamp(sel_p, 0, 1));
         }
     }
-    try title.emitGlyphs(c.scene, (r.x + 33) * c.scale, (r.y + 7) * c.scale, p.text);
-    if (description.len > 0) try desc.emitGlyphs(c.scene, (r.x + 33) * c.scale, (r.y + 10 + th) * c.scale, p.text_muted);
-    if (recommended) try b.w.badge(c, rect(r.right() - badge_w - 8, r.y + 6, badge_w, 19), badge_label, .success);
+    try title.emitGlyphs(c.scene, (r.x + 36) * c.scale, top_y * c.scale, p.text);
+    if (description.len > 0) try desc.emitGlyphs(c.scene, (r.x + 36) * c.scale, (top_y + th + 3) * c.scale, p.text_muted);
+    if (m.badge_w > 0) {
+        const badge_y = top_y + (first_line_h - 20) * 0.5;
+        try b.w.badge(c, rect(r.right() - m.badge_w - 10, badge_y, m.badge_w, 20), m.badge_label, .success);
+    }
 
     if (prs_p > 0.01 and !c.scheduler.reduce_motion) {
         const sc = 1.0 - 0.012 * prs_p;
@@ -1426,9 +1566,10 @@ fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const
 }
 
 // Match the credential editor used by settings. Secret answers only paint dots.
-fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const u8) !void {
+fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const u8) !bool {
     try c.region(key, r, true, .text);
     var had_interaction = false;
+    var submitted = false;
     for (c.events.items) |event| if (event.target == key) switch (event.input) {
         .down => {
             had_interaction = true;
@@ -1450,6 +1591,9 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
         .key => |k| {
             had_interaction = true;
             switch (k.code) {
+                .enter => if (editor.composition() == null) {
+                    submitted = true;
+                },
                 .a => if (k.mods.primary()) {
                     editor.selectAll();
                 },
@@ -1475,9 +1619,10 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
     const focused = c.layout.focused == key;
     if (!focused) editor.imeCancel();
     const show_caret = try c.caretBlink(key, focused, editor.caret, had_interaction, editor.composition() != null);
-    try c.border(r, 8, b.ui.glass.glassControlBg(c.palette, c.hovered == key), if (focused) c.palette.accent else b.ui.glass.glassCardBorder(c.palette), 1);
-    const inner = r.inset(.symmetric(9, 1));
-    if (inner.isEmpty()) return;
+    const rad = b.w.ControlMetrics.radius(r.h);
+    try c.border(r, rad, b.ui.glass.glassControlBg(c.palette, c.hovered == key), if (focused) c.palette.accent else b.ui.glass.glassCardBorder(c.palette), 1);
+    const inner = r.inset(.symmetric(13, 1));
+    if (inner.isEmpty()) return submitted;
     try c.scene.pushClip(c.pixels(inner), 0);
     defer c.scene.popClip() catch unreachable;
     const count = try std.unicode.utf8CountCodepoints(editor.text());
@@ -1495,6 +1640,7 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
             try c.box(caret, 0, c.palette.accent);
         }
     }
+    return submitted;
 }
 
 fn approvalGlass(c: *b.C, r: b.R, radius: f32, border: b.w.Color) !void {
@@ -1522,46 +1668,107 @@ fn approvalGlass(c: *b.C, r: b.R, radius: f32, border: b.w.Color) !void {
     const fill = theme.withAlpha(tint, theme.glassTint(base_a, p.glass_level));
     var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.60, @splat(0));
     lens.blur = theme.glassBlur(6.5, p.glass_level) * c.scale;
+    b.ui.glass.shapeLens(&lens, radius, c.scale, 1.72);
     try c.scene.backdropGlassLens(q, radius * c.scale, lens);
-    try c.border(r, radius, @splat(0), border, 1);
-    try b.ui.glass.paintLiquidGlassBevel(c, r, radius, true);
+    try b.ui.glass.paintFrostedLiquidRimWithBorder(c, r, radius, true, border);
     try b.ui.glass.paintFloatingDockTopCatchlight(c, r, radius, 1.0);
 }
+
+// Measure and paint with the same padding, icon advance and text style.
+// Leave two DIP for the label's pixel rounding at fractional display scales.
+const AskActionMetrics = struct {
+    const icon_size: f32 = 13;
+    const gap: f32 = 5.5;
+    const pad: f32 = 13;
+    const label_slack: f32 = 2;
+
+    font_px: f32,
+    weight: b.w.FontWeight,
+
+    fn style(primary: bool) AskActionMetrics {
+        return if (primary)
+            .{ .font_px = 12.5, .weight = b.weight(600) }
+        else
+            .{ .font_px = 12, .weight = b.weight(560) };
+    }
+
+    fn width(c: *b.C, label: []const u8, primary: bool, with_icon: bool) !f32 {
+        const metrics = style(primary);
+        const text = try b.textWidth(c, label, metrics.font_px, metrics.weight);
+        return @ceil(2 * pad + text + label_slack + (if (with_icon) icon_size + gap else 0));
+    }
+};
 
 fn askAction(c: *b.C, key: u64, r: b.R, label: []const u8, icon: ?b.w.IconId, primary: bool, enabled: bool) !bool {
     const hit = try c.control(key, r, enabled);
     const p = c.palette;
     const theme = b.ui.theme;
+    const rad = b.w.ControlMetrics.radius(r.h);
     const en_p = try c.tweenInteractive(b.keyId(key, "en"), if (enabled) 1.0 else 0.0, 0.16, .disclosureOpen);
-    const hov_p = try c.tween(b.keyId(key, "hov"), if (enabled and hit.hovered and !hit.pressed) 1.0 else 0.0, 0.11, .easeOut);
-    const prs_p = try c.tweenInteractive(b.keyId(key, "prs"), if (enabled and hit.pressed) 1.0 else 0.0, 0.09, .easeOut);
 
-    const idle_fill = theme.mix(b.ui.glass.glassControlBg(p, false), b.ui.glass.glassControlBg(p, true), hov_p);
-    const prim_fill = theme.mix(p.primary_fill, p.surface_pressed, prs_p * 0.28);
-    const fill = if (primary) theme.mix(idle_fill, prim_fill, en_p) else theme.mix(idle_fill, p.surface_pressed, prs_p * 0.5);
-    const idle_rim = theme.mix(b.ui.glass.glassCardBorder(p), b.ui.glass.glassHoverBorder(p), hov_p);
-    const rim = if (hit.focused and c.focus_visible)
-        p.focus
-    else if (primary)
-        theme.mix(idle_rim, fill, en_p)
-    else
-        idle_rim;
-    const ink = if (primary) theme.mix(p.text_subtle, p.primary_fg, en_p) else theme.mix(p.text_subtle, p.text, en_p);
+    const press = try b.w.ButtonPress.begin(c, key, hit);
+    defer press.apply(c, r);
+    if (enabled) press.trackPointer(c, r);
 
-    const btn_first = c.scene.items.items.len;
-    const btn_clip = c.scene.clips.items.len;
-    try c.border(r, 8, fill, rim, 1);
-    var text_r = r.inset(.symmetric(11, 0));
-    if (icon) |glyph| {
-        const leading = glyph == .chevron_left;
-        try c.icon(glyph, rect(if (leading) text_r.x else text_r.right() - 12, r.y + 8, 12, 12), ink);
-        if (leading) text_r.x += 17;
-        text_r.w -= 17;
+    const lean = press.lean(c, r);
+    const pressure = std.math.clamp(press.amount, 0, 1);
+    if (primary) {
+        try b.ui.glass.paintLiquidButtonEx(
+            c,
+            r,
+            rad,
+            if (en_p > 0.5) .accent else .subtle,
+            enabled and hit.hovered,
+            enabled and hit.pressed,
+            hit.focused,
+            !enabled,
+            press.hover,
+            lean,
+            pressure,
+            press.light,
+        );
+    } else {
+        try b.ui.glass.paintLiquidButtonEx(
+            c,
+            r,
+            rad,
+            .glass,
+            enabled and hit.hovered,
+            enabled and hit.pressed,
+            hit.focused,
+            !enabled,
+            press.hover,
+            lean,
+            pressure,
+            press.light,
+        );
     }
-    try c.labelWeight(text_r, label, 12, b.weight(580), ink, true);
-    if (prs_p > 0.01 and !c.scheduler.reduce_motion) {
-        const sc = 1.0 - 0.022 * prs_p;
-        c.scene.applyPoseAndOpacity(btn_first, btn_clip, 0, 0, sc, sc, (r.x + r.w * 0.5) * c.scale, (r.y + r.h * 0.5) * c.scale, 1);
+
+    const ink = if (primary)
+        theme.mix(theme.withAlpha(p.text_subtle, 0.72), theme.hex(0xffffff), en_p)
+    else
+        theme.mix(theme.withAlpha(p.text_subtle, 0.65), p.text, en_p);
+    const icon_s = AskActionMetrics.icon_size;
+    const gap = AskActionMetrics.gap;
+    const inner = r.inset(.symmetric(@min(AskActionMetrics.pad, r.w * 0.25), 0));
+    const metrics = AskActionMetrics.style(primary);
+    const font_px = metrics.font_px;
+    const weight = metrics.weight;
+    if (icon) |glyph| {
+        const leading = glyph == .chevron_left or glyph == .check;
+        const avail_w = @max(0, inner.w - icon_s - gap);
+        const tw = @min(avail_w, try b.textWidth(c, label, font_px, weight));
+        const content_w = icon_s + gap + tw;
+        const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
+        if (leading) {
+            try c.icon(glyph, rect(start_x, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s), ink);
+            try c.labelWeight(rect(start_x + icon_s + gap, inner.y, @min(avail_w, @ceil(tw) + AskActionMetrics.label_slack), inner.h), label, font_px, weight, ink, false);
+        } else {
+            try c.labelWeight(rect(start_x, inner.y, @min(avail_w, @ceil(tw) + AskActionMetrics.label_slack), inner.h), label, font_px, weight, ink, false);
+            try c.icon(glyph, rect(start_x + tw + gap, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s), ink);
+        }
+    } else {
+        try c.labelWeight(inner, label, font_px, weight, ink, true);
     }
     return hit.clicked;
 }
@@ -1576,92 +1783,190 @@ const CardMode = union(enum) {
     async_event: b.p.Entry,
 };
 
-fn measureToolApproval(f: *b.Frame, width: f32, a: b.p.Approval) !f32 {
+fn hasVisibleOptions(q: Q) bool {
+    for (q.options orelse &.{}) |opt| {
+        if (!other(opt.label)) return true;
+    }
+    return false;
+}
+
+fn measureToolApproval(f: *b.Frame, width: f32, max_h: f32, a: b.p.Approval) !f32 {
     const c = f.c;
     const is_perm = isPermissionApproval(a.Method);
     const doc = try t.payload(c.temp(), a.Summary);
-    const content = b.fallback(
-        t.string(doc.args, &.{ "command", "cmd", "commandLine", "reason", "description", "summary", "path" }),
-        b.fallback(doc.trailing, b.fallback(a.Summary, a.Method)),
-    );
+    const content = try toolApprovalContent(f, a, doc);
     const scopes = if (is_perm) try extractPermissionScopes(c.temp(), doc.args) else &.{};
     const edit_files = try diffs.stepFiles(c.temp(), .{ .Kind = "tool", .Title = a.Method, .Text = a.Summary }, t.string(doc.args, &.{ "file_path", "path" }));
-    var lines = try wrapped(c, content, @max(1, width - 44), 12, .regular, !is_perm);
+    const inner_w = @max(1, width - 28);
+    var lines = try wrapped(c, content, @max(1, inner_w - 22), 12, .regular, !is_perm);
     defer lines.deinit();
     const scope_h: f32 = if (scopes.len > 0) 28 else 0;
-    const box_y: f32 = 40 + scope_h;
-    const box_h = if (edit_files.len == 0) lines.metrics.height / c.scale + 18 else 0;
+    const box_y: f32 = tool_header_h + scope_h;
+    const natural_box_h = if (edit_files.len == 0) lines.metrics.height / c.scale + 20 else 0;
+    const max_cmd_h: f32 = if (max_h > 0)
+        @min(tool_max_cmd_h, @max(@as(f32, 48), max_h - tool_header_h - scope_h - tool_footer_h))
+    else
+        tool_max_cmd_h;
+    const box_h = @min(natural_box_h, max_cmd_h);
     var body_bottom = box_y + box_h;
     if (edit_files.len > 0) {
         const first = edit_files[0];
-        const line_count = @min(std.mem.count(u8, first.diff, "\n") + 1, 12);
-        const diff_h = 20 + @as(f32, @floatFromInt(line_count)) * 22 + 48;
-        body_bottom = box_y + diff_h;
+        const diff_h = try diffs.measureInlineDiffForPath(c.temp(), first.diff, 12);
+        body_bottom = box_y + 22 + diff_h;
     }
-    return body_bottom + 49;
+    return body_bottom + tool_footer_h;
 }
 
-fn measureQuestionsCard(f: *b.Frame, state: *AskState, card_w: f32, id: u64, key: u64, qs: []const Q, is_async: bool) !f32 {
+const QuestionsLayout = struct {
+    width: f32,
+    step: usize,
+    q: Q,
+    qkey: u64,
+    answer: *Answer,
+    direct_input: bool,
+    custom_p: f32,
+    question_line_h: f32,
+    question_h: f32,
+    async_h: f32,
+    header_h: f32,
+    tabs_cols: usize,
+    tabs_h: f32,
+    body_h: f32,
+    footer_h: f32,
+    natural_h: f32,
+    target_h: f32,
+    last: bool,
+    primary_label: []const u8,
+    primary_w: f32,
+    skip_label: []const u8,
+    skip_w: f32,
+    prev_label: []const u8,
+    prev_w: f32,
+    wrap_footer: bool,
+};
+
+fn computeQuestionsLayout(
+    f: *b.Frame,
+    state: *AskState,
+    draft: *Draft,
+    card_w: f32,
+    max_h: f32,
+    key: u64,
+    qs: []const Q,
+    is_async: bool,
+) !QuestionsLayout {
     const c = f.c;
-    const draft = try state.get(id, key);
     draft.active = @min(draft.active, qs.len - 1);
     const width = @max(1, card_w - 28);
     const step = draft.active;
     const q = qs[step];
-    const qkey = b.keyId(key, try questionId(c.temp(), q, draft.active));
+    const qkey = b.keyId(key, try questionId(c.temp(), q, step));
     const slot = try draft.answers.getOrPut(state.allocator, qkey);
     if (!slot.found_existing) slot.value_ptr.* = .{};
     const answer = slot.value_ptr;
+    const direct_input = !hasVisibleOptions(q) and customAllowed(q);
+    if (direct_input and !answer.custom) {
+        answer.custom = true;
+        answer.custom_tween = .init(1, 1, 0, .disclosureOpen);
+        answer.custom_serial = c.serial;
+    }
     var question = try wrapped(c, b.fallback(q.question, q.header), width, 14.5, b.weight(620), false);
     defer question.deinit();
-    const question_line_h = 14.5 * 1.4;
-    const question_h = question_line_h * b.num(question.metrics.line_count);
+    const question_line_h: f32 = 14.5 * 1.42;
+    const question_h = question_line_h * b.num(@max(1, question.metrics.line_count));
     const last = step + 1 == qs.len;
     const primary_label = if (last) f.s.tr("Submit answer", "提交回答") else f.s.tr("Next", "下一题");
-    const primary_w = 39 + try b.textWidth(c, primary_label, 12, b.weight(580));
+    const primary_w = @min(width, try AskActionMetrics.width(c, primary_label, true, true));
     const skip_label = f.s.tr("Skip", "跳过");
-    const skip_w = 22 + try b.textWidth(c, skip_label, 12, b.weight(580));
+    const skip_w = @min(width, try AskActionMetrics.width(c, skip_label, false, false));
     const prev_label = f.s.tr("Previous", "上一题");
-    const prev_w = if (step > 0) 39 + try b.textWidth(c, prev_label, 12, b.weight(580)) else 0;
-    const wrap_footer = skip_w + primary_w + prev_w + (if (step > 0) @as(f32, 12) else 6) > width;
+    const prev_w = if (step > 0) @min(width, try AskActionMetrics.width(c, prev_label, false, true)) else 0;
+    const wrap_footer = skip_w + primary_w + prev_w + (if (step > 0) @as(f32, 16) else 8) > width;
     const async_text = f.s.tr("Agent keeps running in the background — reply anytime or skip.", "Agent 正在后台继续执行，可随时回复或跳过。");
     var async_lines = try wrapped(c, if (is_async) async_text else "", width, 11.5, .regular, false);
     defer async_lines.deinit();
     const async_h = if (is_async) async_lines.metrics.height / c.scale + 9 else 0;
-    var est_h: f32 = 12 + 24 + 9 + async_h;
+    const header_h: f32 = 12 + 24 + 10 + async_h;
+    var tabs_cols: usize = 1;
+    var tabs_h: f32 = 0;
     if (qs.len > 1) {
-        const columns = @min(qs.len, @as(usize, @intFromFloat(@max(1, @floor((width + 5) / 82)))));
-        est_h += 27 * b.num((qs.len + columns - 1) / columns);
+        tabs_cols = @min(qs.len, @as(usize, @intFromFloat(@max(1, @floor((width + 6) / 84)))));
+        tabs_h = 31 * b.num((qs.len + tabs_cols - 1) / tabs_cols) + 2;
     }
-    est_h += question_h + 7;
+    var body_h: f32 = question_h + 9;
     for (q.options orelse &.{}) |opt| {
         if (other(opt.label)) continue;
         const lbl = optionLabel(opt.label);
-        est_h += try choiceHeight(f, width, lbl.text, opt.description, lbl.recommended) + 5;
+        body_h += try choiceHeight(f, width, lbl.text, opt.description, lbl.recommended) + 6;
     }
+    const custom_p: f32 = if (direct_input) 1.0 else if (customAllowed(q)) answer.customOpen(c) else 0;
     if (customAllowed(q)) {
-        est_h += try choiceHeight(f, width, f.s.tr("Other / custom answer", "其他 / 自定义回答"), "", false) + 5;
-        est_h += 38.0 * answer.customOpen(c);
+        if (!direct_input) {
+            body_h += try choiceHeight(f, width, f.s.tr("Other / custom answer", "其他 / 自定义回答"), "", false) + 6;
+        }
+        body_h += 40.0 * custom_p;
     }
-    est_h += 4 + 10 + 28 + 12;
-    if (wrap_footer) est_h += 34;
-    return draft.animatedHeight(c, width, est_h);
+    const footer_h: f32 = 10 + 30 + 12 + (if (wrap_footer) @as(f32, 36) else 0);
+    const natural_h = header_h + tabs_h + body_h + 4 + footer_h;
+    const target_h = if (max_h > 0) @min(natural_h, max_h) else natural_h;
+    return .{
+        .width = width,
+        .step = step,
+        .q = q,
+        .qkey = qkey,
+        .answer = answer,
+        .direct_input = direct_input,
+        .custom_p = custom_p,
+        .question_line_h = question_line_h,
+        .question_h = question_h,
+        .async_h = async_h,
+        .header_h = header_h,
+        .tabs_cols = tabs_cols,
+        .tabs_h = tabs_h,
+        .body_h = body_h,
+        .footer_h = footer_h,
+        .natural_h = natural_h,
+        .target_h = target_h,
+        .last = last,
+        .primary_label = primary_label,
+        .primary_w = primary_w,
+        .skip_label = skip_label,
+        .skip_w = skip_w,
+        .prev_label = prev_label,
+        .prev_w = prev_w,
+        .wrap_footer = wrap_footer,
+    };
+}
+
+fn measureQuestionsCard(f: *b.Frame, state: *AskState, card_w: f32, max_h: f32, id: u64, key: u64, qs: []const Q, is_async: bool) !f32 {
+    const draft = try state.get(id, key);
+    const lay = try computeQuestionsLayout(f, state, draft, card_w, max_h, key, qs, is_async);
+    return draft.animatedHeight(f.c, lay.width, lay.target_h);
 }
 
 pub fn measureApproval(f: *b.Frame, state: *AskState, width: f32, a: b.p.Approval) !f32 {
+    return measureApprovalBounded(f, state, width, 0, a);
+}
+
+pub fn measureApprovalBounded(f: *b.Frame, state: *AskState, width: f32, max_h: f32, a: b.p.Approval) !f32 {
     const qs = try questions(f.c.temp(), a.Summary);
     const id = b.keyId(b.id("ask"), a.ID);
     const key = b.keyId(id, a.Digest);
-    if (qs.len == 0) return measureToolApproval(f, width, a);
-    return measureQuestionsCard(f, state, width, id, key, qs, isNonblockingApproval(a));
+    if (qs.len == 0) return measureToolApproval(f, width, max_h, a);
+    return measureQuestionsCard(f, state, width, max_h, id, key, qs, isNonblockingApproval(a));
 }
 
 pub fn measureAsyncEvent(f: *b.Frame, state: *AskState, width: f32, e: b.p.Entry) !f32 {
+    return measureAsyncEventBounded(f, state, width, 0, e);
+}
+
+pub fn measureAsyncEventBounded(f: *b.Frame, state: *AskState, width: f32, max_h: f32, e: b.p.Entry) !f32 {
     const qs = try parseAsyncQuestions(f.c.temp(), e);
     if (qs.len == 0) return 0;
     const id = asyncDraftId(e);
+    try state.restoreAnswer(b.fallback(f.thread.ID, f.store.active_thread), id);
     const key = b.keyId(id, e.Text);
-    return measureQuestionsCard(f, state, width, id, key, qs, true);
+    return measureQuestionsCard(f, state, width, max_h, id, key, qs, true);
 }
 
 pub fn paintApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval) !f32 {
@@ -1680,6 +1985,7 @@ pub fn paintAsyncEvent(f: *b.Frame, state: *AskState, r: b.R, e: b.p.Entry) !Asy
     const qs = try parseAsyncQuestions(c.temp(), e);
     if (qs.len == 0) return .{ .height = 0, .dismissed = false };
     const id = asyncDraftId(e);
+    try state.restoreAnswer(b.fallback(f.thread.ID, f.store.active_thread), id);
     const key = b.keyId(id, e.Text);
     return paintQuestionsCard(f, state, r, id, key, qs, true, null, .{ .async_event = e });
 }
@@ -1696,76 +2002,49 @@ fn paintQuestionsCard(
     mode: CardMode,
 ) !AsyncPaintResult {
     const c = f.c;
-    const draft = try state.get(id, key);
-    draft.active = @min(draft.active, qs.len - 1);
-    const x = r.x + 14;
-    const width = @max(1, r.w - 28);
-    var y = r.y + 12;
     const p = c.palette;
+    const theme = b.ui.theme;
+    const draft = try state.get(id, key);
+    const lay = try computeQuestionsLayout(f, state, draft, r.w, r.h, key, qs, is_async);
+    const x = r.x + 14;
+    const width = lay.width;
+    const step = lay.step;
+    const q = lay.q;
+    const qkey = lay.qkey;
+    const answer = lay.answer;
+    var y = r.y + 12;
     var dismissed = false;
 
-    // Pre-compute total card height so floating frosted glass renders cleanly beneath all content.
-    const step = draft.active;
-    const q = qs[step];
-    const qkey = b.keyId(key, try questionId(c.temp(), q, draft.active));
-    const slot = try draft.answers.getOrPut(state.allocator, qkey);
-    if (!slot.found_existing) slot.value_ptr.* = .{};
-    const answer = slot.value_ptr;
-    var question = try wrapped(c, b.fallback(q.question, q.header), width, 14.5, b.weight(620), false);
-    defer question.deinit();
-    const question_line_h = 14.5 * 1.4;
-    question.line_height = question_line_h * c.scale;
-    const question_h = question_line_h * b.num(question.metrics.line_count);
-    const last = step + 1 == qs.len;
-    const primary_label = if (last) f.s.tr("Submit answer", "提交回答") else f.s.tr("Next", "下一题");
-    const primary_w = 39 + try b.textWidth(c, primary_label, 12, b.weight(580));
-    const skip_label = f.s.tr("Skip", "跳过");
-    const skip_w = 22 + try b.textWidth(c, skip_label, 12, b.weight(580));
-    const prev_label = f.s.tr("Previous", "上一题");
-    const prev_w = if (step > 0) 39 + try b.textWidth(c, prev_label, 12, b.weight(580)) else 0;
-    const wrap_footer = skip_w + primary_w + prev_w + (if (step > 0) @as(f32, 12) else 6) > width;
     const async_text = f.s.tr("Agent keeps running in the background — reply anytime or skip.", "Agent 正在后台继续执行，可随时回复或跳过。");
     var async_lines = try wrapped(c, if (is_async) async_text else "", width, 11.5, .regular, false);
     defer async_lines.deinit();
-    const async_h = if (is_async) async_lines.metrics.height / c.scale + 9 else 0;
-    var est_h: f32 = 12 + 24 + 9 + async_h;
-    if (qs.len > 1) {
-        const columns = @min(qs.len, @as(usize, @intFromFloat(@max(1, @floor((width + 5) / 82)))));
-        est_h += 27 * b.num((qs.len + columns - 1) / columns);
-    }
-    est_h += question_h + 7;
-    for (q.options orelse &.{}) |opt| {
-        if (other(opt.label)) continue;
-        const lbl = optionLabel(opt.label);
-        est_h += try choiceHeight(f, width, lbl.text, opt.description, lbl.recommended) + 5;
-    }
-    const custom_p = if (customAllowed(q)) answer.customOpen(c) else 0;
-    if (customAllowed(q)) {
-        est_h += try choiceHeight(f, width, f.s.tr("Other / custom answer", "其他 / 自定义回答"), "", false) + 5;
-        est_h += 38.0 * custom_p;
-    }
-    est_h += 4 + 10 + 28 + 12;
-    if (wrap_footer) est_h += 34;
-    const card_h = draft.animatedHeight(c, width, est_h);
+    var question = try wrapped(c, b.fallback(q.question, q.header), width, 14.5, b.weight(620), false);
+    defer question.deinit();
+    question.line_height = lay.question_line_h * c.scale;
+
+    const card_h = draft.animatedHeight(c, width, lay.target_h);
     const card = rect(r.x, r.y, r.w, card_h);
     try approvalGlass(c, card, 14, b.ui.glass.floatingDockGlassBorder(p));
-    const resizing_card = @abs(card_h - est_h) > 0.5;
+    const resizing_card = @abs(card_h - lay.target_h) > 0.5;
     if (resizing_card) try c.scene.pushClip(c.pixels(card), 14 * c.scale);
     defer if (resizing_card) c.scene.popClip() catch unreachable;
-    try c.box(rect(x, y, 24, 24), 6, p.accent_surface);
-    try c.icon(.circle_help, rect(x + 5, y + 5, 14, 14), p.accent);
+
+    // Header: 24x24 circular accent icon badge matching ExitingCard & toolApproval
+    const icon_badge = rect(x, y, 24, 24);
+    try c.box(icon_badge, 12, p.accent_surface);
+    try c.icon(.circle_help, icon_badge.inset(.all(5)), p.accent);
     var right_edge = x + width;
     if (qs.len > 1) {
         const count = try std.fmt.allocPrint(c.temp(), "{d} / {d}", .{ step + 1, qs.len });
-        var digits = try c.text.layoutLines(c.temp(), count, .{ .px = 11.5 * c.scale, .weight = b.weight(550), .tnum = true }, 0, .none, false);
+        var digits = try c.text.layoutLines(c.temp(), count, .{ .px = 11.5 * c.scale, .weight = b.weight(560), .tnum = true }, 0, .none, false);
         defer digits.deinit();
         right_edge -= digits.metrics.width / c.scale;
         try digits.emitGlyphs(c.scene, right_edge * c.scale, (y + 12) * c.scale - digits.line_height / 2, p.text_muted);
-        right_edge -= 7;
+        right_edge -= 8;
     }
     if (expiry) |exp| {
         const ew = @min(width * 0.28, try b.textWidth(c, exp.label, 10.5, .medium) + 14);
-        if (right_edge - ew > x + 140) {
+        if (right_edge - ew > x + 130) {
             try b.w.badge(c, rect(right_edge - ew, y + 2, ew, 20), exp.label, exp.tone);
             right_edge -= ew + 6;
         }
@@ -1773,24 +2052,23 @@ fn paintQuestionsCard(
     if (is_async) {
         const async_lbl = f.s.tr("Non-blocking", "后台继续运行");
         const aw = @min(width * 0.28, try b.textWidth(c, async_lbl, 10.5, .medium) + 14);
-        if (right_edge - aw > x + 130) {
+        if (right_edge - aw > x + 120) {
             try b.w.badge(c, rect(right_edge - aw, y + 2, aw, 20), async_lbl, .info);
             right_edge -= aw + 6;
         }
     }
     const ask_title = if (is_async) f.s.tr("Async question", "异步提问") else f.s.tr("Input requested", "需要你的输入");
-    try c.labelWeight(rect(x + 31, y, @max(0, right_edge - x - 31), 24), ask_title, 13, b.weight(620), p.text, false);
-    y += 24 + 9;
+    try c.labelWeight(rect(icon_badge.right() + 9, y, @max(0, right_edge - icon_badge.right() - 11), 24), ask_title, 13.5, b.weight(620), p.text, false);
+    y += 24 + 10;
     if (is_async) {
         try async_lines.emitGlyphs(c.scene, x * c.scale, y * c.scale, p.text_muted);
-        y += async_h;
+        y += lay.async_h;
     }
     if (qs.len > 1) {
-        const theme = b.ui.theme;
-        const columns = @min(qs.len, @as(usize, @intFromFloat(@max(1, @floor((width + 5) / 82)))));
-        const tw = (width + 5) / b.num(columns) - 5;
+        const columns = lay.tabs_cols;
+        const tw = (width + 6) / b.num(columns) - 6;
         for (qs, 0..) |item, i| {
-            const tab = rect(x + b.num(i % columns) * (tw + 5), y + b.num(i / columns) * 27, tw, 23);
+            const tab = rect(x + b.num(i % columns) * (tw + 6), y + b.num(i / columns) * 31, tw, 26);
             const tab_id = b.w.childId(b.keyId(key, "tab"), i);
             const v = try c.control(tab_id, tab, true);
             if (v.clicked) draft.setStep(i, c);
@@ -1799,40 +2077,70 @@ fn paintQuestionsCard(
             const tab_bg = theme.mix(b.ui.glass.glassControlBg(p, v.hovered), p.accent_surface, tab_p);
             const idle_tab_bd = if (v.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
             const tab_bd = if (v.focused and c.focus_visible) p.focus else theme.mix(idle_tab_bd, theme.withAlpha(p.accent, 0.65), tab_p);
-            try c.border(tab, 11.5, tab_bg, tab_bd, 1);
+            try c.border(tab, 13, tab_bg, tab_bd, 1);
             const qid = try questionId(c.temp(), item, i);
             const is_ans = answered(draft, b.keyId(key, qid), item);
             const ans_p = try c.tweenInteractive(b.keyId(tab_id, "ans"), if (is_ans) 1.0 else 0.0, 0.20, .easeOutBack);
             if (ans_p > 0.01) {
                 const dot_first = c.scene.items.items.len;
                 const dot_clip = c.scene.clips.items.len;
-                const dot_r = rect(tab.x + 8, tab.y + 9, 5, 5);
-                try c.box(dot_r, 2.5, p.success);
+                const dot_r = rect(tab.x + 9, tab.y + (tab.h - 5.5) * 0.5, 5.5, 5.5);
+                try c.box(dot_r, 2.75, p.success);
                 const dot_sc: f32 = if (c.scheduler.reduce_motion) 1.0 else std.math.clamp(0.2 + 0.8 * ans_p, 0.2, 1.2);
-                c.scene.applyPoseAndOpacity(dot_first, dot_clip, 0, 0, dot_sc, dot_sc, (dot_r.x + 2.5) * c.scale, (dot_r.y + 2.5) * c.scale, std.math.clamp(ans_p, 0, 1));
+                c.scene.applyPoseAndOpacity(dot_first, dot_clip, 0, 0, dot_sc, dot_sc, (dot_r.x + 2.75) * c.scale, (dot_r.y + 2.75) * c.scale, std.math.clamp(ans_p, 0, 1));
             }
             const label = if (item.header.len > 0) item.header else try std.fmt.allocPrint(c.temp(), "{d}", .{i + 1});
-            try c.labelWeight(tab.inset(.{ .left = if (is_ans) 17 else 10, .right = 8 }), label, 11.5, if (is_active) .medium else .regular, theme.mix(p.text_muted, p.text, tab_p), false);
+            const left_pad = 10 + 8 * std.math.clamp(ans_p, 0, 1);
+            try c.labelWeight(tab.inset(.{ .left = left_pad, .right = 9 }), label, 11.5, if (is_active) .medium else .regular, theme.mix(p.text_muted, p.text, tab_p), false);
         }
-        y += 27 * b.num((qs.len + columns - 1) / columns);
+        y += lay.tabs_h;
     }
 
-    const footer_h: f32 = 10 + 28 + 12 + (if (wrap_footer) @as(f32, 34) else 0);
-    const footer_top = if (resizing_card) r.y + card_h - footer_h else 0;
-    const body_clipped = resizing_card and footer_top > y;
-    if (body_clipped) try c.scene.pushClip(c.pixels(rect(r.x, y, r.w, @max(0, footer_top - y))), 0);
+    const footer_top = r.y + card_h - lay.footer_h;
+    const body_top = y;
+    const body_avail = @max(0, footer_top - body_top - 4);
+    const body_max_scroll = @max(@as(f32, 0), lay.body_h - body_avail);
+    const body_scrollable = body_max_scroll > 0.5 and body_avail > 16;
+    const body_rect = rect(r.x + 1, body_top, @max(0, r.w - 2), body_avail);
+
+    var scroll_y: f32 = 0;
+    const old_wheel = c.layer.wheel;
+    const old_clip = c.layer.clip;
+    const old_hit_clip = c.layer.hit_clip;
+    if (body_scrollable) {
+        const body_scroll_id = b.keyId(key, "body.scroll");
+        c.layer.wheel = body_scroll_id;
+        try c.region(body_scroll_id, body_rect, false, .default);
+        const sres = try c.smoothScroll(body_scroll_id, &draft.body_scroll, body_max_scroll, .{
+            .hit_rect = body_rect,
+            .keyboard_page = body_avail,
+            .keyboard_line = 38,
+        });
+        scroll_y = sres.snapped;
+    } else {
+        draft.body_scroll = 0;
+    }
+    defer c.layer.wheel = old_wheel;
+
+    const body_clipped = (body_scrollable or resizing_card) and body_avail > 0;
+    if (body_clipped) {
+        c.layer.clip = old_clip.intersect(body_rect);
+        c.layer.hit_clip = c.layer.hitClip().intersect(body_rect);
+        try c.scene.pushClip(c.pixels(body_rect), 0);
+    }
     const body_first = c.scene.items.items.len;
     const body_clip = c.scene.clips.items.len;
     const step_p = draft.stepProgress(c);
 
-    try question.emitGlyphs(c.scene, x * c.scale, y * c.scale + (question.line_height - question.metrics.ascent - question.metrics.descent) / 2, p.text);
-    y += question_h + 7;
+    var by = body_top - scroll_y;
+    try question.emitGlyphs(c.scene, x * c.scale, by * c.scale + (question.line_height - question.metrics.ascent - question.metrics.descent) / 2, p.text);
+    by += lay.question_h + 9;
     const is_multi = multi(q);
     for (q.options orelse &.{}) |opt| {
         if (other(opt.label)) continue;
         const oid = b.keyId(qkey, opt.label);
         const label = optionLabel(opt.label);
-        const row = try choice(f, rect(x, y, width, 0), oid, label.text, opt.description, label.recommended, is_multi, answer.selected.contains(oid));
+        const row = try choice(f, rect(x, by, width, 0), oid, label.text, opt.description, label.recommended, is_multi, answer.selected.contains(oid));
         if (row.clicked) {
             if (!is_multi) {
                 answer.selected.clearRetainingCapacity();
@@ -1842,59 +2150,81 @@ fn paintQuestionsCard(
             if (!is_multi or !answer.selected.remove(oid)) try answer.selected.put(state.allocator, oid, {});
             c.requestFrame();
         }
-        y += row.height + 5;
+        by += row.height + 6;
     }
+    var input_submitted = false;
     if (customAllowed(q)) {
         const input = b.keyId(qkey, "custom-input");
-        const row = try choice(f, rect(x, y, width, 0), b.keyId(qkey, "custom-choice"), f.s.tr("Other / custom answer", "其他 / 自定义回答"), "", false, is_multi, answer.custom);
-        if (row.clicked) {
-            answer.custom = !answer.custom;
-            if (answer.custom) {
-                if (!is_multi) answer.selected.clearRetainingCapacity();
-                c.layout.focused = input;
+        if (!lay.direct_input) {
+            const row = try choice(f, rect(x, by, width, 0), b.keyId(qkey, "custom-choice"), f.s.tr("Other / custom answer", "其他 / 自定义回答"), "", false, is_multi, answer.custom);
+            if (row.clicked) {
+                answer.custom = !answer.custom;
+                if (answer.custom) {
+                    if (!is_multi) answer.selected.clearRetainingCapacity();
+                    c.layout.focused = input;
+                    if (body_scrollable) draft.body_scroll = body_max_scroll + 40;
+                }
+                c.requestFrame();
             }
-            c.requestFrame();
+            by += row.height + 6;
         }
-        y += row.height + 5;
-        if (custom_p > 0.01) {
+        if (lay.custom_p > 0.01) {
             if (answer.custom and answer.editor == null) answer.editor = try Editor.init(state.allocator, .{ .multiline = false });
-            const slot_h = 38.0 * custom_p;
+            const slot_h = 40.0 * lay.custom_p;
             if (answer.editor != null) {
-                const anim_clip = custom_p < 0.995;
-                if (anim_clip) try c.scene.pushClip(c.pixels(rect(x, y, width, slot_h)), 8 * c.scale);
+                const anim_clip = lay.custom_p < 0.995;
+                const field_h: f32 = 34;
+                if (anim_clip) try c.scene.pushClip(c.pixels(rect(x, by, width, slot_h)), b.w.ControlMetrics.radius(field_h) * c.scale);
                 defer if (anim_clip) c.scene.popClip() catch unreachable;
                 const saved_events = c.events;
                 if (!answer.custom) c.events = .empty;
                 defer c.events = saved_events;
                 const field_first = c.scene.items.items.len;
                 const field_clip = c.scene.clips.items.len;
-                const field_rect = rect(x, y, width, 32);
+                const field_rect = rect(x, by, width, field_h);
                 const placeholder = f.s.tr("Type your answer…", "输入你的回答…");
                 if (q.secret or q.isSecret) {
-                    try secretInput(c, input, field_rect, &answer.editor.?, placeholder);
+                    if (try secretInput(c, input, field_rect, &answer.editor.?, placeholder)) input_submitted = true;
                 } else {
-                    _ = try b.w.textInput(c, input, field_rect, &answer.editor.?, .{ .placeholder = placeholder });
+                    const res = try b.w.textInput(c, input, field_rect, &answer.editor.?, .{ .placeholder = placeholder });
+                    if (res.submitted) input_submitted = true;
                 }
                 if (anim_clip) {
-                    const dy = if (c.scheduler.reduce_motion) @as(f32, 0) else -(1.0 - custom_p) * 6.0 * c.scale;
-                    c.scene.applyPoseAndOpacity(field_first, field_clip, 0, dy, 1, 1, 0, 0, std.math.clamp(custom_p, 0, 1));
+                    const dy = if (c.scheduler.reduce_motion) @as(f32, 0) else -(1.0 - lay.custom_p) * 6.0 * c.scale;
+                    c.scene.applyPoseAndOpacity(field_first, field_clip, 0, dy, 1, 1, 0, 0, std.math.clamp(lay.custom_p, 0, 1));
                 }
             }
-            y += slot_h;
+            by += slot_h;
         }
     }
     if (step_p < 0.999) {
-        const tx = if (c.scheduler.reduce_motion) @as(f32, 0) else (1.0 - step_p) * 16.0 * draft.step_dir * c.scale;
-        const op = std.math.clamp(0.15 + 0.85 * step_p, 0.15, 1.0);
-        c.scene.applyPoseAndOpacity(body_first, body_clip, tx, 0, 1, 1, 0, 0, op);
+        const op = std.math.clamp(0.16 + (step_p / 0.62) * 0.84, 0.16, 1.0);
+        if (c.scheduler.reduce_motion) {
+            c.scene.applyPoseAndOpacity(body_first, body_clip, 0, 0, 1, 1, 0, 0, op);
+        } else {
+            const sc: f32 = 0.970 + 0.030 * step_p;
+            const tx = (1.0 - step_p) * 6.0 * draft.step_dir * c.scale;
+            const px = (body_rect.x + body_rect.w * (0.5 + 0.14 * draft.step_dir)) * c.scale;
+            const py = (body_rect.y + body_rect.h * 0.45) * c.scale;
+            c.scene.applyPoseAndOpacity(body_first, body_clip, tx, 0, sc, sc, px, py, op);
+        }
     }
-    if (body_clipped) try c.scene.popClip();
+    if (body_clipped) {
+        try c.scene.popClip();
+        c.layer.clip = old_clip;
+        c.layer.hit_clip = old_hit_clip;
+    }
+    if (body_scrollable) {
+        if (scroll_y > 1) try c.box(rect(x, body_top, width, 1), 0, theme.withAlpha(p.border_subtle, 0.72));
+        try paintThinScrollbar(c, body_rect, scroll_y, lay.body_h);
+    }
 
-    y = if (resizing_card) footer_top else y + 4;
-    try c.box(rect(x, y, width, 1), 0, p.border_subtle);
+    y = footer_top;
+    try c.box(rect(x, y, width, 1), 0, theme.withAlpha(p.border_subtle, 0.72));
     y += 10;
+    const btn_h: f32 = 30;
     var forget_draft = false;
-    if (try askAction(c, b.keyId(key, "decline"), rect(x, y, skip_w, 28), skip_label, null, false, true)) {
+    if (try askAction(c, b.keyId(key, "decline"), rect(x, y, lay.skip_w, btn_h), lay.skip_label, null, false, true)) {
         const skip_detail = firstLineCompact(b.fallback(q.header, q.question));
         switch (mode) {
             .approval => |ap| {
@@ -1910,14 +2240,16 @@ fn paintQuestionsCard(
             },
         }
     }
-    if (wrap_footer) y += 34;
-    const primary_x = x + width - primary_w;
-    if (step > 0 and try askAction(c, b.keyId(key, "prev"), rect(primary_x - 6 - prev_w, y, prev_w, 28), prev_label, .chevron_left, false, !forget_draft)) {
+    if (lay.wrap_footer) y += 36;
+    const primary_x = x + width - lay.primary_w;
+    if (step > 0 and try askAction(c, b.keyId(key, "prev"), rect(primary_x - 8 - lay.prev_w, y, lay.prev_w, btn_h), lay.prev_label, .chevron_left, false, !forget_draft)) {
         draft.setStep(step - 1, c);
     }
-    const action_key = if (last) b.keyId(key, "submit") else b.keyId(key, "next");
-    if (try askAction(c, action_key, rect(primary_x, y, primary_w, 28), primary_label, if (last) .check else .chevron_right, true, !dismissed and !forget_draft and answered(draft, qkey, q))) {
-        if (last) {
+    const action_key = if (lay.last) b.keyId(key, "submit") else b.keyId(key, "next");
+    const can_advance = !dismissed and !forget_draft and answered(draft, qkey, q);
+    const advance_clicked = try askAction(c, action_key, rect(primary_x, y, lay.primary_w, btn_h), lay.primary_label, if (lay.last) .check else .chevron_right, true, can_advance);
+    if (can_advance and (advance_clicked or input_submitted)) {
+        if (lay.last) {
             const choices = try choiceLines(c.temp(), qs, key, draft);
             const confirm_detail = try std.mem.join(c.temp(), " · ", choices);
             switch (mode) {
@@ -1930,16 +2262,22 @@ fn paintQuestionsCard(
                 .async_event => |event| {
                     const formatted = try formatAnswersText(c.temp(), qs, key, draft);
                     if (formatted.len > 0) {
+                        const thread_id = b.fallback(f.thread.ID, f.store.active_thread);
+                        try state.submitted.ensureUnusedCapacity(state.allocator, 1);
                         try f.emit(.{ .answer_async_ask = .{
-                            .ThreadID = f.thread.ID,
+                            .ThreadID = thread_id,
                             .RunID = if (f.run) |run| run.ID else "",
                             .Text = formatted,
                             .AskReply = .{ .QuestionID = event.ID, .QuestionSeq = event.Seq, .Choices = choices },
                         } });
+                        const submitted = state.drafts.fetchRemove(id).?.value;
+                        if (state.submitted.fetchPutAssumeCapacity(b.keyId(id, thread_id), submitted)) |prev| {
+                            var old = prev.value;
+                            old.deinit(state.allocator);
+                        }
+                        try state.beginExit(c, id, .submitted, card_h, f.s.tr("Sending answer…", "正在提交回答…"), confirm_detail);
+                        dismissed = true;
                     }
-                    try state.beginExit(c, id, .submitted, card_h, f.s.tr("Answer submitted", "已提交回答"), confirm_detail);
-                    forget_draft = true;
-                    dismissed = true;
                 },
             }
         } else {
@@ -1969,6 +2307,44 @@ test "formatExpiry pads seconds without a signed plus prefix" {
     state.language = .zh_CN;
     const zh_hr = (try formatExpiry(alloc, &state, "2026-12-15T05:33:00Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
     try std.testing.expectEqualStrings("剩余 1 小时 00 分 00 秒", zh_hr.label);
+}
+
+test "question footer reserves the full label plus glyph and insets at fractional scales" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "ask-footer");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    const ap = b.p.Approval{
+        .ID = "footer",
+        .Digest = "d",
+        .Method = "item/tool/requestUserInput",
+        .Summary =
+        \\{"questions":[{"question":"Pick one","options":[{"label":"Yes"}]},{"question":"Confirm","options":[{"label":"OK"}]}]}
+        ,
+    };
+    const id = b.keyId(b.id("ask"), ap.ID);
+    const key = b.keyId(id, ap.Digest);
+    const state = &work.timeline.ask;
+    const draft = try state.get(id, key);
+    for ([_]f32{ 1, 1.25, 1.5, 2 }) |scale| {
+        try c.beginFrame(1600, 1100, scale, scale);
+        const qs = try questions(c.temp(), ap.Summary);
+        for (0..2) |lang| {
+            work.language = if (lang == 0) .zh_CN else .en;
+            for (0..2) |step| {
+                draft.active = step;
+                const lay = try computeQuestionsLayout(&f, state, draft, 420, 340, key, qs, false);
+                try std.testing.expect(lay.primary_w - 2 * 13 - 13 - 5.5 >= try b.textWidth(c, lay.primary_label, 12.5, b.weight(600)));
+                if (step > 0) try std.testing.expect(lay.prev_w - 2 * 13 - 13 - 5.5 >= try b.textWidth(c, lay.prev_label, 12, b.weight(560)));
+                try std.testing.expect(lay.skip_w + lay.primary_w + lay.prev_w + 16 <= lay.width);
+            }
+        }
+        _ = try c.finishFrame(false);
+    }
 }
 
 test "human approval and question cards remain idle throughout a running turn" {
@@ -2201,6 +2577,17 @@ test "submitting a nonblocking choice sends the full context and a display-only 
             try std.testing.expectEqualStrings("ask-9", answer.AskReply.?.QuestionID);
             try std.testing.expectEqual(9, answer.AskReply.?.QuestionSeq);
             try std.testing.expectEqualStrings("macOS", answer.AskReply.?.Choices[0]);
+            try std.testing.expectEqual(1, state.timeline.ask.submitted.count());
+            state.timeline.ask.retainPending(&.{}, &.{});
+            state.timeline.ask.finishAnswer("t1", asyncDraftId(question), false);
+            try state.timeline.ask.restoreAnswer("different", asyncDraftId(question));
+            try std.testing.expectEqual(1, state.timeline.ask.submitted.count());
+            state.timeline.ask.retainPending(&.{}, &.{});
+            try state.timeline.ask.restoreAnswer("t1", asyncDraftId(question));
+            try std.testing.expectEqual(0, state.timeline.ask.submitted.count());
+            try std.testing.expect(!state.timeline.ask.hasExiting());
+            const restored = state.timeline.ask.drafts.getPtr(asyncDraftId(question)).?;
+            try std.testing.expectEqualStrings(answer.Text, try formatAnswersText(c.temp(), try parseAsyncQuestions(c.temp(), question), key, restored));
         }
         _ = try c.finishFrame(false);
     }
@@ -2309,5 +2696,126 @@ test "copyTruncated respects UTF-8 boundaries and clearTransient resets animatio
     try std.testing.expect(!asks.hasExiting());
     try std.testing.expect(!asks.isAnimating());
     try std.testing.expect(!asks.isOptimisticallyHidden(42, 99, c.now));
+    _ = try c.finishFrame(false);
+}
+
+test "toolApproval measure matches paint for foreground CUA, long commands and diffs" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "ask-tool-parity");
+    defer store.deinit();
+    store.connected = true;
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var asks = AskState.init(a);
+    defer asks.deinit();
+    var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{}, .thread = .{ .ID = "t1" } };
+
+    const long_cmd = "{\"command\":\"echo 1\\necho 2\\necho 3\\necho 4\\necho 5\\necho 6\\necho 7\\necho 8\\necho 9\\necho 10\\necho 11\\necho 12\\necho 13\\necho 14\\necho 15\\necho 16\\necho 17\\necho 18\"}";
+    const diff_payload = "{\"file_path\":\"src/app.zig\",\"diff\":\"diff --git a/src/app.zig b/src/app.zig\\n--- a/src/app.zig\\n+++ b/src/app.zig\\n@@ -1,3 +1,4 @@\\n const std = @import(\\\"std\\\");\\n-const old = 1;\\n+const new = 2;\\n+const more = 3;\\n\"}";
+    const cases = [_]b.p.Approval{
+        .{ .ID = "fg", .Digest = "d1", .Method = "computer.foreground", .Summary = "bring_to_front · Kephal (PID 42)" },
+        .{ .ID = "cmd", .Digest = "d2", .Method = "shell", .Summary = long_cmd },
+        .{ .ID = "dif", .Digest = "d3", .Method = "edit_file", .Summary = diff_payload },
+    };
+    for (cases, 0..) |ap, i| {
+        try c.beginFrame(640, 480, 1, 1.0 + @as(f64, @floatFromInt(i)));
+        const measured = try measureApprovalBounded(&frame, &asks, 520, 260, ap);
+        const painted = try paintApproval(&frame, &asks, rect(20, 20, 520, 260), ap);
+        try std.testing.expectApproxEqAbs(measured, painted, 0.5);
+        // Long command stays capped within the card budget so Approve/Decline buttons remain visible.
+        if (i == 1) try std.testing.expect(painted <= 260.5);
+        _ = try c.finishFrame(false);
+    }
+}
+
+test "tall question card pins footer within max_h and zero-option question submits on Enter" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "ask-scroll-direct");
+    defer store.deinit();
+    store.connected = true;
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var asks = AskState.init(a);
+    defer asks.deinit();
+    var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{}, .thread = .{ .ID = "t1" } };
+
+    // 1. Tall 6-option card bounded by max_h=220 keeps header & footer pinned and scrollable.
+    const tall = b.p.Approval{
+        .ID = "tall",
+        .Digest = "d1",
+        .Method = "item/tool/requestUserInput",
+        .Summary =
+        \\{"questions":[{"id":"q1","question":"Pick an option","options":[
+        \\{"label":"Option 1 (Recommended)","description":"First detailed description"},
+        \\{"label":"Option 2","description":"Second detailed description"},
+        \\{"label":"Option 3","description":"Third detailed description"},
+        \\{"label":"Option 4","description":"Fourth detailed description"},
+        \\{"label":"Option 5","description":"Fifth detailed description"},
+        \\{"label":"Option 6","description":"Sixth detailed description"}]}]}
+        ,
+    };
+    const tall_id = b.keyId(b.id("ask"), tall.ID);
+    const tall_key = b.keyId(tall_id, tall.Digest);
+    try c.beginFrame(640, 480, 1, 1.0);
+    const measured = try measureApprovalBounded(&frame, &asks, 500, 220, tall);
+    const painted = try paintApproval(&frame, &asks, rect(20, 20, 500, 220), tall);
+    try std.testing.expectApproxEqAbs(measured, painted, 0.5);
+    try std.testing.expect(painted <= 220.5);
+    var found_submit = false;
+    var found_decline = false;
+    for (c.layer.regions.items) |reg| {
+        if (reg.hit.id == b.keyId(tall_key, "submit")) {
+            found_submit = true;
+            try std.testing.expect(reg.hit.rect.bottom() <= 20 + painted);
+            try std.testing.expect(reg.hit.rect.y >= 20);
+        } else if (reg.hit.id == b.keyId(tall_key, "decline")) {
+            found_decline = true;
+            try std.testing.expect(reg.hit.rect.bottom() <= 20 + painted);
+        }
+    }
+    try std.testing.expect(found_submit and found_decline);
+    _ = try c.finishFrame(false);
+
+    // 2. Zero-option free-text question opens direct input immediately at 0 FPS and submits on Enter.
+    const open_q = b.p.Approval{
+        .ID = "free",
+        .Digest = "d2",
+        .Method = "item/tool/requestUserInput",
+        .Summary = "{\"questions\":[{\"id\":\"ver\",\"question\":\"Target release version?\"}]}",
+    };
+    const free_id = b.keyId(b.id("ask"), open_q.ID);
+    const free_key = b.keyId(free_id, open_q.Digest);
+    const q_key = b.keyId(free_key, "ver");
+    const input_id = b.keyId(q_key, "custom-input");
+    const toggle_id = b.keyId(q_key, "custom-choice");
+
+    try c.beginFrame(640, 480, 1, 2.0);
+    _ = try paintApproval(&frame, &asks, rect(20, 20, 500, 0), open_q);
+    var saw_input = false;
+    var saw_toggle = false;
+    for (c.layer.regions.items) |reg| {
+        if (reg.hit.id == input_id) saw_input = true;
+        if (reg.hit.id == toggle_id) saw_toggle = true;
+    }
+    try std.testing.expect(saw_input);
+    try std.testing.expect(!saw_toggle);
+    try std.testing.expect(!c.needsFrame());
+    _ = try c.finishFrame(false);
+
+    // Type text and hit Enter -> immediately submits answer_ask_user.
+    try c.beginFrame(640, 480, 1, 2.016);
+    c.layout.focused = input_id;
+    try c.events.append(c.temp(), .{ .target = input_id, .input = .{ .text = "v2.4.0" } });
+    try c.events.append(c.temp(), .{ .target = input_id, .input = .{ .key = .{ .code = .enter } } });
+    _ = try paintApproval(&frame, &asks, rect(20, 20, 500, 0), open_q);
+    var submitted_free = false;
+    for (frame.actions.items) |act| {
+        if (act == .answer_ask_user) submitted_free = true;
+    }
+    try std.testing.expect(submitted_free);
     _ = try c.finishFrame(false);
 }
