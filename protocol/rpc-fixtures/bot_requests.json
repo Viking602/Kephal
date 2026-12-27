@@ -44,6 +44,15 @@
     }
   },
   {
+    "method": "bot.send",
+    "params": {
+      "bot_id": "bot_review",
+      "conversation_id": "history_review",
+      "client_id": "send_2",
+      "text": "Only change the label in label.txt."
+    }
+  },
+  {
     "method": "bot.routine",
     "params": {
       "bot_id": "bot_review", "conversation_id": "history_review", "client_id": "schedule_1",

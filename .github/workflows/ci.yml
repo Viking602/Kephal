@@ -312,6 +312,46 @@ jobs:
           test "golden fixtures decode cleanly into Zig protocol structs" {
               const a = std.testing.allocator;
 
+              const operations = try protocol.parse(struct {
+                  query: protocol.RuntimeAuthStatusParams,
+                  auth: protocol.AuthStatusResponse,
+                  install: protocol.InstallStatusResponse,
+              }, a, @embedFile("runtime_operations"));
+              defer operations.deinit();
+              try std.testing.expect(operations.value.query.IncludeFinished);
+              const auth_jobs = operations.value.auth.jobs.?.map;
+              try std.testing.expectEqualStrings("succeeded", auth_jobs.get("codex").?.state);
+              try std.testing.expectEqual(1, auth_jobs.get("pi").?.exit_code.?);
+              const installs = operations.value.install.jobs.?.map;
+              try std.testing.expectEqualStrings("downloading", installs.get("claude").?.stage);
+              try std.testing.expectEqual(1048576, installs.get("claude").?.downloaded_bytes);
+              try std.testing.expectEqual(4194304, installs.get("claude").?.total_bytes);
+              try std.testing.expectEqual(429, installs.get("agy").?.http_status);
+              try std.testing.expectEqual(23, installs.get("dim").?.exit_code.?);
+
+              const transfer = try protocol.parse(struct {
+                  status: protocol.BrowserStatusParams,
+                  handoff: protocol.BrowserHandoff,
+                  return_control: protocol.BrowserReturnControl,
+                  agent_control: protocol.BrowserAgentControl,
+                  take_control: protocol.BrowserTakeControl,
+                  stop_task: protocol.BrowserStopTask,
+              }, a, @embedFile("browser_handoff"));
+              defer transfer.deinit();
+              try std.testing.expect(transfer.value.status.handoff_only);
+              try std.testing.expectEqualStrings(transfer.value.status.thread_id, transfer.value.return_control.thread_id);
+              try std.testing.expectEqualStrings(transfer.value.handoff.id, transfer.value.return_control.handoff_id);
+              try std.testing.expectEqual(7, transfer.value.handoff.tab_id);
+              try std.testing.expectEqual(9, transfer.value.return_control.tab_id);
+              try std.testing.expectEqualStrings("run-browser", transfer.value.handoff.run_id);
+              try std.testing.expectEqualStrings(transfer.value.handoff.run_id, transfer.value.agent_control.run_id);
+              try std.testing.expectEqualStrings(transfer.value.agent_control.id, transfer.value.take_control.handoff_id);
+              try std.testing.expectEqual(transfer.value.return_control.tab_id, transfer.value.agent_control.tab_id);
+              try std.testing.expectEqualStrings(transfer.value.status.thread_id, transfer.value.take_control.thread_id);
+              try std.testing.expectEqualStrings(transfer.value.status.thread_id, transfer.value.stop_task.thread_id);
+              try std.testing.expectEqualStrings(transfer.value.agent_control.id, transfer.value.stop_task.handoff_id);
+              try std.testing.expectEqual(transfer.value.agent_control.tab_id, transfer.value.stop_task.tab_id);
+
               const answer = try protocol.parse(protocol.TextParams, a, @embedFile("ask_reply"));
               defer answer.deinit();
               const entry = try protocol.parse(protocol.Entry, a, @embedFile("ask_reply"));
@@ -409,13 +449,15 @@ jobs:
           zig test \
             --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
             --dep bot_state --dep bot_requests --dep ask_reply --dep assistant_phases --dep run_retry --dep history --dep history_compact \
-            --dep history_forward --dep history_summary --dep history_codex_child \
+            --dep history_forward --dep history_summary --dep history_codex_child --dep browser_handoff --dep runtime_operations \
             -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
             -Mshared=shared/src/mod.zig \
             -Mconnect_info=protocol/rpc-fixtures/connect_info.json \
             -Mupdater_status=protocol/rpc-fixtures/updater_status.json \
             -Mcomputer_status=protocol/rpc-fixtures/computer_status.json \
+            -Mruntime_operations=protocol/rpc-fixtures/runtime_operations.json \
+            -Mbrowser_handoff=protocol/rpc-fixtures/browser_handoff.json \
             -Msettings_v2=protocol/rpc-fixtures/settings-v2.json \
             -Mbot_state=protocol/rpc-fixtures/bot_state.json \
             -Mask_reply=protocol/rpc-fixtures/ask_reply.json \

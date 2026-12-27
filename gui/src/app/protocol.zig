@@ -12,6 +12,12 @@ pub const BotDispatch = wire.BotDispatch;
 pub const BotState = wire.BotState;
 pub const BotRequest = wire.BotRequest;
 pub const TurnReply = wire.TurnReply;
+pub const BrowserHandoff = wire.BrowserHandoff;
+pub const BrowserAgentControl = wire.BrowserAgentControl;
+pub const BrowserTakeControl = wire.BrowserTakeControl;
+pub const BrowserStopTask = wire.BrowserStopTask;
+pub const BrowserStatusParams = wire.BrowserStatusParams;
+pub const BrowserReturnControl = wire.BrowserReturnControl;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;
 pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always, .duplicate_field_behavior = .use_last };
@@ -146,6 +152,7 @@ pub const ProjectIcon = struct {
 pub const Thread = struct {
     ID: String = "",
     ProjectID: String = "",
+    ParentThreadID: String = "",
     Title: String = "",
     Runtime: String = "",
     Model: String = "",
@@ -345,13 +352,32 @@ pub const DaemonEvent = struct {
     timestamp: String = "",
 };
 
+/// Compact identity for retained UI rows. Wire fields remain strings.
+pub const RuntimeBrand = enum(u8) {
+    unknown,
+    agy,
+    claude,
+    codex,
+    dim,
+    pi,
+    opencode,
+
+    pub fn parse(raw: String) RuntimeBrand {
+        const name = std.mem.trim(u8, raw, " \t\r\n");
+        inline for (.{ .{ "agy", "antigravity", "gemini" }, .{ "claude", "claude code" }, .{ "codex", "openai" }, .{ "dim", "dimagent" }, .{ "pi", "pi coding agent" }, .{ "opencode", "oc" } }) |aliases| {
+            inline for (aliases) |alias| if (std.ascii.eqlIgnoreCase(name, alias)) return @field(RuntimeBrand, aliases[0]);
+        }
+        return .unknown;
+    }
+
+    pub fn id(brand: RuntimeBrand) String {
+        return if (brand == .unknown) "" else @tagName(brand);
+    }
+};
+
 /// Empty means that the input does not identify a built-in runtime.
 pub fn canonicalRuntimeId(raw: String) String {
-    const name = std.mem.trim(u8, raw, " \t\r\n");
-    inline for (.{ .{ "agy", "antigravity", "gemini" }, .{ "claude", "claude code" }, .{ "codex", "openai" }, .{ "dim", "dimagent" }, .{ "pi", "pi coding agent" }, .{ "opencode", "oc" } }) |aliases| {
-        inline for (aliases) |alias| if (std.ascii.eqlIgnoreCase(name, alias)) return aliases[0];
-    }
-    return "";
+    return RuntimeBrand.parse(raw).id();
 }
 
 /// Canonical agents eligible for third-party custom providers: every agent except `agy`.
@@ -1108,6 +1134,7 @@ pub const AuthStatusResponse = struct {
 };
 
 pub const AuthJob = struct {
+    exit_code: ?i32 = null,
     runtime: String = "",
     provider: String = "",
     action: String = "",
@@ -1917,18 +1944,8 @@ pub const InstallOption = struct {
     recommended: bool = false,
 };
 
-pub const InstallJob = struct {
-    runtime: String = "",
-    method: String = "",
-    action: String = "",
-    state: String = "",
-    message: String = "",
-    output: String = "",
-    binary_path: String = "",
-    version: String = "",
-    started_at: String = "",
-    finished_at: String = "",
-};
+pub const InstallJob = wire.RuntimeInstallJob;
+pub const RuntimeAuthStatusParams = wire.RuntimeAuthStatusParams;
 
 pub const InstallStatusResponse = struct {
     jobs: ?Map(InstallJob) = null,

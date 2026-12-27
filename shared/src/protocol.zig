@@ -8,6 +8,66 @@ pub const String = []const u8;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;
 
+pub const RuntimeAuthStatusParams = struct {
+    IncludeFinished: bool = false,
+};
+
+pub const RuntimeInstallJob = struct {
+    runtime: String = "",
+    method: String = "",
+    action: String = "",
+    state: String = "",
+    stage: String = "",
+    downloaded_bytes: u64 = 0,
+    total_bytes: u64 = 0,
+    http_status: u16 = 0,
+    exit_code: ?i32 = null,
+    message: String = "",
+    output: String = "",
+    binary_path: String = "",
+    version: String = "",
+    started_at: String = "",
+    finished_at: String = "",
+};
+
+/// When the pane is hidden, skip the entire tab list unless this thread
+/// needs to show a pending transfer. An empty result is JSON null.
+pub const BrowserStatusParams = struct {
+    thread_id: String = "",
+    handoff_only: bool = false,
+};
+
+/// Desktop-only state. The same request appears on every tab in the thread.
+/// tab_id identifies the tab to reveal when the request first arrives.
+pub const BrowserHandoff = struct {
+    id: String,
+    tab_id: u64,
+    reason: String,
+    /// Empty for a standalone MCP client or a restored, pinned tab.
+    run_id: String = "",
+    taken_over: bool = false,
+};
+
+/// Acknowledgement for the native overlay. No user instruction survives a return.
+pub const BrowserAgentControl = struct {
+    id: String,
+    tab_id: u64,
+    run_id: String = "",
+};
+
+/// The user may finish on another tab in the same thread.
+pub const BrowserReturnControl = struct {
+    thread_id: String,
+    handoff_id: String,
+    tab_id: u64,
+};
+
+/// A takeover must still refer to the transfer that the desktop displayed.
+pub const BrowserTakeControl = BrowserReturnControl;
+
+/// End the displayed browser transfer only. No agent run ID is accepted.
+pub const BrowserStopTask = BrowserReturnControl;
+
 // Shared with the desktop to validate partial settings updates before saving.
 pub const ServiceTierOption = struct {
     tier: String = "",
@@ -121,7 +181,7 @@ pub const BotMessage = struct {
     routine_id: String = "",
     routine_name: String = "",
     scheduled_for: i64 = 0,
-    role: String = "",
+    role: String = "", // Both user and steer are chat messages. turn_id groups related work.
     content: String = "",
     tool: String = "",
     status: String = "",
@@ -185,7 +245,7 @@ pub const BotState = struct {
     dispatches: []const BotDispatch = &.{},
     busy: bool = false,
     active_message: String = "",
-    queued: usize = 0,
+    queued: usize = 0, // Background prompts waiting for a worker, separate from live chat.
     approval: ?BotApproval = null,
     test_result: String = "",
 };
@@ -205,7 +265,7 @@ pub const BotRequest = struct {
     project_id: String = "",
     thread_id: String = "",
     agent: String = "",
-    run_id: String = "",
+    run_id: String = "", // Omit for bot.send. A supplied ID strictly guards active_message.
 };
 
 pub const TitleGeneratorConfig = struct {

@@ -1,0 +1,17 @@
+{
+  "query": { "IncludeFinished": true },
+  "auth": {
+    "jobs": {
+      "codex": { "runtime": "codex", "action": "login", "state": "succeeded" },
+      "pi": { "runtime": "pi", "provider": "example", "action": "logout", "state": "failed", "message": "Timeout", "exit_code": 1 }
+    }
+  },
+  "install": {
+    "jobs": {
+      "claude": { "runtime": "claude", "action": "update", "state": "running", "stage": "downloading", "downloaded_bytes": 1048576, "total_bytes": 4194304 },
+      "agy": { "runtime": "agy", "action": "install", "state": "failed", "stage": "release", "message": "ReleaseUnavailable", "http_status": 429 },
+      "dim": { "runtime": "dim", "action": "update", "state": "failed", "stage": "installing", "message": "CommandFailed", "exit_code": 23 }
+    },
+    "options": {}
+  }
+}
