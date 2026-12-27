@@ -128,7 +128,7 @@ pub const Cache = struct {
     before: i64,
     count: usize = 0,
     index: ?Index = null,
-    strings: std.heap.ArenaAllocator,
+    strings: @import("store.zig").EntryArena,
     rows: std.ArrayList(p.Entry) = .empty,
 
     original_open: bool = false,
@@ -203,7 +203,7 @@ pub const Cache = struct {
     pub fn fromDetail(a: Allocator, before: i64, bytes: []const u8) !*Cache {
         const self = try init(a, before);
         errdefer self.release();
-        const detail = try timeline_json.parseLeaky(p.History, self.strings.allocator(), bytes, p.parse_options);
+        const detail = try timeline_json.parseLeaky(p.History, self.strings.small.allocator(), bytes, p.parse_options);
         const entries = detail.Entries orelse &.{};
         if (entries.len != 1) return error.InvalidHistoryCount;
         if ((detail.Before orelse before) != before or entries[0].Seq != before - 1 or
@@ -326,14 +326,14 @@ const Builder = struct {
     }
 
     fn own(self: *Builder, row: p.Entry) !p.Entry {
-        const a = self.cache.strings.allocator();
+        const a = self.cache.strings.small.allocator();
         var dst: p.Entry = undefined;
         inline for (@typeInfo(p.Entry).@"struct".field_names) |name| {
             const value = @field(row, name);
             if (comptime @TypeOf(value) == []const u8) {
                 @field(dst, name) = if (value.len == 0) "" else if (std.mem.eql(u8, name, "ID") or
                     (value.len < 256 and (std.mem.eql(u8, name, "Text") or std.mem.eql(u8, name, "Title"))))
-                    try a.dupe(u8, value)
+                    try self.cache.strings.dupe(value)
                 else
                     try self.intern(value);
             } else {
@@ -345,7 +345,7 @@ const Builder = struct {
 
     fn intern(self: *Builder, bytes: []const u8) ![]const u8 {
         const key = try self.strings.getOrPut(self.cache.allocator, bytes);
-        if (!key.found_existing) key.key_ptr.* = try self.cache.strings.allocator().dupe(u8, bytes);
+        if (!key.found_existing) key.key_ptr.* = try self.cache.strings.dupe(bytes);
         return key.key_ptr.*;
     }
 };

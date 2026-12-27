@@ -53,6 +53,16 @@ pub const VirtualList = struct {
         return self.rows.items.len;
     }
 
+    /// Reset the scroll state as well as the measurements. A short list can
+    /// reuse its storage on the next bind without pinning a long list's tree.
+    pub fn clear(self: *VirtualList, max_retained_rows: usize) void {
+        if (self.rows.capacity > max_retained_rows)
+            self.rows.clearAndFree(self.allocator)
+        else
+            self.rows.clearRetainingCapacity();
+        self.adjustAfterMutation(0);
+    }
+
     fn lowBit(n: usize) usize {
         return n & (0 -% n);
     }
@@ -650,6 +660,24 @@ test "scrollbar respects padding, minimum thumb, grab offset, track jump and fad
     try std.testing.expect(list.tick(0.65));
     try std.testing.expect(list.scrollbar_alpha > 0 and list.scrollbar_alpha < 1);
     try std.testing.expect(!list.tick(0.15));
+}
+
+test "clearing the list releases oversized trees and preserves short-list capacity" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setStickToBottom(true);
+    try list.setItemCount(4096);
+    try std.testing.expect(list.scroll_y > 0);
+    list.clear(128);
+    try std.testing.expectEqual(0, list.rows.capacity);
+    try std.testing.expectEqual(0, list.scroll_y);
+    try list.setItemCount(5);
+    const capacity = list.rows.capacity;
+    list.clear(128);
+    try std.testing.expectEqual(capacity, list.rows.capacity);
+    try std.testing.expectEqual(0, list.itemCount());
+    try list.setItemCount(1);
+    try std.testing.expectEqual(list.estimated_height, list.totalHeight());
 }
 
 test "100k variable-height rows: exact windows against an independent prefix array and timed queries" {

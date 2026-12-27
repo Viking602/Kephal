@@ -513,6 +513,7 @@ const Wic = struct {
     extern "ole32" fn CoUninitialize() callconv(.winapi) void;
 
     const Guid = std.os.windows.GUID;
+    const pbgra = Guid.parse("{6fddc324-4e03-4bfe-b185-3d77768dc90f}");
     const prgba = Guid.parse("{3cc4a650-a527-4d37-a916-3142c7ebedba}");
     const webp_container = Guid.parse("{e094b0e2-67f2-45b3-b0ea-115337ca7cf3}");
     const Com = extern struct {
@@ -598,20 +599,28 @@ fn decodeWicSize(a: Allocator, bytes: []const u8, preview: ?*Preview) !DecodedIm
     var h: u32 = 0;
     if (frame.method(3, Wic.GetSize)(frame, &w, &h) < 0) return error.InvalidImage;
     const size = try Preview.output(preview, w, h);
-    var source: *Wic.Com = undefined;
-    if (convert(&Wic.prgba, frame, &source) < 0) return error.UnsupportedImage;
-    defer source.release();
+    var premul: ?*Wic.Com = null;
+    defer if (premul) |p| p.release();
     var scaler: ?*Wic.Com = null;
     defer if (scaler) |s| s.release();
+    var bitmap: *Wic.Com = undefined;
     if (size[0] != w or size[1] != h) {
+        // IWICBitmapScaler operates in 32bppPBGRA and silently converts 32bppPRGBA
+        // inputs to 32bppPBGRA (swapping R and B). Convert to premultiplied BGRA
+        // before Fant area scaling so transparent edges average in premultiplied
+        // space, then convert the scaled output back to 32bppPRGBA.
+        var p: *Wic.Com = undefined;
+        if (convert(&Wic.pbgra, frame, &p) < 0) return error.UnsupportedImage;
+        premul = p;
         var s: *Wic.Com = undefined;
         if (factory.method(11, Wic.CreateObject)(factory, &s) < 0) return error.CodecUnavailable;
         scaler = s;
-        // IWICBitmapScaler.Initialize with Fant area interpolation. Convert
-        // first so transparent edges are averaged in premultiplied space.
-        if (s.method(8, Wic.InitScaler)(s, source, size[0], size[1], 3) < 0) return error.UnsupportedImage;
+        if (s.method(8, Wic.InitScaler)(s, p, size[0], size[1], 3) < 0) return error.UnsupportedImage;
+        if (convert(&Wic.prgba, s, &bitmap) < 0) return error.UnsupportedImage;
+    } else {
+        if (convert(&Wic.prgba, frame, &bitmap) < 0) return error.UnsupportedImage;
     }
-    const bitmap = scaler orelse source;
+    defer bitmap.release();
     var img = try newImage(a, size[0], size[1]);
     errdefer img.deinit(a);
     if (bitmap.method(7, Wic.CopyPixels)(bitmap, null, img.width * 4, @intCast(img.pixels.len), img.pixels.ptr) < 0) return error.InvalidImage;
