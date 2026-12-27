@@ -114,9 +114,7 @@ pub fn main(args: anytype) u8 {
     var i: usize = 0;
     while (i + 1 < args.len) : (i += 2) {
         const v = args[i + 1];
-        if (std.mem.eql(u8, args[i], "--sock")) sock_path = v
-        else if (std.mem.eql(u8, args[i], "--pid")) pid = std.fmt.parseInt(c_int, v, 10) catch 0
-        else if (std.mem.eql(u8, args[i], "--master-fd")) master = std.fmt.parseInt(c_int, v, 10) catch -1;
+        if (std.mem.eql(u8, args[i], "--sock")) sock_path = v else if (std.mem.eql(u8, args[i], "--pid")) pid = std.fmt.parseInt(c_int, v, 10) catch 0 else if (std.mem.eql(u8, args[i], "--master-fd")) master = std.fmt.parseInt(c_int, v, 10) catch -1;
     }
     if (sock_path.len == 0 or pid <= 0 or master < 0) return 2;
     _ = signal(SIGHUP, SIG_IGN);

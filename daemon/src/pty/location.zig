@@ -1234,9 +1234,9 @@ fn matchAgentExeStem(stem: []const u8) []const u8 {
 
 fn isScriptHostStem(stem: []const u8) bool {
     inline for (.{
-        "node", "bun", "deno", "tsx", "npx", "pnpx", "bunx",
-        "python", "python3", "py", "uv", "uvx",
-        "cmd", "pwsh", "powershell", "sh", "bash", "zsh", "fish", "nu", "env",
+        "node",       "bun",     "deno", "tsx", "npx",  "pnpx", "bunx",
+        "python",     "python3", "py",   "uv",  "uvx",  "cmd",  "pwsh",
+        "powershell", "sh",      "bash", "zsh", "fish", "nu",   "env",
     }) |host| {
         if (std.ascii.eqlIgnoreCase(stem, host)) return true;
     }

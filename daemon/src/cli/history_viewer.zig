@@ -939,8 +939,8 @@ const posix_tty = struct {
             raw.lflag.IEXTEN = false;
             raw.cflag.CSIZE = .CS8;
             raw.cflag.PARENB = false;
-            raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
-            raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+            raw.cc[@backingInt(std.posix.V.MIN)] = 1;
+            raw.cc[@backingInt(std.posix.V.TIME)] = 0;
             try std.posix.tcsetattr(stdin_fd, .NOW, raw);
             return .{ .orig = orig };
         }
@@ -1199,7 +1199,7 @@ test "history viewer: keyboard navigation and key markers" {
     try testing.expect(s.showRail());
     // 8 user, 1 error, 1 interrupted and 2 waiting (async question and pending approval).
     var counts: [4]usize = @splat(0);
-    for (s.markers()) |m| counts[@intFromEnum(m.kind)] += 1;
+    for (s.markers()) |m| counts[@backingInt(m.kind)] += 1;
     try testing.expectEqual([_]usize{ 8, 1, 1, 2 }, counts);
 
     _ = s.handleKey(rune('g'));

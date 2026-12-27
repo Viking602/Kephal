@@ -235,8 +235,8 @@ pub fn augmentPayloadExtra(a: Allocator, raw: []const u8, rt: []const u8, getenv
     }
     var dag: std.json.ObjectMap = .empty;
     const dag_env = [_]struct { []const u8, [:0]const u8 }{
-        .{ "run_id", "KEPHAL_DAG_RUN_ID" },     .{ "flow_id", "KEPHAL_DAG_FLOW_ID" },
-        .{ "node_id", "KEPHAL_DAG_NODE_ID" },   .{ "attempt", "KEPHAL_DAG_ATTEMPT" },
+        .{ "run_id", "KEPHAL_DAG_RUN_ID" },       .{ "flow_id", "KEPHAL_DAG_FLOW_ID" },
+        .{ "node_id", "KEPHAL_DAG_NODE_ID" },     .{ "attempt", "KEPHAL_DAG_ATTEMPT" },
         .{ "iteration", "KEPHAL_DAG_ITERATION" },
     };
     for (dag_env) |kv| {

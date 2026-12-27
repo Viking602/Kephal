@@ -170,8 +170,8 @@ fn tokenMatch(s: []const u8, alts: []const []const []const u8) bool {
 }
 
 const anthropic_pkg = [_][]const []const u8{
-    &.{ "claude", "bridge" },  &.{ "anthropic", "provider" }, &.{ "claude", "provider" },
-    &.{ "claude", "auth" },    &.{ "claude", "oauth" },       &.{ "anthropic", "oauth" },
+    &.{ "claude", "bridge" },  &.{ "anthropic", "provider" },      &.{ "claude", "provider" },
+    &.{ "claude", "auth" },    &.{ "claude", "oauth" },            &.{ "anthropic", "oauth" },
     &.{ "anthropic", "auth" }, &.{ "claude", "code", "provider" }, &.{ "pi", "claude", "code" },
 };
 const mcp_overlap_pkg = [_][]const []const u8{
@@ -179,12 +179,12 @@ const mcp_overlap_pkg = [_][]const []const u8{
     &.{ "pi", "mcp", "client" },  &.{ "mcp", "adapter" },
 };
 const pure_theme_pkg = [_][]const []const u8{
-    &.{ "pi", "theme" }, &.{ "theme", "pack" }, &.{"colorscheme"}, &.{"statusline"},
-    &.{ "footer", "bar" }, &.{"keybinding"},    &.{"keybindings"},
+    &.{ "pi", "theme" },   &.{ "theme", "pack" }, &.{"colorscheme"}, &.{"statusline"},
+    &.{ "footer", "bar" }, &.{"keybinding"},      &.{"keybindings"},
 };
 const tui_overlay_phrases = [_][]const u8{
-    "tui overlay",    "tui widget",     "tui chrome", "tui status bar", "tui statusbar", "tui footer", "tui dashboard",
-    "statusline",     "webview window", "webview windows", "micro-ui", "keybinding", "keybindings",
+    "tui overlay", "tui widget",     "tui chrome",      "tui status bar", "tui statusbar", "tui footer",  "tui dashboard",
+    "statusline",  "webview window", "webview windows", "micro-ui",       "keybinding",    "keybindings",
 };
 const native_addon_prefixes = [_][]const u8{
     "node-gyp", "better-sqlite3", "sqlite3", "node-pty", "sharp", "canvas", "ffi-napi", "ref-napi", "tree-sitter", "robotjs", "@napi-rs/",
