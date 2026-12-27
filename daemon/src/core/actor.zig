@@ -3451,9 +3451,11 @@ pub const Daemon = struct {
             const raw_effort = jsonGetStr(p_obj, "Effort");
             const raw_tier = jsonGetStr(p_obj, "ServiceTier");
             const raw_ws = jsonGetStr(p_obj, "WorkspaceMode");
+            const raw_role = std.mem.trim(u8, jsonGetStr(p_obj, "Role"), " \t\r\n");
+            const raw_parent = std.mem.trim(u8, jsonGetStr(p_obj, "ParentThreadID"), " \t\r\n");
 
             if (proj_id.len == 0) return error.InvalidParams;
-            if (raw_title.len > 240 or raw_model.len > 128 or raw_prov.len > 200) return error.InvalidParams;
+            if (raw_title.len > 240 or raw_model.len > 128 or raw_prov.len > 200 or raw_role.len > 64 or raw_parent.len > 128) return error.InvalidParams;
             // Go rejects non-empty ProviderID on thread.create (must resume existing session instead)
             if (raw_prov.len > 0) return error.InvalidParams;
 
@@ -3570,6 +3572,8 @@ pub const Daemon = struct {
             try rb.beginObject(a);
             try rb.fieldString(a, &f, "ID", tid);
             try rb.fieldString(a, &f, "ProjectID", proj_id);
+            if (raw_parent.len > 0) try rb.fieldString(a, &f, "ParentThreadID", raw_parent);
+            if (raw_role.len > 0) try rb.fieldString(a, &f, "Role", raw_role);
             try rb.fieldString(a, &f, "Title", final_title);
             try rb.fieldString(a, &f, "Runtime", rt);
             if (final_model.len > 0) try rb.fieldString(a, &f, "Model", final_model);

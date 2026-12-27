@@ -26,7 +26,7 @@ pub const Mode = enum {
 const workspace_instructions =
     \\Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:
     \\- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] or bulleted option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
-    \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel for cross-agent delegation.
+    \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, subagent_cancel, and subagent_close for cross-agent delegation. Proactively close finished subagents with subagent_close (or your runtime's native close_agent / manage_subagents kill tool) immediately after integrating their results so idle subagents never accumulate or trigger concurrent-agent limit errors.
     \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
     \\- Use thread_history_search and thread_history_read only when a session handoff omitted an earlier detail you specifically need (never dump full history).
     \\- When desktop GUI inspection/control or embedded web browsing is needed, use the sibling `kephal_computer` or `kephal_browser` MCP servers proactively rather than asking the user to click manually or synthesizing desktop keystrokes from the shell.
@@ -107,6 +107,7 @@ const workspace_tools = [_]ToolSpec{
     .{ .name = "subagent_status", .ipc_method = "tool.subagent_status", .description = "Inspect status of delegated subagents.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}", .read_only = true },
     .{ .name = "subagent_followup", .ipc_method = "tool.subagent_followup", .description = "Send a follow-up prompt to a delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"id\",\"prompt\"]}" },
     .{ .name = "subagent_cancel", .ipc_method = "tool.subagent_cancel", .description = "Cancel a running delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}" },
+    .{ .name = "subagent_close", .ipc_method = "tool.subagent_close", .description = "Close one or more delegated subagents (or all completed subagents when id/ids are omitted) to release their runtime slots and file claims after collecting their results.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Optional single subagent ID to close\"},\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional list of subagent IDs to close\"}}}" },
     .{ .name = "thread_list", .ipc_method = "tool.thread_list", .description = "List this session, sibling sessions in the same project, and claimed files.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
     .{
         .name = "thread_history_search",
@@ -462,7 +463,7 @@ const DagContext = struct {
 };
 
 /// Go addSubagentTools: the tools a DAG node gets only with allow_subagents.
-const subagent_tool_names = [_][]const u8{ "list_agents", "delegate_task", "subagent_wait", "subagent_status", "subagent_followup", "subagent_cancel" };
+const subagent_tool_names = [_][]const u8{ "list_agents", "delegate_task", "subagent_wait", "subagent_status", "subagent_followup", "subagent_cancel", "subagent_close" };
 
 fn responseIsToolError(body: []const u8) bool {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");

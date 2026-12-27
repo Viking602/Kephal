@@ -1319,6 +1319,11 @@ fn isInteractiveRole(role: []const u8) bool {
     return false;
 }
 
+pub fn isSubagentRole(role: []const u8) bool {
+    const r = std.mem.trim(u8, role, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(r, "subagent") or std.ascii.eqlIgnoreCase(r, "subagent-readonly");
+}
+
 /// Transform GUI ask_user decision (`"answer:{\"q1\":[\"A\"]}"`) into Codex / ACP
 /// `ToolRequestUserInputResponse.answers` JSON (`{"q1":{"answers":["A"]}}`).
 pub fn formatCodexUserInputAnswersAlloc(a: Allocator, dec_opt: ?[]const u8) ![]u8 {
@@ -1455,6 +1460,34 @@ pub fn appendInteractiveAskContextAlloc(
         "<kephal_interactive_ask>\nWhen you need to ask the user clarifying questions or present multiple-choice options in Kephal, call the `kephal` MCP tool `ask_user` (server `kephal`, tool `ask_user`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text `[1]/[2]/[3]` option lists (native `ask_question` may be unavailable in headless ACP mode).\n</kephal_interactive_ask>\n\n"
     else
         "<kephal_interactive_ask>\nWhen you need to ask the user clarifying questions or present multiple-choice options in Kephal, prefer the `kephal` MCP tool `ask_user` (`mcp__kephal__ask_user`) if native `AskUserQuestion` is unavailable in headless mode, rather than printing plain-text numbered option lists.\n</kephal_interactive_ask>\n\n";
+    return try std.mem.concat(a, u8, &.{ note, prompt });
+}
+
+/// Prepend a concise one-time `<kephal_subagent_lifecycle>` directive for interactive
+/// main-agent sessions so the main agent proactively closes completed subagents instead
+/// of letting finished subagents accumulate and hit runtime concurrency limits
+/// (e.g., Codex `max_threads` via `close_agent`, AGY active subagent cap via
+/// `manage_subagents(Action="kill")`, or Kephal MCP `subagent_close`).
+pub fn appendSubagentLifecycleContextAlloc(
+    a: Allocator,
+    runtime: []const u8,
+    role: []const u8,
+    thread_id: []const u8,
+    has_workspace_mcp: bool,
+    prompt: []const u8,
+) !?[]u8 {
+    if (!isInteractiveRole(role)) return null;
+    const is_codex = std.ascii.eqlIgnoreCase(runtime, "codex");
+    const is_agy = std.ascii.eqlIgnoreCase(runtime, "agy");
+    if (!is_codex and !is_agy and !has_workspace_mcp) return null;
+    if (warm_pool.markSubagentLifecycleHintSent(thread_id, runtime)) return null;
+
+    const note = if (is_codex)
+        "<kephal_subagent_lifecycle>\nSubagent slot hygiene: whenever a spawned subagent completes and you have integrated its result, proactively call `close_agent` on that completed subagent immediately (unless you specifically need another follow-up turn on it) so finished subagents do not stay open and trigger Codex's concurrent agent limit error. For Kephal MCP subagents (`delegate_task`), call `subagent_close` after completion to release their runtime slots.\n</kephal_subagent_lifecycle>\n\n"
+    else if (is_agy)
+        "<kephal_subagent_lifecycle>\nSubagent slot hygiene: whenever a subagent launched via `invoke_subagent` finishes and you have integrated its result, proactively close it with `manage_subagents(Action=\"kill\", ConversationIds=[...])` (unless you genuinely need to send it a follow-up) so completed subagents do not accumulate and trigger concurrent subagent limit errors. For Kephal MCP `delegate_task` subagents, call `subagent_close` after completion.\n</kephal_subagent_lifecycle>\n\n"
+    else
+        "<kephal_subagent_lifecycle>\nSubagent slot hygiene: whenever a delegated subagent (`delegate_task`) finishes and you have integrated its result, proactively call `subagent_close` (or close it via your runtime's native close tool) so completed subagents do not stay open or exhaust concurrent subagent limits.\n</kephal_subagent_lifecycle>\n\n";
     return try std.mem.concat(a, u8, &.{ note, prompt });
 }
 
@@ -1708,6 +1741,7 @@ test "AGY guard sync never replaces an unreadable or malformed hooks file" {
 }
 
 fn canReuseWarmEntry(daemon: *Daemon, spec: *const LiveTurnSpec, sink: *const LiveSink) bool {
+    if (isSubagentRole(spec.role)) return false;
     return sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and !sink.isWatchdogSettled();
 }
 
@@ -5403,6 +5437,11 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 }
             }
             const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+            if (appendSubagentLifecycleContextAlloc(a, rt, spec.role, spec.thread_id, has_workspace_mcp, spec.prompt) catch null) |with_sub| {
+                if (expanded) |prompt| a.free(prompt);
+                expanded = with_sub;
+                spec.prompt = with_sub;
+            }
             if (appendInteractiveAskContextAlloc(a, rt, spec.role, spec.thread_id, has_workspace_mcp, spec.prompt) catch null) |with_ask| {
                 if (expanded) |prompt| a.free(prompt);
                 expanded = with_ask;
@@ -5743,6 +5782,13 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             }
             daemon.event_cv.broadcast(io);
             daemon.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, spec.thread_id, .run_upsert, final_run_json);
+            // Proactively reap finished subagent runtime processes and driver handles so
+            // completed subagents never linger in warm_pool or hold open session slots.
+            if (isSubagentRole(spec.role)) {
+                warm_pool.evictThread(spec.thread_id, "");
+                @import("../cua/driver_mcp.zig").closeSession(spec.thread_id);
+                _ = daemon.pty.closeSession(spec.thread_id);
+            }
         }
     }
 }
@@ -8056,6 +8102,30 @@ test "LiveSink preserves sequential [asst 1] -> [tool] -> [asst 2] and steer spl
     try std.testing.expectEqual(@as(usize, 2), asst_n);
     try std.testing.expectEqualStrings("First sentence.", assts[0]);
     try std.testing.expectEqualStrings("Second sentence.", assts[1]);
+}
+
+test "subagent lifecycle guidance fires once per interactive thread and marks subagent roles non-reusable" {
+    const a = std.testing.allocator;
+    try std.testing.expect(isSubagentRole("subagent"));
+    try std.testing.expect(isSubagentRole("subagent-readonly"));
+    try std.testing.expect(!isSubagentRole(""));
+    try std.testing.expect(!isSubagentRole("worker"));
+
+    const codex_first = (try appendSubagentLifecycleContextAlloc(a, "codex", "", "sub-hint-codex-1", true, "review")).?;
+    defer a.free(codex_first);
+    try std.testing.expect(std.mem.indexOf(u8, codex_first, "<kephal_subagent_lifecycle>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, codex_first, "close_agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, codex_first, "subagent_close") != null);
+    try std.testing.expectEqual(@as(?[]u8, null), try appendSubagentLifecycleContextAlloc(a, "codex", "", "sub-hint-codex-1", true, "next"));
+
+    const agy_first = (try appendSubagentLifecycleContextAlloc(a, "agy", "", "sub-hint-agy-1", true, "review")).?;
+    defer a.free(agy_first);
+    try std.testing.expect(std.mem.indexOf(u8, agy_first, "manage_subagents") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agy_first, "subagent_close") != null);
+
+    // Subagent child roles must never receive the parent lifecycle prompt.
+    try std.testing.expectEqual(@as(?[]u8, null), try appendSubagentLifecycleContextAlloc(a, "codex", "subagent", "sub-hint-child-1", true, "hi"));
+    try std.testing.expectEqual(@as(?[]u8, null), try appendSubagentLifecycleContextAlloc(a, "agy", "subagent-readonly", "sub-hint-child-2", true, "hi"));
 }
 
 test {

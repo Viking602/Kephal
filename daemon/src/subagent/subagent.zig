@@ -32,6 +32,8 @@ pub const SubagentRecord = struct {
     model: []u8,
     effort: []u8,
     read_only: bool,
+    /// True once the subagent's live runtime slot/resources have been closed after completion or cancellation.
+    closed: bool = false,
 };
 
 /// A question from the ask_user agent tool. The approval row in the store is what
@@ -325,11 +327,26 @@ pub const CollabHub = struct {
         return null;
     }
 
+    /// Finds a subagent record by its child thread ID.
+    pub fn findSubagentByChild(self: *CollabHub, child_thread: []const u8) ?*SubagentRecord {
+        for (self.subagents.items) |*s| {
+            if (std.mem.eql(u8, s.child_thread, child_thread)) return s;
+        }
+        return null;
+    }
+
+    /// Marks the subagent closed and releases any file claims held by its child thread.
+    pub fn closeSubagent(self: *CollabHub, rec: *SubagentRecord) void {
+        rec.closed = true;
+        self.releaseFiles(rec.child_thread, null);
+    }
+
     /// Points the record at the run that a follow-up created on the child thread.
     pub fn setSubagentRun(self: *CollabHub, rec: *SubagentRecord, run_id: []const u8) !void {
         const owned = try self.allocator.dupe(u8, run_id);
         self.allocator.free(rec.run_id);
         rec.run_id = owned;
+        rec.closed = false;
     }
 };
 
