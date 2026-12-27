@@ -9,6 +9,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const efforts = @import("effort.zig");
+const pi_profile = @import("pi_profile.zig");
 const Allocator = std.mem.Allocator;
 
 /// Thread-level launch inputs. Empty fields fall back to the runtime config.
@@ -233,7 +234,8 @@ pub fn previewJsonAlloc(a: Allocator, runtime_id: []const u8, t: Thread, cfg: Co
         if (acp_mode.len > 0) try params.fieldString(ar, &pf, "mode", acp_mode);
     } else if (std.mem.eql(u8, runtime_id, "pi")) {
         // executor runPiLive argv; RPC params follow Go pi Preview.
-        try args.appendSlice(ar, &.{ "--mode", "rpc", "--no-extensions", "--no-themes", "--no-prompt-templates", "--no-approve" });
+        try args.appendSlice(ar, &pi_profile.rpc_args);
+        try args.appendSlice(ar, &pi_profile.mcp_args);
         const thinking = piThinking(effort);
         if (model.len > 0) try args.appendSlice(ar, &.{ "--model", model });
         if (thinking.len > 0) try args.appendSlice(ar, &.{ "--thinking", thinking });
@@ -435,7 +437,7 @@ test "agy and pi previews carry session params" {
     var pp = try std.json.parseFromSlice(std.json.Value, a, pi, .{});
     defer pp.deinit();
     try std.testing.expectEqualStrings(
-        "pi --mode rpc --no-extensions --no-themes --no-prompt-templates --no-approve --model openai/gpt-5 --thinking max",
+        "pi --mode rpc --no-extensions --no-themes --no-prompt-templates --no-approve -e builtin:mcp --model openai/gpt-5 --thinking max",
         pp.value.object.get("command_line").?.string,
     );
     try std.testing.expectEqualStrings("pi-rpc", pp.value.object.get("rpc_params").?.object.get("protocol").?.string);

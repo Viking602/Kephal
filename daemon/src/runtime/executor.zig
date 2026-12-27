@@ -12,6 +12,7 @@ const reg = @import("registry.zig");
 const discover = @import("discover.zig");
 const auth_probe = @import("auth.zig");
 const codex_profile = @import("codex_profile.zig");
+const pi_profile = @import("pi_profile.zig");
 const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
 const turn_watchdog = @import("turn_watchdog.zig");
@@ -4998,7 +4999,10 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     const route_fp: u64 = if (pi_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (pi_route) |r| r.upstream_model else spec.model;
 
-    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, thinking, route_fp, probe_env.get("PI_CODING_AGENT_DIR") orelse "" });
+    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{s}\x00{s}\x00{s}", .{
+        agent_sandbox.poolExe(spec.sandbox, exe),       spec.cwd,        spec.thread_id,  eff_model, thinking, route_fp,
+        probe_env.get("PI_CODING_AGENT_DIR") orelse "", daemon.data_dir, daemon.self_exe,
+    });
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -5014,9 +5018,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         warm_pool.applyFastStartupEnv(&env);
         try env.put("PYTHONUTF8", "1");
         try env.put("PYTHONIOENCODING", "utf-8");
-        if (pi_route) |r| {
-            try env.put("PI_CODING_AGENT_DIR", r.agent_dir);
-        }
+        const has_mcp = try pi_profile.prepare(a, io, &env, daemon.self_exe, daemon.data_dir, spec.thread_id, if (pi_route) |r| r.agent_dir else null);
 
         const launch = try warm_pool.resolvePiDirectLaunchAlloc(a, io, exe, &env);
         defer launch.deinit(a);
@@ -5025,9 +5027,8 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         defer argv.deinit(a);
         try argv.append(a, launch.exe);
         if (launch.prefix_arg) |pa| try argv.append(a, pa);
-        // Isolate from unmanaged host ~/.pi/agent extensions (which can fail startup when expired/broken),
-        // matching Go `pi_materializer.go` clean startup flags while still using Pi's auth.json OAuth logins.
-        try argv.appendSlice(a, &.{ "--mode", "rpc", "--no-extensions", "--no-themes", "--no-prompt-templates", "--no-approve" });
+        try argv.appendSlice(a, &pi_profile.rpc_args);
+        if (has_mcp) try argv.appendSlice(a, &pi_profile.mcp_args);
         if (pi_route) |r| try argv.appendSlice(a, &.{ "--provider", r.provider_id });
         if (eff_model.len > 0) try argv.appendSlice(a, &.{ "--model", eff_model });
         if (thinking.len > 0) try argv.appendSlice(a, &.{ "--thinking", thinking });
@@ -5964,8 +5965,13 @@ test "Pi live turns spawn a child and reuse its RPC pipes on the next prompt" {
     defer tmp.cleanup();
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(cwd);
-    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "test", "");
+    const d = try Daemon.init(a, cwd, "0.2.0-zig", "test", "kephal");
     defer d.deinit();
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{ .pi = .{
+        .env = .{.{ .key = "PI_CODING_AGENT_DIR", .value = cwd }},
+    } } }, .{});
+    a.free(d.settings_json);
+    d.settings_json = settings;
 
     // A fresh process answers get_state once, then gives each prompt a distinct reply.
     const windows = builtin.os.tag == .windows;
@@ -5975,10 +5981,18 @@ test "Pi live turns spawn a child and reuse its RPC pipes on the next prompt" {
     const first = "{\"type\":\"agent_end\"}";
     const second = "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"ok\"}}";
     const script = if (windows)
-        "@echo off\r\n" ++ read ++ "echo " ++ init ++ "\r\n" ++ read ++ "echo " ++ first ++ "\r\n" ++
+        "@echo off\r\n" ++
+            "if not defined KEPHAL_WORKSPACE_TOKEN exit /b 1\r\n" ++
+            "if not \"%KEPHAL_THREAD_ID%\"==\"pi-test\" exit /b 1\r\n" ++
+            "if not exist \"%PI_CODING_AGENT_DIR%\\mcp.json\" exit /b 1\r\n" ++
+            "if not \"%~8\"==\"builtin:mcp\" exit /b 1\r\n" ++
+            read ++ "echo " ++ init ++ "\r\n" ++ read ++ "echo " ++ first ++ "\r\n" ++
             read ++ "echo " ++ second ++ "\r\necho " ++ first ++ "\r\n"
     else
-        "#!/bin/sh\n" ++ read ++ "echo '" ++ init ++ "'\n" ++ read ++ "echo '" ++ first ++ "'\n" ++
+        "#!/bin/sh\n" ++
+            "[ -n \"$KEPHAL_WORKSPACE_TOKEN\" ] && [ \"$KEPHAL_THREAD_ID\" = pi-test ] || exit 1\n" ++
+            "[ -f \"$PI_CODING_AGENT_DIR/mcp.json\" ] && [ \"$8\" = builtin:mcp ] || exit 1\n" ++
+            read ++ "echo '" ++ init ++ "'\n" ++ read ++ "echo '" ++ first ++ "'\n" ++
             read ++ "echo '" ++ second ++ "'\necho '" ++ first ++ "'\n";
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = script, .flags = .{ .permissions = .executable_file } });
     const exe = try std.fs.path.join(a, &.{ cwd, name });
