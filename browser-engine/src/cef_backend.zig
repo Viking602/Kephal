@@ -293,6 +293,7 @@ pub const CefTab = struct {
     last_paint_scale: f32 = 0,
     awake: bool = true,
     keep_alive: bool = false,
+    manual_input: policy.ManualInput = .inactive,
     frozen: bool = false,
     held_buttons: u32 = 0,
     frame_seq: u64 = 0,
@@ -1148,6 +1149,12 @@ pub const CefBackend = struct {
             self.reconcileResidency();
             return true;
         }
+        if (std.mem.eql(u8, msg.type, "set_human_control")) {
+            if (self.hub.hasRole(client_id, .control)) {
+                if (self.tabs.get(msg.tab_id)) |tab| tab.manual_input.set(msg.active);
+            }
+            return true;
+        }
         if (std.mem.eql(u8, msg.type, "set_tab_unthrottled")) {
             if (msg.active) {
                 self.unthrottled_tabs.put(self.a, msg.tab_id, {}) catch {};
@@ -1272,6 +1279,7 @@ pub const CefBackend = struct {
                     tab.held_buttons &= ~flag;
                 } else {
                     tab.held_buttons |= flag;
+                    if (tab.manual_input == .awaiting and self.hub.hasRole(client_id, .surface)) tab.manual_input.note();
                     tab.setFocus(true);
                 }
                 const clicks: c_int = if (msg.clicks == 0) 1 else @intCast(msg.clicks);
@@ -1291,7 +1299,10 @@ pub const CefBackend = struct {
             return true;
         }
         if (std.mem.eql(u8, msg.type, "key") or std.mem.eql(u8, msg.type, "key_char")) {
-            if (self.tabs.get(msg.tab_id)) |tab| self.sendCefKey(tab, msg);
+            if (self.tabs.get(msg.tab_id)) |tab| {
+                if (tab.manual_input == .awaiting and self.hub.hasRole(client_id, .surface)) tab.manual_input.note();
+                self.sendCefKey(tab, msg);
+            }
             return true;
         }
         if (std.mem.eql(u8, msg.type, "ime")) {
@@ -2139,7 +2150,7 @@ fn cbOnBeforePopup(
     defer b.a.free(target_owned);
 
     const allowed = policy.isNavigationAllowed(target_owned, policy.isLocalFileUrl(opener.snap.url));
-    if (user_gesture == 0 or opener.snap.agent_driven or !allowed) {
+    if (!opener.manual_input.allowsPopup(opener.snap.agent_driven, user_gesture != 0) or !allowed) {
         if (allowed) {
             var rb: shared.json_raw.RawBuilder = .{};
             defer rb.deinit(b.a);
@@ -2185,7 +2196,7 @@ fn cbOnBeforePopup(
         .awake = !background,
         .keep_alive = opener.keep_alive,
         .popup = .{ .key = key, .background = background },
-        .snap = OwnedTabSnap.init(b.a, tab_id, url, "New tab", 1.0, opener.snap.view().context, false, !std.mem.eql(u8, url, "about:blank")) catch {
+        .snap = OwnedTabSnap.init(b.a, tab_id, url, "New tab", 1.0, opener.snap.view().context, opener.snap.agent_driven, !std.mem.eql(u8, url, "about:blank")) catch {
             b.a.destroy(handlers);
             b.a.destroy(popup_tab);
             return 1;

@@ -221,7 +221,7 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
   - Cross-agent delegation: `list_agents`, `delegate_task`, `subagent_status`, `subagent_wait`, `subagent_followup`, `subagent_cancel`
   - Sibling session & handoff collaboration: `thread_list`, `session_claim_files`, `session_release_files`, `message_send`, `session_messages`, `task_status`, `artifact_read`, `artifact_publish`
   - Headless DAG workflows: `flow_list`, `flow_run`, `flow_status`, `flow_wait`, `flow_confirm_timeout`, `flow_resolve`, `flow_cancel`
-- **`kephal_browser`** — Progressive-disclosure embedded browser tools (`list_tools`, `call_tool`) backed by the CEF 158 sidecar with accessibility tree refs and automatic password/secret redaction.
+- **[`kephal_browser`](docs/browser-mcp.md)** — Use `list_tools` and `call_tool` to read semantic snapshots, target controls by ref, and verify actions in session tabs. Zig drives CEF 158 through CDP without injecting page scripts or taking screenshots for targeting.
 - **`kephal_computer`** — Progressive-disclosure desktop automation tools (`list_tools`, `call_tool`) with OS-level password and secure-input protection. On macOS, window input defaults to strict background delivery. Raising a window, foreground input, desktop clicks or drags, and trajectory replay each require one-time approval within 60 seconds. Conflicting actions wait up to three seconds for input to stop, then cancel if you are still active. Background tasks in other apps can continue.
 
 ## Configuration & Data Directories

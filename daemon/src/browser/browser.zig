@@ -37,6 +37,14 @@ pub const BrowserTabState = struct {
     pinned: bool = false,
     /// False for a restored pinned tab until the engine opens it.
     in_engine: bool = true,
+    /// A disconnected automation tab has history metadata, but no renderer.
+    /// Wait for an explicit navigation before loading its last address again.
+    needs_reload: bool = false,
+    // The engine uses this flag to keep agent popups and remembered media
+    // permissions separate from explicit desktop gestures.
+    agent_driven: bool = false,
+    opener_tab_id: u64 = 0,
+    last_blocked_popup_url: []u8 = &.{},
     find_query: []u8 = &.{},
     find_count: u32 = 0,
     find_active: u32 = 0,
@@ -51,8 +59,16 @@ pub const BrowserTabState = struct {
     context_menu_json: []u8 = &.{},
     file_picker_id: u64 = 0,
     file_picker_json: []u8 = &.{},
+    /// Guarded by BrowserManager.mu. Never interleave focus and input on one tab.
+    tool_busy: bool = false,
+    /// Read-only capture is allowed while a timed action is waiting. It never
+    /// steals the action lock and is limited to one outstanding screenshot.
+    capture_busy: bool = false,
+    control_epoch: u64 = 0,
+    refs: @import("automation.zig").Refs = .{},
 
     fn deinit(t: *BrowserTabState, a: Allocator) void {
+        t.refs.clear(a);
         a.free(t.thread_id);
         a.free(t.url);
         a.free(t.title);
@@ -64,6 +80,7 @@ pub const BrowserTabState = struct {
         a.free(t.permission_json);
         a.free(t.context_menu_json);
         a.free(t.file_picker_json);
+        a.free(t.last_blocked_popup_url);
     }
 
     fn clearDialog(t: *BrowserTabState, a: Allocator) void {
@@ -231,8 +248,13 @@ fn canRememberPermission(p: PermissionPrompt) bool {
 
 /// An engine event line. Unknown fields are ignored.
 const EngineEvent = struct {
+    request_id: u64 = 0,
+    ok: bool = false,
+    result: shared.protocol.V1Raw = .{ .bytes = "{}" },
     type: []const u8 = "",
     tab_id: u64 = 0,
+    background: bool = false,
+    url: []const u8 = "",
     id: u64 = 0,
     count: u32 = 0,
     active_match: u32 = 0,
@@ -263,7 +285,13 @@ const PersistedState = struct {
     history: []const struct { url: []const u8 = "", title: []const u8 = "", visited_at: []const u8 = "", visits: i64 = 0 } = &.{},
     permissions: ?std.json.ArrayHashMap(bool) = null,
     bookmarks: []const struct { url: []const u8 = "", title: []const u8 = "" } = &.{},
-    sessions: ?std.json.ArrayHashMap([]const struct { url: []const u8 = "", title: []const u8 = "", pinned: bool = false }) = null,
+    sessions: ?std.json.ArrayHashMap([]const struct {
+        url: []const u8 = "",
+        title: []const u8 = "",
+        pinned: bool = false,
+        agent_driven: bool = false,
+        user_control: bool = false,
+    }) = null,
 };
 
 /// RFC 3339 UTC time ("2026-01-02T03:04:05Z") for epoch seconds.
@@ -358,11 +386,13 @@ pub const BrowserManager = struct {
     engine_pid: u32 = 0,
     child: ?std.process.Child = null,
     control_conn: ?shared.local_stream.Conn = null,
+    engine_generation: u64 = 0,
     reader_stop: std.atomic.Value(bool) = .init(false),
     reader_thread: ?std.Thread = null,
     revision: u64 = 0,
     next_tab_id: u64 = 1,
     tabs: std.ArrayList(BrowserTabState) = .empty,
+    control: @import("handoff.zig").Control = .{},
     /// The tabs that the GUI shows (browser.visible), or null before the
     /// first report: then every tab is visible.
     visible_tabs: ?std.AutoArrayHashMapUnmanaged(u64, void) = null,
@@ -370,7 +400,7 @@ pub const BrowserManager = struct {
     /// the "cdpCallAlloc" waiters.
     cdp_cv: std.Io.Condition = .init,
     next_cdp_request: u64 = 1,
-    cdp_replies: std.ArrayList(CdpReply) = .empty,
+    cdp_pending: std.AutoHashMapUnmanaged(u64, ?CdpReply) = .empty,
     /// Newest first. Kept in memory only; a download that ends stays in the list.
     downloads: std.ArrayList(Download) = .empty,
     next_local_download: u64 = 1,
@@ -426,8 +456,8 @@ pub const BrowserManager = struct {
             self.child = null;
             app_proxy.noteEngineStopped();
         }
-        for (self.cdp_replies.items) |r| a.free(r.result);
-        self.cdp_replies.deinit(a);
+        self.cdp_pending.deinit(a);
+        self.control.deinit(a);
         for (self.tabs.items) |*t| t.deinit(a);
         self.tabs.deinit(a);
         for (self.downloads.items) |*d| d.deinit(a);
@@ -541,7 +571,11 @@ pub const BrowserManager = struct {
             var it = m.map.iterator();
             while (it.next()) |kv| for (kv.value_ptr.*) |tab| {
                 if (!tab.pinned or !isUrlAllowed(tab.url)) continue;
-                _ = self.addTabLocked(kv.key_ptr.*, tab.url, tab.title, .{ .pinned = true, .in_engine = false }) catch return;
+                // Preserve the human lock on restored tabs. Never persist or
+                // reuse a return token or the original reason.
+                if (tab.user_control and self.control.pendingLocked(kv.key_ptr.*) == null)
+                    _ = self.control.startLocked(a, kv.key_ptr.*, self.next_tab_id, "", "", false) catch return;
+                _ = self.addTabLocked(kv.key_ptr.*, tab.url, tab.title, .{ .pinned = true, .in_engine = false, .agent_driven = tab.agent_driven }) catch return;
             };
         }
     }
@@ -603,6 +637,8 @@ pub const BrowserManager = struct {
                 try rb.fieldString(a, &tf, "url", p.url);
                 try rb.fieldString(a, &tf, "title", p.title);
                 try rb.fieldBool(a, &tf, "pinned", true);
+                if (p.agent_driven) try rb.fieldBool(a, &tf, "agent_driven", true);
+                if (self.control.pendingLocked(p.thread_id) != null) try rb.fieldBool(a, &tf, "user_control", true);
                 try rb.endObject(a);
             }
             try rb.endArray(a);
@@ -757,33 +793,61 @@ pub const BrowserManager = struct {
             self.engineGone();
             return;
         };
-        var lr = shared.local_stream.LineReader.init(a, conn, 4 << 20);
+        // A few thousand AX nodes can exceed 4 MiB. Never let one oversized
+        // snapshot take down the shared control channel.
+        var lr = shared.local_stream.LineReader.init(a, conn, 32 << 20);
         defer lr.deinit();
         while (!self.reader_stop.load(.acquire)) {
-            const raw = lr.nextLine() catch break orelse break;
+            const raw = lr.nextLine() catch |err| {
+                if (err != error.StreamTooLong) break;
+                // emitCdpResponse writes the request id before the result.
+                const prefix = lr.buf.items[0..@min(lr.buf.items.len, 256)];
+                if (std.mem.indexOf(u8, prefix, ",\"result\":")) |end| {
+                    var header: [257]u8 = undefined;
+                    @memcpy(header[0..end], prefix[0..end]);
+                    header[end] = '}';
+                    if (std.json.parseFromSlice(EngineEvent, a, header[0 .. end + 1], .{ .ignore_unknown_fields = true })) |p| {
+                        defer p.deinit();
+                        if (std.mem.eql(u8, p.value.type, "cdp_response"))
+                            self.storeCdpReply(p.value.request_id, false, "{\"message\":\"CDP response too large\"}");
+                    } else |_| {}
+                }
+                lr.discardLongLine() catch break;
+                continue;
+            } orelse break;
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len > 0) self.applyControlEvent(line);
         }
         if (!self.reader_stop.load(.acquire)) self.engineGone();
     }
 
-    /// The engine closed the channel (exit or crash). The tabs stay as hibernated;
-    /// the next engine start opens them again.
+    /// A lost renderer invalidates input targets, prompts and active sequences.
+    /// Preserve metadata but avoid refreshing all background automation tabs
+    /// when an unrelated caller next opens one page.
     fn engineGone(self: *BrowserManager) void {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        const lost = self.isConnected() and !self.reader_stop.load(.acquire);
+        self.engine_generation +%= 1;
         if (self.control_conn) |*conn| {
             conn.close();
             self.control_conn = null;
         }
         for (self.tabs.items) |*t| {
+            if (lost and t.agent_driven and !t.pinned and (self.visible_tabs == null or !self.isTabVisibleLocked(t.tab_id)))
+                t.needs_reload = true;
             t.in_engine = false;
+            t.refs.clear(a);
             t.phase = .hibernated;
             t.loading = false;
             t.clearDialog(a);
             t.clearPermission(a);
+            t.clearContextMenu(a);
+            t.clearFilePicker(a);
+            a.free(t.last_blocked_popup_url);
+            t.last_blocked_popup_url = &.{};
         }
         self.revision += 1;
         self.cdp_cv.broadcast(io);
@@ -792,10 +856,36 @@ pub const BrowserManager = struct {
     /// Send one CDP command to a tab and wait for the engine reply. The caller owns
     /// `result` of the returned reply. Fails when the engine is not connected.
     pub fn cdpCallAlloc(self: *BrowserManager, tab_id: u64, method: []const u8, params_json: []const u8, timeout_ms: i64) !CdpReply {
+        return self.cdpCallMode(tab_id, method, params_json, timeout_ms, null);
+    }
+
+    /// Chromium can hold the input acknowledgement until a synchronous JS
+    /// dialog closes. Release the tool so its caller can answer that dialog.
+    pub fn cdpToolCallAlloc(self: *BrowserManager, tab_id: u64, method: []const u8, params_json: []const u8, timeout_ms: i64, generation: u64, epoch: u64) !CdpReply {
+        return self.cdpCallMode(tab_id, method, params_json, timeout_ms, .{ .generation = generation, .epoch = epoch });
+    }
+
+    /// The owner check and command dispatch share the lock with stopTask.
+    /// An old page stays invalid after a new run starts on the same tab.
+    pub fn checkAgentTabLocked(self: *BrowserManager, tab: *const BrowserTabState, epoch: u64) !void {
+        try self.control.checkAgentLocked(tab.thread_id);
+        if (tab.control_epoch != epoch) return error.BrowserTaskStopped;
+    }
+
+    const ToolOwner = struct { generation: u64, epoch: u64 };
+
+    fn cdpCallMode(self: *BrowserManager, tab_id: u64, method: []const u8, params_json: []const u8, timeout_ms: i64, tool: ?ToolOwner) !CdpReply {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        if (tool) |owner| {
+            if (owner.generation != self.engine_generation) return error.EngineInterrupted;
+            const t = self.findTabLocked(tab_id) orelse return error.TabNotFound;
+            try self.checkAgentTabLocked(t, owner.epoch);
+            if (t.needs_reload) return error.TabNeedsReload;
+            if (t.dialog_id != 0 and std.mem.startsWith(u8, method, "Input.")) return error.DialogOpen;
+        }
         if (!self.isConnected()) return error.BrowserEngineNotRunning;
         const request_id = self.next_cdp_request;
         self.next_cdp_request += 1;
@@ -809,12 +899,18 @@ pub const BrowserManager = struct {
         try rb.fieldString(a, &f, "method", method);
         try rb.fieldRaw(a, &f, "params", if (params_json.len > 0) params_json else "{}");
         try rb.endObject(a);
-        self.sendControlLine(rb.bytes());
+        try self.cdp_pending.put(a, request_id, null);
+        defer _ = self.cdp_pending.remove(request_id);
+        try self.sendLocked(rb.bytes());
 
         const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
         while (true) {
-            for (self.cdp_replies.items, 0..) |r, i| {
-                if (r.request_id == request_id) return self.cdp_replies.orderedRemove(i);
+            if (self.cdp_pending.get(request_id).?) |reply| return reply;
+            if (tool) |owner| {
+                if (owner.generation != self.engine_generation) return error.EngineInterrupted;
+                const t = self.findTabLocked(tab_id) orelse return error.TabNotFound;
+                try self.checkAgentTabLocked(t, owner.epoch);
+                if (t.dialog_id != 0) return error.DialogOpen;
             }
             const now = std.Io.Clock.awake.now(io).toMilliseconds();
             if (now >= deadline or !self.isConnected()) return error.BrowserCdpTimeout;
@@ -822,24 +918,15 @@ pub const BrowserManager = struct {
         }
     }
 
-    /// Keep a "cdp_response" line for the waiting `cdpCallAlloc`.
-    fn storeCdpReply(self: *BrowserManager, line: []const u8) void {
-        const a = self.allocator;
+    /// Copy the raw result without materializing an untyped AX tree. Discard
+    /// late responses once the caller has timed out and removed its slot.
+    fn storeCdpReply(self: *BrowserManager, request_id: u64, ok: bool, raw: []const u8) void {
         const io = std.Io.Threaded.global_single_threaded.io();
-        const parsed = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch return;
-        defer parsed.deinit();
-        if (parsed.value != .object) return;
-        const o = parsed.value.object;
-        const rid = o.get("request_id") orelse return;
-        if (rid != .integer or rid.integer <= 0) return;
-        const ok = if (o.get("ok")) |v| v == .bool and v.bool else false;
-        const result = if (o.get("result")) |v| (std.json.Stringify.valueAlloc(a, v, .{}) catch return) else (a.dupe(u8, "{}") catch return);
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        self.cdp_replies.append(a, .{ .request_id = @intCast(rid.integer), .ok = ok, .result = result }) catch {
-            a.free(result);
-            return;
-        };
+        const slot = self.cdp_pending.getPtr(request_id) orelse return;
+        if (slot.* != null) return;
+        slot.* = .{ .request_id = request_id, .ok = ok, .result = self.allocator.dupe(u8, raw) catch return };
         self.cdp_cv.broadcast(io);
     }
 
@@ -848,7 +935,7 @@ pub const BrowserManager = struct {
         const parsed = std.json.parseFromSlice(EngineEvent, a, line, .{ .ignore_unknown_fields = true }) catch return;
         defer parsed.deinit();
         if (std.mem.eql(u8, parsed.value.type, "cdp_response")) {
-            self.storeCdpReply(line);
+            self.storeCdpReply(parsed.value.request_id, parsed.value.ok, parsed.value.result.bytes);
             return;
         }
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -863,7 +950,7 @@ pub const BrowserManager = struct {
         if (changed) if (self.notify_fn) |f| f(self.notify_ctx.?);
     }
 
-    fn findTabLocked(self: *BrowserManager, tab_id: u64) ?*BrowserTabState {
+    pub fn findTabLocked(self: *BrowserManager, tab_id: u64) ?*BrowserTabState {
         for (self.tabs.items) |*t| if (t.tab_id == tab_id) return t;
         return null;
     }
@@ -879,6 +966,31 @@ pub const BrowserManager = struct {
     fn applyEventLocked(self: *BrowserManager, ev: EngineEvent) !bool {
         const a = self.allocator;
         const kind = ev.type;
+        if (std.mem.eql(u8, kind, "popup_created")) {
+            // CEF allocates popup ids in a separate range. A popup must only
+            // be visible to its opener's thread, even if the opener closes.
+            const snap = ev.tab orelse return false;
+            if (snap.tab_id < (@as(u64, 1) << 52) or self.findTabLocked(snap.tab_id) != null) return false;
+            const owner = self.findTabLocked(ev.tab_id) orelse {
+                self.sendCloseLocked(snap.tab_id);
+                return false;
+            };
+            const delegated = self.control.pendingLocked(owner.thread_id) != null;
+            if ((owner.agent_driven and !delegated) or !isUrlAllowed(snap.url)) {
+                self.sendCloseLocked(snap.tab_id);
+                return false;
+            }
+            _ = try self.addTabLocked(owner.thread_id, snap.url, snap.title, .{ .id = snap.tab_id, .agent_driven = owner.agent_driven });
+            const popup = self.findTabLocked(snap.tab_id).?;
+            popup.opener_tab_id = ev.tab_id;
+            popup.loading = snap.loading;
+            if (delegated) {
+                if (popup.agent_driven) self.sendHumanControlLocked(popup.tab_id, true);
+                if (!ev.background) self.control.revealLocked(popup.thread_id, popup.tab_id);
+            }
+            self.sendVisibleTabsLocked();
+            return true;
+        }
         if (std.mem.eql(u8, kind, "tab_update")) {
             const snap = ev.tab orelse return false;
             const t = self.findTabLocked(snap.tab_id) orelse return false;
@@ -896,6 +1008,7 @@ pub const BrowserManager = struct {
             t.muted = snap.muted;
             if (snap.zoom > 0) t.zoom = snap.zoom;
             if (url_changed) {
+                try replaceOwned(a, &t.last_blocked_popup_url, "");
                 a.free(t.find_query);
                 t.find_query = &.{};
                 t.find_count = 0;
@@ -914,6 +1027,7 @@ pub const BrowserManager = struct {
             for (self.tabs.items, 0..) |t, i| {
                 if (t.tab_id != ev.tab_id) continue;
                 var rem = self.tabs.orderedRemove(i);
+                self.control.closedLocked(a, rem, self.tabs.items);
                 const pinned = rem.pinned;
                 rem.deinit(a);
                 self.revision += 1;
@@ -928,7 +1042,11 @@ pub const BrowserManager = struct {
             return true;
         }
         const t = self.findTabLocked(ev.tab_id) orelse return false;
-        if (std.mem.eql(u8, kind, "tab_cursor")) {
+        if (std.mem.eql(u8, kind, "popup_blocked")) {
+            // Report a web destination as evidence. Never open it automatically.
+            if (ev.url.len > 4096 or siteOrigin(ev.url).len == 0) return false;
+            try replaceOwned(a, &t.last_blocked_popup_url, ev.url);
+        } else if (std.mem.eql(u8, kind, "tab_cursor")) {
             if (ev.cursor.len == 0 or std.mem.eql(u8, t.cursor, ev.cursor)) return false;
             try replaceOwned(a, &t.cursor, ev.cursor);
         } else if (std.mem.eql(u8, kind, "dialog_opened")) {
@@ -938,14 +1056,16 @@ pub const BrowserManager = struct {
             a.free(t.dialog_json);
             t.dialog_json = js;
             t.dialog_id = id;
+            self.cdp_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         } else if (std.mem.eql(u8, kind, "dialog_closed")) {
             if (t.dialog_id != ev.id) return false;
             t.clearDialog(a);
+            self.cdp_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         } else if (std.mem.eql(u8, kind, "permission_request")) {
             const v = ev.request orelse return false;
             const p = try std.json.parseFromValue(PermissionPrompt, a, v, .{ .ignore_unknown_fields = true });
             defer p.deinit();
-            if (try self.rememberedDecisionLocked(p.value)) |allow| {
+            if (if (t.agent_driven) null else try self.rememberedDecisionLocked(p.value)) |allow| {
                 // The person chose "remember" for this site before: answer without a prompt.
                 try self.sendAnswerPermissionLocked(t.tab_id, p.value.id, allow);
                 return false;
@@ -974,6 +1094,7 @@ pub const BrowserManager = struct {
         } else if (std.mem.eql(u8, kind, "file_picker_closed")) {
             if (t.file_picker_id != ev.id) return false;
             t.clearFilePicker(a);
+            self.cdp_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         } else if (std.mem.eql(u8, kind, "find_result")) {
             t.find_count = ev.count;
             t.find_active = ev.active_match;
@@ -1083,6 +1204,23 @@ pub const BrowserManager = struct {
         try self.sendDownloadCommandLocked(tab_id, id, "save", path);
     }
 
+    fn sendHumanControlLocked(self: *BrowserManager, tab_id: u64, active: bool) void {
+        var buf: [128]u8 = undefined;
+        self.sendControlLine(std.fmt.bufPrint(&buf, "{{\"type\":\"set_human_control\",\"tab_id\":{d},\"active\":{}}}", .{ tab_id, active }) catch unreachable);
+    }
+
+    /// Keep the engine's automation policy intact. Only gestures delivered
+    /// from an actual surface during this transfer can open an agent popup.
+    pub fn setHumanControlLocked(self: *BrowserManager, thread_id: []const u8, active: bool) void {
+        var pinned = false;
+        for (self.tabs.items) |t| {
+            if (!std.mem.eql(u8, t.thread_id, thread_id)) continue;
+            pinned = pinned or t.pinned;
+            if (t.agent_driven and t.in_engine) self.sendHumanControlLocked(t.tab_id, active);
+        }
+        if (pinned) self.savePersistedLocked();
+    }
+
     /// Tells the engine which tabs send frames. Before the GUI reports the
     /// visible tabs (browser.visible), every tab is visible.
     fn sendVisibleTabsLocked(self: *BrowserManager) void {
@@ -1124,6 +1262,7 @@ pub const BrowserManager = struct {
         self.visible_tabs = next;
         for (self.tabs.items) |*t| {
             if (next.contains(t.tab_id)) {
+                if (t.needs_reload and self.isConnected()) self.restoreTabLocked(t, false) catch continue;
                 if (t.phase == .hidden or t.phase == .frozen) t.phase = .active;
             } else if (t.phase == .active) {
                 t.phase = .hidden;
@@ -1152,7 +1291,11 @@ pub const BrowserManager = struct {
         const io0 = std.Io.Threaded.global_single_threaded.io();
         self.start_mu.lockUncancelable(io0);
         defer self.start_mu.unlock(io0);
-        if (self.isConnected()) return;
+        {
+            self.mu.lockUncancelable(io0);
+            defer self.mu.unlock(io0);
+            if (self.isConnected()) return;
+        }
         if (self.engine_bin.len == 0) return;
         // An engine that closed its channel can still run; stop it before a new start.
         if (self.child) |*old| {
@@ -1295,9 +1438,8 @@ pub const BrowserManager = struct {
             self.sendControlLine("{\"type\":\"hello\",\"revision\":1,\"role\":\"control\",\"prompts\":true,\"tab_lifecycle\":true}");
             for (self.tabs.items) |*t| {
                 if (t.in_engine) continue;
-                self.sendOpenTabLocked(t.*, false) catch continue;
-                t.in_engine = true;
-                t.phase = .active;
+                if (t.needs_reload and (self.visible_tabs == null or !self.isTabVisibleLocked(t.tab_id))) continue;
+                self.restoreTabLocked(t, false) catch continue;
             }
             self.sendVisibleTabsLocked();
         }
@@ -1310,6 +1452,16 @@ pub const BrowserManager = struct {
     pub fn attachEngineFd(self: *BrowserManager, fd: if (builtin.os.tag == .windows) i32 else std.c.fd_t) void {
         if (comptime builtin.os.tag == .windows) return;
         self.attachEngineConn(shared.local_stream.Conn.fromPosixFd(fd));
+    }
+
+    fn restoreTabLocked(self: *BrowserManager, t: *BrowserTabState, focused: bool) !void {
+        try self.sendOpenTabLocked(t.*, focused);
+        t.in_engine = true;
+        t.needs_reload = false;
+        t.phase = .active;
+        t.can_go_back = false;
+        t.can_go_forward = false;
+        t.loading = t.agent_driven and !std.mem.eql(u8, t.url, "about:blank");
     }
 
     fn sendOpenTabLocked(self: *BrowserManager, t: BrowserTabState, focused: bool) !void {
@@ -1325,11 +1477,13 @@ pub const BrowserManager = struct {
         try rb.fieldInt(a, &f, "height_pt", @as(u32, 800));
         try rb.fieldInt(a, &f, "scale", @as(u32, 2));
         try rb.fieldBool(a, &f, "focused", focused);
+        if (t.agent_driven) try rb.fieldBool(a, &f, "agent_driven", true);
         try rb.endObject(a);
         try self.sendBuilderLocked(&rb);
+        if (t.agent_driven and self.control.pendingLocked(t.thread_id) != null) self.sendHumanControlLocked(t.tab_id, true);
     }
 
-    fn addTabLocked(self: *BrowserManager, thread_id: []const u8, url: []const u8, title: []const u8, opts: struct { pinned: bool = false, in_engine: bool = true }) !u64 {
+    fn addTabLocked(self: *BrowserManager, thread_id: []const u8, url: []const u8, title: []const u8, opts: struct { pinned: bool = false, in_engine: bool = true, agent_driven: bool = false, id: ?u64 = null }) !u64 {
         const a = self.allocator;
         const thread = try a.dupe(u8, thread_id);
         errdefer a.free(thread);
@@ -1337,7 +1491,7 @@ pub const BrowserManager = struct {
         errdefer a.free(u);
         const t = try a.dupe(u8, title);
         errdefer a.free(t);
-        const tid = self.next_tab_id;
+        const tid = opts.id orelse self.next_tab_id;
         try self.tabs.append(a, .{
             .tab_id = tid,
             .thread_id = thread,
@@ -1346,41 +1500,79 @@ pub const BrowserManager = struct {
             .load_error = &.{},
             .pinned = opts.pinned,
             .in_engine = opts.in_engine,
+            .agent_driven = opts.agent_driven,
+            .loading = opts.in_engine and opts.agent_driven and !std.mem.eql(u8, url, "about:blank"),
             .phase = if (opts.in_engine) .active else .hibernated,
         });
-        self.next_tab_id += 1;
+        if (opts.id == null) self.next_tab_id += 1;
         self.revision += 1;
         return tid;
     }
 
     pub fn openTab(self: *BrowserManager, thread_id: []const u8, url: []const u8) !u64 {
+        return self.openTabMode(thread_id, url, false);
+    }
+
+    pub fn openAgentTab(self: *BrowserManager, thread_id: []const u8, url: []const u8) !u64 {
+        return self.openTabMode(thread_id, url, true);
+    }
+
+    fn openTabMode(self: *BrowserManager, thread_id: []const u8, url: []const u8, agent: bool) !u64 {
         const target = if (url.len > 0) url else "about:blank";
-        if (!isUrlAllowed(target)) return error.UrlBlockedByPolicy;
-        self.ensureRunning() catch {};
+        if (!isUrlAllowed(target) or (agent and shared.origin.isLocalFileUrl(target))) return error.UrlBlockedByPolicy;
+        if (agent) try @import("handoff.zig").checkAgent(self, thread_id);
+        self.ensureRunning() catch |err| if (agent) return err;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         const live = self.isConnected();
-        const tid = try self.addTabLocked(thread_id, target, target, .{ .in_engine = live });
+        if (agent) try self.control.checkAgentLocked(thread_id);
+        if (agent and !live and self.engine_bin.len > 0) return error.BrowserEngineNotRunning;
+        const tid = try self.addTabLocked(thread_id, target, target, .{ .in_engine = live, .agent_driven = agent });
         if (live) {
-            self.sendOpenTabLocked(self.findTabLocked(tid).?.*, true) catch {};
+            self.sendOpenTabLocked(self.findTabLocked(tid).?.*, true) catch |err| {
+                if (agent) {
+                    var pending = self.tabs.pop().?;
+                    pending.deinit(self.allocator);
+                    return err;
+                }
+            };
             self.sendVisibleTabsLocked();
         }
         return tid;
     }
 
     pub fn navigateTab(self: *BrowserManager, tab_id: u64, url: []const u8) !void {
-        if (!isUrlAllowed(url)) return error.UrlBlockedByPolicy;
-        self.ensureRunning() catch {};
+        return self.navigateTabMode(tab_id, url, null);
+    }
+
+    pub fn navigateAgentTab(self: *BrowserManager, tab_id: u64, url: []const u8, epoch: u64) !void {
+        return self.navigateTabMode(tab_id, url, epoch);
+    }
+
+    fn navigateTabMode(self: *BrowserManager, tab_id: u64, url: []const u8, agent_epoch: ?u64) !void {
+        const agent = agent_epoch != null;
+        if (!isUrlAllowed(url) or (agent and shared.origin.isLocalFileUrl(url))) return error.UrlBlockedByPolicy;
+        self.ensureRunning() catch |err| if (agent) return err;
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        if (agent and !self.isConnected() and self.engine_bin.len > 0) return error.BrowserEngineNotRunning;
         for (self.tabs.items) |*t| {
             if (t.tab_id == tab_id) {
+                if (agent_epoch) |epoch| try self.checkAgentTabLocked(t, epoch);
                 if (!std.mem.eql(u8, siteOrigin(t.url), siteOrigin(url))) try replaceOwned(a, &t.favicon, "");
                 try replaceOwned(a, &t.url, url);
+                t.refs.clear(a);
+                try replaceOwned(a, &t.last_blocked_popup_url, "");
+                t.agent_driven = t.agent_driven or agent;
                 self.revision += 1;
+                if (t.needs_reload) {
+                    try self.restoreTabLocked(t, true);
+                    self.sendVisibleTabsLocked();
+                    return;
+                }
                 break;
             }
         }
@@ -1391,8 +1583,31 @@ pub const BrowserManager = struct {
         try rb.fieldString(a, &f, "type", "navigate");
         try rb.fieldInt(a, &f, "tab_id", tab_id);
         try rb.fieldString(a, &f, "url", url);
+        if (agent) try rb.fieldBool(a, &f, "agent_driven", true);
         try rb.endObject(a);
+        if (agent and self.isConnected()) return self.sendLocked(rb.bytes());
         self.sendControlLine(rb.bytes());
+    }
+
+    pub fn actionAgentTab(self: *BrowserManager, tab_id: u64, action: []const u8, epoch: u64) !void {
+        const reload = std.mem.eql(u8, action, "reload");
+        if (!reload and !std.mem.eql(u8, action, "back") and !std.mem.eql(u8, action, "forward") and !std.mem.eql(u8, action, "stop")) return error.InvalidArgs;
+        if (reload) try self.ensureRunning();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const tab = self.findTabLocked(tab_id) orelse return error.TabNotFound;
+        try self.checkAgentTabLocked(tab, epoch);
+        if (tab.needs_reload) {
+            if (!reload) return error.TabNeedsReload;
+            if (!isUrlAllowed(tab.url) or shared.origin.isLocalFileUrl(tab.url)) return error.UrlBlockedByPolicy;
+            try self.restoreTabLocked(tab, true);
+            self.sendVisibleTabsLocked();
+            return;
+        }
+        var buf: [160]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "{{\"type\":\"{s}\",\"tab_id\":{d}}}", .{ action, tab_id });
+        try self.sendLocked(msg);
     }
 
     pub fn actionTab(self: *BrowserManager, tab_id: u64, action: []const u8) void {
@@ -1409,22 +1624,36 @@ pub const BrowserManager = struct {
         self.sendControlLine(msg);
     }
 
+    fn sendCloseLocked(self: *BrowserManager, tab_id: u64) void {
+        var buf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{{\"type\":\"close_tab\",\"tab_id\":{d}}}", .{tab_id}) catch return;
+        self.sendControlLine(msg);
+    }
+
     pub fn closeTab(self: *BrowserManager, tab_id: u64) bool {
+        return self.closeTabMode(tab_id, null) catch unreachable;
+    }
+
+    pub fn closeAgentTab(self: *BrowserManager, tab_id: u64, epoch: u64) !bool {
+        return self.closeTabMode(tab_id, epoch);
+    }
+
+    fn closeTabMode(self: *BrowserManager, tab_id: u64, agent_epoch: ?u64) !bool {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         for (self.tabs.items, 0..) |t, i| {
             if (t.tab_id == tab_id) {
+                if (agent_epoch) |epoch| try self.checkAgentTabLocked(&t, epoch);
                 var rem = self.tabs.orderedRemove(i);
+                self.control.closedLocked(a, rem, self.tabs.items);
                 self.rememberClosedTabLocked(rem);
                 const pinned = rem.pinned;
                 rem.deinit(a);
                 self.revision += 1;
                 if (pinned) self.savePersistedLocked();
-                var buf: [96]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "{{\"type\":\"close_tab\",\"tab_id\":{d}}}", .{tab_id}) catch return true;
-                self.sendControlLine(msg);
+                self.sendCloseLocked(tab_id);
                 self.sendVisibleTabsLocked();
                 return true;
             }
@@ -1510,11 +1739,20 @@ pub const BrowserManager = struct {
 
     /// Answer the open JavaScript dialog. The engine event "dialog_closed" clears it.
     pub fn answerDialog(self: *BrowserManager, tab_id: u64, dialog_id: u64, accept: bool, text: []const u8) !void {
+        return self.answerDialogMode(tab_id, dialog_id, accept, text, null);
+    }
+
+    pub fn answerAgentDialog(self: *BrowserManager, tab_id: u64, dialog_id: u64, accept: bool, text: []const u8, epoch: u64) !void {
+        return self.answerDialogMode(tab_id, dialog_id, accept, text, epoch);
+    }
+
+    fn answerDialogMode(self: *BrowserManager, tab_id: u64, dialog_id: u64, accept: bool, text: []const u8, agent_epoch: ?u64) !void {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         const t = self.findTabLocked(tab_id) orelse return error.TabNotFound;
+        if (agent_epoch) |epoch| try self.checkAgentTabLocked(t, epoch);
         if (t.dialog_json.len == 0 or t.dialog_id != dialog_id) return error.DialogNotPending;
         _ = try self.liveTabLocked(tab_id);
         var rb: shared.json_raw.RawBuilder = .{};
@@ -1543,7 +1781,7 @@ pub const BrowserManager = struct {
         _ = try self.liveTabLocked(tab_id);
         const p = try std.json.parseFromSlice(PermissionPrompt, a, t.permission_json, .{ .ignore_unknown_fields = true });
         defer p.deinit();
-        if (persist and !canRememberPermission(p.value)) return error.PermissionCannotBeRemembered;
+        if (persist and (t.agent_driven or !canRememberPermission(p.value))) return error.PermissionCannotBeRemembered;
         try self.sendAnswerPermissionLocked(tab_id, request_id, allow);
         if (!persist) return;
         for (p.value.kinds) |k| {
@@ -1773,6 +2011,14 @@ pub const BrowserManager = struct {
     /// Answer the open page file chooser (Go AnswerFilePicker). No paths cancel
     /// the chooser. Every path must be absolute.
     pub fn answerFilePicker(self: *BrowserManager, tab_id: u64, picker_id: u64, paths: []const []const u8) !void {
+        return self.answerFilePickerMode(tab_id, picker_id, paths, null);
+    }
+
+    pub fn answerAgentFilePicker(self: *BrowserManager, tab_id: u64, picker_id: u64, paths: []const []const u8, epoch: u64) !void {
+        return self.answerFilePickerMode(tab_id, picker_id, paths, epoch);
+    }
+
+    fn answerFilePickerMode(self: *BrowserManager, tab_id: u64, picker_id: u64, paths: []const []const u8, agent_epoch: ?u64) !void {
         for (paths) |p| {
             if (!std.fs.path.isAbsolute(p)) return error.PathNotAbsolute;
         }
@@ -1781,6 +2027,7 @@ pub const BrowserManager = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         const t = try self.liveTabLocked(tab_id);
+        if (agent_epoch) |epoch| try self.checkAgentTabLocked(t, epoch);
         if (t.file_picker_json.len == 0 or t.file_picker_id != picker_id) return error.FilePickerClosed;
         var rb: shared.json_raw.RawBuilder = .{};
         defer rb.deinit(a);
@@ -2073,10 +2320,19 @@ pub const BrowserManager = struct {
     }
 
     pub fn stateJsonAlloc(self: *BrowserManager) ![]u8 {
+        return self.stateJsonForThreadAlloc(null);
+    }
+
+    pub fn stateJsonForThreadAlloc(self: *BrowserManager, thread_id: ?[]const u8) ![]u8 {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+
+        // A status call may overlap a transition. Decide what it can expose
+        // under the same lock that protects tab URLs, titles and prompts.
+        if (thread_id) |tid| if (self.control.pendingLocked(tid) != null)
+            return a.dupe(u8, "{\"ownership\":\"user\",\"tabs\":[],\"next\":\"browser_wait_for_control\"}");
 
         const has_err = !self.isConnected() and self.last_error.len > 0;
         const status_str = if (self.isConnected()) "ready" else if (has_err) "error" else if (self.engine_bin.len > 0) "stopped" else "missing";
@@ -2085,9 +2341,9 @@ pub const BrowserManager = struct {
         try rb.appendRaw(a, "{\"engine\":{");
         var ef = true;
         try rb.fieldString(a, &ef, "status", status_str);
-        try rb.fieldString(a, &ef, "socket_path", self.socket_path);
+        if (thread_id == null) try rb.fieldString(a, &ef, "socket_path", self.socket_path);
         try rb.fieldInt(a, &ef, "chromium_major", @as(u32, 158));
-        try rb.fieldInt(a, &ef, "engine_pid", self.engine_pid);
+        if (thread_id == null) try rb.fieldInt(a, &ef, "engine_pid", self.engine_pid);
         try rb.fieldBool(a, &ef, "shm_frames", true);
         try rb.fieldBool(a, &ef, "cef", true);
         try rb.fieldBool(a, &ef, "hung", false);
@@ -2095,24 +2351,34 @@ pub const BrowserManager = struct {
         var inf = true;
         try rb.beginObject(a);
         try rb.fieldString(a, &inf, "status", if (self.engine_bin.len > 0) "installed" else "idle");
-        try rb.fieldString(a, &inf, "binary_path", self.engine_bin);
+        if (thread_id == null) try rb.fieldString(a, &inf, "binary_path", self.engine_bin);
         try rb.fieldBool(a, &inf, "bundled", self.engine_bin.len > 0);
         if (has_err) try rb.fieldString(a, &inf, "error", self.last_error);
         try rb.endObject(a);
-        try rb.appendRaw(a, "},\"tabs\":[");
-        for (self.tabs.items, 0..) |t, i| {
-            if (i > 0) try rb.appendByte(a, ',');
+        try rb.appendRaw(a, "}");
+        if (thread_id) |tid| {
+            var top = false;
+            try rb.fieldString(a, &top, "ownership", "agent");
+            if (self.control.userPageLocked(tid)) |id| try rb.fieldInt(a, &top, "user_tab_id", id);
+        }
+        try rb.appendRaw(a, ",\"tabs\":[");
+        var first_tab = true;
+        for (self.tabs.items) |t| {
+            if (thread_id) |tid| if (!std.mem.eql(u8, t.thread_id, tid)) continue;
+            if (!first_tab) try rb.appendByte(a, ',');
+            first_tab = false;
             try rb.appendRaw(a, "{\"snapshot\":{");
             var sf = true;
             try rb.fieldInt(a, &sf, "tab_id", t.tab_id);
             try rb.fieldString(a, &sf, "url", t.url);
+            if (t.agent_driven) try rb.fieldBool(a, &sf, "agent_driven", true);
             var num: [32]u8 = undefined;
             try rb.fieldRaw(a, &sf, "zoom", try std.fmt.bufPrint(&num, "{d}", .{t.zoom}));
             if (t.cursor.len > 0) try rb.fieldString(a, &sf, "cursor", t.cursor);
             if (t.fullscreen) try rb.fieldBool(a, &sf, "fullscreen", true);
             if (t.muted) try rb.fieldBool(a, &sf, "muted", true);
             try rb.fieldString(a, &sf, "title", t.title);
-            if (t.favicon.len > 0) try rb.fieldString(a, &sf, "favicon", t.favicon);
+            if (thread_id == null and t.favicon.len > 0) try rb.fieldString(a, &sf, "favicon", t.favicon);
             try rb.fieldBool(a, &sf, "loading", t.loading);
             try rb.fieldBool(a, &sf, "can_go_back", t.can_go_back);
             try rb.fieldBool(a, &sf, "can_go_forward", t.can_go_forward);
@@ -2123,7 +2389,19 @@ pub const BrowserManager = struct {
             try rb.appendQuoted(a, @tagName(t.phase));
             try rb.appendRaw(a, "}");
             var rf = false;
+            if (thread_id == null) if (self.control.pendingLocked(t.thread_id)) |request| {
+                const json = try std.json.Stringify.valueAlloc(a, request, .{});
+                defer a.free(json);
+                try rb.fieldRaw(a, &rf, "handoff", json);
+            } else if (self.control.agentLocked(t.thread_id)) |active| {
+                const json = try std.json.Stringify.valueAlloc(a, active, .{});
+                defer a.free(json);
+                try rb.fieldRaw(a, &rf, "agent_control", json);
+            };
             if (t.pinned) try rb.fieldBool(a, &rf, "pinned", true);
+            if (thread_id != null and t.needs_reload) try rb.fieldBool(a, &rf, "needs_reload", true);
+            if (thread_id != null and t.opener_tab_id != 0) try rb.fieldInt(a, &rf, "opener_tab_id", t.opener_tab_id);
+            if (thread_id != null and t.last_blocked_popup_url.len != 0) try rb.fieldString(a, &rf, "last_blocked_popup_url", t.last_blocked_popup_url);
             if (t.find_query.len > 0) {
                 try rb.fieldString(a, &rf, "find_query", t.find_query);
                 try rb.fieldInt(a, &rf, "find_count", t.find_count);
@@ -2131,12 +2409,28 @@ pub const BrowserManager = struct {
             }
             if (t.dialog_json.len > 0) try rb.fieldRaw(a, &rf, "pending_dialog", t.dialog_json);
             if (t.permission_json.len > 0) try rb.fieldRaw(a, &rf, "pending_permission", t.permission_json);
-            if (t.context_menu_json.len > 0) try rb.fieldRaw(a, &rf, "context_menu", t.context_menu_json);
+            if (thread_id == null and t.context_menu_json.len > 0) try rb.fieldRaw(a, &rf, "context_menu", t.context_menu_json);
             if (t.file_picker_json.len > 0) try rb.fieldRaw(a, &rf, "file_picker", t.file_picker_json);
             try rb.fieldKey(a, &rf, "downloads");
             try rb.beginArray(a);
             var df = true;
-            for (self.downloads.items) |d| if (d.tab_id == t.tab_id) try rb.appendArrayRawItem(a, &df, d.json);
+            for (self.downloads.items) |d| {
+                if (d.tab_id != t.tab_id) continue;
+                if (thread_id == null) {
+                    try rb.appendArrayRawItem(a, &df, d.json);
+                } else {
+                    // The desktop needs the destination path. The agent only
+                    // needs the filename and transfer state for verification.
+                    const Info = struct { id: []const u8, state: []const u8 = "", name: []const u8 = "", bytes: u64 = 0, total: u64 = 0 };
+                    const info = std.json.parseFromSlice(Info, a, d.json, .{ .ignore_unknown_fields = true }) catch continue;
+                    defer info.deinit();
+                    var public = info.value;
+                    public.name = std.fs.path.basename(public.name);
+                    const json = try std.json.Stringify.valueAlloc(a, public, .{});
+                    defer a.free(json);
+                    try rb.appendArrayRawItem(a, &df, json);
+                }
+            }
             try rb.endArray(a);
             try rb.appendRaw(a, "}");
         }
@@ -2144,6 +2438,121 @@ pub const BrowserManager = struct {
         return rb.buf.toOwnedSlice(a);
     }
 };
+
+test "BrowserManager scopes real popup ids, blocked links, permission prompts and download metadata" {
+    const a = std.testing.allocator;
+    var bm = try BrowserManager.init(a, ":memory:", "");
+    defer bm.deinit();
+    const first = try bm.openTab("one", "https://example.org");
+    try std.testing.expectEqual(@as(u64, 1), first);
+    bm.applyControlEvent(
+        \\{"type":"popup_created","tab_id":1,"tab":{"tab_id":4503599627370497,"title":"Child","url":"https://example.org/window"}}
+    );
+    const agent = try bm.openAgentTab("two", "https://second.example.org/");
+    try std.testing.expectEqual(@as(u64, 2), agent);
+    try std.testing.expectError(error.UrlBlockedByPolicy, bm.openAgentTab("two", "file:///local.txt"));
+    try std.testing.expectError(error.UrlBlockedByPolicy, bm.navigateAgentTab(agent, "file:///local.txt", 0));
+    bm.applyControlEvent(
+        \\{"type":"popup_blocked","tab_id":2,"url":"https://second.example.org/blocked"}
+    );
+    bm.applyControlEvent(
+        \\{"type":"download","tab_id":2,"file":{"id":"5","name":"records.csv","path":"/private/folder/records.csv","state":"completed","bytes":500,"total":500}}
+    );
+    bm.applyControlEvent(
+        \\{"type":"popup_created","tab_id":2,"tab":{"tab_id":4503599627370498,"url":"https://invalid.example"}}
+    );
+    bm.applyControlEvent(
+        \\{"type":"popup_created","tab_id":999,"tab":{"tab_id":4503599627370499,"url":"https://invalid.example"}}
+    );
+    try std.testing.expectEqual(@as(usize, 3), bm.tabs.items.len);
+    const own = try bm.stateJsonForThreadAlloc("one");
+    defer a.free(own);
+    try std.testing.expect(std.mem.indexOf(u8, own, "\"opener_tab_id\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, own, "records.csv") == null);
+    const other = try bm.stateJsonForThreadAlloc("two");
+    defer a.free(other);
+    try std.testing.expect(std.mem.indexOf(u8, other, "Child") == null);
+    try std.testing.expect(std.mem.indexOf(u8, other, "/blocked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, other, "/private") == null);
+    try std.testing.expect(std.mem.indexOf(u8, other, "records.csv") != null);
+    try std.testing.expect(std.mem.indexOf(u8, other, "\"bytes\":500") != null);
+    const all = try bm.stateJsonAlloc();
+    defer a.free(all);
+    try std.testing.expect(std.mem.indexOf(u8, all, "/private/folder") != null);
+    try bm.navigateAgentTab(agent, "https://second.example.org/new", 0);
+    try std.testing.expectEqual(@as(usize, 0), bm.findTabLocked(agent).?.last_blocked_popup_url.len);
+}
+
+test "browser handoff keeps foreground login popups in the task and restores agent restrictions" {
+    const t = std.testing;
+    const transfer = @import("handoff.zig");
+    var bm = try BrowserManager.init(t.allocator, ":memory:", "");
+    defer bm.deinit();
+    const original = try bm.openAgentTab("one", "https://example.org");
+    const id = try transfer.begin(&bm, "one", original, "Sign in");
+    try t.expectError(error.UserInControl, bm.cdpToolCallAlloc(original, "Page.getFrameTree", "{}", 10, bm.engine_generation, 0));
+    try t.expectError(error.UserInControl, bm.navigateAgentTab(original, "https://example.org/other", 0));
+    try t.expectError(error.UserInControl, bm.actionAgentTab(original, "back", 0));
+    bm.applyControlEvent(
+        \\{"type":"popup_created","tab_id":1,"background":true,"tab":{"tab_id":4503599627370497,"url":"https://example.org/terms"}}
+    );
+    try t.expectEqual(original, bm.control.pendingLocked("one").?.tab_id);
+    bm.applyControlEvent(
+        \\{"type":"popup_created","tab_id":1,"tab":{"tab_id":4503599627370498,"url":"https://example.org/login"}}
+    );
+    const login = 4503599627370498;
+    try t.expectEqual(login, bm.control.pendingLocked("one").?.tab_id);
+    try t.expect(bm.findTabLocked(login).?.agent_driven);
+    try t.expectEqualStrings("one", bm.findTabLocked(login).?.thread_id);
+    try transfer.returnControl(&bm, .{ .thread_id = "one", .handoff_id = &id, .tab_id = login });
+    bm.applyControlEvent(
+        \\{"type":"popup_created","tab_id":4503599627370498,"tab":{"tab_id":4503599627370499,"url":"https://example.org/extra"}}
+    );
+    try t.expect(bm.findTabLocked(4503599627370499) == null);
+    bm.applyControlEvent(
+        \\{"type":"tab_closed","tab_id":4503599627370498}
+    );
+    try t.expectError(error.NoHandoff, transfer.current(&bm, "one"));
+}
+
+test "browser handoff restores pinned tabs under human control with a new id and no persisted instruction" {
+    const t = std.testing;
+    const a = t.allocator;
+    const transfer = @import("handoff.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const reason = "Private sign-in instruction";
+    const first = blk: {
+        var bm = try BrowserManager.init(a, dir, "");
+        defer bm.deinit();
+        _ = try bm.addTabLocked("task", "about:blank", "Regular", .{ .in_engine = false });
+        const pinned = try bm.addTabLocked("task", "https://example.org", "Pinned", .{ .pinned = true, .agent_driven = true, .in_engine = false });
+        break :blk try transfer.begin(&bm, "task", pinned, reason);
+    };
+    const raw = try tmp.dir.readFileAlloc(t.io, "browser/state.json", a, .limited(16 * 1024));
+    defer a.free(raw);
+    try t.expect(std.mem.indexOf(u8, raw, reason) == null);
+    try t.expect(std.mem.indexOf(u8, raw, &first) == null);
+    {
+        var restored = try BrowserManager.init(a, dir, "");
+        defer restored.deinit();
+        try t.expectEqual(1, restored.tabs.items.len);
+        try t.expect(restored.tabs.items[0].agent_driven);
+        const new = restored.control.pendingLocked("task").?;
+        try t.expectEqual(0, new.reason.len);
+        try t.expectEqual(restored.tabs.items[0].tab_id, new.tab_id);
+        try t.expect(!std.mem.eql(u8, new.id, &first));
+        try t.expectError(error.StaleHandoff, transfer.returnControl(&restored, .{ .thread_id = "task", .handoff_id = &first, .tab_id = new.tab_id }));
+        try t.expectError(error.UserInControl, restored.openAgentTab("task", "about:blank"));
+        try transfer.returnControl(&restored, .{ .thread_id = "task", .handoff_id = new.id, .tab_id = new.tab_id });
+    }
+    var again = try BrowserManager.init(a, dir, "");
+    defer again.deinit();
+    try t.expectEqual(1, again.tabs.items.len);
+    try t.expect(!transfer.userInControl(&again, "task"));
+}
 
 test "BrowserManager policy gate, tab lifecycle, and state serialization" {
     const a = std.testing.allocator;
