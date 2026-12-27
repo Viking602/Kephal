@@ -41,6 +41,19 @@ pub const ExecutionOutcome = struct {
     bound_session_id: []u8 = &.{},
     error_message: []u8 = &.{},
 
+    fn terminalState(self: *const ExecutionOutcome) []const u8 {
+        if (self.cancelled) return "cancelled";
+        if (self.failed) return "failed";
+        return if (self.completed) "completed" else "interrupted";
+    }
+
+    /// A killed child can close stdout cleanly after emitting only progress.
+    /// For Codex only turn/completed (or watchdog settlement) confirms success.
+    fn interruptedOnExit(self: *const ExecutionOutcome, rt: []const u8, stopping: bool, clean_eof: bool) bool {
+        if (self.completed or self.failed or self.cancelled) return false;
+        return stopping or (clean_eof and self.text_bytes > 0 and std.mem.eql(u8, rt, "codex"));
+    }
+
     pub fn deinit(self: *ExecutionOutcome, a: Allocator) void {
         if (self.bound_session_id.len > 0) a.free(self.bound_session_id);
         if (self.error_message.len > 0) a.free(self.error_message);
@@ -3761,7 +3774,8 @@ pub const OpenCodeControl = struct {
         defer a.free(resp.body);
         if (resp.status != 200) {
             std.log.warn("opencode steer rejected on session {s} (HTTP {d})", .{ self.session_id, resp.status });
-            return false;
+            if (resp.status == 409) return false;
+            return error.SteerDeliveryUnknown;
         }
         const ok = opencode.acceptedSteer(a, resp.body, self.session_id, id, text) catch |err| {
             std.log.warn("opencode steer ack parse failed on session {s} ({s})", .{ self.session_id, @errorName(err) });
@@ -3769,8 +3783,9 @@ pub const OpenCodeControl = struct {
         };
         if (!ok) {
             std.log.warn("opencode steer ack mismatch on session {s}", .{self.session_id});
+            return error.SteerDeliveryUnknown;
         }
-        return ok;
+        return true;
     }
 
     fn waitForSteer(self: *OpenCodeControl) void {
@@ -5601,6 +5616,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 break :blk null;
             };
 
+            const stopping = daemon.stopping.load(.acquire);
             if (daemon.isRunCancelled(spec.run_id)) {
                 sink.finishReasoningIfOpen();
                 sink.finishAssistantIfOpen();
@@ -5621,6 +5637,18 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 defer if (diag.len > 0) a.free(diag);
                 if (diag.len > 0) sink.emitDiagnosticWarning(diag);
                 sink.outcome.completed = true;
+            } else if (sink.outcome.interruptedOnExit(rt, stopping, run_err == null)) {
+                sink.finishReasoningIfOpen();
+                sink.finishAssistantIfOpen();
+                sink.finishOpenTools("interrupted");
+                if (stopping or sink.outcome.error_message.len == 0) {
+                    if (sink.outcome.error_message.len != 0) a.free(sink.outcome.error_message);
+                    const msg = if (stopping)
+                        (if (wd_is_zh) "后端关闭，任务已中断。" else "Run interrupted by daemon shutdown.")
+                    else
+                        (if (wd_is_zh) "Codex 在确认本轮完成前断开连接。" else "Codex disconnected before confirming turn completion.");
+                    sink.outcome.error_message = a.dupe(u8, msg) catch &.{};
+                }
             } else if (run_err) |err| {
                 sink.finishReasoningIfOpen();
                 sink.finishAssistantIfOpen();
@@ -5646,8 +5674,8 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         }
     }
 
-    const final_state = if (sink.outcome.cancelled) "cancelled" else if (sink.outcome.failed) "failed" else "completed";
-    if (sink.outcome.failed or sink.outcome.cancelled) {
+    const final_state = sink.outcome.terminalState();
+    if (!std.mem.eql(u8, final_state, "completed")) {
         const seq = sink.allocSeq();
         var eid_buf: [64]u8 = undefined;
         const eid = std.fmt.bufPrint(&eid_buf, "{s}-result-{d}", .{ spec.run_id, seq }) catch "res";
@@ -5680,7 +5708,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 spec.provider_id
             else
                 "";
-            const persist_bound_session = effective_bound_sid.len > 0 and ((!sink.outcome.failed and !sink.outcome.cancelled) or
+            const persist_bound_session = effective_bound_sid.len > 0 and (std.mem.eql(u8, final_state, "completed") or
                 sink.outcome.text_bytes > 0 or
                 sink.outcome.tool_events > 0);
             var rrb: shared.json_raw.RawBuilder = .{};
@@ -5791,6 +5819,22 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             }
         }
     }
+}
+
+test "daemon shutdown and Codex EOF do not promote a progress message to success" {
+    var out: ExecutionOutcome = .{ .text_bytes = 32 };
+    try std.testing.expect(out.interruptedOnExit("codex", true, true));
+    try std.testing.expect(out.interruptedOnExit("codex", false, true));
+    try std.testing.expect(out.interruptedOnExit("claude", true, false));
+    try std.testing.expect(!out.interruptedOnExit("claude", false, true));
+    try std.testing.expectEqualStrings("interrupted", out.terminalState());
+    out.completed = true;
+    try std.testing.expect(!out.interruptedOnExit("codex", true, true));
+    try std.testing.expectEqualStrings("completed", out.terminalState());
+    out.failed = true;
+    try std.testing.expectEqualStrings("failed", out.terminalState());
+    out.cancelled = true;
+    try std.testing.expectEqualStrings("cancelled", out.terminalState());
 }
 
 /// Legacy single-command subprocess turn helper (retained for unit tests).

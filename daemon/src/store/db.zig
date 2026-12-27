@@ -786,11 +786,31 @@ pub const Store = struct {
         );
     }
 
-    pub fn getNextQueuedRunJsonForThreadAlloc(self: *Store, thread_id: []const u8) !?[]u8 {
-        return self.querySingleBlobAlloc(
-            "SELECT data FROM runs WHERE thread_id=? AND state='queued' ORDER BY ordinal ASC, rowid ASC LIMIT 1",
-            thread_id,
-        );
+    pub const QueuedRun = struct {
+        id: []u8,
+        data: []u8,
+
+        pub fn deinit(self: QueuedRun, a: Allocator) void {
+            a.free(self.id);
+            a.free(self.data);
+        }
+    };
+
+    /// Keep the database key even if the payload is damaged, so a bad head can be failed.
+    pub fn nextQueuedRunAlloc(self: *Store, thread_id: []const u8) !?QueuedRun {
+        const sql = "SELECT id, data FROM runs WHERE thread_id=? AND state='queued' ORDER BY ordinal, rowid LIMIT 1";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        switch (sqlite.sqlite3_step(stmt.?)) {
+            sqlite.ROW => {},
+            sqlite.DONE => return null,
+            else => return error.SqliteStepFailed,
+        }
+        const id = try self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 0));
+        errdefer self.allocator.free(id);
+        return .{ .id = id, .data = try self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 1)) };
     }
 
     /// Global monotonic ordinal across ALL runs (matching Go store so `cachedRuns`
